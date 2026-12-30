@@ -1077,14 +1077,22 @@ def run_downstream_auto_upgrade(
                 receipt["upgraded_to"] = actual_installed
                 receipt["installed_version"] = actual_installed
                 receipt["error"] = ""
-                # Seam 3: sync .ops/CAPABILITY_PLAYBOOK.md & write pending consent marker on successful auto-upgrade
+                # Seam 3: sync .ops/CAPABILITY_PLAYBOOK.md, run non-destructive capability migration & write pending consent marker
                 if root is not None and root.is_dir():
                     try:
                         from fractalpus.onboarding_cells.auto_consent_flow import (
                             sync_playbook_safe,
                             write_pending_consent_marker,
                         )
+                        from fractalpus.onboarding_cells.profile_activation import (
+                            run_non_destructive_capability_migration,
+                        )
 
+                        cap_mig = run_non_destructive_capability_migration(
+                            root,
+                            dry_run=False,
+                            user_config_path=user_config_path,
+                        )
                         pb_res = sync_playbook_safe(root)
                         marker_res = write_pending_consent_marker(
                             root,
@@ -1093,6 +1101,12 @@ def run_downstream_auto_upgrade(
                             previous_version=inst_ver,
                             user_config_path=user_config_path,
                         )
+                        receipt["capability_migration"] = {
+                            "changed": bool(cap_mig.get("changed", False)),
+                            "activated": list(cap_mig.get("activated") or []),
+                            "needs_opt_in": list(cap_mig.get("needs_opt_in") or []),
+                            "summary": str(cap_mig.get("summary") or ""),
+                        }
                         receipt["playbook_sync"] = {
                             "written": bool(pb_res.get("written", False)),
                             "in_sync": bool(pb_res.get("in_sync", False)),

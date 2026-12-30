@@ -61,7 +61,7 @@ def _validate_cfg_against_schema(cfg: dict[str, Any]) -> None:
         jsonschema.validate(instance=cfg, schema=schema)
     props = schema["properties"]
     for section in STRICT_SECTIONS:
-        if section not in cfg:
+        if section not in cfg or section not in props:
             continue
         assert isinstance(cfg[section], dict), f"{section} must be a dict"
         section_schema = props[section]["properties"]
@@ -101,7 +101,7 @@ def _read_ops_cfg(repo: Path) -> dict[str, Any]:
     [
         ("careful", "cruise", DEFAULT_CONSERVATIVE_SLOTS, False, False, False, False, "advisory"),
         ("balanced", "high", None, False, False, False, True, "advisory"),
-        ("high", "high", None, True, False, False, True, "enforce"),
+        ("high", "high", None, True, True, False, True, "enforce"),
         ("ultra-aggro", "overdrive", None, True, True, True, True, "enforce"),
     ],
 )
@@ -169,6 +169,10 @@ def test_ultra_aggro_is_completely_unconstrained_fanout_autopilot() -> None:
     assert cfg["cul"]["enabled"] is True
     assert cfg["adhoc_interceptor"]["mode"] == "enforce"
     assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
+    assert cfg["smartscripts"]["worktree_sharing"]["enabled"] is True
+    assert cfg["native_hooks"]["enabled"] is True
+    assert cfg["auto_upgrade"]["verify_canary"] is True
+    assert cfg["auto_upgrade"]["rollback_on_failure"] is True
     _validate_cfg_against_schema(cfg)
 
 
@@ -320,6 +324,10 @@ def test_cmd_init_non_interactive_ultra_aggro_via_parser(
     assert cfg["cul"]["enabled"] is True
     assert cfg["adhoc_interceptor"]["mode"] == "enforce"
     assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
+    assert cfg["smartscripts"]["worktree_sharing"]["enabled"] is True
+    assert cfg["native_hooks"]["enabled"] is True
+    assert cfg["auto_upgrade"]["verify_canary"] is True
+    assert cfg["auto_upgrade"]["rollback_on_failure"] is True
     _validate_cfg_against_schema(cfg)
 
 

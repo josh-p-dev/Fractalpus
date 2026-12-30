@@ -624,6 +624,75 @@ def _get_native_cutover() -> Any:
     return _load_sibling_module("native_cutover")
 
 
+def _get_s0_cutover() -> Any | None:
+    """Lazy-load `fractalpus.hooks_s0_cutover` (pure-stdlib safe, fail-open)."""
+    cached = _MODULE_CACHE.get("hooks_s0_cutover")
+    if cached is not None:
+        return cached
+    try:
+        mod = importlib.import_module("fractalpus.hooks_s0_cutover")
+    except Exception:
+        return None
+    _MODULE_CACHE["hooks_s0_cutover"] = mod
+    return mod
+
+
+def _try_s0_daemon_fallback(
+    payload: dict[str, Any],
+    event: Any,
+) -> dict[str, Any] | None:
+    """Fast-path IPC daemon fallback when opted-in or `<ws>/.ops/hook_daemon.json` exists."""
+    if payload.get("_from_hook_daemon"):
+        return None
+    enabled = os.environ.get("FRACTALPUS_USE_HOOK_DAEMON", "").strip().lower() in _OPT_OUT_TRUTHY
+    if not enabled:
+        candidates: list[str] = []
+        for key in ("cwd", "workspace_root", "repo_root"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+        for list_key in ("workspacePaths", "workspace_paths"):
+            vals = payload.get(list_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if isinstance(item, str) and item.strip():
+                        candidates.append(item.strip())
+        ev_cwd = getattr(event, "cwd", "")
+        if isinstance(ev_cwd, str) and ev_cwd.strip():
+            candidates.append(ev_cwd.strip())
+        for item in getattr(event, "workspace_paths", ()) or ():
+            if isinstance(item, str) and item.strip():
+                candidates.append(item.strip())
+        for raw in candidates:
+            try:
+                if (Path(raw) / ".ops" / "hook_daemon.json").is_file():
+                    enabled = True
+                    break
+            except OSError:
+                continue
+    if not enabled:
+        return None
+    cutover = _get_s0_cutover()
+    if cutover is None:
+        return None
+    try:
+        res = cutover.dispatch_post_tool_use(
+            dict(payload, _from_hook_daemon=True),
+            allow_native=False,
+            allow_daemon=True,
+            auto_start_daemon=False,
+        )
+        if (
+            getattr(res, "ok", False)
+            and getattr(res, "backend", None) == "ipc_daemon"
+            and isinstance(getattr(res, "response", None), dict)
+        ):
+            return res.response
+    except Exception as exc:
+        _warn_degraded("hooks_s0_cutover", exc)
+    return None
+
+
 def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
     """Dispatch a parsed PostToolUse payload through native Blood fast-path and active post-hooks."""
     env = _get_envelope()
@@ -661,6 +730,11 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
                     native_handled_done = True
         except Exception as exc:
             _warn_degraded("native_cutover", exc)
+
+    if allow_native and not native_handled_done:
+        daemon_resp = _try_s0_daemon_fallback(payload, event)
+        if daemon_resp is not None:
+            return daemon_resp
 
     # 1. post_tool_use (preserves Python-only reread telemetry, DONE audit & output spooling)
     if tool_lower in _POST_TOOL_USE_TOOLS:

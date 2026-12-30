@@ -147,13 +147,15 @@ def test_gemini_tts_multispeaker_and_single_speaker_payloads() -> None:
         voice_map={"Maya": "af_heart", "Leo": "am_michael"},
     )
     assert multi_payload["model"] == "gemini-3.8-flash-tts"
-    assert multi_payload["response_modalities"] == ["audio"]
+    assert multi_payload["response_format"] == {"type": "audio"}
+    assert "response_modalities" not in multi_payload
     speakers = multi_payload["generation_config"]["speech_config"]["speakers"]
     assert speakers == [
         {"speaker": "Maya", "voice": "Kore"},
         {"speaker": "Leo", "voice": "Puck"},
     ]
-    assert multi_payload["input"][0]["annotations"][0] == {
+    assert multi_payload["input"][0]["type"] == "user_input"
+    assert multi_payload["input"][0]["content"][0]["annotations"][0] == {
         "type": "speech_metadata",
         "speaker": "Maya",
         "style": "energetic",
@@ -163,6 +165,8 @@ def test_gemini_tts_multispeaker_and_single_speaker_payloads() -> None:
         [{"speaker": "Host", "text": "Quick three minute briefing."}],
         voice_map={"Host": "Kore"},
     )
+    assert solo_payload["response_format"] == {"type": "audio"}
+    assert solo_payload["input"][0]["type"] == "user_input"
     assert solo_payload["generation_config"]["speech_config"] == [{"voice": "Kore"}]
 
     wav_bytes = _make_tone_wav_bytes(0.25)

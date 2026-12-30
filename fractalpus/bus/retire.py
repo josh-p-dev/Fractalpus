@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
+from fractalpus.reopen_radar.auto_ingest import auto_ingest_closeout_memory
 from fractalpus.bus.retire_cells.attribution import (
     _attribute_and_record_causal_blame_on_retire,
     _classify_five_state_outcome,
@@ -248,6 +249,7 @@ __all__ = [
     "_has_nested_unconsumed_veto",
     "_has_utilization_veto",
     "_is_expired_reservation_error",
+    "auto_ingest_closeout_memory",
     "_is_root_retired",
     "_log_degraded_hook",
     "_merge_active_shift_cards_map",

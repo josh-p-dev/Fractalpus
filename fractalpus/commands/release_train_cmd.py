@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.autopilot.subsystems.release_train import (
@@ -14,6 +14,12 @@ from fractalpus.autopilot.subsystems.release_train import (
     save_release_train_config,
 )
 from fractalpus.commands import CommandSpec
+from fractalpus.release_train.runner import (
+    generate_changelog,
+    get_status,
+    plan_release,
+    run_release,
+)
 
 _UNIFIED_HELP = """\
 usage: fractalpus release-train <subcommand> [options]
@@ -21,10 +27,13 @@ usage: fractalpus release-train <subcommand> [options]
 Autonomic continuous micro-release train control plane.
 
 subcommands:
-  status   Show release-train config, unreleased commits, next version, and last receipt.
-  tick     Evaluate release triggers and optionally cut a micro-release.
-  enable   Enable continuous micro-releases in .ops/fractalpus.json.
-  disable  Disable continuous micro-releases in .ops/fractalpus.json.
+  status     Show release-train config, unreleased commits, next version, and last receipt.
+  plan       Plan the next micro-release and optionally run parity checks.
+  changelog  Generate structured or Markdown changelog for unreleased commits.
+  run        Evaluate and optionally execute a micro-release (dry-run by default).
+  tick       Evaluate release triggers and optionally cut a micro-release.
+  enable     Enable continuous micro-releases in .ops/fractalpus.json.
+  disable    Disable continuous micro-releases in .ops/fractalpus.json.
 
 Run `fractalpus release-train <subcommand> --help` for subcommand options.
 """
@@ -79,9 +88,111 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 def _handle_status(argv: list[str]) -> int:
     parser = _ReleaseTrainParser(prog="fractalpus release-train status")
     _add_common_args(parser)
+    parser.add_argument(
+        "--branch",
+        default=None,
+        help="Optional branch override for release-train status.",
+    )
     args = parser.parse_args(argv)
-    payload = get_release_train_status(Path(args.repo_root))
+    if args.branch is not None:
+        payload = get_status(Path(args.repo_root), branch=args.branch)
+    else:
+        payload = get_release_train_status(Path(args.repo_root))
     _emit(payload, args.json)
+    return 0
+
+
+def _handle_plan(argv: list[str]) -> int:
+    parser = _ReleaseTrainParser(prog="fractalpus release-train plan")
+    _add_common_args(parser)
+    parser.add_argument(
+        "--branch",
+        default=None,
+        help="Optional branch override.",
+    )
+    parser.add_argument(
+        "--check-parity",
+        dest="check_parity",
+        action="store_true",
+        help="Run version parity check.",
+    )
+    args = parser.parse_args(argv)
+    payload = plan_release(
+        Path(args.repo_root),
+        branch=args.branch,
+        run_parity=args.check_parity,
+    )
+    _emit(payload, args.json)
+    return 0
+
+
+def _handle_changelog(argv: list[str]) -> int:
+    parser = _ReleaseTrainParser(prog="fractalpus release-train changelog")
+    _add_common_args(parser)
+    parser.add_argument(
+        "--branch",
+        default=None,
+        help="Optional branch override.",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Emit Markdown formatted changelog.",
+    )
+    args = parser.parse_args(argv)
+    payload = generate_changelog(Path(args.repo_root), branch=args.branch)
+    if args.json:
+        _emit(payload, True)
+    else:
+        print(payload["markdown"])
+    return 0
+
+
+def _handle_run(argv: list[str]) -> int:
+    parser = _ReleaseTrainParser(prog="fractalpus release-train run")
+    _add_common_args(parser)
+    parser.add_argument(
+        "--branch",
+        default=None,
+        help="Optional branch override.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="Dry-run mode (default; overrides --execute).",
+    )
+    parser.add_argument(
+        "--execute",
+        "--apply",
+        dest="execute",
+        action="store_true",
+        help="Execute the release (otherwise dry-run).",
+    )
+    parser.add_argument(
+        "--skip-parity",
+        dest="skip_parity",
+        action="store_true",
+        help="Skip version parity check.",
+    )
+    parser.add_argument(
+        "--push-tag",
+        dest="push_tag",
+        action="store_true",
+        help="Push created release tag.",
+    )
+    args = parser.parse_args(argv)
+    execute = bool(args.execute and not args.dry_run)
+    payload = run_release(
+        Path(args.repo_root),
+        branch=args.branch,
+        execute=execute,
+        run_parity=not args.skip_parity,
+        push_tag=args.push_tag,
+    )
+    _emit(payload, args.json)
+    if execute and (not payload.get("ready") or payload.get("tag_error")):
+        return 1
     return 0
 
 
@@ -156,6 +267,9 @@ def _handle_disable(argv: list[str]) -> int:
 
 _SUBCOMMAND_HANDLERS = {
     "status": _handle_status,
+    "plan": _handle_plan,
+    "changelog": _handle_changelog,
+    "run": _handle_run,
     "tick": _handle_tick,
     "enable": _handle_enable,
     "disable": _handle_disable,

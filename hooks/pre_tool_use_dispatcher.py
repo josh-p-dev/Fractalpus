@@ -437,6 +437,58 @@ def _get_native_cutover() -> Any:
     return _load_sibling_module("native_cutover")
 
 
+def _get_s0_cutover() -> Any | None:
+    """Lazy-load `fractalpus.hooks_s0_cutover` (pure-stdlib safe, fail-open)."""
+    cached = _MODULE_CACHE.get("hooks_s0_cutover")
+    if cached is not None:
+        return cached
+    try:
+        mod = importlib.import_module("fractalpus.hooks_s0_cutover")
+    except Exception:
+        return None
+    _MODULE_CACHE["hooks_s0_cutover"] = mod
+    return mod
+
+
+def _try_s0_daemon_fallback(
+    payload: dict[str, Any],
+    event: Any,
+) -> dict[str, Any] | None:
+    """Fast-path IPC daemon fallback when opted-in or `<ws>/.ops/hook_daemon.json` exists."""
+    if payload.get("_from_hook_daemon"):
+        return None
+    enabled = _is_truthy_env("FRACTALPUS_USE_HOOK_DAEMON")
+    if not enabled:
+        for raw in _extract_workspace_candidates(payload, event=event):
+            try:
+                if (Path(raw) / ".ops" / "hook_daemon.json").is_file():
+                    enabled = True
+                    break
+            except OSError:
+                continue
+    if not enabled:
+        return None
+    cutover = _get_s0_cutover()
+    if cutover is None:
+        return None
+    try:
+        res = cutover.dispatch_pre_tool_use(
+            dict(payload, _from_hook_daemon=True),
+            allow_native=False,
+            allow_daemon=True,
+            auto_start_daemon=False,
+        )
+        if (
+            getattr(res, "ok", False)
+            and getattr(res, "backend", None) == "ipc_daemon"
+            and isinstance(getattr(res, "response", None), dict)
+        ):
+            return res.response
+    except Exception as exc:
+        _log_stderr("hooks_s0_cutover daemon fallback degraded", f"{type(exc).__name__}: {exc}")
+    return None
+
+
 def resolve_verified_native_hook_binary(
     payload: dict[str, Any] | None = None,
     event: Any | None = None,
@@ -1324,6 +1376,7 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
         return {}
 
     event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
+    tool_lower = str(event.tool_name or "").strip().lower()
     safety_deny = _run_universal_safety_guard(payload, event)
     # Native hooks can acknowledge inbox messages themselves. Only sessionless
     # calls can safely collect a native verdict after a Python denial; however,
@@ -1346,6 +1399,25 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 plan_deny = _run_plan_contract_gate(payload, event)
                 if plan_deny is not None:
                     return _sanitize_pre_tool_use_response(plan_deny, event.harness)
+                # Never allow native handoff to short-circuit around schedule_guard / fractal_topology_guard.
+                if tool_lower == "schedule":
+                    try:
+                        topo_mod = _load_sibling_module("fractal_topology_guard")
+                        topo_res = topo_mod.handle_payload(payload)
+                        if _is_deny_response(topo_res):
+                            return _sanitize_pre_tool_use_response(topo_res, event.harness)
+                    except Exception as exc:
+                        detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
+                        _log_stderr("schedule_guard failed (fail-closed)", detail)
+                        return _sanitize_pre_tool_use_response(
+                            env.format_hook_response(
+                                decision="deny",
+                                reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: schedule_guard error ({detail}).",
+                                harness=event.harness,
+                                event_type=env.EventType.PRE_TOOL_USE,
+                            ),
+                            event.harness,
+                        )
                 auto_res = _run_post_native_autonomic_guards(payload, event, include_smartscript=True)
                 if _is_deny_response(auto_res):
                     return _sanitize_pre_tool_use_response(auto_res, event.harness)
@@ -1362,10 +1434,12 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                     if urgent_inbox_ctx:
                         _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
                 return _sanitize_pre_tool_use_response(native_resp, event.harness)
+            if safety_deny is None:
+                daemon_resp = _try_s0_daemon_fallback(payload, event)
+                if daemon_resp is not None:
+                    return _sanitize_pre_tool_use_response(daemon_resp, event.harness)
         else:
             resolve_verified_native_hook_binary(payload, event=event)
-
-    tool_lower = str(event.tool_name or "").strip().lower()
 
     additional_contexts: list[str] = []
     system_messages: list[str] = []

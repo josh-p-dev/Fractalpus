@@ -298,4 +298,25 @@ def _emit_retire_ss31_reopen_witness_hooks(
         except OSError as exc:
             _log_degraded_hook("blind_witness", exc, ops_dir=target_ops)
 
+    # 4. Auto-populate reopen-radar, .ops/graveyard.jsonl & .ops/epistemic_memory (#4546)
+    try:
+        from fractalpus.reopen_radar.auto_ingest import auto_ingest_closeout_memory
+
+        done_data = evidence.get("done_sentinel_data") if isinstance(evidence.get("done_sentinel_data"), Mapping) else None
+        ingest_res = auto_ingest_closeout_memory(
+            repo_root=repo_root,
+            ops_dir=target_ops,
+            cid=cid,
+            card=card,
+            ctx=ctx,
+            evidence=evidence,
+            done_data=done_data,
+            five_state=five_state,
+            task_family=task_family,
+        )
+        summary["auto_memory_ingest"] = ingest_res
+        summary["reopen_radar_registered"] += int(ingest_res.get("reopen_radar_registered") or 0)
+    except Exception as exc:
+        _log_degraded_hook("auto_memory_ingest", exc, ops_dir=target_ops)
+
     return summary

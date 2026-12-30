@@ -242,7 +242,7 @@ class FractalpusOrg:
         warnings: list[str] = []
 
         try:
-            mod = load_plugin_script("migrations")
+            from . import migrations as mod
         except ImportError as exc:
             return MigrationReport(
                 repo_root=str(self.repo_root),

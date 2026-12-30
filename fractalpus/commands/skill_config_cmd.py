@@ -61,11 +61,74 @@ def _cmd_get(args: argparse.Namespace) -> int:
     return 0
 
 
+def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge ``overlay`` into a shallow copy of ``base``."""
+    merged = dict(base)
+    for k, v in overlay.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dicts(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _parse_set_assignment(raw: str) -> tuple[list[str], Any]:
+    """Parse ``key=value`` (supporting dotted paths like ``a.b.c=true``)."""
+    if "=" not in raw:
+        raise ValueError(f"invalid --set {raw!r}: expected KEY=VALUE")
+    raw_key, raw_val = raw.split("=", 1)
+    key = raw_key.strip()
+    if not key:
+        raise ValueError(f"invalid --set {raw!r}: key cannot be empty")
+    segments = [seg.strip() for seg in key.split(".")]
+    if any(not seg for seg in segments):
+        raise ValueError(f"invalid --set {raw!r}: empty path segment in {key!r}")
+    return segments, _coerce_cli_value(raw_val)
+
+
+def _set_nested_path(target: dict[str, Any], segments: list[str], value: Any) -> None:
+    """Set a value at a dotted path inside ``target``, creating intermediate dicts."""
+    cur = target
+    for seg in segments[:-1]:
+        existing = cur.get(seg)
+        if not isinstance(existing, dict):
+            existing = {}
+            cur[seg] = existing
+        cur = existing
+    cur[segments[-1]] = value
+
+
 def _cmd_set(args: argparse.Namespace) -> int:
-    from fractalpus.skill_prefs.store import SecretValueError, save_skill_config
+    from fractalpus.skill_prefs.store import (
+        SecretValueError,
+        load_prefs_file,
+        resolve_global_prefs_path,
+        resolve_repo_prefs_path,
+        save_skill_config,
+    )
 
     repo_root = _resolve_repo_root(args.repo_root)
     patch: dict[str, Any] = {}
+    has_nested_update = False
+
+    json_file = getattr(args, "json_file", None)
+    if json_file:
+        try:
+            if json_file == "-":
+                raw_file_text = sys.stdin.read()
+            else:
+                raw_file_text = Path(json_file).read_text(encoding="utf-8-sig")
+            parsed_file = json.loads(raw_file_text)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"error: invalid --json-file {json_file!r}: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(parsed_file, dict):
+            print("error: --json-file must contain a JSON object", file=sys.stderr)
+            return 2
+        if any(isinstance(v, dict) for v in parsed_file.values()):
+            has_nested_update = True
+        patch = _deep_merge_dicts(patch, parsed_file)
+
     if args.json_patch:
         try:
             parsed = json.loads(args.json_patch)
@@ -75,16 +138,60 @@ def _cmd_set(args: argparse.Namespace) -> int:
         if not isinstance(parsed, dict):
             print("error: --json-patch must be a JSON object", file=sys.stderr)
             return 2
-        patch.update(parsed)
+        if any(isinstance(v, dict) for v in parsed.values()):
+            has_nested_update = True
+        patch = _deep_merge_dicts(patch, parsed)
+
     if args.key is not None:
         if args.value is None:
             print("error: --value is required when --key is provided", file=sys.stderr)
             return 2
-        patch[args.key] = _coerce_cli_value(args.value)
+        if "." in args.key:
+            segments = [seg.strip() for seg in args.key.split(".")]
+            if any(not seg for seg in segments):
+                print(f"error: invalid --key {args.key!r}: empty path segment", file=sys.stderr)
+                return 2
+            _set_nested_path(patch, segments, _coerce_cli_value(args.value))
+            has_nested_update = True
+        else:
+            patch[args.key] = _coerce_cli_value(args.value)
+
+    set_items = list(getattr(args, "set_items", None) or [])
+    for item in set_items:
+        try:
+            segments, coerced = _parse_set_assignment(item)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if len(segments) > 1:
+            has_nested_update = True
+        _set_nested_path(patch, segments, coerced)
 
     if not patch and not args.mark_onboarded:
-        print("error: provide --key/--value, --json-patch, or --mark-onboarded", file=sys.stderr)
+        print(
+            "error: provide --set KEY=VALUE, --json-file, --key/--value, --json-patch, or --mark-onboarded",
+            file=sys.stderr,
+        )
         return 2
+
+    if has_nested_update:
+        # Preserve sibling keys inside existing nested dicts (save_skill_config uses shallow dict.update).
+        target_path = (
+            resolve_repo_prefs_path(repo_root)
+            if args.scope == "repo"
+            else resolve_global_prefs_path()
+        )
+        existing_doc = load_prefs_file(target_path)
+        existing_entry = existing_doc.get("skills", {}).get(args.skill.strip().lower(), {})
+        existing_cfg = existing_entry.get("config", {}) if isinstance(existing_entry, dict) else {}
+        if isinstance(existing_cfg, dict):
+            seeded: dict[str, Any] = {}
+            for top_key, val in patch.items():
+                if isinstance(val, dict) and isinstance(existing_cfg.get(top_key), dict):
+                    seeded[top_key] = _deep_merge_dicts(existing_cfg[top_key], val)
+                else:
+                    seeded[top_key] = val
+            patch = seeded
 
     try:
         result = save_skill_config(
@@ -201,6 +308,21 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_set.add_argument("--scope", choices=("repo", "global"), default="repo", help="Persistence scope")
     p_set.add_argument("--key", default=None, help="Single config key to set")
     p_set.add_argument("--value", default=None, help="Value for --key")
+    p_set.add_argument(
+        "--set",
+        dest="set_items",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Set a config key=value (supports dotted paths like a.b=val, repeatable, PowerShell-safe)",
+    )
+    p_set.add_argument(
+        "--json-file",
+        dest="json_file",
+        default=None,
+        metavar="PATH",
+        help="Path to a JSON file containing a config patch object (or '-' for stdin)",
+    )
     p_set.add_argument("--json-patch", default=None, help="JSON object of config keys to merge")
     p_set.add_argument("--mark-onboarded", action="store_true", help="Mark skill as onboarded")
     p_set.add_argument("--repo-root", default=None, help="Repository root path")

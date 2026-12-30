@@ -235,7 +235,9 @@ _CLI_PASSIVE_ENTRYPOINTS = frozenset(
     {
         "fractalpus/cli.py",
         "fractalpus/commands/__init__.py",
+        "fractalpus/org_bus.py",
         "scripts/fractalpus_cli.py",
+        "scripts/routing_bandit.py",
     }
 )
 _AUTONOMIC_ORGAN_PREFIXES: tuple[str, ...] = (
@@ -558,13 +560,16 @@ def _extract_dynamic_hook_edges(
     known_modules: set[str],
     rel_paths: dict[str, str],
 ) -> set[str]:
-    """Extract dynamic sibling/guard-cell loading edges inside ``hooks/``."""
+    """Extract dynamic sibling/guard-cell loading edges in ``hooks/`` and ``pkgutil`` packages."""
     norm_rel = _norm_path(rel_path)
-    if not norm_rel.startswith("hooks/"):
+    is_hooks = norm_rel.startswith("hooks/")
+    is_pkg_init = norm_rel.endswith("/__init__.py")
+    if not is_hooks and not is_pkg_init:
         return set()
 
     edges: set[str] = set()
     has_iter_modules = False
+    has_import_module = False
     has_py_glob = False
 
     for node in _iter_runtime_nodes(tree):
@@ -576,21 +581,21 @@ def _extract_dynamic_hook_edges(
             if isinstance(func, ast.Name)
             else (func.attr if isinstance(func, ast.Attribute) else None)
         )
-        if fname == "_load_sibling_module" and node.args:
+        if is_hooks and fname == "_load_sibling_module" and node.args:
             first = node.args[0]
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
                 target_name = first.value.strip()
                 cand = f"{package}.{target_name}" if package else target_name
                 if cand in known_modules:
                     edges.add(cand)
-        elif fname == "_load_guard_cell" and node.args:
+        elif is_hooks and fname == "_load_guard_cell" and node.args:
             first = node.args[0]
             if isinstance(first, ast.Constant) and isinstance(first.value, str):
                 target_name = first.value.strip()
                 cand = f"hooks.guards.{target_name}"
                 if cand in known_modules:
                     edges.add(cand)
-        elif norm_rel.endswith("/__init__.py"):
+        elif is_pkg_init:
             if (
                 isinstance(func, ast.Attribute)
                 and func.attr == "iter_modules"
@@ -600,6 +605,14 @@ def _extract_dynamic_hook_edges(
                 has_iter_modules = True
             elif (
                 isinstance(func, ast.Attribute)
+                and func.attr == "import_module"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "importlib"
+            ) or (isinstance(func, ast.Name) and func.id == "import_module"):
+                has_import_module = True
+            elif (
+                is_hooks
+                and isinstance(func, ast.Attribute)
                 and func.attr == "glob"
                 and node.args
                 and isinstance(node.args[0], ast.Constant)
@@ -607,7 +620,10 @@ def _extract_dynamic_hook_edges(
             ):
                 has_py_glob = True
 
-    if norm_rel.endswith("/__init__.py") and (has_iter_modules or has_py_glob):
+    should_link_siblings = (is_hooks and is_pkg_init and (has_iter_modules or has_py_glob)) or (
+        is_pkg_init and has_iter_modules and has_import_module
+    )
+    if should_link_siblings:
         mod_id = _path_to_module_id(norm_rel)
         prefix = mod_id + "."
         excluded = _extract_excluded_module_names(tree)
@@ -622,6 +638,242 @@ def _extract_dynamic_hook_edges(
             edges.add(sib_id)
 
     return edges
+
+
+def _extract_all_literal_names(tree: ast.Module) -> set[str]:
+    """Extract literal string names declared in module-level ``__all__``."""
+    names: set[str] = set()
+
+    def _collect_seq(expr: ast.expr | None) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            for elt in expr.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    names.add(elt.value)
+        elif (
+            isinstance(expr, ast.BinOp)
+            and isinstance(expr.op, ast.Add)
+        ):
+            _collect_seq(expr.left)
+            _collect_seq(expr.right)
+
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+        ):
+            _collect_seq(node.value)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__all__"
+        ):
+            _collect_seq(node.value)
+        elif (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__all__"
+            and isinstance(node.op, ast.Add)
+        ):
+            _collect_seq(node.value)
+        elif (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and isinstance(node.value.func.value, ast.Name)
+            and node.value.func.value.id == "__all__"
+            and node.value.func.attr == "extend"
+            and node.value.args
+        ):
+            _collect_seq(node.value.args[0])
+    return names
+
+
+def _iter_module_level_runtime_stmts(stmts: list[ast.stmt]) -> Iterable[ast.stmt]:
+    """Yield runtime module-level statements, skipping ``TYPE_CHECKING`` and defs."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.If) and _is_type_checking_if(stmt):
+            yield from _iter_module_level_runtime_stmts(stmt.orelse)
+            continue
+        yield stmt
+        if isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.Try)):
+            for branch_name in ("body", "orelse", "finalbody"):
+                branch = getattr(stmt, branch_name, None)
+                if branch:
+                    yield from _iter_module_level_runtime_stmts(branch)
+            for h in getattr(stmt, "handlers", ()):
+                yield from _iter_module_level_runtime_stmts(h.body)
+
+
+def _extract_facade_getters(
+    tree: ast.Module,
+    *,
+    mod_id: str,
+    package: str,
+    known_modules: set[str],
+) -> dict[str, str]:
+    """Return ``{f'{mod_id}.{fn_name}': target_mod}`` for simple module-returning getters.
+
+    Matches top-level zero-arg functions whose body (ignoring docstring) imports a
+    known module and immediately returns that imported local name — e.g.::
+
+        def launch_facade():
+            import fractalpus.bus.launch as _launch
+            return _launch
+    """
+    getters: dict[str, str] = {}
+    for stmt in tree.body:
+        if not isinstance(stmt, ast.FunctionDef):
+            continue
+        if stmt.args.args or stmt.args.posonlyargs or stmt.args.kwonlyargs:
+            continue
+        body = list(stmt.body)
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            body = body[1:]
+        if len(body) != 2:
+            continue
+        imp_stmt, ret_stmt = body
+        if not (isinstance(ret_stmt, ast.Return) and isinstance(ret_stmt.value, ast.Name)):
+            continue
+        ret_name = ret_stmt.value.id
+        target_mod: str | None = None
+        if isinstance(imp_stmt, ast.Import) and len(imp_stmt.names) == 1:
+            alias = imp_stmt.names[0]
+            local = alias.asname or alias.name.split(".", 1)[0]
+            if local == ret_name:
+                target_mod = _resolve_target_module(alias.name, known_modules)
+        elif isinstance(imp_stmt, ast.ImportFrom) and len(imp_stmt.names) == 1:
+            alias = imp_stmt.names[0]
+            local = alias.asname or alias.name
+            if local == ret_name:
+                base = (
+                    _resolve_relative_import(package, imp_stmt.level, imp_stmt.module)
+                    if imp_stmt.level > 0
+                    else imp_stmt.module
+                )
+                if base:
+                    sub = f"{base}.{alias.name}"
+                    target_mod = sub if sub in known_modules else _resolve_target_module(base, known_modules)
+        if target_mod:
+            getters[f"{mod_id}.{stmt.name}"] = target_mod
+    return getters
+
+
+def _extract_facade_getter_call_attrs(
+    tree: ast.Module,
+    *,
+    package: str,
+    known_modules: set[str],
+) -> dict[str, set[str]]:
+    """Return ``{getter_fqn: set_of_attrs_accessed_on_result}`` for ``v = getter(); v.attr``."""
+    imported_getters: dict[str, str] = {}
+    for stmt in _iter_module_level_runtime_stmts(tree.body):
+        if isinstance(stmt, ast.ImportFrom):
+            base = (
+                _resolve_relative_import(package, stmt.level, stmt.module)
+                if stmt.level > 0
+                else stmt.module
+            )
+            if not base or base not in known_modules:
+                continue
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                imported_getters[local] = f"{base}.{alias.name}"
+
+    if not imported_getters:
+        return {}
+
+    attrs_by_getter: dict[str, set[str]] = defaultdict(set)
+
+    def _scan_scope(stmts: list[ast.stmt]) -> None:
+        bound_vars: dict[str, str] = {}
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _scan_scope(node.body)
+                continue
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Assign)
+                    and len(sub.targets) == 1
+                    and isinstance(sub.targets[0], ast.Name)
+                    and isinstance(sub.value, ast.Call)
+                    and isinstance(sub.value.func, ast.Name)
+                    and not sub.value.args
+                    and not sub.value.keywords
+                    and sub.value.func.id in imported_getters
+                ):
+                    bound_vars[sub.targets[0].id] = imported_getters[sub.value.func.id]
+        if not bound_vars:
+            return
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Attribute)
+                    and isinstance(sub.value, ast.Name)
+                    and sub.value.id in bound_vars
+                ):
+                    attrs_by_getter[bound_vars[sub.value.id]].add(sub.attr)
+
+    _scan_scope(tree.body)
+    return {k: set(v) for k, v in attrs_by_getter.items()}
+
+
+def _extract_reexport_map(
+    tree: ast.Module,
+    *,
+    package: str,
+    known_modules: set[str],
+) -> dict[str, set[str]]:
+    """Return ``{target_mod: set_of_reexported_local_names}`` for explicit re-exports.
+
+    A binding is considered re-exported if and only if:
+      - it is listed in the module's literal ``__all__``, OR
+      - it uses a PEP 484 redundant re-export alias (``from target import sym as sym``
+        or ``import target as target``).
+    """
+    all_names = _extract_all_literal_names(tree)
+    reexports: dict[str, set[str]] = defaultdict(set)
+
+    for stmt in _iter_module_level_runtime_stmts(tree.body):
+        if isinstance(stmt, ast.ImportFrom):
+            base = (
+                _resolve_relative_import(package, stmt.level, stmt.module)
+                if stmt.level > 0
+                else stmt.module
+            )
+            if not base:
+                continue
+            resolved_base = _resolve_target_module(base, known_modules)
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                sub = f"{base}.{alias.name}"
+                local = alias.asname or alias.name
+                target_mod = sub if sub in known_modules else resolved_base
+                if not target_mod:
+                    continue
+                is_redundant_alias = alias.asname is not None and alias.asname == alias.name
+                if is_redundant_alias or local in all_names:
+                    reexports[target_mod].add(local)
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.asname is not None and alias.asname == alias.name:
+                    resolved = _resolve_target_module(alias.name, known_modules)
+                    if resolved:
+                        reexports[resolved].add(alias.asname)
+
+    return {k: set(v) for k, v in reexports.items()}
 
 
 def _extract_runtime_import_bindings(
@@ -783,13 +1035,14 @@ def _scope_has_real_consumption(
     binding_list: list[tuple[str, str | None]],
     *,
     in_silent_try: bool = False,
+    outer_loaded_names: frozenset[str] = frozenset(),
 ) -> bool:
     """Return True if any statement in ``stmts`` genuinely consumes an imported binding."""
     # Lazy scope-level loaded-name occurrence counter (O(N) instead of O(N^2) per Assign).
     name_stmt_count: Counter[str] | None = None
     stmt_loaded_cache: dict[int, set[str]] | None = None
 
-    def _loaded_elsewhere_intersects(assigned_names: set[str], skip_idx: int) -> bool:
+    def _ensure_loaded_cache() -> tuple[Counter[str], dict[int, set[str]]]:
         nonlocal name_stmt_count, stmt_loaded_cache
         if name_stmt_count is None or stmt_loaded_cache is None:
             name_stmt_count = Counter()
@@ -798,29 +1051,66 @@ def _scope_has_real_consumption(
                 loaded = _collect_loaded_names_single(s)
                 stmt_loaded_cache[i] = loaded
                 name_stmt_count.update(loaded)
-        skip_loaded = stmt_loaded_cache.get(skip_idx, set())
+        return name_stmt_count, stmt_loaded_cache
+
+    def _loaded_elsewhere_intersects(assigned_names: set[str], skip_idx: int) -> bool:
+        counts, cache = _ensure_loaded_cache()
+        skip_loaded = cache.get(skip_idx, set())
         return any(
-            name_stmt_count[n] > (1 if n in skip_loaded else 0)
+            counts[n] > (1 if n in skip_loaded else 0)
             for n in assigned_names
         )
+
+    def _outer_names_for_child(skip_idx: int) -> frozenset[str]:
+        counts, cache = _ensure_loaded_cache()
+        skip_loaded = cache.get(skip_idx, set())
+        elsewhere = {n for n, c in counts.items() if c > (1 if n in skip_loaded else 0)}
+        return outer_loaded_names | elsewhere
 
     for idx, stmt in enumerate(stmts):
         if isinstance(stmt, (ast.Import, ast.ImportFrom)) or _is_all_assignment(stmt):
             continue
         if isinstance(stmt, ast.If) and _is_type_checking_if(stmt):
-            if _scope_has_real_consumption(stmt.orelse, binding_list, in_silent_try=in_silent_try):
+            child_outer = _outer_names_for_child(idx)
+            if _scope_has_real_consumption(
+                stmt.orelse,
+                binding_list,
+                in_silent_try=in_silent_try,
+                outer_loaded_names=child_outer,
+            ):
                 return True
             continue
         if isinstance(stmt, ast.Try):
             silent = bool(stmt.handlers) and all(_is_silent_except_handler(h) for h in stmt.handlers)
-            if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=in_silent_try or silent):
+            child_outer = _outer_names_for_child(idx)
+            if _scope_has_real_consumption(
+                stmt.body,
+                binding_list,
+                in_silent_try=in_silent_try or silent,
+                outer_loaded_names=child_outer,
+            ):
                 return True
-            if _scope_has_real_consumption(stmt.orelse, binding_list, in_silent_try=in_silent_try):
+            if _scope_has_real_consumption(
+                stmt.orelse,
+                binding_list,
+                in_silent_try=in_silent_try,
+                outer_loaded_names=child_outer,
+            ):
                 return True
-            if _scope_has_real_consumption(stmt.finalbody, binding_list, in_silent_try=in_silent_try):
+            if _scope_has_real_consumption(
+                stmt.finalbody,
+                binding_list,
+                in_silent_try=in_silent_try,
+                outer_loaded_names=child_outer,
+            ):
                 return True
             for h in stmt.handlers:
-                if _scope_has_real_consumption(h.body, binding_list, in_silent_try=in_silent_try):
+                if _scope_has_real_consumption(
+                    h.body,
+                    binding_list,
+                    in_silent_try=in_silent_try,
+                    outer_loaded_names=child_outer,
+                ):
                     return True
             continue
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -852,10 +1142,21 @@ def _scope_has_real_consumption(
                 ln, ac = _collect_binding_refs(h)
                 if _refs_match_binding(ln, ac, binding_list):
                     return True
-            if _scope_has_real_consumption(stmt.body, binding_list, in_silent_try=in_silent_try):
+            child_outer = _outer_names_for_child(idx)
+            if _scope_has_real_consumption(
+                stmt.body,
+                binding_list,
+                in_silent_try=in_silent_try,
+                outer_loaded_names=child_outer,
+            ):
                 return True
             orelse = getattr(stmt, "orelse", [])
-            if orelse and _scope_has_real_consumption(orelse, binding_list, in_silent_try=in_silent_try):
+            if orelse and _scope_has_real_consumption(
+                orelse,
+                binding_list,
+                in_silent_try=in_silent_try,
+                outer_loaded_names=child_outer,
+            ):
                 return True
             continue
 
@@ -885,6 +1186,8 @@ def _scope_has_real_consumption(
             if not assigned_names:
                 continue
             if _loaded_elsewhere_intersects(assigned_names, idx):
+                return True
+            if not in_silent_try and (assigned_names & outer_loaded_names):
                 return True
             # Module-level constant/spec exports used by callers (e.g. COMMAND_SPEC = ...)
             if any(n.isupper() for n in assigned_names):
@@ -1003,6 +1306,127 @@ def _consumer_uses_target(
     if any(name == "__dynamic__" for name, _ in binding_list):
         return _dynamic_import_consumed(tree, target_mod)
     return False
+
+
+def _extract_import_alias_map(
+    tree: ast.Module,
+    *,
+    package: str,
+    known_modules: set[str],
+) -> dict[tuple[str, str], str]:
+    """Map ``(resolved_target_mod, local_name) -> original_exported_name`` for ``from ... import a as b``."""
+    alias_map: dict[tuple[str, str], str] = {}
+    for node in _iter_runtime_nodes(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        base = (
+            _resolve_relative_import(package, node.level, node.module)
+            if node.level > 0
+            else node.module
+        )
+        if not base:
+            continue
+        resolved_base = _resolve_target_module(base, known_modules)
+        if not resolved_base:
+            continue
+        for alias in node.names:
+            if alias.name == "*" or not alias.asname or alias.asname == alias.name:
+                continue
+            sub = f"{base}.{alias.name}"
+            if sub in known_modules:
+                continue
+            alias_map[(resolved_base, alias.asname)] = alias.name
+    return alias_map
+
+
+def _consumed_symbols_for_target(
+    tree: ast.Module,
+    target_mod: str,
+    bindings_by_target: dict[str, list[tuple[str, str | None]]],
+    all_loaded: set[str],
+    all_attr_chains: set[str],
+    *,
+    required_symbols: set[str] | None = None,
+    import_alias_map: dict[tuple[str, str], str] | None = None,
+) -> set[str]:
+    """Return the subset of symbols from ``target_mod`` genuinely consumed by ``tree``.
+
+    Supports both direct symbol imports (``from facade import sym`` and
+    ``from facade import orig as alias``) and module-attribute accesses
+    (``from pkg import facade; facade.sym()`` or ``import facade as f; f.sym()``).
+    """
+    binding_list = bindings_by_target.get(target_mod)
+    if not binding_list:
+        return set()
+    consumed: set[str] = set()
+    target_leaf = target_mod.rsplit(".", 1)[-1]
+    attr_prefix_map: dict[str, list[str]] = defaultdict(list)
+    for chain in all_attr_chains:
+        parts = chain.split(".")
+        if len(parts) >= 2:
+            parent_chain = ".".join(parts[:-1])
+            attr_prefix_map[parent_chain].append(parts[-1])
+
+    for local_name, attr_tail in binding_list:
+        if local_name in {"*", "__dynamic__"}:
+            if local_name == "__dynamic__":
+                if _dynamic_import_consumed(tree, target_mod):
+                    consumed.add(local_name)
+            elif _scope_has_real_consumption(tree.body, [(local_name, attr_tail)]):
+                consumed.add(local_name)
+            continue
+        if local_name not in all_loaded:
+            continue
+        # Direct symbol import (e.g. `from facade import orig as alias`): resolve exported name.
+        exported_name = (
+            import_alias_map.get((target_mod, local_name), local_name)
+            if import_alias_map is not None
+            else local_name
+        )
+        if required_symbols is None or exported_name in required_symbols:
+            if _scope_has_real_consumption(tree.body, [(local_name, attr_tail)]):
+                consumed.add(exported_name)
+        # Module/facade binding (e.g. `from pkg import facade; facade.sym()`): check attrs.
+        base_chain = f"{local_name}.{attr_tail}" if attr_tail else local_name
+        attrs = attr_prefix_map.get(base_chain)
+        if attrs and (attr_tail is not None or local_name == target_leaf or local_name in all_loaded):
+            for attr in set(attrs):
+                if required_symbols is not None and attr not in required_symbols:
+                    continue
+                if attr in consumed:
+                    continue
+                full_tail = f"{attr_tail}.{attr}" if attr_tail else attr
+                if _scope_has_real_consumption(tree.body, [(local_name, full_tail)]):
+                    consumed.add(attr)
+    return consumed
+
+
+def _extract_consumed_symbols_map(
+    tree: ast.Module,
+    bindings_by_target: dict[str, list[tuple[str, str | None]]],
+    mod_id: str,
+    *,
+    import_alias_map: dict[tuple[str, str], str] | None = None,
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Compute ``(consumed_targets, {target: set_of_consumed_symbols})`` in one ref pass."""
+    all_loaded, all_attr_chains = _collect_binding_refs(tree)
+    consumed_targets: set[str] = set()
+    consumed_symbols: dict[str, set[str]] = {}
+    for tgt in bindings_by_target:
+        if tgt == mod_id:
+            continue
+        syms = _consumed_symbols_for_target(
+            tree,
+            tgt,
+            bindings_by_target,
+            all_loaded,
+            all_attr_chains,
+            import_alias_map=import_alias_map,
+        )
+        if syms:
+            consumed_targets.add(tgt)
+            consumed_symbols[tgt] = syms
+    return consumed_targets, consumed_symbols
 
 
 def _walk_scope_nodes(scope: ast.AST) -> Iterable[ast.AST]:
@@ -1340,14 +1764,18 @@ def _analyze_python_module_summary(
     bool,
     set[str],
     set[str],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, str],
+    dict[str, set[str]],
     list[dict[str, Any]],
     dict[str, str] | None,
 ]:
-    """Single-pass AST parse + edge/consumption/rule2+4 summary (pickle-safe, no AST returned)."""
+    """Single-pass AST parse + edge/consumption/reexport/rule2+4 summary (pickle-safe)."""
     try:
         tree = ast.parse(src, filename=rel)
     except SyntaxError as exc:
-        return mod_id, None, False, set(), set(), [], {"file": rel, "error": str(exc)}
+        return mod_id, None, False, set(), set(), {}, {}, {}, {}, [], {"file": rel, "error": str(exc)}
 
     pkg = _module_package(rel, mod_id)
     reg_parent: str | None = None
@@ -1372,17 +1800,35 @@ def _analyze_python_module_summary(
     )
     edges.discard(mod_id)
 
-    consumed_targets: set[str] = set()
-    for tgt in bindings:
-        if tgt != mod_id and _consumer_uses_target(tree, tgt, bindings):
-            consumed_targets.add(tgt)
+    import_aliases = _extract_import_alias_map(tree, package=pkg, known_modules=all_nodes)
+    consumed_targets, consumed_symbols = _extract_consumed_symbols_map(
+        tree,
+        bindings,
+        mod_id,
+        import_alias_map=import_aliases,
+    )
+    reexports = _extract_reexport_map(tree, package=pkg, known_modules=all_nodes)
+    facade_getters = _extract_facade_getters(tree, mod_id=mod_id, package=pkg, known_modules=all_nodes)
+    getter_call_attrs = _extract_facade_getter_call_attrs(tree, package=pkg, known_modules=all_nodes)
 
     rule24_findings: list[dict[str, Any]] = []
     if compute_rule24:
         rule24_findings.extend(scan_sys_modules_dead_wiring(src, rel, tree=tree))
         rule24_findings.extend(scan_ledger_provenance(src, rel, tree=tree))
 
-    return mod_id, reg_parent, has_discover_cells, edges, consumed_targets, rule24_findings, None
+    return (
+        mod_id,
+        reg_parent,
+        has_discover_cells,
+        edges,
+        consumed_targets,
+        consumed_symbols,
+        reexports,
+        facade_getters,
+        getter_call_attrs,
+        rule24_findings,
+        None,
+    )
 
 
 def _analyze_chunk_worker(
@@ -1394,6 +1840,10 @@ def _analyze_chunk_worker(
         bool,
         set[str],
         set[str],
+        dict[str, set[str]],
+        dict[str, set[str]],
+        dict[str, str],
+        dict[str, set[str]],
         list[dict[str, Any]],
         dict[str, str] | None,
     ]
@@ -1459,6 +1909,10 @@ def _build_python_graph(
     reverse_consumers: dict[str, set[str]] = defaultdict(set)
     bindings_by_consumer: dict[str, dict[str, list[tuple[str, str | None]]]] = {}
     consumed_by_consumer: dict[str, set[str]] = {}
+    consumed_symbols_by_consumer: dict[str, dict[str, set[str]]] = {}
+    reexports_by_consumer: dict[str, dict[str, set[str]]] = {}
+    facade_getters: dict[str, str] = {}
+    getter_call_attrs_by_consumer: dict[str, dict[str, set[str]]] = {}
     registered_cells: set[str] = set()
     rule24_findings: list[dict[str, Any]] = []
 
@@ -1511,6 +1965,17 @@ def _build_python_graph(
             for tgt in edges:
                 reverse_consumers[tgt].add(mod_id)
         bindings_by_consumer[mod_id] = bindings
+        reexports_by_consumer[mod_id] = _extract_reexport_map(
+            tree, package=pkg, known_modules=all_nodes
+        )
+        facade_getters.update(
+            _extract_facade_getters(tree, mod_id=mod_id, package=pkg, known_modules=all_nodes)
+        )
+        g_attrs = _extract_facade_getter_call_attrs(
+            tree, package=pkg, known_modules=all_nodes
+        )
+        if g_attrs:
+            getter_call_attrs_by_consumer[mod_id] = g_attrs
 
     if target_organs_hint is not None:
         # Build sound regex reverse-import index in one pass (~0.5s), then run
@@ -1556,20 +2021,51 @@ def _build_python_graph(
                     if nxt in back_seen and nxt not in reachable_from_roots:
                         reachable_from_roots.add(nxt)
                         fwd_q.append(nxt)
-            # 3) Verify real downstream consumption along reachable consumers only.
-            cq: deque[str] = deque([org_id])
-            cseen: set[str] = {org_id}
+            # 3) Verify real downstream consumption along reachable consumers & re-export facades.
+            cq: deque[tuple[str, set[str] | None]] = deque([(org_id, None)])
+            seen_any: set[str] = {org_id}
+            seen_syms: dict[str, set[str]] = defaultdict(set)
             while cq:
-                t_n = cq.popleft()
+                t_n, req_syms = cq.popleft()
                 for cons in reverse_consumers.get(t_n, ()):
                     if cons not in reachable_from_roots:
                         continue
                     ct = trees.get(cons)
-                    if ct is not None and _consumer_uses_target(ct, t_n, bindings_by_consumer.get(cons, {})):
-                        return True
-                    if rel_paths.get(cons, "").endswith("/__init__.py") and cons not in cseen:
-                        cseen.add(cons)
-                        cq.append(cons)
+                    if ct is None:
+                        continue
+                    cons_bindings = bindings_by_consumer.get(cons, {})
+                    if req_syms is None:
+                        if _consumer_uses_target(ct, t_n, cons_bindings):
+                            return True
+                    else:
+                        ln, ac = _collect_binding_refs(ct)
+                        cons_aliases = _extract_import_alias_map(
+                            ct,
+                            package=_module_package(rel_paths.get(cons, ""), cons),
+                            known_modules=all_nodes,
+                        )
+                        if _consumed_symbols_for_target(
+                            ct,
+                            t_n,
+                            cons_bindings,
+                            ln,
+                            ac,
+                            required_symbols=req_syms,
+                            import_alias_map=cons_aliases,
+                        ):
+                            return True
+                    reexp = reexports_by_consumer.get(cons, {}).get(t_n)
+                    if rel_paths.get(cons, "").endswith("/__init__.py"):
+                        if cons not in seen_any:
+                            seen_any.add(cons)
+                            cq.append((cons, None))
+                    elif reexp:
+                        fwd_syms = set(reexp) if req_syms is None else (set(reexp) & req_syms)
+                        if fwd_syms:
+                            new_syms = fwd_syms - seen_syms[cons]
+                            if new_syms:
+                                seen_syms[cons].update(new_syms)
+                                cq.append((cons, new_syms))
             return False
 
         for org_id in sorted(target_organs_hint & all_nodes):
@@ -1693,6 +2189,10 @@ def _build_python_graph(
                 has_discover_cells,
                 edges,
                 consumed_targets,
+                consumed_symbols,
+                reexports,
+                mod_getters,
+                mod_getter_attrs,
                 r24,
                 perr,
             ) in results:
@@ -1710,6 +2210,12 @@ def _build_python_graph(
                     for tgt in edges:
                         reverse_consumers[tgt].add(mod_id)
                 consumed_by_consumer[mod_id] = consumed_targets
+                consumed_symbols_by_consumer[mod_id] = consumed_symbols
+                reexports_by_consumer[mod_id] = reexports
+                if mod_getters:
+                    facade_getters.update(mod_getters)
+                if mod_getter_attrs:
+                    getter_call_attrs_by_consumer[mod_id] = mod_getter_attrs
                 if r24:
                     rule24_findings.extend(r24)
         else:
@@ -1720,6 +2226,10 @@ def _build_python_graph(
                     has_discover_cells,
                     edges,
                     consumed_targets,
+                    consumed_symbols,
+                    reexports,
+                    mod_getters,
+                    mod_getter_attrs,
                     r24,
                     perr,
                 ) = _analyze_python_module_summary(
@@ -1744,8 +2254,27 @@ def _build_python_graph(
                     for tgt in edges:
                         reverse_consumers[tgt].add(mod_id)
                 consumed_by_consumer[mod_id] = consumed_targets
+                consumed_symbols_by_consumer[mod_id] = consumed_symbols
+                reexports_by_consumer[mod_id] = reexports
+                if mod_getters:
+                    facade_getters.update(mod_getters)
+                if mod_getter_attrs:
+                    getter_call_attrs_by_consumer[mod_id] = mod_getter_attrs
                 if r24:
                     rule24_findings.extend(r24)
+
+    # Link facade-getter attribute consumptions (e.g. `lf = launch_facade(); lf.sym(...)`)
+    # back to the returned facade module so multi-hop symbol tracing sees them cleanly.
+    if facade_getters and getter_call_attrs_by_consumer:
+        for caller_mod, attrs_map in getter_call_attrs_by_consumer.items():
+            for getter_fqn, attrs in attrs_map.items():
+                target_facade = facade_getters.get(getter_fqn)
+                if not target_facade or not attrs:
+                    continue
+                reverse_consumers[target_facade].add(caller_mod)
+                consumed_by_consumer.setdefault(caller_mod, set()).add(target_facade)
+                sym_map = consumed_symbols_by_consumer.setdefault(caller_mod, {})
+                sym_map.setdefault(target_facade, set()).update(attrs)
 
     # BFS reachability from live entrypoint roots
     reachable_from: dict[str, set[str]] = defaultdict(set)
@@ -1770,6 +2299,8 @@ def _build_python_graph(
         "reverse_consumers": reverse_consumers,
         "bindings_by_consumer": bindings_by_consumer,
         "consumed_by_consumer": consumed_by_consumer,
+        "consumed_symbols_by_consumer": consumed_symbols_by_consumer,
+        "reexports_by_consumer": reexports_by_consumer,
         "registered_cells": registered_cells,
         "trees": trees,
         "rel_paths": rel_paths,
@@ -1787,31 +2318,73 @@ def _has_real_downstream_consumption(mod_id: str, py_graph: dict[str, Any]) -> b
     reverse_consumers = py_graph["reverse_consumers"]
     bindings_by_consumer = py_graph["bindings_by_consumer"]
     consumed_by_consumer = py_graph.get("consumed_by_consumer", {})
+    consumed_symbols_by_consumer = py_graph.get("consumed_symbols_by_consumer", {})
+    reexports_by_consumer = py_graph.get("reexports_by_consumer", {})
     trees = py_graph["trees"]
     rel_paths = py_graph["rel_paths"]
 
-    # Walk direct consumers and trace through package __init__.py re-exports.
-    queue: deque[str] = deque([mod_id])
-    seen: set[str] = {mod_id}
+    # Walk direct consumers and trace multi-hop through explicit re-export facades
+    # (literal ``__all__`` or PEP 484 ``sym as sym`` aliases) and package ``__init__.py``.
+    queue: deque[tuple[str, set[str] | None]] = deque([(mod_id, None)])
+    seen_any: set[str] = {mod_id}
+    seen_syms: dict[str, set[str]] = defaultdict(set)
     while queue:
-        target = queue.popleft()
+        target, req_syms = queue.popleft()
         for consumer in reverse_consumers.get(target, ()):
             if consumer not in reachable:
                 continue
             precomputed = consumed_by_consumer.get(consumer)
             if precomputed is not None:
-                if target in precomputed:
-                    return True
+                if req_syms is None:
+                    if target in precomputed:
+                        return True
+                else:
+                    csyms = consumed_symbols_by_consumer.get(consumer, {}).get(target)
+                    if csyms and (
+                        "*" in csyms
+                        or "__dynamic__" in csyms
+                        or bool(csyms & req_syms)
+                    ):
+                        return True
             else:
                 tree = trees.get(consumer)
                 if tree is None:
                     continue
-                if _consumer_uses_target(tree, target, bindings_by_consumer.get(consumer, {})):
-                    return True
-            # Package __init__.py re-export bridge
-            if rel_paths.get(consumer, "").endswith("/__init__.py") and consumer not in seen:
-                seen.add(consumer)
-                queue.append(consumer)
+                cons_bindings = bindings_by_consumer.get(consumer, {})
+                if req_syms is None:
+                    if _consumer_uses_target(tree, target, cons_bindings):
+                        return True
+                else:
+                    ln, ac = _collect_binding_refs(tree)
+                    cons_aliases = _extract_import_alias_map(
+                        tree,
+                        package=_module_package(rel_paths.get(consumer, ""), consumer),
+                        known_modules=set(rel_paths.keys()),
+                    )
+                    if _consumed_symbols_for_target(
+                        tree,
+                        target,
+                        cons_bindings,
+                        ln,
+                        ac,
+                        required_symbols=req_syms,
+                        import_alias_map=cons_aliases,
+                    ):
+                        return True
+            # Multi-hop re-export facade bridge (strictly scoped to re-exported symbols).
+            # Package ``__init__.py`` preserves package-level re-export bridging.
+            reexp = reexports_by_consumer.get(consumer, {}).get(target)
+            if rel_paths.get(consumer, "").endswith("/__init__.py"):
+                if consumer not in seen_any:
+                    seen_any.add(consumer)
+                    queue.append((consumer, None))
+            elif reexp:
+                fwd_syms = set(reexp) if req_syms is None else (set(reexp) & req_syms)
+                if fwd_syms:
+                    new_syms = fwd_syms - seen_syms[consumer]
+                    if new_syms:
+                        seen_syms[consumer].update(new_syms)
+                        queue.append((consumer, new_syms))
     return False
 
 
@@ -2270,6 +2843,8 @@ def audit_organ_wiring(
             "reverse_consumers": defaultdict(set),
             "bindings_by_consumer": {},
             "consumed_by_consumer": {},
+            "consumed_symbols_by_consumer": {},
+            "reexports_by_consumer": {},
             "registered_cells": set(),
             "trees": {},
             "rel_paths": {},

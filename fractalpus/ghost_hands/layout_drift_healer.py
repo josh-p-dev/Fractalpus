@@ -291,6 +291,7 @@ class DriftReceipt:
     reason: str
     cost_usd: float = 0.0
     execution_kind: str = "local_zero_cost"
+    local_correlation_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -309,6 +310,7 @@ class DriftReceipt:
             "reason": self.reason,
             "cost_usd": float(self.cost_usd),
             "execution_kind": self.execution_kind,
+            "local_correlation_id": self.local_correlation_id,
         }
 
 
@@ -503,6 +505,7 @@ class LayoutDriftHealer:
         semantic_object_id: str,
         window_id: str,
         current_geometry: WindowGeometry,
+        now_ms: int | None = None,
     ) -> tuple[
         Any | None,
         tuple[int, int, int, int],
@@ -510,18 +513,42 @@ class LayoutDriftHealer:
         tuple[float, float, float, float] | None,
         str | None,
         int,
+        bool,
+        str | None,
     ]:
-        """Extract stored anchor geometry, box_px, rel_box, visual fingerprint, and version."""
+        """Extract stored anchor geometry, box_px, rel_box, fingerprint, version, and freshness."""
         anchor = None
+        anchor_fresh = False
+        stale_reason: str | None = None
         if self.memory_graph is not None:
             query = self.memory_graph.query_anchor(
                 semantic_object_id,
                 window_id=window_id,
+                now_ms=now_ms,
             )
             anchor = query.anchor
+            if anchor is not None:
+                query_fresh = bool(getattr(query, "fresh", False))
+                query_status = str(getattr(query, "status", "needs_reobserve"))
+                query_reason = str(getattr(query, "reason", "") or "")
+                anchor_occluded = bool(getattr(anchor, "occluded", False))
+                if (
+                    query_fresh
+                    and query_status != "needs_reobserve"
+                    and not anchor_occluded
+                ):
+                    anchor_fresh = True
+                elif anchor_occluded and (
+                    not query_reason or query_reason == "verified"
+                ):
+                    stale_reason = "anchor_occluded"
+                elif query_reason and query_reason != "verified":
+                    stale_reason = query_reason
+                else:
+                    stale_reason = "needs_reobserve"
 
         if anchor is None:
-            return (None, (0, 0, 1, 1), None, None, None, 0)
+            return (None, (0, 0, 1, 1), None, None, None, 0, False, "anchor_not_found")
 
         meta = anchor.metadata if isinstance(anchor.metadata, Mapping) else {}
         raw_geom = meta.get("window_geometry")
@@ -561,7 +588,16 @@ class LayoutDriftHealer:
             stored_fp = anchor.element_fingerprint
 
         drift_version = int(meta.get("drift_version", anchor.layout_version) or 0)
-        return (anchor, old_box, old_geom, rel_box, stored_fp, drift_version)
+        return (
+            anchor,
+            old_box,
+            old_geom,
+            rel_box,
+            stored_fp,
+            drift_version,
+            anchor_fresh,
+            stale_reason,
+        )
 
     def detect_pre_click_drift(
         self,
@@ -624,6 +660,7 @@ class LayoutDriftHealer:
         str | None,
         float,
         str,
+        str,
     ]:
         """Escalate to hosted ``jev-1.16.0`` Vision ``box`` endpoint with redaction."""
         raw_png = _to_png_bytes(screenshot_png)
@@ -664,17 +701,32 @@ class LayoutDriftHealer:
             caller_scope="fractalpus.ghost_hands.layout_drift_healer",
         )
 
+        def _clean_receipt(val: Any) -> str | None:
+            if val is None or isinstance(val, bool):
+                return None
+            cleaned = str(val).strip()
+            return cleaned if cleaned else None
+
+        receipt_keys = (
+            "provider_receipt_id",
+            "jev_receipt_id",
+            "receipt_id",
+            "call_id",
+            "request_id",
+        )
         if isinstance(decision, Mapping):
             status = str(decision.get("status", "ok"))
             raw_answer = decision.get("answer")
             input_tokens = decision.get("input_tokens")
             output_tokens = decision.get("output_tokens")
             reported_cost = decision.get("cost_usd")
-            receipt_id = (
-                decision.get("jev_receipt_id")
-                or decision.get("receipt_id")
-                or decision.get("call_id")
-                or decision.get("request_id")
+            receipt_id = next(
+                (
+                    cleaned
+                    for key in receipt_keys
+                    if (cleaned := _clean_receipt(decision.get(key))) is not None
+                ),
+                None,
             )
             error_msg = decision.get("error") or decision.get("http_error_summary")
         else:
@@ -683,11 +735,13 @@ class LayoutDriftHealer:
             input_tokens = getattr(decision, "input_tokens", None)
             output_tokens = getattr(decision, "output_tokens", None)
             reported_cost = getattr(decision, "cost_usd", None)
-            receipt_id = (
-                getattr(decision, "jev_receipt_id", None)
-                or getattr(decision, "receipt_id", None)
-                or getattr(decision, "call_id", None)
-                or getattr(decision, "request_id", None)
+            receipt_id = next(
+                (
+                    cleaned
+                    for key in receipt_keys
+                    if (cleaned := _clean_receipt(getattr(decision, key, None))) is not None
+                ),
+                None,
             )
             error_msg = (
                 getattr(decision, "http_error_summary", None)
@@ -704,29 +758,40 @@ class LayoutDriftHealer:
             )
             cost_usd = float(estimated) if estimated is not None else 0.0
 
+        # Separate local tracing hash ONLY — never used as a provider receipt ID.
+        corr_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "endpoint": self.endpoint,
+                    "model": self.model_id,
+                    "frame_sha256": frame_sha256,
+                    "answer": raw_answer,
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:20]
+        local_correlation_id = f"corr_{corr_digest}"
+
         if status != "ok":
             return (
                 None,
                 0.0,
-                str(receipt_id) if receipt_id else None,
+                receipt_id,
                 cost_usd,
                 f"hosted_jev_box_failed:status={status},error={error_msg}",
+                local_correlation_id,
             )
 
         if not receipt_id:
-            digest = hashlib.sha256(
-                json.dumps(
-                    {
-                        "endpoint": self.endpoint,
-                        "model": self.model_id,
-                        "frame_sha256": frame_sha256,
-                        "answer": raw_answer,
-                    },
-                    sort_keys=True,
-                    default=str,
-                ).encode("utf-8")
-            ).hexdigest()[:20]
-            receipt_id = f"jev_box_{digest}"
+            return (
+                None,
+                0.0,
+                None,
+                cost_usd,
+                "provider_receipt_missing",
+                local_correlation_id,
+            )
 
         box_px, confidence = _extract_box_and_confidence(
             raw_answer,
@@ -738,11 +803,19 @@ class LayoutDriftHealer:
             return (
                 None,
                 confidence,
-                str(receipt_id),
+                receipt_id,
                 cost_usd,
                 "hosted_jev_box_invalid_or_missing_coords",
+                local_correlation_id,
             )
-        return (box_px, confidence, str(receipt_id), cost_usd, "hosted_jev_box_regrounded")
+        return (
+            box_px,
+            confidence,
+            receipt_id,
+            cost_usd,
+            "hosted_jev_box_regrounded",
+            local_correlation_id,
+        )
 
     def heal(
         self,
@@ -770,12 +843,20 @@ class LayoutDriftHealer:
         if semantic_label:
             target_label = f"{target_label} ({semantic_label})"
 
-        anchor, old_box, old_geom, rel_box, stored_fp, prev_version = (
-            self._extract_anchor_state(
-                semantic_object_id=semantic_object_id,
-                window_id=window_id,
-                current_geometry=geom,
-            )
+        (
+            anchor,
+            old_box,
+            old_geom,
+            rel_box,
+            stored_fp,
+            prev_version,
+            anchor_fresh,
+            stale_reason,
+        ) = self._extract_anchor_state(
+            semantic_object_id=semantic_object_id,
+            window_id=window_id,
+            current_geometry=geom,
+            now_ms=ts,
         )
         next_version = prev_version + 1
 
@@ -823,9 +904,19 @@ class LayoutDriftHealer:
             stored_fingerprint=stored_fp,
             current_visual_fingerprint=current_visual_fingerprint,
         )
+        if anchor is not None and not anchor_fresh:
+            stale_tag = stale_reason or "needs_reobserve"
+            if stale_tag not in drift_reasons:
+                drift_reasons.append(stale_tag)
+            drifted = True
 
-        # 1. Clean Cache Hit (no zero-delta and no pre-click drift)
-        if anchor is not None and not zero_delta_triggered and not drifted:
+        # 1. Clean Cache Hit (requires fresh, unoccluded anchor, no zero-delta, no drift)
+        if (
+            anchor is not None
+            and anchor_fresh
+            and not zero_delta_triggered
+            and not drifted
+        ):
             roi_milli = box_px_to_roi_norm_milli(old_box, geom)
             receipt = DriftReceipt(
                 version=prev_version or 1,
@@ -863,6 +954,7 @@ class LayoutDriftHealer:
         )
         can_use_s0 = (
             anchor is not None
+            and anchor_fresh
             and old_geom is not None
             and geometry_changed
             and not fingerprint_mismatch
@@ -931,7 +1023,11 @@ class LayoutDriftHealer:
 
         # 3. Step 2 — Hosted jev-1.16.0 Vision (box endpoint) Auto-Regrounding
         if screenshot_png is None:
-            reason = "hosted_jev_reground_required_but_no_screenshot_supplied"
+            reason = (
+                f"needs_reobserve:{stale_reason};hosted_jev_reground_required_but_no_screenshot_supplied"
+                if anchor is not None and not anchor_fresh and stale_reason
+                else "hosted_jev_reground_required_but_no_screenshot_supplied"
+            )
             receipt = DriftReceipt(
                 version=next_version,
                 timestamp_ms=ts,
@@ -961,24 +1057,41 @@ class LayoutDriftHealer:
                 memory_updated=False,
             )
 
-        new_box, confidence, jev_receipt_id, cost_usd, jev_reason = (
-            self._call_hosted_jev_box(
-                screenshot_png=screenshot_png,
-                semantic_label=semantic_label,
-                semantic_object_id=semantic_object_id,
-                current_geometry=geom,
-                sensitive_regions=sensitive_regions,
-                ask_pack_fn=ask_pack_fn,
-                capture_provenance=capture_provenance,
-            )
+        (
+            new_box,
+            confidence,
+            jev_receipt_id,
+            cost_usd,
+            jev_reason,
+            local_correlation_id,
+        ) = self._call_hosted_jev_box(
+            screenshot_png=screenshot_png,
+            semantic_label=semantic_label,
+            semantic_object_id=semantic_object_id,
+            current_geometry=geom,
+            sensitive_regions=sensitive_regions,
+            ask_pack_fn=ask_pack_fn,
+            capture_provenance=capture_provenance,
         )
 
         if new_box is None or confidence < self.min_confidence or not jev_receipt_id:
-            fail_reason = (
-                f"fail_closed_low_confidence:{confidence:.4f}<{self.min_confidence:.4f}"
-                if new_box is not None and confidence < self.min_confidence
-                else f"fail_closed_jev_reground:{jev_reason}"
-            )
+            if not jev_receipt_id:
+                fail_reason = f"fail_closed_jev_reground:{jev_reason}"
+                receipt_exec_kind = "unverified_hosted_response"
+                receipt_hosted_flag = False
+                receipt_confidence = 0.0
+            elif new_box is not None and confidence < self.min_confidence:
+                fail_reason = (
+                    f"fail_closed_low_confidence:{confidence:.4f}<{self.min_confidence:.4f}"
+                )
+                receipt_exec_kind = "hosted_api"
+                receipt_hosted_flag = True
+                receipt_confidence = confidence
+            else:
+                fail_reason = f"fail_closed_jev_reground:{jev_reason}"
+                receipt_exec_kind = "hosted_api"
+                receipt_hosted_flag = True
+                receipt_confidence = confidence
             receipt = DriftReceipt(
                 version=next_version,
                 timestamp_ms=ts,
@@ -990,11 +1103,12 @@ class LayoutDriftHealer:
                 dpi_scale=geom.dpi_scale,
                 heal_source="fail_closed",
                 jev_receipt_id=jev_receipt_id,
-                hosted_jev_reground=True,
-                confidence=confidence,
+                hosted_jev_reground=receipt_hosted_flag,
+                confidence=receipt_confidence,
                 reason=fail_reason,
                 cost_usd=cost_usd,
-                execution_kind="hosted_api",
+                execution_kind=receipt_exec_kind,
+                local_correlation_id=local_correlation_id,
             )
             self._metrics.fail_closed_escalations += 1
             self._receipts.append(receipt)
@@ -1027,6 +1141,7 @@ class LayoutDriftHealer:
             reason=jev_reason,
             cost_usd=cost_usd,
             execution_kind="hosted_api",
+            local_correlation_id=local_correlation_id,
         )
 
         memory_updated = False

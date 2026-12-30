@@ -48,6 +48,7 @@ Workspace {
     "release_verify_s0",
     "bus_router_s0",
     "train_queue_s0",
+    "world_state_delta_s0",
   ],
   toolchain: "0.0.23",
 }

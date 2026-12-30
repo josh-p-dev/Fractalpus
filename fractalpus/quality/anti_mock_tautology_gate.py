@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=CI and CLI pre-merge anti-mock-tautology quality gate expiry=2027-06-30
 """Anti-Cement & Anti-Mock-Tautology (TDD_THEATER) Behavioral PR Gate.
 
 Pure Python 3.10+ stdlib AST scanner detecting:

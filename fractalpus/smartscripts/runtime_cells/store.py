@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import tempfile
 import threading
 import uuid
@@ -38,6 +39,31 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically copy ``src`` to ``dst`` via a temp file in the destination directory."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dst.parent),
+        prefix=f".{dst.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "wb") as dst_fh, src.open("rb") as src_fh:
+            shutil.copyfileobj(src_fh, dst_fh)
+            dst_fh.flush()
+            try:
+                os.fsync(dst_fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, dst)
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -574,10 +600,7 @@ class SmartScriptStore:
             if "active_version" not in data:
                 raise ValueError(f"active.json missing 'active_version': {active_path}")
             return int(data["active_version"])
-        versions = _discover_versions(sdir)
-        if not versions:
-            raise FileNotFoundError(f"no manifest versions found for skill {skill_id!r} in {sdir}")
-        return max(versions)
+        raise FileNotFoundError(f"no active version for skill {skill_id!r} in {sdir}")
 
     def load_manifest(
         self,
@@ -627,7 +650,7 @@ class SmartScriptStore:
             if "active_version" in existing and existing["active_version"] is not None:
                 prev_version = int(existing["active_version"])
 
-        manifest, _, script_path = self.load_manifest(skill_id, target_version)
+        manifest, src_manifest_path, script_path = self.load_manifest(skill_id, target_version)
         if not script_path.is_file():
             raise FileNotFoundError(f"script file not found for rollback target: {script_path}")
 
@@ -636,6 +659,11 @@ class SmartScriptStore:
             raise ValueError(
                 f"rollback target {skill_id}@v{target_version} failed integrity check: {integrity_reason}"
             )
+
+        if src_manifest_path.resolve().parent != sdir.resolve():
+            sdir.mkdir(parents=True, exist_ok=True)
+            _atomic_copy_file(script_path, sdir / script_path.name)
+            _atomic_copy_file(src_manifest_path, sdir / src_manifest_path.name)
 
         versions = sorted(set(_discover_versions(sdir)) | set(existing.get("versions", [])) | {target_version})
         history = list(existing.get("history", []))

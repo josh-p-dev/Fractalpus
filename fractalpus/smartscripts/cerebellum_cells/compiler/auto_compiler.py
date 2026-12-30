@@ -7,7 +7,11 @@ import hashlib
 import json
 import os
 import shlex
-from collections.abc import Mapping, Sequence
+import tempfile
+import threading
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -439,6 +443,83 @@ def _emit_publish_broadcast(broadcast_path: Path, event: dict[str, Any]) -> bool
         return False
 
 
+_PUBLISH_LOCKS_GUARD = threading.Lock()
+_PUBLISH_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _get_publish_thread_lock(store_dir: Path, skill_id: str) -> threading.Lock:
+    key = (str(store_dir.resolve()), skill_id)
+    with _PUBLISH_LOCKS_GUARD:
+        lock = _PUBLISH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PUBLISH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _skill_publish_lock(
+    store_dir: Path,
+    skill_id: str,
+    timeout_s: float = 30.0,
+) -> Iterator[None]:
+    """Serialize version allocation, shadow verification, and publish per (store_dir, skill_id)."""
+    thread_lock = _get_publish_thread_lock(store_dir, skill_id)
+    thread_lock.acquire()
+    fh: Any = None
+    locked = False
+    try:
+        locks_dir = store_dir / ".locks"
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = locks_dir / f"{skill_id}.lock"
+        fh = lock_path.open("a+b")
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out acquiring publish lock for {skill_id!r} in {store_dir}"
+                    )
+                time.sleep(0.02)
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if locked:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+        thread_lock.release()
+
+
 def _next_unused_version(skill_dir: Path) -> int:
     used: set[int] = set()
     if skill_dir.is_dir():
@@ -554,91 +635,101 @@ def auto_compile_and_publish_to_primary_root(
         steps.append(step)
 
     skill_dir = store_dir / resolved_skill_id
-    version = _next_unused_version(skill_dir)
-    script_filename = f"v{version}_script.py"
-    manifest_filename = f"v{version}.manifest.json"
-    manifest = SmartScriptManifest(
-        skill_id=resolved_skill_id,
-        workflow_name=resolved_skill_id,
-        version=version,
-        provenance="live_execution",
-        verified_run_count=int(best_count),
-        preconditions=[
-            SkillCondition(name="inputs_present", field_path="inputs", operator="exists")
-        ],
-        steps=steps,
-        postconditions=[
-            SkillCondition(
-                name="exit_code_zero",
-                field_path="outputs.exit_code",
-                operator="equals",
-                expected=0,
-            )
-        ],
-        source_trajectory_ids=[f"mined-{seq_hash[:12]}"],
-        compiled_at_utc=_utc_now_iso(),
-        script_filename=script_filename,
-    )
-
-    try:
-        script_source = generate_script_source(manifest, store_dir=store_dir)
-    except (ValueError, TypeError) as exc:
-        return {
-            "published": False,
-            "reason": "script_generation_failed",
-            "error": f"{type(exc).__name__}: {exc}",
-            "skill_id": resolved_skill_id,
-            "occurrences": int(best_count),
-            "min_occurrences": int(min_occurrences),
-            "primary_repo_root": str(primary_root),
-            "store_dir": str(store_dir),
-            "manifest_path": None,
-            "script_path": None,
-            "active_path": None,
-            "shadow_verify": None,
-            "broadcast_path": str(resolved_broadcast_path),
-            "broadcast_emitted": False,
-        }
-
-    skill_dir.mkdir(parents=True, exist_ok=True)
-    script_path = skill_dir / script_filename
-    manifest_path = skill_dir / manifest_filename
-    manifest.script_sha256 = hashlib.sha256(script_source.encode("utf-8")).hexdigest()
-    manifest.manifest_sha256 = manifest.compute_sha256()
-
-    _atomic_write_text(script_path, script_source)
-    manifest.save(manifest_path)
-
     shadow_verify_result: dict[str, Any] | None = None
     active_path: Path | None = None
-    if run_shadow_verify:
-        from fractalpus.smartscripts.dag_executor import shadow_verify_skill
 
-        shadow_verify_result = shadow_verify_skill(
-            resolved_skill_id,
-            store_dir=store_dir,
+    with _skill_publish_lock(store_dir, resolved_skill_id):
+        version = _next_unused_version(skill_dir)
+        script_filename = f"v{version}_script.py"
+        manifest_filename = f"v{version}.manifest.json"
+        manifest = SmartScriptManifest(
+            skill_id=resolved_skill_id,
+            workflow_name=resolved_skill_id,
             version=version,
-            fixtures=[{"inputs": {}}],
-            auto_activate=True,
+            provenance="live_execution",
+            verified_run_count=int(best_count),
+            preconditions=[
+                SkillCondition(name="inputs_present", field_path="inputs", operator="exists")
+            ],
+            steps=steps,
+            postconditions=[
+                SkillCondition(
+                    name="exit_code_zero",
+                    field_path="outputs.exit_code",
+                    operator="equals",
+                    expected=0,
+                )
+            ],
+            source_trajectory_ids=[f"mined-{seq_hash[:12]}"],
+            compiled_at_utc=_utc_now_iso(),
+            script_filename=script_filename,
         )
-        if not bool(shadow_verify_result.get("verified")):
+
+        try:
+            script_source = generate_script_source(manifest, store_dir=store_dir)
+        except (ValueError, TypeError) as exc:
             return {
                 "published": False,
-                "reason": "shadow_verify_failed",
+                "reason": "script_generation_failed",
+                "error": f"{type(exc).__name__}: {exc}",
                 "skill_id": resolved_skill_id,
                 "occurrences": int(best_count),
                 "min_occurrences": int(min_occurrences),
                 "primary_repo_root": str(primary_root),
                 "store_dir": str(store_dir),
-                "manifest_path": str(manifest_path),
-                "script_path": str(script_path),
+                "manifest_path": None,
+                "script_path": None,
                 "active_path": None,
-                "shadow_verify": shadow_verify_result,
+                "shadow_verify": None,
                 "broadcast_path": str(resolved_broadcast_path),
                 "broadcast_emitted": False,
             }
-        active_path = skill_dir / "active.json"
-    else:
+
+        script_path = skill_dir / script_filename
+        manifest_path = skill_dir / manifest_filename
+        manifest.script_sha256 = hashlib.sha256(script_source.encode("utf-8")).hexdigest()
+        manifest.manifest_sha256 = manifest.compute_sha256()
+
+        if run_shadow_verify:
+            from fractalpus.smartscripts.dag_executor import shadow_verify_skill
+
+            store_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                dir=str(store_dir),
+                prefix=f".stage-{resolved_skill_id}-",
+            ) as tmp_dir:
+                stage_store_dir = Path(tmp_dir)
+                stage_skill_dir = stage_store_dir / resolved_skill_id
+                stage_skill_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_text(stage_skill_dir / script_filename, script_source)
+                manifest.save(stage_skill_dir / manifest_filename)
+                shadow_verify_result = shadow_verify_skill(
+                    resolved_skill_id,
+                    store_dir=stage_store_dir,
+                    version=version,
+                    fixtures=[{"inputs": {}}],
+                    auto_activate=False,
+                )
+            if not bool(shadow_verify_result.get("verified")):
+                return {
+                    "published": False,
+                    "reason": "shadow_verify_failed",
+                    "skill_id": resolved_skill_id,
+                    "occurrences": int(best_count),
+                    "min_occurrences": int(min_occurrences),
+                    "primary_repo_root": str(primary_root),
+                    "store_dir": str(store_dir),
+                    "manifest_path": None,
+                    "script_path": None,
+                    "active_path": None,
+                    "shadow_verify": shadow_verify_result,
+                    "broadcast_path": str(resolved_broadcast_path),
+                    "broadcast_emitted": False,
+                }
+
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(script_path, script_source)
+        manifest.save(manifest_path)
         active_path = _update_active_json(
             skill_dir,
             resolved_skill_id,

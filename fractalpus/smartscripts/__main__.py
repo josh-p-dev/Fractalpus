@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import inspect
 import io
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -199,16 +201,117 @@ def _emit_error(
         print(f"error: {message}", file=sys.stderr)
 
 
+def _split_cmd_string_windows(cmd_opt: str) -> list[str]:
+    """Pure-Python Windows CommandLineToArgvW splitter preserving backslashes."""
+    args: list[str] = []
+    i = 0
+    n = len(cmd_opt)
+    while i < n:
+        while i < n and cmd_opt[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            break
+        buf: list[str] = []
+        in_quotes = False
+        while i < n:
+            ch = cmd_opt[i]
+            if ch == "\\":
+                num_bs = 0
+                while i < n and cmd_opt[i] == "\\":
+                    num_bs += 1
+                    i += 1
+                if i < n and cmd_opt[i] == '"':
+                    buf.append("\\" * (num_bs // 2))
+                    if num_bs % 2 == 1:
+                        buf.append('"')
+                        i += 1
+                    else:
+                        if in_quotes and i + 1 < n and cmd_opt[i + 1] == '"':
+                            buf.append('"')
+                            i += 2
+                        else:
+                            in_quotes = not in_quotes
+                            i += 1
+                else:
+                    buf.append("\\" * num_bs)
+            elif ch == '"':
+                if in_quotes and i + 1 < n and cmd_opt[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                else:
+                    in_quotes = not in_quotes
+                    i += 1
+            elif ch in (" ", "\t") and not in_quotes:
+                break
+            else:
+                buf.append(ch)
+                i += 1
+        args.append("".join(buf))
+    return args
+
+
+def _split_cmd_string(cmd_opt: str, *, is_windows: bool | None = None) -> list[str]:
+    """Split a command string into argv using platform-appropriate rules."""
+    if not cmd_opt or not cmd_opt.strip():
+        return []
+    use_windows = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    if use_windows:
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                shell32 = ctypes.windll.shell32
+                kernel32 = ctypes.windll.kernel32
+                shell32.CommandLineToArgvW.argtypes = [
+                    wintypes.LPCWSTR,
+                    ctypes.POINTER(ctypes.c_int),
+                ]
+                shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+                kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+                kernel32.LocalFree.restype = wintypes.HLOCAL
+
+                argc = ctypes.c_int(0)
+                argv_ptr = shell32.CommandLineToArgvW(cmd_opt, ctypes.byref(argc))
+                if argv_ptr:
+                    try:
+                        return [argv_ptr[idx] for idx in range(argc.value)]
+                    finally:
+                        kernel32.LocalFree(argv_ptr)
+            except (OSError, AttributeError, ValueError):
+                pass
+        return _split_cmd_string_windows(cmd_opt)
+    try:
+        return shlex.split(cmd_opt, posix=True)
+    except ValueError:
+        return cmd_opt.split()
+
+
 def _resolve_record_cmd(args: argparse.Namespace) -> list[str]:
-    """Resolve command argv from --argv-json, positional REMAINDER, or --cmd (PS 5.1 safe)."""
-    import shlex
+    """Resolve command argv from --argv-base64, --argv-json, positional REMAINDER, or --cmd."""
+    argv_base64 = getattr(args, "argv_base64", None)
+    if argv_base64 is not None:
+        try:
+            raw_bytes = base64.b64decode(argv_base64, validate=True)
+            decoded_text = raw_bytes.decode("utf-8")
+            parsed = json.loads(decoded_text)
+        except Exception as exc:
+            raise ValueError(f"invalid --argv-base64: {exc}") from exc
+        if not isinstance(parsed, list) or not parsed or not all(
+            isinstance(item, str) for item in parsed
+        ):
+            raise ValueError("--argv-base64 must decode to a non-empty JSON array of strings")
+        return list(parsed)
 
     argv_json = getattr(args, "argv_json", None)
     if argv_json is not None:
         try:
             parsed = json.loads(argv_json)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid --argv-json: {exc}") from exc
+            raise ValueError(
+                f"invalid --argv-json: {exc} "
+                "(tip: on PowerShell 5.1, use --argv-base64 to avoid quote stripping)"
+            ) from exc
         if not isinstance(parsed, list) or not parsed or not all(
             isinstance(item, str) for item in parsed
         ):
@@ -220,10 +323,7 @@ def _resolve_record_cmd(args: argparse.Namespace) -> list[str]:
         return cmd
     cmd_opt = getattr(args, "cmd_opt", None)
     if isinstance(cmd_opt, str) and cmd_opt.strip():
-        try:
-            return shlex.split(cmd_opt)
-        except ValueError:
-            return cmd_opt.split()
+        return _split_cmd_string(cmd_opt)
     return []
 
 
@@ -235,7 +335,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
         return 2
     if not cmd:
         _emit_error(
-            "record requires a command after -- (or via --cmd '<command>' / --argv-json '[...]')",
+            "record requires a command after -- (or via --cmd '<command>' / --argv-json '[...]' / --argv-base64 '<b64>')",
             as_json=args.json,
             verb="record",
         )
@@ -280,7 +380,7 @@ def _cmd_record_step(args: argparse.Namespace) -> int:
         return 2
     if not cmd:
         _emit_error(
-            "record-step requires a command after -- (or via --cmd '<command>' / --argv-json '[...]')",
+            "record-step requires a command after -- (or via --cmd '<command>' / --argv-json '[...]' / --argv-base64 '<b64>')",
             as_json=args.json,
             verb="record-step",
         )
@@ -1408,6 +1508,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Workflow input key=value pair (repeatable).",
     )
     p_record.add_argument(
+        "--argv-base64",
+        dest="argv_base64",
+        default=None,
+        help="Base64-encoded UTF-8 JSON array of argv strings (100%% immune to PowerShell 5.1 quote stripping).",
+    )
+    p_record.add_argument(
         "--argv-json",
         dest="argv_json",
         default=None,
@@ -1455,6 +1561,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--session-dir",
         default=DEFAULT_SESSION_DIR,
         help="Session state directory.",
+    )
+    p_step.add_argument(
+        "--argv-base64",
+        dest="argv_base64",
+        default=None,
+        help="Base64-encoded UTF-8 JSON array of argv strings (100%% immune to PowerShell 5.1 quote stripping).",
     )
     p_step.add_argument(
         "--argv-json",
@@ -1644,6 +1756,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = subparsers.add_parser(
         "run",
         help="Execute a compiled SmartScript.",
+        description=(
+            "Execute a compiled SmartScript with typed --input values.\n"
+            "Values are coerced according to the manifest's input_schema "
+            "(str, int, float, bool, list, dict)."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  fractalpus smartscripts run my_skill --input count=3 --input dry_run=true\n"
+            "  fractalpus smartscripts run my_skill --input 'sub_issues=[1,2,3]'\n"
+            "  fractalpus smartscripts run my_skill --input 'tags=[\"a\",\"b\"]'\n"
+            "  fractalpus smartscripts run my_skill --input 'opts={\"fast\":true}'\n"
+            "Note (PowerShell 5.1): wrap JSON arrays/objects in single quotes."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[json_parent],
     )
     p_run.add_argument("skill_id", help="Skill ID to run.")
@@ -1675,7 +1801,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="K=V",
-        help="Input key=value pair (repeatable).",
+        help=(
+            "Input key=value pair (repeatable). Accepts scalars or JSON arrays/objects "
+            "matching input_schema (e.g. --input 'sub_issues=[1,2,3]')."
+        ),
     )
     p_run.add_argument(
         "--auto-heal",

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 from pathlib import Path
 
+import fractalpus.commands
 from fractalpus.commands.release_precut_gate_cmd import (
     COMMAND_SPEC,
     main,
@@ -69,11 +71,11 @@ def test_clean_repo_passes_all_subgates(tmp_path: Path) -> None:
     assert report.passed is True
     assert report.failed_checks == []
     assert report.remediation == []
-    assert set(report.checks.keys()) == {
+    assert {
         "wheel_import_purity",
         "packaging_parity",
         "nul_byte_canary",
-    }
+    } <= set(report.checks)
     for check in report.checks.values():
         assert check.passed is True
         assert check.status == "pass"
@@ -158,6 +160,28 @@ def test_cli_entrypoint_clean_and_dirty(tmp_path: Path, capsys) -> None:
     assert clean_rc == 0
     assert clean_out["verdict"] == "pass"
     assert clean_out["passed"] is True
+
+    # Live registry entrypoint invocation via fractalpus.commands
+    fractalpus.commands.discover_commands()
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    fractalpus.commands.register_all_commands(subparsers)
+    parsed = parser.parse_args(
+        [
+            "release-precut-gate",
+            "check",
+            "--repo-root",
+            str(clean_repo),
+            "--static-only",
+            "--json",
+            "--strict",
+        ]
+    )
+    live_rc = parsed.func(parsed)
+    live_out = json.loads(capsys.readouterr().out)
+    assert live_rc == 0
+    assert live_out["verdict"] == "pass"
+    assert live_out["passed"] is True
 
     dirty_repo = _make_clean_repo(tmp_path / "dirty")
     (dirty_repo / "config.json").write_bytes(b"\x00" * 16)

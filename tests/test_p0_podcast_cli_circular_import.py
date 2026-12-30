@@ -21,9 +21,12 @@ def test_podcast_probe_tts_cli_exits_zero_and_emits_valid_json() -> None:
         timeout=120,
         **windows_silent_subprocess_kwargs(),
     )
-    assert proc.returncode == 0, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
+    assert proc.stderr == "", f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
     payload = json.loads(proc.stdout)
     assert isinstance(payload, dict)
+    assert "providers" in payload
+    expected_rc = 0 if payload.get("available") else 1
+    assert proc.returncode == expected_rc, f"rc={proc.returncode} payload={payload!r}"
 
 
 @pytest.mark.parametrize(

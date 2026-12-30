@@ -23,20 +23,22 @@ deterministic across repeated runs on the same commits and spec.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
 import hashlib
 import io
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION: str = "1.0"
 ROTATION_PASS_RATE_THRESHOLD: float = 0.90
@@ -195,7 +197,7 @@ def _run_subprocess(
             errors="replace",
             timeout=timeout_s,
             check=False,
-            creationflags=_subprocess_creationflags(),
+            **windows_silent_subprocess_kwargs(),
         )
         duration_ms = (time.perf_counter() - t0) * 1000.0
         return proc.returncode, proc.stdout or "", proc.stderr or "", duration_ms
@@ -226,7 +228,7 @@ def _run_git_bytes(repo_path: Path, args: Sequence[str]) -> bytes:
         ["git", "-C", str(repo_path), *args],
         capture_output=True,
         check=False,
-        creationflags=_subprocess_creationflags(),
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -1439,14 +1441,14 @@ def _git_commit_demo(
         check=True,
         capture_output=True,
         env=env,
-        creationflags=_subprocess_creationflags(),
+        **windows_silent_subprocess_kwargs(),
     )
     subprocess.run(
         ["git", "-C", str(repo), "commit", "-m", message],
         check=True,
         capture_output=True,
         env=env,
-        creationflags=_subprocess_creationflags(),
+        **windows_silent_subprocess_kwargs(),
     )
     return _run_git_text(repo, ["rev-parse", "HEAD"]).strip()
 
@@ -1459,7 +1461,7 @@ def build_demo_result() -> FeatureBenchRunResult:
             ["git", "init", str(repo)],
             check=True,
             capture_output=True,
-            creationflags=_subprocess_creationflags(),
+            **windows_silent_subprocess_kwargs(),
         )
         (repo / "calc.py").write_text(
             "def add(a, b):\n    return a + b\n",

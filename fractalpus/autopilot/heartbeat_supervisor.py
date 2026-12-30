@@ -10,10 +10,15 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+from fractalpus.autopilot.tick_latency_guard import (
+    TickExecutionResult,
+    TickLatencyGuard,
+)
 
 _CELLS_PKG_NAME = "fractalpus.autopilot.heartbeat_cells"
 _CELLS_DIR = Path(__file__).resolve().parent / "heartbeat_cells"
@@ -87,11 +92,29 @@ def _bind_cell_symbols() -> None:
 _bind_cell_symbols()
 
 # Preserve the monolith's wildcard surface, excluding new cell/bootstrap helpers.
-__all__ = sorted(
+__all__ = sorted(  # noqa: PLE0605
     name for name in globals()
     if not name.startswith("_")
     and name not in {"ModuleType", "get_facade_module", "importlib"}
 )
+
+
+def run_guarded_fast_tick(
+    subsystem: str,
+    payload: dict[str, Any],
+    *,
+    guard: TickLatencyGuard | None = None,
+    prefer_native: bool = True,
+    binary_path: str | Path | None = None,
+) -> TickExecutionResult:
+    """Execute a Blood S0 fast-tick prefilter under ``TickLatencyGuard``."""
+    active_guard = guard if guard is not None else TickLatencyGuard()
+    return active_guard.run_fast_prefilter(
+        subsystem,
+        payload,
+        prefer_native=prefer_native,
+        binary_path=binary_path,
+    )
 
 
 def __getattr__(name: str) -> Any:

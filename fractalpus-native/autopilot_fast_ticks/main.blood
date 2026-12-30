@@ -1,0 +1,314 @@
+namespace autopilot_fast_ticks
+
+@derive(Eq, Show, std.Json)
+priv struct SelfTestReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub engine: str,
+    pub checks: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CliErrorReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub error: str,
+}
+
+@derive(Copy, Show, std.Json)
+pub struct HeartbeatInput {
+    pub elapsed_ms: f64,
+    pub budget_ms: f64,
+    pub stale_threshold_ms: f64,
+    pub consecutive_failures: u64,
+    pub failure_threshold: u64,
+    pub active_lanes: u64,
+    pub stalled_lanes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeartbeatReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub tick: str,
+    pub classification: str,
+    pub healthy: bool,
+    pub should_trip_circuit: bool,
+    pub active_lanes: u64,
+    pub stalled_lanes: u64,
+}
+
+@derive(Show, std.Json)
+pub struct WorktreeEntry {
+    pub path: str,
+    pub active: bool,
+    pub dirty: bool,
+    pub locked: bool,
+    pub age_hours: u64,
+    pub pr_merged: bool,
+}
+
+@derive(Show, std.Json)
+pub struct DiskWorktreeInput {
+    pub free_gb: f64,
+    pub min_free_gb: f64,
+    pub worktrees: Vec<WorktreeEntry>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiskWorktreeReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub tick: str,
+    pub disk_ok: bool,
+    pub preserve_paths: Vec<str>,
+    pub prune_candidates: Vec<str>,
+    pub active_preserved_count: u64,
+}
+
+@derive(Show, std.Json)
+pub struct SmartscriptCandidate {
+    pub name: str,
+    pub repeat_count: u64,
+    pub deterministic: bool,
+    pub avg_ms: f64,
+    pub has_side_effects: bool,
+}
+
+@derive(Show, std.Json)
+pub struct SmartscriptInput {
+    pub min_repeats: u64,
+    pub candidates: Vec<SmartscriptCandidate>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SmartscriptReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub tick: str,
+    pub eligible: Vec<str>,
+    pub skipped: Vec<str>,
+    pub eligible_count: u64,
+}
+
+pub fn make_self_test() -> SelfTestReceipt {
+    let checks: Vec<str> = []
+    checks.push("heartbeat")
+    checks.push("disk_worktree")
+    checks.push("smartscript_crystallizer")
+    SelfTestReceipt {
+        ok: true,
+        backend: "blood_native",
+        engine: "autopilot_fast_ticks",
+        checks: checks,
+    }
+}
+
+pub fn eval_heartbeat(inp: HeartbeatInput) -> HeartbeatReceipt {
+    let classification = if inp.elapsed_ms < 0.0 || inp.elapsed_ms >= inp.stale_threshold_ms {
+        "stale_post_restart"
+    } else if inp.elapsed_ms > inp.budget_ms {
+        "slow_live"
+    } else {
+        "ok"
+    }
+
+    let healthy = if classification == "ok" {
+        inp.stalled_lanes == 0u64
+    } else {
+        false
+    }
+
+    let should_trip = if classification == "slow_live" {
+        inp.consecutive_failures + 1u64 >= inp.failure_threshold
+    } else {
+        false
+    }
+
+    HeartbeatReceipt {
+        ok: true,
+        backend: "blood_native",
+        tick: "heartbeat",
+        classification: classification,
+        healthy: healthy,
+        should_trip_circuit: should_trip,
+        active_lanes: inp.active_lanes,
+        stalled_lanes: inp.stalled_lanes,
+    }
+}
+
+pub fn eval_disk_worktree(inp: DiskWorktreeInput) -> DiskWorktreeReceipt {
+    let preserve_paths: Vec<str> = []
+    let prune_candidates: Vec<str> = []
+    let active_preserved_count: u64 = 0u64
+
+    for wt in inp.worktrees {
+        if wt.active {
+            active_preserved_count += 1u64
+        }
+        // ACTIVE SCAR [scar-03ad243f92ec]: never prune active, dirty, or locked worktrees.
+        let can_prune = !wt.active && !wt.dirty && !wt.locked && wt.pr_merged && wt.age_hours >= 24u64
+        if can_prune {
+            prune_candidates.push(wt.path.clone())
+        } else {
+            preserve_paths.push(wt.path.clone())
+        }
+    }
+
+    DiskWorktreeReceipt {
+        ok: true,
+        backend: "blood_native",
+        tick: "disk_worktree_watchdog",
+        disk_ok: inp.free_gb >= inp.min_free_gb,
+        preserve_paths: preserve_paths,
+        prune_candidates: prune_candidates,
+        active_preserved_count: active_preserved_count,
+    }
+}
+
+pub fn eval_smartscript_crystallizer(inp: SmartscriptInput) -> SmartscriptReceipt {
+    let eligible: Vec<str> = []
+    let skipped: Vec<str> = []
+
+    for c in inp.candidates {
+        let is_eligible = c.repeat_count >= inp.min_repeats && c.deterministic && !c.has_side_effects
+        if is_eligible {
+            eligible.push(c.name.clone())
+        } else {
+            skipped.push(c.name.clone())
+        }
+    }
+
+    let eligible_count = eligible.len()
+    SmartscriptReceipt {
+        ok: true,
+        backend: "blood_native",
+        tick: "smartscript_crystallizer",
+        eligible: eligible,
+        skipped: skipped,
+        eligible_count: eligible_count,
+    }
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn write_cli_error(err_code: str) needs { std.sys.Stdio } {
+    write_stdout_line(std.json.encode(CliErrorReceipt {
+        ok: false,
+        backend: "blood_native",
+        error: err_code.clone(),
+    }))
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while true {
+            let n = std.sys.Stdio.read_in(mut buf)?
+            if n == 0u64 {
+                break
+            }
+        }
+        .Some(buf.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0u64 {
+        write_cli_error("missing_subcommand")
+        return 1u8
+    }
+
+    let cmd = args[0]
+
+    if cmd == "self-test" {
+        write_stdout_line(std.json.encode(make_self_test()))
+        return 0u8
+    }
+
+    if cmd == "heartbeat" {
+        let .Some(raw) = read_stdin_text() else {
+            write_cli_error("stdin_read_failed")
+            return 1u8
+        }
+        let parsed: Result<HeartbeatInput, str> = try {
+            .Ok(std.json.decode<HeartbeatInput>(raw)?)
+        } catch {
+            std.json.Bad { .. } => .Err("invalid_json"),
+        }
+        match (parsed) {
+            .Ok(inp) => {
+                write_stdout_line(std.json.encode(eval_heartbeat(inp)))
+                return 0u8
+            },
+            .Err(code) => {
+                write_cli_error(code)
+                return 1u8
+            },
+        }
+    }
+
+    if cmd == "disk-worktree" {
+        let .Some(raw) = read_stdin_text() else {
+            write_cli_error("stdin_read_failed")
+            return 1u8
+        }
+        let parsed: Result<DiskWorktreeInput, str> = try {
+            .Ok(std.json.decode<DiskWorktreeInput>(raw)?)
+        } catch {
+            std.json.Bad { .. } => .Err("invalid_json"),
+        }
+        match (parsed) {
+            .Ok(inp) => {
+                write_stdout_line(std.json.encode(eval_disk_worktree(inp)))
+                return 0u8
+            },
+            .Err(code) => {
+                write_cli_error(code)
+                return 1u8
+            },
+        }
+    }
+
+    if cmd == "smartscript-crystallizer" {
+        let .Some(raw) = read_stdin_text() else {
+            write_cli_error("stdin_read_failed")
+            return 1u8
+        }
+        let parsed: Result<SmartscriptInput, str> = try {
+            .Ok(std.json.decode<SmartscriptInput>(raw)?)
+        } catch {
+            std.json.Bad { .. } => .Err("invalid_json"),
+        }
+        match (parsed) {
+            .Ok(inp) => {
+                write_stdout_line(std.json.encode(eval_smartscript_crystallizer(inp)))
+                return 0u8
+            },
+            .Err(code) => {
+                write_cli_error(code)
+                return 1u8
+            },
+        }
+    }
+
+    write_cli_error("unknown_subcommand")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

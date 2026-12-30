@@ -1,0 +1,5 @@
+target/
+.blood/
+hook_policy_s0
+hook_policy_s0.exe
+*.pdb

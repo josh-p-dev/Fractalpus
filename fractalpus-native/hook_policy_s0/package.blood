@@ -1,0 +1,6 @@
+Package {
+    name: "hook_policy_s0"
+    version: "0.1.0"
+    entry: "hook_policy_s0.main"
+    caps: [.Env, .Stdio]
+}

@@ -2,22 +2,25 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 import importlib
 import inspect
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import time
+from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
 from fractalpus.intel.openrouter_client import OpenRouterClient
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 ENGINE_NAME = "openrouter_s2"
 DEFAULT_AGENT_ID = "living_docs_s2_repair"
+DEFAULT_PROVIDER_SORT = "price"
+DEFAULT_PROVIDER_ROUTING: dict[str, str] = {"sort": DEFAULT_PROVIDER_SORT}
 DEFAULT_CACHE_REL_PATH = Path(".ops") / "cache" / "living_docs_s2_cache.sqlite"
 DEFAULT_FORCE_AUDIT_CANDIDATES: tuple[str, ...] = ("README.md", "docs/ROADMAP.md")
 DEFAULT_MAX_EXPLORATION_TURNS = 8
@@ -84,7 +87,8 @@ def _base_receipt(
     *,
     status: str,
     openrouter_model: str = OPENROUTER_DEEPSEEK_V41_1214_MODEL,
-    latency_ms: float | int = 0,
+    provider_sort: str = DEFAULT_PROVIDER_SORT,
+    latency_ms: float = 0,
     cache_hit: bool = False,
     input_tokens: int = 0,
     output_tokens: int = 0,
@@ -101,7 +105,9 @@ def _base_receipt(
     return {
         "engine": ENGINE_NAME,
         "status": status,
+        "s2_status": status,
         "openrouter_model": openrouter_model,
+        "provider_sort": provider_sort,
         "latency_ms": latency_ms,
         "cache_hit": bool(cache_hit),
         "input_tokens": int(input_tokens),
@@ -131,9 +137,7 @@ def _is_forbidden_rel_path(rel_path: Path) -> bool:
         return True
     if "secrets" in parts_lower and name_lower.endswith(".json"):
         return True
-    if ".ops" in parts_lower and ("secret" in name_lower or "key" in name_lower or "token" in name_lower):
-        return True
-    return False
+    return ".ops" in parts_lower and ("secret" in name_lower or "key" in name_lower or "token" in name_lower)
 
 
 def _resolve_target_path(repo_root: Path, rel_path: str) -> Path | None:
@@ -169,6 +173,7 @@ def _run_git_log(repo_root: Path, *, n: int = 15, rel_path: str | None = None) -
             errors="replace",
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"error": f"git_log_failed: {exc}"}
@@ -593,6 +598,21 @@ def _try_delegate_agentic_engine(
     return delegated if isinstance(delegated, dict) else None
 
 
+def _call_ask_json(s2_client: Any, prompt: str, *, system: str) -> Any:
+    ask_fn = s2_client.ask_json
+    kwargs: dict[str, Any] = {"system": system}
+    try:
+        params = inspect.signature(ask_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw or "model" in params:
+        kwargs["model"] = OPENROUTER_DEEPSEEK_V41_1214_MODEL
+    if has_var_kw or "provider" in params:
+        kwargs["provider"] = dict(DEFAULT_PROVIDER_ROUTING)
+    return ask_fn(prompt, **kwargs)
+
+
 def _create_default_client(repo_root: Path | None) -> OpenRouterClient:
     if repo_root is not None:
         cache_path = Path(repo_root) / DEFAULT_CACHE_REL_PATH
@@ -723,8 +743,8 @@ def repair_semantic_doc_drift(
             )
             t0 = time.perf_counter()
             try:
-                result = s2_client.ask_json(prompt, system=_SYSTEM_PROMPT)
-            except Exception as exc:
+                result = _call_ask_json(s2_client, prompt, system=_SYSTEM_PROMPT)
+            except Exception as exc:  # noqa: BLE001
                 total_latency_ms += (time.perf_counter() - t0) * 1000.0
                 errors.append(f"{rel_path}: {exc}")
                 doc_failed = True

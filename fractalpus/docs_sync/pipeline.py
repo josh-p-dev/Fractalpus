@@ -11,9 +11,14 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_ENDPOINT,
+    OPENROUTER_DEEPSEEK_V41_1214_MODEL,
+)
 from fractalpus.docs_sync.s0_facts import (
     MANIFEST_REL_PATH,
     REMEDIATION_COMMAND,
@@ -115,7 +120,7 @@ def run_living_docs_pipeline(
     smartscript_nodes: list[str] = []
     try:
         smartscript_id, smartscript_sha256, smartscript_nodes = _load_smartscript_plan(root)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {
             "status": "error",
@@ -142,12 +147,15 @@ def run_living_docs_pipeline(
             "smartscript_sha256": smartscript_sha256,
             "smartscript_nodes": smartscript_nodes,
             "facts_sha256": "",
+            "jev_endpoint": HOSTED_JEV_ENDPOINT,
             "jev_call_id": None,
             "jev_model": None,
             "jev_status": "skipped",
             "jev_latency_ms": 0,
             "openrouter_model": None,
+            "s2_provider_sort": "price",
             "s2_status": "skipped",
+            "s2_skipped_reason": None,
             "s2_latency_ms": 0,
             "s2_exploration_steps": [],
             "s2_tool_calls_count": 0,
@@ -194,12 +202,15 @@ def run_living_docs_pipeline(
             "smartscript_sha256": smartscript_sha256,
             "smartscript_nodes": smartscript_nodes,
             "facts_sha256": facts_sha256,
+            "jev_endpoint": HOSTED_JEV_ENDPOINT,
             "jev_call_id": None,
             "jev_model": None,
             "jev_status": "skipped",
             "jev_latency_ms": 0,
             "openrouter_model": None,
+            "s2_provider_sort": "price",
             "s2_status": "skipped",
+            "s2_skipped_reason": None,
             "s2_latency_ms": 0,
             "s2_exploration_steps": [],
             "s2_tool_calls_count": 0,
@@ -219,6 +230,7 @@ def run_living_docs_pipeline(
         threshold=jev_threshold,
         ask_pack_fn=ask_pack_fn,
     )
+    s1_status = str(s1_res.get("status") or "")
     s1_findings = list(s1_res.get("findings") or [])
     if s1_findings and not offline:
         for finding in s1_findings:
@@ -226,22 +238,42 @@ def run_living_docs_pipeline(
                 all_mismatches.append(_finding_to_mismatch(finding, jev_threshold))
 
     # Gear 2: OpenRouter DeepSeek System-2 surgical prose repair & neighborhood audit.
-    s2_res = repair_semantic_doc_drift(
-        facts,
-        doc_texts,
-        s1_findings,
-        repo_root=root,
-        write=write,
-        offline=offline,
-        client=s2_client,
-        force_audit=force_s2_audit,
-        max_exploration_turns=max_exploration_turns,
-    )
+    if not s1_findings and not force_s2_audit and not offline and s1_status == "ok":
+        s2_res: dict[str, Any] = {
+            "engine": "openrouter_s2",
+            "status": "skipped",
+            "s2_status": "skipped",
+            "skipped_reason": "zero_drift_fast_skip",
+            "openrouter_model": OPENROUTER_DEEPSEEK_V41_1214_MODEL,
+            "provider_sort": "price",
+            "latency_ms": 0,
+            "cache_hit": False,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "repairs": [],
+            "applied_files": [],
+            "summary": "",
+            "error": None,
+            "exploration_steps": [],
+            "tool_calls_count": 0,
+        }
+    else:
+        s2_res = repair_semantic_doc_drift(
+            facts,
+            doc_texts,
+            s1_findings,
+            repo_root=root,
+            write=write,
+            offline=offline,
+            client=s2_client,
+            force_audit=force_s2_audit,
+            max_exploration_turns=max_exploration_turns,
+        )
     s2_applied_files = list(s2_res.get("applied_files") or [])
     if s2_applied_files:
         updated_files = _dedupe_preserve_order([*updated_files, *s2_applied_files])
 
-    s1_status = str(s1_res.get("status") or "")
     s2_status = str(s2_res.get("status") or "")
     has_mismatch = len(all_mismatches) > 0
 
@@ -273,12 +305,15 @@ def run_living_docs_pipeline(
         "smartscript_sha256": smartscript_sha256,
         "smartscript_nodes": smartscript_nodes,
         "facts_sha256": facts_sha256,
+        "jev_endpoint": s1_res.get("hosted_endpoint", HOSTED_JEV_ENDPOINT),
         "jev_call_id": s1_res.get("jev_call_id"),
         "jev_model": s1_res.get("model"),
         "jev_status": s1_status,
         "jev_latency_ms": s1_res.get("latency_ms", 0),
         "openrouter_model": s2_res.get("openrouter_model"),
+        "s2_provider_sort": s2_res.get("provider_sort", "price"),
         "s2_status": s2_status,
+        "s2_skipped_reason": s2_res.get("skipped_reason"),
         "s2_latency_ms": s2_res.get("latency_ms", 0),
         "s2_exploration_steps": list(s2_res.get("exploration_steps") or []),
         "s2_tool_calls_count": int(s2_res.get("tool_calls_count") or 0),

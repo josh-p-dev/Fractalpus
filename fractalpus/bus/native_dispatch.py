@@ -213,6 +213,7 @@ def _run_native_or_fallback(
         return _fallback(f"binary_not_found:{bin_path}", binary_path=str(bin_path))
 
     cmd = [str(bin_path), *native_args]
+    win_kwargs: dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
     try:
         proc = subprocess.run(
             cmd,
@@ -223,6 +224,7 @@ def _run_native_or_fallback(
             errors="replace",
             timeout=max(0.1, float(timeout_s)),
             check=False,
+            **win_kwargs,
         )
     except subprocess.TimeoutExpired:
         return _fallback(f"timeout:{timeout_s}s", binary_path=str(bin_path))

@@ -27,6 +27,15 @@ _YIN_YANG_PREFIXES: tuple[str, ...] = (
 _BUS_MONKEYPATCH_MODULES: tuple[str, ...] = (
     "scripts.org_bus", "org_bus", "scripts.fractalpus_cli", "fractalpus_cli",
 )
+_BUS_DIRECTORY_NATIVE_SUBCOMMANDS: frozenset[str] = frozenset({"load", "resolve"})
+_BUS_STATUS_PYTHON_ONLY_FLAGS: frozenset[str] = frozenset({
+    "--manifest", "--registry-json", "--tree", "--ascii", "--summary",
+    "--format", "--include-retired", "--all-active", "--all",
+    "--only-active", "--max-age-hours",
+})
+_BUS_STATUS_PYTHON_ONLY_PREFIXES: tuple[str, ...] = tuple(
+    f"{flag}=" for flag in _BUS_STATUS_PYTHON_ONLY_FLAGS
+)
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 
 
@@ -217,7 +226,7 @@ def record_native_portal_receipt(
     ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     lat = round(max(0.0, float(elapsed_ms)), 3)
     base_ms = round(max(0.0, float(python_baseline_ms)), 3)
-    saved = round(base_ms - lat, 3) if used_native else 0.0
+    saved = round(max(0.0, base_ms - lat), 3) if used_native else 0.0
     sha = str(binary_sha256 or "")
 
     invoked_meta = {
@@ -329,6 +338,16 @@ def _route_hotpath(
             and (explicit_native or native_first)
             and not any(mod in sys.modules for mod in _BUS_MONKEYPATCH_MODULES)
         ):
+            if first == "directory":
+                sub = stripped_rest[1] if len(stripped_rest) > 1 else ""
+                if sub not in _BUS_DIRECTORY_NATIVE_SUBCOMMANDS:
+                    return None
+            elif first == "status" and any(
+                tok in _BUS_STATUS_PYTHON_ONLY_FLAGS
+                or tok.startswith(_BUS_STATUS_PYTHON_ONLY_PREFIXES)
+                for tok in stripped_rest[1:]
+            ):
+                return None
             return ("bus", ["bus", *stripped_rest])
         return None
     if cmd == "hooks":
@@ -390,28 +409,76 @@ def try_native_cli_hotpath(
             )
         return None
 
+    import json
     import subprocess
 
+    raw_timeout = os.environ.get("FRACTALPUS_NATIVE_PORTAL_TIMEOUT_S", "").strip()
+    try:
+        timeout_s = max(0.1, float(raw_timeout)) if raw_timeout else 2.0
+    except ValueError:
+        timeout_s = 2.0
+
     t0 = time.perf_counter()
-    proc: subprocess.CompletedProcess[Any] | None = None
+    proc: subprocess.CompletedProcess[str] | None = None
+    timed_out = False
     os_error_msg: str | None = None
     try:
-        proc = subprocess.run([str(exe), *forward_args], check=False, **_win_kwargs())
+        proc = subprocess.run(
+            [str(exe), *forward_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **_win_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        timed_out = True
     except OSError as exc:
         os_error_msg = str(exc)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     outcome = policy.classify_native_process_outcome(
         returncode=proc.returncode if proc is not None else None,
+        timed_out=timed_out,
         os_error=os_error_msg,
-        fallback_on_nonzero=False,
+        fallback_on_nonzero=True,
     )
-    if outcome.used_native:
+    if outcome.used_native and proc is not None:
+        stdout_text = proc.stdout or ""
+        if not stdout_text.strip():
+            _best_effort_record(
+                resolved_ledger, domain=domain, used_native=False,
+                elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason="native_empty_stdout",
+            )
+            return None
+        if "--json" in forward_args:
+            try:
+                json.loads(stdout_text)
+            except (ValueError, TypeError):
+                _best_effort_record(
+                    resolved_ledger, domain=domain, used_native=False,
+                    elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason="native_invalid_json",
+                )
+                return None
+        sys.stdout.write(stdout_text)
+        sys.stdout.flush()
+        stderr_text = proc.stderr or ""
+        if stderr_text:
+            sys.stderr.write(stderr_text)
+            sys.stderr.flush()
         _best_effort_record(
             resolved_ledger, domain=domain, used_native=True,
             elapsed_ms=elapsed_ms, binary_sha256=sha,
         )
         return 0
+    if timed_out:
+        _best_effort_record(
+            resolved_ledger, domain=domain, used_native=False,
+            elapsed_ms=elapsed_ms, binary_sha256=sha, fallback_reason=outcome.reason,
+        )
+        return None
     if os_error_msg is not None:
         _best_effort_record(
             resolved_ledger, domain=domain, used_native=False,

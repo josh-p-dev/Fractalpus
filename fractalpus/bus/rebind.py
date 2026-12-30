@@ -544,6 +544,17 @@ def cmd_rebind(args: argparse.Namespace) -> int:
         str(getattr(args, "to_parent", "") or "").strip()
         or str(getattr(args, "parent_cid", "") or "").strip()
     )
+    if not to_parent:
+        err_payload = {
+            "ok": False,
+            "action": "rebind",
+            "error": (
+                "Missing target parent conversation ID. "
+                "Provide --to-parent (or --new-cid / --cid / --parent-cid)."
+            ),
+        }
+        print(json.dumps(err_payload, indent=2), file=sys.stderr, flush=True)
+        return 2
     repo_root = str(getattr(args, "repo_root", "") or "")
     shifts_dir = str(getattr(args, "shifts_dir", "") or "")
     ops_hint = (
@@ -588,8 +599,12 @@ def cmd_rebind(args: argparse.Namespace) -> int:
         ops_dir=ops_hint,
         detail={"dry_run": bool(args.dry_run), "rc": rc, "rebound_count": len(rebound_list)},
     )
-    stream = sys.stderr if rc == 2 else sys.stdout
-    print(json.dumps(result, indent=2), file=stream, flush=True)
+    payload: dict[str, Any] = (
+        dict(result) if isinstance(result, dict) else {"action": "rebind", "result": result}
+    )
+    payload["ok"] = rc == 0
+    stream = sys.stdout if rc == 0 else sys.stderr
+    print(json.dumps(payload, indent=2), file=stream, flush=True)
     return rc
 
 
@@ -887,7 +902,7 @@ def register_rebind_commands(subparsers, org_bus_mod=None):
     p_rebind.add_argument("--all-active", action="store_true", help="Include all active shift cards (including standalone launch-sniper chats)")
     p_rebind.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="")
     p_rebind.add_argument("--from-parent", default="", help="Old parent CID whose live active children should be discovered and rebound")
-    p_rebind.add_argument("--to-parent", default="", help="New parent CID (takes precedence over --parent-cid)")
+    p_rebind.add_argument("--to-parent", "--new-cid", "--cid", dest="to_parent", default="", help="New parent CID (takes precedence over --parent-cid)")
     p_rebind.add_argument("--out-manifest", default="", help="Write a clean ready-to-watch manifest JSON containing surviving live children")
     p_rebind.add_argument("--dry-run", action="store_true")
     p_rebind.add_argument("--no-notify", action="store_true")
@@ -899,7 +914,7 @@ def register_rebind_commands(subparsers, org_bus_mod=None):
     p_rebind.add_argument("--slot", default="")
     p_rebind.add_argument("--rotation-seq", type=int, default=None, help="Explicit monotonic fencing token (>= 1) for logical role rebind")
     p_rebind.add_argument("--expected-rotation-seq", type=int, default=None, help="CAS expected current rotation_seq for logical role rebind")
-    p_rebind.add_argument("--logical-role", default="", help="Optional logical directory role key (e.g. @l0) to fence atomically during rebind")
+    p_rebind.add_argument("--logical-role", "--role-key", dest="logical_role", default="", help="Optional logical directory role key (e.g. @l0) to fence atomically during rebind")
     p_rebind.add_argument("--force", action="store_true", help="Override fencing token checks during emergency recovery")
     p_rebind.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
     p_rebind.set_defaults(func=_cmd_rebind)

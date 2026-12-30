@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import importlib
 import json
 import math
 import os
@@ -183,7 +182,7 @@ def emit_native_dispatch_ledger(
     elapsed_val = float(elapsed_ms)
     norm_key = _NON_ALNUM_RE.sub("_", str(domain).strip().lower()).strip("_") or "native"
     baseline_ms = float(python_baseline_ms if python_baseline_ms is not None else DEFAULT_PYTHON_BASELINE_MS.get(norm_key, 60.0))
-    saved_ms = round(baseline_ms - elapsed_val, 3) if is_native else 0.0
+    saved_ms = round(max(0.0, baseline_ms - elapsed_val), 3) if is_native else 0.0
     exec_id = execution_id or uuid.uuid4().hex
     cap_id = f"native_blood.{norm_key}"
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -224,11 +223,6 @@ def emit_native_dispatch_ledger(
     finally:
         os.close(fd)
     cap_mod = sys.modules.get("fractalpus.capability_discovery")
-    if cap_mod is None:
-        try:
-            cap_mod = importlib.import_module("fractalpus.capability_discovery")
-        except ImportError:
-            cap_mod = None
     cache = getattr(cap_mod, "_LEDGER_CACHE", None) if cap_mod is not None else None
     if isinstance(cache, dict):
         cache.pop(str(resolved), None)

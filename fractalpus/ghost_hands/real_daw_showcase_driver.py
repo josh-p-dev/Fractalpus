@@ -24,7 +24,7 @@ import shutil
 import struct
 import subprocess
 import wave
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,12 @@ from fractalpus.ghost_hands.privacy_rail import (
 )
 from fractalpus.ghost_hands.purity_auditor import (
     audit_capture_bundle,
+)
+from fractalpus.ghost_hands.real_daw_orchestral_composer import (
+    OrchestralScoreSpec,
+    build_orchestral_gui_action_plan,
+    build_original_orchestral_score,
+    verify_orchestral_composition_receipt,
 )
 
 __all__ = [
@@ -392,6 +398,8 @@ def build_real_daw_action_plan(
     duration_s: float = DEFAULT_DURATION_S,
     display: int = DEFAULT_DISPLAY,
     wm_class: str | Sequence[str] | None = None,
+    orchestral_score: OrchestralScoreSpec | None = None,
+    original_orchestral: bool = True,
 ) -> dict[str, Any]:
     """Build a deterministic Canon Law 1-compliant ``x11_xtest`` action plan for a real DAW."""
     daw_norm = (daw or "").strip().lower()
@@ -447,7 +455,7 @@ def build_real_daw_action_plan(
     actions.append({"backend": backend, "kind": "key_press", "key": "Return", "label": "confirm_wav_export"})
 
     validation = validate_real_daw_actions(actions)
-    return {
+    result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "daw": daw_norm,
         "display": display,
@@ -458,6 +466,19 @@ def build_real_daw_action_plan(
         "validation": validation,
         "actions": actions,
     }
+    if orchestral_score is not None or original_orchestral:
+        sf_str = str(soundfont_path) if soundfont_path is not None else None
+        score = orchestral_score or build_original_orchestral_score(soundfont_path=sf_str)
+        orchestral_plan = build_orchestral_gui_action_plan(
+            score,
+            daw=daw_norm,
+            display=display,
+            backend=backend,
+            soundfont_path=sf_str,
+        )
+        result["orchestral_score"] = score.summary()
+        result["orchestral_composition_plan"] = orchestral_plan
+    return result
 
 
 def run_real_daw_docker_seat(
@@ -470,6 +491,8 @@ def run_real_daw_docker_seat(
     soundfont_path: str | Path | None = None,
     live: bool = False,
     repo_root: Path | None = None,
+    orchestral_score: OrchestralScoreSpec | None = None,
+    runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Run or plan a real DAW Docker Xvfb/XTest seat."""
     if display < 2:
@@ -480,6 +503,7 @@ def run_real_daw_docker_seat(
         soundfont_path=soundfont_path,
         duration_s=duration_s,
         display=display,
+        orchestral_score=orchestral_score,
     )
 
     if not live:
@@ -498,7 +522,7 @@ def run_real_daw_docker_seat(
             "timestamp_utc": _utc_now_iso(),
         }
 
-    docker_bin = shutil.which("docker")
+    docker_bin = (shutil.which("docker") or "docker") if runner is not None else shutil.which("docker")
     if not docker_bin:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -515,7 +539,8 @@ def run_real_daw_docker_seat(
             "timestamp_utc": _utc_now_iso(),
         }
 
-    inspect_proc = subprocess.run(
+    exec_run = runner or subprocess.run
+    inspect_proc = exec_run(
         [docker_bin, "image", "inspect", image],
         capture_output=True,
         text=True,
@@ -570,7 +595,7 @@ def run_real_daw_docker_seat(
             "fi"
         ),
     ]
-    run_proc = subprocess.run(probe_cmd, capture_output=True, text=True, check=False, timeout=60)
+    run_proc = exec_run(probe_cmd, capture_output=True, text=True, check=False, timeout=60)
     if run_proc.returncode != 0:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -831,6 +856,7 @@ def assemble_real_daw_showcase(
     run_jev_vision: bool = False,
     live: bool = False,
     repo_root: Path | None = None,
+    orchestral_score: OrchestralScoreSpec | None = None,
 ) -> dict[str, Any]:
     """Assemble and seal a Canon Law 1 real DAW A/V showcase manifest."""
     out_dir = validate_real_daw_output_dir(output_dir, repo_root=repo_root)
@@ -841,6 +867,11 @@ def assemble_real_daw_showcase(
         wm_verification = verify_real_daw_wm_class(wm_class)
 
     audio_result = verify_orchestral_wav_quality(audio_path)
+    orchestral_receipt = verify_orchestral_composition_receipt(
+        audio_path,
+        score=orchestral_score or build_original_orchestral_score(),
+        wm_class=wm_class,
+    )
     purity_report = audit_capture_bundle(receipts_dir, strict=True)
     purity_dict = purity_report.to_dict()
     purity_ok = bool(purity_report.exit_code == 0 and not purity_report.shortcut_bypass_detected)
@@ -889,6 +920,7 @@ def assemble_real_daw_showcase(
         "exit_code": 0 if core_ok else (INPUT_PURITY_EXIT_CODE if not purity_ok else AUDIO_QUALITY_GATE_EXIT_CODE),
         "wm_class_verification": wm_verification,
         "audio_quality": audio_result,
+        "orchestral_composition": orchestral_receipt,
         "purity_audit": purity_dict,
         "mux_result": mux_result,
         "jev_vision": jev_receipt,

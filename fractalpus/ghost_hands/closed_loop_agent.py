@@ -871,3 +871,72 @@ class ClosedLoopAgent:
             menu_intent=menu_intent,
             text_payload=text_payload,
         )
+
+    def run_iterative_studio_refinement(
+        self,
+        checkpoint: Any,
+        *,
+        store: Any | None = None,
+        store_dir: str | None = None,
+        thresholds: Any | None = None,
+        evaluator: Callable[[int, Any], tuple[dict[str, float], tuple[str, ...]]] | None = None,
+        planner: Callable[[int, Mapping[str, float], Sequence[str]], Any] | None = None,
+        observation_provider: Callable[[Any], ObservationFrame] | None = None,
+        telemetry_emitter: Callable[[dict[str, Any]], Any] | None = None,
+        privacy_rail_enforced: bool = True,
+        resume: bool = False,
+        rollback_snapshot_id: str | None = None,
+    ) -> Any:
+        """Run the crash-safe iterative studio refinement loop through ``self.step``."""
+        from fractalpus.ghost_hands.iterative_studio_refiner import (
+            CreativeProjectCheckpoint,
+            IterativeStudioRefiner,
+            RefinementThresholds,
+            StudioProjectStore,
+        )
+
+        if store is None:
+            if store_dir is None:
+                raise ValueError("Either store or store_dir must be provided")
+            active_store = StudioProjectStore(
+                store_dir,
+                privacy_rail_enforced=privacy_rail_enforced,
+            )
+        else:
+            active_store = store
+
+        if isinstance(checkpoint, str):
+            project_id = checkpoint
+            if rollback_snapshot_id is not None:
+                active_checkpoint = active_store.rollback_to_snapshot(project_id, rollback_snapshot_id)
+            elif resume:
+                active_checkpoint = active_store.resume_from_checkpoint(project_id)
+            else:
+                active_checkpoint = active_store.load_checkpoint(project_id)
+        else:
+            active_checkpoint = checkpoint
+            if not isinstance(active_checkpoint, CreativeProjectCheckpoint):
+                raise TypeError(
+                    f"Expected CreativeProjectCheckpoint or project_id str, got {type(active_checkpoint).__name__}"
+                )
+            if rollback_snapshot_id is not None:
+                active_checkpoint = active_store.rollback_to_snapshot(
+                    active_checkpoint.project_id,
+                    rollback_snapshot_id,
+                )
+            elif resume:
+                active_checkpoint = active_store.resume_from_checkpoint(active_checkpoint.project_id)
+
+        active_thresholds = thresholds if thresholds is not None else RefinementThresholds()
+        refiner = IterativeStudioRefiner(
+            store=active_store,
+            step_executor=self.step,
+            thresholds=active_thresholds,
+            telemetry_emitter=telemetry_emitter,
+        )
+        return refiner.run(
+            active_checkpoint,
+            evaluator=evaluator,
+            planner=planner,
+            observation_provider=observation_provider,
+        )

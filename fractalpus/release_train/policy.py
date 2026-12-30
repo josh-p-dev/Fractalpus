@@ -21,6 +21,7 @@ class ReleaseTrainPolicy:
     require_ci_green: bool = True
     require_parity: bool = True
     require_behavioral_delta_gate: bool = True
+    require_monotonic_ratchet_gate: bool = True
     tag_prefix: str = "v"
     remote: str = "origin"
     github_repo: str = ""
@@ -151,6 +152,10 @@ def load_policy(
         require_behavioral_delta_gate=_coerce_bool(
             rt.get("require_behavioral_delta_gate"),
             defaults.require_behavioral_delta_gate,
+        ),
+        require_monotonic_ratchet_gate=_coerce_bool(
+            rt.get("require_monotonic_ratchet_gate"),
+            defaults.require_monotonic_ratchet_gate,
         ),
         tag_prefix=(
             str(rt.get("tag_prefix") if rt.get("tag_prefix") is not None else defaults.tag_prefix)

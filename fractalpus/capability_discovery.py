@@ -177,6 +177,22 @@ _MANAGED_BRIDGE_BODY = """\
 _JSON_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 
+def _read_text_with_bom_detection(path: Path, *, max_bytes: int | None = None) -> str:
+    """Read a text file with BOM detection (UTF-16 LE/BE, UTF-8 BOM, UTF-8 replace fallback)."""
+    if max_bytes is not None:
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes)
+    else:
+        raw = path.read_bytes()
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", errors="replace")
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
 def _read_json_safe(path: Path) -> dict[str, Any]:
     try:
         st = path.stat()
@@ -189,7 +205,7 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
     if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
         return dict(cached[2])
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(_read_text_with_bom_detection(path))
         result = data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
@@ -1148,7 +1164,7 @@ def _workflow_text_blob(repo_root: Path, workflow_files: list[str]) -> str:
     workflows_dir = repo_root / ".github" / "workflows"
     for fname in workflow_files:
         try:
-            parts.append((workflows_dir / fname).read_text(encoding="utf-8", errors="ignore"))
+            parts.append(_read_text_with_bom_detection(workflows_dir / fname))
         except OSError:
             continue
     return "\n".join(parts).lower()
@@ -1167,7 +1183,7 @@ def analyze_primitive_gaps(
     agents_path = root / "AGENTS.md"
     if agents_path.is_file():
         try:
-            agents_text = agents_path.read_text(encoding="utf-8", errors="ignore").lower()
+            agents_text = _read_text_with_bom_detection(agents_path).lower()
         except OSError:
             agents_text = ""
     workflow_files = list(signals.get("workflow_files") or [])
@@ -1346,7 +1362,7 @@ def analyze_primitive_gaps(
             root / "CLAUDE.md",
             root / ".cursor" / "rules" / "fractalpus.mdc",
         )
-        if p.is_file() and BRIDGE_START in p.read_text(encoding="utf-8", errors="ignore")
+        if p.is_file() and BRIDGE_START in _read_text_with_bom_detection(p)
     ]
     if bridge_files:
         _add(
@@ -1518,7 +1534,7 @@ def export_harness_bridges(
         target_path, header = _bridge_target(root, h)
         rel = target_path.relative_to(root).as_posix()
         existed = target_path.is_file()
-        existing_text = target_path.read_text(encoding="utf-8", errors="ignore") if existed else ""
+        existing_text = _read_text_with_bom_detection(target_path) if existed else ""
         desired_text = _merge_managed_block(existing_text, header=header)
 
         if not existed:
@@ -1961,7 +1977,7 @@ def _is_ops_gitignored(repo_root: Path) -> bool:
     """Fast stdlib check (no subprocesses) for whether ``.ops`` is gitignored."""
     gitignore_path = repo_root / ".gitignore"
     try:
-        text = gitignore_path.read_text(encoding="utf-8", errors="ignore")
+        text = _read_text_with_bom_detection(gitignore_path)
     except OSError:
         return False
     for raw_line in text.splitlines():

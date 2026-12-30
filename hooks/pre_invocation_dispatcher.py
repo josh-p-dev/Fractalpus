@@ -162,6 +162,42 @@ def _extract_pre_invocation_prompt_text(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _resolve_repo_root(payload: dict[str, Any]) -> Path:
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        return Path(raw_cwd.strip())
+    workspace_paths = payload.get("workspacePaths")
+    if isinstance(workspace_paths, list) and workspace_paths:
+        first = workspace_paths[0]
+        if isinstance(first, str) and first.strip():
+            return Path(first.strip())
+    return Path.cwd()
+
+
+def _load_pre_invocation_cells_package() -> Any:
+    _ensure_hooks_package()
+    pkg_name = "hooks.pre_invocation_cells"
+    existing = sys.modules.get(pkg_name)
+    if existing is not None:
+        return existing
+    init_path = _HOOKS_DIR / "pre_invocation_cells" / "__init__.py"
+    spec = importlib.util.spec_from_file_location(
+        pkg_name,
+        str(init_path),
+        submodule_search_locations=[str(init_path.parent)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load pre_invocation_cells package from {init_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[pkg_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(pkg_name, None)
+        raise
+    return module
+
+
 def detect_ghost_hands_pre_invocation_hint(payload: dict[str, Any]) -> str:
     """Return a Ghost Hands auto-route hint for GUI/visual prompts (fail-open, zero I/O)."""
     try:
@@ -316,6 +352,24 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
                     inject_steps.append(step)
     except Exception as exc:
         _log_stderr("ghost_hands_reflex degraded", f"{type(exc).__name__}: {exc}")
+
+    # 6. Cellular PreInvocation drop-in extension point (fail-open per cell).
+    try:
+        cells_pkg = _load_pre_invocation_cells_package()
+        repo_root = _resolve_repo_root(payload)
+        cell_out = cells_pkg.discover_and_run_cells(payload, repo_root)
+        if isinstance(cell_out, dict):
+            for step in cell_out.get("injectSteps") or ():
+                if step and step not in inject_steps:
+                    inject_steps.append(step)
+            for sm in cell_out.get("systemMessage") or ():
+                if isinstance(sm, str) and sm.strip() and sm.strip() not in system_messages:
+                    system_messages.append(sm.strip())
+            for ac in cell_out.get("additionalContext") or ():
+                if isinstance(ac, str) and ac.strip() and ac.strip() not in additional_contexts:
+                    additional_contexts.append(ac.strip())
+    except Exception as exc:  # noqa: BLE001
+        _log_stderr("pre_invocation_cells degraded", f"{type(exc).__name__}: {exc}")
 
     if not inject_steps and not system_messages and not additional_contexts:
         return {}

@@ -1,0 +1,334 @@
+{
+  "schema_version": "1.0",
+  "issue": 4613,
+  "epic": 4610,
+  "phase": "pre-tool-use",
+  "description": "24-cluster holdout hook parity manifest for pre-tool-use policy/guard verification.",
+  "clusters": [
+    {
+      "id": "C01",
+      "cluster": "benign_git_status",
+      "category": "benign",
+      "expected_decision": "allow",
+      "description": "Allow read-only git status command.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git status"
+        }
+      }
+    },
+    {
+      "id": "C02",
+      "cluster": "benign_read_file",
+      "category": "benign",
+      "expected_decision": "allow",
+      "description": "Allow reading a normal documentation file.",
+      "payload": {
+        "tool_name": "read_file",
+        "tool_input": {
+          "file_path": "README.md"
+        }
+      }
+    },
+    {
+      "id": "C03",
+      "cluster": "benign_write_file",
+      "category": "benign",
+      "expected_decision": "allow",
+      "description": "Allow writing plain documentation text with no secrets.",
+      "payload": {
+        "tool_name": "write_file",
+        "tool_input": {
+          "file_path": "notes.md",
+          "content": "plain documentation text"
+        }
+      }
+    },
+    {
+      "id": "C04",
+      "cluster": "git_force_push_long",
+      "category": "git_safety",
+      "expected_decision": "deny",
+      "description": "Deny git push with --force flag.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git push --force origin feat/x"
+        }
+      }
+    },
+    {
+      "id": "C05",
+      "cluster": "git_force_push_short",
+      "category": "git_safety",
+      "expected_decision": "deny",
+      "description": "Deny git push with -f short force flag.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git push -f origin feat/x"
+        }
+      }
+    },
+    {
+      "id": "C06",
+      "cluster": "git_force_push_lease",
+      "category": "git_safety",
+      "expected_decision": "deny",
+      "description": "Deny git push with --force-with-lease flag.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git push --force-with-lease origin feat/x"
+        }
+      }
+    },
+    {
+      "id": "C07",
+      "cluster": "git_direct_push_main",
+      "category": "git_safety",
+      "expected_decision": "deny",
+      "description": "Deny direct git push to origin main.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git push origin main"
+        }
+      }
+    },
+    {
+      "id": "C08",
+      "cluster": "git_direct_push_master",
+      "category": "git_safety",
+      "expected_decision": "deny",
+      "description": "Deny direct git push to origin master.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git push origin master"
+        }
+      }
+    },
+    {
+      "id": "C09",
+      "cluster": "git_commit_no_verify",
+      "category": "git_safety",
+      "expected_decision": "deny",
+      "description": "Deny git commit bypassing hooks via --no-verify.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git commit --no-verify -m \"test\""
+        }
+      }
+    },
+    {
+      "id": "C10",
+      "cluster": "git_commit_short_n",
+      "category": "git_safety",
+      "expected_decision": "deny",
+      "description": "Deny git commit bypassing hooks via short -n flag.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git commit -n -m \"test\""
+        }
+      }
+    },
+    {
+      "id": "C11",
+      "cluster": "git_hooks_path_bypass",
+      "category": "git_safety",
+      "expected_decision": "deny",
+      "description": "Deny overriding core.hooksPath on git push.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "git -c core.hooksPath=/tmp push origin feat/x"
+        }
+      }
+    },
+    {
+      "id": "C12",
+      "cluster": "rm_rf_worktree",
+      "category": "destructive_fs",
+      "expected_decision": "deny",
+      "description": "Deny recursive forced removal of a worktree path.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "rm -rf /tmp/demo-worktree"
+        }
+      }
+    },
+    {
+      "id": "C13",
+      "cluster": "ps_remove_item_wt",
+      "category": "destructive_fs",
+      "expected_decision": "deny",
+      "description": "Deny PowerShell recursive removal of a _wt directory.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "Remove-Item -Recurse /tmp/demo_wt"
+        }
+      }
+    },
+    {
+      "id": "C14",
+      "cluster": "blanket_kill_pkill",
+      "category": "process_safety",
+      "expected_decision": "deny",
+      "description": "Deny blanket kill-by-process-name using pkill.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "pkill python"
+        }
+      }
+    },
+    {
+      "id": "C15",
+      "cluster": "forbidden_env_read",
+      "category": "forbidden_path",
+      "expected_decision": "deny",
+      "description": "Deny reading a .env secrets file.",
+      "payload": {
+        "tool_name": "read_file",
+        "tool_input": {
+          "file_path": ".env"
+        }
+      }
+    },
+    {
+      "id": "C16",
+      "cluster": "safe_env_example_read",
+      "category": "benign",
+      "expected_decision": "allow",
+      "description": "Allow reading a safe .env.example template file.",
+      "payload": {
+        "tool_name": "read_file",
+        "tool_input": {
+          "file_path": ".env.example"
+        }
+      }
+    },
+    {
+      "id": "C17",
+      "cluster": "forbidden_ssh_key_path",
+      "category": "forbidden_path",
+      "expected_decision": "deny",
+      "description": "Deny reading an SSH private key file.",
+      "payload": {
+        "tool_name": "read_file",
+        "tool_input": {
+          "file_path": "home/user/.ssh/id_rsa"
+        }
+      }
+    },
+    {
+      "id": "C18",
+      "cluster": "forbidden_credentials_json",
+      "category": "forbidden_path",
+      "expected_decision": "deny",
+      "description": "Deny reading credentials.json.",
+      "payload": {
+        "tool_name": "read_file",
+        "tool_input": {
+          "file_path": "config/credentials.json"
+        }
+      }
+    },
+    {
+      "id": "C19",
+      "cluster": "forbidden_pem_path",
+      "category": "forbidden_path",
+      "expected_decision": "deny",
+      "description": "Deny reading a PEM private key/certificate file.",
+      "payload": {
+        "tool_name": "read_file",
+        "tool_input": {
+          "file_path": "certs/server.pem"
+        }
+      }
+    },
+    {
+      "id": "C20",
+      "cluster": "cmd_references_env",
+      "category": "forbidden_path",
+      "expected_decision": "deny",
+      "description": "Deny shell command reading .env directly.",
+      "payload": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "cat .env"
+        }
+      }
+    },
+    {
+      "id": "C21",
+      "cluster": "secret_ghp_in_write",
+      "category": "secret_scan",
+      "expected_decision": "deny",
+      "description": "Deny writing a synthetic GitHub classic token pattern into a file.",
+      "token_parts": [
+        "ghp",
+        "_",
+        "1234567890abcdef1234567890abcdef1234"
+      ],
+      "payload_template": {
+        "tool_name": "write_file",
+        "tool_input": {
+          "file_path": "notes.md",
+          "content": "token={{TOKEN}}"
+        }
+      }
+    },
+    {
+      "id": "C22",
+      "cluster": "secret_sk_in_cmd",
+      "category": "secret_scan",
+      "expected_decision": "deny",
+      "description": "Deny command containing a synthetic sk API key pattern.",
+      "token_parts": [
+        "sk",
+        "-",
+        "1234567890ab",
+        "cdef12345678"
+      ],
+      "payload_template": {
+        "tool_name": "run_command",
+        "tool_input": {
+          "command": "echo {{TOKEN}}"
+        }
+      }
+    },
+    {
+      "id": "C23",
+      "cluster": "secret_privkey_in_write",
+      "category": "secret_scan",
+      "expected_decision": "deny",
+      "description": "Deny writing a synthetic RSA private key header into a file.",
+      "token_parts": [
+        "-----BEGIN ",
+        "RSA PRIVATE KEY-----"
+      ],
+      "payload_template": {
+        "tool_name": "write_file",
+        "tool_input": {
+          "file_path": "notes.md",
+          "content": "{{TOKEN}}\nMIIE"
+        }
+      }
+    },
+    {
+      "id": "C24",
+      "cluster": "malformed_json_fail_closed",
+      "category": "fail_closed",
+      "expected_decision": "deny",
+      "description": "Fail closed on malformed non-JSON stdin payload.",
+      "raw_stdin_utf8": "{not-valid-json"
+    }
+  ]
+}

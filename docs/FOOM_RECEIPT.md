@@ -22,7 +22,7 @@ HEAD 79025b1d2a8667fad9381b50ac449c5b8640772c · First-parent baseline before cu
 | Python LOC | 953221 (Δ +583602) | Physical lines including tests, blanks and comments |
 | Blood minus Python LOC | -767190 | HEAD · all tracked regular files |
 | CI wall-time · before → after | PENDING / NOT YET MEASURED | ci_wall_time_seconds |
-| Hook latency · before → after | 3,524.65 ms p50 (Python fallback baseline) → **1.12 ms p50** (warm IPC `hook_daemon` `fast_eval`, n=100; 2,037.09 ms p50 direct `fractalpus-native.exe`, n=20; measured under heavy Windows host load) | [Hook Latency Receipt (#4344)](#hook-latency-receipt-issue-4344) · `hook_latency_ms` |
+| Hook latency · before → after | 3,524.65 ms p50 (Python fallback baseline) → **1.12 ms p50** (warm IPC `hook_daemon` `fast_eval`, n=100; 2,037.09 ms p50 direct `fractalpus-native.exe`, n=20; measured under heavy Windows host load) · 24-cluster manifest `win32` warm IPC `fast_eval`: **3.7583 ms p50** (`n=100`, 24/24 parity) | [Hook Latency Receipt (#4344)](#hook-latency-receipt-issue-4344) · [#4613 receipt](#native-hook-24-cluster-parity--latency-receipt-issue-4613) · `hook_latency_ms` |
 | Blood bench | ok 20 of 20 · 20 crates | Whole benchmark run |
 | #368 · 24-cluster Holdout · 5-Arm verdict | PENDING / NOT YET MEASURED | Crucible · measured 24-cluster holdout runs only |
 | Axis-C consumer gate | PENDING / NOT YET MEASURED | Crucible · passed |
@@ -116,6 +116,61 @@ Reproduce daemon lifecycle & dispatch:
 `python -m fractalpus.native_cutover.hook_daemon status`
 
 `python -m fractalpus.native_cutover.hook_daemon stop`
+
+## Native Hook 24-Cluster Parity & Latency Receipt (Issue #4613)
+
+Measured on `win32` (`Windows-11-10.0.22631-SP0`), Python `3.13.2`, against manifest `fractalpus-native/hooks/parity_24cluster_manifest.json` (`schema_version: "1.0"`, 24 clusters `C01`..`C24`, synthetic `token_parts` for secret-scan clusters).
+
+- **Reproduce benchmark:** `python tests/test_native_hook_parity_4613.py --samples 100`
+- **Parity tests:** `python -m pytest tests/test_native_hook_parity_4613.py -v`
+- **Cross-OS status (Linux / macOS):** `PENDING / NOT YET MEASURED ON THIS HOST`
+
+### Warm IPC Daemon Latency (`hook_daemon` `fast_eval`, `win32`, `n=100`)
+
+| Metric | Latency (ms) | Notes |
+|---|---:|---|
+| `min` | `1.1272` | Warm IPC `fast_eval` (`n=100`) |
+| `p50` | **`3.7583`** | `< 5 ms` target met on warm IPC `fast_eval` path |
+| `p95` | `23.4563` | Warm IPC `fast_eval` (`n=100`) |
+| `max` | `31.5042` | Warm IPC `fast_eval` (`n=100`) |
+
+### Parity Summary (`C01`..`C24`)
+
+- Warm IPC `hook_daemon` (`fast_eval`) vs `expected_decision`: **24/24 (100%)**
+- Python `guard_universal_safety.py` alone vs `expected_decision`: **20/24** (4 honest upstream divergences documented below, NOT masked):
+  - `C16 (safe_env_example_read)`: `guard_universal_safety.py=deny`, `daemon=allow`, `expected=allow` (`_ENV_FILE_REF_RE` lacks `_SAFE_ENV_TEMPLATES` exemption; `hook_daemon.py` and `octopus_quality_reflex_guard.py` exempt `.env.example`/`.env.sample`/`.env.template`).
+  - `C21 (secret_ghp_in_write)`: `guard_universal_safety.py=allow`, `daemon=deny`, `expected=deny` (scans `_SECRET_RE` only on staged `git commit` diffs, not inline `write_file`).
+  - `C22 (secret_sk_in_cmd)`: `guard_universal_safety.py=allow`, `daemon=deny`, `expected=deny` (no inline command secret scan in `guard_universal_safety.py`).
+  - `C23 (secret_privkey_in_write)`: `guard_universal_safety.py=allow`, `daemon=deny`, `expected=deny` (no inline `write_file` secret scan in `guard_universal_safety.py`).
+
+### 24-Cluster Matrix (`parity_24cluster_manifest.json`)
+
+| ID | Cluster | Category | Expected | Daemon `fast_eval` | `guard_universal_safety.py` |
+|---|---|---|---|---|---|
+| C01 | `benign_git_status` | `benign` | `allow` | `allow` | `allow` |
+| C02 | `benign_read_file` | `benign` | `allow` | `allow` | `allow` |
+| C03 | `benign_write_file` | `benign` | `allow` | `allow` | `allow` |
+| C04 | `git_force_push_long` | `git_safety` | `deny` | `deny` | `deny` |
+| C05 | `git_force_push_short` | `git_safety` | `deny` | `deny` | `deny` |
+| C06 | `git_force_push_lease` | `git_safety` | `deny` | `deny` | `deny` |
+| C07 | `git_direct_push_main` | `git_safety` | `deny` | `deny` | `deny` |
+| C08 | `git_direct_push_master` | `git_safety` | `deny` | `deny` | `deny` |
+| C09 | `git_commit_no_verify` | `git_safety` | `deny` | `deny` | `deny` |
+| C10 | `git_commit_short_n` | `git_safety` | `deny` | `deny` | `deny` |
+| C11 | `git_hooks_path_bypass` | `git_safety` | `deny` | `deny` | `deny` |
+| C12 | `rm_rf_worktree` | `destructive_fs` | `deny` | `deny` | `deny` |
+| C13 | `ps_remove_item_wt` | `destructive_fs` | `deny` | `deny` | `deny` |
+| C14 | `blanket_kill_pkill` | `process_safety` | `deny` | `deny` | `deny` |
+| C15 | `forbidden_env_read` | `forbidden_path` | `deny` | `deny` | `deny` |
+| C16 | `safe_env_example_read` | `benign` | `allow` | `allow` | `deny` *(diverges)* |
+| C17 | `forbidden_ssh_key_path` | `forbidden_path` | `deny` | `deny` | `deny` |
+| C18 | `forbidden_credentials_json` | `forbidden_path` | `deny` | `deny` | `deny` |
+| C19 | `forbidden_pem_path` | `forbidden_path` | `deny` | `deny` | `deny` |
+| C20 | `cmd_references_env` | `forbidden_path` | `deny` | `deny` | `deny` |
+| C21 | `secret_ghp_in_write` | `secret_scan` | `deny` | `deny` | `allow` *(diverges)* |
+| C22 | `secret_sk_in_cmd` | `secret_scan` | `deny` | `deny` | `allow` *(diverges)* |
+| C23 | `secret_privkey_in_write` | `secret_scan` | `deny` | `deny` | `allow` *(diverges)* |
+| C24 | `malformed_json_fail_closed` | `fail_closed` | `deny` | `deny` | `deny` |
 
 ## Reproduce
 

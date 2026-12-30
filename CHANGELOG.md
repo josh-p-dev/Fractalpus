@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v5.10.0] - 2026-12-30
+
+Milestone minor release completing three major epics: Mega-Swarm Hardware Diet & Multi-Project Unlimited Fan-Out (Epic `#4695`), Ghost Hands Unleashed (Epic `#4600` 11/11), and Native Blood Core (Epic `#4610` 4/4).
+
+### Added — Mega-Swarm Hardware Diet & Multi-Project Unlimited Fan-Out (Epic `#4695` Complete)
+- **`#4696` (`#4710`):** PowerShell `-NoProfile -NonInteractive` across internal spawns (23x faster Windows shells: 7,222 ms -> 311 ms) and non-destructive `doctor --check env.powershell_profile`.
+- **`#4697` (`#4709`):** Cross-project machine-wide RAM/CPU pressure broker (stdlib live OS free RAM + CPUs, dead-PID reclamation, zero invented caps) and automatic shared `CARGO_TARGET_DIR`.
+- **`#4698` (`#4708`):** Auto-force ephemeral worktree cleanup in `retire-and-prune` and orphan watchdog (fail-closed on dirty tracked source edits).
+- **`#4699` (`#4711`):** Sub-second Windows hot paths (`subpackage_wiring_coverage` 46x faster import / 73x faster 100 ms audit; `_check_compiled_code_guards` 3,760x faster 1.76 ms).
+- **`#4700` (`#4712`):** Unified multi-repo single-process Autopilot hub (71.5 MB RSS for 3 repos instead of ~950 MB per repo).
+
+### Added — Ghost Hands Unleashed (Epic `#4600` 11/11 Complete)
+- **`#4625` (`#4707`):** Wave 12F active S2 SmartScripts v2 compiler, unified visual+motor DAG nodes, spatial-visual atlas, and heavy-app native drivers (Blender `bpy` beat-sync, DAW OSC/MIDI loopback 1.03 ms, multi-tab browser).
+
+### Added — Native Blood Core (Epic `#4610` 4/4 Complete)
+- **`#4612` (`#4713`):** Native Blood System-0 Autopilot Tick (`p50=23.52 ms`), completing the 4/4 native Blood core migration alongside bus/hooks/CLI.
+
+### Fixed
+- **`#4719`:** Restore `jev_s1` string-question compatibility with node-level `wire_type` in SmartScripts v2 DAG validation.
+
 ## [v5.9.6] - 2026-12-30
 
 Patch release completing Epic `#4605` (Downstream DX, Mission Control, Economics & Federation) alongside Ghost Hands hybrid CDP + native OS workflows, live Windows named-pipe/SHM IPC, temporal A/V ring buffer, sub-2s Tier-B approval & PiP UX, Crucible regression leaderboard, 3-OS functional smoke suite, 24-cluster native Blood hook parity, and release-notes mention hygiene.

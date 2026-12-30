@@ -227,6 +227,9 @@ def _load_hooks_module(module_name: str, repo_root: Path | None = None) -> Any:
         if not mod_path.is_file():
             continue
         cache_key = f"hooks.{module_name}"
+        existing = sys.modules.get(cache_key)
+        if existing is not None:
+            return existing
         spec = importlib.util.spec_from_file_location(cache_key, str(mod_path))
         if spec is None or spec.loader is None:
             continue

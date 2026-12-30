@@ -188,7 +188,14 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
                 os.fsync(handle.fileno())
             except OSError:
                 pass
-        os.replace(tmp_name, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -646,28 +653,52 @@ def start_daemon(
     if repo_root is not None:
         cmd.extend(["--repo-root", str(Path(repo_root).resolve())])
 
+    stderr_fd, stderr_path = tempfile.mkstemp(
+        prefix=".hook_daemon_stderr.",
+        suffix=".log",
+        dir=str(ep_path.parent) if ep_path.parent.is_dir() else None,
+    )
+    os.close(stderr_fd)
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
         "close_fds": True,
         "creationflags": _WIN32_NO_WINDOW,
     }
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    with open(stderr_path, "wb") as stderr_handle:
+        proc = subprocess.Popen(cmd, stderr=stderr_handle, **popen_kwargs)
+
+    def _read_and_cleanup_stderr() -> str:
+        detail = ""
+        try:
+            detail = Path(stderr_path).read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+        try:
+            os.unlink(stderr_path)
+        except OSError:
+            pass
+        return detail
+
     deadline = time.monotonic() + float(startup_timeout_s)
     last_status: dict[str, Any] = {"ok": False, "running": False, "error": "startup_timeout"}
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"hook_daemon exited prematurely with code {proc.returncode}")
+            detail = _read_and_cleanup_stderr()
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"hook_daemon exited prematurely with code {proc.returncode}{suffix}")
         status = ping_daemon(state_path=ep_path, timeout_s=0.25)
         if status.get("ok") and status.get("pid") == proc.pid:
+            _read_and_cleanup_stderr()
             return status
         last_status = status
         time.sleep(0.05)
-    raise RuntimeError(f"hook_daemon failed to start within {startup_timeout_s}s: {last_status}")
+    detail = _read_and_cleanup_stderr()
+    suffix = f" (stderr: {detail})" if detail else ""
+    raise RuntimeError(f"hook_daemon failed to start within {startup_timeout_s}s: {last_status}{suffix}")
 
 
 def ensure_daemon_running(

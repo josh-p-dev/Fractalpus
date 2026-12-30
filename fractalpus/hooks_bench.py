@@ -104,6 +104,9 @@ def _load_hook_daemon_module(repo_root: Path | None) -> Any:
         if not mod_path.is_file():
             continue
         cache_key = "hooks.hook_daemon"
+        existing = sys.modules.get(cache_key)
+        if existing is not None:
+            return existing
         spec = importlib.util.spec_from_file_location(cache_key, str(mod_path))
         if spec is None or spec.loader is None:
             continue

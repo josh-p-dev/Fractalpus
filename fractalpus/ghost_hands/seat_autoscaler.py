@@ -16,7 +16,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from fractalpus.ghost_hands.aimd_governor import probe_host_telemetry
+from fractalpus.ghost_hands.aimd_governor import (
+    AimdConcurrencyGovernor,
+    AimdDecision,
+    HostTelemetry,
+    probe_host_telemetry,
+)
+from fractalpus.vitals.common import windows_silent_subprocess_kwargs
 
 _LOG = logging.getLogger(__name__)
 
@@ -36,6 +42,20 @@ class SeatProfile:
     cpu_cores_per_seat: float
     gpu_vram_mb_per_seat: float
     uses_gpu_when_available: bool
+
+    def to_host_telemetry(self) -> HostTelemetry:
+        """Convert to a unified HostTelemetry snapshot for AimdConcurrencyGovernor."""
+        return HostTelemetry(
+            free_ram_mb=self.free_ram_mb,
+            total_ram_mb=self.total_ram_mb,
+            cpu_percent=self.cpu_percent,
+            timestamp=self.timestamp,
+            source=self.source,
+            free_vram_mb=self.gpu.free_vram_mb,
+            total_vram_mb=self.gpu.total_vram_mb,
+            gpu_temp_c=self.gpu.gpu_temp_c,
+            cuda_available=self.gpu.cuda_available,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +111,20 @@ class GpuTelemetry:
     gpu_temp_c: float | None = None
     gpu_count: int = 0
 
+    def to_host_telemetry(self) -> HostTelemetry:
+        """Convert to a unified HostTelemetry snapshot for AimdConcurrencyGovernor."""
+        return HostTelemetry(
+            free_ram_mb=self.free_ram_mb,
+            total_ram_mb=self.total_ram_mb,
+            cpu_percent=self.cpu_percent,
+            timestamp=self.timestamp,
+            source=self.source,
+            free_vram_mb=self.gpu.free_vram_mb,
+            total_vram_mb=self.gpu.total_vram_mb,
+            gpu_temp_c=self.gpu.gpu_temp_c,
+            cuda_available=self.gpu.cuda_available,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "cuda_available": self.cuda_available,
@@ -114,6 +148,20 @@ class SeatHostTelemetry:
     gpu: GpuTelemetry
     timestamp: float
     source: str
+
+    def to_host_telemetry(self) -> HostTelemetry:
+        """Convert to a unified HostTelemetry snapshot for AimdConcurrencyGovernor."""
+        return HostTelemetry(
+            free_ram_mb=self.free_ram_mb,
+            total_ram_mb=self.total_ram_mb,
+            cpu_percent=self.cpu_percent,
+            timestamp=self.timestamp,
+            source=self.source,
+            free_vram_mb=self.gpu.free_vram_mb,
+            total_vram_mb=self.gpu.total_vram_mb,
+            gpu_temp_c=self.gpu.gpu_temp_c,
+            cuda_available=self.gpu.cuda_available,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -144,6 +192,20 @@ class ScalingDecision:
     ram_seat_capacity: int
     cpu_seat_capacity: int
     gpu_vram_seat_capacity: int | None
+
+    def to_host_telemetry(self) -> HostTelemetry:
+        """Convert to a unified HostTelemetry snapshot for AimdConcurrencyGovernor."""
+        return HostTelemetry(
+            free_ram_mb=self.free_ram_mb,
+            total_ram_mb=self.total_ram_mb,
+            cpu_percent=self.cpu_percent,
+            timestamp=self.timestamp,
+            source=self.source,
+            free_vram_mb=self.gpu.free_vram_mb,
+            total_vram_mb=self.gpu.total_vram_mb,
+            gpu_temp_c=self.gpu.gpu_temp_c,
+            cuda_available=self.gpu.cuda_available,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -204,6 +266,7 @@ def probe_gpu_telemetry(
                 text=True,
                 timeout=timeout_seconds,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         else:
             raw = nvidia_smi_runner(cmd, timeout_seconds)
@@ -307,6 +370,7 @@ def _probe_macos_memory() -> tuple[float, float] | None:
             text=True,
             timeout=2.0,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if total_proc.returncode != 0:
             return None
@@ -317,6 +381,7 @@ def _probe_macos_memory() -> tuple[float, float] | None:
             text=True,
             timeout=2.0,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if vm_proc.returncode != 0:
             return None
@@ -561,6 +626,241 @@ class SeatAutoScaler:
             ram_seat_capacity=ram_seat_capacity,
             cpu_seat_capacity=cpu_seat_capacity,
             gpu_vram_seat_capacity=gpu_vram_seat_capacity,
+        )
+
+    def step_aimd(
+        self,
+        *,
+        governor: AimdConcurrencyGovernor,
+        seat_profile: str = "browser",
+        current_seats: int = 1,
+        retry_after_seconds: float | None = None,
+        api_429_count: int = 0,
+        telemetry: SeatHostTelemetry | None = None,
+        provision_seat: Callable[[int], Any] | None = None,
+        release_seat: Callable[[int], Any] | None = None,
+    ) -> AimdSeatStepReceipt:
+        """Execute one closed-loop AIMD + hardware headroom step and reconcile seats."""
+        snap = telemetry if telemetry is not None else self._telemetry_probe()
+        scaling_decision = self.evaluate(
+            seat_profile=seat_profile,
+            current_seats=current_seats,
+            retry_after_seconds=retry_after_seconds,
+            api_429_count=api_429_count,
+            telemetry=snap,
+        )
+        host_tel = snap.to_host_telemetry()
+        if api_429_count > 0 or (retry_after_seconds is not None and retry_after_seconds > 0.0):
+            aimd_decision = governor.record_http_429(
+                retry_after_seconds=retry_after_seconds if retry_after_seconds is not None else 5.0,
+                telemetry=host_tel,
+            )
+        else:
+            aimd_decision = governor.evaluate(telemetry=host_tel)
+
+        if aimd_decision.action == "hold":
+            desired_seats = max(1, min(current_seats, scaling_decision.target_seats))
+        else:
+            desired_seats = max(1, min(aimd_decision.new_concurrency, scaling_decision.target_seats))
+
+        active_seats, provisioned, released = reconcile_seats(
+            current_seats=current_seats,
+            target_seats=desired_seats,
+            provision_seat=provision_seat,
+            release_seat=release_seat,
+        )
+        return AimdSeatStepReceipt(
+            seat_profile=seat_profile,
+            previous_active_seats=current_seats,
+            active_seats=active_seats,
+            desired_seats=desired_seats,
+            provisioned_seats=provisioned,
+            released_seats=released,
+            scaling_decision=scaling_decision,
+            aimd_decision=aimd_decision,
+            timestamp=float(self._clock()),
+        )
+
+
+@dataclass(frozen=True)
+class AimdSeatStepReceipt:
+    """Closed-loop receipt combining hardware headroom, AIMD state, and seat reconciliation."""
+
+    seat_profile: str
+    previous_active_seats: int
+    active_seats: int
+    desired_seats: int
+    provisioned_seats: int
+    released_seats: int
+    scaling_decision: ScalingDecision
+    aimd_decision: AimdDecision
+    timestamp: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seat_profile": self.seat_profile,
+            "previous_active_seats": self.previous_active_seats,
+            "active_seats": self.active_seats,
+            "desired_seats": self.desired_seats,
+            "provisioned_seats": self.provisioned_seats,
+            "released_seats": self.released_seats,
+            "scaling_decision": self.scaling_decision.to_dict(),
+            "aimd_decision": self.aimd_decision.to_dict(),
+            "timestamp": self.timestamp,
+        }
+
+
+def reconcile_seats(
+    *,
+    current_seats: int,
+    target_seats: int,
+    provision_seat: Callable[[int], Any] | None = None,
+    release_seat: Callable[[int], Any] | None = None,
+) -> tuple[int, int, int]:
+    """Reconcile active seats toward target_seats via provision/release callbacks.
+
+    Returns ``(new_active_seats, provisioned_count, released_count)``.
+    """
+    if current_seats < 0 or target_seats < 0:
+        raise ValueError("current_seats and target_seats must be >= 0")
+
+    provisioned = 0
+    released = 0
+    active = current_seats
+
+    if target_seats > active:
+        for seat_num in range(active + 1, target_seats + 1):
+            if provision_seat is not None:
+                provision_seat(seat_num)
+            provisioned += 1
+        active = target_seats
+    elif target_seats < active:
+        for seat_num in range(active, target_seats, -1):
+            if release_seat is not None:
+                release_seat(seat_num)
+            released += 1
+        active = target_seats
+
+    return active, provisioned, released
+
+
+class AimdSeatAutoscalerLoop:
+    """Closed-loop AIMD elastic seat controller for multi-seat Ghost Hands.
+
+    Connects live host telemetry (RAM, CPU, GPU VRAM/thermal) and HTTP 429 /
+    Retry-After backpressure directly to ``SeatAutoScaler``,
+    ``AimdConcurrencyGovernor``, and seat provision/release callbacks with zero
+    hardcoded seat ceilings.
+    """
+
+    def __init__(
+        self,
+        *,
+        seat_profile: str = "browser",
+        initial_seats: int = 1,
+        additive_step: int = 1,
+        backoff_factor: float = 0.5,
+        min_free_ram_mb: float = 1024.0,
+        max_cpu_percent: float = 85.0,
+        min_free_vram_mb: float | None = None,
+        max_gpu_temp_c: float | None = 83.0,
+        scaler: SeatAutoScaler | None = None,
+        governor: AimdConcurrencyGovernor | None = None,
+        telemetry_probe: Callable[[], SeatHostTelemetry] | None = None,
+        clock: Callable[[], float] | None = None,
+        provision_seat: Callable[[int], Any] | None = None,
+        release_seat: Callable[[int], Any] | None = None,
+    ) -> None:
+        if seat_profile not in SEAT_PROFILES:
+            valid = ", ".join(sorted(SEAT_PROFILES))
+            raise ValueError(f"Unknown seat_profile {seat_profile!r}; expected one of: {valid}")
+        if initial_seats < 1:
+            raise ValueError("initial_seats must be >= 1")
+
+        self._seat_profile = seat_profile
+        self._active_seats = int(initial_seats)
+        self._clock = clock if clock is not None else time.time
+        self._scaler = (
+            scaler
+            if scaler is not None
+            else SeatAutoScaler(
+                ram_reserve_mb=min_free_ram_mb,
+                backoff_factor=backoff_factor,
+                thermal_throttle_c=max_gpu_temp_c if max_gpu_temp_c is not None else 83.0,
+                thermal_critical_c=max(
+                    90.0, max_gpu_temp_c if max_gpu_temp_c is not None else 90.0
+                ),
+                telemetry_probe=telemetry_probe,
+                clock=self._clock,
+            )
+        )
+        self._governor = (
+            governor
+            if governor is not None
+            else AimdConcurrencyGovernor(
+                initial_concurrency=initial_seats,
+                additive_step=additive_step,
+                backoff_factor=backoff_factor,
+                min_free_ram_mb=min_free_ram_mb,
+                max_cpu_percent=max_cpu_percent,
+                min_free_vram_mb=min_free_vram_mb,
+                max_gpu_temp_c=max_gpu_temp_c,
+                clock=self._clock,
+            )
+        )
+        self._provision_seat = provision_seat
+        self._release_seat = release_seat
+        self._last_receipt: AimdSeatStepReceipt | None = None
+
+    @property
+    def active_seats(self) -> int:
+        return self._active_seats
+
+    @property
+    def governor(self) -> AimdConcurrencyGovernor:
+        return self._governor
+
+    @property
+    def scaler(self) -> SeatAutoScaler:
+        return self._scaler
+
+    @property
+    def last_receipt(self) -> AimdSeatStepReceipt | None:
+        return self._last_receipt
+
+    def step(
+        self,
+        *,
+        telemetry: SeatHostTelemetry | None = None,
+        retry_after_seconds: float | None = None,
+        api_429_count: int = 0,
+    ) -> AimdSeatStepReceipt:
+        """Run one closed-loop evaluate -> AIMD -> reconcile iteration."""
+        receipt = self._scaler.step_aimd(
+            governor=self._governor,
+            seat_profile=self._seat_profile,
+            current_seats=self._active_seats,
+            retry_after_seconds=retry_after_seconds,
+            api_429_count=api_429_count,
+            telemetry=telemetry,
+            provision_seat=self._provision_seat,
+            release_seat=self._release_seat,
+        )
+        self._active_seats = receipt.active_seats
+        self._last_receipt = receipt
+        return receipt
+
+    def record_http_429(
+        self,
+        retry_after_seconds: float = 5.0,
+        *,
+        telemetry: SeatHostTelemetry | None = None,
+    ) -> AimdSeatStepReceipt:
+        """Apply immediate 429 multiplicative backoff and release excess seats."""
+        return self.step(
+            telemetry=telemetry,
+            retry_after_seconds=retry_after_seconds,
+            api_429_count=1,
         )
 
 

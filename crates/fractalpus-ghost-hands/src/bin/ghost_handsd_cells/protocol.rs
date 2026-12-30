@@ -675,6 +675,18 @@ impl DaemonState {
                     Err(e) => Self::json_err(&id, &format!("serialize_failed:{e}")),
                 }
             }
+            "temporal_ring_start"
+            | "temporal_ring_stop"
+            | "temporal_ring_status"
+            | "temporal_ring_push_frame"
+            | "temporal_ring_push_audio"
+            | "capture_clip" => {
+                match super::temporal_ring_rpc::handle_temporal_ring_op(op, params) {
+                    Some(Ok(val)) => Self::json_ok(&id, val),
+                    Some(Err(err)) => Self::json_err(&id, &err),
+                    None => Self::json_err(&id, "unknown_op"),
+                }
+            }
             "shutdown" => {
                 self.shutdown.store(true, Ordering::Release);
                 let _ = self.cleanup_managed_desktops();

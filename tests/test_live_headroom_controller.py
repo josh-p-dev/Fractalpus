@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 
 import pytest
 
+import fractalpus.commands
 from fractalpus.cli import main as cli_main
 from fractalpus.ghost_hands.live_headroom_controller import (
     HeadroomDecision,
@@ -254,6 +256,47 @@ def test_cli_gh_headroom_ctrl_json_entrypoint(capsys: pytest.CaptureFixture[str]
     assert required_fields.issubset(payload)
     assert payload["previous_window"] == 16
     assert payload["next_window"] == 8
+    assert payload["action"] == "backoff"
+    assert payload["limiting_factor"] == "http_429"
+    assert payload["prefer_gpu"] is False
+    assert payload["gpu_device_index"] == 0
+    assert payload["retry_after_until"] is not None
+    assert payload["provenance"] == "live_verified"
+
+
+def test_commands_entrypoint_discovers_and_runs_gh_headroom_ctrl(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    specs = fractalpus.commands.discover_commands()
+    assert "gh-headroom-ctrl" in specs
+    spec = specs["gh-headroom-ctrl"]
+    assert spec.group == "ghost-hands"
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    fractalpus.commands.register_all_commands(subparsers)
+
+    args = parser.parse_args(
+        [
+            "gh-headroom-ctrl",
+            "--current-window",
+            "20",
+            "--http-429-count",
+            "2",
+            "--retry-after",
+            "15.0",
+            "--no-prefer-gpu",
+            "--gpu-device",
+            "0",
+            "--json",
+        ]
+    )
+    rc = args.func(args)
+    assert rc == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["previous_window"] == 20
+    assert payload["next_window"] == 10
     assert payload["action"] == "backoff"
     assert payload["limiting_factor"] == "http_429"
     assert payload["prefer_gpu"] is False

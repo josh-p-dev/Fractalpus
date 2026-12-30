@@ -430,6 +430,39 @@ def _execute_rollback(
     return None
 
 
+def _verify_rollback_fencing(
+    receipt: dict[str, Any],
+    *,
+    mgr: ResourceLeaseManager,
+    fencing_tokens: dict[str, int],
+    owner_cid: str,
+    fencing_lost_event: threading.Event,
+    heartbeat_errors: list[str],
+) -> None:
+    """Mark ``receipt`` failed with ``fencing_lost`` if fencing was lost during rollback."""
+    if not fencing_tokens:
+        return
+    if fencing_lost_event.is_set():
+        receipt["ok"] = False
+        receipt["outcome"] = "fencing_lost"
+        receipt["error"] = "; ".join(heartbeat_errors) or "lease fencing lost during rollback"
+        return
+    for res, tok in fencing_tokens.items():
+        try:
+            check = mgr.verify(res, tok, owner_cid=owner_cid)
+        except (LeaseOwnershipError, LeaseContentionError, LeaseError, OSError, ValueError) as exc:
+            receipt["ok"] = False
+            receipt["outcome"] = "fencing_lost"
+            receipt["error"] = f"rollback fencing verify raised for '{res}' (token={tok}): {exc}"
+            return
+        if not isinstance(check, dict) or not check.get("ok", False):
+            check_reason = check.get("reason", "unknown") if isinstance(check, dict) else "invalid_response"
+            receipt["ok"] = False
+            receipt["outcome"] = "fencing_lost"
+            receipt["error"] = f"rollback fencing verification failed for '{res}' (token={tok}): {check_reason}"
+            return
+
+
 def _run_lane(
     repo: FleetRepo,
     *,
@@ -594,11 +627,25 @@ def _run_lane(
                     fencing_lost_event=fencing_lost_event if fencing_tokens else None,
                 )
                 if rollback_receipt is not None:
+                    if fencing_tokens:
+                        _verify_rollback_fencing(
+                            rollback_receipt,
+                            mgr=mgr,
+                            fencing_tokens=fencing_tokens,
+                            owner_cid=lane_cid,
+                            fencing_lost_event=fencing_lost_event,
+                            heartbeat_errors=heartbeat_errors,
+                        )
                     lane_result["rollback"] = rollback_receipt
                     if rollback_receipt.get("ok"):
                         lane_result["status"] = "rolled_back"
                         lane_result["rolled_back"] = True
                         lane_result["rollback_completed"] = True
+                    elif rollback_receipt.get("outcome") == "fencing_lost":
+                        lane_result["outcome"] = "fencing_lost"
+                        lane_result["error"] = str(rollback_receipt.get("error") or exec_error)
+                        lane_result["rolled_back"] = False
+                        lane_result["rollback_completed"] = False
     finally:
         stop_event.set()
         if hb_thread is not None:
@@ -1072,25 +1119,14 @@ def rollback_wave(
                 fencing_lost_event=fencing_lost_event if fresh_tokens else None,
             )
             if receipt is not None and fresh_tokens:
-                if fencing_lost_event.is_set():
-                    receipt["ok"] = False
-                    receipt["outcome"] = "fencing_lost"
-                    receipt["error"] = "; ".join(heartbeat_errors) or "lease fencing lost during rollback"
-                else:
-                    for res, tok in fresh_tokens.items():
-                        try:
-                            check = mgr.verify(res, tok, owner_cid=rb_cid)
-                        except (LeaseOwnershipError, LeaseContentionError, LeaseError, OSError, ValueError) as exc:
-                            receipt["ok"] = False
-                            receipt["outcome"] = "fencing_lost"
-                            receipt["error"] = f"rollback fencing verify raised for '{res}' (token={tok}): {exc}"
-                            break
-                        if not isinstance(check, dict) or not check.get("ok", False):
-                            check_reason = check.get("reason", "unknown") if isinstance(check, dict) else "invalid_response"
-                            receipt["ok"] = False
-                            receipt["outcome"] = "fencing_lost"
-                            receipt["error"] = f"rollback fencing verification failed for '{res}' (token={tok}): {check_reason}"
-                            break
+                _verify_rollback_fencing(
+                    receipt,
+                    mgr=mgr,
+                    fencing_tokens=fresh_tokens,
+                    owner_cid=rb_cid,
+                    fencing_lost_event=fencing_lost_event,
+                    heartbeat_errors=heartbeat_errors,
+                )
         finally:
             stop_event.set()
             if hb_thread is not None:
@@ -1155,10 +1191,22 @@ def rollback_wave(
 
     if state_path is not None:
         updated_state = dict(state) if isinstance(state, dict) else {"name": manifest.name, "waves": waves}
+        prev_failed = (
+            {r for r in state.get("failed_repos", ()) if isinstance(r, str)}
+            if isinstance(state, dict)
+            else set()
+        )
+        prev_rolled_back = (
+            {r for r in state.get("rolled_back_repos", ()) if isinstance(r, str)}
+            if isinstance(state, dict)
+            else set()
+        )
+        compensated = set(rolled_back_repos) | set(already_rolled_back_repos)
+        merged_failed = (prev_failed | set(roots)) - compensated
         updated_state["repos"] = run_repos
-        updated_state["failed_repos"] = [r for r in roots if r not in set(rolled_back_repos) | set(already_rolled_back_repos)]
+        updated_state["failed_repos"] = sorted(merged_failed)
         updated_state["halted_repos"] = halted_repos
-        updated_state["rolled_back_repos"] = sorted(set(already_rolled_back_repos) | set(rolled_back_repos))
+        updated_state["rolled_back_repos"] = sorted(prev_rolled_back | compensated)
         updated_state["reclaimed_leases"] = reclaimed_leases
         updated_state["last_rollback_at"] = _utc_now_iso()
         _write_state_atomic(state_path, updated_state)

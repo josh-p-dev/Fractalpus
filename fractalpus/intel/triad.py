@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-import os
 from pathlib import Path
-import time
 from typing import Any
-import uuid
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -304,7 +304,11 @@ class CognitiveTriad:
         s1_gate_decision: str | None = None
         active_jev_fn = self.jev_fn if self.jev_fn is not None else (_default_jev_gate if self.use_default_jev else None)
         if active_jev_fn is not None:
-            raw_gate = active_jev_fn(processed)
+            try:
+                raw_gate = active_jev_fn(processed)
+            except Exception:  # noqa: BLE001
+                raw_gate = None
+                s1_gate_decision = "fallback_error"
             if raw_gate is not None:
                 layers.append("s1_jev_gate")
                 decision, detail = _normalize_gate_decision(raw_gate)
@@ -384,6 +388,9 @@ class CognitiveTriad:
                     "reason": "s2_embedded_failed",
                     "outcome": outcome,
                     "error": safe_error,
+                    "error_category": s2_res.error_category,
+                    "status_code": s2_res.status_code,
+                    "retry_after_s": s2_res.retry_after_s,
                     "fallback_used": s2_res.fallback_used,
                     "input_preview": processed[:240],
                 }
@@ -433,14 +440,23 @@ class CognitiveTriad:
         s1_verify_decision: str | None = None
         if self.verify_fn is not None:
             layers.append("s1_jev_verify")
-            v_decision, v_detail = _normalize_gate_decision(self.verify_fn(processed, s2_res))
+            try:
+                raw_verify = self.verify_fn(processed, s2_res)
+                v_decision, v_detail = _normalize_gate_decision(raw_verify)
+                verify_reason = f"s1_verify_{v_decision}"
+                verify_error = False
+            except Exception as exc:  # noqa: BLE001
+                v_decision = "escalate"
+                v_detail = {"error": _redact_text(str(exc))}
+                verify_reason = "s1_verify_error"
+                verify_error = True
             s1_verify_decision = v_decision
             if v_decision in {"escalate", "hold", "reject"}:
                 layers.append("s2_agentic_escalation")
                 outcome = _normalize_effect_outcome(v_decision)
                 esc_payload = _redact_value(
                     {
-                        "reason": f"s1_verify_{v_decision}",
+                        "reason": verify_reason,
                         "outcome": outcome,
                         "detail": v_detail,
                         "input_preview": processed[:240],
@@ -465,7 +481,7 @@ class CognitiveTriad:
                 _emit_decision_effect_fail_open(
                     effect,
                     ops_dir=self.decision_effect_ops_dir,
-                    phase=f"triad:verify_{v_decision}",
+                    phase="triad:verify_error" if verify_error else f"triad:verify_{v_decision}",
                     latency_ms=latency_ms,
                 )
                 return TriadReceipt(
@@ -486,7 +502,7 @@ class CognitiveTriad:
                     output_tokens=s2_res.output_tokens,
                     estimated_cost_usd=s2_res.estimated_cost_usd,
                     cache_hit=s2_res.cache_hit,
-                    error=f"s1_verify_{v_decision}",
+                    error=verify_reason,
                 )
 
         latency_ms = (time.perf_counter() - t0) * 1000.0

@@ -426,3 +426,30 @@ def test_cli_command_cell_plan_only_and_purity_exit_code_3(tmp_path: Path, capsy
     bad_out = json.loads(capsys.readouterr().out)
     assert bad_out["ok"] is False
     assert bad_out["exit_code"] == INPUT_PURITY_EXIT_CODE
+
+
+def test_live_commands_registry_discovers_and_executes_gh_cross_app_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fractalpus.commands import discover_commands, register_all_commands
+
+    discovered = discover_commands()
+    assert "gh-cross-app-run" in discovered
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    registered = register_all_commands(subparsers)
+    assert "gh-cross-app-run" in registered
+
+    wf_path = tmp_path / "registry_wf.json"
+    wf = CrossAppWorkflow(workflow_id="wf-registry-live", steps=(_make_step("s1"),))
+    wf_path.write_text(json.dumps(wf.to_dict()), encoding="utf-8")
+
+    args = parser.parse_args(["gh-cross-app-run", "--workflow", str(wf_path), "--plan-only", "--json"])
+    rc = args.func(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["workflow_id"] == "wf-registry-live"
+    assert payload["canon_law_1_valid"] is True
+    assert payload["allowed_concurrent_seats"] >= 1
+    assert payload["wave_count"] == 1

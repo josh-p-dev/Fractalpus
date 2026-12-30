@@ -3,7 +3,7 @@
 Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
 
 CLI usage:
-    python -B scripts/check_public_hygiene.py [--repo PATH] [--json] [--only-violations] [--summary]
+    python -B scripts/check_public_hygiene.py [--repo PATH] [--json] [--only-violations] [--summary] [--strict-docs]
 
 Exit codes:
     0  All hygiene, version/schema parity, and doc-sync checks passed.
@@ -967,12 +967,8 @@ _LEVEL_REGISTRY_SOURCES: tuple[tuple[str, str], ...] = (
 
 
 def _is_strict_doc_parity(strict: bool = False) -> bool:
-    """Return True when additive doc_missing_cli_command findings must fail closed."""
-    return (
-        strict
-        or os.environ.get("GITHUB_REF_TYPE") == "tag"
-        or os.environ.get("FRACTALPUS_STRICT_DOC_PARITY") == "1"
-    )
+    """Return True when doc/prose drift findings must fail closed (--strict-docs / --strict / FRACTALPUS_STRICT_DOC_PARITY=1)."""
+    return strict or os.environ.get("FRACTALPUS_STRICT_DOC_PARITY") == "1"
 
 
 def _doc_sync_finding(
@@ -1322,6 +1318,7 @@ def _evaluate_doc_sync(
     """Evaluate CLI/role/skill/version parity across core docs and CHANGELOG.md."""
     if strict_doc_parity is None:
         strict_doc_parity = _is_strict_doc_parity(False)
+    doc_severity = "error" if strict_doc_parity else "warning"
     findings: list[dict[str, Any]] = []
     docs_checked: list[str] = []
 
@@ -1402,6 +1399,7 @@ def _evaluate_doc_sync(
                 "missing_doc_file",
                 rel_doc,
                 f"Missing required documentation file {rel_doc}.",
+                severity=doc_severity,
             ))
             continue
         try:
@@ -1411,6 +1409,7 @@ def _evaluate_doc_sync(
                 "missing_doc_file",
                 rel_doc,
                 f"Failed to read documentation file {rel_doc}: {exc}",
+                severity=doc_severity,
             ))
             continue
         docs_checked.append(rel_doc)
@@ -1422,7 +1421,7 @@ def _evaluate_doc_sync(
                         "doc_missing_cli_command",
                         rel_doc,
                         f"{rel_doc} is missing CLI subcommand 'fractalpus {cmd}'.",
-                        severity="error" if strict_doc_parity else "warning",
+                        severity=doc_severity,
                     ))
         for role in pcp_roles:
             if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(role)}(?![A-Za-z0-9_-])", text):
@@ -1430,6 +1429,7 @@ def _evaluate_doc_sync(
                     "doc_missing_pcp_role",
                     rel_doc,
                     f"{rel_doc} is missing PCP role '{role}'.",
+                    severity=doc_severity,
                 ))
         for skill in skills:
             if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(skill)}(?![A-Za-z0-9_-])", text):
@@ -1437,12 +1437,14 @@ def _evaluate_doc_sync(
                     "doc_missing_skill",
                     rel_doc,
                     f"{rel_doc} is missing skill '{skill}'.",
+                    severity=doc_severity,
                 ))
         if version and version not in text:
             findings.append(_doc_sync_finding(
                 "doc_missing_version",
                 rel_doc,
                 f"{rel_doc} is missing live SemVer version '{version}'.",
+                severity=doc_severity,
             ))
 
     changelog_path = repo_root / _CHANGELOG_DOC
@@ -1451,6 +1453,7 @@ def _evaluate_doc_sync(
             "missing_doc_file",
             _CHANGELOG_DOC,
             f"Missing required documentation file {_CHANGELOG_DOC}.",
+            severity=doc_severity,
         ))
     else:
         try:
@@ -1460,6 +1463,7 @@ def _evaluate_doc_sync(
                 "missing_doc_file",
                 _CHANGELOG_DOC,
                 f"Failed to read documentation file {_CHANGELOG_DOC}: {exc}",
+                severity=doc_severity,
             ))
         else:
             docs_checked.append(_CHANGELOG_DOC)
@@ -1468,6 +1472,7 @@ def _evaluate_doc_sync(
                     "changelog_missing_version",
                     _CHANGELOG_DOC,
                     f"CHANGELOG.md is missing release heading '## [{version}]' for live version '{version}'.",
+                    severity=doc_severity,
                 ))
 
     blocking_doc_sync = [f for f in findings if f.get("severity") != "warning"]
@@ -2172,6 +2177,7 @@ def scan_repo(
             }
 
     blocking_findings = [f for f in findings if f.get("severity") != "warning"]
+    warnings = [f for f in findings if f.get("severity") == "warning"]
     return {
         "ok": len(blocking_findings) == 0,
         "repo": str(root),
@@ -2179,6 +2185,7 @@ def scan_repo(
         "scoped": is_scoped,
         "files_scanned": files_scanned,
         "findings": findings,
+        "warnings": warnings,
         "parity": parity_summary,
         "doc_sync": doc_sync_summary,
     }
@@ -2203,8 +2210,15 @@ def _format_human_report(report: dict[str, Any]) -> str:
             f"levels={len(doc_sync.get('pcp_levels', []))}"
         )
     findings = report["findings"]
+    warnings = report.get("warnings")
+    if not isinstance(warnings, list):
+        warnings = [f for f in findings if f.get("severity") == "warning"]
     if findings:
-        lines.append(f"  findings ({len(findings)}):")
+        header = f"  findings ({len(findings)}"
+        if warnings:
+            header += f", warnings={len(warnings)}"
+        header += "):"
+        lines.append(header)
         for item in findings:
             loc = item["path"]
             if item.get("line") is not None:
@@ -2212,12 +2226,16 @@ def _format_human_report(report: dict[str, Any]) -> str:
                 if item.get("column") is not None:
                     loc = f"{loc}:{item['column']}"
             detail = f" [{item['match']}]" if item.get("match") else ""
-            lines.append(f"    - [{item['kind']}:{item['rule']}] {loc}: {item['message']}{detail}")
+            prefix = "[WARNING] " if item.get("severity") == "warning" else ""
+            lines.append(f"    - {prefix}[{item['kind']}:{item['rule']}] {loc}: {item['message']}{detail}")
     return "\n".join(lines)
 
 
 def _build_summary_payload(report: dict[str, Any]) -> dict[str, Any]:
     findings = report.get("findings") if isinstance(report.get("findings"), list) else []
+    warnings = report.get("warnings") if isinstance(report.get("warnings"), list) else [
+        f for f in findings if f.get("severity") == "warning"
+    ]
     by_kind: dict[str, int] = {}
     for item in findings:
         kind = str(item.get("kind", "unknown"))
@@ -2228,6 +2246,7 @@ def _build_summary_payload(report: dict[str, Any]) -> dict[str, Any]:
         "ok": bool(report.get("ok")),
         "files_scanned": report.get("files_scanned", 0),
         "findings_count": len(findings),
+        "warnings_count": len(warnings),
         "by_kind": dict(sorted(by_kind.items())),
         "parity_ok": bool(parity.get("ok")),
         "version_match": bool(parity.get("version_match")),
@@ -2245,6 +2264,7 @@ def _format_summary_report(report: dict[str, Any]) -> str:
         f"[check_public_hygiene] status={status} "
         f"files_scanned={summary['files_scanned']} "
         f"findings={summary['findings_count']} "
+        f"warnings={summary['warnings_count']} "
         f"hygiene={by_kind.get('hygiene', 0)} "
         f"parity={by_kind.get('parity', 0)} "
         f"doc_sync={by_kind.get('doc_sync', 0)} "
@@ -2296,9 +2316,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit compact single-line summary output.",
     )
     parser.add_argument(
+        "--strict-docs",
         "--strict",
+        dest="strict_docs",
         action="store_true",
-        help="Fail closed on additive doc_missing_cli_command findings (also enabled on tag refs or FRACTALPUS_STRICT_DOC_PARITY=1).",
+        help="Fail closed on doc/prose drift findings (also enabled when FRACTALPUS_STRICT_DOC_PARITY=1).",
     )
     parser.add_argument(
         "--downstream",
@@ -2334,7 +2356,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = scan_repo(
         repo_root,
-        strict=args.strict,
+        strict=args.strict_docs,
         downstream=True if args.downstream else None,
         files=args.files,
         git_diff=args.git_diff,

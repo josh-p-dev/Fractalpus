@@ -161,6 +161,10 @@ def _build_synthetic_repo(tmp_path: Path, *, version: str = "3.6.0") -> Path:
                 "stale llms snapshot",
                 "<!-- FRACTALPUS:AUTOGEN:END -->",
                 "",
+                "<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:START -->",
+                "stale cli commands",
+                "<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->",
+                "",
             ]
         ),
     )
@@ -216,6 +220,10 @@ def _build_synthetic_repo(tmp_path: Path, *, version: str = "3.6.0") -> Path:
                 "<!-- FRACTALPUS:AUTOGEN:START -->",
                 "stale agent setup",
                 "<!-- FRACTALPUS:AUTOGEN:END -->",
+                "",
+                "<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:START -->",
+                "stale cli commands",
+                "<!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->",
                 "",
             ]
         ),

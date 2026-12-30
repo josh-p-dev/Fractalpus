@@ -1,4 +1,4 @@
-"""PreToolUse guard blocking coordinator schedule-polling loops for bus children."""
+"""PreToolUse guard hard-blocking agent schedule() polling/wait timers."""
 
 from __future__ import annotations
 
@@ -8,11 +8,12 @@ from typing import Any
 from . import GuardContext, register_guard
 from ._responses import _deny_response
 
-
 _BUS_CHILD_WAIT_SCHEDULE_RE = re.compile(
     r"(?:done\.json\b|bus\s+child|child\s+shift|org_bus|fractalpus\s+bus|launch-one|launch-sniper|"
-    r"\b(?:fallback|merge|watch|bus|slot)\b|\bl[123]_[a-z0-9_]*|"
-    r"(?:wait(?:ing)?|poll(?:ing)?|check(?:ing)?)\s+(?:for\s+)?(?:l[123]\b|child\b|children\b|shifts?\b|sniper\b|deliverable\.md))",
+    r"\b(?:fallback|merge|watch|bus|slot|poll|polling|ci|status|release|check|checking|wait|waiting)\b|"
+    r"\bl[123]_[a-z0-9_]*|"
+    r"(?:wait(?:ing)?|poll(?:ing)?|check(?:ing)?)\s+(?:for\s+)?(?:l[123]\b|child\b|children\b|shifts?\b|sniper\b|deliverable\.md)|"
+    r"deliverable\.md\b|gh\s+run\s+watch\b)",
     re.IGNORECASE,
 )
 
@@ -24,45 +25,81 @@ _BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON = (
 )
 
 
+def _get_arg_ci(args: dict[str, Any], *names: str) -> tuple[bool, Any]:
+    """Look up an argument by exact name first, then case-insensitively."""
+    for name in names:
+        if name in args:
+            return True, args[name]
+    lowered = {name.lower() for name in names}
+    for key, val in args.items():
+        if isinstance(key, str) and key.lower() in lowered:
+            return True, val
+    return False, None
+
+
+def _has_duration_arg(args: dict[str, Any]) -> bool:
+    """Return True if DurationSeconds/duration_seconds is present (int, float, or non-empty str, including 0)."""
+    found, val = _get_arg_ci(args, "DurationSeconds", "duration_seconds")
+    if not found or val is None:
+        return False
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return True
+    if isinstance(val, str):
+        return bool(val.strip())
+    return True
+
+
+def _has_timer_condition_arg(args: dict[str, Any]) -> bool:
+    """Return True if TimerCondition/timer_condition is present and non-empty."""
+    found, val = _get_arg_ci(args, "TimerCondition", "timer_condition")
+    if not found or val is None:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    return True
+
+
 def _is_bus_child_wait_schedule(
     tool_name: str | None,
     args: dict[str, Any],
     payload: dict[str, Any],
 ) -> bool:
-    """Return True if `schedule` with DurationSeconds is used to wait on a bus child/DONE.json."""
+    """Return True if `schedule` should be blocked (all DurationSeconds/TimerCondition timers, non-daemon/polling crons, or empty args)."""
     if str(tool_name or "").strip().lower() != "schedule":
         return False
-    if args.get("CronExpression") or args.get("cron_expression"):
-        return False
-    dur = args.get("DurationSeconds")
-    if dur is None:
-        dur = args.get("duration_seconds")
-    if dur is None:
-        return False
-    timer_cond = args.get("TimerCondition")
-    if timer_cond is None:
-        timer_cond = args.get("timer_condition")
-    if isinstance(timer_cond, str) and timer_cond.strip():
+    if not isinstance(args, dict) or not args:
         return True
+    if _has_duration_arg(args) or _has_timer_condition_arg(args):
+        return True
+
+    _, cron_val = _get_arg_ci(args, "CronExpression", "cron_expression")
+    cron_expr = cron_val.strip() if isinstance(cron_val, str) else ""
+    if not cron_expr:
+        return True
+
+    _, daemon_val = _get_arg_ci(args, "IsDaemon", "is_daemon")
+    is_daemon = daemon_val is True
+    if not is_daemon:
+        return True
+
     parts: list[str] = []
     for key in ("Prompt", "prompt"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             parts.append(val)
-    for key in ("prompt", "context"):
-        val = payload.get(key)
-        if isinstance(val, str) and val.strip():
-            parts.append(val)
+    if isinstance(payload, dict):
+        for key in ("prompt", "context"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
     text = " ".join(parts)
-    if not text:
-        return False
-    return bool(_BUS_CHILD_WAIT_SCHEDULE_RE.search(text))
+    return bool(text and _BUS_CHILD_WAIT_SCHEDULE_RE.search(text))
 
 
 @register_guard(priority=10, phases=("PreToolUse",))
 def check_bus_child_wait_schedule(ctx: GuardContext) -> dict[str, Any] | None:
-    if ctx.level in ("L0", "L1", "L2") and _is_bus_child_wait_schedule(
-        ctx.tool_name or "", ctx.args, ctx.payload
-    ):
+    if _is_bus_child_wait_schedule(ctx.tool_name or "", ctx.args, ctx.payload):
         return _deny_response(_BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON, ctx.harness)
     return None

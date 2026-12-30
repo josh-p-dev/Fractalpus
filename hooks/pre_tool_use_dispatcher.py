@@ -1376,6 +1376,7 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
         return {}
 
     event = env.parse_hook_event(payload, default_event=env.EventType.PRE_TOOL_USE)
+    tool_lower = str(event.tool_name or "").strip().lower()
     safety_deny = _run_universal_safety_guard(payload, event)
     # Native hooks can acknowledge inbox messages themselves. Only sessionless
     # calls can safely collect a native verdict after a Python denial; however,
@@ -1398,6 +1399,25 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 plan_deny = _run_plan_contract_gate(payload, event)
                 if plan_deny is not None:
                     return _sanitize_pre_tool_use_response(plan_deny, event.harness)
+                # Never allow native handoff to short-circuit around schedule_guard / fractal_topology_guard.
+                if tool_lower == "schedule":
+                    try:
+                        topo_mod = _load_sibling_module("fractal_topology_guard")
+                        topo_res = topo_mod.handle_payload(payload)
+                        if _is_deny_response(topo_res):
+                            return _sanitize_pre_tool_use_response(topo_res, event.harness)
+                    except Exception as exc:
+                        detail = _redact_single_line(f"{type(exc).__name__}: {exc}")
+                        _log_stderr("schedule_guard failed (fail-closed)", detail)
+                        return _sanitize_pre_tool_use_response(
+                            env.format_hook_response(
+                                decision="deny",
+                                reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: schedule_guard error ({detail}).",
+                                harness=event.harness,
+                                event_type=env.EventType.PRE_TOOL_USE,
+                            ),
+                            event.harness,
+                        )
                 auto_res = _run_post_native_autonomic_guards(payload, event, include_smartscript=True)
                 if _is_deny_response(auto_res):
                     return _sanitize_pre_tool_use_response(auto_res, event.harness)
@@ -1420,8 +1440,6 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                     return _sanitize_pre_tool_use_response(daemon_resp, event.harness)
         else:
             resolve_verified_native_hook_binary(payload, event=event)
-
-    tool_lower = str(event.tool_name or "").strip().lower()
 
     additional_contexts: list[str] = []
     system_messages: list[str] = []

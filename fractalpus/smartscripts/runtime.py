@@ -115,6 +115,8 @@ class SmartScriptRuntime:
         healer: SelfHealingEngine | None = None,
         receipt_log_path: Path | str | None = None,
         ledger_path: Path | str | None = None,
+        prefer_native: bool = True,
+        native_bin: Path | str | None = None,
     ) -> None:
         self.store = SmartScriptStore(store_dir)
         fleet_callables: dict[str, Callable[..., Any]] = {}
@@ -142,6 +144,30 @@ class SmartScriptRuntime:
         )
         self.pic_cache = PolymorphicInlineCache(k_max=PIC_K_MAX)
         self.abort_tracker = TraceAbortTracker(max_aborts=TRACE_MAX_ABORTS)
+        self.prefer_native = bool(prefer_native)
+        self.native_bin = native_bin
+
+    def execute_v2_dag(
+        self,
+        plan: Any,
+        *,
+        context: Mapping[str, Any] | None = None,
+        prefer_native: bool | None = None,
+        native_bin: Path | str | None = None,
+        dry_run: bool = False,
+        repo_root: Path | str | None = None,
+    ) -> Any:
+        """Execute a ``smartscript.v2`` DAG with default-ON native ``.blood`` fast-path."""
+        from fractalpus.smartscripts.dag_executor import HybridDagExecutor
+
+        executor = HybridDagExecutor(
+            callables=self.callable_registry,
+            dry_run=dry_run,
+            repo_root=repo_root,
+            prefer_native=self.prefer_native if prefer_native is None else bool(prefer_native),
+            native_bin=self.native_bin if native_bin is None else native_bin,
+        )
+        return executor.execute(plan, context=context)
 
     def render_step_params(
         self,

@@ -87,6 +87,10 @@ from fractalpus.smartscripts.jev_s1_adapter import (
     JevQuestionPack,
     ask_s1_pack,
 )
+from fractalpus.smartscripts.native_executor_bridge import (
+    NATIVE_BACKEND as _NATIVE_BLOOD_BACKEND,
+    execute_smartscript_v2_dag,
+)
 from fractalpus.smartscripts.native_portal_bridge import (
     ParityReceipt,
     PortalStepReceipt,
@@ -465,6 +469,8 @@ class SmartScriptDagReceipt:
     tier3_escalations: int = 0
     error: str | None = None
     backend: str = _ACTIVE_BACKEND
+    native_blood: bool = False
+    native_fallback_reason: str | None = None
     frontier_verification: dict[str, Any] | None = None
     merkle_ledger: dict[str, Any] | None = None
     causal_blame: dict[str, Any] | None = None
@@ -490,6 +496,8 @@ class SmartScriptDagReceipt:
             "tier3_escalations": int(self.tier3_escalations),
             "error": self.error,
             "backend": self.backend,
+            "native_blood": bool(self.native_blood),
+            "native_fallback_reason": self.native_fallback_reason,
             "frontier_verification": self.frontier_verification,
             "merkle_ledger": self.merkle_ledger,
             "causal_blame": self.causal_blame,
@@ -797,6 +805,44 @@ def _evaluate_condition(cond: Any, context: Mapping[str, Any], outputs: Mapping[
     return cond
 
 
+def _emit_smartscript_live_receipt(
+    *,
+    script_id: str,
+    status: str,
+    cost_usd: float = 0.0,
+    tokens_used: int = 0,
+    native_blood: bool = False,
+    elapsed_ms: float = 0.0,
+    timestamp_utc: str | None = None,
+    store_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> Path | None:
+    """Append a structured live SmartScript receipt to ``.ops/smartscripts/receipts.jsonl``."""
+    try:
+        if store_dir is not None:
+            target = Path(store_dir) / "receipts.jsonl"
+        elif repo_root is not None:
+            target = Path(repo_root) / ".ops" / "smartscripts" / "receipts.jsonl"
+        else:
+            target = Path(".ops") / "smartscripts" / "receipts.jsonl"
+        payload = {
+            "script_id": str(script_id),
+            "status": "ok" if status == "ok" else "error",
+            "cost_usd": float(cost_usd),
+            "tokens_used": int(tokens_used),
+            "native_blood": bool(native_blood),
+            "elapsed_ms": round(float(elapsed_ms), 4),
+            "dry_run": False,
+            "timestamp_utc": timestamp_utc or _utc_now_iso(),
+        }
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
+        return target
+    except OSError:
+        return None
+
+
 def _mk_receipt(
     node: DagNode,
     wave_index: int,
@@ -883,6 +929,8 @@ class HybridDagExecutor:
         ops_dir: str | Path | None = None,
         merkle_ledger_path: str | Path | None = None,
         enable_causal_blame: bool = True,
+        prefer_native: bool = True,
+        native_bin: str | Path | None = None,
     ) -> None:
         self.callables = dict(callables or {})
         self.subplaybook_executor = subplaybook_executor
@@ -938,6 +986,8 @@ class HybridDagExecutor:
         self.ops_dir = Path(ops_dir) if ops_dir is not None else None
         self.merkle_ledger_path = Path(merkle_ledger_path) if merkle_ledger_path is not None else None
         self.enable_causal_blame = bool(enable_causal_blame)
+        self.prefer_native = bool(prefer_native)
+        self.native_bin = native_bin
 
     def _get_effective_s2_handler(self) -> Callable[..., Any] | None:
         if self.s2_handler is not None:
@@ -1256,6 +1306,8 @@ class HybridDagExecutor:
         breaker_results: list[dict[str, Any]],
         g8_verdict: dict[str, Any] | None = None,
         error: str | None = None,
+        native_blood: bool = False,
+        native_fallback_reason: str | None = None,
         frontier_verification: dict[str, Any] | None = None,
         merkle_ledger: dict[str, Any] | None = None,
         causal_blame: dict[str, Any] | None = None,
@@ -1288,13 +1340,26 @@ class HybridDagExecutor:
             hosted_jev_calls=hosted_jev_calls,
             tier3_escalations=tier3_escalations,
             error=error,
-            backend=_ACTIVE_BACKEND,
+            backend=_NATIVE_BLOOD_BACKEND if native_blood else _ACTIVE_BACKEND,
+            native_blood=bool(native_blood),
+            native_fallback_reason=native_fallback_reason,
             frontier_verification=frontier_verification,
             merkle_ledger=merkle_ledger,
             causal_blame=causal_blame,
         )
         if self.receipt_path is not None:
             receipt.write_jsonl(self.receipt_path)
+        if not self.dry_run:
+            _emit_smartscript_live_receipt(
+                script_id=plan.plan_id,
+                status=status,
+                cost_usd=total_cost,
+                tokens_used=total_tokens,
+                native_blood=bool(native_blood),
+                elapsed_ms=total_latency_ms,
+                timestamp_utc=receipt.finished_at_utc,
+                repo_root=self.repo_root,
+            )
         if not self.dry_run and status == "ok":
             target_dir = self._resolve_private_cerebellum_dir()
             if target_dir is not None:
@@ -1324,6 +1389,65 @@ class HybridDagExecutor:
         if verb_id in self.callables and callable(self.callables[verb_id]):
             return self.callables[verb_id]
         return None
+
+    def _plan_is_native_compatible(self, plan: DagPlan) -> bool:
+        if not plan.nodes:
+            return False
+        native_kinds = {"det", "pure_transform", "transform", "command", "native_command"}
+        for node in plan.nodes:
+            if node.kind not in native_kinds:
+                return False
+            spec = node.spec
+            if spec.get("callable") is not None or spec.get("portal_verb") is not None:
+                return False
+            target_id = spec.get("target_id")
+            if isinstance(target_id, str) and target_id.strip() in self.callables:
+                return False
+            hybrid_anchor = _extract_hybrid_anchor(node)
+            blocked, _ = is_tier_b_blocked_step(_build_step_proxy(node, hybrid_anchor))
+            if blocked:
+                return False
+        return True
+
+    def try_native_blood_fast_path(
+        self,
+        plan: DagPlan,
+        *,
+        context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Attempt default-ON native ``.blood`` DAG execution; return bridge result or ``None``."""
+        if not self.prefer_native or not self._plan_is_native_compatible(plan):
+            return None
+        steps: list[dict[str, Any]] = []
+        for node in plan.nodes:
+            spec = dict(node.spec)
+            step: dict[str, Any] = {
+                "id": node.id,
+                "depends_on": list(node.depends_on),
+            }
+            if node.kind in {"command", "native_command"} or spec.get("argv") or spec.get("command_argv"):
+                step["kind"] = "command"
+                step["argv"] = list(spec.get("argv") or spec.get("command_argv") or [])
+            else:
+                step["kind"] = "pure_transform"
+                for k in ("op", "transform", "template", "value", "input", "values", "args", "sep", "path"):
+                    if k in spec:
+                        step[k] = spec[k]
+            steps.append(step)
+        workflow = {
+            "schema_version": "smartscript.v2",
+            "workflow_id": str(plan.plan_id),
+            "input_schema": [],
+            "steps": steps,
+        }
+        raw_inputs = dict(context["inputs"]) if isinstance((context or {}).get("inputs"), Mapping) else dict(context or {})
+        return execute_smartscript_v2_dag(
+            workflow,
+            raw_inputs,
+            dry_run=self.dry_run,
+            prefer_native=True,
+            native_bin=self.native_bin,
+        )
 
     def execute(
         self,
@@ -1376,6 +1500,54 @@ class HybridDagExecutor:
                 error=ifc_err,
                 frontier_verification=dict(frontier_verification),
             )
+
+        native_fallback_reason: str | None = None
+        if self.prefer_native:
+            native_res = self.try_native_blood_fast_path(dag_plan, context=ctx)
+            if isinstance(native_res, Mapping):
+                if native_res.get("used_native") is True:
+                    native_steps = native_res.get("steps") or []
+                    node_by_id = {n.id: n for n in dag_plan.nodes}
+                    n_receipts = [
+                        NodeExecutionReceipt(
+                            node_id=str(s.get("id", "")),
+                            node_kind=node_by_id[str(s.get("id", ""))].kind
+                            if str(s.get("id", "")) in node_by_id
+                            else str(s.get("kind", "det")),
+                            wave_index=0,
+                            execution_tier="tier0_native_blood",
+                            status="ok" if s.get("ok") else "error",
+                            latency_ms=float(native_res.get("native_elapsed_ms") or 0.0)
+                            / max(1, len(native_steps)),
+                            output=s.get("output"),
+                            error=str(s["error"]) if s.get("error") else None,
+                            backend=_NATIVE_BLOOD_BACKEND,
+                        )
+                        for s in native_steps
+                        if isinstance(s, Mapping)
+                    ]
+                    overall_native = "ok" if native_res.get("ok") else "error"
+                    return self._finalize_receipt(
+                        plan=dag_plan,
+                        status=overall_native,
+                        started_at_utc=started_at_utc,
+                        t0=t0,
+                        adaptive_concurrency=adaptive_concurrency,
+                        wave_count=1 if n_receipts else 0,
+                        node_receipts=n_receipts,
+                        breaker_results=all_breaker_dicts,
+                        error=str(native_res["error"]) if native_res.get("error") else None,
+                        native_blood=True,
+                        native_fallback_reason=None,
+                        frontier_verification=frontier_verification,
+                    )
+                native_fallback_reason = str(
+                    native_res.get("fallback_reason") or "native_fallback"
+                )
+            else:
+                native_fallback_reason = "nodes_incompatible"
+        else:
+            native_fallback_reason = "prefer_native_disabled"
 
         waves = compute_execution_waves(dag_plan)
         node_receipts: list[NodeExecutionReceipt] = []
@@ -1442,6 +1614,8 @@ class HybridDagExecutor:
             plan=dag_plan, status=overall, started_at_utc=started_at_utc, t0=t0,
             adaptive_concurrency=adaptive_concurrency, wave_count=len(waves),
             node_receipts=node_receipts, breaker_results=all_breaker_dicts, g8_verdict=g8_summary,
+            native_blood=False,
+            native_fallback_reason=native_fallback_reason,
             frontier_verification=frontier_verification,
             merkle_ledger=merkle_ledger,
             causal_blame=causal_blame,
@@ -3168,6 +3342,17 @@ def run_skill(
     )
     recorded = runtime._record_receipt(receipt, execution_id=exec_id, parent_event_id=executed_event_id, provenance=effective_provenance, ledger_path=target_ledger)
     if not is_dry_run:
+        _emit_smartscript_live_receipt(
+            script_id=manifest.skill_id,
+            status="ok",
+            cost_usd=0.0,
+            tokens_used=total_tokens,
+            native_blood=bool(getattr(recorded, "native_blood", False)),
+            elapsed_ms=float(getattr(recorded, "latency_ms", 0.0)),
+            timestamp_utc=getattr(recorded, "timestamp_utc", None),
+            store_dir=runtime.store.store_dir,
+            repo_root=repo_root,
+        )
         _record_live_cerebellum_trajectory(runtime=runtime, manifest=manifest, effective_inputs=effective_inputs, step_outputs=step_outputs, aggregate_outputs=aggregate_outputs, receipt=recorded, provenance=effective_provenance, cerebellum_dir=cerebellum_dir, repo_root=repo_root)
     return recorded
 

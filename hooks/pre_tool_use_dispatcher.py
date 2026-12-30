@@ -1434,13 +1434,26 @@ def _run_pre_tool_use_cells(
             try:
                 _ensure_hooks_package()
                 mod_name = f"hooks.pre_tool_use_cells.{cell_path.stem}"
-                spec = importlib.util.spec_from_file_location(mod_name, str(cell_path))
-                if spec is None or spec.loader is None:
-                    continue
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[mod_name] = mod
-                spec.loader.exec_module(mod)
-                _CELL_MODULE_CACHE[cache_key] = mod
+                existing = sys.modules.get(mod_name)
+                if existing is not None and getattr(existing, "__file__", None):
+                    try:
+                        if Path(existing.__file__).resolve() == cell_path.resolve():
+                            _CELL_MODULE_CACHE[cache_key] = existing
+                            mod = existing
+                    except OSError:
+                        pass
+                if mod is None:
+                    spec = importlib.util.spec_from_file_location(mod_name, str(cell_path))
+                    if spec is None or spec.loader is None:
+                        continue
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    except Exception:
+                        sys.modules.pop(mod_name, None)
+                        raise
+                    _CELL_MODULE_CACHE[cache_key] = mod
             except Exception as exc:  # noqa: BLE001
                 _log_stderr(f"pre_tool_use_cell load error ({cell_path.name})", f"{type(exc).__name__}: {exc}")
                 continue

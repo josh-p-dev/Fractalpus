@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.13.0] - 2026-12-30
+
+Milestone minor release shipping under the new zero-bypass Monotonic Ratchet Release Gate, completing Phase 0 Anti-Hollowing & Constitutional Purity (Epic `#4838`), Phase 1 Zero-Touch Autonomic Composable SmartScripts Engine (Epic `#4824`), Hardware-Input Multi-Seat Ghost Hands (Epic `#4843`), Triad 3-System Composable Meta-Packs (Epic `#4815`), Default-ON Host Smoothness & Adaptive Autopilot (Epic `#4797`), and Telemetry / Review / Windows Upgrade Hardening (Epics `#4804`, `#4810`).
+
+### Added — Phase 0: Anti-Hollowing, Loud Alarms & Monotonic Ratchet Gate (Epic `#4838` Complete)
+- **`#4839` (`#4866`):** Per-file diff `ORGAN_WIRING_GATE` and Antigravity channel lint preventing unwired modules and channel regressions.
+- **`#4840` (`#4872`, `#4887`):** Cured silent `degraded_organs` crashes (`gear_shifting`, `capability_discovery`), added cellular loud organ alarms, and shipped the fail-closed Monotonic Ratchet Release Gate with `utc` timestamp window support.
+- **`#4841` (`#4873`):** Canon Law 1 constitutional lock and fail-closed hardware-input purity gate for Ghost Hands.
+- **`#4842` (`#4869`):** Purged legacy shortcut drivers and `cul_*` scripts (`-11,050` lines) while verifying unbounded FPS hardware-input capture.
+
+### Added — Phase 1: Zero-Touch Autonomic Composable SmartScripts Engine (Epic `#4824` Complete)
+- **`#4825` (`#4861`):** Single canonical trajectory WAL and persistent reflex crystallization.
+- **`#4826` (`#4870`):** Autonomic multi-repo SmartScript crystallizer subsystem in Autopilot.
+- **`#4827` (`#4859`):** `PreInvocation` `smartscript_reflex` cell and `do_router` auto-compose.
+- **`#4828` (`#4871`):** Zero-config end-user project bootstrap with sterile external-repo end-to-end proof.
+
+### Added — Hardware-Input Multi-Seat Ghost Hands & Triad 3-System Meta-Packs (`#4843`, `#4815`)
+- **`#4844`–`#4847` (`#4862`, `#4864`, `#4865`, `#4867`):** Empirical dual-plane hardware-input experiment matrix, multi-seat hardware seat broker + world-state fabric + real `bench.rs`, packed `jev-1.16.0` vision fan-out + multimodal S2 + A/V ring buffer + hardware motor nodes, and real heavy-app hardware-input crucible.
+- **`#4816`–`#4819` (`#4833`, `#4834`, `#4835`, `#4837`):** Triad 3-system meta-composer engine, Fleet Engineering & Host-Ops triad packs, visual-cinema-critic / feedback-to-epics / shift-handoff triad packs, and `triad-demo` CLI auto-discovery with `S0->S1->S2` cascade proof.
+
+### Fixed & Hardened — Host Smoothness, Telemetry, Peer Review & Windows Upgrades (`#4797`, `#4804`, `#4810`)
+- **`#4798`–`#4801` (`#4830`, `#4831`, `#4832`, `#4836`):** Wired `HostSmoothnessGovernor` default-ON into `subprocess_utils` and `bus/launch`, adaptive Autopilot scheduler with job-object cleanup and bounded doctrine capture, default-ON native `.blood` SmartScript fast-path + live scorecard telemetry, and resilient Windows `wheel_sync` cleanup.
+- **`#4805`–`#4809`, `#4886` (`#4821`, `#4822`, `#4823`, `#4829`, `#4888`):** Cured silent empty bus stdout, `WinError 5/32` resilient lockfile + `<1s` fast boot watchdog, linked-worktree sniper validation + Windows 32KB stdin prompt pipe, atomic Windows upgrade health checks, `channel_lint` hook-helper marker, and honest deferred-upgrade reporting.
+- **`#4811`–`#4814` (`#4858`, `#4860`, `#4863`, `#4868`):** Hosted `s1_jev` response cache + `jev_chain_lock` + `s2b_swarm` reservation reconciliation, inline `--input K=V` SmartScript hints + auto-heal, native `$0` pre-tool anti-crawler & shared-cache guard, and auto-compiled peer-review antibodies pre-PR gate.
+
 ## [5.12.0] - 2026-12-30
 
 Milestone minor release completing five major epics — Host-Smoothness OS Governor (Epic `#4778`), Full Pure-Blood (`.blood`) S0 Runtime Conversion (Epic `#4748`), Universal Hybrid Browser + Desktop Autonomy (Epic `#4714`), Multi-Project Stress Crucible (Epic `#4720`), and Zero-Babysitting Fleet Self-Healing (Epic `#4733`) — plus all 6/6 Blood-First Multi-Hundred-Agent Control Plane Core code PRs (Epic `#4741`).

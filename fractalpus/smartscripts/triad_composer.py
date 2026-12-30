@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -47,9 +49,12 @@ __all__ = [
     "TriadIntegrityError",
     "TriadPackNotFoundError",
     "TriadStepTrace",
+    "build_triad_depot_expr",
+    "compile_triad_algebra",
     "compute_file_sha256",
     "discover_smartscript_packs",
     "execute_triad_smartscript",
+    "is_ssdepot_available",
     "verify_pack_sha256",
 ]
 
@@ -141,6 +146,8 @@ class TriadCascadeReceipt:
     step_traces: list[TriadStepTrace] = field(default_factory=list)
     outputs: dict[str, Any] = field(default_factory=dict)
     schema_version: str = RECEIPT_SCHEMA_VERSION
+    calls_ssdepot: bool = False
+    algebra_expr: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +168,8 @@ class TriadCascadeReceipt:
             "sha256_verified": bool(self.sha256_verified),
             "step_traces": [t.to_dict() for t in self.step_traces],
             "outputs": dict(self.outputs),
+            "calls_ssdepot": bool(self.calls_ssdepot),
+            "algebra_expr": self.algebra_expr,
         }
 
 
@@ -393,6 +402,195 @@ def _default_openrouter_s2_call(
 
 
 # ---------------------------------------------------------------------------
+# Lazy smartscript-depot v0.4.0 Cognitive Algebra adapter & lowering
+# ---------------------------------------------------------------------------
+
+_SSDEPOT_REQUIRED_SYMBOLS = (
+    "Compose",
+    "Pipe",
+    "Branch",
+    "FanOut",
+    "Judge",
+    "Fallback",
+    "Fence",
+    "Comb",
+    "Invoke",
+    "DagExecutor",
+    "DagManifest",
+    "ExecContext",
+    "AlgebraicResult",
+    "PackRegistry",
+    "compile_expr",
+    "verify_manifest_static",
+)
+
+
+def _get_ssdepot_symbols() -> dict[str, Any] | None:
+    """Resolve ``smartscript_depot`` symbols lazily without caching stale absence.
+
+    Checks ``fractalpus.bridges.ssdepot_v040_adapter`` first, then falls back to
+    importing ``smartscript_depot`` directly via ``importlib``. Always respects
+    ``sys.modules`` overrides so tests can simulate package absence cleanly.
+    """
+    if "smartscript_depot" in sys.modules and sys.modules["smartscript_depot"] is None:
+        return None
+
+    try:
+        adapter = importlib.import_module("fractalpus.bridges.ssdepot_v040_adapter")
+        is_avail = getattr(adapter, "is_depot_available", None)
+        get_syms = getattr(adapter, "get_depot_symbols", None)
+        if callable(is_avail) and callable(get_syms) and is_avail():
+            syms = get_syms()
+            if isinstance(syms, Mapping) and all(k in syms for k in _SSDEPOT_REQUIRED_SYMBOLS):
+                return dict(syms)
+    except (ImportError, ModuleNotFoundError):
+        pass
+
+    try:
+        depot = importlib.import_module("smartscript_depot")
+    except (ImportError, ModuleNotFoundError):
+        return None
+
+    syms: dict[str, Any] = {}
+    for name in _SSDEPOT_REQUIRED_SYMBOLS:
+        if not hasattr(depot, name):
+            return None
+        syms[name] = getattr(depot, name)
+    return syms
+
+
+def is_ssdepot_available() -> bool:
+    """Return ``True`` when ``smartscript_depot`` Cognitive Algebra is importable."""
+    return _get_ssdepot_symbols() is not None
+
+
+def _lower_step_to_depot_expr(step: Mapping[str, Any]) -> dict[str, Any]:
+    step_id = str(step.get("id") or step.get("step_id") or "step")
+    step_kind = str(step.get("step_kind") or step.get("kind") or "python_callable").strip().lower()
+    sub_ref = step.get("sub_smartscript")
+    if step_kind == "sub_smartscript" or sub_ref:
+        return {
+            "op": "compose",
+            "variant": "call",
+            "ref": str(sub_ref or step_id),
+        }
+    target = str(step.get("callable") or step.get("action") or step_id)
+    return {
+        "op": "invoke",
+        "target": target,
+    }
+
+
+def build_triad_depot_expr(
+    manifest: Mapping[str, Any],
+    *,
+    include_fence: bool = False,
+) -> dict[str, Any]:
+    """Express an ``S0 -> S1 -> S2`` manifest as a ``smartscript_depot`` v2.1 expr dict."""
+    skill_id = str(manifest.get("skill_id") or manifest.get("id") or "unknown")
+    steps_raw = manifest.get("steps")
+    steps: list[Mapping[str, Any]] = [
+        s for s in steps_raw if isinstance(s, Mapping)
+    ] if isinstance(steps_raw, list) else []
+
+    s0_steps = [s for s in steps if _step_tier(s) == "S0"]
+    s1_steps = [s for s in steps if _step_tier(s) == "S1"]
+    s2_steps = [s for s in steps if _step_tier(s) == "S2"]
+
+    if not s0_steps:
+        s0_expr: dict[str, Any] = {"op": "invoke", "target": f"{skill_id}_s0"}
+    elif len(s0_steps) == 1:
+        s0_expr = _lower_step_to_depot_expr(s0_steps[0])
+    else:
+        s0_expr = {
+            "op": "fanout",
+            "branches": [_lower_step_to_depot_expr(s) for s in s0_steps],
+        }
+
+    s1_prompt = (
+        str(s1_steps[0].get("prompt"))
+        if s1_steps and s1_steps[0].get("prompt")
+        else f"Evaluate S0 result for {skill_id} via {HOSTED_JEV_MODEL_ID}: act, hold, or escalate?"
+    )
+    s1_expr: dict[str, Any] = {
+        "op": "judge",
+        "wire_type": "choice",
+        "prompt": s1_prompt,
+    }
+
+    if not s2_steps:
+        s2_expr: dict[str, Any] = {
+            "op": "invoke",
+            "target": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+        }
+    elif len(s2_steps) == 1:
+        s2_expr = _lower_step_to_depot_expr(s2_steps[0])
+    else:
+        s2_expr = {
+            "op": "pipe",
+            "steps": [_lower_step_to_depot_expr(s) for s in s2_steps],
+        }
+
+    cascade_steps: list[dict[str, Any]] = [
+        s0_expr,
+        {
+            "op": "branch",
+            "pred": "needs_s1",
+            "on_true": {
+                "op": "fallback",
+                "primary": s1_expr,
+                "fallback": s2_expr,
+            },
+            "on_false": {"op": "invoke", "target": f"{skill_id}_s0_exit"},
+        },
+    ]
+    if include_fence:
+        cascade_steps.append(
+            {
+                "op": "fence",
+                "variant": "airlock",
+                "label": f"{skill_id}_airlock",
+            }
+        )
+    return {
+        "op": "pipe",
+        "steps": cascade_steps,
+    }
+
+
+def compile_triad_algebra(
+    manifest: Mapping[str, Any],
+    *,
+    include_fence: bool = False,
+) -> dict[str, Any]:
+    """Lower a triad manifest to a ``smartscript_depot`` Cognitive Algebra bundle."""
+    skill_id = str(manifest.get("skill_id") or manifest.get("id") or "unknown")
+    expr = build_triad_depot_expr(manifest, include_fence=include_fence)
+    syms = _get_ssdepot_symbols()
+    if syms is None:
+        return {
+            "expr": expr,
+            "compiled_comb": None,
+            "dag_manifest": None,
+            "calls_ssdepot": False,
+        }
+
+    compiled_comb = syms["compile_expr"](expr)
+    dag_manifest = syms["DagManifest"](
+        id=skill_id,
+        name=str(manifest.get("name") or skill_id),
+        version=str(manifest.get("version") or "0.1.0"),
+        expr=expr,
+    )
+    return {
+        "expr": expr,
+        "compiled_comb": compiled_comb,
+        "dag_manifest": dag_manifest,
+        "calls_ssdepot": True,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Triad Composer Engine
 # ---------------------------------------------------------------------------
 
@@ -537,65 +735,53 @@ class TriadComposerEngine:
         all_sha_verified = root_sha_verified
         s0_ambiguous = bool(run_inputs.get("force_s1", False))
 
-        # --- S0 tier ---
-        for step in s0_steps:
-            s0_used = True
-            trace, step_out, child_cost, child_receipt = self._run_step(
-                step,
-                tier="S0",
-                run_inputs=run_inputs,
-                namespaces=namespaces,
-                active_stack=active_stack,
-                depth=depth,
-            )
-            traces.append(trace)
-            tier_latency["S0"] += trace.latency_ms
-            estimated_cost_usd += child_cost
-            if trace.sha256_verified:
-                all_sha_verified = True
-            if child_receipt is not None:
-                if child_receipt.s1_used:
-                    s1_used = True
-                    s1_model = child_receipt.s1_model or HOSTED_JEV_MODEL_ID
-                    s1_tri_state = child_receipt.s1_tri_state
-                    tier_latency["S1"] += child_receipt.tier_latency_ms.get("S1", 0.0)
-                if child_receipt.s2_used:
-                    s2_used = True
-                    s2_model = child_receipt.s2_model or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
-                    tier_latency["S2"] += child_receipt.tier_latency_ms.get("S2", 0.0)
-            if _output_signals_ambiguity(step_out, s0_conf_threshold):
-                s0_ambiguous = True
+        syms = _get_ssdepot_symbols()
+        calls_ssdepot = syms is not None
+        algebra_expr = build_triad_depot_expr(manifest) if calls_ssdepot else None
 
-        # Early-exit at S0 if enabled and S0 resolved cleanly without ambiguity
-        if early_exit_enabled and s0_used and not s0_ambiguous and not s1_used and not s2_used:
-            total_ms = (time.perf_counter() - t_start) * 1000.0
-            return TriadCascadeReceipt(
-                skill_id=skill_id,
-                s0_used=s0_used,
-                s1_used=False,
-                s2_used=False,
-                s1_tri_state=None,
-                early_exit_tier="S0",
-                total_latency_ms=total_ms,
-                tier_latency_ms=tier_latency,
-                estimated_cost_usd=estimated_cost_usd,
-                s1_model=None,
-                s2_model=None,
-                sha256_verified=all_sha_verified,
-                step_traces=traces,
-                outputs=namespaces,
-            )
+        def _exec_s0_stage() -> None:
+            nonlocal s0_used, s1_used, s2_used, s1_model, s2_model, s1_tri_state
+            nonlocal all_sha_verified, estimated_cost_usd, s0_ambiguous
+            for step in s0_steps:
+                s0_used = True
+                trace, step_out, child_cost, child_receipt = self._run_step(
+                    step,
+                    tier="S0",
+                    run_inputs=run_inputs,
+                    namespaces=namespaces,
+                    active_stack=active_stack,
+                    depth=depth,
+                )
+                traces.append(trace)
+                tier_latency["S0"] += trace.latency_ms
+                estimated_cost_usd += child_cost
+                if trace.sha256_verified:
+                    all_sha_verified = True
+                if child_receipt is not None:
+                    if child_receipt.s1_used:
+                        s1_used = True
+                        s1_model = child_receipt.s1_model or HOSTED_JEV_MODEL_ID
+                        s1_tri_state = child_receipt.s1_tri_state
+                        tier_latency["S1"] += child_receipt.tier_latency_ms.get("S1", 0.0)
+                    if child_receipt.s2_used:
+                        s2_used = True
+                        s2_model = child_receipt.s2_model or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
+                        tier_latency["S2"] += child_receipt.tier_latency_ms.get("S2", 0.0)
+                if _output_signals_ambiguity(step_out, s0_conf_threshold):
+                    s0_ambiguous = True
 
-        # --- S1 tier (Hosted jev-1.16.0) ---
-        need_s1 = (not s1_used or s1_tri_state is None) and (
-            bool(s1_steps) or s0_ambiguous or not s0_used
-        )
-        if need_s1:
+        def _exec_s1_stage() -> None:
+            nonlocal s1_used, s1_model, s1_tri_state, estimated_cost_usd
+            need_s1 = (not s1_used or s1_tri_state is None) and (
+                bool(s1_steps) or s0_ambiguous or not s0_used
+            )
+            if not need_s1:
+                return
             if s1_steps:
                 for step in s1_steps:
                     s1_used = True
                     s1_model = HOSTED_JEV_MODEL_ID
-                    trace, step_out, step_cost, tri_state = self._run_s1_step(
+                    trace, _step_out, step_cost, tri_state = self._run_s1_step(
                         step,
                         run_inputs=run_inputs,
                         namespaces=namespaces,
@@ -628,27 +814,10 @@ class TriadComposerEngine:
                 estimated_cost_usd += step_cost
                 s1_tri_state = tri_state
 
-        if s1_used and s1_tri_state in ("act", "hold"):
-            total_ms = (time.perf_counter() - t_start) * 1000.0
-            return TriadCascadeReceipt(
-                skill_id=skill_id,
-                s0_used=s0_used,
-                s1_used=True,
-                s2_used=False,
-                s1_tri_state=s1_tri_state,
-                early_exit_tier="S1",
-                total_latency_ms=total_ms,
-                tier_latency_ms=tier_latency,
-                estimated_cost_usd=estimated_cost_usd,
-                s1_model=s1_model,
-                s2_model=None,
-                sha256_verified=all_sha_verified,
-                step_traces=traces,
-                outputs=namespaces,
-            )
-
-        # --- S2 tier (OpenRouter deepseek/deepseek-v4.1-flash-1214, sort=price, no max_tokens) ---
-        if s1_tri_state == "escalate" or bool(run_inputs.get("force_s2", False)):
+        def _exec_s2_stage() -> None:
+            nonlocal s2_used, s2_model, estimated_cost_usd
+            if not (s1_tri_state == "escalate" or bool(run_inputs.get("force_s2", False))):
+                return
             if s2_steps:
                 for step in s2_steps:
                     s2_used = True
@@ -681,24 +850,87 @@ class TriadComposerEngine:
                 tier_latency["S2"] += trace.latency_ms
                 estimated_cost_usd += step_cost
 
+        def _build_receipt(early_exit_tier: str) -> TriadCascadeReceipt:
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            return TriadCascadeReceipt(
+                skill_id=skill_id,
+                s0_used=s0_used,
+                s1_used=s1_used,
+                s2_used=s2_used,
+                s1_tri_state=s1_tri_state,
+                early_exit_tier=early_exit_tier,
+                total_latency_ms=total_ms,
+                tier_latency_ms=tier_latency,
+                estimated_cost_usd=estimated_cost_usd,
+                s1_model=s1_model,
+                s2_model=s2_model,
+                sha256_verified=all_sha_verified,
+                step_traces=traces,
+                outputs=namespaces,
+                calls_ssdepot=calls_ssdepot,
+                algebra_expr=algebra_expr,
+            )
+
+        if calls_ssdepot and syms is not None:
+            Comb = syms["Comb"]
+            Pipe = syms["Pipe"]
+            AlgebraicResult = syms["AlgebraicResult"]
+            ExecContext = syms["ExecContext"]
+
+            def _s0_comb_fn(_val: Any, _ctx: Any) -> Any:
+                _exec_s0_stage()
+                early = (
+                    early_exit_enabled
+                    and s0_used
+                    and not s0_ambiguous
+                    and not s1_used
+                    and not s2_used
+                )
+                return AlgebraicResult(value={"early_exit": "S0" if early else None}, ok=True)
+
+            def _s1_comb_fn(val: Any, _ctx: Any) -> Any:
+                if isinstance(val, Mapping) and val.get("early_exit") == "S0":
+                    return AlgebraicResult(value=val, ok=True)
+                _exec_s1_stage()
+                early = s1_used and s1_tri_state in ("act", "hold")
+                return AlgebraicResult(value={"early_exit": "S1" if early else None}, ok=True)
+
+            def _s2_comb_fn(val: Any, _ctx: Any) -> Any:
+                if isinstance(val, Mapping) and val.get("early_exit") in ("S0", "S1"):
+                    return AlgebraicResult(value=val, ok=True)
+                _exec_s2_stage()
+                tier = "S2" if s2_used else ("S1" if s1_used else "S0")
+                return AlgebraicResult(value={"early_exit": tier}, ok=True)
+
+            cascade_comb = Pipe(
+                Pipe(
+                    Comb(_s0_comb_fn, op="triad_s0"),
+                    Comb(_s1_comb_fn, op="triad_s1"),
+                ),
+                Comb(_s2_comb_fn, op="triad_s2"),
+            )
+            exec_ctx = ExecContext(inputs=dict(run_inputs), depth=depth, max_depth=self.max_depth)
+            alg_result = cascade_comb.fn(run_inputs, exec_ctx)
+            alg_val = getattr(alg_result, "value", None)
+            exit_tier = (
+                str(alg_val.get("early_exit"))
+                if isinstance(alg_val, Mapping) and alg_val.get("early_exit")
+                else ("S2" if s2_used else ("S1" if s1_used else "S0"))
+            )
+            return _build_receipt(exit_tier)
+
+        # --- Local sterile fallback when smartscript_depot is absent ---
+        _exec_s0_stage()
+        if early_exit_enabled and s0_used and not s0_ambiguous and not s1_used and not s2_used:
+            return _build_receipt("S0")
+
+        _exec_s1_stage()
+        if s1_used and s1_tri_state in ("act", "hold"):
+            return _build_receipt("S1")
+
+        _exec_s2_stage()
         early_exit_tier = "S2" if s2_used else ("S1" if s1_used else "S0")
-        total_ms = (time.perf_counter() - t_start) * 1000.0
-        return TriadCascadeReceipt(
-            skill_id=skill_id,
-            s0_used=s0_used,
-            s1_used=s1_used,
-            s2_used=s2_used,
-            s1_tri_state=s1_tri_state,
-            early_exit_tier=early_exit_tier,
-            total_latency_ms=total_ms,
-            tier_latency_ms=tier_latency,
-            estimated_cost_usd=estimated_cost_usd,
-            s1_model=s1_model,
-            s2_model=s2_model,
-            sha256_verified=all_sha_verified,
-            step_traces=traces,
-            outputs=namespaces,
-        )
+        return _build_receipt(early_exit_tier)
 
     def _run_step(
         self,

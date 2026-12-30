@@ -1,0 +1,296 @@
+{
+  "schema_version": "smartscript.v2",
+  "skill_id": "triad-shift-handoff-and-rebind",
+  "workflow_name": "Triad Shift Handoff and Rebind",
+  "description": "Lossless shift rotation & bus hygiene via S0 (shift-hygiene-reaper -> retire-and-prune -> shift-rotate) -> S1 (jev-1.16.0 handoff completeness & non-recursive archive safety gate) -> S2 (deepseek/deepseek-v4.1-flash-1214:floor lossless shift-capsule recovery & rebind plan).",
+  "category": "triad_org",
+  "mutating": true,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": [
+      "S0",
+      "S1",
+      "S2"
+    ],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {
+      "name": "repo_root",
+      "type": "string",
+      "required": true,
+      "description": "Absolute path to the target repository root."
+    },
+    {
+      "name": "old_shift_id",
+      "type": "string",
+      "required": true,
+      "description": "Identifier of the outgoing shift card to hand off and retire."
+    },
+    {
+      "name": "new_shift_id",
+      "type": "string",
+      "required": true,
+      "description": "Identifier of the incoming shift card receiving active children."
+    },
+    {
+      "name": "lane_id",
+      "type": "string",
+      "required": true,
+      "description": "Bus lane identifier to verify, retire, and archive non-recursively."
+    },
+    {
+      "name": "done_json_path",
+      "type": "string",
+      "required": true,
+      "description": "Path to the DONE.json receipt verified before retiring the bus lane."
+    },
+    {
+      "name": "handoff_md_path",
+      "type": "string",
+      "required": true,
+      "description": "Path to SHIFT_HANDOFF.md validated during shift rotation."
+    },
+    {
+      "name": "handoff_json_path",
+      "type": "string",
+      "required": true,
+      "description": "Path to SHIFT_HANDOFF.json validated during shift rotation."
+    },
+    {
+      "name": "worktree_path",
+      "type": "string",
+      "required": false,
+      "default": "",
+      "description": "Optional path to the lane worktree evaluated for clean pruning."
+    },
+    {
+      "name": "dry_run",
+      "type": "boolean",
+      "required": false,
+      "default": true,
+      "description": "When true, simulate hygiene, retirement, and shift rotation without mutating state."
+    }
+  ],
+  "ports": {
+    "inputs": [
+      {
+        "name": "repo_root",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "old_shift_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "new_shift_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "lane_id",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "done_json_path",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "handoff_md_path",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "handoff_json_path",
+        "type": "string",
+        "required": true
+      },
+      {
+        "name": "worktree_path",
+        "type": "string",
+        "required": false
+      },
+      {
+        "name": "dry_run",
+        "type": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "name": "reaper_report",
+        "type": "object",
+        "from": "s0_reaper"
+      },
+      {
+        "name": "retire_report",
+        "type": "object",
+        "from": "s0_retire"
+      },
+      {
+        "name": "rotate_report",
+        "type": "object",
+        "from": "s0_rotate"
+      },
+      {
+        "name": "s1_gate_verdict",
+        "type": "object",
+        "from": "s1"
+      },
+      {
+        "name": "s2_recovery_plan",
+        "type": "object",
+        "from": "s2_recovery"
+      }
+    ]
+  },
+  "preconditions": [
+    "repo_root exists and is a readable git repository.",
+    "done_json_path points to a valid DONE.json receipt for lane_id.",
+    "handoff_md_path and handoff_json_path exist and correspond to old_shift_id -> new_shift_id.",
+    "Archive and retirement operations must remain non-recursive (--no-recursive --no-reap-orphans)."
+  ],
+  "postconditions": [
+    "Clean merged worktrees and stale cards are audited and pruned only when safe.",
+    "Bus lane retirement is non-recursive and preserves unrelated active children.",
+    "Active children are rebound from old_shift_id to new_shift_id with zero orphaned children.",
+    "On S1 escalate, S2 produces a lossless shift-capsule recovery and rebind plan."
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_shift_hygiene_reaper",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "shift-hygiene-reaper",
+      "description": "Prune clean merged worktrees and audit stale cards.",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "worktree_path": "{{inputs.worktree_path}}",
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "s0_reaper",
+      "run_when": "always",
+      "early_exit_on": {
+        "verdict": [
+          "hold",
+          "fail"
+        ]
+      }
+    },
+    {
+      "step_index": 1,
+      "step_id": "s0_retire_and_prune",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "retire-and-prune",
+      "description": "Verify DONE.json and safely retire/archive bus lane without cascading (--no-recursive --no-reap-orphans).",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "lane_id": "{{inputs.lane_id}}",
+        "done_json_path": "{{inputs.done_json_path}}",
+        "worktree_path": "{{inputs.worktree_path}}",
+        "flags": [
+          "--no-recursive",
+          "--no-reap-orphans"
+        ],
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "s0_retire",
+      "run_when": "s0_reaper.verdict == 'pass'",
+      "early_exit_on": {
+        "verdict": [
+          "hold",
+          "fail"
+        ]
+      }
+    },
+    {
+      "step_index": 2,
+      "step_id": "s0_shift_rotate",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "shift-rotate",
+      "description": "Validate SHIFT_HANDOFF.{md,json}, rebind active children, confirm new shift card, and retire predecessor.",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "old_shift_id": "{{inputs.old_shift_id}}",
+        "new_shift_id": "{{inputs.new_shift_id}}",
+        "handoff_md_path": "{{inputs.handoff_md_path}}",
+        "handoff_json_path": "{{inputs.handoff_json_path}}",
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "s0_rotate",
+      "run_when": "s0_retire.verdict == 'pass'",
+      "early_exit_on": {
+        "verdict": [
+          "hold",
+          "fail"
+        ]
+      }
+    },
+    {
+      "step_index": 3,
+      "step_id": "s1_handoff_safety_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "text",
+      "model": "jev-1.16.0",
+      "description": "Verify handoff completeness, zero orphaned children, and non-recursive archive safety (act, hold, escalate).",
+      "input_bindings": {
+        "old_shift_id": "{{inputs.old_shift_id}}",
+        "new_shift_id": "{{inputs.new_shift_id}}",
+        "lane_id": "{{inputs.lane_id}}",
+        "s0_reaper": "{{s0_reaper}}",
+        "s0_retire": "{{s0_retire}}",
+        "s0_rotate": "{{s0_rotate}}"
+      },
+      "allowed_verdicts": [
+        "act",
+        "hold",
+        "escalate"
+      ],
+      "output_namespace": "s1",
+      "run_when": "s0_rotate.verdict == 'pass'",
+      "early_exit_on": {
+        "verdict": [
+          "act",
+          "hold"
+        ]
+      }
+    },
+    {
+      "step_index": 4,
+      "step_id": "s2_shift_capsule_recovery",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "description": "Generate lossless shift-capsule recovery and rebind plan when S1 escalates.",
+      "input_bindings": {
+        "old_shift_id": "{{inputs.old_shift_id}}",
+        "new_shift_id": "{{inputs.new_shift_id}}",
+        "lane_id": "{{inputs.lane_id}}",
+        "handoff_md_path": "{{inputs.handoff_md_path}}",
+        "handoff_json_path": "{{inputs.handoff_json_path}}",
+        "s0_reaper": "{{s0_reaper}}",
+        "s0_retire": "{{s0_retire}}",
+        "s0_rotate": "{{s0_rotate}}",
+        "s1": "{{s1}}"
+      },
+      "output_namespace": "s2_recovery",
+      "run_when": "s1.verdict == 'escalate'",
+      "early_exit_on": {}
+    }
+  ]
+}

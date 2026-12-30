@@ -1,0 +1,189 @@
+{
+  "schema_version": "smartscript.v2",
+  "skill_id": "triad-downstream-feedback-to-epics",
+  "workflow_name": "Triad Downstream Feedback to Epics",
+  "description": "Bucket-A public/private airlocked downstream feedback -> disjoint Epic & sub-issue compilation via S0 (quality-secret-airlock -> seed-epic-tree -> issue-and-link) -> S1 (jev-1.16.0 dedup/atomicity/hygiene gate) -> S2 (deepseek/deepseek-v4.1-flash-1214:floor disjoint file-glob decomposition).",
+  "category": "triad_org",
+  "mutating": true,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": ["S0", "S1", "S2"],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {
+      "name": "repo_root",
+      "type": "string",
+      "required": true,
+      "description": "Absolute path to the target repository root."
+    },
+    {
+      "name": "feedback_payload",
+      "type": "string",
+      "required": true,
+      "description": "Raw downstream feedback payload to airlock, triage, and compile into disjoint epics and sub-issues."
+    },
+    {
+      "name": "epic_title",
+      "type": "string",
+      "required": true,
+      "description": "Title for the parent tracking epic."
+    },
+    {
+      "name": "sub_issue_titles",
+      "type": "array",
+      "required": false,
+      "default": [],
+      "description": "Candidate sub-issue titles to seed under the parent epic."
+    },
+    {
+      "name": "labels",
+      "type": "array",
+      "required": false,
+      "default": [],
+      "description": "GitHub labels to apply to the created epic and sub-issues."
+    },
+    {
+      "name": "repo",
+      "type": "string",
+      "required": true,
+      "description": "Target GitHub repository in owner/repo format."
+    },
+    {
+      "name": "dry_run",
+      "type": "boolean",
+      "required": false,
+      "default": true,
+      "description": "When true, simulate issue creation and linking without mutating remote state."
+    }
+  ],
+  "ports": {
+    "inputs": [
+      "repo_root",
+      "feedback_payload",
+      "epic_title",
+      "sub_issue_titles",
+      "labels",
+      "repo",
+      "dry_run"
+    ],
+    "outputs": [
+      "s0_airlock",
+      "s0_seed_epic",
+      "s0_issue_link",
+      "s1",
+      "s2"
+    ]
+  },
+  "preconditions": [
+    "repo_root points to a valid local git repository.",
+    "repo is specified in owner/repo format.",
+    "feedback_payload is non-empty and must pass Bucket-A secret and private-path airlock before any remote mutation."
+  ],
+  "postconditions": [
+    "No secret, credential, or machine-local private path leaks past s0_airlock (fail-closed).",
+    "Clean, atomic, non-duplicate feedback exits early at S1 with verdict 'act' or 'hold'.",
+    "Ambiguous coupling escalates to S2 and yields strictly disjoint file-glob sub-issue decompositions."
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_airlock",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "quality-secret-airlock",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "payload": "{{inputs.feedback_payload}}",
+        "policy_bucket": "bucket_a"
+      },
+      "output_namespace": "s0_airlock",
+      "run_when": "true",
+      "early_exit_on": {
+        "verdict": ["hold", "fail"],
+        "leaked_findings_gt": 0
+      }
+    },
+    {
+      "step_index": 1,
+      "step_id": "s0_seed_epic",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "seed-epic-tree",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "repo": "{{inputs.repo}}",
+        "epic_title": "{{inputs.epic_title}}",
+        "sub_issue_titles": "{{inputs.sub_issue_titles}}",
+        "labels": "{{inputs.labels}}",
+        "sanitized_feedback": "{{s0_airlock.sanitized_payload}}",
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "s0_seed_epic",
+      "run_when": "s0_airlock.verdict == 'pass'",
+      "early_exit_on": null
+    },
+    {
+      "step_index": 2,
+      "step_id": "s0_issue_link",
+      "tier": "S0",
+      "step_kind": "sub_smartscript",
+      "modality": "cli",
+      "sub_smartscript": "issue-and-link",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "repo": "{{inputs.repo}}",
+        "epic_ref": "{{s0_seed_epic.epic_ref}}",
+        "sub_issue_refs": "{{s0_seed_epic.sub_issue_refs}}",
+        "labels": "{{inputs.labels}}",
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "s0_issue_link",
+      "run_when": "s0_airlock.verdict == 'pass'",
+      "early_exit_on": null
+    },
+    {
+      "step_index": 3,
+      "step_id": "s1_jev_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "text",
+      "model": "jev-1.16.0",
+      "input_bindings": {
+        "sanitized_feedback": "{{s0_airlock.sanitized_payload}}",
+        "epic_title": "{{inputs.epic_title}}",
+        "seeded_tree": "{{s0_seed_epic}}",
+        "linked_issues": "{{s0_issue_link}}"
+      },
+      "output_namespace": "s1",
+      "run_when": "s0_airlock.verdict == 'pass'",
+      "early_exit_on": {
+        "verdict": ["act", "hold"]
+      },
+      "description": "Deduplication, atomicity, and public-hygiene tri-state gate: act = clean disjoint epic ready, hold = Bucket-A violation or duplicate, escalate = ambiguous coupling needing S2 decomposition."
+    },
+    {
+      "step_index": 4,
+      "step_id": "s2_deepseek_decompose",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "input_bindings": {
+        "sanitized_feedback": "{{s0_airlock.sanitized_payload}}",
+        "epic_title": "{{inputs.epic_title}}",
+        "seeded_tree": "{{s0_seed_epic}}",
+        "s1_findings": "{{s1}}"
+      },
+      "output_namespace": "s2",
+      "run_when": "s1.verdict == 'escalate'",
+      "early_exit_on": null,
+      "description": "Decomposes escalated feedback into strictly disjoint file-glob sub-issues for parallel safe execution."
+    }
+  ]
+}

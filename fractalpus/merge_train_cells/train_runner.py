@@ -5,18 +5,73 @@ import inspect
 import json
 import os
 import secrets
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 
 from ._common import EvalResult, _facade_attr
 
 __all__ = [
     "_bisect_culprits",
-    "run_merge_train",
     "_extract_pr_numbers",
     "_load_prs_json",
+    "_record_merge_train_closed_loop_outcomes",
+    "run_merge_train",
 ]
+
+
+def _record_merge_train_closed_loop_outcomes(
+    receipt: dict[str, Any],
+    *,
+    ops_dir: Path,
+    repo_root: Path,
+) -> dict[str, Any]:
+    """Fail-safe recording of merge-train outcomes to routing ledger, economy, and squads."""
+    passed = receipt.get("status") == "pass"
+    branches = tuple(str(b) for b in (receipt.get("branches") or ()) if str(b).strip())
+    title = f"merge-train:{','.join(branches)}" if branches else "merge-train"
+    summary: dict[str, Any] = {}
+
+    try:
+        from fractalpus.routing.decision_ledger import record_routing_ledger_outcome
+
+        summary["routing_ledger"] = record_routing_ledger_outcome(
+            source="merge_train",
+            passed=passed,
+            branches=branches,
+            ops_dir=ops_dir,
+        )
+    except Exception as exc:  # noqa: BLE001
+        summary["routing_ledger"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    try:
+        from fractalpus.routing_economy import record_routing_economy_outcome
+
+        summary["routing_economy"] = record_routing_economy_outcome(
+            ops_dir=ops_dir,
+            quality=1.0 if passed else 0.0,
+            actual_usd=0.0,
+            context={"source": "merge_train", "branches": list(branches)},
+        )
+    except Exception as exc:  # noqa: BLE001
+        summary["routing_economy"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    try:
+        from fractalpus.specialization.squads import record_squad_outcome
+
+        summary["squad_outcome"] = record_squad_outcome(
+            ops_dir=ops_dir,
+            task_title=title,
+            brief_text=f"Merge train outcome for {', '.join(branches) or 'batch'}",
+            passed=passed,
+            source="merge_train",
+            repo_root=repo_root,
+        )
+    except Exception as exc:  # noqa: BLE001
+        summary["squad_outcome"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    return summary
 
 
 def _bisect_culprits(
@@ -107,6 +162,7 @@ def run_merge_train(
     risk_threshold: int = 1,
     worktree_root: Path | None = None,
     repo_root: Path | None = None,
+    ops_dir: Path | None = None,
     timeout: int = 300,
     crosscheck: bool | None = None,
     crosscheck_policy: str | None = None,
@@ -121,15 +177,17 @@ def run_merge_train(
 ) -> dict[str, Any]:
     """Execute the optimistic merge train and return a graveyard-ready receipt dict."""
     from ._common import _utc_now_iso as _common_utc_now_iso
-    from .astra_and_jev import _default_astra_audit_result as _aj_default_astra_audit_result
-    from .git_exec import (
-        _cleanup_worktree_and_ref as _ge_cleanup_worktree_and_ref,
-        _default_worktree_root as _ge_default_worktree_root,
-        _run_git as _ge_run_git,
+    from .astra_and_jev import (
+        _default_astra_audit_result as _aj_default_astra_audit_result,
     )
     from .crosscheck import _count_leaks as _cc_count_leaks
+    from .git_exec import _cleanup_worktree_and_ref as _ge_cleanup_worktree_and_ref
+    from .git_exec import _default_worktree_root as _ge_default_worktree_root
+    from .git_exec import _run_git as _ge_run_git
     from .policy_config import _resolve_astra_policy as _pc_resolve_astra_policy
-    from .risk_and_tests import _resolve_repo_default_test_cmd as _rt_resolve_repo_default_test_cmd
+    from .risk_and_tests import (
+        _resolve_repo_default_test_cmd as _rt_resolve_repo_default_test_cmd,
+    )
     from .subset_eval import _evaluate_subset as _se_evaluate_subset
 
     utc_now_iso_fn = _facade_attr("_utc_now_iso", _common_utc_now_iso)
@@ -363,7 +421,7 @@ def run_merge_train(
             receipt["clean_branches"] = []
 
         return receipt
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         receipt["status"] = "fail"
         receipt["failure_stage"] = "internal_error"
         receipt["error_summary"] = f"{type(exc).__name__}: {exc}"
@@ -385,6 +443,17 @@ def run_merge_train(
         leaked_wt, leaked_refs = count_leaks_fn(resolved_repo, wt_prefix, ref_prefix)
         receipt["leaked_worktrees"] = leaked_wt
         receipt["leaked_refs"] = leaked_refs
+        if not dry_run and receipt.get("status") in ("pass", "fail"):
+            target_ops = ops_dir or (
+                Path(os.environ["FRACTALPUS_OPS_DIR"])
+                if os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+                else resolved_repo / ".ops"
+            )
+            receipt["closed_loop_outcomes"] = _record_merge_train_closed_loop_outcomes(
+                receipt,
+                ops_dir=target_ops,
+                repo_root=resolved_repo,
+            )
 
 
 def _extract_pr_numbers(items: Any) -> list[int | str]:

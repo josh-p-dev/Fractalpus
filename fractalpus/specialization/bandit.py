@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import math
 import os
-from pathlib import Path
 import random
 import tempfile
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 from ._helpers import (
     _as_float,
@@ -392,6 +393,7 @@ class ContextualSpecializationBandit:
         self.release_version = str(release_version or "")
         self.cost_weight = float(cw_val)
         self.policy_mode: str = "active"
+        self.routing_ledger_samples: int = 0
         self._arms: dict[str, BanditArmStateV1] = {}
         self._bai_racers: dict[tuple[str, str], NormalMixtureBAIRacer] = {}
 
@@ -850,6 +852,7 @@ class ContextualSpecializationBandit:
                 release_version=release_version,
             )
             ingested += 1
+        self.routing_ledger_samples += ingested
         return {
             "ingested": ingested,
             "skipped": skipped,
@@ -1165,7 +1168,7 @@ class ContextualSpecializationBandit:
         with lock:
             raw = json.loads(target.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, Mapping):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004
                 f"Expected JSON object in bandit state file {target}, got {type(raw).__name__}"
             )
         return cls.from_dict(raw)

@@ -8,12 +8,12 @@ routes ``resolve_org_bus`` dynamically at call time so test monkeypatches on
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
-from fractalpus.reopen_radar.auto_ingest import auto_ingest_closeout_memory
 from fractalpus.bus.retire_cells.attribution import (
     _attribute_and_record_causal_blame_on_retire,
     _classify_five_state_outcome,
@@ -110,6 +110,91 @@ from fractalpus.bus.retire_cells.transport import (
 from fractalpus.bus.retire_cells.transport import (
     fast_retire_conversation as _fast_retire_conversation_impl,
 )
+from fractalpus.reopen_radar.auto_ingest import auto_ingest_closeout_memory
+
+
+def _record_closed_loop_retire_outcomes(
+    *,
+    target_ops: pathlib.Path,
+    repo_root: pathlib.Path | None,
+    retired_cids: Sequence[str],
+    slot: str = "",
+    wave_id: str = "",
+    context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fail-safe recording of retire outcomes to routing ledger, economy, and squads."""
+    ctx: dict[str, Any] = dict(context) if isinstance(context, Mapping) else {}
+    rollback_flag = bool(ctx.get("rollback_budget", ctx.get("rollback", False)))
+    passed = bool(ctx["passed"]) if isinstance(ctx.get("passed"), bool) else (not rollback_flag)
+    role = str(ctx.get("role") or "builder")
+    tier = str(ctx.get("model_tier") or ctx.get("tier") or "worker")
+    model = str(ctx.get("model") or "")
+    arm_id = str(ctx.get("arm_id") or "")
+    task_family = str(ctx.get("task_family") or "*")
+    try:
+        cost_usd = float(ctx.get("actual_usd", ctx.get("token_cost_usd", 0.0)) or 0.0)
+    except (TypeError, ValueError):
+        cost_usd = 0.0
+    raw_globs = ctx.get("owned_globs")
+    owned_globs: tuple[str, ...] = (
+        tuple(str(g) for g in raw_globs if g)
+        if isinstance(raw_globs, Sequence) and not isinstance(raw_globs, (str, bytes))
+        else ()
+    )
+    cid = str(retired_cids[0]) if retired_cids else str(ctx.get("conversation_id") or "")
+
+    summary: dict[str, Any] = {}
+
+    try:
+        from fractalpus.routing.decision_ledger import record_routing_ledger_outcome
+
+        summary["routing_ledger"] = record_routing_ledger_outcome(
+            source="retire",
+            passed=passed,
+            role=role,
+            model_tier=tier,
+            model=model,
+            task_family=task_family,
+            token_cost_usd=cost_usd,
+            conversation_id=cid,
+            wave_id=wave_id or "",
+            ops_dir=target_ops,
+        )
+    except Exception as exc:  # noqa: BLE001
+        summary["routing_ledger"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    try:
+        from fractalpus.routing_economy import record_routing_economy_outcome
+
+        summary["routing_economy"] = record_routing_economy_outcome(
+            ops_dir=target_ops,
+            arm_id=arm_id,
+            model=model,
+            tier=tier,
+            quality=1.0 if passed else 0.0,
+            actual_usd=cost_usd,
+            context={"source": "retire", "slot": slot},
+        )
+    except Exception as exc:  # noqa: BLE001
+        summary["routing_economy"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    try:
+        from fractalpus.specialization.squads import record_squad_outcome
+
+        summary["squad_outcome"] = record_squad_outcome(
+            ops_dir=target_ops,
+            task_title=slot or wave_id or "retire-outcome",
+            brief_text=f"Retire outcome for {cid or slot}",
+            owned_globs=owned_globs,
+            passed=passed,
+            role=role,
+            source="retire",
+            repo_root=repo_root,
+        )
+    except Exception as exc:  # noqa: BLE001
+        summary["squad_outcome"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    return summary
 
 
 def fast_retire_conversation(
@@ -128,7 +213,7 @@ def fast_retire_conversation(
     call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Forward to transport cell with dynamic ``resolve_org_bus`` lookup."""
-    return _fast_retire_conversation_impl(
+    result = _fast_retire_conversation_impl(
         cid,
         archive=archive,
         prefix=prefix,
@@ -143,6 +228,25 @@ def fast_retire_conversation(
         call_cs_fn=call_cs_fn,
         resolve_org_bus_fn=resolve_org_bus,
     )
+    if ops_dir is not None or repo_root is not None:
+        resolved_repo = pathlib.Path(repo_root) if repo_root is not None else None
+        target_ops = (
+            pathlib.Path(ops_dir)
+            if ops_dir is not None
+            else (resolved_repo / ".ops" if resolved_repo is not None else pathlib.Path.cwd() / ".ops")
+        )
+        outcomes = _record_closed_loop_retire_outcomes(
+            target_ops=target_ops,
+            repo_root=resolved_repo,
+            retired_cids=[cid],
+            context={
+                "actual_usd": actual_usd if actual_usd is not None else 0.0,
+                "rollback_budget": rollback_budget,
+            },
+        )
+        if isinstance(result, dict):
+            result["closed_loop_outcomes"] = outcomes
+    return result
 
 
 def _run_post_retire_hooks(
@@ -156,7 +260,7 @@ def _run_post_retire_hooks(
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Forward to post-retire orchestrator with dynamic ``resolve_org_bus`` lookup."""
-    return run_post_retire_hooks(
+    result = run_post_retire_hooks(
         repo_root=repo_root,
         ops_dir=ops_dir,
         wave_id=wave_id,
@@ -166,6 +270,27 @@ def _run_post_retire_hooks(
         context=context,
         resolve_org_bus_fn=resolve_org_bus,
     )
+    if not dry_run:
+        target_ops = (
+            pathlib.Path(ops_dir)
+            if ops_dir is not None
+            else (
+                pathlib.Path(os.environ["FRACTALPUS_OPS_DIR"])
+                if os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+                else pathlib.Path(repo_root) / ".ops"
+            )
+        )
+        outcomes = _record_closed_loop_retire_outcomes(
+            target_ops=target_ops,
+            repo_root=pathlib.Path(repo_root),
+            retired_cids=list(retired_cids or ()),
+            slot=slot,
+            wave_id=wave_id or "",
+            context=context,
+        )
+        if isinstance(result, dict):
+            result["closed_loop_outcomes"] = outcomes
+    return result
 
 
 def cmd_retire(args: argparse.Namespace) -> int:
@@ -223,11 +348,11 @@ __all__ = [
     "_DECISION_EFFECT_KEYS",
     "_KEEPALIVE_RECONNECT_ERRORS",
     "_KEEPALIVE_TLS",
-    "_KeepAliveCSClient",
     "_RSI_AMORTIZE_EVERY_N",
     "_RSI_AMORTIZE_INTERVAL_S",
     "_SPECIATION_AMORTIZE_EVERY_N",
     "_SPECIATION_AMORTIZE_INTERVAL_S",
+    "_KeepAliveCSClient",
     "_archive_retired_card_files",
     "_atomic_write_json_local",
     "_attribute_and_record_causal_blame_on_retire",
@@ -249,7 +374,6 @@ __all__ = [
     "_has_nested_unconsumed_veto",
     "_has_utilization_veto",
     "_is_expired_reservation_error",
-    "auto_ingest_closeout_memory",
     "_is_root_retired",
     "_log_degraded_hook",
     "_merge_active_shift_cards_map",
@@ -260,6 +384,7 @@ __all__ = [
     "_read_json_dict_safe",
     "_read_shift_card_active_or_legacy",
     "_record_active_bai_and_specialist_memory_on_retire",
+    "_record_closed_loop_retire_outcomes",
     "_resolve_active_gear",
     "_resolve_retire_wave_id",
     "_resolve_role_outcome_attribution",
@@ -272,6 +397,7 @@ __all__ = [
     "_update_pareto_bandit_on_retire",
     "_update_thompson_bandit_on_retire",
     "_utc_now_iso",
+    "auto_ingest_closeout_memory",
     "cmd_close_wave",
     "cmd_retire",
     "cmd_rotate",

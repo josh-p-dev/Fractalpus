@@ -5,8 +5,13 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
+from .capture import run_doctrine_capture
+from .gate import evaluate_plan_or_diff_against_doctrine
+from .renderer import render_doctrine_markdown
 from .schema import DoctrineRegistryV1, DoctrineValidationError
 
 DEFAULT_DOCTRINE_JSON_RELPATH = Path("docs/DOCTRINE.json")
@@ -71,10 +76,69 @@ def save_doctrine_registry(registry: DoctrineRegistryV1, path: str | Path) -> Pa
     return target
 
 
+def render_doctrine_registry_markdown(repo_or_path: str | Path) -> str:
+    """Load a doctrine registry from disk and render it to canonical Markdown."""
+    registry = load_doctrine_registry(repo_or_path)
+    return render_doctrine_markdown(registry)
+
+
+def capture_doctrine_candidates(
+    repo_root: str | Path,
+    *,
+    sources: str = "auto",
+    extra_roots: Mapping[str, str] | None = None,
+    dry_run: bool = False,
+    s1_client: Any = None,
+    s2_client: Any = None,
+    harvester: Any = None,
+    max_context_files: int = 8,
+) -> dict[str, Any]:
+    """Run incremental 3-gear doctrine candidate capture and return its receipt."""
+    return run_doctrine_capture(
+        repo_root,
+        sources=sources,
+        extra_roots=extra_roots,
+        dry_run=dry_run,
+        s1_client=s1_client,
+        s2_client=s2_client,
+        harvester=harvester,
+        max_context_files=max_context_files,
+    )
+
+
+def evaluate_doctrine_subject(
+    subject_text: str,
+    *,
+    repo_root: str | Path = ".",
+    doctrine_path: str | Path | None = None,
+    live: bool = True,
+    subject_kind: str = "plan",
+    jev_client: Any = None,
+    s2_client: Any = None,
+    explorer: Any = None,
+    max_exploration_turns: int = 8,
+) -> dict[str, Any]:
+    """Evaluate a plan, diff, or repo snapshot against active doctrine principles."""
+    return evaluate_plan_or_diff_against_doctrine(
+        subject_text,
+        repo_root=repo_root,
+        doctrine_path=doctrine_path,
+        live=live,
+        subject_kind=subject_kind,
+        jev_client=jev_client,
+        s2_client=s2_client,
+        explorer=explorer,
+        max_exploration_turns=max_exploration_turns,
+    )
+
+
 __all__ = [
     "DEFAULT_DOCTRINE_JSON_RELPATH",
     "DEFAULT_DOCTRINE_MD_RELPATH",
+    "capture_doctrine_candidates",
+    "evaluate_doctrine_subject",
     "load_doctrine_registry",
+    "render_doctrine_registry_markdown",
     "resolve_doctrine_json_path",
     "save_doctrine_registry",
 ]

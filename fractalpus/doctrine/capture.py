@@ -22,16 +22,16 @@ injected, capture reports ``status="intelligence_unavailable"`` honestly.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import (

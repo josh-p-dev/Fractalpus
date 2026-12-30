@@ -7,6 +7,7 @@ Exports:
 - ``DiscoveredIntelligentGate``
 - ``discover_intelligent_gates``
 - ``evaluate_pack_perturbation_contract``
+- ``run_perturbation_branch_race``
 - ``run_repo_perturbation_sweep``
 - ``main``
 """
@@ -26,6 +27,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from fractalpus.economics.swe_search import SpeculativeBranch, run_speculative_race
 from fractalpus.eval.consequential_perturbation import (
     EPHEMERAL_VOLATILITY_KEYS,
     canonical_semantic_state_digest,
@@ -1029,6 +1031,75 @@ def _build_canonical_probe_pack() -> dict[str, Any]:
             },
         },
     }
+
+
+def run_perturbation_branch_race(
+    strategies: Sequence[Mapping[str, Any] | SpeculativeBranch],
+    *,
+    task_id: str = "perturbation_sweep",
+    plan_text: str = "",
+    review_text: str = "",
+    step_evaluator: Callable[[SpeculativeBranch, int], Mapping[str, Any]] | None = None,
+    max_depth: int = 4,
+    min_steps_before_prune: int = 2,
+    target_budget_per_step: float = 0.015,
+    max_branch_factor: int = 3,
+    high_uncertainty_threshold: float = 0.35,
+    uncertainty: Any = None,
+    use_jev: bool = False,
+    receipt_kind: str = "deterministic_offline_parity",
+) -> dict[str, Any]:
+    """Race candidate perturbation/probe strategies via SWE-Search speculative tree search."""
+    if not strategies:
+        raise ValueError("strategies must be non-empty")
+
+    branches: list[SpeculativeBranch] = []
+    for idx, item in enumerate(strategies):
+        if isinstance(item, SpeculativeBranch):
+            branches.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            raise TypeError(
+                f"strategy entry must be a Mapping or SpeculativeBranch, got {type(item).__name__}"
+            )
+        strategy_name = str(item.get("strategy_name") or item.get("name") or f"strategy_{idx}")
+        branch_id = str(item.get("branch_id") or f"pert_branch_{idx}_{strategy_name}")
+        raw_globs = item.get("owned_globs", ())
+        owned_globs = (
+            (raw_globs,)
+            if isinstance(raw_globs, str)
+            else tuple(str(g) for g in raw_globs)
+        )
+        branches.append(
+            SpeculativeBranch(
+                branch_id=branch_id,
+                strategy_name=strategy_name,
+                owned_globs=owned_globs,
+                worktree_branch=str(item.get("worktree_branch", "")),
+                estimated_tokens_per_step=int(item.get("estimated_tokens_per_step", 800)),
+                estimated_usd_per_step=float(item.get("estimated_usd_per_step", 0.008)),
+                estimated_latency_ms=float(item.get("estimated_latency_ms", 250.0)),
+                prior_quality=float(item.get("prior_quality", 0.5)),
+                metadata=dict(item.get("metadata") or {}),
+            )
+        )
+
+    report = run_speculative_race(
+        task_id=task_id,
+        candidate_branches=branches,
+        uncertainty=uncertainty,
+        plan_text=plan_text,
+        review_text=review_text,
+        high_uncertainty_threshold=high_uncertainty_threshold,
+        step_evaluator=step_evaluator,
+        use_jev=use_jev,
+        max_depth=max_depth,
+        min_steps_before_prune=min_steps_before_prune,
+        target_budget_per_step=target_budget_per_step,
+        max_branch_factor=max_branch_factor,
+        receipt_kind=receipt_kind,
+    )
+    return report.to_dict()
 
 
 def run_repo_perturbation_sweep(

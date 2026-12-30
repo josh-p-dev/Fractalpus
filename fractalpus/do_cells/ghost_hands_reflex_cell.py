@@ -5,6 +5,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from fractalpus.do_cells.s0_precision_leaf import try_s0_fast_path
+from fractalpus.do_cells.s1_router_cell import handle as route_s1
+
 CELL_META: dict[str, Any] = {
     "name": "ghost_hands_reflex",
     "phase": "post_route",
@@ -167,8 +170,25 @@ def build_ghost_hands_reflex_hint(
 def handle(ctx: dict[str, Any]) -> dict[str, Any]:
     """Post-route cell hook attaching Ghost Hands reflex metadata when matched."""
     outcome = ctx.get("route_outcome")
-    if isinstance(outcome, dict):
-        reflex = classify_ghost_hands_intent(str(ctx.get("intent") or ""), use_s1=False)
-        if reflex["matched"]:
-            outcome.setdefault("ghost_hands_reflex", reflex)
-    return {}
+    intent = ctx.get("intent")
+    reflex = classify_ghost_hands_intent(str(intent or ""), use_s1=False)
+    if isinstance(outcome, dict) and reflex["matched"]:
+        outcome.setdefault("ghost_hands_reflex", reflex)
+
+    result: dict[str, Any] = {}
+    if intent and not reflex["matched"]:
+        s0_receipt = try_s0_fast_path(
+            ctx,
+            cache=ctx.get("cache"),
+            ops_dir=ctx.get("ops_dir"),
+        )
+        if s0_receipt is not None:
+            if isinstance(outcome, dict):
+                outcome.setdefault("s0_fast_path", s0_receipt)
+            result["s0_fast_path"] = s0_receipt
+        elif ctx.get("use_s1_router"):
+            s1_result = route_s1(ctx)
+            if isinstance(outcome, dict):
+                outcome.setdefault("s1_route", s1_result)
+            result["s1_route"] = s1_result
+    return result

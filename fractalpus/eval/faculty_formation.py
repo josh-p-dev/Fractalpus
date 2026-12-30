@@ -42,7 +42,15 @@ from fractalpus.eval.consequential_perturbation import (
     evaluate_flattening_realm,
     run_perturbation_suite,
 )
+from fractalpus.eval.episode_clusterer import FailureEpisode, cluster_episodes
+from fractalpus.eval.faculty_evidence_dag import FacultyEvidenceDAG
 from fractalpus.eval.faculty_registry import FacultyRegistry
+from fractalpus.eval.formation_meta_upgrader import (
+    EvaluationEpisode,
+    FacultyCandidate,
+    FormationMetaUpgrader,
+    evaluate_candidate,
+)
 
 JudgeFn = Callable[[Any], dict[str, Any]]
 S2TransportFn = Callable[
@@ -498,6 +506,42 @@ def cluster_defect_families(
     }
 
 
+def cluster_defect_episodes_semantic(
+    episodes: Sequence[DefectEpisode | Mapping[str, Any]],
+    *,
+    similarity_threshold: float = 0.22,
+) -> dict[str, tuple[DefectEpisode, ...]]:
+    """Cluster defect episodes semantically via TF-IDF + structural fault signatures."""
+    coerced_by_id: dict[str, list[DefectEpisode]] = {}
+    semantic_eps: list[FailureEpisode] = []
+    for raw in episodes:
+        ep = _coerce_episode(raw)
+        coerced_by_id.setdefault(ep.episode_id, []).append(ep)
+        semantic_eps.append(
+            FailureEpisode(
+                episode_id=ep.episode_id,
+                description=ep.description,
+                symptom_tags=ep.signal_tags,
+                family_label=ep.family,
+                metadata={"severity": ep.severity, "is_clean": ep.is_clean},
+            )
+        )
+
+    result = cluster_episodes(semantic_eps, similarity_threshold=similarity_threshold)
+    grouped: dict[str, tuple[DefectEpisode, ...]] = {}
+    for cluster in result.clusters:
+        members: list[DefectEpisode] = []
+        seen_ids: set[str] = set()
+        for ep_id in cluster.episode_ids:
+            if ep_id in seen_ids:
+                continue
+            seen_ids.add(ep_id)
+            members.extend(coerced_by_id.get(ep_id, ()))
+        if members:
+            grouped[cluster.cluster_id] = tuple(sorted(members, key=lambda e: e.episode_id))
+    return grouped
+
+
 # ---------------------------------------------------------------------------
 # S0 Typed Evidence Graph
 # ---------------------------------------------------------------------------
@@ -572,10 +616,32 @@ def build_evidence_graph(
             )
         )
 
+    dag = FacultyEvidenceDAG()
+    for node in nodes:
+        if node.node_id in dag.nodes:
+            continue
+        if node.node_type in {"failure_episode", "clean_episode"}:
+            dag_type = "evidence"
+        elif node.node_type == "meta_upgrade":
+            dag_type = "upgrade_receipt"
+        else:
+            dag_type = "faculty"
+        dag.add_node(
+            node.node_id,
+            dag_type,
+            {"label": node.label, "node_type": node.node_type, **node.attributes},
+        )
+    for src, rel, dst in sorted(edges):
+        if src in dag.nodes and dst in dag.nodes:
+            dag.add_edge(src, dst, relation=rel)
+    dag.validate_acyclic()
+    provenance = dag.export_provenance()
+
     payload = {
         "family": norm_family,
         "nodes": [n.to_dict() for n in nodes],
         "edges": sorted(edges),
+        "dag_root_digest": provenance["dag_root_digest"],
     }
     return EvidenceGraph(
         family=norm_family,
@@ -1594,6 +1660,50 @@ def form_autonomous_faculty(
     )
 
 
+def run_bounded_faculty_meta_upgrade(
+    incumbent: FacultyCandidate,
+    candidate_generator: Callable[[FacultyCandidate, int], Sequence[FacultyCandidate]],
+    held_out_episodes: Sequence[EvaluationEpisode | Mapping[str, Any]],
+    *,
+    depth_limit: int = DEFAULT_MAX_META_DEPTH,
+    min_uplift: float = DEFAULT_MIN_UPLIFT,
+    max_specificity_drop: float = 0.05,
+    rollback_on_regression: bool = False,
+) -> dict[str, Any]:
+    """Evaluate candidate faculty uplift on held-out episodes with bounded N-1 rollback."""
+    eval_eps = tuple(
+        ep if isinstance(ep, EvaluationEpisode) else EvaluationEpisode.from_dict(ep)
+        for ep in held_out_episodes
+    )
+    upgrader = FormationMetaUpgrader(
+        incumbent=incumbent,
+        depth_limit=max(1, int(depth_limit)),
+        min_uplift=max(1e-6, float(min_uplift)),
+        max_specificity_drop=float(max_specificity_drop),
+    )
+    initial_metrics = evaluate_candidate(incumbent, eval_eps)
+    round_receipts = upgrader.run_recursive_upgrade(candidate_generator, eval_eps)
+    final_metrics = evaluate_candidate(upgrader.incumbent, eval_eps)
+
+    if (
+        rollback_on_regression
+        and upgrader.history_depth > 0
+        and final_metrics.composite_score < initial_metrics.composite_score
+    ):
+        upgrader.rollback_n_minus_1(reason="post_upgrade_composite_regression")
+        final_metrics = evaluate_candidate(upgrader.incumbent, eval_eps)
+
+    return {
+        "incumbent": upgrader.incumbent.to_dict(),
+        "initial_metrics": initial_metrics.to_dict(),
+        "final_metrics": final_metrics.to_dict(),
+        "receipts": [r.to_dict() for r in round_receipts],
+        "rollbacks": [rb.to_dict() for rb in upgrader.rollbacks],
+        "history_depth": upgrader.history_depth,
+        "promoted_count": sum(1 for r in round_receipts if r.promoted),
+    }
+
+
 def load_active_faculty(
     family: str,
     *,
@@ -1629,6 +1739,7 @@ __all__ = [
     "SurvivalPruningReport",
     "build_evidence_graph",
     "calibrate_faculty",
+    "cluster_defect_episodes_semantic",
     "cluster_defect_families",
     "default_formation_strategy",
     "evaluate_faculty_subject",
@@ -1636,4 +1747,5 @@ __all__ = [
     "form_seven_noul_faculty",
     "load_active_faculty",
     "prune_zero_uplift_nouls",
+    "run_bounded_faculty_meta_upgrade",
 ]

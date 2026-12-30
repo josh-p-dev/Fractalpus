@@ -33,6 +33,7 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 import uuid
 
+from fractalpus.astra_pool.cli import dispatch_bus_manifest_to_astra
 from fractalpus.budget.ledger import (
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
     OPENROUTER_ENDPOINT,
@@ -1635,6 +1636,33 @@ class HyperSquadRunner:
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(lambda: asyncio.run(self.run_async(tasks, **kwargs))).result()
+
+    def dispatch_astra_manifest(
+        self,
+        manifest_path: str | Path,
+        *,
+        repo_root: str | Path | None = None,
+        dry_run: bool = False,
+        effort: str = "high",
+        slot: str = "",
+        wave_id: str = "",
+        max_concurrency: int | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a bus launch manifest through the standalone Astra pool CLI adapter."""
+        report = dispatch_bus_manifest_to_astra(
+            manifest_path,
+            repo_root=repo_root,
+            dry_run=dry_run,
+            effort=effort,
+            slot=slot,
+            wave_id=wave_id,
+            max_concurrency=max_concurrency,
+        )
+        return {
+            **report,
+            "runner_model": self.model,
+            "daily_budget_usd": self.daily_budget_usd,
+        }
 
     async def run_dyadic_hyper_squad_async(
         self,

@@ -18,6 +18,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import sys
@@ -26,6 +27,8 @@ import tempfile
 import time
 from typing import Any, Callable, Sequence
 import uuid
+
+from fractalpus.memory_rollup import compact_scope, rollup_status
 
 SCHEMA_VERSION = "1.0"
 
@@ -1019,6 +1022,13 @@ def compute_cost_efficiency_receipt(ops_dir: Path | str) -> dict[str, Any]:
     }
 
 
+def _sanitize_memory_scope_id(raw_scope: str) -> str:
+    """Normalize a scope id to match ``memory_rollup``'s ``[A-Za-z0-9._-]+`` contract."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_scope or ""))
+    cleaned = re.sub(r"\.{2,}", ".", cleaned).strip("._-")
+    return cleaned or "default"
+
+
 def run_shift_compaction(
     ops_dir: Path | str,
     shifts_dir: Path | str,
@@ -1028,7 +1038,38 @@ def run_shift_compaction(
     ttl_hours: float = 12.0,
     pid_alive_fn: Callable[[int], bool] | None = None,
 ) -> dict[str, Any]:
-    """Run shift compaction, bus-watch pruning, and read-only telemetry aggregation."""
+    """Run shift compaction, bus-watch pruning, memory rollup check, and telemetry aggregation."""
+    ops_path = Path(ops_dir)
+    memory_rollup_base = ops_path / "memory_rollups"
+    memory_scope_id = _sanitize_memory_scope_id(ops_path.parent.name or "default")
+    scope_digest = hashlib.sha256(memory_scope_id.encode("utf-8")).hexdigest()[:8]
+    episodes_path = memory_rollup_base / f"{memory_scope_id}__{scope_digest}" / "episodes.jsonl"
+    memory_rollup_info: dict[str, Any]
+    try:
+        status_before = rollup_status(memory_scope_id, base_dir=memory_rollup_base)
+        has_episodes = episodes_path.is_file() and episodes_path.stat().st_size > 0
+        if not dry_run and (has_episodes or status_before.get("exists")):
+            compacted = compact_scope(memory_scope_id, base_dir=memory_rollup_base)
+            memory_rollup_info = {
+                "status": "compacted",
+                "scope_id": memory_scope_id,
+                "before": status_before,
+                "compaction": compacted,
+            }
+        else:
+            memory_rollup_info = {
+                "status": "dry_run" if dry_run else "no_episodes",
+                "scope_id": memory_scope_id,
+                "before": status_before,
+                "compaction": None,
+            }
+    except Exception as exc:  # noqa: BLE001
+        memory_rollup_info = {
+            "status": "error",
+            "scope_id": memory_scope_id,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": _utc_now_iso(),
@@ -1046,6 +1087,7 @@ def run_shift_compaction(
             pid_alive_fn=pid_alive_fn,
         ),
         "cost_efficiency": compute_cost_efficiency_receipt(ops_dir),
+        "memory_rollup": memory_rollup_info,
     }
 
 

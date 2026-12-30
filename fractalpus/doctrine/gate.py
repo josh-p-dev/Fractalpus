@@ -7,17 +7,20 @@ curiosity exploration to ``SmartScriptAgenticEngine.run()``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
 import fnmatch
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
-from typing import Any
 import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
-from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID, OPENROUTER_DEEPSEEK_V41_1214_MODEL
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_MODEL_ID,
+    OPENROUTER_DEEPSEEK_V41_1214_MODEL,
+)
 from fractalpus.intent_archaeology.airgap import verify_public_plan_airgap
 from fractalpus.smartscripts.agentic.safety import is_forbidden_path, resolve_safe_path
 from fractalpus.smartscripts.base import ALIGNMENT_VERDICTS
@@ -106,7 +109,7 @@ def load_active_doctrine(repo_root: Path | str = ".", doctrine_path: Path | str 
     root = Path(repo_root).resolve()
     target = Path(doctrine_path) if doctrine_path is not None else (root / _DEFAULT_DOCTRINE_RELPATH)
     target = target if target.is_absolute() else (root / target)
-    missing = lambda msg: {"status": "doctrine_missing", "path": target.as_posix(), "principles": [], "total_count": 0, "active_count": 0, "error": msg}  # noqa: E731
+    missing = lambda msg: {"status": "doctrine_missing", "path": target.as_posix(), "principles": [], "total_count": 0, "active_count": 0, "error": msg}
     raw_data: Any = None
     try:
         from fractalpus.doctrine.loader import load_doctrine as _ext_loader  # type: ignore[import-not-found]

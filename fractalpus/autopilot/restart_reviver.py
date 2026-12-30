@@ -14,11 +14,84 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
+
+REQUIRED_HANDOFF_FIELDS: tuple[str, ...] = (
+    "slot",
+    "parent_cid",
+    "child_cid",
+    "branch",
+    "status",
+)
+
+
+def quarantine_corrupt_json_file(
+    path: str | Path,
+    *,
+    default_payload: Any | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Quarantine a corrupt or NUL-contaminated JSON file without touching worktrees.
+
+    If ``default_payload`` is provided and the file was corrupted, atomically writes
+    ``default_payload`` to the original path after moving the corrupt file to a
+    ``.corrupt.<ts>.bak`` backup.
+    """
+    target = Path(path)
+    if not target.exists():
+        return {
+            "corrupted": False,
+            "path": str(target),
+            "quarantined_path": None,
+            "repaired": False,
+            "reason": "missing",
+        }
+
+    raw = target.read_bytes()
+    reason: str | None = None
+    if b"\x00" in raw:
+        reason = "nul_bytes"
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            reason = "invalid_utf8"
+        else:
+            try:
+                json.loads(text)
+            except json.JSONDecodeError:
+                reason = "invalid_json"
+
+    if reason is None:
+        return {
+            "corrupted": False,
+            "path": str(target),
+            "quarantined_path": None,
+            "repaired": False,
+            "reason": "valid",
+        }
+
+    ts = time.time() if now_epoch is None else float(now_epoch)
+    bak_path = target.with_name(f"{target.name}.corrupt.{int(ts)}.bak")
+    os.replace(target, bak_path)
+
+    repaired = False
+    if default_payload is not None:
+        _atomic_write_json(target, default_payload)
+        repaired = True
+
+    return {
+        "corrupted": True,
+        "path": str(target),
+        "quarantined_path": str(bak_path),
+        "repaired": repaired,
+        "reason": reason,
+    }
 
 
 def _utc_now_iso() -> str:
@@ -119,12 +192,28 @@ class UrgentInboxStore:
         self.acked_path = self.inbox_dir / "acked.jsonl"
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
 
+    def repair_if_corrupt(self, *, now_epoch: float | None = None) -> dict[str, Any]:
+        """Quarantine a corrupt/NUL ``pending.json`` and reset it to ``[]``."""
+        return quarantine_corrupt_json_file(
+            self.pending_path,
+            default_payload=[],
+            now_epoch=now_epoch,
+        )
+
     def _load_pending(self) -> list[UrgentMessage]:
         if not self.pending_path.exists():
             return []
         try:
-            raw = json.loads(self.pending_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw_bytes = self.pending_path.read_bytes()
+        except OSError:
+            return []
+        if b"\x00" in raw_bytes:
+            self.repair_if_corrupt()
+            return []
+        try:
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.repair_if_corrupt()
             return []
         if not isinstance(raw, list):
             return []
@@ -383,6 +472,190 @@ class RevivalReceipt:
         }
 
 
+@dataclass
+class ShiftHandoffVerification:
+    """Verification outcome for a shift rotation handoff and urgent inbox state."""
+
+    valid: bool
+    shift_dir: str
+    json_present: bool
+    md_present: bool
+    missing_fields: list[str] = field(default_factory=list)
+    parent_cid: str = ""
+    child_cid: str = ""
+    cid_binding_preserved: bool = False
+    urgent_inbox_pending_count: int = 0
+    urgent_inbox_zero_drop: bool = True
+    corrupt_files_quarantined: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def verify_shift_handoff(
+    shift_dir: str | Path,
+    *,
+    expected_parent_cid: str | None = None,
+    expected_child_cid: str | None = None,
+    inbox: UrgentInboxStore | None = None,
+    repair_corrupt: bool = False,
+    now_epoch: float | None = None,
+) -> ShiftHandoffVerification:
+    """Verify shift handoff artifacts, CID binding, and urgent inbox integrity."""
+    sdir = Path(shift_dir)
+    md_path = sdir / "SHIFT_HANDOFF.md"
+    json_path = sdir / "SHIFT_HANDOFF.json"
+
+    errors: list[str] = []
+    missing_fields: list[str] = []
+    corrupt_files_quarantined: list[str] = []
+    parent_cid = ""
+    child_cid = ""
+    cid_binding_preserved = False
+    urgent_inbox_pending_count = 0
+    urgent_inbox_zero_drop = True
+
+    md_present = False
+    if md_path.exists():
+        try:
+            md_bytes = md_path.read_bytes()
+        except OSError as exc:
+            errors.append(f"SHIFT_HANDOFF.md read error: {exc}")
+        else:
+            if b"\x00" in md_bytes:
+                errors.append("SHIFT_HANDOFF.md contains NUL bytes")
+            else:
+                try:
+                    md_text = md_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    errors.append("SHIFT_HANDOFF.md is not valid UTF-8")
+                else:
+                    if md_text.strip():
+                        md_present = True
+                    else:
+                        errors.append("SHIFT_HANDOFF.md is empty")
+    else:
+        errors.append("SHIFT_HANDOFF.md is missing")
+
+    json_present = False
+    payload: Mapping[str, Any] | None = None
+    if json_path.exists():
+        try:
+            json_bytes = json_path.read_bytes()
+        except OSError as exc:
+            errors.append(f"SHIFT_HANDOFF.json read error: {exc}")
+        else:
+            corrupt_reason: str | None = None
+            if b"\x00" in json_bytes:
+                corrupt_reason = "SHIFT_HANDOFF.json contains NUL bytes"
+            else:
+                try:
+                    decoded = json_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    corrupt_reason = "SHIFT_HANDOFF.json is not valid UTF-8"
+                else:
+                    try:
+                        loaded = json.loads(decoded)
+                    except json.JSONDecodeError:
+                        corrupt_reason = "SHIFT_HANDOFF.json is invalid JSON"
+                    else:
+                        if not isinstance(loaded, Mapping):
+                            corrupt_reason = "SHIFT_HANDOFF.json must be a JSON object"
+                        else:
+                            payload = loaded
+                            json_present = True
+
+            if corrupt_reason is not None:
+                errors.append(corrupt_reason)
+                if repair_corrupt and "must be a JSON object" not in corrupt_reason:
+                    receipt = quarantine_corrupt_json_file(
+                        json_path,
+                        default_payload=None,
+                        now_epoch=now_epoch,
+                    )
+                    if receipt.get("quarantined_path"):
+                        corrupt_files_quarantined.append(str(receipt["quarantined_path"]))
+    else:
+        errors.append("SHIFT_HANDOFF.json is missing")
+
+    if payload is not None:
+        for req_field in REQUIRED_HANDOFF_FIELDS:
+            val = payload.get(req_field)
+            if not isinstance(val, str) or not val.strip():
+                missing_fields.append(req_field)
+
+        parent_cid = str(payload.get("parent_cid") or "").strip()
+        child_cid = str(payload.get("child_cid") or "").strip()
+
+        cid_ok = bool(parent_cid) and bool(child_cid)
+        if expected_parent_cid is not None and parent_cid != expected_parent_cid:
+            cid_ok = False
+        if expected_child_cid is not None and child_cid != expected_child_cid:
+            cid_ok = False
+        cid_binding_preserved = cid_ok
+
+    if inbox is not None:
+        inbox_corrupt = False
+        if inbox.pending_path.exists():
+            try:
+                raw_inbox = inbox.pending_path.read_bytes()
+            except OSError as exc:
+                errors.append(f"urgent inbox read error: {exc}")
+                urgent_inbox_zero_drop = False
+            else:
+                if b"\x00" in raw_inbox:
+                    inbox_corrupt = True
+                else:
+                    try:
+                        parsed_inbox = json.loads(raw_inbox.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        inbox_corrupt = True
+                    else:
+                        if not isinstance(parsed_inbox, list):
+                            inbox_corrupt = True
+
+        if inbox_corrupt:
+            urgent_inbox_zero_drop = False
+            errors.append("urgent inbox pending.json is corrupted")
+            if repair_corrupt:
+                receipt = inbox.repair_if_corrupt(now_epoch=now_epoch)
+                if receipt.get("quarantined_path"):
+                    corrupt_files_quarantined.append(str(receipt["quarantined_path"]))
+        else:
+            pending_msgs = inbox.drain_pending()
+            if parent_cid or child_cid:
+                target_cids = {c for c in (parent_cid, child_cid) if c}
+                urgent_inbox_pending_count = sum(
+                    1 for m in pending_msgs if m.recipient_cid in target_cids
+                )
+            else:
+                urgent_inbox_pending_count = len(pending_msgs)
+
+    valid = (
+        json_present
+        and md_present
+        and not missing_fields
+        and cid_binding_preserved
+        and urgent_inbox_zero_drop
+        and not errors
+    )
+    return ShiftHandoffVerification(
+        valid=valid,
+        shift_dir=str(sdir),
+        json_present=json_present,
+        md_present=md_present,
+        missing_fields=missing_fields,
+        parent_cid=parent_cid,
+        child_cid=child_cid,
+        cid_binding_preserved=cid_binding_preserved,
+        urgent_inbox_pending_count=urgent_inbox_pending_count,
+        urgent_inbox_zero_drop=urgent_inbox_zero_drop,
+        corrupt_files_quarantined=corrupt_files_quarantined,
+        errors=errors,
+    )
+
+
 class RestartReviver:
     """Scan interrupted shifts, drain zero-drop urgent inbox, and revive autonomously."""
 
@@ -467,6 +740,48 @@ class RestartReviver:
             )
         return candidates
 
+    def quarantine_corrupt_shift_files(
+        self,
+        shifts_dir: str | Path | None = None,
+        *,
+        now_epoch: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Scan ``*/card.json`` and ``*/SHIFT_HANDOFF.json`` and quarantine corrupt files."""
+        root = Path(shifts_dir) if shifts_dir is not None else (self.ops_dir / "shifts")
+        if not root.exists():
+            return []
+
+        quarantined: list[dict[str, Any]] = []
+        for pattern in ("*/card.json", "*/SHIFT_HANDOFF.json"):
+            for target in sorted(root.glob(pattern)):
+                receipt = quarantine_corrupt_json_file(
+                    target,
+                    default_payload=None,
+                    now_epoch=now_epoch,
+                )
+                if receipt.get("corrupted"):
+                    quarantined.append(receipt)
+        return quarantined
+
+    def verify_shift_rotation(
+        self,
+        shift_dir: str | Path,
+        *,
+        expected_parent_cid: str | None = None,
+        expected_child_cid: str | None = None,
+        repair_corrupt: bool = False,
+        now_epoch: float | None = None,
+    ) -> ShiftHandoffVerification:
+        """Verify a shift rotation handoff using this reviver's ``UrgentInboxStore``."""
+        return verify_shift_handoff(
+            shift_dir,
+            expected_parent_cid=expected_parent_cid,
+            expected_child_cid=expected_child_cid,
+            inbox=self.inbox,
+            repair_corrupt=repair_corrupt,
+            now_epoch=now_epoch,
+        )
+
     def revive(
         self,
         *,
@@ -476,6 +791,10 @@ class RestartReviver:
         dry_run: bool = False,
     ) -> RevivalReceipt:
         """Drain urgent inbox, classify shifts via SS-07, and revive autonomously."""
+        if not dry_run:
+            self.inbox.repair_if_corrupt()
+            self.quarantine_corrupt_shift_files(shifts_dir=shifts_dir)
+
         if dry_run or deliver_fn is None:
             pending = self.inbox.drain_pending()
             inbox_receipt = DeliveryReceipt(pending_remaining=len(pending))
@@ -527,12 +846,16 @@ class RestartReviver:
 
 
 __all__ = [
+    "REQUIRED_HANDOFF_FIELDS",
     "DeliveryReceipt",
     "RestartReviver",
     "RevivalCandidate",
     "RevivalReceipt",
     "RoutingDecision",
+    "ShiftHandoffVerification",
     "UrgentInboxStore",
     "UrgentMessage",
     "classify_recovery_action",
+    "quarantine_corrupt_json_file",
+    "verify_shift_handoff",
 ]

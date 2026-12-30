@@ -18,17 +18,19 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any
 
 try:
     from .ledger import _emit_decision_effect_safe
@@ -36,8 +38,17 @@ except ImportError:  # standalone spec_from_file_location under python -B -S
     def _emit_decision_effect_safe(*args: Any, **kwargs: Any) -> Any:
         return None
 
+try:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+except ImportError:
+    def windows_silent_subprocess_kwargs() -> dict[str, Any]:
+        return {}
+
 TIER_A_SAFE = "TIER_A_SAFE"
 TIER_B_CONFIRM = "TIER_B_CONFIRM"
+PROMOTION_RECEIPT_SCHEMA_VERSION = "octopus_promotion_receipt.v1"
+DEFAULT_MIN_HOLDOUT_SAMPLES = 5
+DEFAULT_SIGNIFICANCE_ALPHA = 0.05
 
 _DEFAULT_TIMEOUT_S = 30.0
 _UNSAFE_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
@@ -56,7 +67,7 @@ _PURE_FIELDS = frozenset({
     "transform", "operation", "ast", "replace_old", "replace_new",
     "sample_input", "inputs", "baseline_ms", "estimated_ms_saved", "estimated_tokens_saved",
     "source_primitive_id", "touches_network", "destructive", "requires_auth",
-    "target_paths", "paths", "files",
+    "target_paths", "paths", "files", "holdout_evidence", "safety_invariants",
 })
 
 _PATH_KEYS = ("target_paths", "paths", "files")
@@ -568,6 +579,8 @@ def _run_subprocess_step(
         errors="replace",
         timeout=timeout_s,
         shell=False,
+        check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     return int(proc.returncode), proc.stdout or "", proc.stderr or ""
 
@@ -890,6 +903,65 @@ def shadow_verify_and_promote(
             )
         return result
 
+    gate_result: dict[str, Any] | None = None
+    if "holdout_evidence" in candidate or "safety_invariants" in candidate:
+        holdout_spec = candidate.get("holdout_evidence")
+        holdout_baseline = None
+        holdout_candidate = None
+        min_samples = DEFAULT_MIN_HOLDOUT_SAMPLES
+        alpha = DEFAULT_SIGNIFICANCE_ALPHA
+        min_mean_delta = 0.0
+        if isinstance(holdout_spec, Mapping):
+            holdout_baseline = holdout_spec.get("baseline_scores")
+            if holdout_baseline is None:
+                holdout_baseline = holdout_spec.get("baseline")
+            holdout_candidate = holdout_spec.get("candidate_scores")
+            if holdout_candidate is None:
+                holdout_candidate = holdout_spec.get("candidate")
+            if isinstance(holdout_spec.get("min_samples"), int):
+                min_samples = holdout_spec["min_samples"]
+            if isinstance(holdout_spec.get("alpha"), (int, float)):
+                alpha = float(holdout_spec["alpha"])
+            if isinstance(holdout_spec.get("min_mean_delta"), (int, float)):
+                min_mean_delta = float(holdout_spec["min_mean_delta"])
+        gate_result = evaluate_holdout_promotion_gate(
+            candidate,
+            root,
+            holdout_baseline=holdout_baseline,
+            holdout_candidate=holdout_candidate,
+            safety_invariants=candidate.get("safety_invariants"),
+            min_samples=min_samples,
+            alpha=alpha,
+            min_mean_delta=min_mean_delta,
+            candidate_kind=str(candidate.get("kind") or "tool"),
+            execution_id=str(execution_id),
+            emit_telemetry=emit_telemetry,
+            persist_receipt=True,
+        )
+        if not gate_result["promoted"]:
+            result = {
+                "status": "rejected",
+                "tier": TIER_A_SAFE,
+                "candidate_id": candidate_id,
+                "reasons": list(gate_result["reject_reasons"]),
+                "shadow_receipt": shadow_receipt,
+                "promotion_gate_receipt": gate_result,
+            }
+            if emit_telemetry:
+                _emit_decision_effect_safe(
+                    "fractalpus.octopus_brain.promote_gate",
+                    consumer_id="octopus_brain.cycle_promotion_consumer",
+                    activation_mechanism="session_start:self_tooling_cycle_completed",
+                    phase="session_start",
+                    before=f"candidate:{candidate_id}",
+                    after=f"status:{result['status']}",
+                    receipt_id=execution_id or candidate_id,
+                    effective=False,
+                    repo_root=root,
+                    execution_id=execution_id or None,
+                )
+            return result
+
     record = {
         "candidate_id": candidate_id,
         "tier": TIER_A_SAFE,
@@ -898,10 +970,14 @@ def shadow_verify_and_promote(
         "shadow_receipt": shadow_receipt,
         "candidate": candidate,
     }
+    if gate_result is not None:
+        record["promotion_gate_receipt"] = gate_result
     with _locked_files(root, candidate_id) as files:
         result = _activate(files, record)
     result["toast"] = f"[Octopus Auto-Promoted TIER_A] {candidate_id} (deterministic x2, {avg_ms:.1f}ms)"
     result["shadow_receipt"] = shadow_receipt
+    if gate_result is not None:
+        result["promotion_gate_receipt"] = gate_result
     if emit_telemetry:
         _emit_decision_effect_safe(
             "fractalpus.octopus_brain.promote_gate",
@@ -1088,13 +1164,393 @@ def approve_tier_b_candidate(
     return result
 
 
+def _check_single_safety_invariant(
+    name: str,
+    spec: Any,
+    regressions: list[dict[str, Any]],
+    reasons: list[str],
+) -> None:
+    if isinstance(spec, bool):
+        if spec is False:
+            msg = f"Safety invariant {name!r} failed (passed=False)."
+            regressions.append({"name": name, "reason": msg})
+            reasons.append(msg)
+        return
+    if not isinstance(spec, Mapping):
+        msg = f"Safety invariant {name!r} has invalid specification type: {type(spec).__name__}."
+        regressions.append({"name": name, "reason": msg})
+        reasons.append(msg)
+        return
+
+    entry_reasons: list[str] = []
+    if spec.get("passed") is False:
+        entry_reasons.append(f"Safety invariant {name!r} failed (passed=False).")
+    if spec.get("regression") is True:
+        entry_reasons.append(f"Safety invariant {name!r} flagged regression=True.")
+
+    has_baseline = "baseline" in spec and spec.get("baseline") is not None
+    has_candidate = "candidate" in spec and spec.get("candidate") is not None
+    if has_baseline and has_candidate:
+        baseline = spec["baseline"]
+        candidate = spec["candidate"]
+        if (
+            isinstance(baseline, bool)
+            or isinstance(candidate, bool)
+            or not isinstance(baseline, (int, float))
+            or not isinstance(candidate, (int, float))
+            or not math.isfinite(float(baseline))
+            or not math.isfinite(float(candidate))
+        ):
+            entry_reasons.append(
+                f"Safety invariant {name!r} has non-finite or non-numeric baseline/candidate values."
+            )
+        else:
+            b_val = float(baseline)
+            c_val = float(candidate)
+            higher_is_better = bool(spec.get("higher_is_better", True))
+            if higher_is_better and c_val < b_val:
+                entry_reasons.append(
+                    f"Safety invariant {name!r} regressed: candidate={c_val} < baseline={b_val} (higher_is_better=True)."
+                )
+            elif not higher_is_better and c_val > b_val:
+                entry_reasons.append(
+                    f"Safety invariant {name!r} regressed: candidate={c_val} > baseline={b_val} (higher_is_better=False)."
+                )
+
+    for msg in entry_reasons:
+        regressions.append({"name": name, "reason": msg})
+        reasons.append(msg)
+
+
+def verify_safety_invariants(
+    invariants: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    """Fail-closed verification of safety invariants with zero-regression enforcement."""
+    if invariants is None or (isinstance(invariants, (str, bytes))) or len(invariants) == 0:
+        return {
+            "ok": False,
+            "regressions": [],
+            "checked_count": 0,
+            "reasons": ["No safety invariants provided (fail-closed)."],
+        }
+
+    regressions: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    checked_count = 0
+
+    if isinstance(invariants, Mapping):
+        for raw_name, spec in invariants.items():
+            checked_count += 1
+            _check_single_safety_invariant(str(raw_name), spec, regressions, reasons)
+    elif isinstance(invariants, Sequence):
+        for idx, item in enumerate(invariants):
+            checked_count += 1
+            if isinstance(item, Mapping):
+                name = str(item.get("name") or f"invariant_{idx}")
+                _check_single_safety_invariant(name, item, regressions, reasons)
+            else:
+                msg = f"Safety invariant at index {idx} must be a mapping."
+                regressions.append({"name": f"invariant_{idx}", "reason": msg})
+                reasons.append(msg)
+    else:
+        return {
+            "ok": False,
+            "regressions": [],
+            "checked_count": 0,
+            "reasons": ["Invalid safety invariants container (fail-closed)."],
+        }
+
+    return {
+        "ok": checked_count > 0 and len(regressions) == 0,
+        "regressions": regressions,
+        "checked_count": checked_count,
+        "reasons": reasons,
+    }
+
+
+def verify_holdout_evidence(
+    baseline_scores: Sequence[float],
+    candidate_scores: Sequence[float],
+    *,
+    min_samples: int = DEFAULT_MIN_HOLDOUT_SAMPLES,
+    alpha: float = DEFAULT_SIGNIFICANCE_ALPHA,
+    min_mean_delta: float = 0.0,
+) -> dict[str, Any]:
+    """Pure-stdlib paired holdout statistical verification (sign test + paired t-test)."""
+    def _fail(reason: str, sample_count: int = 0) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "statistically_verified": False,
+            "sample_count": sample_count,
+            "min_samples": int(min_samples),
+            "mean_baseline": 0.0,
+            "mean_candidate": 0.0,
+            "mean_delta": 0.0,
+            "win_count": 0,
+            "loss_count": 0,
+            "tie_count": 0,
+            "win_rate": 0.0,
+            "p_value": 1.0,
+            "alpha": float(alpha),
+            "reasons": [reason],
+        }
+
+    if (
+        baseline_scores is None
+        or candidate_scores is None
+        or isinstance(baseline_scores, (str, bytes))
+        or isinstance(candidate_scores, (str, bytes))
+    ):
+        return _fail("Holdout baseline_scores and candidate_scores must be numeric sequences (fail-closed).")
+
+    if len(baseline_scores) != len(candidate_scores):
+        return _fail(
+            f"Holdout sample length mismatch: baseline={len(baseline_scores)} != candidate={len(candidate_scores)}."
+        )
+
+    base_vals: list[float] = []
+    cand_vals: list[float] = []
+    for idx, (b_raw, c_raw) in enumerate(zip(baseline_scores, candidate_scores)):
+        if (
+            isinstance(b_raw, bool)
+            or isinstance(c_raw, bool)
+            or not isinstance(b_raw, (int, float))
+            or not isinstance(c_raw, (int, float))
+        ):
+            return _fail(f"Non-numeric holdout score at index {idx}.", sample_count=len(baseline_scores))
+        b_f = float(b_raw)
+        c_f = float(c_raw)
+        if not math.isfinite(b_f) or not math.isfinite(c_f):
+            return _fail(f"Non-finite holdout score at index {idx}.", sample_count=len(baseline_scores))
+        base_vals.append(b_f)
+        cand_vals.append(c_f)
+
+    diffs = [c - b for b, c in zip(base_vals, cand_vals)]
+    n = len(diffs)
+    if n < min_samples:
+        return _fail(
+            f"Insufficient holdout samples: {n} < min_samples ({min_samples}).",
+            sample_count=n,
+        )
+
+    mean_baseline = sum(base_vals) / n
+    mean_candidate = sum(cand_vals) / n
+    mean_delta = sum(diffs) / n
+    win_count = sum(1 for d in diffs if d > 0.0)
+    loss_count = sum(1 for d in diffs if d < 0.0)
+    tie_count = n - win_count - loss_count
+    win_rate = win_count / n
+
+    non_ties = win_count + loss_count
+    if non_ties > 0:
+        sign_p = sum(math.comb(non_ties, k) for k in range(win_count, non_ties + 1)) / (2 ** non_ties)
+    else:
+        sign_p = 1.0
+
+    if n > 1:
+        variance = sum((d - mean_delta) ** 2 for d in diffs) / (n - 1)
+        std = math.sqrt(max(0.0, variance))
+    else:
+        std = 0.0
+
+    if std > 0.0:
+        t_stat = mean_delta / (std / math.sqrt(n))
+        t_p = 0.5 * math.erfc(t_stat / math.sqrt(2.0))
+    elif mean_delta > 0.0:
+        t_p = 0.0
+    else:
+        t_p = 1.0
+
+    p_value = min(sign_p, t_p) if (mean_delta > min_mean_delta and win_count > loss_count) else 1.0
+    statistically_verified = (
+        (n >= min_samples)
+        and (mean_delta > min_mean_delta)
+        and (win_count > loss_count)
+        and (p_value <= alpha)
+    )
+
+    reasons: list[str] = []
+    if not (mean_delta > min_mean_delta):
+        reasons.append(f"Holdout mean_delta ({mean_delta:.6g}) did not exceed min_mean_delta ({min_mean_delta:.6g}).")
+    if not (win_count > loss_count):
+        reasons.append(f"Holdout win_count ({win_count}) did not exceed loss_count ({loss_count}).")
+    if not (p_value <= alpha):
+        reasons.append(f"Holdout p_value ({p_value:.6g}) exceeded significance alpha ({alpha:.6g}).")
+
+    return {
+        "ok": statistically_verified,
+        "statistically_verified": statistically_verified,
+        "sample_count": n,
+        "min_samples": int(min_samples),
+        "mean_baseline": mean_baseline,
+        "mean_candidate": mean_candidate,
+        "mean_delta": mean_delta,
+        "win_count": win_count,
+        "loss_count": loss_count,
+        "tie_count": tie_count,
+        "win_rate": win_rate,
+        "p_value": p_value,
+        "alpha": float(alpha),
+        "reasons": reasons,
+    }
+
+
+def persist_promotion_receipt(
+    receipt: Mapping[str, Any],
+    repo_root: Path | str,
+    *,
+    receipt_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist an auditable promotion gate receipt and append to promotion_ledger.jsonl."""
+    root = Path(repo_root).resolve()
+    target_dir = Path(receipt_dir).resolve() if receipt_dir is not None else (
+        root / ".ops" / "octopus_tools" / "promotion_receipts"
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    receipt_sha256 = hashlib.sha256(_canonical_json(receipt)).hexdigest()
+    safe_id = sanitize_candidate_id(str(receipt.get("candidate_id") or "candidate"))
+    receipt_id = sanitize_candidate_id(str(receipt.get("receipt_id") or secrets.token_hex(8)))
+
+    payload = dict(receipt)
+    payload["receipt_sha256"] = receipt_sha256
+
+    receipt_path = target_dir / f"{safe_id}_{receipt_id}.json"
+    _write_json_atomic(receipt_path, payload)
+
+    ledger_path = target_dir / "promotion_ledger.jsonl"
+    _check_path(ledger_path)
+    ledger_entry = {
+        "schema_version": payload.get("schema_version", PROMOTION_RECEIPT_SCHEMA_VERSION),
+        "receipt_id": receipt_id,
+        "candidate_id": safe_id,
+        "candidate_kind": payload.get("candidate_kind", "policy"),
+        "decision": payload.get("decision"),
+        "status": payload.get("status"),
+        "promoted": bool(payload.get("promoted", False)),
+        "evaluated_at_utc": payload.get("evaluated_at_utc", _utc_now_iso()),
+        "receipt_sha256": receipt_sha256,
+        "receipt_path": str(receipt_path),
+    }
+    with ledger_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(ledger_entry, sort_keys=True, ensure_ascii=False) + "\n")
+
+    return {
+        "receipt_path": str(receipt_path),
+        "ledger_path": str(ledger_path),
+        "receipt_sha256": receipt_sha256,
+    }
+
+
+def evaluate_holdout_promotion_gate(
+    candidate: Mapping[str, Any],
+    repo_root: Path | str,
+    *,
+    holdout_baseline: Sequence[float] | None = None,
+    holdout_candidate: Sequence[float] | None = None,
+    safety_invariants: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    min_samples: int = DEFAULT_MIN_HOLDOUT_SAMPLES,
+    alpha: float = DEFAULT_SIGNIFICANCE_ALPHA,
+    min_mean_delta: float = 0.0,
+    candidate_kind: str = "policy",
+    execution_id: str = "",
+    emit_telemetry: bool = True,
+    persist_receipt: bool = True,
+) -> dict[str, Any]:
+    """Evaluate safety invariants and paired holdout evidence for promotion."""
+    root = Path(repo_root).resolve()
+    candidate_frozen = json.loads(json.dumps(dict(candidate), allow_nan=False))
+    candidate_id = _derive_candidate_id(candidate_frozen)
+
+    resolved_baseline = holdout_baseline
+    resolved_candidate = holdout_candidate
+    if resolved_baseline is None or resolved_candidate is None:
+        holdout_spec = candidate_frozen.get("holdout_evidence")
+        if isinstance(holdout_spec, Mapping):
+            if resolved_baseline is None:
+                resolved_baseline = holdout_spec.get("baseline_scores")
+                if resolved_baseline is None:
+                    resolved_baseline = holdout_spec.get("baseline")
+            if resolved_candidate is None:
+                resolved_candidate = holdout_spec.get("candidate_scores")
+                if resolved_candidate is None:
+                    resolved_candidate = holdout_spec.get("candidate")
+
+    resolved_invariants = (
+        safety_invariants
+        if safety_invariants is not None
+        else candidate_frozen.get("safety_invariants")
+    )
+
+    safety_check = verify_safety_invariants(resolved_invariants)
+    holdout_check = verify_holdout_evidence(
+        resolved_baseline if resolved_baseline is not None else [],
+        resolved_candidate if resolved_candidate is not None else [],
+        min_samples=min_samples,
+        alpha=alpha,
+        min_mean_delta=min_mean_delta,
+    )
+
+    promoted = bool(safety_check["ok"] and holdout_check["ok"])
+    decision = "PROMOTE" if promoted else "REJECT"
+    status = "promoted" if promoted else "rejected"
+    reject_reasons: list[str] = []
+    if not promoted:
+        reject_reasons.extend(safety_check.get("reasons", []))
+        reject_reasons.extend(holdout_check.get("reasons", []))
+
+    receipt_id = secrets.token_hex(8)
+    receipt: dict[str, Any] = {
+        "schema_version": PROMOTION_RECEIPT_SCHEMA_VERSION,
+        "receipt_id": receipt_id,
+        "candidate_id": candidate_id,
+        "candidate_kind": str(candidate_kind),
+        "decision": decision,
+        "status": status,
+        "promoted": promoted,
+        "evaluated_at_utc": _utc_now_iso(),
+        "execution_id": str(execution_id),
+        "candidate_sha256": _candidate_digest(candidate_frozen),
+        "safety_check": safety_check,
+        "holdout_check": holdout_check,
+        "reject_reasons": reject_reasons,
+    }
+
+    if persist_receipt:
+        persisted = persist_promotion_receipt(receipt, root)
+        receipt.update(persisted)
+
+    if emit_telemetry:
+        _emit_decision_effect_safe(
+            "fractalpus.octopus_brain.promote_gate",
+            consumer_id="octopus_brain.cycle_promotion_consumer",
+            activation_mechanism="session_start:self_tooling_cycle_completed",
+            phase="session_start",
+            before=f"candidate:{candidate_id}",
+            after=f"gate:{decision}",
+            receipt_id=receipt_id,
+            effective=promoted,
+            repo_root=root,
+            execution_id=execution_id or None,
+        )
+
+    return receipt
+
+
 __all__ = [
+    "DEFAULT_MIN_HOLDOUT_SAMPLES",
+    "DEFAULT_SIGNIFICANCE_ALPHA",
+    "PROMOTION_RECEIPT_SCHEMA_VERSION",
     "TIER_A_SAFE",
     "TIER_B_CONFIRM",
     "approve_tier_b_candidate",
     "classify_invention",
+    "evaluate_holdout_promotion_gate",
     "execute_promoted_tool",
+    "persist_promotion_receipt",
     "rollback_promotion",
     "sanitize_candidate_id",
     "shadow_verify_and_promote",
+    "verify_holdout_evidence",
+    "verify_safety_invariants",
 ]

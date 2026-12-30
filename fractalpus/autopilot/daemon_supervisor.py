@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import fractalpus.subprocess_utils as _subprocess_utils
 from fractalpus.autopilot.ci_triage_v2 import CITriageSniperV2
 from fractalpus.autopilot.cross_os_proc import (
     DEFAULT_AUTOPILOT_MARKERS,
@@ -159,6 +160,10 @@ SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
 )
 ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
     {
+        "heartbeat",
+        "ci_triage",
+        "smartscript_canary",
+        "restart_reviver",
         "local_self_upgrade",
         "orphan_reaper",
         "doctrine_capture",
@@ -169,6 +174,119 @@ ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
         "smartscript_crystallizer",
     }
 )
+
+
+def _resolve_windowless_executable(executable: str | Path) -> str:
+    """Resolve console executable to its windowless Windows sibling when available."""
+    shared_helper = getattr(_subprocess_utils, "resolve_windowless_executable", None)
+    if callable(shared_helper):
+        return str(shared_helper(executable))
+    exe_str = str(executable)
+    if os.name != "nt" or not exe_str:
+        return exe_str
+    path = Path(exe_str)
+    lower_name = path.name.lower()
+    mapping = {
+        "python.exe": "pythonw.exe",
+        "fractalpus-native.exe": "fractalpus-nativew.exe",
+    }
+    sibling_name = mapping.get(lower_name)
+    if sibling_name is None:
+        return exe_str
+    sibling = path.with_name(sibling_name)
+    if sibling.is_file():
+        return str(sibling)
+    return exe_str
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _dir_sig(path: Path) -> tuple[int, int, int]:
+    """Return a lightweight (file_count, max_mtime_ns, total_size) signature via os.scandir."""
+    count = 0
+    max_mtime = 0
+    total_size = 0
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                count += 1
+                if st.st_mtime_ns > max_mtime:
+                    max_mtime = int(st.st_mtime_ns)
+                total_size += int(st.st_size)
+    except OSError:
+        return (0, 0, 0)
+    return (count, max_mtime, total_size)
+
+
+def _compute_repo_activity_fingerprint(
+    repo_dir: Path | str,
+    shifts_dir: Path | str | None = None,
+) -> tuple[Any, ...]:
+    """Pure in-process repo activity fingerprint using os.stat/os.scandir (0 subprocesses)."""
+    repo = Path(repo_dir)
+    resolved_shifts = Path(shifts_dir) if shifts_dir is not None else (repo / ".ops" / "shifts")
+    ops_dir = repo / ".ops"
+    git_dir = repo / ".git"
+    if git_dir.is_file():
+        try:
+            first_line = git_dir.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first_line.lower().startswith("gitdir:"):
+                raw_gitdir = first_line.split(":", 1)[1].strip()
+                cand = Path(raw_gitdir)
+                git_dir = cand if cand.is_absolute() else (repo / cand).resolve()
+        except (OSError, IndexError):
+            pass
+    return (
+        _dir_sig(resolved_shifts),
+        _dir_sig(ops_dir / "bus_inbox"),
+        _stat_sig(ops_dir / "autopilot_daemon.pid"),
+        _stat_sig(git_dir / "HEAD"),
+        _stat_sig(git_dir / "index"),
+    )
+
+
+def _count_active_shift_cards(shifts_dir: Path | str | None) -> int:
+    """Pure in-process count of active shift card files in shifts_dir (0 subprocesses)."""
+    if shifts_dir is None:
+        return 0
+    sdir = Path(shifts_dir)
+    if not sdir.is_dir():
+        return 0
+    inactive_statuses = {"completed", "complete", "done", "closed", "stopped", "retired", "archived"}
+    active = 0
+    try:
+        with os.scandir(sdir) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                lower = entry.name.lower()
+                if not lower.endswith((".json", ".md")):
+                    continue
+                if lower.endswith(".json"):
+                    try:
+                        data = json.loads(Path(entry.path).read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(data, dict):
+                            st = str(data.get("status") or "").strip().lower()
+                            if st in inactive_statuses:
+                                continue
+                    except (OSError, ValueError, TypeError):
+                        pass
+                active += 1
+    except OSError:
+        return 0
+    return active
 DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()
 
@@ -238,8 +356,11 @@ def _spawn_background_daemon(
     platform: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Spawn the background daemon process with Win32 Job breakaway + graceful fallback."""
+    resolved_cmd = list(cmd)
+    if resolved_cmd:
+        resolved_cmd[0] = _resolve_windowless_executable(resolved_cmd[0])
     return spawn_detached_process(
-        cmd,
+        resolved_cmd,
         cwd=cwd,
         stderr_fh=stderr_fh,
         platform=platform,
@@ -477,30 +598,62 @@ class AutopilotDaemonSupervisor:
                 if cached_ts is not None and (now_ts - float(cached_ts)) < 15.0:
                     return int(worktree_cache["count"])
                 count = 0
-                if (self.repo_dir / ".git").exists():
+                git_entry = self.repo_dir / ".git"
+                if git_entry.exists():
                     count = 1
-                    probed = False
-                    try:
-                        proc = subprocess.run(
-                            ["git", "-C", str(self.repo_dir), "worktree", "list", "--porcelain"],
-                            **windows_silent_subprocess_kwargs(),
-                            capture_output=True,
-                            text=True,
-                            timeout=15.0,
-                            check=False,
-                        )
-                        if proc.returncode == 0:
-                            count = sum(
-                                1 for line in proc.stdout.splitlines() if line.startswith("worktree ")
+                    git_dir: Path | None = None
+                    if git_entry.is_dir():
+                        git_dir = git_entry
+                    elif git_entry.is_file():
+                        try:
+                            first_line = (
+                                git_entry.read_text(encoding="utf-8", errors="replace")
+                                .splitlines()[0]
+                                .strip()
                             )
-                            probed = True
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        logging.getLogger(__name__).debug("git worktree probe failed: %s", exc)
-                    if not probed:
+                            if first_line.lower().startswith("gitdir:"):
+                                raw_gitdir = first_line.split(":", 1)[1].strip()
+                                cand = Path(raw_gitdir)
+                                if not cand.is_absolute():
+                                    cand = (self.repo_dir / cand).resolve()
+                                if cand.is_dir():
+                                    git_dir = cand
+                        except (OSError, IndexError):
+                            git_dir = None
+                    if git_dir is not None:
+                        common_dir = git_dir
+                        commondir_file = git_dir / "commondir"
+                        if commondir_file.is_file():
+                            try:
+                                rel = commondir_file.read_text(
+                                    encoding="utf-8", errors="replace"
+                                ).strip()
+                                if rel:
+                                    cand_common = (git_dir / rel).resolve()
+                                    if cand_common.is_dir():
+                                        common_dir = cand_common
+                            except OSError:
+                                pass
+                        wt_meta_dir = common_dir / "worktrees"
+                        if wt_meta_dir.is_dir():
+                            try:
+                                extra = sum(
+                                    1
+                                    for entry in os.scandir(wt_meta_dir)
+                                    if entry.is_dir(follow_symlinks=False)
+                                )
+                                count = 1 + extra
+                            except OSError:
+                                pass
+                    if count == 1:
                         worktrees_dir = self.repo_dir / ".worktrees"
                         if worktrees_dir.is_dir():
                             try:
-                                extra = sum(1 for p in worktrees_dir.iterdir() if p.is_dir())
+                                extra = sum(
+                                    1
+                                    for entry in os.scandir(worktrees_dir)
+                                    if entry.is_dir(follow_symlinks=False)
+                                )
                                 count = 1 + extra
                             except OSError:
                                 pass
@@ -560,6 +713,10 @@ class AutopilotDaemonSupervisor:
         self._next_hook_check = 0.0
         self._live_cfg_cache_sig: tuple[int, int] | None = None
         self._live_cfg_cache_data: dict[str, Any] = {}
+        self._idle_streak: int = 0
+        self._last_idle_fingerprint: tuple[Any, ...] | None = None
+        self.idle_backoff_ceiling_sec: float = 300.0
+        self._last_idle_backoff_sec: float = self.interval_seconds
         self._self_healer = SupervisorSelfHealer(
             policy=crash_restart_policy,
             clock=self._clock,
@@ -1040,8 +1197,11 @@ class AutopilotDaemonSupervisor:
                 )
             except Exception as exc:  # noqa: BLE001
                 logging.getLogger(__name__).debug("BELOW_NORMAL_PRIORITY_CLASS unavailable: %s", exc)
+        resolved_cmd = list(cmd)
+        if resolved_cmd:
+            resolved_cmd[0] = _resolve_windowless_executable(resolved_cmd[0])
         proc = subprocess.Popen(
-            list(cmd),
+            resolved_cmd,
             cwd=str(cwd or self.repo_dir),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1159,7 +1319,7 @@ class AutopilotDaemonSupervisor:
                 "print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))"
             )
             return self._run_killable_subprocess(
-                [sys.executable, "-c", code, str(self.repo_dir)],
+                [_resolve_windowless_executable(sys.executable), "-c", code, str(self.repo_dir)],
                 cwd=self.repo_dir,
             )
         try:
@@ -1601,7 +1761,7 @@ class AutopilotDaemonSupervisor:
                 )
                 return self._run_killable_subprocess(
                     [
-                        sys.executable,
+                        _resolve_windowless_executable(sys.executable),
                         "-c",
                         code,
                         run_fn.__module__,
@@ -2420,6 +2580,29 @@ class AutopilotDaemonSupervisor:
 
         live_cfg = self._load_live_autopilot_config()
         backpressure = self.evaluate_backpressure()
+        current_fp = _compute_repo_activity_fingerprint(self.repo_dir, self.shifts_dir)
+        active_shift_cards = _count_active_shift_cards(self.shifts_dir)
+        idle_short_circuit = False
+        if (
+            not dry_run
+            and not force_all
+            and self._tick_count > 1
+            and active_shift_cards == 0
+            and self._last_idle_fingerprint is not None
+            and current_fp == self._last_idle_fingerprint
+        ):
+            idle_short_circuit = True
+            self._last_idle_backoff_sec = min(
+                self.idle_backoff_ceiling_sec,
+                self.interval_seconds * (2 ** min(self._idle_streak, 10)),
+            )
+            self._idle_streak += 1
+        else:
+            self._idle_streak = 0
+            self._last_idle_backoff_sec = self.interval_seconds
+            self._last_idle_fingerprint = current_fp
+        backpressure["idle_streak"] = self._idle_streak
+        backpressure["idle_backoff_sec"] = round(float(self._last_idle_backoff_sec), 3)
         subsystems_out: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
 
@@ -2427,41 +2610,8 @@ class AutopilotDaemonSupervisor:
         pending_states: list[tuple[str, dict[str, Any]]] = []
         immediate_receipts: dict[str, SubsystemReceipt] = {}
 
-        for name in self.active_subsystems:
-            disabled, disable_reason = self._is_subsystem_disabled_by_config(name, live_cfg)
-            if disabled:
-                disabled_receipt = SubsystemReceipt(
-                    name=name,
-                    ok=True,
-                    status="disabled_by_config",
-                    ran_utc=now_iso,
-                    duration_ms=0.0,
-                    cadence_sec=self.cadences[name],
-                    summary={"reason": disable_reason, "hot_reloaded": True},
-                    error=None,
-                )
-                self._last_receipts[name] = disabled_receipt.to_dict()
-                immediate_receipts[name] = disabled_receipt
-                continue
-            if name in self.async_subsystems and not dry_run:
-                async_receipt = self._dispatch_async_subsystem(
-                    name,
-                    handlers[name],
-                    dry_run=dry_run,
-                    now_ts=now_ts,
-                    now_iso=now_iso,
-                    force=force_all,
-                )
-                immediate_receipts[name] = async_receipt
-                continue
-            stalled = self._check_stalled_in_flight(name, now_ts)
-            if stalled is not None:
-                self._last_receipts[name] = stalled.to_dict()
-                immediate_receipts[name] = stalled
-                continue
-            cadence = self.cadences[name]
-            last_ts = self._last_run_ts.get(name)
-            if not force_all and last_ts is not None and (now_ts - last_ts) < cadence:
+        if idle_short_circuit:
+            for name in self.active_subsystems:
                 prev = self._last_receipts.get(name)
                 immediate_receipts[name] = SubsystemReceipt(
                     name=name,
@@ -2469,19 +2619,70 @@ class AutopilotDaemonSupervisor:
                     status="skipped",
                     ran_utc=str(prev.get("ran_utc")) if isinstance(prev, dict) else now_iso,
                     duration_ms=0.0,
-                    cadence_sec=cadence,
-                    summary={"reason": "cadence_not_elapsed"},
+                    cadence_sec=self.cadences[name],
+                    summary={
+                        "reason": "idle_repo_unchanged",
+                        "idle_streak": self._idle_streak,
+                        "idle_backoff_sec": round(float(self._last_idle_backoff_sec), 3),
+                    },
                     error=None,
                 )
-                continue
-            started = self._start_isolated_subsystem(
-                name, handlers[name], dry_run=dry_run, now_ts=now_ts
-            )
-            if isinstance(started, SubsystemReceipt):
-                self._last_receipts[name] = started.to_dict()
-                immediate_receipts[name] = started
-            else:
-                pending_states.append((name, started))
+        else:
+            for name in self.active_subsystems:
+                disabled, disable_reason = self._is_subsystem_disabled_by_config(name, live_cfg)
+                if disabled:
+                    disabled_receipt = SubsystemReceipt(
+                        name=name,
+                        ok=True,
+                        status="disabled_by_config",
+                        ran_utc=now_iso,
+                        duration_ms=0.0,
+                        cadence_sec=self.cadences[name],
+                        summary={"reason": disable_reason, "hot_reloaded": True},
+                        error=None,
+                    )
+                    self._last_receipts[name] = disabled_receipt.to_dict()
+                    immediate_receipts[name] = disabled_receipt
+                    continue
+                if name in self.async_subsystems and not dry_run:
+                    async_receipt = self._dispatch_async_subsystem(
+                        name,
+                        handlers[name],
+                        dry_run=dry_run,
+                        now_ts=now_ts,
+                        now_iso=now_iso,
+                        force=force_all,
+                    )
+                    immediate_receipts[name] = async_receipt
+                    continue
+                stalled = self._check_stalled_in_flight(name, now_ts)
+                if stalled is not None:
+                    self._last_receipts[name] = stalled.to_dict()
+                    immediate_receipts[name] = stalled
+                    continue
+                cadence = self.cadences[name]
+                last_ts = self._last_run_ts.get(name)
+                if not force_all and last_ts is not None and (now_ts - last_ts) < cadence:
+                    prev = self._last_receipts.get(name)
+                    immediate_receipts[name] = SubsystemReceipt(
+                        name=name,
+                        ok=True,
+                        status="skipped",
+                        ran_utc=str(prev.get("ran_utc")) if isinstance(prev, dict) else now_iso,
+                        duration_ms=0.0,
+                        cadence_sec=cadence,
+                        summary={"reason": "cadence_not_elapsed"},
+                        error=None,
+                    )
+                    continue
+                started = self._start_isolated_subsystem(
+                    name, handlers[name], dry_run=dry_run, now_ts=now_ts
+                )
+                if isinstance(started, SubsystemReceipt):
+                    self._last_receipts[name] = started.to_dict()
+                    immediate_receipts[name] = started
+                else:
+                    pending_states.append((name, started))
 
         # Collect isolated worker results ordered by ascending deadline so tight budgets fail promptly.
         for name, state in sorted(
@@ -2588,6 +2789,9 @@ class AutopilotDaemonSupervisor:
                     break
                 bp = tick_res.get("backpressure") or {}
                 sleep_sec = self.interval_seconds
+                idle_backoff = float(bp.get("idle_backoff_sec", 0.0) or 0.0)
+                if idle_backoff > 0.0:
+                    sleep_sec = max(sleep_sec, idle_backoff)
                 if bp.get("throttled") and float(bp.get("backoff_sec", 0.0) or 0.0) > 0.0:
                     sleep_sec = max(sleep_sec, float(bp["backoff_sec"]))
                 self._sleep(sleep_sec)
@@ -2655,7 +2859,7 @@ class AutopilotDaemonSupervisor:
                 pass
 
             cmd = [
-                sys.executable,
+                _resolve_windowless_executable(sys.executable),
                 "-m",
                 "fractalpus",
                 "autopilot",

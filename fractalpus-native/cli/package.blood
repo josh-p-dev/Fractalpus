@@ -41,6 +41,7 @@ Package {
         Dep { name: "stigmergy_s0", source: .Path { path: "../stigmergy_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "release_verify_s0", source: .Path { path: "../release_verify_s0" }, caps: [.Env, .Fs, .Random, .Stdio] }
         Dep { name: "bus_router_s0", source: .Path { path: "../bus_router_s0" }, caps: [.Clock, .Env, .Stdio] }
+        Dep { name: "train_queue_s0", source: .Path { path: "../train_queue_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "worktree_diff_s0", source: .Path { path: "../worktree_diff_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]

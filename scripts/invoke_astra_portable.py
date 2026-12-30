@@ -97,6 +97,35 @@ pcp_engine = _try_load_sibling_module("pcp_engine")
 jev_gates = _try_load_sibling_module("jev_gates")
 astra_scar_harvester = _try_load_sibling_module("scar_harvester")
 
+def _is_gemini_model_slug(slug: str) -> bool:
+    return str(slug or '').strip().lower().startswith('gemini')
+
+
+def _ensure_codex_peer_sniper_model(
+    candidate: str,
+    *,
+    policy_root: Path,
+    policy_models: dict[str, Any] | None = None,
+    target_models: dict[str, Any] | None = None,
+) -> str:
+    """Guard Codex CLI dispatch so a Gemini slug is never passed as the peer_sniper model."""
+    cleaned = str(candidate or '').strip()
+    if cleaned and not _is_gemini_model_slug(cleaned):
+        return cleaned
+    for mapping in (target_models or {}, policy_models or {}):
+        raw_slug = str(mapping.get('peer_sniper') or '').strip()
+        if raw_slug and not _is_gemini_model_slug(raw_slug):
+            return raw_slug
+    try:
+        for allowed in config_loader.resolve_allowed_peer_sniper_models(cwd=policy_root):
+            slug = str(allowed or '').strip()
+            if slug and not _is_gemini_model_slug(slug):
+                return slug
+    except Exception:
+        pass
+    return 'gpt-6.3-astra'
+
+
 def _resolve_target_model_and_effort(cwd: Path, policy_root: Path) -> tuple[str, str]:
     """Resolve peer_sniper model & effort using layered config_loader precedence (respects FRACTALPUS_MODEL_LOCK & env overrides).
 
@@ -118,6 +147,13 @@ def _resolve_target_model_and_effort(cwd: Path, policy_root: Path) -> tuple[str,
     else:
         model = config_loader.resolve_model("peer_sniper", cwd=policy_root)
 
+    model = _ensure_codex_peer_sniper_model(
+        model,
+        policy_root=policy_root,
+        policy_models=policy_models,
+        target_models=target_models,
+    )
+
     env_effort = os.environ.get("FRACTALPUS_PEER_SNIPER_EFFORT", "").strip()
     if env_effort:
         effort = env_effort
@@ -130,7 +166,11 @@ def _resolve_target_model_and_effort(cwd: Path, policy_root: Path) -> tuple[str,
     return model, effort
 
 
-DEFAULT_MODEL = config_loader.resolve_model("peer_sniper", cwd=_DEFAULT_POLICY_ROOT)
+DEFAULT_MODEL = _ensure_codex_peer_sniper_model(
+    config_loader.resolve_model("peer_sniper", cwd=_DEFAULT_POLICY_ROOT),
+    policy_root=_DEFAULT_POLICY_ROOT,
+    policy_models=(config_loader.load_config(_DEFAULT_POLICY_ROOT).get("models") or {}),
+)
 DEFAULT_EFFORT = str(
     (config_loader.load_config(_DEFAULT_POLICY_ROOT).get("models") or {}).get("peer_sniper_effort") or "xhigh"
 )
@@ -233,6 +273,8 @@ def build_codex_argv(
 ) -> list[str]:
     eff_policy_root = (policy_root or _DEFAULT_POLICY_ROOT).resolve()
     allowed = config_loader.resolve_allowed_peer_sniper_models(cwd=eff_policy_root)
+    if _is_gemini_model_slug(model):
+        raise ValueError(f"Gemini model {model!r} cannot be dispatched to Codex CLI; use a peer_sniper model.")
     if model not in allowed:
         raise ValueError(f"Model {model!r} not in approved allowlist {sorted(allowed)}.")
     if mode not in VALID_MODES:

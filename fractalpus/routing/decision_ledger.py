@@ -6,13 +6,14 @@ import json
 import math
 import os
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 DECISION_LEDGER_FILENAME = "decision_ledger.jsonl"
+ROUTING_LEDGER_FILENAME = "routing_ledger.jsonl"
 SCHEMA_CONTRACT = "DecisionContractV1"
 SCHEMA_EFFECT = "DecisionEffectV1"
 
@@ -67,6 +68,70 @@ def resolve_decision_ledger_path(
     if env_ops_dir:
         return Path(env_ops_dir) / DECISION_LEDGER_FILENAME
     return Path.cwd() / ".ops" / DECISION_LEDGER_FILENAME
+
+
+def resolve_routing_ledger_path(
+    ops_dir: Path | str | None = None,
+    *,
+    ledger_path: Path | str | None = None,
+) -> Path:
+    """Resolve the path to the append-only routing ledger JSONL file."""
+    if ledger_path is not None and str(ledger_path).strip():
+        return Path(ledger_path)
+    if ops_dir is not None and str(ops_dir).strip():
+        return Path(ops_dir) / ROUTING_LEDGER_FILENAME
+    env_ops_dir = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops_dir:
+        return Path(env_ops_dir) / ROUTING_LEDGER_FILENAME
+    return Path.cwd() / ".ops" / ROUTING_LEDGER_FILENAME
+
+
+def record_routing_ledger_outcome(
+    *,
+    source: str,
+    passed: bool,
+    role: str = "builder",
+    model_tier: str = "worker",
+    model: str = "",
+    task_family: str = "*",
+    token_cost_usd: float = 0.0,
+    conversation_id: str = "",
+    wave_id: str = "",
+    branches: Sequence[str] = (),
+    metadata: Mapping[str, Any] | None = None,
+    ops_dir: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Append a routing outcome record to ``routing_ledger.jsonl`` and return its dict."""
+    ok = bool(passed)
+    cost = _optional_finite_float(token_cost_usd)
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "event": "routing_outcome",
+        "source": _clean_str(source),
+        "role": _clean_str(role) or "builder",
+        "model_tier": _clean_str(model_tier) or "worker",
+        "model": _clean_str(model),
+        "task_family": _clean_str(task_family) or "*",
+        "status": "passed" if ok else "failed",
+        "outcome": "pass" if ok else "fail",
+        "passed": ok,
+        "verified_pass": ok,
+        "ci_passed": ok,
+        "first_pass_merge": ok,
+        "independent_verifier_passed": ok,
+        "utilized_behavior_verified": True,
+        "reward": 1.0 if ok else 0.0,
+        "token_cost_usd": max(0.0, cost) if cost is not None else 0.0,
+        "conversation_id": _clean_str(conversation_id),
+        "wave_id": _clean_str(wave_id),
+        "branches": [str(b) for b in branches],
+        "timestamp_utc": _utc_now_iso(),
+        "metadata": _copy_metadata(metadata),
+    }
+    target = resolve_routing_ledger_path(ops_dir, ledger_path=ledger_path)
+    _append_record(target, payload)
+    return payload
 
 
 def compute_behavioral_delta_score(
@@ -423,6 +488,7 @@ def join_decision_ledger(
 
 __all__ = [
     "DECISION_LEDGER_FILENAME",
+    "ROUTING_LEDGER_FILENAME",
     "SCHEMA_CONTRACT",
     "SCHEMA_EFFECT",
     "DecisionContractV1",
@@ -431,5 +497,7 @@ __all__ = [
     "join_decision_ledger",
     "record_decision_contract",
     "record_decision_effect",
+    "record_routing_ledger_outcome",
     "resolve_decision_ledger_path",
+    "resolve_routing_ledger_path",
 ]

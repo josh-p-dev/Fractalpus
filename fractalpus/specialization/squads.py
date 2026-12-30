@@ -7,9 +7,11 @@ roles grounded in ``fractalpus.specialization.domain_synthesis``.
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.topology_ledger import canonical_json_sha256
 
@@ -25,7 +27,7 @@ from ._helpers import (
     validate_squad_blueprint_disjointness,
 )
 from ._storage import _locked_append_jsonl
-from .constants import DEFAULT_STORE_DIR, _MIN_OVERLAY_CHARS
+from .constants import _MIN_OVERLAY_CHARS, DEFAULT_STORE_DIR
 from .domain_synthesis import (
     normalize_core_role,
     synthesize_domain_instructions,
@@ -45,12 +47,12 @@ from .policy import (
 )
 from .store import SpecializationStore
 
-
 __all__ = [
     "_build_member_delta",
     "_deduplicate_disjoint_member_globs",
     "evolve_and_select_squad",
     "inject_squad_into_manifest",
+    "record_squad_outcome",
 ]
 
 
@@ -186,7 +188,7 @@ def evolve_and_select_squad(
     dom_sig = canonical_json_sha256(
         {
             "task_families": list(task_fams),
-            "stack": sorted(set(str(s).strip().lower() for s in repo_stack if str(s).strip())),
+            "stack": sorted({str(s).strip().lower() for s in repo_stack if str(s).strip()}),
         }
     )[:16]
 
@@ -833,3 +835,97 @@ def inject_squad_into_manifest(
     result = dict(manifest)
     result["conversations"] = combined_convs
     return result
+
+
+def record_squad_outcome(
+    ops_dir: Path | str | None = None,
+    *,
+    task_title: str = "wave-outcome",
+    brief_text: str = "",
+    owned_globs: Sequence[str] = (),
+    repo_stack: Sequence[str] = (),
+    passed: bool = True,
+    role: str = "builder",
+    source: str = "retire",
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Record a squad outcome by incrementing ``evidence_count`` and updating ``squad_pass_rate``."""
+    _ = role  # Reserved for future per-role attribution
+    if ops_dir is not None and str(ops_dir).strip():
+        resolved_ops_dir = Path(ops_dir)
+    elif os.environ.get("FRACTALPUS_OPS_DIR", "").strip():
+        resolved_ops_dir = Path(os.environ["FRACTALPUS_OPS_DIR"].strip())
+    elif repo_root is not None and str(repo_root).strip():
+        resolved_ops_dir = Path(repo_root) / ".ops"
+    else:
+        resolved_ops_dir = Path.cwd() / ".ops"
+
+    store_dir = resolved_ops_dir / "specialization"
+    store = SpecializationStore(store_dir)
+    store.store_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_squads = store.load_squads_jsonl()
+    has_active = any(sq.state != "RETIRED" for sq in existing_squads)
+    if not has_active:
+        evolve_and_select_squad(
+            task_title=task_title or "wave-outcome",
+            brief_text=brief_text or f"Outcome from {source}",
+            owned_globs=owned_globs or ("**",),
+            repo_stack=repo_stack,
+            store_dir=store_dir,
+            persist=True,
+            repo_root=repo_root,
+        )
+        existing_squads = store.load_squads_jsonl()
+
+    target_idx: int | None = None
+    for idx, sq in enumerate(existing_squads):
+        if sq.state != "RETIRED":
+            target_idx = idx
+            break
+    if target_idx is None and existing_squads:
+        target_idx = len(existing_squads) - 1
+    if target_idx is None:
+        return {
+            "recorded": False,
+            "squad_id": "",
+            "n": 0,
+            "squads_jsonl_path": str(store.squads_path),
+        }
+
+    cur = existing_squads[target_idx]
+    old_count = max(0, int(cur.evidence_count))
+    new_count = old_count + 1
+    old_passes = float(cur.squad_pass_rate) * old_count
+    new_pass_rate = round((old_passes + (1.0 if passed else 0.0)) / new_count, 6)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    updated = SquadBlueprintV1(
+        squad_id=cur.squad_id,
+        version=cur.version,
+        domain_signature=cur.domain_signature,
+        task_families=cur.task_families,
+        state=cur.state,
+        topology_mode=cur.topology_mode,
+        members=cur.members,
+        parent_squad_sha256=cur.parent_squad_sha256,
+        causal_synergy_score=cur.causal_synergy_score,
+        solo_baseline_pass_rate=cur.solo_baseline_pass_rate,
+        squad_pass_rate=new_pass_rate,
+        evidence_count=new_count,
+        firewall_receipt_sha256=cur.firewall_receipt_sha256,
+        reason=cur.reason,
+        expiry_utc=cur.expiry_utc,
+        created_utc=cur.created_utc,
+        updated_utc=now_iso,
+        schema_version=cur.schema_version,
+    )
+    existing_squads[target_idx] = updated
+    store.save_squads_jsonl(existing_squads)
+
+    return {
+        "recorded": True,
+        "squad_id": updated.squad_id,
+        "n": new_count,
+        "squads_jsonl_path": str(store.squads_path),
+    }

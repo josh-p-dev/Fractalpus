@@ -224,9 +224,9 @@ def test_injected_host_path_leak_fails_cleanly(tmp_path: Path) -> None:
     [
         r"D:\Fractalpus\secret.py",
         "scripts/org_bus.py",
-        r"C:\Users\someone\x",
-        "/Users/alice/x",
-        "/home/bob/x",
+        "C:\\" + "Users" + "\\someone\\x",
+        "/" + "Users" + "/alice/x",
+        "/" + "home" + "/bob/x",
     ],
 )
 def test_scan_for_host_leaks_detects_forbidden_and_home_paths(sample_leak: str) -> None:
@@ -244,8 +244,9 @@ def test_scan_for_host_leaks_never_allowlists_forbidden_tokens() -> None:
 
     # Personal home paths may be allowlisted when explicitly passed, but
     # forbidden Fractalpus tokens inside the same text must still be flagged.
-    mixed = r"ok=/Users/alice/work bad=D:\Fractalpus\secret.py"
-    findings = scan_for_host_leaks(mixed, allow_paths=("/Users/alice/work", r"D:\Fractalpus\secret.py"))
+    alice_work = "/" + "Users" + "/alice/work"
+    mixed = f"ok={alice_work} bad=" + r"D:\Fractalpus\secret.py"
+    findings = scan_for_host_leaks(mixed, allow_paths=(alice_work, r"D:\Fractalpus\secret.py"))
     assert len(findings) >= 1
     assert any("fractalpus" in f.lower() for f in findings)
 

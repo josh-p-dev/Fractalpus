@@ -3,14 +3,31 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
+import shlex
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.resource_lease import InvalidResourceNameError, validate_resource_name
+
 VALID_VISIBILITIES: frozenset[str] = frozenset({"public", "private"})
-VALID_STATUSES: frozenset[str] = frozenset({"pending", "open", "ci_green", "merged", "blocked"})
+VALID_STATUSES: frozenset[str] = frozenset({
+    "pending",
+    "open",
+    "ci_green",
+    "merged",
+    "blocked",
+    "running",
+    "failed",
+    "halted",
+    "rolled_back",
+    "skipped",
+})
 _PUBLIC_LEAK_FIELDS: tuple[str, ...] = ("pr_url", "branch", "remote", "path")
 
 
@@ -51,6 +68,10 @@ class FleetRepo:
     status: str = "pending"
     path: str = ""
     remote: str = ""
+    required_leases: tuple[str, ...] = ()
+    lease_ttl_seconds: float | None = None
+    ci_command: tuple[str, ...] = ()
+    rollback_command: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -101,6 +122,63 @@ def _require_str(value: Any, field_name: str, context: str, *, allow_empty: bool
     if not allow_empty and not cleaned:
         raise FleetManifestError(f"{context}: '{field_name}' must be a non-empty string")
     return cleaned
+
+
+def _parse_required_leases(entry: dict[str, Any], ctx: str) -> tuple[str, ...]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for field_name in ("required_leases", "shared_resources"):
+        raw = entry.get(field_name)
+        if raw is None:
+            continue
+        if not isinstance(raw, (list, tuple)):
+            raise FleetManifestError(
+                f"{ctx}: '{field_name}' must be a list of strings, got {type(raw).__name__}"
+            )
+        for item in raw:
+            res_name = _require_str(item, f"{field_name}[]", ctx, allow_empty=False)
+            try:
+                validated = validate_resource_name(res_name)
+            except InvalidResourceNameError as exc:
+                raise FleetManifestError(
+                    f"{ctx}: invalid lease resource '{res_name}': {exc}"
+                ) from exc
+            if validated not in seen:
+                seen.add(validated)
+                deduped.append(validated)
+    return tuple(deduped)
+
+
+def _parse_lease_ttl(raw: Any, ctx: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise FleetManifestError(
+            f"{ctx}: 'lease_ttl_seconds' must be a positive number or null, got {type(raw).__name__}"
+        )
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0:
+        raise FleetManifestError(f"{ctx}: 'lease_ttl_seconds' must be a positive finite number, got {raw!r}")
+    return val
+
+
+def _parse_command(raw: Any, field_name: str, ctx: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return ()
+        try:
+            parts = shlex.split(cleaned, posix=(os.name != "nt"))
+        except ValueError as exc:
+            raise FleetManifestError(f"{ctx}: invalid '{field_name}' string: {exc}") from exc
+        return tuple(p for p in parts if p)
+    if isinstance(raw, (list, tuple)):
+        return tuple(_require_str(item, f"{field_name}[]", ctx, allow_empty=False) for item in raw)
+    raise FleetManifestError(
+        f"{ctx}: '{field_name}' must be a command string or list of strings, got {type(raw).__name__}"
+    )
 
 
 def parse_manifest(data: dict[str, Any]) -> FleetManifest:
@@ -200,6 +278,10 @@ def parse_manifest(data: dict[str, Any]) -> FleetManifest:
                 status=status,
                 path=_require_str(entry.get("path", ""), "path", ctx),
                 remote=_require_str(entry.get("remote", ""), "remote", ctx),
+                required_leases=_parse_required_leases(entry, ctx),
+                lease_ttl_seconds=_parse_lease_ttl(entry.get("lease_ttl_seconds"), ctx),
+                ci_command=_parse_command(entry.get("ci_command"), "ci_command", ctx),
+                rollback_command=_parse_command(entry.get("rollback_command"), "rollback_command", ctx),
                 metadata=repo_meta,
             )
         )
@@ -448,6 +530,28 @@ def plan_waves(manifest: FleetManifest) -> list[list[str]]:
     return waves
 
 
+def transitive_dependents(manifest: FleetManifest, roots: Iterable[str]) -> list[str]:
+    """Return a deterministic sorted list of all downstream repos transitively depending on ``roots``."""
+    by_name = manifest.by_name()
+    root_set = set(roots)
+    dependents: dict[str, list[str]] = {name: [] for name in by_name}
+    for name, repo in by_name.items():
+        for dep in repo.depends_on:
+            if dep in dependents:
+                dependents[dep].append(name)
+
+    visited: set[str] = set()
+    queue: deque[str] = deque(name for name in sorted(root_set) if name in by_name)
+    while queue:
+        current = queue.popleft()
+        for child in sorted(dependents.get(current, ())):
+            if child not in visited:
+                visited.add(child)
+                queue.append(child)
+
+    return sorted(visited - root_set)
+
+
 __all__ = [
     "VALID_STATUSES",
     "VALID_VISIBILITIES",
@@ -461,5 +565,6 @@ __all__ = [
     "load_manifest",
     "parse_manifest",
     "plan_waves",
+    "transitive_dependents",
     "validate_dag",
 ]

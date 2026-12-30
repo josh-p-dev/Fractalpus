@@ -589,273 +589,10 @@ def _split_hotkey(hotkey: str | None) -> tuple[list[str], str | None]:
     return (mods, key)
 
 
-_NATIVE_CRUCIBLE_HOST_SCRIPT = r"""
-import ctypes
-from ctypes import wintypes
-import json
-import os
-import sys
-
-ready_path, state_path, desktop_name = sys.argv[1], sys.argv[2], sys.argv[3]
-
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-
-WS_OVERLAPPEDWINDOW = 0x00CF0000
-WS_CHILD = 0x40000000
-WS_VISIBLE = 0x10000000
-WS_BORDER = 0x00800000
-WS_TABSTOP = 0x00010000
-ES_AUTOHSCROLL = 0x0080
-SS_CENTER = 0x0001
-MF_STRING = 0x0000
-MF_POPUP = 0x0010
-WM_CREATE = 0x0001
-WM_DESTROY = 0x0002
-WM_COMMAND = 0x0111
-WM_PAINT = 0x000F
-WM_KEYDOWN = 0x0100
-WM_KEYUP = 0x0101
-WM_LBUTTONDOWN = 0x0201
-WM_MOUSEMOVE = 0x0200
-WM_LBUTTONUP = 0x0202
-EN_CHANGE = 0x0300
-CMD_EXPORT = 101
-CMD_SAVE = 102
-CMD_UNDO = 201
-EDIT_ID = 301
-VK_CONTROL = 0x11
-VK_SHIFT = 0x10
-
-LRESULT = ctypes.c_ssize_t
-WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-
-class WNDCLASSW(ctypes.Structure):
-    _fields_ = [
-        ("style", wintypes.UINT),
-        ("lpfnWndProc", WNDPROC),
-        ("cbClsExtra", ctypes.c_int),
-        ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wintypes.HINSTANCE),
-        ("hIcon", wintypes.HICON),
-        ("hCursor", wintypes.HICON),
-        ("hbrBackground", wintypes.HBRUSH),
-        ("lpszMenuName", wintypes.LPCWSTR),
-        ("lpszClassName", wintypes.LPCWSTR),
-    ]
-
-class PAINTSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("hdc", wintypes.HDC),
-        ("fErase", wintypes.BOOL),
-        ("rcPaint", wintypes.RECT),
-        ("fRestore", wintypes.BOOL),
-        ("fIncUpdate", wintypes.BOOL),
-        ("rgbReserved", ctypes.c_byte * 32),
-    ]
-
-class MSG(ctypes.Structure):
-    _fields_ = [
-        ("hwnd", wintypes.HWND),
-        ("message", wintypes.UINT),
-        ("wParam", wintypes.WPARAM),
-        ("lParam", wintypes.LPARAM),
-        ("time", wintypes.DWORD),
-        ("pt", wintypes.POINT),
-    ]
-
-state = {
-    "status": "ready",
-    "text": "",
-    "slider": 0,
-    "drag_count": 0,
-    "menu_count": 0,
-    "color_rgb": (20, 40, 80),
-    "ctrl_down": False,
-    "shift_down": False,
-    "dragging": False,
-    "hwnd": 0,
-    "edit_hwnd": 0,
-}
-
-def _flush_state():
-    payload = {
-        "status": state["status"],
-        "text": state["text"],
-        "slider": state["slider"],
-        "drag_count": state["drag_count"],
-        "menu_count": state["menu_count"],
-    }
-    tmp = state_path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh)
-    os.replace(tmp, state_path)
-
-def _rgb(r, g, b):
-    return (b << 16) | (g << 8) | r
-
-def _wndproc(hwnd, msg, wparam, lparam):
-    if msg == WM_PAINT:
-        ps = PAINTSTRUCT()
-        hdc = user32.BeginPaint(hwnd, ctypes.byref(ps))
-        rc = wintypes.RECT()
-        user32.GetClientRect(hwnd, ctypes.byref(rc))
-        r, g, b = state["color_rgb"]
-        brush = gdi32.CreateSolidBrush(_rgb(r, g, b))
-        user32.FillRect(hdc, ctypes.byref(rc), brush)
-        gdi32.DeleteObject(brush)
-        # Draw slider bar representing current drag value
-        bar_w = max(20, min(rc.right - 40, 40 + int(state["slider"])))
-        bar_rc = wintypes.RECT(20, 140, 20 + bar_w, 180)
-        bar_brush = gdi32.CreateSolidBrush(_rgb(240, 240, 240))
-        user32.FillRect(hdc, ctypes.byref(bar_rc), bar_brush)
-        gdi32.DeleteObject(bar_brush)
-        user32.EndPaint(hwnd, ctypes.byref(ps))
-        return 0
-    if msg == WM_KEYDOWN:
-        vk = int(wparam) & 0xFFFF
-        if vk == VK_CONTROL:
-            state["ctrl_down"] = True
-        elif vk == VK_SHIFT:
-            state["shift_down"] = True
-        elif vk == ord("E") and state["ctrl_down"] and state["shift_down"]:
-            state["status"] = "exported"
-            state["menu_count"] += 1
-            state["color_rgb"] = (30, 140, 60)
-            _flush_state()
-            user32.InvalidateRect(hwnd, None, True)
-        elif vk == ord("S") and state["ctrl_down"]:
-            state["status"] = "saved"
-            state["menu_count"] += 1
-            state["color_rgb"] = (30, 140, 60)
-            _flush_state()
-            user32.InvalidateRect(hwnd, None, True)
-        elif vk == ord("Z") and state["ctrl_down"]:
-            state["status"] = "undone"
-            state["menu_count"] += 1
-            state["color_rgb"] = (30, 140, 60)
-            _flush_state()
-            user32.InvalidateRect(hwnd, None, True)
-        return 0
-    if msg == WM_KEYUP:
-        vk = int(wparam) & 0xFFFF
-        if vk == VK_CONTROL:
-            state["ctrl_down"] = False
-        elif vk == VK_SHIFT:
-            state["shift_down"] = False
-        return 0
-    if msg == WM_COMMAND:
-        cmd_id = int(wparam) & 0xFFFF
-        notif = (int(wparam) >> 16) & 0xFFFF
-        if cmd_id == CMD_EXPORT:
-            state["status"] = "exported"
-            state["menu_count"] += 1
-            state["color_rgb"] = (30, 140, 60)
-            _flush_state()
-            user32.InvalidateRect(hwnd, None, True)
-            return 0
-        if cmd_id == CMD_SAVE:
-            state["status"] = "saved"
-            state["menu_count"] += 1
-            state["color_rgb"] = (30, 140, 60)
-            _flush_state()
-            user32.InvalidateRect(hwnd, None, True)
-            return 0
-        if cmd_id == CMD_UNDO:
-            state["status"] = "undone"
-            state["menu_count"] += 1
-            state["color_rgb"] = (30, 140, 60)
-            _flush_state()
-            user32.InvalidateRect(hwnd, None, True)
-            return 0
-        if cmd_id == EDIT_ID and notif == EN_CHANGE and state["edit_hwnd"]:
-            buf = ctypes.create_unicode_buffer(512)
-            user32.GetWindowTextW(state["edit_hwnd"], buf, 512)
-            state["text"] = buf.value
-            state["color_rgb"] = (180, 90, 20)
-            _flush_state()
-            user32.InvalidateRect(hwnd, None, True)
-            return 0
-    if msg == WM_LBUTTONDOWN:
-        state["dragging"] = True
-        return 0
-    if msg == WM_MOUSEMOVE and state["dragging"]:
-        x = int(ctypes.c_short(int(lparam) & 0xFFFF).value)
-        state["slider"] = max(0, x)
-        return 0
-    if msg == WM_LBUTTONUP:
-        if state["dragging"]:
-            x = int(ctypes.c_short(int(lparam) & 0xFFFF).value)
-            state["slider"] = max(0, x)
-            state["drag_count"] += 1
-            state["color_rgb"] = (120, 40, 180)
-            state["dragging"] = False
-            _flush_state()
-            user32.InvalidateRect(hwnd, None, True)
-        return 0
-    if msg == WM_DESTROY:
-        user32.PostQuitMessage(0)
-        return 0
-    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
-
-wndproc_cb = WNDPROC(_wndproc)
-user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.DefWindowProcW.restype = LRESULT
-
-hinst = kernel32.GetModuleHandleW(None)
-cls_name = "FractalpusCrucibleSurface"
-wc = WNDCLASSW()
-wc.lpfnWndProc = wndproc_cb
-wc.hInstance = hinst
-wc.lpszClassName = cls_name
-user32.RegisterClassW(ctypes.byref(wc))
-
-menu_bar = user32.CreateMenu()
-file_menu = user32.CreatePopupMenu()
-user32.AppendMenuW(file_menu, MF_STRING, CMD_EXPORT, "Export...\tCtrl+Shift+E")
-user32.AppendMenuW(file_menu, MF_STRING, CMD_SAVE, "Save\tCtrl+S")
-user32.AppendMenuW(menu_bar, MF_POPUP, file_menu, "File")
-edit_menu = user32.CreatePopupMenu()
-user32.AppendMenuW(edit_menu, MF_STRING, CMD_UNDO, "Undo\tCtrl+Z")
-user32.AppendMenuW(menu_bar, MF_POPUP, edit_menu, "Edit")
-
-hwnd = user32.CreateWindowExW(
-    0, cls_name, "Generic Crucible Surface",
-    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-    60, 60, 640, 480,
-    None, menu_bar, hinst, None,
-)
-if not hwnd:
-    sys.exit(3)
-
-edit_hwnd = user32.CreateWindowExW(
-    0, "EDIT", "",
-    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-    20, 40, 400, 32,
-    hwnd, ctypes.c_void_p(EDIT_ID), hinst, None,
-)
-state["hwnd"] = int(hwnd)
-state["edit_hwnd"] = int(edit_hwnd)
-_flush_state()
-user32.ShowWindow(hwnd, 1)
-user32.UpdateWindow(hwnd)
-
-tmp_ready = ready_path + ".tmp"
-with open(tmp_ready, "w", encoding="utf-8") as fh:
-    json.dump({
-        "pid": os.getpid(),
-        "hwnd": int(hwnd),
-        "edit_hwnd": int(edit_hwnd),
-        "desktop": desktop_name,
-    }, fh)
-os.replace(tmp_ready, ready_path)
-
-msg = MSG()
-while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-    user32.TranslateMessage(ctypes.byref(msg))
-    user32.DispatchMessageW(ctypes.byref(msg))
-"""
+# Fake inline Python Win32 fixture theater removed (#4847, Canon Law 1).
+# Native crucible execution requires a genuine OS window surface (real hwnd)
+# and delegates heavy-app hardware-input runs to
+# fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible.
 
 
 class NativeCrucibleBackend:
@@ -1131,110 +868,36 @@ def open_native_crucible_backend(
     if sys.platform != "win32":
         raise RuntimeError("NATIVE_BACKEND_UNSUPPORTED_PLATFORM: native isolated-desktop crucible requires Windows")
 
-    from ctypes import wintypes
+    if not surfaces or surfaces[0].hwnd is None:
+        raise RuntimeError(
+            "NATIVE_BACKEND_REQUIRES_REAL_SURFACE: synthetic inline Python fixture host removed; "
+            "supply a real OS window SurfaceDescriptor with a valid hwnd"
+        )
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     GENERIC_ALL = 0x10000000
-    STARTF_USESHOWWINDOW = 0x00000001
-    CREATE_NO_WINDOW = 0x08000000
-    WAIT_TIMEOUT = 0x00000102
-    WM_CLOSE = 0x0010
-
-    class _STARTUPINFOW(ctypes.Structure):
-        _fields_ = [
-            ("cb", wintypes.DWORD),
-            ("lpReserved", wintypes.LPWSTR),
-            ("lpDesktop", wintypes.LPWSTR),
-            ("lpTitle", wintypes.LPWSTR),
-            ("dwX", wintypes.DWORD),
-            ("dwY", wintypes.DWORD),
-            ("dwXSize", wintypes.DWORD),
-            ("dwYSize", wintypes.DWORD),
-            ("dwXCountChars", wintypes.DWORD),
-            ("dwYCountChars", wintypes.DWORD),
-            ("dwFillAttribute", wintypes.DWORD),
-            ("dwFlags", wintypes.DWORD),
-            ("wShowWindow", wintypes.WORD),
-            ("cbReserved2", wintypes.WORD),
-            ("lpReserved2", ctypes.c_void_p),
-            ("hStdInput", wintypes.HANDLE),
-            ("hStdOutput", wintypes.HANDLE),
-            ("hStdError", wintypes.HANDLE),
-        ]
-
-    class _PROCESS_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("hProcess", wintypes.HANDLE),
-            ("hThread", wintypes.HANDLE),
-            ("dwProcessId", wintypes.DWORD),
-            ("dwThreadId", wintypes.DWORD),
-        ]
-
-    hdesk_name = f"GhostHandsCrucible_{uuid.uuid4().hex[:10]}"
-    hdesk = user32.CreateDesktopW(hdesk_name, None, None, 0, GENERIC_ALL, None)
+    hdesk_name = surfaces[0].desktop_name or f"GhostHandsCrucible_{uuid.uuid4().hex[:10]}"
+    hdesk = user32.OpenDesktopW(hdesk_name, 0, False, GENERIC_ALL)
+    owns_hdesk = False
     if not hdesk:
-        raise RuntimeError(f"CreateDesktopW failed (winerror={ctypes.get_last_error()})")
+        hdesk = user32.CreateDesktopW(hdesk_name, None, None, 0, GENERIC_ALL, None)
+        owns_hdesk = bool(hdesk)
+    if not hdesk:
+        raise RuntimeError(f"OpenDesktopW/CreateDesktopW failed (winerror={ctypes.get_last_error()})")
 
-    ready_path = captures_dir / f"_crucible_ready_{uuid.uuid4().hex[:8]}.json"
     state_path = captures_dir / f"_crucible_state_{uuid.uuid4().hex[:8]}.json"
-    pi = _PROCESS_INFORMATION()
-    child_started = False
 
     def _cleanup() -> None:
-        nonlocal child_started
+        if hdesk and owns_hdesk:
+            user32.CloseDesktop(hdesk)
         try:
-            if child_started and pi.hProcess:
-                wait_res = kernel32.WaitForSingleObject(pi.hProcess, 1000)
-                if wait_res == WAIT_TIMEOUT:
-                    kernel32.TerminateProcess(pi.hProcess, 1)
-                    kernel32.WaitForSingleObject(pi.hProcess, 3000)
-        finally:
-            if pi.hThread:
-                kernel32.CloseHandle(pi.hThread)
-            if pi.hProcess:
-                kernel32.CloseHandle(pi.hProcess)
-            if hdesk:
-                user32.CloseDesktop(hdesk)
-            for p in (ready_path, state_path):
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            state_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     try:
-        cmd_buf = ctypes.create_unicode_buffer(
-            subprocess.list2cmdline(
-                [sys.executable, "-c", _NATIVE_CRUCIBLE_HOST_SCRIPT, str(ready_path), str(state_path), hdesk_name]
-            )
-        )
-        si = _STARTUPINFOW()
-        si.cb = ctypes.sizeof(_STARTUPINFOW)
-        si.lpDesktop = hdesk_name
-        si.dwFlags = STARTF_USESHOWWINDOW
-        si.wShowWindow = 1
-
-        if not kernel32.CreateProcessW(
-            None, cmd_buf, None, None, False, CREATE_NO_WINDOW, None, str(repo_root), ctypes.byref(si), ctypes.byref(pi)
-        ):
-            raise RuntimeError(f"CreateProcessW failed (winerror={ctypes.get_last_error()})")
-        child_started = True
-
-        deadline = time.monotonic() + timeout_sec
-        ready_data: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            if ready_path.is_file():
-                try:
-                    ready_data = json.loads(ready_path.read_text(encoding="utf-8"))
-                    break
-                except (OSError, json.JSONDecodeError):
-                    pass
-            time.sleep(0.05)
-        if not ready_data:
-            raise RuntimeError("Native crucible host window did not signal readiness")
-
-        host_hwnd = int(ready_data["hwnd"])
-        edit_hwnd = int(ready_data["edit_hwnd"])
+        host_hwnd = int(surfaces[0].hwnd)
+        edit_hwnd = host_hwnd
 
         def _extract_menu_on_desktop(hwnd: int) -> MenuTreeSnapshot | None:
             box: dict[str, Any] = {"snap": None}
@@ -1242,7 +905,7 @@ def open_native_crucible_backend(
             def _w() -> None:
                 try:
                     if user32.SetThreadDesktop(hdesk):
-                        box["snap"] = extract_menu_tree(hwnd, window_title="Generic Crucible Surface")
+                        box["snap"] = extract_menu_tree(hwnd, window_title=surfaces[0].window_title)
                 except Exception:  # noqa: S110, BLE001
                     pass
 
@@ -1255,12 +918,6 @@ def open_native_crucible_backend(
             target_hwnd = int(surf.hwnd or host_hwnd)
             frame_png = _capture_hwnd_png_bytes(hdesk, target_hwnd)
             menu_snap = _extract_menu_on_desktop(target_hwnd) or surf.menu_snapshot
-            uia_state: dict[str, Any] = {}
-            if state_path.is_file():
-                try:
-                    uia_state = dict(json.loads(state_path.read_text(encoding="utf-8")))
-                except (OSError, json.JSONDecodeError):
-                    pass
             meta = dict(surf.metadata)
             meta.update({
                 "provenance": PROVENANCE_NATIVE_LIVE,
@@ -1270,13 +927,13 @@ def open_native_crucible_backend(
             return SurfaceDescriptor(
                 surface_id=surf.surface_id,
                 hwnd=target_hwnd,
-                window_title=surf.window_title or "Generic Crucible Surface",
+                window_title=surf.window_title,
                 window_origin_px=surf.window_origin_px,
                 viewport_size_px=surf.viewport_size_px,
                 dpi_scale=surf.dpi_scale,
                 desktop_name=hdesk_name,
                 menu_snapshot=menu_snap,
-                uia_snapshot=uia_state,
+                uia_snapshot=surf.uia_snapshot,
                 uia_elements=surf.uia_elements,
                 frame_png=frame_png,
                 metadata=meta,
@@ -1318,7 +975,7 @@ def open_native_crucible_backend(
             elif action_kind == "text_entry":
                 cmd = [
                     str(cli_path), "input",
-                    "--hwnd", str(edit_hwnd if target_hwnd == host_hwnd else target_hwnd),
+                    "--hwnd", str(target_hwnd),
                     "--mode", "window_message",
                     "--action", "type_unicode",
                     "--text", str(payload.get("text", "")),
@@ -1383,28 +1040,16 @@ def open_native_crucible_backend(
                 "native_cli_receipt": parsed,
             }
 
-        primary = (
-            surfaces[0]
-            if surfaces and surfaces[0].hwnd is not None
-            else SurfaceDescriptor(
-                surface_id="native-isolated-primary",
-                hwnd=host_hwnd,
-                window_title="Generic Crucible Surface",
-                viewport_size_px=(640, 480),
-                desktop_name=hdesk_name,
-                metadata={"provenance": PROVENANCE_NATIVE_LIVE, "hdesk_name": hdesk_name},
-            )
-        )
         backend = NativeCrucibleBackend(
             cli_path=cli_path,
             captures_dir=captures_dir,
-            primary_surface=primary,
+            primary_surface=surfaces[0],
             hdesk_name=hdesk_name,
             edit_hwnd=edit_hwnd,
             state_path=state_path,
             dispatcher=_dispatch,
             observer=_observe,
-            cleanup=lambda: (user32.PostMessageW(host_hwnd, WM_CLOSE, 0, 0), _cleanup()),
+            cleanup=_cleanup,
         )
         try:
             yield backend
@@ -2261,17 +1906,43 @@ def run_heavy_app_crucible(
     *,
     drivers: Sequence[str] | None = None,
     repo_root: str | os.PathLike[str] | None = None,
+    output_dir: str | os.PathLike[str] | None = None,
     claim_live_verified: bool = False,
+    hardware_live: bool = False,
+    require_all_apps: bool = False,
 ) -> dict[str, Any]:
-    """Run protocol-loopback crucible checks for heavy-app drivers.
+    """Run heavy-app crucible checks or delegate to the hardware-input crucible.
 
-    Never claims ``live_verified=True`` without an observed ``live_os_app``
-    state delta. Passing ``claim_live_verified=True`` when no live OS app
-    delta exists raises :class:`ValueError` (fail-closed).
+    When ``hardware_live=True``, delegates directly to
+    :func:`fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible.run_hardware_heavy_app_crucible`
+    with fail-closed ``input_purity_gate`` enforcement and signed receipts.
+
+    Otherwise runs protocol-loopback driver checks and never claims
+    ``live_verified=True`` without an observed ``live_os_app`` state delta.
     """
+    if hardware_live:
+        from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
+            run_hardware_heavy_app_crucible,
+        )
+
+        kwargs: dict[str, Any] = {
+            "repo_root": repo_root,
+            "output_dir": output_dir,
+            "require_all_apps": require_all_apps,
+        }
+        if drivers is not None:
+            kwargs["apps"] = tuple(drivers)
+        report = run_hardware_heavy_app_crucible(**kwargs)
+        if claim_live_verified:
+            enforce_honesty_ladder(
+                report["execution_mode"],
+                live_verified=True,
+                os_app_state_delta=bool(report.get("os_app_state_delta")),
+            )
+        return report
+
     t0 = time.perf_counter()
     timestamp_utc = _utc_now_iso()
-    _ = repo_root  # reserved for future live-app capture path resolution
 
     from fractalpus.ghost_hands import heavy_app_drivers as _had
 

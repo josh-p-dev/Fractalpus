@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.8.2] - 2026-12-29
+
+Clean-room release-gate cure & consolidated Gen-2 release **Fractalpus v5.8.2 — "POSIX Clean-Room PATH Cure, 5/5 Downstream Friction Cures, Native Blood S0 Bus, Strangler-Fig Phase 2 & 4-Layer `schedule()` Guard"**.
+
+### Fixed, Added & Changed (Since v5.6.2 / v5.8.1)
+- **Clean-Room `upgrade_case_detection` (`doctor_rc=1`) Root-Cause Cure (`scripts/clean_room_acceptance.py`, `#4561`):** Fixed `_isolated_venv_path()` stripping POSIX directories like `/usr/bin` that co-locate system `python3` with `git` (which caused `fractalpus doctor` on `upgrade_case` to fail with `git: not found in PATH` in `release.yml` Run `52665908842`). `_isolated_venv_path()` now prepends the isolated venv `bin`/`Scripts` first, strips all host `python*` and `fractalpus*` directories (preventing Windows `python_version_split_brain` AND shim shadowing), re-exposes missing essential OS tools (`git`, plus `which`/`sh`/`env` on POSIX) via `temp_root/clean_tools_bin`, applies `env=venv_path_env` across `unborn_main`/`existing_repo`/`upgrade_case`, preserves strict `doctor_rc == 0` enforcement, and prints `failing_checks=[...]` on any future doctor failure.
+- **All 5/5 Downstream Production Friction Report Cures (`#4547`, `#4546`, `#4544`, `#4543`):** Shipped downstream CLI rough-edge fixes (`board`, `bus rebind`/`rotate`, `contradiction_scan`, `skill_config`), "Installed = Active" profile activation with boot dashboard, auto-memory ingest & human-first L0 (`#4546`), SmartScripts worktree hierarchy, adhoc default-ON, `worktree-forge` & cerebellum root publish (`#4544`), and external git worktree sniper edit support (`#4543`).
+- **Native Blood S0 Bus & Sub-10ms AST-Disjoint Wave Shatter (`#4446`):** Shipped native Blood S0 bus state, Merkle provenance verification, and sub-10ms AST-disjoint wave shattering (`#4530`).
+- **Strangler-Fig God-Files Phase 2 & Autopilot Safety (`#4476`, `#4545`):** Completed Strangler-Fig Phase 2 cellular decomposition (`#4555`) and hardened autopilot with fail-closed zero-CI-checks guard, `@cos` yield, GPU-safe eval, and bus-protected tidy (`#4558`).
+- **4-Layer `schedule()` Guard & RED-Staleness Fix (`#4541`, `#4556`):** Closed the native `schedule()` hook bypass to hard-block agent polling timers (`#4553`), allowed `send_message` under RED staleness, and resolved external `ops_dir` shift card levels (`#4559`).
+- **Full `v5.8.0` / `v5.8.1` Capabilities Included:** Auto-generated CLI command index in living docs (`sync_living_docs.py`), 418x CLI cold-start fastpath, Pure-Blood S0 hook cutover, continuous micro-release train, nightly RSI loop, cross-project epistemic federation, Ghost Hands 3-OS parity, Living MCP, 26 creative SmartScripts packaged in the wheel, and zero-shelfware wiring ratchet.
+
 ## [5.8.1] - 2026-12-29
 
 Release-parity & living-docs root-cause cure **Fractalpus v5.8.1 — "Auto-Generated CLI Doc Parity, 418x CLI Cold-Start, Pure-Blood S0 Hooks, Continuous Micro-Release Train, Nightly RSI Loop & Epistemic Federation"**.

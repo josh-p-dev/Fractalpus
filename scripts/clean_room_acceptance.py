@@ -81,12 +81,28 @@ _ENV_ALLOWLIST = (
 )
 
 
-def _isolated_venv_path(venv_dir: Path) -> str:
-    """Return a scrubbed PATH with venv bin/Scripts first and host fractalpus shims removed."""
+def _isolated_venv_path(venv_dir: Path, *, temp_root: Path | None = None) -> str:
+    """Return a scrubbed PATH with venv bin/Scripts first and host python/fractalpus removed.
+
+    Strips every directory containing a host ``python``/``python3`` interpreter or
+    ``fractalpus`` shim so ``parity.split_brain`` and ``env.path_shim_shadow`` see
+    only the isolated venv. When stripping a directory (such as ``/usr/bin`` on
+    POSIX) would drop essential OS tools like ``git`` (or ``which``/``sh``/``env``
+    on POSIX), only those non-Python tools are re-exposed via
+    ``temp_root/clean_tools_bin``.
+    """
     venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    host_markers = (
+        ("fractalpus.exe", "fractalpus.cmd", "fractalpus.bat", "fractalpus", "python.exe", "python3.exe")
+        if os.name == "nt"
+        else ("fractalpus", "python", "python3")
+    )
+    essential_tools = ("git.exe", "git") if os.name == "nt" else ("git", "which", "sh", "env")
     raw_path = os.environ.get("PATH", "")
     kept: list[str] = [str(venv_bin)]
     seen: set[str] = {str(venv_bin).lower() if os.name == "nt" else str(venv_bin)}
+    kept_tools: set[str] = set()
+    tool_fallbacks: dict[str, Path] = {}
     for entry in raw_path.split(os.pathsep):
         if not entry:
             continue
@@ -95,16 +111,43 @@ def _isolated_venv_path(venv_dir: Path) -> str:
             continue
         p = Path(entry)
         try:
-            has_host_py_or_fp = any(
-                (p / name).is_file()
-                for name in ("fractalpus.exe", "fractalpus", "python.exe", "python3.exe", "python", "python3")
-            )
+            has_host_py_or_fp = any((p / name).is_file() for name in host_markers)
+            found_tools = {name: p / name for name in essential_tools if (p / name).is_file()}
         except OSError:
             has_host_py_or_fp = False
+            found_tools = {}
         if has_host_py_or_fp:
+            for tool_name, tool_path in found_tools.items():
+                tool_fallbacks.setdefault(tool_name, tool_path)
             continue
         seen.add(norm)
         kept.append(entry)
+        kept_tools.update(found_tools.keys())
+    missing_tools = {
+        name: src for name, src in tool_fallbacks.items() if name not in kept_tools
+    }
+    # On Windows, git.exe and git both satisfy git lookup; avoid duplicating when one is already kept.
+    if os.name == "nt" and ({"git.exe", "git"} & kept_tools):
+        missing_tools.pop("git.exe", None)
+        missing_tools.pop("git", None)
+    if missing_tools and temp_root is not None:
+        clean_tools_bin = temp_root / "clean_tools_bin"
+        clean_tools_bin.mkdir(parents=True, exist_ok=True)
+        added = False
+        for tool_name, tool_src in missing_tools.items():
+            link_target = clean_tools_bin / tool_name
+            if not link_target.exists():
+                try:
+                    link_target.symlink_to(tool_src)
+                except OSError:
+                    try:
+                        shutil.copy2(tool_src, link_target)
+                    except OSError:
+                        continue
+            if link_target.exists():
+                added = True
+        if added:
+            kept.append(str(clean_tools_bin))
     return os.pathsep.join(kept)
 
 
@@ -155,7 +198,7 @@ def _run(
             cmd,
             127,
             b"",
-            f"executable_not_found: {exc}".encode("utf-8"),
+            f"executable_not_found: {exc}".encode(),
         )
 
 
@@ -551,7 +594,7 @@ def run_acceptance(
 
         wheel_version = _probe_wheel_version(venv_py, cwd=temp_root, temp_root=temp_root)
         share_env = _share_scripts_env(venv_py, temp_root=temp_root)
-        venv_path_env = {"PATH": _isolated_venv_path(venv_dir)}
+        venv_path_env = {"PATH": _isolated_venv_path(venv_dir, temp_root=temp_root)}
         share_env = {**venv_path_env, **share_env}
         res_pkg_path = _run(
             [
@@ -600,10 +643,11 @@ def run_acceptance(
             )
 
             # Scenario: unborn_main
-            res_unborn_init = _run([str(fp_cli), "init", str(unborn_repo)], cwd=unborn_repo, temp_root=temp_root)
+            res_unborn_init = _run([str(fp_cli), "init", str(unborn_repo)], cwd=unborn_repo, env=venv_path_env, temp_root=temp_root)
             res_unborn_doc = _run(
                 [str(fp_cli), "doctor", "--repo", str(unborn_repo), "--plugins-dir", str(temp_plugins_dir), "--json"],
                 cwd=unborn_repo,
+                env=venv_path_env,
                 temp_root=temp_root,
             )
             unborn_bom_ok = _utf8_no_bom_bytes(res_unborn_doc.stdout)
@@ -619,10 +663,11 @@ def run_acceptance(
             )
 
             # Scenario: existing_repo
-            res_exist_init = _run([str(fp_cli), "init", str(existing_repo)], cwd=existing_repo, temp_root=temp_root)
+            res_exist_init = _run([str(fp_cli), "init", str(existing_repo)], cwd=existing_repo, env=venv_path_env, temp_root=temp_root)
             res_exist_doc = _run(
                 [str(fp_cli), "doctor", "--repo", str(existing_repo), "--plugins-dir", str(temp_plugins_dir), "--json"],
                 cwd=existing_repo,
+                env=venv_path_env,
                 temp_root=temp_root,
             )
             exist_bom_ok = _utf8_no_bom_bytes(res_exist_doc.stdout)
@@ -681,6 +726,15 @@ def run_acceptance(
 
             upg_bom_ok = _utf8_no_bom_bytes(res_upg_doc.stdout)
             mission_preserved = (upgrade_repo / ".ops" / "MISSION.json").is_file()
+            failing_doc_checks = (
+                [
+                    f"{c.get('name', 'unknown')}: {c.get('detail', '')}"
+                    for c in (post_doc.get("checks") or [])
+                    if isinstance(c, dict) and str(c.get("status", "")).upper() == "FAIL"
+                ]
+                if isinstance(post_doc, dict)
+                else []
+            )
             scenarios["upgrade_case"] = {
                 "upgrade_rc": res_upg.returncode,
                 "doctor_rc": res_upg_doc.returncode,
@@ -692,6 +746,7 @@ def run_acceptance(
                 "post_drift_cleared": post_drift_cleared,
                 "post_stale_detected": post_stale_detected,
                 "post_lock_sync_status": post_lock_sync_status,
+                "failing_checks": failing_doc_checks,
             }
             upgrade_ok = bool(
                 res_upg.returncode == 0
@@ -701,15 +756,18 @@ def run_acceptance(
                 and pre_drift_detected
                 and post_drift_cleared
             )
+            upg_detail = (
+                f"upgrade_rc={res_upg.returncode}, doctor_rc={res_upg_doc.returncode}, "
+                f"mission_preserved={mission_preserved}, pre_drift={pre_drift_detected}, "
+                f"post_cleared={post_drift_cleared}, pre_lock={pre_lock_sync_status}, "
+                f"post_lock={post_lock_sync_status}"
+            )
+            if failing_doc_checks:
+                upg_detail += f", failing_checks={failing_doc_checks}"
             record_fault(
                 "upgrade_case_detection",
                 "passed" if upgrade_ok else "failed",
-                (
-                    f"upgrade_rc={res_upg.returncode}, doctor_rc={res_upg_doc.returncode}, "
-                    f"mission_preserved={mission_preserved}, pre_drift={pre_drift_detected}, "
-                    f"post_cleared={post_drift_cleared}, pre_lock={pre_lock_sync_status}, "
-                    f"post_lock={post_lock_sync_status}"
-                ),
+                upg_detail,
             )
 
             # Probe capabilities CLI (`fractalpus capabilities --repo ... --verify-live --json --out ...`)

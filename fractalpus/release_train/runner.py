@@ -24,6 +24,7 @@ from .monotonic_ratchet_gate import run_monotonic_ratchet_gate
 from .parity_hook import run_pre_tag_parity_gate
 from .policy import ReleaseTrainPolicy, load_policy
 from .post_cut_hook import run_post_cut_verification
+from .precut_hard_gate import run_precut_hard_gate
 from .receipts import (
     record_clean_micro_release,
     write_latest_notification,
@@ -39,6 +40,7 @@ REASON_PARITY_FAILED = "parity_failed"
 REASON_BEHAVIORAL_DELTA_FAILED = "behavioral_delta_failed"
 REASON_MONOTONIC_RATCHET_FAILED = "monotonic_ratchet_failed"
 REASON_CLEAN_ROOM_FAILED = "clean_room_failed"
+REASON_PRECUT_HARD_GATE_FAILED = "precut_hard_gate_failed"
 REASON_DISABLED = "disabled"
 
 
@@ -202,6 +204,8 @@ def plan_release(
     run_clean_room: bool = False,
     clean_room_runner: Any | None = None,
     clean_room_kwargs: dict[str, Any] | None = None,
+    run_precut_hard_gate_check: bool = False,
+    precut_hard_gate_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate release readiness without mutating git tags."""
     root = Path(repo_root).resolve()
@@ -234,6 +238,7 @@ def plan_release(
             "ci_status": None,
             "parity": None,
             "clean_room": None,
+            "precut_hard_gate": None,
             "changelog": None,
             "changelog_markdown": "",
             "policy": active_policy.to_dict(),
@@ -261,6 +266,7 @@ def plan_release(
             "ci_status": None,
             "parity": None,
             "clean_room": None,
+            "precut_hard_gate": None,
             "changelog": None,
             "changelog_markdown": "",
             "policy": active_policy.to_dict(),
@@ -340,6 +346,27 @@ def plan_release(
             ready = False
             reason = REASON_CLEAN_ROOM_FAILED
 
+    precut_hard_gate_dict: dict[str, Any] | None = None
+    if run_precut_hard_gate_check:
+        try:
+            precut_res = run_precut_hard_gate(
+                root,
+                **(precut_hard_gate_kwargs or {}),
+            )
+            precut_hard_gate_dict = precut_res.to_dict()
+            if ready and not precut_res.passed:
+                ready = False
+                reason = REASON_PRECUT_HARD_GATE_FAILED
+        except Exception as exc:  # noqa: BLE001 - fail closed on any hard-gate error
+            precut_hard_gate_dict = {
+                "passed": False,
+                "verdict": "block",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            if ready:
+                ready = False
+                reason = REASON_PRECUT_HARD_GATE_FAILED
+
     resolved_repo = active_policy.github_repo or resolve_github_repo(
         root,
         remote=active_policy.remote,
@@ -372,6 +399,7 @@ def plan_release(
         "behavioral_delta": behavioral_delta_dict,
         "monotonic_ratchet": monotonic_ratchet_dict,
         "clean_room": clean_room_dict,
+        "precut_hard_gate": precut_hard_gate_dict,
         "changelog": structured_changelog,
         "changelog_markdown": render_markdown_changelog(
             structured_changelog,
@@ -507,6 +535,8 @@ def run_release(
     run_clean_room: bool | None = None,
     clean_room_runner: Any | None = None,
     clean_room_kwargs: dict[str, Any] | None = None,
+    run_precut_hard_gate_check: bool | None = None,
+    precut_hard_gate_kwargs: dict[str, Any] | None = None,
     push_tag: bool = False,
     verify_assets: bool | None = None,
     published_assets: Sequence[dict[str, Any] | str] | None = None,
@@ -527,6 +557,9 @@ def run_release(
         if run_clean_room is None
         else run_clean_room
     )
+    should_run_precut = bool(
+        execute if run_precut_hard_gate_check is None else run_precut_hard_gate_check
+    )
     plan = plan_release(
         root,
         branch=branch,
@@ -539,6 +572,8 @@ def run_release(
         run_clean_room=should_run_clean_room,
         clean_room_runner=clean_room_runner,
         clean_room_kwargs=clean_room_kwargs,
+        run_precut_hard_gate_check=should_run_precut,
+        precut_hard_gate_kwargs=precut_hard_gate_kwargs,
     )
 
     tag_created = False

@@ -1,9 +1,13 @@
 """Cellular facade and registration for launch, launch-one, and launch-sniper subcommands."""
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.bus import register_bus_command
 from fractalpus.bus import resolve_org_bus as resolve_org_bus
@@ -257,6 +261,103 @@ def _admit_launch_headroom(
         return None
 
 
+def _run_launch_smartscript_and_s2_hooks(
+    args: Any,
+    *,
+    repo_root: Path | None = None,
+    brief_threshold: int = 1200,
+) -> dict[str, Any]:
+    """Fail-open SmartScripts portal telemetry + S2 :floor brief compression hook."""
+    summary: dict[str, Any] = {
+        "smartscript_receipt_recorded": False,
+        "s2_floor_triggered": False,
+        "s2_floor_result": None,
+        "capability_ledger_recorded": False,
+    }
+    try:
+        raw_root = (
+            repo_root
+            if repo_root is not None
+            else (
+                getattr(args, "repo_root", None)
+                or getattr(args, "repo", None)
+                or Path.cwd()
+            )
+        )
+        root = Path(raw_root).resolve()
+        ops_dir = root / ".ops"
+        ts_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        dry_run = bool(getattr(args, "dry_run", False))
+        provenance = "dry_run" if dry_run else "live_execution"
+
+        # 1. Record SmartScript portal telemetry receipt.
+        try:
+            receipt_path = ops_dir / "smartscripts" / "exec_receipts.jsonl"
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            receipt = {
+                "ts_utc": ts_utc,
+                "smartscript": "worktree-forge",
+                "portal_tags": ["worktree-forge", "seed-epic-tree", "bus-launch"],
+                "source": "bus_launch",
+                "provenance": provenance,
+                "dry_run": dry_run,
+            }
+            with receipt_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+            summary["smartscript_receipt_recorded"] = True
+        except Exception as exc:  # noqa: BLE001 - fail-open
+            summary["smartscript_receipt_error"] = f"{type(exc).__name__}: {exc}"
+
+        # 2. Extract brief/handoff text and trigger S2 :floor compression when oversized.
+        brief_text = ""
+        for attr in ("brief", "prompt", "message"):
+            val = getattr(args, attr, None)
+            if isinstance(val, str) and val.strip():
+                brief_text = val
+                break
+        if not brief_text:
+            brief_file = getattr(args, "brief_file", None)
+            if brief_file:
+                try:
+                    bf_path = Path(str(brief_file))
+                    if bf_path.is_file():
+                        brief_text = bf_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    brief_text = ""
+
+        if len(brief_text) > brief_threshold:
+            from fractalpus.routing.s2_floor_arbitrage import S2FloorArbitrageActivator
+
+            activator = S2FloorArbitrageActivator(repo_root=root)
+            s2_result = activator.dispatch(
+                "brief_compression",
+                brief_text,
+                metadata={"source": "bus_launch"},
+            )
+            summary["s2_floor_triggered"] = True
+            summary["s2_floor_result"] = s2_result
+
+            try:
+                ledger_path = ops_dir / "capability_ledger.jsonl"
+                ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                event = {
+                    "ts_utc": ts_utc,
+                    "capability_id": "s2_deepseek_floor",
+                    "source": "bus_launch",
+                    "workload": "brief_compression",
+                    "brief_chars": len(brief_text),
+                    "provenance": provenance,
+                }
+                with ledger_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+                summary["capability_ledger_recorded"] = True
+            except Exception as exc:  # noqa: BLE001 - fail-open
+                summary["capability_ledger_error"] = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:  # noqa: BLE001 - fail-open
+        summary["hook_error"] = f"{type(exc).__name__}: {exc}"
+    return summary
+
+
 def cmd_launch(
     args,
     *,
@@ -265,6 +366,7 @@ def cmd_launch(
     sleep_fn: Callable[[float], None] = time.sleep,
 ):
     _admit_launch_headroom(governor=governor, sampler=sampler, sleep_fn=sleep_fn)
+    _run_launch_smartscript_and_s2_hooks(args)
     return _cmd_launch_impl(args)
 
 
@@ -276,6 +378,7 @@ def cmd_launch_one(
     sleep_fn: Callable[[float], None] = time.sleep,
 ):
     _admit_launch_headroom(governor=governor, sampler=sampler, sleep_fn=sleep_fn)
+    _run_launch_smartscript_and_s2_hooks(args)
     return _cmd_launch_one_runner(args)
 
 
@@ -302,6 +405,7 @@ __all__ = [
     "_record_launch_capability_events",
     "_register_launch_card_hint",
     "_resolve_lane_worktree_pool",
+    "_run_launch_smartscript_and_s2_hooks",
     "_run_pre_dispatch_stages_parallel",
     "_run_preflight_architect_cones",
     "allocate_ghost_hands_lane_lease",

@@ -8,9 +8,11 @@ routes ``resolve_org_bus`` dynamically at call time so test monkeypatches on
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.bus import register_bus_command, resolve_org_bus
@@ -249,6 +251,89 @@ def fast_retire_conversation(
     return result
 
 
+def _run_retire_smartscript_and_s2_hooks(
+    *,
+    repo_root: pathlib.Path | None,
+    ops_dir: pathlib.Path | None = None,
+    retired_cids: Sequence[str] = (),
+    handoff_text: str = "",
+    handoff_threshold: int = 1200,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Fail-open SmartScripts portal telemetry + S2 :floor handoff compression hook."""
+    summary: dict[str, Any] = {
+        "smartscript_receipt_recorded": False,
+        "s2_floor_triggered": False,
+        "s2_floor_result": None,
+        "capability_ledger_recorded": False,
+    }
+    try:
+        root = pathlib.Path(repo_root).resolve() if repo_root is not None else pathlib.Path.cwd()
+        target_ops = (
+            pathlib.Path(ops_dir)
+            if ops_dir is not None
+            else (
+                pathlib.Path(os.environ["FRACTALPUS_OPS_DIR"])
+                if os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+                else root / ".ops"
+            )
+        )
+        ts_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        provenance = "dry_run" if dry_run else "live_execution"
+
+        # 1. Record SmartScript portal telemetry receipt.
+        try:
+            receipt_path = target_ops / "smartscripts" / "exec_receipts.jsonl"
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            receipt = {
+                "ts_utc": ts_utc,
+                "smartscript": "retire-and-prune",
+                "source": "bus_retire",
+                "retired_cids": list(retired_cids),
+                "provenance": provenance,
+                "dry_run": dry_run,
+            }
+            with receipt_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+            summary["smartscript_receipt_recorded"] = True
+        except Exception as exc:  # noqa: BLE001 - fail-open
+            summary["smartscript_receipt_error"] = f"{type(exc).__name__}: {exc}"
+
+        # 2. Trigger S2 :floor handoff compression when oversized.
+        if len(handoff_text) > handoff_threshold:
+            from fractalpus.routing.s2_floor_arbitrage import S2FloorArbitrageActivator
+
+            activator = S2FloorArbitrageActivator(repo_root=root)
+            s2_result = activator.dispatch(
+                "handoff_compression",
+                handoff_text,
+                metadata={"source": "bus_retire", "retired_cids": list(retired_cids)},
+            )
+            summary["s2_floor_triggered"] = True
+            summary["s2_floor_result"] = s2_result
+
+            try:
+                ledger_path = target_ops / "capability_ledger.jsonl"
+                ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                event = {
+                    "ts_utc": ts_utc,
+                    "capability_id": "s2_deepseek_floor",
+                    "source": "bus_retire",
+                    "workload": "handoff_compression",
+                    "handoff_chars": len(handoff_text),
+                    "retired_cids": list(retired_cids),
+                    "provenance": provenance,
+                }
+                with ledger_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+                summary["capability_ledger_recorded"] = True
+            except Exception as exc:  # noqa: BLE001 - fail-open
+                summary["capability_ledger_error"] = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:  # noqa: BLE001 - fail-open
+        summary["hook_error"] = f"{type(exc).__name__}: {exc}"
+    return summary
+
+
 def _run_post_retire_hooks(
     *,
     repo_root: pathlib.Path,
@@ -270,16 +355,30 @@ def _run_post_retire_hooks(
         context=context,
         resolve_org_bus_fn=resolve_org_bus,
     )
-    if not dry_run:
-        target_ops = (
-            pathlib.Path(ops_dir)
-            if ops_dir is not None
-            else (
-                pathlib.Path(os.environ["FRACTALPUS_OPS_DIR"])
-                if os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
-                else pathlib.Path(repo_root) / ".ops"
-            )
+    target_ops = (
+        pathlib.Path(ops_dir)
+        if ops_dir is not None
+        else (
+            pathlib.Path(os.environ["FRACTALPUS_OPS_DIR"])
+            if os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+            else pathlib.Path(repo_root) / ".ops"
         )
+    )
+    handoff_text = ""
+    if isinstance(context, Mapping):
+        raw_handoff = context.get("handoff_text") or context.get("handoff") or ""
+        if isinstance(raw_handoff, str):
+            handoff_text = raw_handoff
+    ss_s2_hooks = _run_retire_smartscript_and_s2_hooks(
+        repo_root=pathlib.Path(repo_root),
+        ops_dir=target_ops,
+        retired_cids=list(retired_cids or ()),
+        handoff_text=handoff_text,
+        dry_run=dry_run,
+    )
+    if isinstance(result, dict):
+        result["smartscript_s2_hooks"] = ss_s2_hooks
+    if not dry_run:
         outcomes = _record_closed_loop_retire_outcomes(
             target_ops=target_ops,
             repo_root=pathlib.Path(repo_root),
@@ -295,6 +394,15 @@ def _run_post_retire_hooks(
 
 def cmd_retire(args: argparse.Namespace) -> int:
     """Forward to CLI retire modes with dynamic ``resolve_org_bus`` lookup."""
+    raw_root = getattr(args, "repo_root", None) or getattr(args, "repo", None)
+    raw_ops = getattr(args, "ops_dir", None)
+    handoff_text = str(getattr(args, "handoff", None) or getattr(args, "message", None) or "")
+    _run_retire_smartscript_and_s2_hooks(
+        repo_root=pathlib.Path(raw_root) if raw_root else None,
+        ops_dir=pathlib.Path(raw_ops) if raw_ops else None,
+        handoff_text=handoff_text,
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
     return run_cmd_retire(
         args,
         resolve_org_bus_fn=resolve_org_bus,
@@ -391,6 +499,7 @@ __all__ = [
     "_resolve_semantic_task_family",
     "_run_amortized_speciation_and_evolve",
     "_run_post_retire_hooks",
+    "_run_retire_smartscript_and_s2_hooks",
     "_should_skip_auto_reap",
     "_slim_retire_output",
     "_transfer_integration_backlog_custody_on_retire",

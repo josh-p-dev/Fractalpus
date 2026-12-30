@@ -1,0 +1,201 @@
+namespace input_lease_arbiter
+
+test "disjoint_256_seats_zero_caps_and_zero_bleed" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let r = acquire(mut state, AcquireRequest {
+            seat_id: "seat-$i",
+            desktop_id: "desk-$i",
+            hwnd: "hwnd-$i",
+            input_channel: "input-$i",
+            clipboard_slot: "clip-$i",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        assert(r.ok)
+        assert(r.generation == i + 1u64)
+        assert(r.expires_at_ms == 6000u64)
+        i += 1u64
+    }
+    assert(state.seats.len() == 256u64)
+    assert(state.resources.len() == 1024u64)
+
+    let st = status(mut state, "", 1000u64)
+    assert(st.ok)
+    assert(st.active_seats == 256u64)
+    assert(st.active_resources == 1024u64)
+    assert(st.next_generation == 257u64)
+    }
+}
+
+test "atomic_all_or_nothing_conflict_rejection" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+    let a = acquire(mut state, AcquireRequest {
+        seat_id: "seat-a",
+        desktop_id: "desk-1",
+        hwnd: "hwnd-1",
+        input_channel: "input-1",
+        clipboard_slot: "clip-1",
+        ttl_ms: 5000u64,
+        now_ms: 1000u64,
+    })
+    assert(a.ok)
+    assert(a.generation == 1u64)
+
+    // seat-b requests mostly disjoint resources, but collides on clipboard_slot "clip-1".
+    let b = acquire(mut state, AcquireRequest {
+        seat_id: "seat-b",
+        desktop_id: "desk-2",
+        hwnd: "hwnd-2",
+        input_channel: "input-2",
+        clipboard_slot: "clip-1",
+        ttl_ms: 5000u64,
+        now_ms: 1000u64,
+    })
+    assert(!b.ok)
+    assert(b.error == "resource_conflict")
+    assert(b.conflict_resource == "clipboard:clip-1")
+    assert(b.holder_seat_id == "seat-a")
+    assert(b.holder_generation == 1u64)
+
+    // Verify zero partial mutation: seat-b must NOT hold desk-2, hwnd-2, or input-2.
+    assert(state.seats.len() == 1u64)
+    assert(state.resources.len() == 4u64)
+    assert(state.resources.get_cloned("desktop:desk-2").is_none())
+    assert(state.resources.get_cloned("hwnd:hwnd-2").is_none())
+    assert(state.resources.get_cloned("input:input-2").is_none())
+    }
+}
+
+test "renew_fencing_token_and_stale_rejection" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+    let a = acquire(mut state, AcquireRequest {
+        seat_id: "seat-a",
+        desktop_id: "desk-1",
+        hwnd: "hwnd-1",
+        input_channel: "input-1",
+        clipboard_slot: "clip-1",
+        ttl_ms: 5000u64,
+        now_ms: 1000u64,
+    })
+    assert(a.ok)
+    assert(a.generation == 1u64)
+
+    let r1 = renew(mut state, RenewRequest {
+        seat_id: "seat-a",
+        generation: 1u64,
+        ttl_ms: 5000u64,
+        now_ms: 2000u64,
+    })
+    assert(r1.ok)
+    assert(r1.generation == 2u64)
+    assert(r1.expires_at_ms == 7000u64)
+
+    // Re-using stale generation 1 must fail.
+    let stale = renew(mut state, RenewRequest {
+        seat_id: "seat-a",
+        generation: 1u64,
+        ttl_ms: 5000u64,
+        now_ms: 2500u64,
+    })
+    assert(!stale.ok)
+    assert(stale.error == "stale_generation")
+    assert(stale.holder_generation == 2u64)
+    }
+}
+
+test "ttl_expiry_allows_takeover_and_zero_bleed" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+    let a = acquire(mut state, AcquireRequest {
+        seat_id: "seat-a",
+        desktop_id: "desk-1",
+        hwnd: "hwnd-1",
+        input_channel: "input-1",
+        clipboard_slot: "clip-1",
+        ttl_ms: 1000u64,
+        now_ms: 100u64,
+    })
+    assert(a.ok)
+
+    // Before expiry, seat-b is rejected.
+    let b_early = acquire(mut state, AcquireRequest {
+        seat_id: "seat-b",
+        desktop_id: "desk-1",
+        hwnd: "hwnd-1",
+        input_channel: "input-1",
+        clipboard_slot: "clip-1",
+        ttl_ms: 1000u64,
+        now_ms: 1099u64,
+    })
+    assert(!b_early.ok)
+
+    // At expiry (now_ms >= 1100), seat-b acquires cleanly.
+    let b_ok = acquire(mut state, AcquireRequest {
+        seat_id: "seat-b",
+        desktop_id: "desk-1",
+        hwnd: "hwnd-1",
+        input_channel: "input-1",
+        clipboard_slot: "clip-1",
+        ttl_ms: 1000u64,
+        now_ms: 1100u64,
+    })
+    assert(b_ok.ok)
+    assert(b_ok.generation == 2u64)
+    assert(state.seats.len() == 1u64)
+    assert(status(mut state, "seat-a", 1100u64).ok == false)
+    assert(status(mut state, "seat-b", 1100u64).holder_generation == 2u64)
+    }
+}
+
+test "release_respects_fencing_token" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+    let a = acquire(mut state, AcquireRequest {
+        seat_id: "seat-a",
+        desktop_id: "desk-1",
+        hwnd: "hwnd-1",
+        input_channel: "input-1",
+        clipboard_slot: "clip-1",
+        ttl_ms: 5000u64,
+        now_ms: 100u64,
+    })
+    assert(a.ok)
+
+    let bad_rel = release(mut state, ReleaseRequest {
+        seat_id: "seat-a",
+        generation: 99u64,
+        now_ms: 200u64,
+    })
+    assert(!bad_rel.ok)
+    assert(bad_rel.error == "stale_generation")
+    assert(state.seats.len() == 1u64)
+
+    let ok_rel = release(mut state, ReleaseRequest {
+        seat_id: "seat-a",
+        generation: a.generation,
+        now_ms: 200u64,
+    })
+    assert(ok_rel.ok)
+    assert(ok_rel.released)
+    assert(state.seats.len() == 0u64)
+    assert(state.resources.len() == 0u64)
+    }
+}
+
+priv fn test_cli_helper(args: [str]) -> u8 needs { std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        run_cli(args)
+    }
+}
+
+test "cli_health_and_ping_exit_zero" {
+    provide { std.sys.Host } {
+        assert(test_cli_helper(["health"]) == 0u8)
+        assert(test_cli_helper(["ping"]) == 0u8)
+    }
+}

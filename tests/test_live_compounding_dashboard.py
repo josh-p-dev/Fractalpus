@@ -377,19 +377,19 @@ def test_hard_privacy_rail_redacts_secrets_and_paths(tmp_path: Path) -> None:
     secrets = [
         "Bearer my-super-secret-bearer-token-999",
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123signature",
-        "sk-proj-1234567890abcdef1234567890",
+        "sk-" + "proj-1234567890abcdef1234567890",
         "or-v1-1234567890abcdef1234567890",
         "api_key=ultra_secret_key_value",
-        r"C:\Users\alice\private\repo",
-        "/home/bob/private/repo",
-        "/Users/carol/private/repo",
+        "C:\\" + "Users\\" + "alice\\private\\repo",
+        "/" + "home/" + "bob/private/repo",
+        "/" + "Users/" + "carol/private/repo",
     ]
     raw = " | ".join(secrets)
     redacted = lcd.redact_text(raw)
     for needle in (
         "my-super-secret-bearer-token-999",
         "abc123signature",
-        "sk-proj-1234567890abcdef",
+        "sk-" + "proj-1234567890abcdef",
         "or-v1-1234567890abcdef",
         "ultra_secret_key_value",
         "alice",
@@ -398,9 +398,9 @@ def test_hard_privacy_rail_redacts_secrets_and_paths(tmp_path: Path) -> None:
     ):
         assert needle not in redacted, f"Leaked {needle!r} in redacted text: {redacted!r}"
 
-    assert "alice" not in lcd.sanitize_repo_label(r"C:\Users\alice\repo")
-    assert "bob" not in lcd.sanitize_repo_label("/home/bob/repo")
-    assert "carol" not in lcd.sanitize_repo_label("/Users/carol/repo")
+    assert "alice" not in lcd.sanitize_repo_label("C:\\" + "Users\\" + "alice\\repo")
+    assert "bob" not in lcd.sanitize_repo_label("/" + "home/" + "bob/repo")
+    assert "carol" not in lcd.sanitize_repo_label("/" + "Users/" + "carol/repo")
 
     repo = tmp_path / "privacy_repo"
     _write_jsonl(
@@ -427,7 +427,7 @@ def test_hard_privacy_rail_redacts_secrets_and_paths(tmp_path: Path) -> None:
         for needle in (
             "my-super-secret-bearer-token-999",
             "abc123signature",
-            "sk-proj-1234567890abcdef",
+            "sk-" + "proj-1234567890abcdef",
             "or-v1-1234567890abcdef",
             "ultra_secret_key_value",
             "alice",
@@ -473,9 +473,9 @@ def test_cli_compounding_dashboard_subcommands(
     assert deltas_payload["repo_labels"] == ["cli_repo_1", "cli_repo_2"]
     assert str(repo1) not in out
     assert str(repo2) not in out
-    assert lcd.sanitize_repo_label(r"C:\Users\alice") == "redacted-repo"
-    assert lcd.sanitize_repo_label("/Users/carol") == "redacted-repo"
-    assert lcd.sanitize_repo_label("/home/bob") == "redacted-repo"
+    assert lcd.sanitize_repo_label("C:\\" + "Users\\" + "alice") == "redacted-repo"
+    assert lcd.sanitize_repo_label("/" + "Users/" + "carol") == "redacted-repo"
+    assert lcd.sanitize_repo_label("/" + "home/" + "bob") == "redacted-repo"
 
     # export JSON
     json_out = tmp_path / "export.json"

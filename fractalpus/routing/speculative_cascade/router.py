@@ -18,6 +18,8 @@ Architectural invariants:
   ``estimate_hosted_jev_cost_usd``.
 """
 
+# wiring-exempt: reason=Disjoint P43-3 cell invoked via speculative_cascade_cmd; live runtime seam wiring owned by post-merge integration expiry=2027-06-30
+
 from __future__ import annotations
 
 import hashlib
@@ -32,6 +34,11 @@ from typing import Any
 from fractalpus.routing._model_slugs import (
     MODEL_SLUG_GEMINI_4_NEON_HIGH,
     MODEL_SLUG_JEV_1_16_0,
+)
+from fractalpus.routing.s2_floor_arbitrage import (
+    AdaptiveEscalationCalibrator,
+    CalibrationOutcomeReceipt,
+    EscalationCalibrationDecision,
 )
 from fractalpus.routing.subscription_arbitrage import (
     OPENROUTER_FLOOR_INPUT_USD_PER_1M,
@@ -145,6 +152,7 @@ class SpeculativeCascadeRouter:
         meter_path: str | Path | None = None,
         cache_dir: str | Path | None = None,
         auto_record: bool = True,
+        calibrator: AdaptiveEscalationCalibrator | None = None,
         s0_handler: Callable[[CascadeRequest], dict[str, Any]] | None = None,
         s1_handler: Callable[[CascadeRequest], dict[str, Any]] | None = None,
         s2a_handler: Callable[[CascadeRequest], dict[str, Any]] | None = None,
@@ -153,10 +161,46 @@ class SpeculativeCascadeRouter:
         self.meter = meter if meter is not None else ParetoMeter(meter_path=meter_path)
         self.cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_S2A_CACHE_DIR
         self.auto_record = bool(auto_record)
+        self.calibrator = calibrator if calibrator is not None else AdaptiveEscalationCalibrator()
         self._s0_handler = s0_handler
         self._s1_handler = s1_handler
         self._s2a_handler = s2a_handler
         self._s2b_handler = s2b_handler
+
+    def record_s1_outcome(
+        self,
+        *,
+        predicted_confidence: float,
+        actual_correct: bool,
+        action_taken: str = "act",
+        input_tokens: int = 512,
+        output_tokens: int = 128,
+        s1_cost_usd: float | None = None,
+        s2_cost_usd: float = 0.0,
+        workload: str = "speculative_cascade",
+    ) -> dict[str, Any]:
+        """Record a live S1 calibration outcome receipt and return updated snapshot."""
+        resolved_s1_cost = (
+            float(s1_cost_usd)
+            if s1_cost_usd is not None
+            else _estimate_jev_s1_cost_usd(input_tokens, output_tokens)
+        )
+        receipt = CalibrationOutcomeReceipt(
+            predicted_confidence=float(predicted_confidence),
+            actual_correct=bool(actual_correct),
+            action_taken=str(action_taken),
+            s1_cost_usd=resolved_s1_cost,
+            s2_cost_usd=float(s2_cost_usd),
+            hosted_api=True,
+            endpoint=HOSTED_JEV_ENDPOINT,
+            model_id=HOSTED_JEV_MODEL_ID,
+            workload=str(workload),
+        )
+        return self.calibrator.record_outcome(receipt)
+
+    def calibration_snapshot(self) -> dict[str, Any]:
+        """Return the current online S1 <-> S2 calibration telemetry snapshot."""
+        return self.calibrator.snapshot()
 
     def _read_s2a_cache(self, cache_key: str) -> dict[str, Any] | None:
         path = self.cache_dir / f"{cache_key}.json"
@@ -455,6 +499,7 @@ class SpeculativeCascadeRouter:
                 request.estimated_input_tokens,
                 request.estimated_output_tokens,
             )
+            cal_decision: EscalationCalibrationDecision | None = None
             if self._s1_handler is not None:
                 res = dict(self._s1_handler(request))
                 outcome = str(res.get("outcome", "escalate"))
@@ -462,6 +507,23 @@ class SpeculativeCascadeRouter:
                 reason = res.get("reason")
                 quality_score = float(res.get("quality_score", 0.90))
                 output = dict(res.get("output", {}))
+                if not requires_s2b and not is_high_risk:
+                    cal_decision = self.calibrator.evaluate(
+                        confidence=float(confidence) if confidence is not None else 0.5,
+                        semantic_ambiguity=request.semantic_ambiguity,
+                        required_confidence=request.required_confidence,
+                    )
+                    if "outcome" not in res or bool(res.get("use_calibrator", False)):
+                        outcome = cal_decision.outcome
+                        if outcome != "act":
+                            reason = reason or cal_decision.reason
+                    elif (
+                        outcome == "act"
+                        and cal_decision.shift_detected
+                        and cal_decision.outcome != "act"
+                    ):
+                        outcome = cal_decision.outcome
+                        reason = cal_decision.reason
             else:
                 output = {}
                 quality_score = 0.90
@@ -469,27 +531,27 @@ class SpeculativeCascadeRouter:
                     outcome = "escalate"
                     confidence = 0.45
                     reason = "requires_agentic_s2b"
-                elif request.semantic_ambiguity >= 0.7:
-                    outcome = "hold"
-                    confidence = 0.5
-                    reason = "high_semantic_ambiguity_hold"
-                elif (
-                    request.semantic_ambiguity <= 0.35
-                    and not requires_s2b
-                    and 0.92 >= request.required_confidence
-                ):
-                    outcome = "act"
-                    confidence = 0.92
-                    reason = None
-                    output = {
-                        "substrate": SUBSTRATE_JEV_S1,
-                        "model_id": HOSTED_JEV_MODEL_ID,
-                        "summary": f"Resolved via hosted {HOSTED_JEV_MODEL_ID}",
-                    }
                 else:
-                    outcome = "escalate"
-                    confidence = 0.62
-                    reason = "below_required_confidence"
+                    if request.semantic_ambiguity <= 0.35:
+                        raw_confidence = 0.92
+                    elif request.semantic_ambiguity >= 0.7:
+                        raw_confidence = 0.50
+                    else:
+                        raw_confidence = 0.62
+                    cal_decision = self.calibrator.evaluate(
+                        confidence=raw_confidence,
+                        semantic_ambiguity=request.semantic_ambiguity,
+                        required_confidence=request.required_confidence,
+                    )
+                    outcome = cal_decision.outcome
+                    confidence = raw_confidence
+                    reason = None if outcome == "act" else cal_decision.reason
+                    if outcome == "act":
+                        output = {
+                            "substrate": SUBSTRATE_JEV_S1,
+                            "model_id": HOSTED_JEV_MODEL_ID,
+                            "summary": f"Resolved via hosted {HOSTED_JEV_MODEL_ID}",
+                        }
 
             if outcome == "act" and is_high_risk:
                 outcome = "escalate"
@@ -512,6 +574,11 @@ class SpeculativeCascadeRouter:
                         "canonical_model_slug": MODEL_SLUG_JEV_1_16_0,
                         "pricing_input_usd_per_1m": TYPESAFE_STD_2027_INPUT_USD_PER_1M,
                         "pricing_output_usd_per_1m": TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+                        "calibration": (
+                            cal_decision.to_dict()
+                            if cal_decision is not None
+                            else self.calibrator.snapshot()
+                        ),
                     },
                 )
             )

@@ -1,0 +1,129 @@
+namespace world_state_delta_s0
+
+test "fnv1a_64_hex canonical vectors" {
+    // Standard FNV-1a 64-bit test vectors
+    assert(fnv1a_64_hex("") == "cbf29ce484222325")
+    assert(fnv1a_64_hex("a") == "af63dc4c8601ec8c")
+    assert(fnv1a_64_hex("foobar") == "85944171f73967e8")
+}
+
+test "diff_tiles basic and removed" {
+    provide { std.sys.Host } {
+        let prev: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "t0", hash: "h0" }
+            TileHashInput { tile_id: "t1", hash: "h1" }
+            TileHashInput { tile_id: "t2", hash: "h2" }
+        ]
+        let curr: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "t0", hash: "h0" }
+            TileHashInput { tile_id: "t1", hash: "h1_mod" }
+            TileHashInput { tile_id: "t3", hash: "h3" }
+        ]
+        let resp = diff_tiles(prev.view_of(), curr.view_of())
+        assert(resp.ok)
+        assert(resp.op == "diff_tiles")
+        assert(resp.backend == "blood_s0")
+        assert(resp.unchanged_count == 1u64)
+        assert(resp.dirty_count == 2u64)
+        assert(resp.total_tiles == 3u64)
+        assert(resp.dirty_tiles.len() == 2u64)
+        assert(resp.dirty_tiles[0u64] == "t1")
+        assert(resp.dirty_tiles[1u64] == "t3")
+        assert(resp.removed_tiles.len() == 1u64)
+        assert(resp.removed_tiles[0u64] == "t2")
+    }
+}
+
+test "frame_delta_lookup statuses" {
+    provide { std.sys.Host } {
+        let entries: Vec<FrameDeltaEntry> = [
+            FrameDeltaEntry {
+                content_key: "k1"
+                dirty_hash: "d1"
+                payload_json: "{\"v\":1}"
+                updated_at_ms: 1000u64
+                ttl_ms: 500u64
+            }
+        ]
+        let hit = frame_delta_lookup(entries.view_of(), "k1", "d1", 1200u64)
+        assert(hit.ok && hit.hit && hit.status == "hit" && hit.age_ms == 200u64)
+        assert(hit.payload_json == "{\"v\":1}")
+
+        let stale = frame_delta_lookup(entries.view_of(), "k1", "d2", 1200u64)
+        assert(stale.ok && !stale.hit && stale.status == "stale_dirty_hash")
+
+        let exp = frame_delta_lookup(entries.view_of(), "k1", "d1", 1600u64)
+        assert(exp.ok && !exp.hit && exp.status == "expired" && exp.age_ms == 600u64)
+
+        let miss = frame_delta_lookup(entries.view_of(), "k_missing", "d1", 1200u64)
+        assert(miss.ok && !miss.hit && miss.status == "miss")
+    }
+}
+
+test "merkle root, upsert, and verify parity" {
+    provide { std.sys.Host } {
+        let empty_seats: Vec<SeatInput> = []
+        let empty_root = compute_root(empty_seats.view_of())
+        assert(empty_root.ok)
+        assert(empty_root.seat_count == 0u64)
+        assert(empty_root.root_hash == fnv1a_64_hex("empty"))
+
+        let seats: Vec<SeatInput> = [
+            SeatInput {
+                seat_id: "seat-2"
+                uia_hash: "u2"
+                vision_hash: "v2"
+                tiles: [TileHashInput { tile_id: "t0", hash: "h2" }]
+            }
+            SeatInput {
+                seat_id: "seat-1"
+                uia_hash: "u1"
+                vision_hash: "v1"
+                tiles: [
+                    TileHashInput { tile_id: "t1", hash: "h1b" }
+                    TileHashInput { tile_id: "t0", hash: "h1a" }
+                ]
+            }
+        ]
+        let r = compute_root(seats.view_of())
+        assert(r.ok && r.seat_count == 2u64)
+
+        let h1 = compute_seat_hash(SeatInput {
+            seat_id: "seat-1"
+            uia_hash: "u1"
+            vision_hash: "v1"
+            tiles: [
+                TileHashInput { tile_id: "t0", hash: "h1a" }
+                TileHashInput { tile_id: "t1", hash: "h1b" }
+            ]
+        })
+        let h2 = compute_seat_hash(SeatInput {
+            seat_id: "seat-2"
+            uia_hash: "u2"
+            vision_hash: "v2"
+            tiles: [TileHashInput { tile_id: "t0", hash: "h2" }]
+        })
+        let expected = fnv1a_64_hex("node:${h1}:${h2}")
+        assert(r.root_hash == expected)
+
+        // Verify Merkle proof for seat-1 (sibling is h2 on right)
+        let proof: Vec<ProofStep> = [ProofStep { side: "right", hash: h2 }]
+        let v = verify_proof(h1, proof.view_of(), r.root_hash)
+        assert(v.ok && v.valid && v.computed_root == r.root_hash)
+
+        // Upsert seat-1 with modified t0
+        let up = upsert_seat(
+            seats.view_of(),
+            "seat-1",
+            "u1",
+            "v1",
+            [TileHashInput { tile_id: "t0", hash: "h1a_new" }],
+            false,
+        )
+        assert(up.ok && up.changed && up.root_changed)
+        assert(up.prev_root_hash == r.root_hash)
+        assert(up.dirty_tile_count == 1u64)
+        assert(up.dirty_tiles == 1u64)
+        assert(up.seat_count == 2u64)
+    }
+}

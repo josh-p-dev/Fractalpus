@@ -8,23 +8,23 @@ adjudication via :mod:`fractalpus.smartscripts.jev_s1_adapter`.
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import tempfile
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.smartscripts.jev_s1_adapter import (
-    BudgetLedger,
     HOSTED_JEV_MODEL_ID,
     HOSTED_JEV_PRICING_BASIS,
+    BudgetLedger,
     ask_s1_pack,
 )
 
@@ -75,7 +75,7 @@ def compute_content_sha256(text: str) -> str:
 
 def make_claim_id(source_url: str, content_sha256: str, valid_from: str) -> str:
     """Return a deterministic ``claim-<16-char-sha256-prefix>`` identifier."""
-    payload = f"{source_url}|{content_sha256}|{valid_from}".encode("utf-8")
+    payload = f"{source_url}|{content_sha256}|{valid_from}".encode()
     return f"claim-{hashlib.sha256(payload).hexdigest()[:16]}"
 
 
@@ -296,6 +296,7 @@ def _build_record(
     antibody_links: Sequence[str] = (),
     parent_record_ids: Sequence[str] = (),
     t_tx_ingested: str | None = None,
+    supersedes: str | None = None,
 ) -> dict[str, Any]:
     ingested_iso = t_tx_ingested or valid_from
     parents: list[str] = []
@@ -307,6 +308,8 @@ def _build_record(
         for pid in raw_src_parents:
             if pid and str(pid) not in parents:
                 parents.append(str(pid))
+    if supersedes and str(supersedes) not in parents:
+        parents.append(str(supersedes))
 
     record: dict[str, Any] = {
         "claim_id": make_claim_id(source_url, content_sha256, valid_from),
@@ -319,6 +322,7 @@ def _build_record(
         "t_invalid": None,
         "t_tx_ingested": ingested_iso,
         "superseded_by": None,
+        "supersedes": supersedes,
         "parent_record_ids": parents,
         "jev_call_id": jev_call_id,
         "cost_provenance": cost_provenance,
@@ -383,9 +387,20 @@ def _refresh_prior_art_claims(
 ) -> dict[str, Any]:
     target = Path(pyramid_path)
     records = load_pyramid_records(target)
+    superseded_ids: set[str] = {
+        str(rec["supersedes"]).strip()
+        for rec in records
+        if rec.get("supersedes")
+    }
     active_by_url: dict[str, dict[str, Any]] = {}
     for rec in records:
-        if rec.get("invalid_at") is None and rec.get("superseded_by") is None:
+        rec_id = str(rec.get("claim_id") or "")
+        if (
+            rec.get("invalid_at") is None
+            and rec.get("t_invalid") is None
+            and rec.get("superseded_by") is None
+            and rec_id not in superseded_ids
+        ):
             url = str(rec.get("source_url") or "")
             if url:
                 active_by_url[url] = rec
@@ -425,15 +440,22 @@ def _refresh_prior_art_claims(
         existing = active_by_url.get(source_url)
         if existing is None:
             now_iso = _utc_now_iso()
+            valid_from = (
+                _to_iso_utc(source.get("t_valid"))
+                or _to_iso_utc(source.get("valid_from"))
+                or now_iso
+            )
+            t_tx_ingested = _to_iso_utc(source.get("t_tx_ingested")) or now_iso
             new_rec = _build_record(
                 source=source,
                 source_url=source_url,
                 content_sha256=content_sha256,
                 summary=summary,
-                valid_from=now_iso,
+                valid_from=valid_from,
                 jev_call_id=None,
                 cost_provenance="deterministic_hash_only",
                 antibody_links=links,
+                t_tx_ingested=t_tx_ingested,
             )
             records.append(new_rec)
             active_by_url[source_url] = new_rec
@@ -468,25 +490,29 @@ def _refresh_prior_art_claims(
             continue
 
         now_iso = _utc_now_iso()
+        valid_from = (
+            _to_iso_utc(source.get("t_valid"))
+            or _to_iso_utc(source.get("valid_from"))
+            or now_iso
+        )
+        t_tx_ingested = _to_iso_utc(source.get("t_tx_ingested")) or now_iso
         prev_id = str(existing.get("claim_id") or "")
         new_rec = _build_record(
             source=source,
             source_url=source_url,
             content_sha256=content_sha256,
             summary=summary,
-            valid_from=now_iso,
+            valid_from=valid_from,
             jev_call_id=jev_call_id,
             cost_provenance=cost_provenance,
             semantic_drift_score=drift_score,
             antibody_links=links,
             parent_record_ids=(prev_id,) if prev_id else (),
+            t_tx_ingested=t_tx_ingested,
+            supersedes=prev_id or None,
         )
-        existing["invalid_at"] = now_iso
-        existing["t_invalid"] = now_iso
-        existing["superseded_by"] = new_rec["claim_id"]
-        if jev_call_id is not None:
-            existing["jev_call_id"] = jev_call_id
-        existing["cost_provenance"] = cost_provenance
+        if prev_id:
+            superseded_ids.add(prev_id)
 
         records.append(new_rec)
         active_by_url[source_url] = new_rec
@@ -494,7 +520,12 @@ def _refresh_prior_art_claims(
 
     write_pyramid_records_atomic(target, records)
     active_records = sum(
-        1 for rec in records if rec.get("invalid_at") is None and rec.get("superseded_by") is None
+        1
+        for rec in records
+        if rec.get("invalid_at") is None
+        and rec.get("t_invalid") is None
+        and rec.get("superseded_by") is None
+        and str(rec.get("claim_id") or "") not in superseded_ids
     )
     return {
         "pyramid_path": str(target),
@@ -515,11 +546,11 @@ def _refresh_prior_art_claims(
 # ---------------------------------------------------------------------------
 
 
-def _parse_timestamp(value: str | float | int | None) -> float | None:
+def _parse_timestamp(value: str | float | None) -> float | None:
     """Parse an ISO-8601 UTC string or numeric Unix epoch into a float epoch."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, (int, float)):
         ts = float(value)
         return ts if math.isfinite(ts) else None
     text = str(value).strip()
@@ -527,8 +558,7 @@ def _parse_timestamp(value: str | float | int | None) -> float | None:
         return None
     try:
         ts = float(text)
-        if math.isfinite(ts):
-            return ts
+        return ts if math.isfinite(ts) else None
     except ValueError:
         pass
     iso_norm = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
@@ -538,15 +568,12 @@ def _parse_timestamp(value: str | float | int | None) -> float | None:
     return dt.timestamp()
 
 
-def _to_iso_utc(value: str | float | int | None) -> str | None:
-    if value is None:
+def _to_iso_utc(value: str | float | None) -> str | None:
+    """Normalize an ISO-8601 string or numeric Unix epoch to canonical UTC ISO-8601 ending in 'Z'."""
+    ts = _parse_timestamp(value)
+    if ts is None:
         return None
-    if isinstance(value, str):
-        stripped = value.strip()
-        return stripped or None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat().replace("+00:00", "Z")
-    return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _extract_entities(text: str, extra: Iterable[str] = ()) -> tuple[str, ...]:
@@ -587,6 +614,7 @@ class BiTemporalRecord:
     t_invalid: str | None = None
     t_tx_ingested: str = ""
     superseded_by: str | None = None
+    supersedes: str | None = None
     parent_record_ids: tuple[str, ...] = ()
     entities: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
@@ -608,6 +636,7 @@ class BiTemporalRecord:
             "t_invalid": self.t_invalid,
             "t_tx_ingested": self.t_tx_ingested,
             "superseded_by": self.superseded_by,
+            "supersedes": self.supersedes,
             "parent_record_ids": list(self.parent_record_ids),
             "entities": list(self.entities),
             "tags": list(self.tags),
@@ -666,6 +695,8 @@ def normalize_bitemporal_record(raw: Any) -> BiTemporalRecord:
     )
     superseded_by_raw = data.get("superseded_by")
     superseded_by = str(superseded_by_raw).strip() if superseded_by_raw else None
+    supersedes_raw = data.get("supersedes")
+    supersedes = str(supersedes_raw).strip() if supersedes_raw else None
 
     parents: list[str] = []
     for key in ("parent_record_ids", "caused_by"):
@@ -717,6 +748,7 @@ def normalize_bitemporal_record(raw: Any) -> BiTemporalRecord:
         t_invalid=t_invalid,
         t_tx_ingested=t_tx_ingested,
         superseded_by=superseded_by,
+        supersedes=supersedes,
         parent_record_ids=tuple(parents),
         entities=entities,
         tags=tuple(tags_list),
@@ -727,8 +759,8 @@ def normalize_bitemporal_record(raw: Any) -> BiTemporalRecord:
 def is_record_active(
     record: BiTemporalRecord | Mapping[str, Any],
     *,
-    as_of: str | float | int | None = None,
-    tx_as_of: str | float | int | None = None,
+    as_of: str | float | None = None,
+    tx_as_of: str | float | None = None,
 ) -> bool:
     """Return True iff *record* is active at valid-time *as_of* (or currently active)."""
     rec = record if isinstance(record, BiTemporalRecord) else normalize_bitemporal_record(record)
@@ -748,9 +780,7 @@ def is_record_active(
     invalid_ts = _parse_timestamp(rec.t_invalid)
     if valid_ts is not None and target_ts < valid_ts:
         return False
-    if invalid_ts is not None and target_ts >= invalid_ts:
-        return False
-    return True
+    return not (invalid_ts is not None and target_ts >= invalid_ts)
 
 
 @dataclass(frozen=True)
@@ -785,7 +815,7 @@ def render_budgeted_injection(
 ) -> str:
     """Render ranked PPR recall hits into a strict ``<= budget_chars`` injection block."""
     if isinstance(budget_chars, bool) or not isinstance(budget_chars, int):
-        raise ValueError("budget_chars must be an integer")
+        raise ValueError("budget_chars must be an integer")  # noqa: TRY004
     if budget_chars <= 0 or budget_chars > DEFAULT_INJECTION_BUDGET_CHARS:
         raise ValueError(
             f"budget_chars must satisfy 1 <= budget_chars <= {DEFAULT_INJECTION_BUDGET_CHARS}, got {budget_chars}"
@@ -870,24 +900,154 @@ class BiTemporalHypergraph:
             return 0
         return self.add_records(s for s in scars if isinstance(s, Mapping))
 
+    def supersede_record(self, old_record_id: str, new_raw: Any) -> BiTemporalRecord:
+        """Append a superseding record without mutating the historical record."""
+        if old_record_id not in self._records:
+            raise KeyError(f"Record not found: {old_record_id}")
+        base_rec = normalize_bitemporal_record(new_raw)
+        if base_rec.record_id == old_record_id:
+            raise ValueError(f"Superseding record cannot have the same record_id: {old_record_id}")
+
+        parents = list(base_rec.parent_record_ids)
+        if old_record_id not in parents:
+            parents.append(old_record_id)
+        payload = dict(base_rec.payload)
+        payload["supersedes"] = old_record_id
+        payload["parent_record_ids"] = list(parents)
+
+        new_rec = BiTemporalRecord(
+            record_id=base_rec.record_id,
+            kind=base_rec.kind,
+            summary=base_rec.summary,
+            t_valid=base_rec.t_valid,
+            t_invalid=base_rec.t_invalid,
+            t_tx_ingested=base_rec.t_tx_ingested,
+            superseded_by=base_rec.superseded_by,
+            supersedes=old_record_id,
+            parent_record_ids=tuple(parents),
+            entities=base_rec.entities,
+            tags=base_rec.tags,
+            payload=payload,
+        )
+        self._records[new_rec.record_id] = new_rec
+        return new_rec
+
+    def query_as_of(
+        self,
+        *,
+        as_of_event_time: str | float | None = None,
+        as_of_ingestion_time: str | float | None = None,
+    ) -> list[BiTemporalRecord]:
+        """Return records active at ``(as_of_event_time, as_of_ingestion_time)``."""
+        tx_target: float | None = None
+        if as_of_ingestion_time is not None:
+            tx_target = _parse_timestamp(as_of_ingestion_time)
+            if tx_target is None:
+                raise ValueError(f"Invalid as_of_ingestion_time timestamp: {as_of_ingestion_time!r}")
+
+        event_target: float | None = None
+        if as_of_event_time is not None:
+            event_target = _parse_timestamp(as_of_event_time)
+            if event_target is None:
+                raise ValueError(f"Invalid as_of_event_time timestamp: {as_of_event_time!r}")
+
+        visible: list[BiTemporalRecord] = []
+        for rec in self._records.values():
+            if tx_target is not None:
+                tx_ing = _parse_timestamp(rec.t_tx_ingested)
+                if tx_ing is not None and tx_ing > tx_target:
+                    continue
+            visible.append(rec)
+
+        superseded_ids: set[str] = set()
+        for rec in visible:
+            if not rec.supersedes:
+                continue
+            if event_target is None:
+                superseded_ids.add(rec.supersedes)
+            else:
+                rec_valid_ts = _parse_timestamp(rec.t_valid)
+                if rec_valid_ts is None or event_target >= rec_valid_ts:
+                    superseded_ids.add(rec.supersedes)
+
+        result: list[BiTemporalRecord] = []
+        for rec in visible:
+            if rec.record_id in superseded_ids:
+                continue
+            if event_target is None:
+                if rec.t_invalid is None and rec.superseded_by is None:
+                    result.append(rec)
+            else:
+                valid_ts = _parse_timestamp(rec.t_valid)
+                invalid_ts = _parse_timestamp(rec.t_invalid)
+                if valid_ts is not None and event_target < valid_ts:
+                    continue
+                if invalid_ts is not None and event_target >= invalid_ts:
+                    continue
+                result.append(rec)
+        return result
+
     def active_records(
         self,
         *,
-        as_of: str | float | int | None = None,
-        tx_as_of: str | float | int | None = None,
+        as_of: str | float | None = None,
+        tx_as_of: str | float | None = None,
     ) -> list[BiTemporalRecord]:
-        return [
-            rec
-            for rec in self._records.values()
-            if is_record_active(rec, as_of=as_of, tx_as_of=tx_as_of)
-        ]
+        return self.query_as_of(as_of_event_time=as_of, as_of_ingestion_time=tx_as_of)
+
+    def get_lineage(self, record_id: str) -> dict[str, list[BiTemporalRecord]]:
+        """Return ``{"ancestors": [...], "descendants": [...]}`` with cycle protection."""
+        if record_id not in self._records:
+            return {"ancestors": [], "descendants": []}
+
+        ancestors: list[BiTemporalRecord] = []
+        visited_anc: set[str] = {record_id}
+        anc_queue: deque[str] = deque([record_id])
+        while anc_queue:
+            cur_id = anc_queue.popleft()
+            cur = self._records.get(cur_id)
+            if cur is None:
+                continue
+            parent_ids: list[str] = []
+            if cur.supersedes:
+                parent_ids.append(cur.supersedes)
+            parent_ids.extend(cur.parent_record_ids)
+            for pid in parent_ids:
+                if pid in visited_anc or pid not in self._records:
+                    continue
+                visited_anc.add(pid)
+                ancestors.append(self._records[pid])
+                anc_queue.append(pid)
+
+        children_by_id: dict[str, list[str]] = {}
+        for rec in self._records.values():
+            if rec.supersedes:
+                children_by_id.setdefault(rec.supersedes, []).append(rec.record_id)
+
+        descendants: list[BiTemporalRecord] = []
+        visited_desc: set[str] = {record_id}
+        desc_queue: deque[str] = deque([record_id])
+        while desc_queue:
+            cur_id = desc_queue.popleft()
+            cur = self._records.get(cur_id)
+            child_ids = list(children_by_id.get(cur_id, ()))
+            if cur is not None and cur.superseded_by:
+                child_ids.append(cur.superseded_by)
+            for cid in child_ids:
+                if cid in visited_desc or cid not in self._records:
+                    continue
+                visited_desc.add(cid)
+                descendants.append(self._records[cid])
+                desc_queue.append(cid)
+
+        return {"ancestors": ancestors, "descendants": descendants}
 
     def ppr_recall(
         self,
         query: str,
         *,
-        as_of: str | float | int | None = None,
-        tx_as_of: str | float | int | None = None,
+        as_of: str | float | None = None,
+        tx_as_of: str | float | None = None,
         hops: int = 2,
         top_k: int = 10,
         damping: float = 0.85,

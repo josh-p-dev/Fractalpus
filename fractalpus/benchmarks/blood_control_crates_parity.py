@@ -21,23 +21,25 @@ Design rules:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fractalpus.board_cells.glob_overlap import globs_may_overlap
 from fractalpus.comms.envelope import CommsEnvelopeV1
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_ROOT = REPO_ROOT / "fractalpus-native"
@@ -114,6 +116,146 @@ class CrateParityReport:
     cli_speedup_x: float | None = None
     cases: list[ParityCaseResult] = field(default_factory=list)
     hazard_violations: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DiscoveredS0Crate:
+    """Metadata for a dynamically discovered ``*_s0`` Blood crate."""
+
+    crate_id: str
+    crate_dir: str
+    package_name: str
+    entry: str
+    blood_files: tuple[str, ...]
+    has_package_blood: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "crate_id": self.crate_id,
+            "crate_dir": self.crate_dir,
+            "package_name": self.package_name,
+            "entry": self.entry,
+            "blood_files": list(self.blood_files),
+            "has_package_blood": self.has_package_blood,
+        }
+
+
+_PKG_NAME_RE = re.compile(r'name:\s*"([^"]+)"')
+_PKG_ENTRY_RE = re.compile(r'entry:\s*"([^"]+)"')
+
+
+def discover_s0_crates(native_root: Path | None = None) -> list[DiscoveredS0Crate]:
+    """Dynamically discover child ``*_s0`` Blood crates under ``native_root``."""
+    root = Path(native_root) if native_root is not None else NATIVE_ROOT
+    if not root.is_dir():
+        return []
+
+    discovered: list[DiscoveredS0Crate] = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or not child.name.endswith("_s0"):
+            continue
+        blood_files = tuple(
+            sorted(
+                p.relative_to(child).as_posix()
+                for p in child.rglob("*.blood")
+                if "negative_compile" not in p.parts
+            )
+        )
+        if not blood_files:
+            continue
+
+        try:
+            crate_dir = child.relative_to(root.parent).as_posix()
+        except ValueError:
+            crate_dir = str(child)
+
+        pkg_path = child / "package.blood"
+        has_pkg = pkg_path.is_file()
+        pkg_name = child.name
+        entry = ""
+        if has_pkg:
+            pkg_text = pkg_path.read_text(encoding="utf-8", errors="replace")
+            name_match = _PKG_NAME_RE.search(pkg_text)
+            if name_match:
+                pkg_name = name_match.group(1)
+            entry_match = _PKG_ENTRY_RE.search(pkg_text)
+            if entry_match:
+                entry = entry_match.group(1)
+
+        discovered.append(
+            DiscoveredS0Crate(
+                crate_id=child.name,
+                crate_dir=crate_dir,
+                package_name=pkg_name,
+                entry=entry,
+                blood_files=blood_files,
+                has_package_blood=has_pkg,
+            )
+        )
+    return sorted(discovered, key=lambda c: c.crate_id)
+
+
+def evaluate_parity_cases(
+    crate_id: str,
+    crate_dir: Path | str,
+    cases: Sequence[ParityCaseResult],
+    *,
+    binary_path: Path | str = "",
+    binary_sha256: str = "",
+    binary_bytes: int = 0,
+    blood_cli_latency: LatencyStats | None = None,
+    python_cli_latency: LatencyStats | None = None,
+    python_inproc_latency: LatencyStats | None = None,
+    hazard_violations: Sequence[str] | None = None,
+) -> CrateParityReport:
+    """Build a ``CrateParityReport`` from evaluated parity cases and metrics."""
+    case_list = list(cases)
+    hazards = list(hazard_violations) if hazard_violations is not None else []
+    cases_total = len(case_list)
+    cases_passed = sum(1 for c in case_list if c.passed)
+    cli_speedup_x = _compute_speedup(blood_cli_latency, python_cli_latency)
+    all_passed = cases_total > 0 and cases_passed == cases_total and len(hazards) == 0
+    return CrateParityReport(
+        crate_id=crate_id,
+        crate_dir=str(crate_dir),
+        binary_path=str(binary_path),
+        binary_sha256=binary_sha256,
+        binary_bytes=binary_bytes,
+        cases_total=cases_total,
+        cases_passed=cases_passed,
+        all_passed=all_passed,
+        blood_cli_latency=blood_cli_latency,
+        python_cli_latency=python_cli_latency,
+        python_inproc_latency=python_inproc_latency,
+        cli_speedup_x=cli_speedup_x,
+        cases=case_list,
+        hazard_violations=hazards,
+    )
+
+
+def build_s0_parity_summary(
+    reports: Sequence[CrateParityReport],
+    *,
+    discovered_s0_crates: Sequence[DiscoveredS0Crate] | None = None,
+) -> dict[str, Any]:
+    """Build a structured ``BloodControlCratesParityV1`` summary payload."""
+    report_list = list(reports)
+    discovered_list = list(discovered_s0_crates) if discovered_s0_crates is not None else []
+    speedups = [r.cli_speedup_x for r in report_list if r.cli_speedup_x is not None]
+    hazard_violations_total = sum(len(r.hazard_violations) for r in report_list)
+    all_passed = all(r.all_passed for r in report_list) and hazard_violations_total == 0
+    return {
+        "schema_version": "BloodControlCratesParityV1",
+        "all_passed": all_passed,
+        "crates_total": len(report_list),
+        "crates_passed": sum(1 for r in report_list if r.all_passed),
+        "discovered_s0_count": len(discovered_list),
+        "discovered_s0_crates": [c.to_dict() for c in discovered_list],
+        "min_cli_speedup_x": min(speedups) if speedups else None,
+        "median_cli_speedup_x": round(float(statistics.median(speedups)), 2) if speedups else None,
+        "hazard_violations_total": hazard_violations_total,
+        "reports": [asdict(r) for r in report_list],
+    }
 
 
 def resolve_blood_bin(explicit: str | None = None) -> Path:
@@ -297,6 +439,7 @@ def build_crate_binary(
         text=True,
         timeout=timeout_s,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0 or not out_path.is_file():
         raise RuntimeError(
@@ -326,6 +469,7 @@ def _run_exe(
         env=merged_env,
         timeout=timeout_s,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
 
@@ -381,6 +525,7 @@ def _run_py_cli(
         cwd=str(REPO_ROOT),
         env=env,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -1054,15 +1199,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run real paired Python-vs-Blood parity & latency checks for SW06 crates."
     )
-    parser.add_argument("--bin-dir", type=Path, required=True, help="Directory holding/receiving built Blood binaries.")
+    parser.add_argument("--bin-dir", type=Path, default=None, help="Directory holding/receiving built Blood binaries.")
     parser.add_argument("--db-ws", type=Path, default=None, help="Isolated Blood --db for workspace crates.")
     parser.add_argument("--db-lc", type=Path, default=None, help="Isolated Blood --db for standalone lifecycle crate.")
     parser.add_argument("--rebuild", action="store_true", help="Force rebuild of all selected crate binaries.")
     parser.add_argument("--iterations", type=int, default=8, help="Measured latency iterations per crate.")
     parser.add_argument("--crate", dest="crates", action="append", choices=sorted(CRATE_TARGETS.keys()), help="Restrict to specific crate(s).")
+    parser.add_argument("--discover-s0", action="store_true", help="Dynamically discover *_s0 crates and run static hazard audits.")
+    parser.add_argument("--native-root", type=Path, default=None, help="Override fractalpus-native root directory for --discover-s0.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report to stdout.")
     parser.add_argument("--out", type=Path, default=None, help="Optional path to write JSON report.")
     args = parser.parse_args(argv)
+
+    if args.discover_s0:
+        native_root = args.native_root if args.native_root is not None else NATIVE_ROOT
+        discovered = discover_s0_crates(native_root)
+        hazard_map: dict[str, list[str]] = {
+            c.crate_id: audit_crate_hazards(native_root / c.crate_id) for c in discovered
+        }
+        hazard_violations_total = sum(len(v) for v in hazard_map.values())
+        result = build_s0_parity_summary([], discovered_s0_crates=discovered)
+        result["hazard_violations_total"] = hazard_violations_total
+        result["all_passed"] = hazard_violations_total == 0
+        encoded = json.dumps(result, indent=2)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(encoded + "\n", encoding="utf-8")
+        if args.json:
+            print(encoded)
+        else:
+            for c in discovered:
+                h_count = len(hazard_map.get(c.crate_id, []))
+                print(
+                    f"{c.crate_id}: {'PASS' if h_count == 0 else 'FAIL'} "
+                    f"(package={c.package_name}, files={len(c.blood_files)}, hazards={h_count})"
+                )
+        return 0 if result["all_passed"] else 1
+
+    if args.bin_dir is None:
+        parser.error("--bin-dir is required unless --discover-s0 is specified")
 
     result = run_all_parity_checks(
         bin_dir=args.bin_dir,

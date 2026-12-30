@@ -16,6 +16,7 @@ Enforces:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -282,6 +283,33 @@ class RegressionTolerances:
 
 
 @dataclass(frozen=True)
+class BloodParityEvaluation:
+    """Fail-closed evaluation of a Blood Control Crates parity report."""
+
+    passed: bool
+    crates_total: int
+    crates_passed: int
+    discovered_s0_count: int
+    min_cli_speedup_x: float | None
+    failed_crates: tuple[str, ...]
+    hazard_violations: tuple[str, ...]
+    reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this parity evaluation to a JSON-friendly dictionary."""
+        return {
+            "passed": self.passed,
+            "crates_total": self.crates_total,
+            "crates_passed": self.crates_passed,
+            "discovered_s0_count": self.discovered_s0_count,
+            "min_cli_speedup_x": self.min_cli_speedup_x,
+            "failed_crates": list(self.failed_crates),
+            "hazard_violations": list(self.hazard_violations),
+            "reasons": list(self.reasons),
+        }
+
+
+@dataclass(frozen=True)
 class CaptureAirlockResult:
     """Result of validating capture paths against the repository airlock."""
 
@@ -402,6 +430,192 @@ def save_benchmark_receipt(receipt: BenchmarkReceipt, path: str | Path) -> Path:
     return file_path
 
 
+def evaluate_blood_parity_report(
+    parity_report: Mapping[str, Any] | str | Path,
+    *,
+    min_cli_speedup_x: float = 1.0,
+    require_discovered_s0: bool = False,
+) -> BloodParityEvaluation:
+    """Evaluate a Blood Control Crates parity report fail-closed."""
+    threshold = _validate_finite_float(min_cli_speedup_x, "min_cli_speedup_x", min_val=0.0)
+
+    if isinstance(parity_report, (str, Path)):
+        report_path = Path(parity_report)
+        try:
+            raw = json.loads(report_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return BloodParityEvaluation(
+                passed=False,
+                crates_total=0,
+                crates_passed=0,
+                discovered_s0_count=0,
+                min_cli_speedup_x=None,
+                failed_crates=(),
+                hazard_violations=(),
+                reasons=(
+                    f"failed to load blood parity report from {report_path} ({type(exc).__name__}: {exc})",
+                ),
+            )
+    else:
+        raw = parity_report
+
+    if not isinstance(raw, Mapping):
+        return BloodParityEvaluation(
+            passed=False,
+            crates_total=0,
+            crates_passed=0,
+            discovered_s0_count=0,
+            min_cli_speedup_x=None,
+            failed_crates=(),
+            hazard_violations=(),
+            reasons=(
+                f"blood parity report must be a mapping or JSON file path, got {type(raw).__name__}",
+            ),
+        )
+
+    reasons: list[str] = []
+    failed_crates: list[str] = []
+    hazard_violations: list[str] = []
+    speedups: list[float] = []
+
+    if raw.get("all_passed") is not True:
+        reasons.append(
+            f"blood parity report all_passed is {raw.get('all_passed')!r}; expected True"
+        )
+
+    raw_discovered_count = raw.get("discovered_s0_count")
+    if isinstance(raw_discovered_count, int) and not isinstance(raw_discovered_count, bool):
+        discovered_s0_count = max(0, raw_discovered_count)
+    else:
+        raw_discovered = raw.get("discovered_s0_crates")
+        if isinstance(raw_discovered, Sequence) and not isinstance(raw_discovered, (str, bytes)):
+            discovered_s0_count = len(raw_discovered)
+        else:
+            discovered_s0_count = 0
+
+    raw_reports = raw.get("reports")
+    if raw_reports is None:
+        reports_seq: Sequence[Any] = ()
+    elif isinstance(raw_reports, Sequence) and not isinstance(raw_reports, (str, bytes)):
+        reports_seq = raw_reports
+    else:
+        reasons.append(
+            f"blood parity report 'reports' must be a sequence, got {type(raw_reports).__name__}"
+        )
+        reports_seq = ()
+
+    crates_total = len(reports_seq)
+    crates_passed = 0
+    for idx, entry in enumerate(reports_seq):
+        if not isinstance(entry, Mapping):
+            cid = f"report[{idx}]"
+            failed_crates.append(cid)
+            reasons.append(f"crate report {cid} must be a mapping, got {type(entry).__name__}")
+            continue
+
+        crate_id = str(entry.get("crate_id") or entry.get("crate") or f"report[{idx}]")
+        raw_cases_total = entry.get("cases_total", 0)
+        raw_cases_passed = entry.get("cases_passed", 0)
+        cases_total = (
+            raw_cases_total
+            if isinstance(raw_cases_total, int) and not isinstance(raw_cases_total, bool)
+            else 0
+        )
+        cases_passed = (
+            raw_cases_passed
+            if isinstance(raw_cases_passed, int) and not isinstance(raw_cases_passed, bool)
+            else 0
+        )
+        entry_passed = entry.get("all_passed") is True
+
+        if not entry_passed or cases_passed < cases_total:
+            failed_crates.append(crate_id)
+            reasons.append(
+                f"blood crate '{crate_id}' failed parity "
+                f"(all_passed={entry.get('all_passed')!r}, cases={cases_passed}/{cases_total})"
+            )
+        else:
+            crates_passed += 1
+
+        entry_hazards = entry.get("hazard_violations")
+        if isinstance(entry_hazards, Sequence) and not isinstance(entry_hazards, (str, bytes)):
+            for hazard in entry_hazards:
+                hazard_violations.append(f"{crate_id}: {hazard}")
+
+        sp = entry.get("cli_speedup_x")
+        if isinstance(sp, (int, float)) and not isinstance(sp, bool):
+            fsp = float(sp)
+            if math.isfinite(fsp):
+                speedups.append(fsp)
+
+    top_hazards = raw.get("hazard_violations")
+    if isinstance(top_hazards, Sequence) and not isinstance(top_hazards, (str, bytes)):
+        for hazard in top_hazards:
+            hazard_violations.append(str(hazard))
+
+    top_hazards_total = raw.get("hazard_violations_total")
+    if (
+        isinstance(top_hazards_total, (int, float))
+        and not isinstance(top_hazards_total, bool)
+        and top_hazards_total > 0
+    ):
+        reasons.append(
+            f"blood parity report recorded hazard_violations_total={top_hazards_total} (> 0)"
+        )
+
+    if hazard_violations:
+        reasons.append(
+            "blood parity hazard violations detected: "
+            + ", ".join(_dedupe_preserve_order(hazard_violations))
+        )
+
+    top_min_speedup = raw.get("min_cli_speedup_x")
+    min_speedup: float | None = None
+    if isinstance(top_min_speedup, (int, float)) and not isinstance(top_min_speedup, bool):
+        ftop = float(top_min_speedup)
+        if math.isfinite(ftop):
+            min_speedup = ftop
+    if speedups:
+        computed_min = min(speedups)
+        min_speedup = computed_min if min_speedup is None else min(min_speedup, computed_min)
+
+    if min_speedup is not None and min_speedup < threshold:
+        reasons.append(
+            f"blood parity min_cli_speedup_x regression: {min_speedup:.4f}x < required {threshold:.4f}x"
+        )
+
+    if require_discovered_s0 and discovered_s0_count <= 0:
+        reasons.append(
+            "require_discovered_s0=True but blood parity report has discovered_s0_count=0"
+        )
+
+    if crates_total == 0 and discovered_s0_count == 0:
+        reasons.append(
+            "no blood parity evidence: reports is empty and discovered_s0_count is 0"
+        )
+
+    deduped_failed = tuple(_dedupe_preserve_order(failed_crates))
+    deduped_hazards = tuple(_dedupe_preserve_order(hazard_violations))
+    deduped_reasons = tuple(_dedupe_preserve_order(reasons))
+    passed = (
+        raw.get("all_passed") is True
+        and not deduped_failed
+        and not deduped_hazards
+        and not deduped_reasons
+    )
+
+    return BloodParityEvaluation(
+        passed=passed,
+        crates_total=crates_total,
+        crates_passed=crates_passed,
+        discovered_s0_count=discovered_s0_count,
+        min_cli_speedup_x=min_speedup,
+        failed_crates=deduped_failed,
+        hazard_violations=deduped_hazards,
+        reasons=deduped_reasons,
+    )
+
+
 def evaluate_benchmark_regression(
     current: BenchmarkReceipt,
     baseline: BenchmarkReceipt | None = None,
@@ -409,6 +623,9 @@ def evaluate_benchmark_regression(
     tolerances: RegressionTolerances | None = None,
     repo_root: str | Path = ".",
     require_live: bool = False,
+    blood_parity: Mapping[str, Any] | str | Path | None = None,
+    min_blood_speedup_x: float = 1.0,
+    require_discovered_s0: bool = False,
 ) -> BenchmarkGateReport:
     """Evaluate a benchmark receipt (and optional baseline) fail-closed."""
     tol = tolerances if tolerances is not None else RegressionTolerances()
@@ -513,6 +730,28 @@ def evaluate_benchmark_regression(
                 f"(max increase ratio {tol.cost_usd_max_increase_ratio:.2%})."
             )
 
+    # 5. Optional Blood Control Crates parity gate
+    details: dict[str, Any] = {
+        "suite_id": current.suite_id,
+        "current": current.to_dict(),
+        "baseline": baseline.to_dict() if baseline is not None else None,
+        "tolerances": tol.to_dict(),
+        "tier_reason": tier_reason,
+    }
+    if blood_parity is not None:
+        blood_eval = evaluate_blood_parity_report(
+            blood_parity,
+            min_cli_speedup_x=min_blood_speedup_x,
+            require_discovered_s0=require_discovered_s0,
+        )
+        details["blood_parity"] = blood_eval.to_dict()
+        if blood_eval.min_cli_speedup_x is not None:
+            axis_deltas["blood_min_cli_speedup_x"] = blood_eval.min_cli_speedup_x
+        if not blood_eval.passed:
+            failed_axes.append("blood_control_crates_parity")
+            for reason in blood_eval.reasons:
+                remediation.append(f"Resolve Blood Control Crates parity failure: {reason}")
+
     passed = len(failed_axes) == 0
     verdict = "pass" if passed else "block"
     deduped_remediation = _dedupe_preserve_order(remediation)
@@ -538,13 +777,7 @@ def evaluate_benchmark_regression(
         airlock=airlock,
         remediation=deduped_remediation,
         summary=summary,
-        details={
-            "suite_id": current.suite_id,
-            "current": current.to_dict(),
-            "baseline": baseline.to_dict() if baseline is not None else None,
-            "tolerances": tol.to_dict(),
-            "tier_reason": tier_reason,
-        },
+        details=details,
     )
 
 
@@ -567,6 +800,9 @@ def run_continuous_e2e_benchmark_gate(
     tolerances: RegressionTolerances | None = None,
     repo_root: str | Path = ".",
     require_live: bool = False,
+    blood_parity: Mapping[str, Any] | str | Path | None = None,
+    min_blood_speedup_x: float = 1.0,
+    require_discovered_s0: bool = False,
 ) -> BenchmarkGateReport:
     """Coerce inputs and run the continuous E2E benchmark gate fail-closed."""
     resolved_root = str(Path(repo_root).resolve())
@@ -603,6 +839,9 @@ def run_continuous_e2e_benchmark_gate(
             tolerances=tolerances,
             repo_root=repo_root,
             require_live=require_live,
+            blood_parity=blood_parity,
+            min_blood_speedup_x=min_blood_speedup_x,
+            require_discovered_s0=require_discovered_s0,
         )
     except Exception as exc:  # noqa: BLE001
         return BenchmarkGateReport(
@@ -622,19 +861,76 @@ def run_continuous_e2e_benchmark_gate(
         )
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for the continuous E2E benchmark regression gate."""
+    parser = argparse.ArgumentParser(
+        description="Run the continuous E2E benchmark regression gate.",
+    )
+    parser.add_argument("--current", type=Path, required=True, help="Current BenchmarkReceipt JSON path.")
+    parser.add_argument("--baseline", type=Path, default=None, help="Optional baseline BenchmarkReceipt JSON path.")
+    parser.add_argument("--blood-parity", type=Path, default=None, help="Optional Blood parity report JSON path.")
+    parser.add_argument(
+        "--min-blood-speedup-x",
+        type=float,
+        default=1.0,
+        help="Minimum required cli_speedup_x across Blood control crates (default: 1.0).",
+    )
+    parser.add_argument(
+        "--require-discovered-s0",
+        action="store_true",
+        help="Fail closed if discovered_s0_count <= 0 in the Blood parity report.",
+    )
+    parser.add_argument(
+        "--require-live",
+        action="store_true",
+        help="Require verification_tier == 'live_verified'.",
+    )
+    parser.add_argument("--repo-root", type=Path, default=Path("."), help="Repository root for capture airlock checks.")
+    parser.add_argument("--json", action="store_true", help="Print the full gate report as JSON.")
+    parser.add_argument("--out", type=Path, default=None, help="Optional output path to write the JSON report.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    report = run_continuous_e2e_benchmark_gate(
+        args.current,
+        args.baseline,
+        repo_root=args.repo_root,
+        require_live=args.require_live,
+        blood_parity=args.blood_parity,
+        min_blood_speedup_x=args.min_blood_speedup_x,
+        require_discovered_s0=args.require_discovered_s0,
+    )
+    payload = json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n"
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(payload, encoding="utf-8")
+
+    if args.json:
+        print(payload, end="")
+    else:
+        print(report.summary)
+    return 0 if report.passed else 1
+
+
 __all__ = [
     "BANNED_HOLLOWING_SHORTCUTS",
     "SCHEMA_VERSION",
     "VALID_VERIFICATION_TIERS",
     "BenchmarkGateReport",
     "BenchmarkReceipt",
+    "BloodParityEvaluation",
     "CaptureAirlockResult",
     "CostReceipts",
     "RegressionTolerances",
     "evaluate_benchmark_regression",
+    "evaluate_blood_parity_report",
     "load_benchmark_receipt",
+    "main",
     "run_continuous_e2e_benchmark_gate",
     "save_benchmark_receipt",
     "validate_capture_airlock",
     "validate_verification_tier",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

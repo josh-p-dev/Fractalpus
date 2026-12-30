@@ -10,15 +10,15 @@ Pure Python 3.10+ stdlib + internal Fractalpus imports. ``python -I`` safe.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import time
-from typing import Any
 import uuid
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 from fractalpus.capability_discovery import record_capability_event
 from fractalpus.federation_consent import (
@@ -27,6 +27,8 @@ from fractalpus.federation_consent import (
     canonicalize_repo_ref,
     load_consent_record,
 )
+from fractalpus.federation_v2.cross_repo_compounding_hub import CrossRepoCompoundingHub
+from fractalpus.federation_v2.types import BucketAViolationError, IntegrityError
 from fractalpus.tablets_federated.schema import (
     CANONICAL_PROVENANCES,
     CAPSULE_KIND,
@@ -48,15 +50,21 @@ from fractalpus.tablets_federated.signing import (
 
 __all__ = [
     "DEFAULT_TABLETS_SUBDIR",
+    "SMARTSCRIPT_CAPSULE_EXPORT_CAPABILITY_ID",
+    "SMARTSCRIPT_CAPSULE_IMPORT_CAPABILITY_ID",
     "TABLET_EXPORT_CAPABILITY_ID",
     "TABLET_IMPORT_CAPABILITY_ID",
     "check_tablet_federation_consent",
     "export_signed_tablet",
+    "export_smartscript_capsule",
     "import_signed_tablets",
+    "import_smartscript_capsules_via_bridge",
 ]
 
 TABLET_EXPORT_CAPABILITY_ID = "tablets_federated.export"
 TABLET_IMPORT_CAPABILITY_ID = "tablets_federated.import"
+SMARTSCRIPT_CAPSULE_EXPORT_CAPABILITY_ID = "tablets_federated.smartscript_capsule_export"
+SMARTSCRIPT_CAPSULE_IMPORT_CAPABILITY_ID = "tablets_federated.smartscript_capsule_import"
 DEFAULT_TABLETS_SUBDIR = "domain_pack_tablets"
 
 _CAPSULE_ID_HEX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
@@ -520,3 +528,187 @@ def import_signed_tablets(
         provenance=canonical_prov,
         latency_ms=_elapsed_ms(t0),
     )
+
+
+def export_smartscript_capsule(
+    repo_root: str | Path,
+    capsule_input: Mapping[str, Any],
+    *,
+    hub_dir: str | Path | None = None,
+    federation_dir: str | Path | None = None,
+    global_consent_path: str | Path | None = None,
+    target_peer_repo: str | Path | None = None,
+    redact: bool = True,
+    signing_key: str | None = None,
+    forbidden_identifiers: tuple[str, ...] | list[str] = (),
+    require_enrolled: bool = True,
+    provenance: str = "live_execution",
+    record_ledger: bool = True,
+) -> dict[str, Any]:
+    """Gate consent and publish a SmartScript v2 capsule via CrossRepoCompoundingHub."""
+    canonical_prov = _validate_provenance(provenance)
+    t0 = time.perf_counter()
+
+    # Check consent BEFORE touching hub/federation_dir.
+    allowed, gate_reason, record = check_tablet_federation_consent(
+        repo_root,
+        global_consent_path=global_consent_path,
+        peer_repo=target_peer_repo,
+    )
+    if not allowed:
+        return {
+            "status": "BLOCKED",
+            "reason": gate_reason,
+            "consent_state": record.consent_state,
+            "violations": (),
+            "provenance": canonical_prov,
+            "latency_ms": _elapsed_ms(t0),
+        }
+
+    target_hub = Path(hub_dir) if hub_dir is not None else _resolve_federation_dir(federation_dir)
+    hub = CrossRepoCompoundingHub(hub_dir=target_hub)
+    try:
+        receipt = hub.publish_smartscript_capsule(
+            repo_root,
+            dict(capsule_input),
+            redact=redact,
+            signing_key=signing_key,
+            forbidden_identifiers=forbidden_identifiers,
+            require_enrolled=require_enrolled,
+        )
+    except BucketAViolationError as exc:
+        return {
+            "status": "REJECTED",
+            "reason": "airlock_violation",
+            "consent_state": record.consent_state,
+            "violations": tuple(sorted({v.code for v in exc.violations})),
+            "provenance": canonical_prov,
+            "latency_ms": _elapsed_ms(t0),
+        }
+    except IntegrityError as exc:
+        return {
+            "status": "REJECTED",
+            "reason": str(exc),
+            "consent_state": record.consent_state,
+            "violations": (str(exc),),
+            "provenance": canonical_prov,
+            "latency_ms": _elapsed_ms(t0),
+        }
+
+    if record_ledger:
+        _record_ledger_pair(
+            repo_root,
+            capability_id=SMARTSCRIPT_CAPSULE_EXPORT_CAPABILITY_ID,
+            provenance=canonical_prov,
+            detail={
+                "capsule_id": receipt.capsule_id,
+                "capsule_kind": receipt.capsule_kind,
+                "content_digest": receipt.content_digest,
+                "consent_state": record.consent_state,
+                "scope": record.scope,
+            },
+        )
+
+    return {
+        "status": "EXPORTED",
+        "reason": "ok",
+        "consent_state": record.consent_state,
+        "receipt": receipt.to_dict(),
+        "capsule_id": receipt.capsule_id,
+        "content_digest": receipt.content_digest,
+        "signature": receipt.signature,
+        "redaction_summary": dict(receipt.redaction_summary),
+        "violations": (),
+        "provenance": canonical_prov,
+        "latency_ms": _elapsed_ms(t0),
+    }
+
+
+def import_smartscript_capsules_via_bridge(
+    repo_root: str | Path,
+    *,
+    hub_dir: str | Path | None = None,
+    federation_dir: str | Path | None = None,
+    global_consent_path: str | Path | None = None,
+    source_peer_repo: str | Path | None = None,
+    kinds: tuple[str, ...] | list[str] | None = None,
+    signing_key: str | None = None,
+    forbidden_identifiers: tuple[str, ...] | list[str] = (),
+    require_enrolled: bool = True,
+    provenance: str = "live_execution",
+    record_ledger: bool = True,
+) -> dict[str, Any]:
+    """Gate consent and import SmartScript v2 capsules via CrossRepoCompoundingHub."""
+    canonical_prov = _validate_provenance(provenance)
+    t0 = time.perf_counter()
+
+    # Check consent BEFORE touching hub/federation_dir.
+    allowed, gate_reason, record = check_tablet_federation_consent(
+        repo_root,
+        global_consent_path=global_consent_path,
+        peer_repo=source_peer_repo,
+    )
+    if not allowed:
+        return {
+            "status": "BLOCKED",
+            "reason": gate_reason,
+            "consent_state": record.consent_state,
+            "imported": (),
+            "skipped_duplicate": (),
+            "rejected_tampered": (),
+            "rejected_violations": (),
+            "total_scanned": 0,
+            "provenance": canonical_prov,
+            "latency_ms": _elapsed_ms(t0),
+        }
+
+    target_hub = Path(hub_dir) if hub_dir is not None else _resolve_federation_dir(federation_dir)
+    try:
+        report = CrossRepoCompoundingHub(hub_dir=target_hub).import_smartscript_capsules(
+            repo_root,
+            kinds=kinds,
+            signing_key=signing_key,
+            forbidden_identifiers=forbidden_identifiers,
+            require_enrolled=require_enrolled,
+        )
+    except IntegrityError as exc:
+        return {
+            "status": "REJECTED",
+            "reason": str(exc),
+            "consent_state": record.consent_state,
+            "imported": (),
+            "skipped_duplicate": (),
+            "rejected_tampered": (),
+            "rejected_violations": (),
+            "total_scanned": 0,
+            "provenance": canonical_prov,
+            "latency_ms": _elapsed_ms(t0),
+        }
+
+    if record_ledger:
+        _record_ledger_pair(
+            repo_root,
+            capability_id=SMARTSCRIPT_CAPSULE_IMPORT_CAPABILITY_ID,
+            provenance=canonical_prov,
+            detail={
+                "imported_count": len(report.imported),
+                "rejected_tampered_count": len(report.rejected_tampered),
+                "rejected_violations_count": len(report.rejected_violations),
+                "consent_state": record.consent_state,
+                "scope": record.scope,
+            },
+        )
+
+    return {
+        "status": "IMPORTED",
+        "reason": "ok",
+        "consent_state": record.consent_state,
+        "imported": tuple(report.imported),
+        "skipped_duplicate": tuple(report.skipped_duplicate),
+        "rejected_tampered": tuple(report.rejected_tampered),
+        "rejected_violations": tuple(report.rejected_violations),
+        "total_scanned": report.total_scanned,
+        "report": report.to_dict(),
+        "provenance": canonical_prov,
+        "latency_ms": _elapsed_ms(t0),
+    }

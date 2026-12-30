@@ -12,10 +12,18 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fractalpus.ghost_hands.hdesk_barrier import (
+        ForegroundFocusGuard,
+        OrphanHwndHdeskReaper,
+        OrphanReapReport,
+    )
 
 
 class SeatPlane(str, Enum):
@@ -96,6 +104,29 @@ class SeatLease:
     isolated: bool
     acquired_at_ms: int
     owner_id: str
+    owner_pid: int | None = None
+    hwnd: int | None = None
+    hdesk_handle: int | None = None
+    desktop_name: str = ""
+    last_heartbeat_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class SeatReapReport:
+    """Aggregate report emitted when reaping leaked or abandoned hardware seats."""
+
+    reaped_seat_ids: tuple[str, ...]
+    retained_seat_ids: tuple[str, ...]
+    orphan_report: OrphanReapReport
+    completed_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reaped_seat_ids": list(self.reaped_seat_ids),
+            "retained_seat_ids": list(self.retained_seat_ids),
+            "orphan_report": self.orphan_report.to_dict(),
+            "completed_at": self.completed_at,
+        }
 
 
 @dataclass(frozen=True)
@@ -146,6 +177,7 @@ class HardwareSeatBroker:
         self._world_state: dict[str, WorldStateEntry] = {}
         self._revision = 0
         self._dispatch_log: list[dict[str, Any]] = []
+        self._reaper: OrphanHwndHdeskReaper | None = None
         self._state_path = Path(state_path) if state_path is not None else None
         if self._state_path is not None and self._state_path.exists():
             self._load_state_locked()
@@ -181,6 +213,10 @@ class HardwareSeatBroker:
         is_primary_desktop: bool = False,
         isolated: bool = True,
         seat_id: str | None = None,
+        owner_pid: int | None = None,
+        hwnd: int | None = None,
+        hdesk_handle: int | None = None,
+        desktop_name: str = "",
     ) -> SeatLease:
         """Allocate a disjoint hardware seat lease.
 
@@ -192,6 +228,10 @@ class HardwareSeatBroker:
             raise PermissionError(
                 "Refusing to hijack Desktop-1 / primary interactive desktop when isolated=True"
             )
+        if owner_pid is not None and (
+            isinstance(owner_pid, bool) or not isinstance(owner_pid, int) or owner_pid <= 0
+        ):
+            raise ValueError(f"owner_pid must be a positive integer, got {owner_pid!r}")
 
         with self._lock:
             resolved_seat_id = seat_id or f"{resolved_plane.value}-{uuid.uuid4().hex[:12]}"
@@ -214,18 +254,127 @@ class HardwareSeatBroker:
                     f"is already leased by {holder!r}"
                 )
 
+            acquired_at_ms = _now_ms()
             lease = SeatLease(
                 seat_id=resolved_seat_id,
                 plane=resolved_plane,
                 surface_id=surface_id or f"surface-{resolved_plane.value}-{chosen_display}",
                 display_id=chosen_display,
                 isolated=isolated,
-                acquired_at_ms=_now_ms(),
+                acquired_at_ms=acquired_at_ms,
                 owner_id=owner_id or resolved_seat_id,
+                owner_pid=owner_pid,
+                hwnd=hwnd,
+                hdesk_handle=hdesk_handle,
+                desktop_name=desktop_name,
+                last_heartbeat_ms=acquired_at_ms,
             )
             self._leases[resolved_seat_id] = lease
             self._active_displays[(resolved_plane, chosen_display)] = resolved_seat_id
             return lease
+
+    def heartbeat_seat(
+        self,
+        seat_id: str,
+        *,
+        timestamp_ms: int | None = None,
+    ) -> SeatLease:
+        """Refresh the heartbeat timestamp for an active seat lease."""
+        with self._lock:
+            lease = self._leases.get(seat_id)
+            if lease is None:
+                raise KeyError(f"Seat {seat_id!r} is not currently leased")
+            updated = replace(
+                lease,
+                last_heartbeat_ms=_now_ms() if timestamp_ms is None else int(timestamp_ms),
+            )
+            self._leases[seat_id] = updated
+            return updated
+
+    def reap_leaked_seats(
+        self,
+        *,
+        reaper: OrphanHwndHdeskReaper | None = None,
+        stale_ttl_ms: float | None = None,
+        now_ms: int | None = None,
+        pid_liveness_probe: Callable[[int], bool] | None = None,
+        focus_guard: ForegroundFocusGuard | None = None,
+        reason: str = "broker_leaked_seat_sweep",
+    ) -> SeatReapReport:
+        """Sweep leaked or abandoned seat leases, reap orphaned OS resources, and reclaim seats."""
+        from fractalpus.ghost_hands.hdesk_barrier import (
+            OrphanHwndHdeskReaper,
+            OrphanWindowRecord,
+        )
+
+        if reaper is not None:
+            active_reaper = reaper
+        elif pid_liveness_probe is not None or focus_guard is not None:
+            active_reaper = OrphanHwndHdeskReaper(
+                pid_liveness_probe=pid_liveness_probe,
+                focus_guard=focus_guard,
+            )
+        else:
+            if self._reaper is None:
+                self._reaper = OrphanHwndHdeskReaper()
+            active_reaper = self._reaper
+
+        probe = pid_liveness_probe or active_reaper._pid_liveness_probe
+        effective_now_ms = _now_ms() if now_ms is None else int(now_ms)
+
+        with self._lock:
+            active = list(self._leases.values())
+
+        leaked_leases: list[SeatLease] = []
+        retained_ids: list[str] = []
+        orphan_windows: list[OrphanWindowRecord] = []
+        stale_hdesks: list[tuple[int, str]] = []
+
+        for lease in active:
+            dead_pid = lease.owner_pid is not None and not probe(lease.owner_pid)
+            stale_heartbeat = (
+                stale_ttl_ms is not None
+                and lease.last_heartbeat_ms is not None
+                and (effective_now_ms - lease.last_heartbeat_ms) >= stale_ttl_ms
+            )
+            if dead_pid or stale_heartbeat:
+                leaked_leases.append(lease)
+                if lease.owner_pid is not None:
+                    orphan_windows.append(
+                        OrphanWindowRecord(
+                            pid=lease.owner_pid,
+                            hwnd=lease.hwnd or 0,
+                            hdesk_handle=lease.hdesk_handle,
+                            desktop_name=lease.desktop_name,
+                            seat_id=lease.seat_id,
+                        )
+                    )
+                elif lease.hdesk_handle is not None and lease.hdesk_handle > 0:
+                    stale_hdesks.append((lease.hdesk_handle, lease.desktop_name))
+            else:
+                retained_ids.append(lease.seat_id)
+
+        orphan_report = active_reaper.reap_sweep(
+            orphan_windows=orphan_windows,
+            stale_hdesks=stale_hdesks,
+            now_ms=effective_now_ms,
+            reason=reason,
+        )
+
+        reaped_ids: list[str] = []
+        for lease in leaked_leases:
+            if not active_reaper.is_protected_desktop(lease.desktop_name):
+                self.release_seat(lease.seat_id)
+                reaped_ids.append(lease.seat_id)
+            else:
+                retained_ids.append(lease.seat_id)
+
+        return SeatReapReport(
+            reaped_seat_ids=tuple(reaped_ids),
+            retained_seat_ids=tuple(retained_ids),
+            orphan_report=orphan_report,
+            completed_at=time.time(),
+        )
 
     def release_seat(self, seat_id: str) -> bool:
         """Release a previously leased seat, returning True if it was active."""

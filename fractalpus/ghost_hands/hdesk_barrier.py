@@ -13,35 +13,40 @@ Invariants:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
-from contextlib import contextmanager
 import ctypes
-from dataclasses import dataclass, field
 import os
 import signal
 import sys
 import threading
 import time
-from typing import Any, Iterator, Protocol
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any, Protocol
 
 from fractalpus.ghost_hands.errors import CulError
 
 __all__ = [
-    "BarrierTimeoutError",
-    "BarrierPoisonedError",
-    "FocusViolationError",
-    "BarrierPhase",
-    "BarrierReceipt",
-    "ChoreographyBarrier",
+    "PROTECTED_DESKTOP_NAMES",
     "BarrierCoordinator",
-    "ForegroundSnapshot",
+    "BarrierPhase",
+    "BarrierPoisonedError",
+    "BarrierReceipt",
+    "BarrierTimeoutError",
+    "ChoreographyBarrier",
+    "DeterministicTeardownRegistry",
     "FocusIntegrityReceipt",
-    "ForegroundFocusProbe",
-    "Win32ForegroundFocusProbe",
+    "FocusViolationError",
     "ForegroundFocusGuard",
+    "ForegroundFocusProbe",
+    "ForegroundSnapshot",
+    "OrphanHwndHdeskReaper",
+    "OrphanReapReport",
+    "OrphanWindowRecord",
+    "ReapActionReceipt",
     "TeardownEntryReceipt",
     "TeardownReport",
-    "DeterministicTeardownRegistry",
+    "Win32ForegroundFocusProbe",
 ]
 
 
@@ -60,7 +65,7 @@ def _emit_hdesk_barrier_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.ghost_hands.choreographer import _emit_cul_decision_effect
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     return _emit_cul_decision_effect(
         action=action,
@@ -535,7 +540,7 @@ class Win32ForegroundFocusProbe:
                 )
                 if ok:
                     desktop_name = name_buf.value
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
         return ForegroundSnapshot(
@@ -552,7 +557,7 @@ class Win32ForegroundFocusProbe:
             return False
         try:
             return bool(ctypes.windll.user32.SetForegroundWindow(int(hwnd)))
-        except Exception:
+        except Exception:  # noqa: BLE001
             return False
 
 
@@ -711,7 +716,7 @@ def _default_terminate_pid(pid: int) -> bool:
                 return bool(kernel32.TerminateProcess(handle, 1))
             finally:
                 kernel32.CloseHandle(handle)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return False
     try:
         os.kill(pid, signal.SIGTERM)
@@ -726,7 +731,7 @@ def _default_close_hdesk(handle: int) -> bool:
         return True
     try:
         return bool(ctypes.windll.user32.CloseDesktop(int(handle)))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -796,6 +801,7 @@ class DeterministicTeardownRegistry:
         self._lock = threading.Lock()
         self._stack: list[_RegisteredResource] = []
         self._last_report: TeardownReport | None = None
+        self._reaper: OrphanHwndHdeskReaper | None = None
 
     def register(
         self,
@@ -932,7 +938,7 @@ class DeterministicTeardownRegistry:
                         metadata=res.metadata,
                     )
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 errors += 1
                 entries.append(
                     TeardownEntryReceipt(
@@ -973,14 +979,513 @@ class DeterministicTeardownRegistry:
         )
         return report
 
+    def reap_orphans(
+        self,
+        *,
+        orphan_windows: Collection[OrphanWindowRecord] = (),
+        stale_hdesks: Collection[tuple[int, str]] = (),
+        focus_guard: ForegroundFocusGuard | None = None,
+        stale_ttl_ms: float | None = None,
+        reason: str = "teardown_orphan_reap",
+    ) -> OrphanReapReport:
+        """Sweep orphaned HWNDs and stale HDESK handles using a lazy reaper."""
+        with self._lock:
+            if self._reaper is None:
+                self._reaper = OrphanHwndHdeskReaper(
+                    pid_terminator=self._pid_terminator,
+                    hdesk_closer=self._hdesk_closer,
+                    focus_guard=focus_guard,
+                    stale_ttl_ms=stale_ttl_ms,
+                )
+            reaper = self._reaper
+        return reaper.reap_sweep(
+            orphan_windows=orphan_windows,
+            stale_hdesks=stale_hdesks,
+            reason=reason,
+        )
+
     @property
     def last_report(self) -> TeardownReport | None:
         with self._lock:
             return self._last_report
 
-    def __enter__(self) -> DeterministicTeardownRegistry:
+    def __enter__(self) -> DeterministicTeardownRegistry:  # noqa: PYI034
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, _tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        _tb: object,
+    ) -> None:
         reason = f"exception:{exc_type.__name__}" if exc_type is not None else "context_exit"
         self.teardown_all(reason=reason)
+
+
+# ---------------------------------------------------------------------------
+# 4. Orphan-HWND & Stale-HDESK Reaper
+# ---------------------------------------------------------------------------
+
+
+PROTECTED_DESKTOP_NAMES: frozenset[str] = frozenset(
+    {"default", "winlogon", "disconnect", "screen-saver"}
+)
+
+
+def _default_is_pid_alive(pid: int) -> bool:
+    """Return True if an exact positive numeric PID is currently alive."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise ValueError(f"PID must be a positive integer, got {pid!r}")
+    if sys.platform == "win32":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+            )
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok) and int(exit_code.value) == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+
+
+@dataclass(frozen=True)
+class OrphanWindowRecord:
+    """Record describing a candidate orphaned HWND and its owning PID/HDESK."""
+
+    hwnd: int
+    pid: int
+    desktop_name: str
+    window_title: str = ""
+    hdesk_handle: int | None = None
+    seat_id: str = ""
+    last_heartbeat_ms: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hwnd": self.hwnd,
+            "pid": self.pid,
+            "desktop_name": self.desktop_name,
+            "window_title": self.window_title,
+            "hdesk_handle": self.hdesk_handle,
+            "seat_id": self.seat_id,
+            "last_heartbeat_ms": self.last_heartbeat_ms,
+        }
+
+
+@dataclass(frozen=True)
+class ReapActionReceipt:
+    """Verifiable outcome receipt for a single orphan-reaper action."""
+
+    resource_id: str
+    kind: str
+    status: str
+    pid: int | None = None
+    hwnd: int | None = None
+    hdesk_handle: int | None = None
+    desktop_name: str = ""
+    reason: str = ""
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resource_id": self.resource_id,
+            "kind": self.kind,
+            "status": self.status,
+            "pid": self.pid,
+            "hwnd": self.hwnd,
+            "hdesk_handle": self.hdesk_handle,
+            "desktop_name": self.desktop_name,
+            "reason": self.reason,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class OrphanReapReport:
+    """Aggregate report emitted by :class:`OrphanHwndHdeskReaper.reap_sweep`."""
+
+    sweep_id: str
+    reason: str
+    reaped_pids: tuple[int, ...]
+    closed_hdesks: tuple[int, ...]
+    skipped_protected: int
+    skipped_alive: int
+    already_reaped: int
+    errors: int
+    focus_receipt: FocusIntegrityReceipt | None
+    actions: tuple[ReapActionReceipt, ...]
+    completed_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sweep_id": self.sweep_id,
+            "reason": self.reason,
+            "reaped_pids": list(self.reaped_pids),
+            "closed_hdesks": list(self.closed_hdesks),
+            "skipped_protected": self.skipped_protected,
+            "skipped_alive": self.skipped_alive,
+            "already_reaped": self.already_reaped,
+            "errors": self.errors,
+            "focus_receipt": (
+                self.focus_receipt.to_dict()
+                if self.focus_receipt is not None
+                else None
+            ),
+            "actions": [a.to_dict() for a in self.actions],
+            "completed_at": self.completed_at,
+        }
+
+
+class OrphanHwndHdeskReaper:
+    """Idempotent, focus-safe reaper for orphaned HWNDs and stale HDESK handles."""
+
+    def __init__(
+        self,
+        *,
+        pid_liveness_probe: Callable[[int], bool] | None = None,
+        pid_terminator: Callable[[int], bool] | None = None,
+        hdesk_closer: Callable[[int], bool] | None = None,
+        focus_guard: ForegroundFocusGuard | None = None,
+        protected_desktops: Collection[str] = PROTECTED_DESKTOP_NAMES,
+        stale_ttl_ms: float | None = None,
+    ) -> None:
+        self._pid_liveness_probe = pid_liveness_probe or _default_is_pid_alive
+        self._pid_terminator = pid_terminator or _default_terminate_pid
+        self._hdesk_closer = hdesk_closer or _default_close_hdesk
+        self._focus_guard = focus_guard
+        self._protected_desktops: frozenset[str] = frozenset(
+            d.strip().lower()
+            for d in protected_desktops
+            if isinstance(d, str) and d.strip()
+        )
+        self._stale_ttl_ms = stale_ttl_ms
+        self._lock = threading.Lock()
+        self._reaped_pids: set[int] = set()
+        self._closed_hdesks: set[int] = set()
+        self._sweep_seq = 0
+
+    def is_protected_desktop(
+        self,
+        desktop_name: str,
+        *,
+        active_desktop: str = "",
+    ) -> bool:
+        """Return True if *desktop_name* matches a protected or active desktop."""
+        norm = desktop_name.strip().lower() if isinstance(desktop_name, str) else ""
+        if not norm:
+            return False
+        if norm in self._protected_desktops:
+            return True
+        active_norm = (
+            active_desktop.strip().lower() if isinstance(active_desktop, str) else ""
+        )
+        return bool(active_norm) and norm == active_norm
+
+    def reap_sweep(
+        self,
+        *,
+        orphan_windows: Collection[OrphanWindowRecord] = (),
+        stale_hdesks: Collection[tuple[int, str]] = (),
+        now_ms: int | None = None,
+        reason: str = "orphan_sweep",
+    ) -> OrphanReapReport:
+        """Reap dead/expired orphan HWNDs and stale HDESK handles idempotently."""
+        with self._lock:
+            self._sweep_seq += 1
+            effective_now_ms = (
+                int(now_ms) if now_ms is not None else int(time.time() * 1000)
+            )
+            sweep_id = f"reap:{self._sweep_seq}:{effective_now_ms}"
+
+            active_desktop = ""
+            baseline_hwnd = 0
+            baseline_pid: int | None = None
+            if self._focus_guard is not None:
+                if self._focus_guard.baseline is None:
+                    self._focus_guard.capture_baseline()
+                base = self._focus_guard.baseline
+                if base is not None:
+                    active_desktop = base.desktop_name
+                    baseline_hwnd = base.hwnd
+                    baseline_pid = base.pid
+
+            actions: list[ReapActionReceipt] = []
+            reaped_pids: list[int] = []
+            closed_hdesks: list[int] = []
+            skipped_protected = 0
+            skipped_alive = 0
+            already_reaped = 0
+            errors = 0
+
+            for rec in orphan_windows:
+                if (
+                    isinstance(rec.pid, bool)
+                    or not isinstance(rec.pid, int)
+                    or rec.pid <= 0
+                ):
+                    raise ValueError(
+                        f"OrphanWindowRecord.pid must be a positive integer, got {rec.pid!r}"
+                    )
+
+                resource_id = f"orphan_hwnd:{rec.hwnd}:pid:{rec.pid}"
+                is_protected = (
+                    self.is_protected_desktop(
+                        rec.desktop_name, active_desktop=active_desktop
+                    )
+                    or (baseline_hwnd > 0 and rec.hwnd == baseline_hwnd)
+                    or (baseline_pid is not None and rec.pid == baseline_pid)
+                )
+                if is_protected:
+                    skipped_protected += 1
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=resource_id,
+                            kind="orphan_hwnd",
+                            status="SKIPPED_PROTECTED_DESKTOP",
+                            pid=rec.pid,
+                            hwnd=rec.hwnd,
+                            hdesk_handle=rec.hdesk_handle,
+                            desktop_name=rec.desktop_name,
+                            reason="protected_desktop_or_baseline",
+                        )
+                    )
+                    continue
+
+                if rec.pid in self._reaped_pids:
+                    already_reaped += 1
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=resource_id,
+                            kind="orphan_hwnd",
+                            status="ALREADY_REAPED",
+                            pid=rec.pid,
+                            hwnd=rec.hwnd,
+                            hdesk_handle=rec.hdesk_handle,
+                            desktop_name=rec.desktop_name,
+                            reason="pid_already_reaped",
+                        )
+                    )
+                    continue
+
+                is_dead = not self._pid_liveness_probe(rec.pid)
+                is_expired = (
+                    self._stale_ttl_ms is not None
+                    and rec.last_heartbeat_ms is not None
+                    and (effective_now_ms - rec.last_heartbeat_ms)
+                    >= self._stale_ttl_ms
+                )
+                if not is_dead and not is_expired:
+                    skipped_alive += 1
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=resource_id,
+                            kind="orphan_hwnd",
+                            status="SKIPPED_ALIVE",
+                            pid=rec.pid,
+                            hwnd=rec.hwnd,
+                            hdesk_handle=rec.hdesk_handle,
+                            desktop_name=rec.desktop_name,
+                            reason="process_alive_and_fresh",
+                        )
+                    )
+                    continue
+
+                reap_reason = "dead_pid" if is_dead else "stale_heartbeat_ttl"
+                try:
+                    self._pid_terminator(rec.pid)
+                    self._reaped_pids.add(rec.pid)
+                    reaped_pids.append(rec.pid)
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=resource_id,
+                            kind="orphan_hwnd",
+                            status="REAPED",
+                            pid=rec.pid,
+                            hwnd=rec.hwnd,
+                            hdesk_handle=rec.hdesk_handle,
+                            desktop_name=rec.desktop_name,
+                            reason=reap_reason,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=resource_id,
+                            kind="orphan_hwnd",
+                            status="ERROR",
+                            pid=rec.pid,
+                            hwnd=rec.hwnd,
+                            hdesk_handle=rec.hdesk_handle,
+                            desktop_name=rec.desktop_name,
+                            reason=reap_reason,
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                    )
+
+                if (
+                    rec.hdesk_handle is not None
+                    and not isinstance(rec.hdesk_handle, bool)
+                    and isinstance(rec.hdesk_handle, int)
+                    and rec.hdesk_handle > 0
+                    and rec.hdesk_handle not in self._closed_hdesks
+                ):
+                    hdesk_res_id = f"stale_hdesk:{rec.desktop_name or rec.hdesk_handle}"
+                    try:
+                        self._hdesk_closer(rec.hdesk_handle)
+                        self._closed_hdesks.add(rec.hdesk_handle)
+                        closed_hdesks.append(rec.hdesk_handle)
+                        actions.append(
+                            ReapActionReceipt(
+                                resource_id=hdesk_res_id,
+                                kind="stale_hdesk",
+                                status="REAPED",
+                                pid=rec.pid,
+                                hwnd=rec.hwnd,
+                                hdesk_handle=rec.hdesk_handle,
+                                desktop_name=rec.desktop_name,
+                                reason="orphan_window_hdesk",
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        errors += 1
+                        actions.append(
+                            ReapActionReceipt(
+                                resource_id=hdesk_res_id,
+                                kind="stale_hdesk",
+                                status="ERROR",
+                                pid=rec.pid,
+                                hwnd=rec.hwnd,
+                                hdesk_handle=rec.hdesk_handle,
+                                desktop_name=rec.desktop_name,
+                                reason="orphan_window_hdesk",
+                                error=f"{type(exc).__name__}: {exc}",
+                            )
+                        )
+
+            for handle, desktop_name in stale_hdesks:
+                if isinstance(handle, bool) or not isinstance(handle, int) or handle <= 0:
+                    raise ValueError(
+                        f"Stale HDESK handle must be a positive integer, got {handle!r}"
+                    )
+                hdesk_res_id = f"stale_hdesk:{desktop_name or handle}"
+                if self.is_protected_desktop(
+                    desktop_name, active_desktop=active_desktop
+                ):
+                    skipped_protected += 1
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=hdesk_res_id,
+                            kind="stale_hdesk",
+                            status="SKIPPED_PROTECTED_DESKTOP",
+                            hdesk_handle=handle,
+                            desktop_name=desktop_name,
+                            reason="protected_desktop",
+                        )
+                    )
+                    continue
+
+                if handle in self._closed_hdesks:
+                    already_reaped += 1
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=hdesk_res_id,
+                            kind="stale_hdesk",
+                            status="ALREADY_REAPED",
+                            hdesk_handle=handle,
+                            desktop_name=desktop_name,
+                            reason="hdesk_already_closed",
+                        )
+                    )
+                    continue
+
+                try:
+                    self._hdesk_closer(handle)
+                    self._closed_hdesks.add(handle)
+                    closed_hdesks.append(handle)
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=hdesk_res_id,
+                            kind="stale_hdesk",
+                            status="REAPED",
+                            hdesk_handle=handle,
+                            desktop_name=desktop_name,
+                            reason="stale_hdesk_sweep",
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    actions.append(
+                        ReapActionReceipt(
+                            resource_id=hdesk_res_id,
+                            kind="stale_hdesk",
+                            status="ERROR",
+                            hdesk_handle=handle,
+                            desktop_name=desktop_name,
+                            reason="stale_hdesk_sweep",
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                    )
+
+            focus_receipt: FocusIntegrityReceipt | None = None
+            if self._focus_guard is not None:
+                focus_receipt = self._focus_guard.verify(
+                    lane_id="orphan_reaper",
+                    surface_kind="hdesk_reaper",
+                )
+
+            completed_at = time.time()
+            report = OrphanReapReport(
+                sweep_id=sweep_id,
+                reason=reason,
+                reaped_pids=tuple(reaped_pids),
+                closed_hdesks=tuple(closed_hdesks),
+                skipped_protected=skipped_protected,
+                skipped_alive=skipped_alive,
+                already_reaped=already_reaped,
+                errors=errors,
+                focus_receipt=focus_receipt,
+                actions=tuple(actions),
+                completed_at=completed_at,
+            )
+
+        _emit_hdesk_barrier_decision_effect(
+            action="orphan_reap_sweep",
+            consumer_id="fractalpus.ghost_hands.ghost_hands.orphan_reaper_consumer",
+            activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+            before=f"candidates:windows={len(orphan_windows)}:hdesks={len(stale_hdesks)}",
+            after=(
+                f"reaped_pids:{len(reaped_pids)}:closed_hdesks:{len(closed_hdesks)}"
+                f":skipped_protected:{skipped_protected}:skipped_alive:{skipped_alive}"
+                f":already_reaped:{already_reaped}:errors:{errors}"
+            ),
+            receipt_id=sweep_id,
+            effective=bool(errors == 0),
+            crashed=bool(errors > 0),
+            detail={
+                "sweep_id": sweep_id,
+                "reason": reason,
+                "reaped_pids": list(reaped_pids),
+                "closed_hdesks": list(closed_hdesks),
+                "skipped_protected": skipped_protected,
+                "skipped_alive": skipped_alive,
+                "already_reaped": already_reaped,
+                "errors": errors,
+            },
+        )
+        return report

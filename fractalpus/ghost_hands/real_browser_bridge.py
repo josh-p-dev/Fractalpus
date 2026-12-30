@@ -6,9 +6,11 @@ Supports ``attach_user`` (loopback attach preserving user tabs) and
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -16,8 +18,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterable, Sequence
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -1207,29 +1211,560 @@ def ensure_dual_mode_cdp_bridge(
     }
 
 
+# ---------------------------------------------------------------------------
+# Canon Law 1, Local Capture Rail, Fail-Closed SHA-256 & Multi-Profile Broker
+# ---------------------------------------------------------------------------
+
+class CanonLawViolationError(BridgeError):
+    """Raised when a mutation attempts to bypass OS hardware-level input."""
+
+
+BANNED_MUTATION_MECHANISMS: frozenset[str] = frozenset(
+    {
+        "runtime.evaluate",
+        "cdp_runtime_evaluate",
+        "js_injection",
+        "urllib",
+        "curl",
+        "requests",
+        "http_download",
+        "api_download",
+        "wm_settext",
+        "osc_bypass",
+        "rpc_bypass",
+        "cdp_bypass",
+    }
+)
+
+HARDWARE_MUTATION_ACTIONS: frozenset[str] = frozenset(
+    {
+        "mouse_move",
+        "mouse_click",
+        "mouse_double_click",
+        "mouse_drag",
+        "mouse_scroll",
+        "key_press",
+        "key_combo",
+        "keyboard_type",
+        "hardware_click",
+        "hardware_type",
+        "hardware_scroll",
+        "hardware_drag",
+        "hardware_shortcut",
+    }
+)
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_BANNED_SUBSTRINGS: tuple[str, ...] = (
+    "runtime.evaluate",
+    "cdp_runtime_evaluate",
+    "js_injection",
+    "urllib",
+    "curl",
+    "requests",
+    "http_download",
+    "api_download",
+    "wm_settext",
+    "osc_bypass",
+    "rpc_bypass",
+    "cdp_bypass",
+)
+
+
+def _find_banned_token(value: str) -> str | None:
+    lowered = value.strip().lower()
+    if not lowered:
+        return None
+    if lowered in BANNED_MUTATION_MECHANISMS:
+        return lowered
+    for token in _BANNED_SUBSTRINGS:
+        if token in lowered:
+            return token
+    return None
+
+
+def _scan_context_for_banned_tokens(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    if isinstance(obj, str):
+        return _find_banned_token(obj)
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if hit := _find_banned_token(str(k)):
+                return hit
+            if hit := _scan_context_for_banned_tokens(v):
+                return hit
+        return None
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            if hit := _scan_context_for_banned_tokens(item):
+                return hit
+        return None
+    return _find_banned_token(str(obj))
+
+
+def enforce_canon_law_1_mutation(
+    mechanism: str,
+    *,
+    action: str = "",
+    context: Mapping[str, Any] | None = None,
+) -> str:
+    """Enforce Canon Law 1 (Hybrid Read / Hardware Write) on mutation dispatches.
+
+    Rejects any banned hollowing mechanism (e.g. ``Runtime.evaluate``,
+    ``urllib``, ``curl``, ``requests``, ``WM_SETTEXT``, bypass RPCs) and
+    requires the resolved action/mechanism to be in ``HARDWARE_MUTATION_ACTIONS``.
+    """
+    norm_mech = (mechanism or "").strip().lower()
+    norm_action = (action or "").strip().lower()
+
+    for label, candidate in (("mechanism", norm_mech), ("action", norm_action)):
+        if hit := _find_banned_token(candidate):
+            raise CanonLawViolationError(
+                f"Canon Law 1 violation: banned mutation {label} token {hit!r}",
+                details={"field": label, "token": hit, "mechanism": mechanism, "action": action},
+            )
+
+    if context is not None and (hit := _scan_context_for_banned_tokens(context)):
+        raise CanonLawViolationError(
+            f"Canon Law 1 violation: banned mutation token {hit!r} found in context",
+            details={"field": "context", "token": hit, "mechanism": mechanism, "action": action},
+        )
+
+    resolved = norm_action or norm_mech
+    if not resolved or resolved not in HARDWARE_MUTATION_ACTIONS:
+        raise CanonLawViolationError(
+            f"Canon Law 1 violation: mutation {resolved!r} is not an allowed OS hardware input action",
+            details={
+                "mechanism": mechanism,
+                "action": action,
+                "allowed_actions": sorted(HARDWARE_MUTATION_ACTIONS),
+            },
+        )
+    return resolved
+
+
+def validate_local_capture_path(
+    path: Path | str,
+    *,
+    ops_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> Path:
+    """Validate that ``path`` resolves strictly inside ``<ops_dir>/captures`` and is not git-tracked."""
+    from fractalpus.ghost_hands.browser_executor import resolve_ops_dir
+
+    resolved_ops = Path(ops_dir).resolve() if ops_dir is not None else resolve_ops_dir().resolve()
+    capture_root = (resolved_ops / "captures").resolve()
+    target = Path(path).resolve()
+
+    if target == capture_root or not target.is_relative_to(capture_root):
+        raise PermissionDeniedError(
+            f"Capture path {str(target)!r} must be strictly inside git-ignored capture rail {str(capture_root)!r}",
+            details={"path": str(target), "capture_root": str(capture_root)},
+        )
+
+    effective_repo_root: Path | None = Path(repo_root).resolve() if repo_root is not None else None
+    if effective_repo_root is None:
+        candidate = resolved_ops.parent
+        if (candidate / ".git").exists():
+            effective_repo_root = candidate
+
+    if effective_repo_root is not None:
+        try:
+            rel_path = target.relative_to(effective_repo_root)
+        except ValueError:
+            rel_path = None
+        if rel_path is not None:
+            proc = subprocess.run(
+                ["git", "ls-files", "--error-unmatch", "--", str(rel_path)],
+                cwd=str(effective_repo_root),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if proc.returncode == 0:
+                raise PermissionDeniedError(
+                    f"Capture path {str(target)!r} is tracked by git; real captures must remain private/local",
+                    details={"path": str(target), "repo_root": str(effective_repo_root)},
+                )
+
+    return target
+
+
+def verify_download_sha256(
+    file_path: Path | str,
+    expected_sha256: str | None,
+) -> dict[str, Any]:
+    """Fail-closed SHA-256 verification for acquired assets (scar-108ed97259cb)."""
+    target = Path(file_path)
+    expected_norm = expected_sha256.strip().lower() if isinstance(expected_sha256, str) else ""
+
+    if not expected_norm:
+        return {
+            "ok": False,
+            "verified": False,
+            "expected_sha256": expected_norm,
+            "actual_sha256": "",
+            "file_path": str(target),
+            "error": "expected_sha256 is required and cannot be empty",
+        }
+
+    if not _SHA256_HEX_RE.match(expected_norm):
+        return {
+            "ok": False,
+            "verified": False,
+            "expected_sha256": expected_norm,
+            "actual_sha256": "",
+            "file_path": str(target),
+            "error": f"expected_sha256 must be a 64-character hex string, got {expected_norm!r}",
+        }
+
+    if not target.exists() or not target.is_file():
+        return {
+            "ok": False,
+            "verified": False,
+            "expected_sha256": expected_norm,
+            "actual_sha256": "",
+            "file_path": str(target),
+            "error": f"File does not exist or is not a regular file: {str(target)!r}",
+        }
+
+    hasher = hashlib.sha256()
+    try:
+        with target.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                hasher.update(chunk)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "verified": False,
+            "expected_sha256": expected_norm,
+            "actual_sha256": "",
+            "file_path": str(target),
+            "error": f"Failed reading file for SHA-256 verification: {exc}",
+        }
+
+    actual = hasher.hexdigest().lower()
+    if actual != expected_norm:
+        return {
+            "ok": False,
+            "verified": False,
+            "expected_sha256": expected_norm,
+            "actual_sha256": actual,
+            "file_path": str(target),
+            "error": f"SHA-256 mismatch: expected {expected_norm}, got {actual}",
+        }
+
+    return {
+        "ok": True,
+        "verified": True,
+        "expected_sha256": expected_norm,
+        "actual_sha256": actual,
+        "file_path": str(target),
+        "error": None,
+    }
+
+
+def assert_download_sha256(
+    file_path: Path | str,
+    expected_sha256: str | None,
+) -> dict[str, Any]:
+    """Verify SHA-256 digest and raise ``BridgeError`` on any failure."""
+    res = verify_download_sha256(file_path, expected_sha256)
+    if not res["ok"]:
+        raise BridgeError(
+            f"SHA-256 verification failed for {res['file_path']}: {res['error']}",
+            details=res,
+        )
+    return res
+
+
+@dataclass
+class PrivateProfileLease:
+    """Disjoint lease for an isolated private Chrome profile and tab group."""
+
+    lease_id: str
+    profile_id: str
+    profile_dir: str
+    tab_group_id: str
+    tab_group_name: str
+    tab_group_color: str
+    capture_dir: str
+    owner_id: str
+    acquired_utc: str
+    released: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class MultiProfileTabGroupBroker:
+    """Thread-safe broker for disjoint private Chrome profiles and tab groups.
+
+    Uses live OS RAM/CPU headroom from ``probe_live_host_headroom()`` with zero
+    invented hard caps.
+    """
+
+    def __init__(
+        self,
+        *,
+        ops_dir: Path | str | None = None,
+        profiles_root: Path | str | None = None,
+        per_profile_ram_mb: float = 256.0,
+        repo_root: Path | str | None = None,
+    ) -> None:
+        from fractalpus.ghost_hands.browser_executor import resolve_ops_dir
+
+        self._ops_dir = Path(ops_dir).resolve() if ops_dir is not None else resolve_ops_dir().resolve()
+        self._profiles_root = (
+            Path(profiles_root).resolve() if profiles_root is not None else (self._ops_dir / "captures").resolve()
+        )
+        self._per_profile_ram_mb = max(1.0, float(per_profile_ram_mb))
+        self._repo_root = Path(repo_root).resolve() if repo_root is not None else None
+        self._lock = threading.Lock()
+        self._leases: dict[str, PrivateProfileLease] = {}
+        self._active_profiles: set[str] = set()
+        self._active_tab_groups: set[str] = set()
+
+    def compute_headroom_capacity(self, requested_profiles: int) -> int:
+        """Compute safe parallel profile count from live OS RAM/CPU headroom."""
+        if requested_profiles <= 0:
+            return 0
+        from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
+
+        headroom = probe_live_host_headroom()
+        if isinstance(headroom, Mapping):
+            ram_bytes = headroom.get("ram_available_bytes")
+            avail_ram_mb = (
+                float(ram_bytes) / (1024.0 * 1024.0)
+                if ram_bytes is not None
+                else float(
+                    headroom.get("available_ram_mb")
+                    or headroom.get("free_ram_mb")
+                    or 0.0
+                )
+            )
+            cpu_count = int(headroom.get("cpu_count") or os.cpu_count() or 1)
+        else:
+            ram_bytes = getattr(headroom, "ram_available_bytes", None)
+            avail_ram_mb = (
+                float(ram_bytes) / (1024.0 * 1024.0)
+                if ram_bytes is not None
+                else float(getattr(headroom, "ram_available_mb", 0.0) or 0.0)
+            )
+            cpu_count = int(getattr(headroom, "cpu_count", None) or os.cpu_count() or 1)
+        if avail_ram_mb > 0:
+            budget = max(1, int(avail_ram_mb // self._per_profile_ram_mb))
+        else:
+            budget = max(1, cpu_count)
+        return max(1, min(int(requested_profiles), budget))
+
+    def acquire_lease(
+        self,
+        profile_id: str,
+        *,
+        owner_id: str = "",
+        tab_group_id: str | None = None,
+        tab_group_name: str | None = None,
+        tab_group_color: str = DEFAULT_SWARM_TAB_GROUP_COLOR,
+    ) -> PrivateProfileLease:
+        """Acquire a disjoint private Chrome profile and tab-group lease."""
+        clean_profile_id = str(profile_id or "").strip()
+        if not clean_profile_id:
+            raise BridgeError("profile_id must be a non-empty string")
+        resolved_tab_group_id = str(tab_group_id or f"tg-{clean_profile_id}").strip()
+        resolved_tab_group_name = str(tab_group_name or f"{DEFAULT_SWARM_TAB_GROUP_NAME} ({clean_profile_id})").strip()
+        lease_id = f"lease-{uuid.uuid4().hex[:12]}"
+
+        with self._lock:
+            if clean_profile_id in self._active_profiles:
+                raise BridgeError(
+                    f"Profile {clean_profile_id!r} is already actively leased",
+                    details={"profile_id": clean_profile_id},
+                )
+            if resolved_tab_group_id in self._active_tab_groups:
+                raise BridgeError(
+                    f"Tab group {resolved_tab_group_id!r} is already actively leased",
+                    details={"tab_group_id": resolved_tab_group_id},
+                )
+
+            capture_dir = validate_local_capture_path(
+                self._ops_dir / "captures" / lease_id,
+                ops_dir=self._ops_dir,
+                repo_root=self._repo_root,
+            )
+            profile_dir = validate_local_capture_path(
+                self._profiles_root / lease_id / "profile"
+                if self._profiles_root == (self._ops_dir / "captures").resolve()
+                else self._ops_dir / "captures" / lease_id / "profile",
+                ops_dir=self._ops_dir,
+                repo_root=self._repo_root,
+            )
+            capture_dir.mkdir(parents=True, exist_ok=True)
+            profile_dir.mkdir(parents=True, exist_ok=True)
+
+            lease = PrivateProfileLease(
+                lease_id=lease_id,
+                profile_id=clean_profile_id,
+                profile_dir=str(profile_dir),
+                tab_group_id=resolved_tab_group_id,
+                tab_group_name=resolved_tab_group_name,
+                tab_group_color=str(tab_group_color or DEFAULT_SWARM_TAB_GROUP_COLOR),
+                capture_dir=str(capture_dir),
+                owner_id=str(owner_id or ""),
+                acquired_utc=datetime.now(timezone.utc).isoformat(),
+                released=False,
+            )
+            self._leases[lease_id] = lease
+            self._active_profiles.add(clean_profile_id)
+            self._active_tab_groups.add(resolved_tab_group_id)
+            return lease
+
+    def acquire_batch(
+        self,
+        count: int,
+        *,
+        owner_prefix: str = "worker",
+    ) -> list[PrivateProfileLease]:
+        """Acquire ``compute_headroom_capacity(count)`` disjoint profile leases."""
+        capacity = self.compute_headroom_capacity(count)
+        acquired: list[PrivateProfileLease] = []
+        batch_tag = uuid.uuid4().hex[:8]
+        for idx in range(capacity):
+            profile_id = f"{owner_prefix}-{batch_tag}-{idx}"
+            lease = self.acquire_lease(
+                profile_id,
+                owner_id=f"{owner_prefix}-{idx}",
+                tab_group_id=f"tg-{owner_prefix}-{batch_tag}-{idx}",
+            )
+            acquired.append(lease)
+        return acquired
+
+    def release_lease(self, lease_id: str) -> bool:
+        """Release an active lease by ID; returns True if it was active."""
+        with self._lock:
+            lease = self._leases.get(lease_id)
+            if lease is None or lease.released:
+                return False
+            lease.released = True
+            self._active_profiles.discard(lease.profile_id)
+            self._active_tab_groups.discard(lease.tab_group_id)
+            return True
+
+    def release_all(self) -> int:
+        """Release all active leases; returns the count released."""
+        with self._lock:
+            count = 0
+            for lease in self._leases.values():
+                if not lease.released:
+                    lease.released = True
+                    self._active_profiles.discard(lease.profile_id)
+                    self._active_tab_groups.discard(lease.tab_group_id)
+                    count += 1
+            return count
+
+    def active_leases(self) -> list[PrivateProfileLease]:
+        """Return a snapshot list of all currently active leases."""
+        with self._lock:
+            return [lease for lease in self._leases.values() if not lease.released]
+
+    def _require_active_lease(self, lease_id: str) -> PrivateProfileLease:
+        with self._lock:
+            lease = self._leases.get(lease_id)
+            if lease is None or lease.released:
+                raise BridgeError(
+                    f"Lease {lease_id!r} is not active",
+                    details={"lease_id": lease_id},
+                )
+            return lease
+
+    def dispatch_hardware_mutation(
+        self,
+        lease_id: str,
+        *,
+        action: str,
+        mechanism: str = "",
+        params: Mapping[str, Any] | None = None,
+        hardware_dispatcher: Any = None,
+    ) -> dict[str, Any]:
+        """Dispatch a Canon-Law-1-verified OS hardware input mutation for an active lease."""
+        self._require_active_lease(lease_id)
+        resolved_action = enforce_canon_law_1_mutation(
+            mechanism or action,
+            action=action,
+            context=params,
+        )
+        safe_params = dict(params) if params is not None else {}
+        if hardware_dispatcher is not None:
+            result = hardware_dispatcher(resolved_action, safe_params)
+            return {
+                "dispatched": True,
+                "canon_law_1_verified": True,
+                "lease_id": lease_id,
+                "action": resolved_action,
+                "params": safe_params,
+                "result": result,
+            }
+        return {
+            "dispatched": True,
+            "canon_law_1_verified": True,
+            "lease_id": lease_id,
+            "action": resolved_action,
+            "params": safe_params,
+        }
+
+    def verify_acquired_asset(
+        self,
+        lease_id: str,
+        file_path: Path | str,
+        expected_sha256: str | None,
+        *,
+        require_in_capture_rail: bool = False,
+    ) -> dict[str, Any]:
+        """Verify an acquired asset's SHA-256 digest (and optionally capture-rail containment)."""
+        self._require_active_lease(lease_id)
+        target = Path(file_path)
+        if require_in_capture_rail:
+            target = validate_local_capture_path(
+                target,
+                ops_dir=self._ops_dir,
+                repo_root=self._repo_root,
+            )
+        return verify_download_sha256(target, expected_sha256)
+
+
 __all__ = [
+    "BANNED_MUTATION_MECHANISMS",
     "BridgeAttachResult",
     "CHROMIUM_ANTI_THROTTLING_FLAGS",
+    "CanonLawViolationError",
     "DEFAULT_CDP_PORTS",
     "DEFAULT_DISK_CACHE_SIZE_BYTES",
     "DEFAULT_SWARM_TAB_GROUP_COLOR",
     "DEFAULT_SWARM_TAB_GROUP_NAME",
     "DiscoveredCDPEndpoint",
+    "HARDWARE_MUTATION_ACTIONS",
+    "MultiProfileTabGroupBroker",
     "PROFILE_LOCK_FILENAME",
     "PersistentCDPPool",
     "PersistentSwarmBrowser",
+    "PrivateProfileLease",
     "ProfileDirectoryLock",
     "SwarmTabHandle",
     "UserBrowserSession",
     "WindowsJobObject",
     "acquire_real_browser",
+    "assert_download_sha256",
     "attach_user_browser",
     "default_swarm_profile_dir",
     "discover_local_cdp_endpoints",
+    "enforce_canon_law_1_mutation",
     "ensure_dual_mode_cdp_bridge",
     "generate_user_cdp_launch_hint",
     "get_candidate_user_data_dirs",
     "get_persistent_cdp_pool",
     "redact_cdp_tokens",
     "redact_cdp_value",
+    "validate_local_capture_path",
+    "verify_download_sha256",
 ]

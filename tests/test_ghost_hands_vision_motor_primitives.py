@@ -229,3 +229,70 @@ def test_primitives_package_exports_existing_and_new_symbols() -> None:
     for name in expected:
         assert hasattr(primitives, name), f"Missing export: {name}"
         assert name in primitives.__all__, f"Missing from __all__: {name}"
+
+
+def test_live_cli_entrypoint_invokes_gh_primitives_end_to_end(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import discover_commands
+    from scripts import fractalpus_cli
+
+    discovered = discover_commands()
+    assert "gh-primitives" in discovered
+    assert discovered["gh-primitives"].group == "ghost-hands"
+
+    pre_path = tmp_path / "pre.bin"
+    post_path = tmp_path / "post.bin"
+    pre_path.write_bytes(PRE_FRAME)
+    post_path.write_bytes(POST_FRAME)
+
+    rc_ok = fractalpus_cli.main(
+        [
+            "gh-primitives",
+            "--primitive",
+            "chord",
+            "--chord",
+            "save",
+            "--os",
+            "windows",
+            "--backend",
+            "sendinput",
+            "--pre-frame",
+            str(pre_path),
+            "--post-frame",
+            str(post_path),
+            "--json",
+        ]
+    )
+    payload_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0
+    assert payload_ok["ok"] is True
+    assert payload_ok["exit_code"] == 0
+    assert payload_ok["vision_model"] == MODEL_SLUG_JEV_1_16_0
+    assert payload_ok["purity_verdict"]["ok"] is True
+    assert payload_ok["frame_delta"]["changed"] is True
+
+    rc_fail = fractalpus_cli.main(
+        [
+            "gh-primitives",
+            "--primitive",
+            "chord",
+            "--chord",
+            "save",
+            "--os",
+            "windows",
+            "--backend",
+            "mock",
+            "--pre-frame",
+            str(pre_path),
+            "--post-frame",
+            str(post_path),
+            "--json",
+        ]
+    )
+    payload_fail = json.loads(capsys.readouterr().out)
+    assert rc_fail == INPUT_PURITY_EXIT_CODE
+    assert payload_fail["ok"] is False
+    assert payload_fail["exit_code"] == INPUT_PURITY_EXIT_CODE
+    assert payload_fail["purity_verdict"]["ok"] is False

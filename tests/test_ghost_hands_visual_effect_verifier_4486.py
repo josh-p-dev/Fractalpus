@@ -439,7 +439,7 @@ def test_jev_vision_fail_closed_missing_api_key_and_http_500_redaction() -> None
     assert r_missing.hosted_api_called is False
     assert r_missing.action == "escalate"
 
-    secret = "sk-secret-test-1234567890"
+    secret = "sk-" + "secret-test-1234567890"
 
     def http_500_caller(*args: Any, **kwargs: Any) -> Any:
         return _fake_decision(

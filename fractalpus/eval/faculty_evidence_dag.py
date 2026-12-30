@@ -7,17 +7,33 @@ upstream retraction, and deterministic provenance export.
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
 import hashlib
 import json
-from typing import Any, Mapping
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
 
-VALID_NODE_TYPES = frozenset({"evidence", "cluster", "faculty", "upgrade_receipt"})
+VALID_NODE_TYPES = frozenset(
+    {
+        "evidence",
+        "cluster",
+        "faculty",
+        "upgrade_receipt",
+        "candidate_artifact",
+        "blind_witness_verdict",
+        "perturbation_receipt",
+        "eval_verdict",
+    }
+)
 
 
 class CycleError(ValueError):
     """Raised when inserting an edge or validating a DAG would form a cycle."""
+
+
+class IntegrityError(ValueError):
+    """Raised when DAG integrity verification fails."""
 
 
 def canonical_digest(payload: Any) -> str:
@@ -247,3 +263,126 @@ class FacultyEvidenceDAG:
             **core,
             "dag_root_digest": dag_root_digest,
         }
+
+    def query_lineage(self, node_id: str) -> dict[str, Any]:
+        """Return deterministic lineage metadata for a single node."""
+        if node_id not in self._nodes:
+            raise KeyError(f"Unknown node_id: {node_id!r}")
+
+        node = self._nodes[node_id]
+
+        ancestors: set[str] = set()
+        up_queue: deque[str] = deque(self._parents.get(node_id, ()))
+        while up_queue:
+            current = up_queue.popleft()
+            if current in ancestors:
+                continue
+            ancestors.add(current)
+            for parent in self._parents.get(current, ()):
+                if parent not in ancestors:
+                    up_queue.append(parent)
+
+        descendants: set[str] = set()
+        down_queue: deque[str] = deque(self._children.get(node_id, ()))
+        while down_queue:
+            current = down_queue.popleft()
+            if current in descendants:
+                continue
+            descendants.add(current)
+            for child in self._children.get(current, ()):
+                if child not in descendants:
+                    down_queue.append(child)
+
+        root_paths: list[list[str]] = []
+
+        def _collect_root_paths(current: str, rev_path: list[str]) -> None:
+            parents = sorted(set(self._parents.get(current, ())))
+            if not parents:
+                root_paths.append(list(reversed(rev_path)))
+                return
+            for parent in parents:
+                if parent not in rev_path:
+                    _collect_root_paths(parent, rev_path + [parent])
+
+        _collect_root_paths(node_id, [node_id])
+        root_paths.sort()
+
+        return {
+            "node_id": node.node_id,
+            "node_type": node.node_type,
+            "status": node.status,
+            "canonical_digest": node.canonical_digest,
+            "ancestors": sorted(ancestors),
+            "descendants": sorted(descendants),
+            "root_paths": root_paths,
+            "invalidated_by": node.invalidated_by,
+            "invalidation_reason": node.invalidation_reason,
+        }
+
+    def verify_integrity(self) -> dict[str, Any]:
+        """Fail-closed integrity check over acyclicity, edge endpoints, and node digests."""
+        self.validate_acyclic()
+
+        for edge in self._edges:
+            if edge.parent_id not in self._nodes:
+                raise IntegrityError(f"Edge references unknown parent_id: {edge.parent_id!r}")
+            if edge.child_id not in self._nodes:
+                raise IntegrityError(f"Edge references unknown child_id: {edge.child_id!r}")
+
+        for node in self._nodes.values():
+            expected = canonical_digest(
+                {
+                    "node_id": node.node_id,
+                    "node_type": node.node_type,
+                    "payload": node.payload,
+                }
+            )
+            if node.canonical_digest != expected:
+                raise IntegrityError(
+                    f"Digest mismatch for node {node.node_id!r}: "
+                    f"expected {expected}, got {node.canonical_digest}"
+                )
+
+        return {
+            "valid": True,
+            "node_count": len(self._nodes),
+            "edge_count": len(self._edges),
+            "dag_root_digest": self.export_provenance()["dag_root_digest"],
+        }
+
+    def record_eval_provenance(
+        self,
+        *,
+        candidate_id: str,
+        candidate_payload: Mapping[str, Any],
+        blind_witness_verdict: Mapping[str, Any],
+        perturbation_receipt: Mapping[str, Any],
+        final_decision: str,
+        final_reason: str,
+    ) -> dict[str, Any]:
+        """Record evaluation provenance nodes and edges for a candidate and verify DAG integrity."""
+        candidate_node_id = f"candidate:{candidate_id}"
+        blind_witness_node_id = f"blind_witness:{candidate_id}"
+        perturbation_node_id = f"perturbation:{candidate_id}"
+        eval_verdict_node_id = f"eval_verdict:{candidate_id}"
+
+        self.add_node(candidate_node_id, "candidate_artifact", dict(candidate_payload))
+        self.add_node(blind_witness_node_id, "blind_witness_verdict", dict(blind_witness_verdict))
+        self.add_node(perturbation_node_id, "perturbation_receipt", dict(perturbation_receipt))
+        self.add_node(
+            eval_verdict_node_id,
+            "eval_verdict",
+            {
+                "candidate_id": candidate_id,
+                "decision": final_decision,
+                "reason": final_reason,
+            },
+        )
+
+        self.add_edge(candidate_node_id, blind_witness_node_id, relation="graded_by")
+        self.add_edge(candidate_node_id, perturbation_node_id, relation="perturbed_by")
+        self.add_edge(blind_witness_node_id, eval_verdict_node_id, relation="supports")
+        self.add_edge(perturbation_node_id, eval_verdict_node_id, relation="supports")
+
+        self.verify_integrity()
+        return self.export_provenance()

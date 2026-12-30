@@ -7,14 +7,15 @@ unimported at module load time to preserve zero circular dependencies.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import datetime, timedelta, timezone
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
-from typing import Any, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.topology_ledger import canonical_json_sha256
 
@@ -27,6 +28,11 @@ from ._helpers import (
     validate_squad_blueprint_disjointness,
 )
 from ._storage import _locked_read_jsonl
+from .bai_racing import (
+    DEFAULT_BAI_ALPHA,
+    DEFAULT_BAI_RHO,
+    race_specialist_variants,
+)
 from .calibration import wilson_ci_95
 from .constants import _HARD_MAX_OVERLAY_CHARS, _MIN_OVERLAY_CHARS
 from .domain_synthesis import (
@@ -44,8 +50,8 @@ from .specialist_memory import (
     record_lifecycle_receipt,
 )
 
-
 __all__ = [
+    "evolve_specialist_variants_with_bai",
     "evolve_store_live",
     "maybe_auto_evolve_store",
     "promote_shadow_records_to_active",
@@ -460,11 +466,12 @@ def _has_copy_paste_member_deltas(squad: SquadBlueprintV1) -> bool:
     if len(set(shas)) == 1:
         return True
     distinct_roles = {normalize_core_role(m.base_role) for m in members}
-    if len(distinct_roles) >= 2:
-        # Also catch squads where distinct roles share identical ov_general_* overlay_ids or deltas.
-        if all(str(m.overlay_id or "").startswith("ov_general_") for m in members) and len(set(deltas)) < len(distinct_roles):
-            return True
-    return False
+    # Also catch squads where distinct roles share identical ov_general_* overlay_ids or deltas.
+    return bool(
+        len(distinct_roles) >= 2
+        and all(str(m.overlay_id or "").startswith("ov_general_") for m in members)
+        and len(set(deltas)) < len(distinct_roles)
+    )
 
 
 def _differentiate_squad_members(
@@ -779,6 +786,172 @@ def promote_shadow_records_to_active(
     }
 
 
+def _extract_holdout_score(row: Mapping[str, Any], verified: bool) -> float:
+    raw_score = row.get("holdout_score")
+    if raw_score is not None and not isinstance(raw_score, bool):
+        try:
+            return float(raw_score)
+        except (TypeError, ValueError):
+            pass
+    return 1.0 if verified else 0.0
+
+
+def evolve_specialist_variants_with_bai(
+    variants: Sequence[Mapping[str, Any]],
+    holdout_metrics: Mapping[str, Sequence[float]],
+    *,
+    store: Any | None = None,
+    alpha: float = DEFAULT_BAI_ALPHA,
+    rho: float = DEFAULT_BAI_RHO,
+    sigma: float | None = None,
+    epsilon: float = 0.0,
+    min_observations: int = 1,
+    ttl_days: int = 14,
+    now_utc: str | None = None,
+    placebo_arm_id: str | None = None,
+    enforce_placebo: bool = False,
+) -> dict[str, Any]:
+    """Race specialist variants on holdout metrics via anytime-valid BAI racing.
+
+    Dominated variants are retired cleanly with Reason+Expiry receipts (and logged
+    to ``negative_ledger`` when ``store`` is provided). Only a statistically
+    verified winner is promoted to ``ACTIVE``.
+    """
+    now_dt = _parse_iso_utc(now_utc) if now_utc else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    now_iso = _format_utc(now_dt)
+    expiry_iso = _expiry_from_now(now_dt, ttl_days)
+
+    variant_scores: dict[str, list[float]] = {}
+    for raw_v in variants:
+        vid = str(raw_v.get("variant_id") or raw_v.get("overlay_id") or "").strip()
+        if not vid:
+            continue
+        if vid in holdout_metrics:
+            variant_scores[vid] = [float(x) for x in holdout_metrics[vid]]
+    if placebo_arm_id and placebo_arm_id in holdout_metrics and placebo_arm_id not in variant_scores:
+        variant_scores[placebo_arm_id] = [float(x) for x in holdout_metrics[placebo_arm_id]]
+
+    if variant_scores:
+        race_result = race_specialist_variants(
+            variant_scores,
+            sigma=sigma,
+            rho=rho,
+            alpha=alpha,
+            epsilon=epsilon,
+            min_observations=min_observations,
+            ttl_days=ttl_days,
+            now_utc=now_iso,
+            placebo_arm_id=placebo_arm_id,
+            enforce_placebo=enforce_placebo,
+        )
+    else:
+        race_result = {
+            "winner_arm_id": None,
+            "verified": False,
+            "promotion_verdict": {},
+            "retirement_receipts": [],
+            "active_arms": [],
+            "eliminated_arms": [],
+            "arm_stats": {},
+            "stopped": False,
+            "evaluations_used": 0,
+            "sigma": float(sigma) if sigma is not None else 0.0,
+            "alpha": float(alpha),
+            "rho": float(rho),
+        }
+
+    verified = bool(race_result.get("verified", False))
+    winner_id = str(race_result.get("winner_arm_id") or "").strip() or None
+    if not verified:
+        winner_id = None
+    promotion_verdict = dict(race_result.get("promotion_verdict") or {})
+    retirement_receipts = [dict(r) for r in (race_result.get("retirement_receipts") or ())]
+    eliminated_set = {str(a) for a in (race_result.get("eliminated_arms") or ())}
+
+    receipt_by_id: dict[str, dict[str, Any]] = {}
+    for rec in retirement_receipts:
+        rid = str(
+            rec.get("arm_id")
+            or rec.get("variant_id")
+            or rec.get("eliminated_arm_id")
+            or ""
+        ).strip()
+        if rid:
+            receipt_by_id[rid] = rec
+
+    existing_neg_keys: set[tuple[str, str]] = set()
+    if store is not None:
+        neg_records = _load_negative_ledger(store)
+        existing_neg_keys = {
+            (str(r.get("cluster_key", "")), str(r.get("reason", "")))
+            for r in neg_records
+        }
+
+    updated_variants: list[dict[str, Any]] = []
+    promoted_ids: list[str] = []
+    retired_ids: list[str] = []
+
+    for raw_v in variants:
+        v = dict(raw_v)
+        vid = str(v.get("variant_id") or v.get("overlay_id") or "").strip()
+        if vid and vid in eliminated_set:
+            rec = receipt_by_id.get(vid)
+            rec_reason = str(rec.get("reason") or "bai_dominated_variant") if rec else "bai_dominated_variant"
+            rec_expiry = str(rec.get("expiry_utc") or expiry_iso) if rec else expiry_iso
+            v["state"] = "RETIRED"
+            v["updated_utc"] = now_iso
+            v["reason"] = rec_reason
+            v["expiry_utc"] = rec_expiry
+            if rec is not None:
+                v["bai_retirement_receipt"] = dict(rec)
+            retired_ids.append(vid)
+
+            if store is not None:
+                cluster_key = f"variant:{vid}"
+                dedup_key = (cluster_key, rec_reason)
+                if dedup_key not in existing_neg_keys:
+                    existing_neg_keys.add(dedup_key)
+                    _append_negative_ledger_record(
+                        store,
+                        {
+                            "cluster_key": cluster_key,
+                            "reason": rec_reason,
+                            "expiry_utc": rec_expiry,
+                            "recorded_utc": now_iso,
+                            "bai_retirement_receipt": dict(rec) if rec is not None else None,
+                            "details": {
+                                "variant_id": vid,
+                                "expiry_utc": rec_expiry,
+                                "bai_retirement_receipt": dict(rec) if rec is not None else None,
+                            },
+                        },
+                    )
+        elif vid and verified and winner_id and vid == winner_id:
+            v["state"] = "ACTIVE"
+            v["bai_promotion_verdict"] = dict(promotion_verdict)
+            v["evidence_basis"] = "bai_anytime_valid_racing"
+            v["updated_utc"] = now_iso
+            v["expiry_utc"] = expiry_iso
+            promoted_ids.append(vid)
+
+        updated_variants.append(v)
+
+    return {
+        "updated_utc": now_iso,
+        "winner_id": winner_id,
+        "verified": verified,
+        "promoted_ids": promoted_ids,
+        "retired_ids": retired_ids,
+        "active_ids": list(race_result.get("active_arms") or ()),
+        "retirement_receipts": retirement_receipts,
+        "promotion_verdict": promotion_verdict,
+        "variants": updated_variants,
+        "evaluations_used": int(race_result.get("evaluations_used", 0) or 0),
+    }
+
+
 def evolve_store_live(
     store: Any,
     *,
@@ -846,6 +1019,7 @@ def evolve_store_live(
     overlay_outcome_stats: dict[str, dict[str, int]] = defaultdict(
         lambda: {"n_attempts": 0, "n_verified": 0}
     )
+    overlay_holdout_scores: dict[str, list[float]] = defaultdict(list)
     cluster_stats: dict[tuple[str, str], dict[str, Any]] = defaultdict(
         lambda: {"n_attempts": 0, "n_verified": 0, "failures": []}
     )
@@ -858,6 +1032,7 @@ def evolve_store_live(
         if domain == "general" and sem_fam and sem_fam.lower() != "general":
             domain = _slug_id(sem_fam)
         verified = bool(row.get("verified_pass", False))
+        holdout_score = _extract_holdout_score(row, verified)
         cluster_key = (role, domain)
         seen_outcome_keys.add(cluster_key)
         cluster_stats[cluster_key]["n_attempts"] += 1
@@ -877,6 +1052,7 @@ def evolve_store_live(
                 overlay_outcome_stats[oid_clean]["n_attempts"] += 1
                 if verified:
                     overlay_outcome_stats[oid_clean]["n_verified"] += 1
+                overlay_holdout_scores[oid_clean].append(holdout_score)
 
     # Incorporate scorecard aggregates when a (role, domain) pair wasn't already covered by raw outcomes.
     for sc in raw_scorecards:
@@ -896,6 +1072,26 @@ def evolve_store_live(
     retired_ids: list[str] = []
     synthesized_ids: list[str] = []
     rejected_count = 0
+
+    # Identify (role, domain) groups with >= 2 competing scored overlays so
+    # anytime-valid BAI racing owns their promotion/retirement decisions
+    # rather than legacy single-arm Wilson CI demotion in step 1.
+    scored_group_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for raw_ov in existing_overlays:
+        oid_pre = str(raw_ov.get("overlay_id") or "").strip()
+        if not oid_pre or str(raw_ov.get("state") or "").upper() == "RETIRED":
+            continue
+        if not overlay_holdout_scores.get(oid_pre):
+            continue
+        role_pre = normalize_core_role(
+            str(raw_ov.get("base_role_affinity") or raw_ov.get("base_role") or "builder")
+        )
+        fams_pre = raw_ov.get("applicability_task_families") or raw_ov.get("task_families") or ["general"]
+        dom_pre = _slug_id(str(fams_pre[0])) if fams_pre else "general"
+        scored_group_counts[(role_pre, dom_pre)] += 1
+    bai_managed_groups: set[tuple[str, str]] = {
+        grp for grp, cnt in scored_group_counts.items() if cnt >= 2
+    }
 
     # 1. Evaluate existing overlays (TTL expiry, explicit outcomes, or cluster fallback).
     for raw_ov in existing_overlays:
@@ -958,7 +1154,7 @@ def evolve_store_live(
             n_ver = cl_stat["n_verified"]
             evidence_basis = "role_domain_cluster_outcomes"
 
-        if n_att >= max(1, int(min_cluster_outcomes)):
+        if (role, domain) not in bai_managed_groups and n_att >= max(1, int(min_cluster_outcomes)):
             pass_rate = n_ver / n_att
             ci_low, ci_high = wilson_ci_95(n_ver, n_att)
             if pass_rate >= min_pass_rate:
@@ -1100,6 +1296,98 @@ def evolve_store_live(
         overlays_by_id[oid] = built
         synthesized_ids.append(oid)
 
+    # 4. Run anytime-valid BAI racing across competing non-retired overlays per (base_role, domain).
+    bai_races_run = 0
+    bai_verified_winners: list[str] = []
+    bai_retired_variants: list[str] = []
+    bai_retirement_receipts: list[dict[str, Any]] = []
+    bai_promotion_verdicts: list[dict[str, Any]] = []
+
+    competing_groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for oid, ov in sorted(overlays_by_id.items()):
+        if str(ov.get("state") or "").upper() == "RETIRED":
+            continue
+        if not overlay_holdout_scores.get(oid):
+            continue
+        ov_role = normalize_core_role(str(ov.get("base_role_affinity") or ov.get("base_role") or "builder"))
+        fams = ov.get("applicability_task_families") or ov.get("task_families") or ["general"]
+        ov_domain = _slug_id(str(fams[0])) if fams else "general"
+        competing_groups[(ov_role, ov_domain)].append(oid)
+
+    for (_grp_role, _grp_domain), grp_oids in sorted(competing_groups.items()):
+        if len(grp_oids) < 2:
+            continue
+        grp_scores = {oid: overlay_holdout_scores[oid] for oid in grp_oids}
+        race_res = race_specialist_variants(
+            grp_scores,
+            ttl_days=ttl_days,
+            now_utc=now_iso,
+        )
+        bai_races_run += 1
+
+        receipt_by_arm: dict[str, dict[str, Any]] = {}
+        for rec in race_res.get("retirement_receipts") or ():
+            rec_dict = dict(rec)
+            arm_id = str(
+                rec_dict.get("arm_id")
+                or rec_dict.get("variant_id")
+                or rec_dict.get("eliminated_arm_id")
+                or ""
+            ).strip()
+            if arm_id:
+                receipt_by_arm[arm_id] = rec_dict
+
+        for elim_oid in race_res.get("eliminated_arms") or ():
+            ov = overlays_by_id.get(elim_oid)
+            if ov is None:
+                continue
+            receipt = receipt_by_arm.get(elim_oid) or {
+                "arm_id": elim_oid,
+                "reason": "bai_dominated_variant",
+                "separation_margin": 0.0,
+                "expiry_utc": expiry_iso,
+            }
+            rec_reason = str(receipt.get("reason") or "bai_dominated_variant")
+            rec_expiry = str(receipt.get("expiry_utc") or expiry_iso)
+            rec_margin = float(receipt.get("separation_margin", 0.0) or 0.0)
+            ov["state"] = "RETIRED"
+            ov["updated_utc"] = now_iso
+            ov["expiry_utc"] = rec_expiry
+            ov["reason"] = (
+                f"Retired via BAI racing ({rec_reason}; margin={rec_margin:.4f}; expires={rec_expiry})"
+            )
+            ov["bai_retirement_receipt"] = dict(receipt)
+            if elim_oid not in retired_ids:
+                retired_ids.append(elim_oid)
+            bai_retired_variants.append(elim_oid)
+            bai_retirement_receipts.append(dict(receipt))
+            if _log_rejection(
+                f"overlay:{elim_oid}",
+                rec_reason,
+                {
+                    "evidence_basis": "bai_anytime_valid_racing",
+                    "expiry_utc": rec_expiry,
+                    "bai_retirement_receipt": dict(receipt),
+                },
+            ):
+                rejected_count += 1
+
+        if race_res.get("verified") and race_res.get("winner_arm_id"):
+            win_oid = str(race_res["winner_arm_id"])
+            verdict = dict(race_res.get("promotion_verdict") or {})
+            bai_verified_winners.append(win_oid)
+            bai_promotion_verdicts.append(verdict)
+            win_ov = overlays_by_id.get(win_oid)
+            if win_ov is not None:
+                win_ov["bai_promotion_verdict"] = verdict
+                win_ov["evidence_basis"] = "bai_anytime_valid_racing"
+                win_ov["updated_utc"] = now_iso
+                win_ov["expiry_utc"] = expiry_iso
+                if str(win_ov.get("state") or "").upper() in ("PROPOSED", "SHADOW_EVAL"):
+                    win_ov["state"] = "ACTIVE"
+                    if win_oid not in promoted_ids:
+                        promoted_ids.append(win_oid)
+
     final_overlays = [overlays_by_id[k] for k in sorted(overlays_by_id.keys())]
     store.save_overlays_jsonl(final_overlays)
 
@@ -1134,6 +1422,13 @@ def evolve_store_live(
         "squads_count": len(final_squads),
         "signals_detected": [s.domain for s in repo_signals],
         "migration": migration,
+        "bai_racing": {
+            "races_run": bai_races_run,
+            "verified_winners": bai_verified_winners,
+            "retired_variants": bai_retired_variants,
+            "retirement_receipts": bai_retirement_receipts,
+            "promotion_verdicts": bai_promotion_verdicts,
+        },
     }
 
 

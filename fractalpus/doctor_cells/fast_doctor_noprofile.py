@@ -30,7 +30,11 @@ def is_powershell_command(cmd: Sequence[str]) -> bool:
     """Return True if ``cmd`` is non-empty and invokes a PowerShell executable."""
     if not cmd:
         return False
-    return Path(cmd[0]).name.lower() in POWERSHELL_EXECUTABLES
+    exe = str(cmd[0]).strip().strip('"').strip("'")
+    if not exe:
+        return False
+    basename = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return basename in POWERSHELL_EXECUTABLES
 
 
 def _missing_powershell_flags(cmd: Sequence[str]) -> list[str]:

@@ -50,6 +50,7 @@ _WIN32_STILL_ACTIVE: int = 259
 DAEMON_STATE_REL_PATH: str = ".ops/autopilot_daemon.json"
 POSTMORTEM_REL_PATH: str = ".ops/autopilot/crash_postmortem.jsonl"
 WATCHDOG_STATE_REL_PATH: str = ".ops/autopilot/watchdog_state.json"
+ENDURANCE_RECEIPT_REL_PATH: str = ".ops/autopilot/endurance_health_receipt.json"
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +292,62 @@ class WatchdogState:
             "total_restarts": self.total_restarts,
             "total_evictions": self.total_evictions,
             "circuit_open": self.circuit_open,
+        }
+
+
+@dataclass
+class StateQuarantineReceipt:
+    """Receipt recording quarantine and repair of a corrupt daemon/watchdog state file."""
+
+    path: str
+    corrupted: bool
+    reason: str
+    quarantined_path: str | None = None
+    reconstructed: bool = False
+    timestamp_utc: str = field(default_factory=_utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "corrupted": self.corrupted,
+            "reason": self.reason,
+            "quarantined_path": self.quarantined_path,
+            "reconstructed": self.reconstructed,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+@dataclass
+class EnduranceHealthReceipt:
+    """Snapshot of overnight endurance health, release cadence, and self-healing metrics."""
+
+    daemon_healthy: bool
+    daemon_status: str
+    zero_babysitting_status: str
+    commits_since_last_tag: int | None = None
+    last_tag: str | None = None
+    elapsed_since_last_release_sec: float | None = None
+    recovery_count: int = 0
+    quarantined_state_count: int = 0
+    ram_free_gb: float | None = None
+    cpu_percent: float | None = None
+    receipt_path: str = ""
+    timestamp_utc: str = field(default_factory=_utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "daemon_healthy": self.daemon_healthy,
+            "daemon_status": self.daemon_status,
+            "zero_babysitting_status": self.zero_babysitting_status,
+            "commits_since_last_tag": self.commits_since_last_tag,
+            "last_tag": self.last_tag,
+            "elapsed_since_last_release_sec": self.elapsed_since_last_release_sec,
+            "recovery_count": self.recovery_count,
+            "quarantined_state_count": self.quarantined_state_count,
+            "ram_free_gb": self.ram_free_gb,
+            "cpu_percent": self.cpu_percent,
+            "receipt_path": self.receipt_path,
+            "timestamp_utc": self.timestamp_utc,
         }
 
 
@@ -1292,6 +1349,200 @@ def save_watchdog_state(repo_root: str | Path, state: WatchdogState) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Corrupt state quarantine & endurance health receipt
+# ---------------------------------------------------------------------------
+
+
+def quarantine_and_repair_state_file(
+    path: str | Path,
+    default_payload: Mapping[str, Any],
+    *,
+    now_epoch: float | None = None,
+) -> StateQuarantineReceipt:
+    """Detect NUL/corrupt JSON state files, quarantine via atomic rename, and reconstruct."""
+    target = Path(path)
+    if not target.exists():
+        return StateQuarantineReceipt(path=str(target), corrupted=False, reason="missing")
+
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        return StateQuarantineReceipt(path=str(target), corrupted=False, reason=f"read_error:{exc}")
+
+    corrupt_reason: str | None = None
+    if b"\x00" in raw:
+        corrupt_reason = "nul_bytes"
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            corrupt_reason = f"invalid_utf8:{exc}"
+        else:
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                corrupt_reason = f"json_decode_error:{exc.msg}"
+            else:
+                if not isinstance(parsed, dict):
+                    corrupt_reason = "not_a_json_object"
+
+    if corrupt_reason is None:
+        return StateQuarantineReceipt(path=str(target), corrupted=False, reason="valid")
+
+    ts = float(now_epoch) if now_epoch is not None else time.time()
+    bak_path = target.with_name(f"{target.name}.corrupt.{int(ts)}.bak")
+    os.replace(target, bak_path)
+    atomic_write_json(target, dict(default_payload))
+    return StateQuarantineReceipt(
+        path=str(target),
+        corrupted=True,
+        reason=corrupt_reason,
+        quarantined_path=str(bak_path),
+        reconstructed=True,
+    )
+
+
+def rescue_corrupt_daemon_states(
+    repo_root: str | Path,
+    *,
+    now_epoch: float | None = None,
+) -> list[StateQuarantineReceipt]:
+    """Quarantine and reconstruct corrupt daemon or watchdog state files."""
+    root = Path(repo_root)
+    targets: list[tuple[Path, dict[str, Any]]] = [
+        (
+            root / DAEMON_STATE_REL_PATH,
+            {
+                "status": "recovered_from_corrupt",
+                "pid": None,
+                "subsystems": {},
+                "recovered_utc": _utc_now_iso(),
+            },
+        ),
+        (
+            root / WATCHDOG_STATE_REL_PATH,
+            WatchdogState().to_dict(),
+        ),
+    ]
+    quarantined: list[StateQuarantineReceipt] = []
+    for state_path, default_payload in targets:
+        receipt = quarantine_and_repair_state_file(state_path, default_payload, now_epoch=now_epoch)
+        if receipt.corrupted:
+            quarantined.append(receipt)
+    return quarantined
+
+
+def _run_git_stdout(
+    args: Sequence[str],
+    cwd: Path,
+    git_runner: Callable[..., Any] | None = None,
+) -> str | None:
+    cmd = list(args)
+    try:
+        if git_runner is not None:
+            proc = git_runner(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=5.0, check=False)
+        else:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    stdout = getattr(proc, "stdout", "")
+    text = str(stdout).strip() if stdout is not None else ""
+    return text or None
+
+
+def emit_endurance_health_receipt(
+    repo_root: str | Path,
+    *,
+    health: DaemonHealthReport | None = None,
+    watchdog_state: WatchdogState | None = None,
+    quarantined_states: Sequence[StateQuarantineReceipt] | None = None,
+    git_runner: Callable[..., Any] | None = None,
+    backpressure: Mapping[str, Any] | None = None,
+    now_epoch: float | None = None,
+    persist: bool = True,
+) -> EnduranceHealthReceipt:
+    """Compute and optionally persist an EnduranceHealthReceipt for overnight monitoring."""
+    root = Path(repo_root)
+    now = float(now_epoch) if now_epoch is not None else time.time()
+    report = health if health is not None else inspect_autopilot_health(root, now_epoch=now)
+    state = watchdog_state if watchdog_state is not None else load_watchdog_state(root)
+
+    last_tag = _run_git_stdout(["git", "describe", "--tags", "--abbrev=0"], root, git_runner=git_runner)
+    commits_since_last_tag: int | None = None
+    elapsed_since_last_release_sec: float | None = None
+
+    if last_tag is not None:
+        raw_count = _run_git_stdout(
+            ["git", "rev-list", "--count", f"{last_tag}..HEAD"],
+            root,
+            git_runner=git_runner,
+        )
+        if raw_count is not None:
+            try:
+                commits_since_last_tag = int(raw_count)
+            except ValueError:
+                commits_since_last_tag = None
+
+        raw_tag_epoch = _run_git_stdout(
+            ["git", "log", "-1", "--format=%ct", last_tag],
+            root,
+            git_runner=git_runner,
+        )
+        tag_epoch = _to_finite_float(raw_tag_epoch)
+        if tag_epoch is not None:
+            elapsed_since_last_release_sec = max(0.0, now - tag_epoch)
+
+    if state.circuit_open:
+        zero_babysitting_status = "degraded"
+    elif report.healthy:
+        zero_babysitting_status = "nominal"
+    else:
+        zero_babysitting_status = "recovering"
+
+    bp_source: Mapping[str, Any] | None = None
+    if isinstance(backpressure, Mapping):
+        bp_source = backpressure
+    elif isinstance(report.details.get("backpressure"), Mapping):
+        bp_source = report.details["backpressure"]
+
+    ram_free_gb: float | None = None
+    cpu_percent: float | None = None
+    if bp_source is not None:
+        ram_free_gb = _to_finite_float(bp_source.get("ram_free_gb"))
+        if ram_free_gb is None:
+            ram_free_gb = _to_finite_float(bp_source.get("free_ram_gb"))
+        cpu_percent = _to_finite_float(bp_source.get("cpu_percent"))
+
+    receipt_path = root / ENDURANCE_RECEIPT_REL_PATH
+    receipt = EnduranceHealthReceipt(
+        daemon_healthy=report.healthy,
+        daemon_status=report.status,
+        zero_babysitting_status=zero_babysitting_status,
+        commits_since_last_tag=commits_since_last_tag,
+        last_tag=last_tag,
+        elapsed_since_last_release_sec=elapsed_since_last_release_sec,
+        recovery_count=state.total_restarts,
+        quarantined_state_count=len(quarantined_states) if quarantined_states else 0,
+        ram_free_gb=ram_free_gb,
+        cpu_percent=cpu_percent,
+        receipt_path=str(receipt_path),
+    )
+    if persist:
+        atomic_write_json(receipt_path, receipt.to_dict())
+    return receipt
+
+
+# ---------------------------------------------------------------------------
 # Watchdog self-healing loop & facade
 # ---------------------------------------------------------------------------
 
@@ -1318,6 +1569,9 @@ def ensure_autopilot_alive(
     """Reclaim expired leases and ensure the autopilot daemon is alive with backoff/circuit-breaker."""
     root = Path(repo_root)
     now = float(now_epoch) if now_epoch is not None else time.time()
+    quarantined_states: list[StateQuarantineReceipt] = []
+    if not dry_run:
+        quarantined_states = rescue_corrupt_daemon_states(root, now_epoch=now)
     state = load_watchdog_state(root)
     state.last_check_epoch = now
 
@@ -1346,15 +1600,26 @@ def ensure_autopilot_alive(
         state.circuit_open = False
         state.last_action = "healthy"
         state.last_reason = health.reason
-        if not dry_run:
-            save_watchdog_state(root, state)
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "action": "healthy",
             "health": health.to_dict(),
             "evicted_leases": [item.to_dict() for item in evicted],
+            "quarantined_states": [q.to_dict() for q in quarantined_states],
             "watchdog_state": state.to_dict(),
         }
+        if not dry_run:
+            save_watchdog_state(root, state)
+            endurance_receipt = emit_endurance_health_receipt(
+                root,
+                health=health,
+                watchdog_state=state,
+                quarantined_states=quarantined_states,
+                now_epoch=now,
+                persist=True,
+            )
+            result["endurance_receipt"] = endurance_receipt.to_dict()
+        return result
 
     # Prune restart timestamps outside rolling window
     state.restart_timestamps = [ts for ts in state.restart_timestamps if (now - ts) <= window_sec]
@@ -1364,35 +1629,59 @@ def ensure_autopilot_alive(
         state.last_action = "crash_loop_circuit_open"
         state.last_reason = f"restarts_in_window_{len(state.restart_timestamps)}_reached_{max_restarts_per_window}"
         postmortem = None
-        if not dry_run:
-            save_watchdog_state(root, state)
-            postmortem = record_crash_postmortem(root, health, evicted_leases=evicted)
-        return {
+        result = {
             "ok": False,
             "action": "crash_loop_circuit_open",
             "health": health.to_dict(),
             "evicted_leases": [item.to_dict() for item in evicted],
+            "quarantined_states": [q.to_dict() for q in quarantined_states],
             "postmortem": postmortem,
             "watchdog_state": state.to_dict(),
         }
+        if not dry_run:
+            save_watchdog_state(root, state)
+            postmortem = record_crash_postmortem(root, health, evicted_leases=evicted)
+            result["postmortem"] = postmortem
+            endurance_receipt = emit_endurance_health_receipt(
+                root,
+                health=health,
+                watchdog_state=state,
+                quarantined_states=quarantined_states,
+                now_epoch=now,
+                persist=True,
+            )
+            result["endurance_receipt"] = endurance_receipt.to_dict()
+        return result
 
     if not force_respawn and now < state.next_allowed_restart_epoch:
         retry_after = max(0.0, state.next_allowed_restart_epoch - now)
         state.last_action = "backoff_wait"
         state.last_reason = f"retry_after_{retry_after:.1f}s"
         postmortem = None
-        if not dry_run:
-            save_watchdog_state(root, state)
-            postmortem = record_crash_postmortem(root, health, evicted_leases=evicted)
-        return {
+        result = {
             "ok": False,
             "action": "backoff_wait",
             "retry_after_sec": retry_after,
             "health": health.to_dict(),
             "evicted_leases": [item.to_dict() for item in evicted],
+            "quarantined_states": [q.to_dict() for q in quarantined_states],
             "postmortem": postmortem,
             "watchdog_state": state.to_dict(),
         }
+        if not dry_run:
+            save_watchdog_state(root, state)
+            postmortem = record_crash_postmortem(root, health, evicted_leases=evicted)
+            result["postmortem"] = postmortem
+            endurance_receipt = emit_endurance_health_receipt(
+                root,
+                health=health,
+                watchdog_state=state,
+                quarantined_states=quarantined_states,
+                now_epoch=now,
+                persist=True,
+            )
+            result["endurance_receipt"] = endurance_receipt.to_dict()
+        return result
 
     if dry_run:
         return {
@@ -1400,6 +1689,7 @@ def ensure_autopilot_alive(
             "action": "dry_run_respawn",
             "health": health.to_dict(),
             "evicted_leases": [item.to_dict() for item in evicted],
+            "quarantined_states": [],
             "watchdog_state": state.to_dict(),
         }
 
@@ -1429,6 +1719,14 @@ def ensure_autopilot_alive(
         respawn_receipt=receipt,
         evicted_leases=evicted,
     )
+    endurance_receipt = emit_endurance_health_receipt(
+        root,
+        health=health,
+        watchdog_state=state,
+        quarantined_states=quarantined_states,
+        now_epoch=now,
+        persist=True,
+    )
     return {
         "ok": receipt.ok,
         "action": state.last_action,
@@ -1436,6 +1734,8 @@ def ensure_autopilot_alive(
         "health": health.to_dict(),
         "respawn_receipt": receipt.to_dict(),
         "evicted_leases": [item.to_dict() for item in evicted],
+        "quarantined_states": [q.to_dict() for q in quarantined_states],
+        "endurance_receipt": endurance_receipt.to_dict(),
         "postmortem": postmortem,
         "watchdog_state": state.to_dict(),
     }
@@ -1546,10 +1846,13 @@ __all__ = [
     "DEFAULT_STALE_THRESHOLD_SEC",
     "DEFAULT_WINDOW_SEC",
     "DaemonHealthReport",
+    "ENDURANCE_RECEIPT_REL_PATH",
+    "EnduranceHealthReceipt",
     "LeaseEvictionReceipt",
     "LoadAwareTimeoutConfig",
     "POSTMORTEM_REL_PATH",
     "SpawnReceipt",
+    "StateQuarantineReceipt",
     "WATCHDOG_STATE_REL_PATH",
     "WIN32_CREATE_BREAKAWAY_FROM_JOB",
     "WIN32_CREATE_NEW_PROCESS_GROUP",
@@ -1561,12 +1864,15 @@ __all__ = [
     "atomic_write_json",
     "check_process_in_job",
     "classify_daemon_failure",
+    "emit_endurance_health_receipt",
     "ensure_autopilot_alive",
     "inspect_autopilot_health",
     "is_pid_alive",
     "load_watchdog_state",
+    "quarantine_and_repair_state_file",
     "reclaim_expired_leases",
     "record_crash_postmortem",
+    "rescue_corrupt_daemon_states",
     "resolve_gh_timeout_seconds",
     "save_watchdog_state",
     "spawn_immortal_process",

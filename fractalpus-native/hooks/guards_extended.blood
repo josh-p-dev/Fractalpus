@@ -134,9 +134,13 @@ priv fn ge_prompt_looks_like_polling(prompt: str) -> bool {
     let lo = ascii_lower(prompt)
     let kws = [
         "done.json", "bus child", "child shift", "org_bus", "fractalpus bus",
-        "launch-one", "launch-sniper", "gh run watch", "polling", "poll",
-        "check child", "wait for", "deliverable.md", "l1_", "l2_", "l3_",
-        "ci", "release", "status", "watch", "merge",
+        "launch-one", "launch-sniper", "gh run watch", "deliverable.md",
+        "l1_", "l2_", "l3_",
+        "check build progress", "read build progress", "build progress",
+        "until completion", "until done", "until finished", "every minute",
+        "fallback", "merge", "watch", "bus", "slot", "poll", "polling",
+        "ci", "status", "release", "check", "checking", "wait", "waiting",
+        "progress",
     ]
     for kw in kws {
         if ge_contains_word_ci(lo, kw) || (ge_contains_byte(kw, 46) && lo.contains(kw)) || (ge_contains_byte(kw, 95) && lo.contains(kw)) {
@@ -144,6 +148,161 @@ priv fn ge_prompt_looks_like_polling(prompt: str) -> bool {
         }
     }
     false
+}
+
+priv fn ge_split_byte(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if s.byte(i) == sep {
+            parts.push(ge_slice(s, start, i))
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    parts.push(ge_slice(s, start, n))
+    parts
+}
+
+priv fn ge_split_ascii_ws(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        loop {
+            if i >= n || !is_ascii_space(s.byte(i)) { break }
+            i = i + 1
+        }
+        if i >= n { break }
+        let start = i
+        loop {
+            if i >= n || is_ascii_space(s.byte(i)) { break }
+            i = i + 1
+        }
+        parts.push(ge_slice(s, start, i))
+    }
+    parts
+}
+
+priv fn ge_is_valid_cron_field(field: str) -> bool {
+    if field.is_empty() {
+        return false
+    }
+    let n = field.len()
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        let b = field.byte(i)
+        if !is_ascii_digit(b) && b != 42 && b != 47 && b != 45 && b != 44 {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn ge_is_allowed_daemon_minute_field(minute: str) -> bool {
+    let m = ge_trim(minute)
+    if m.is_empty() || m == "*" {
+        return false
+    }
+    let values: Vec<u64> = []
+    let items = ge_split_byte(m, 44)
+    loop (idx: u64 = 0) {
+        if idx >= items.len() { break }
+        let tok = ge_trim(items[idx])
+        if tok.is_empty() {
+            return false
+        }
+        if ge_contains_byte(tok, 47) {
+            let parts = ge_split_byte(tok, 47)
+            if parts.len() != 2 {
+                return false
+            }
+            let .Some(step) = ge_parse_u64_digits(parts[1]) else {
+                return false
+            }
+            if step < 5 || step > 59 {
+                return false
+            }
+            let base = ge_trim(parts[0])
+            if base == "*" {
+                continue(idx + 1)
+            }
+            if ge_contains_byte(base, 45) {
+                let rparts = ge_split_byte(base, 45)
+                if rparts.len() != 2 {
+                    return false
+                }
+                let .Some(lo) = ge_parse_u64_digits(rparts[0]) else {
+                    return false
+                }
+                let .Some(hi) = ge_parse_u64_digits(rparts[1]) else {
+                    return false
+                }
+                if lo > hi || hi > 59 {
+                    return false
+                }
+                continue(idx + 1)
+            }
+            if ge_parse_u64_digits(base) is .Some(val) {
+                if val <= 59 {
+                    continue(idx + 1)
+                }
+            }
+            return false
+        }
+        if ge_contains_byte(tok, 45) || ge_contains_byte(tok, 42) {
+            return false
+        }
+        let .Some(val) = ge_parse_u64_digits(tok) else {
+            return false
+        }
+        if val > 59 {
+            return false
+        }
+        values.push(val)
+        continue(idx + 1)
+    }
+    if values.len() > 1 {
+        loop (i: u64 = 0) {
+            if i >= values.len() { break }
+            let a = values[i]
+            loop (j: u64 = i + 1) {
+                if j >= values.len() { break }
+                let b = values[j]
+                if a != b {
+                    let diff: u64 = if a > b { a - b } else { b - a }
+                    let wrap: u64 = 60 - diff
+                    let gap: u64 = if diff < wrap { diff } else { wrap }
+                    if gap < 5 {
+                        return false
+                    }
+                }
+                continue(j + 1)
+            }
+            continue(i + 1)
+        }
+    }
+    true
+}
+
+priv fn ge_is_valid_standing_daemon_cron(cron_expr: str) -> bool {
+    let fields = ge_split_ascii_ws(cron_expr)
+    if fields.len() != 5 {
+        return false
+    }
+    if !ge_is_allowed_daemon_minute_field(fields[0]) {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= 5 { break true }
+        if !ge_is_valid_cron_field(fields[i]) {
+            break false
+        }
+        continue(i + 1)
+    }
 }
 
 priv fn ge_has_duration_arg(v: std.json.Value) -> bool {
@@ -217,12 +376,12 @@ priv fn ge_check_schedule_guard(
         }
     }
     if !cron_expr.is_empty() {
-        if is_daemon && !ge_prompt_looks_like_polling(prompt_txt) {
+        if is_daemon && !ge_trim(prompt_txt).is_empty() && ge_is_valid_standing_daemon_cron(cron_expr) && !ge_prompt_looks_like_polling(prompt_txt) {
             return allow_decision()
         }
         return deny_decision(
             "schedule_cron_blocked",
-            "[SCHEDULE-GUARD] Non-daemon or polling cron schedule blocked at $lvl_label. Use event-driven send_message + BB-5 autopilot push notifications.",
+            "[SCHEDULE-GUARD] Non-daemon, high-frequency, empty-prompt, or polling cron schedule blocked at $lvl_label. Standing IsDaemon=true crons require a valid 5-field schedule with cadence >= 5 minutes and a non-empty non-polling Prompt. Use event-driven send_message + BB-5 autopilot push notifications.",
         )
     }
     deny_decision(

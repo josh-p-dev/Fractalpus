@@ -1,0 +1,243 @@
+namespace train_queue_s0
+
+@derive(std.Json)
+pub struct ActiveLease {
+    pub pr_number: i64
+    pub shard_id: str
+    pub lease_token: str
+    pub expires_at: f64
+    pub owned_globs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct LeaseRequest {
+    pub pr_number: i64
+    pub shard_id: str
+    pub owned_globs: Vec<str>
+    pub priority: i64
+    pub handoff_from_token: str
+}
+
+@derive(std.Json)
+pub struct ArbitrateRequest {
+    pub now: f64
+    pub active_leases: Vec<ActiveLease>
+    pub requests: Vec<LeaseRequest>
+}
+
+@derive(std.Json)
+pub struct ArbitrateDecision {
+    pub pr_number: i64
+    pub shard_id: str
+    pub granted: bool
+    pub action: str
+    pub reason: str
+    pub conflict_pr: i64
+    pub conflicting_globs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ArbitrateResponse {
+    pub ok: bool
+    pub backend: str
+    pub decisions: Vec<ArbitrateDecision>
+    pub error: str
+    pub error_code: str
+}
+
+priv struct HeldGlobSet {
+    pr_number: i64
+    owned_globs: Vec<str>
+}
+
+priv fn lease_req_comes_before(a: LeaseRequest, b: LeaseRequest) -> bool {
+    if (a.priority != b.priority) {
+        return a.priority > b.priority
+    }
+    a.pr_number < b.pr_number
+}
+
+priv fn has_stale_lease(stale_prs: Vec<i64>, pr_number: i64) -> bool {
+    for p in stale_prs {
+        if (p == pr_number) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn arbitrate_leases(req: ArbitrateRequest) -> ArbitrateResponse {
+    let live_leases: Vec<ActiveLease> = []
+    let stale_prs: Vec<i64> = []
+
+    for lease in req.active_leases {
+        if (lease.expires_at <= req.now) {
+            stale_prs.push(lease.pr_number)
+        } else {
+            live_leases.push(ActiveLease {
+                pr_number: lease.pr_number
+                shard_id: lease.shard_id.clone()
+                lease_token: lease.lease_token.clone()
+                expires_at: lease.expires_at
+                owned_globs: lease.owned_globs.clone()
+            })
+        }
+    }
+
+    let n = req.requests.len()
+    let sorted_idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        sorted_idx.push(i)
+    }
+
+    // Insertion sort requests by (-priority, pr_number asc)
+    let i: u64 = 1
+    while (i < n) {
+        let key_idx = sorted_idx[i]
+        let j = i
+        while (j > 0 && lease_req_comes_before(req.requests[key_idx], req.requests[sorted_idx[j - 1]])) {
+            sorted_idx[j] = sorted_idx[j - 1]
+            j -= 1
+        }
+        sorted_idx[j] = key_idx
+        i += 1
+    }
+
+    let granted_sets: Vec<HeldGlobSet> = []
+    let decisions: Vec<ArbitrateDecision> = Vec.with_capacity(n)
+
+    for idx in sorted_idx {
+        let r = req.requests[idx]
+
+        // Check if pr_number already has an active non-expired lease
+        let found_live: i64 = -1
+        let li: u64 = 0
+        while (li < live_leases.len()) {
+            if (live_leases[li].pr_number == r.pr_number) {
+                found_live = li.to_i64()
+                break
+            }
+            li += 1
+        }
+
+        if (found_live >= 0) {
+            let holder = live_leases[found_live.to_u64()]
+            if (!r.handoff_from_token.is_empty() && r.handoff_from_token == holder.lease_token) {
+                decisions.push(ArbitrateDecision {
+                    pr_number: r.pr_number
+                    shard_id: r.shard_id.clone()
+                    granted: true
+                    action: "handoff"
+                    reason: "handoff_approved"
+                    conflict_pr: 0
+                    conflicting_globs: []
+                })
+                granted_sets.push(HeldGlobSet {
+                    pr_number: r.pr_number
+                    owned_globs: r.owned_globs.clone()
+                })
+            } else if (r.shard_id == holder.shard_id) {
+                decisions.push(ArbitrateDecision {
+                    pr_number: r.pr_number
+                    shard_id: r.shard_id.clone()
+                    granted: true
+                    action: "renew"
+                    reason: "same_shard_renew"
+                    conflict_pr: 0
+                    conflicting_globs: []
+                })
+                granted_sets.push(HeldGlobSet {
+                    pr_number: r.pr_number
+                    owned_globs: r.owned_globs.clone()
+                })
+            } else {
+                decisions.push(ArbitrateDecision {
+                    pr_number: r.pr_number
+                    shard_id: r.shard_id.clone()
+                    granted: false
+                    action: "deny"
+                    reason: "already_leased"
+                    conflict_pr: holder.pr_number
+                    conflicting_globs: []
+                })
+            }
+            continue
+        }
+
+        // No live lease for r.pr_number; check glob conflicts against all live leases and granted_sets
+        let first_conflict_pr: i64 = 0
+        let has_conflict = false
+        let raw_conflicts: Vec<str> = []
+
+        for lease in live_leases {
+            if (lease.pr_number != r.pr_number) {
+                for rg in r.owned_globs {
+                    for lg in lease.owned_globs {
+                        if (globs_overlap(rg, lg)) {
+                            if (!has_conflict) {
+                                has_conflict = true
+                                first_conflict_pr = lease.pr_number
+                            }
+                            raw_conflicts.push(rg.clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        for gs in granted_sets {
+            if (gs.pr_number != r.pr_number) {
+                for rg in r.owned_globs {
+                    for gg in gs.owned_globs {
+                        if (globs_overlap(rg, gg)) {
+                            if (!has_conflict) {
+                                has_conflict = true
+                                first_conflict_pr = gs.pr_number
+                            }
+                            raw_conflicts.push(rg.clone())
+                        }
+                    }
+                }
+            }
+        }
+
+        if (has_conflict) {
+            decisions.push(ArbitrateDecision {
+                pr_number: r.pr_number
+                shard_id: r.shard_id.clone()
+                granted: false
+                action: "deny"
+                reason: "glob_conflict"
+                conflict_pr: first_conflict_pr
+                conflicting_globs: sort_unique_strings(raw_conflicts)
+            })
+        } else {
+            let action = if (has_stale_lease(stale_prs, r.pr_number)) {
+                "reclaim_stale"
+            } else {
+                "grant"
+            }
+            decisions.push(ArbitrateDecision {
+                pr_number: r.pr_number
+                shard_id: r.shard_id.clone()
+                granted: true
+                action: action
+                reason: "granted"
+                conflict_pr: 0
+                conflicting_globs: []
+            })
+            granted_sets.push(HeldGlobSet {
+                pr_number: r.pr_number
+                owned_globs: r.owned_globs.clone()
+            })
+        }
+    }
+
+    ArbitrateResponse {
+        ok: true
+        backend: "blood_s0"
+        decisions: decisions
+        error: ""
+        error_code: ""
+    }
+}

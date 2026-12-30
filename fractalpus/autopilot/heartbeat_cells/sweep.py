@@ -25,7 +25,7 @@ from .card_state import (
     _is_unknown_run_state,
     _parse_ts_epoch,
 )
-from .governor import _jev_check_ambiguity
+from .governor import _jev_check_ambiguity, compute_repo_activity_fingerprint
 
 
 class _SweepMixin:
@@ -264,10 +264,59 @@ class _SweepMixin:
         ci_fn = _f("card_issue", card_issue)
 
         now = self.clock()
+        fp = compute_repo_activity_fingerprint(self.repo_root, self.shifts_dir)
+        all_cards_by_cid, cards = self._load_cards_snapshot()
+
+        if len(cards) == 0:
+            gov = self.governor.evaluate()
+            if self._last_idle_fingerprint is not None and fp == self._last_idle_fingerprint:
+                self._idle_streak += 1
+                next_sleep = min(
+                    float(self.idle_backoff_ceiling_sec),
+                    max(1.0, float(self.interval)) * (2 ** min(self._idle_streak, 10)),
+                )
+                return {
+                    "ok": True,
+                    "idle": True,
+                    "idle_short_circuited": True,
+                    "idle_streak": self._idle_streak,
+                    "next_sleep_sec": next_sleep,
+                    "scanned_cards": 0,
+                    "skipped_stale_history": 0,
+                    "waiting_parents_protected": 0,
+                    "post_child_done_grace_protected": 0,
+                    "standing_by_protected": 0,
+                    "false_reaps": 0,
+                    "actions": [],
+                    "stuck_swarm_events": [],
+                    "governor": gov,
+                    "dry_run": self.dry_run,
+                }
+            self._last_idle_fingerprint = fp
+            self._idle_streak = 0
+            return {
+                "ok": True,
+                "idle": True,
+                "idle_short_circuited": False,
+                "idle_streak": self._idle_streak,
+                "next_sleep_sec": float(max(1, self.interval)),
+                "scanned_cards": 0,
+                "skipped_stale_history": 0,
+                "waiting_parents_protected": 0,
+                "post_child_done_grace_protected": 0,
+                "standing_by_protected": 0,
+                "false_reaps": 0,
+                "actions": [],
+                "stuck_swarm_events": [],
+                "governor": gov,
+                "dry_run": self.dry_run,
+            }
+
+        self._idle_streak = 0
+        self._last_idle_fingerprint = None
         state: dict[str, Any] = read_json(self.state_path, {"lanes": {}})
         lanes: dict[str, Any] = state.setdefault("lanes", {})
         gov = self.governor.evaluate()
-        all_cards_by_cid, cards = self._load_cards_snapshot()
         actions: list[dict[str, Any]] = []
         skipped_stale_history = 0
         waiting_parents_protected = 0
@@ -511,6 +560,10 @@ class _SweepMixin:
 
         return {
             "ok": True,
+            "idle": False,
+            "idle_short_circuited": False,
+            "idle_streak": 0,
+            "next_sleep_sec": float(max(1, self.interval)),
             "scanned_cards": len(cards),
             "skipped_stale_history": skipped_stale_history,
             "waiting_parents_protected": waiting_parents_protected,

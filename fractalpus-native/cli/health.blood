@@ -80,6 +80,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "stigmergy_s0",
         "release_verify_s0",
         "bus_router_s0",
+        "train_queue_s0",
         "sys_ffi",
         "cli",
     ]

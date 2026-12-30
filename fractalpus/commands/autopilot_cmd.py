@@ -18,6 +18,7 @@ from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
     spawn_detached_autopilot,
 )
 from fractalpus.commands import CommandSpec
+from fractalpus.subprocess_utils import windows_pythonw_executable
 
 
 def _resolve_repo(repo_arg: str | None) -> Path:
@@ -83,7 +84,7 @@ def _start_detached_background(
         }
 
     cmd = [
-        sys.executable,
+        windows_pythonw_executable(sys.executable),
         "-B",
         "-m",
         "fractalpus.cli",

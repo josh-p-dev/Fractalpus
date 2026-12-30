@@ -151,6 +151,44 @@ def windows_silent_subprocess_kwargs(
     return {"creationflags": int(creationflags)} if creationflags else {}
 
 
+def windows_pythonw_executable(
+    python_exe: str | Path | None = None,
+    *,
+    platform: str | None = None,
+) -> str:
+    """Return sibling ``pythonw.exe`` on Windows when ``python_exe`` is ``python[.exe]``."""
+    exe = sys.executable if python_exe is None else python_exe
+    target_platform = platform if platform is not None else sys.platform
+    if target_platform != "win32":
+        return str(exe)
+    exe_path = Path(exe)
+    if exe_path.name.lower() in {"python.exe", "python"}:
+        candidate = exe_path.with_name("pythonw.exe")
+        if candidate.is_file():
+            return str(candidate)
+    return str(exe)
+
+
+def resolve_windowless_executable(
+    executable: str | Path,
+    *,
+    platform: str | None = None,
+) -> str:
+    """Prefer GUI-subsystem windowless sibling executables on Windows when present."""
+    target_platform = platform if platform is not None else sys.platform
+    if target_platform != "win32":
+        return str(executable)
+    exe_path = Path(executable)
+    name_low = exe_path.name.lower()
+    if name_low in {"python.exe", "python"}:
+        return windows_pythonw_executable(executable, platform=target_platform)
+    if name_low in {"fractalpus-native.exe", "fractalpus-native"}:
+        candidate = exe_path.with_name("fractalpus-nativew.exe")
+        if candidate.is_file():
+            return str(candidate)
+    return str(executable)
+
+
 def spawn_managed_subprocess(
     args: Sequence[str],
     *,
@@ -263,7 +301,11 @@ def _find_proc_hygiene_s0_command(repo_root: Path | str | None = None) -> list[s
     if which_direct:
         return [which_direct]
 
-    cli_names = ("fractalpus-native.exe", "fractalpus-native") if sys.platform == "win32" else ("fractalpus-native",)
+    cli_names = (
+        ("fractalpus-nativew.exe", "fractalpus-native.exe", "fractalpus-native")
+        if sys.platform == "win32"
+        else ("fractalpus-native",)
+    )
     cli_dirs = (
         root / "fractalpus-native" / "target" / "release",
         root / "fractalpus-native" / "target" / "debug",
@@ -275,7 +317,11 @@ def _find_proc_hygiene_s0_command(repo_root: Path | str | None = None) -> list[s
             candidate = directory / name
             if candidate.is_file():
                 return [str(candidate), "proc-hygiene-s0"]
-    which_cli = shutil.which("fractalpus-native")
+    which_cli = (
+        (shutil.which("fractalpus-nativew") or shutil.which("fractalpus-native"))
+        if sys.platform == "win32"
+        else shutil.which("fractalpus-native")
+    )
     if which_cli:
         return [which_cli, "proc-hygiene-s0"]
     return None
@@ -651,8 +697,10 @@ __all__ = [
     "build_powershell_command",
     "normalize_powershell_args",
     "popen_host_polite",
+    "resolve_windowless_executable",
     "spawn_managed_subprocess",
     "track_managed_subprocess_pid",
     "validate_exact_numeric_pid",
+    "windows_pythonw_executable",
     "windows_silent_subprocess_kwargs",
 ]

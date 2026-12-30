@@ -10,16 +10,20 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import fnmatch
 import json
 import os
 from pathlib import Path
 import random
 import re
+import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 if os.name == "nt":
     import msvcrt
@@ -287,6 +291,68 @@ class MainMergeLockReceipt:
             "lock_path": self.lock_path,
             "pid": self.pid,
         }
+
+
+@dataclass
+class LeaseArbitrationDecision:
+    pr_number: int
+    shard_id: str
+    granted: bool
+    action: str
+    reason: str
+    conflict_pr: int = 0
+    conflicting_globs: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pr_number": self.pr_number,
+            "shard_id": self.shard_id,
+            "granted": self.granted,
+            "action": self.action,
+            "reason": self.reason,
+            "conflict_pr": self.conflict_pr,
+            "conflicting_globs": list(self.conflicting_globs),
+        }
+
+
+@dataclass
+class LeaseArbitrationReceipt:
+    backend: str
+    latency_ms: float
+    binary_path: str
+    fallback_reason: str = ""
+    decisions: list[LeaseArbitrationDecision] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "latency_ms": self.latency_ms,
+            "binary_path": self.binary_path,
+            "fallback_reason": self.fallback_reason,
+            "decisions": [d.to_dict() for d in self.decisions],
+        }
+
+
+def _globs_overlap(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if ("*" in a or "?" in a) and fnmatch.fnmatchcase(b, a):
+        return True
+    if ("*" in b or "?" in b) and fnmatch.fnmatchcase(a, b):
+        return True
+    return False
+
+
+def _overlapping_globs(req_globs: Sequence[str], held_globs: Sequence[str]) -> list[str]:
+    if not req_globs or not held_globs:
+        return []
+    hits: set[str] = set()
+    for rg in req_globs:
+        for hg in held_globs:
+            if _globs_overlap(rg, hg):
+                hits.add(rg)
+                break
+    return sorted(hits)
 
 
 def parse_legacy_claim_text(
@@ -832,6 +898,319 @@ class PRLeaseRegistry:
                 "holder": existing.to_dict(),
             }
 
+    def handoff_lease(
+        self,
+        pr_number: int,
+        from_token: str,
+        to_shard_id: str,
+        to_conversation_id: str,
+        *,
+        ttl_sec: float | None = None,
+        owned_globs: Sequence[str] | None = None,
+    ) -> LeaseClaimResult:
+        """Atomically hand off an active PR lease when ``from_token`` matches the holder."""
+        num = _validate_pr_number(pr_number)
+        if not to_shard_id or not to_shard_id.strip():
+            raise ValueError("to_shard_id must be a non-empty string")
+        ttl = self.default_ttl_sec if ttl_sec is None else float(ttl_sec)
+        if ttl <= 0:
+            raise ValueError(f"ttl_sec must be positive, got {ttl!r}")
+
+        target = self.claim_path(num)
+        lock_path = self._sidecar_lock_path(num)
+
+        with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
+            now = float(self._clock())
+            existing = self._read_claim_file(target, num) if target.exists() else None
+            if existing is None:
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=to_shard_id,
+                    reason="not_found",
+                    lease=None,
+                    holder=None,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
+            if existing.is_expired(now):
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=to_shard_id,
+                    reason="lease_expired",
+                    lease=None,
+                    holder=existing,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
+            if not from_token or existing.lease_token != from_token:
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=to_shard_id,
+                    reason="token_mismatch",
+                    lease=None,
+                    holder=existing,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
+
+            new_meta = dict(existing.metadata)
+            if owned_globs is not None:
+                new_meta["owned_globs"] = [str(g) for g in owned_globs]
+            new_meta["handed_off_from"] = existing.shard_id
+
+            handed = PRLease(
+                schema_version=PR_LEASE_SCHEMA_VERSION,
+                pr_number=num,
+                shard_id=to_shard_id,
+                conversation_id=to_conversation_id,
+                lease_token=uuid.uuid4().hex,
+                acquired_at=now,
+                acquired_utc=_utc_iso(now),
+                expires_at=now + ttl,
+                expires_utc=_utc_iso(now + ttl),
+                ttl_sec=ttl,
+                renew_count=0,
+                action=existing.action,
+                pid=os.getpid(),
+                metadata=new_meta,
+                legacy_format=False,
+            )
+            _atomic_replace(target, self._serialize_lease(handed))
+            return LeaseClaimResult(
+                acquired=True,
+                pr_number=num,
+                shard_id=to_shard_id,
+                reason="handed_off",
+                lease=handed,
+                holder=handed,
+                reclaimed_stale=False,
+                lease_token=handed.lease_token,
+                claim_path=str(target),
+            )
+
+    def arbitrate_pr_leases(
+        self,
+        requests: Sequence[Mapping[str, Any]],
+        *,
+        now: float | None = None,
+        force_python: bool = False,
+    ) -> LeaseArbitrationReceipt:
+        """Arbitrate PR lease requests via S0 ``train_queue_s0`` with Python fallback."""
+        current_now = float(self._clock()) if now is None else float(now)
+        all_leases = self.list_leases(include_expired=True)
+        active_leases_payload = [
+            {
+                "pr_number": lease.pr_number,
+                "shard_id": lease.shard_id,
+                "lease_token": lease.lease_token,
+                "expires_at": float(lease.expires_at),
+                "owned_globs": [str(g) for g in (lease.metadata.get("owned_globs") or [])],
+            }
+            for lease in all_leases
+        ]
+        requests_payload = [
+            {
+                "pr_number": int(req["pr_number"]),
+                "shard_id": str(req["shard_id"]),
+                "owned_globs": [str(g) for g in (req.get("owned_globs") or [])],
+                "priority": int(req.get("priority", 0)),
+                "handoff_from_token": str(req.get("handoff_from_token") or ""),
+            }
+            for req in requests
+        ]
+
+        bin_path: Path | None = None
+        fallback_reason = "force_python"
+        if not force_python:
+            try:
+                from fractalpus.autopilot.merge_train_v2 import resolve_train_queue_s0_binary
+
+                bin_path = resolve_train_queue_s0_binary()
+            except Exception:
+                bin_path = None
+
+            if bin_path is None:
+                fallback_reason = "binary_not_found"
+            else:
+                t0 = time.perf_counter()
+                try:
+                    proc = subprocess.run(
+                        [str(bin_path), "arbitrate"],
+                        input=json.dumps(
+                            {
+                                "now": current_now,
+                                "active_leases": active_leases_payload,
+                                "requests": requests_payload,
+                            }
+                        ),
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0,
+                        check=False,
+                        **windows_silent_subprocess_kwargs(),
+                    )
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    if proc.returncode == 0:
+                        parsed = json.loads(proc.stdout)
+                        if isinstance(parsed, dict) and parsed.get("ok") is True:
+                            decisions: list[LeaseArbitrationDecision] = []
+                            for item in parsed.get("decisions", []):
+                                if isinstance(item, Mapping):
+                                    decisions.append(
+                                        LeaseArbitrationDecision(
+                                            pr_number=int(item.get("pr_number", 0)),
+                                            shard_id=str(item.get("shard_id", "")),
+                                            granted=bool(item.get("granted", False)),
+                                            action=str(item.get("action", "")),
+                                            reason=str(item.get("reason", "")),
+                                            conflict_pr=int(item.get("conflict_pr", 0)),
+                                            conflicting_globs=[
+                                                str(g) for g in (item.get("conflicting_globs") or [])
+                                            ],
+                                        )
+                                    )
+                            return LeaseArbitrationReceipt(
+                                backend="blood_s0",
+                                latency_ms=latency_ms,
+                                binary_path=str(bin_path),
+                                fallback_reason="",
+                                decisions=decisions,
+                            )
+                        fallback_reason = (
+                            str(parsed.get("error_code") or "invalid_response")
+                            if isinstance(parsed, dict)
+                            else "invalid_response"
+                        )
+                    else:
+                        fallback_reason = f"exit_code:{proc.returncode}"
+                except subprocess.TimeoutExpired:
+                    fallback_reason = "timeout"
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    fallback_reason = f"{type(exc).__name__}"
+
+        # Pure-Python arbitration fallback.
+        t0 = time.perf_counter()
+        live_by_pr: dict[int, dict[str, Any]] = {}
+        expired_prs: set[int] = set()
+        for entry in active_leases_payload:
+            pr_num = int(entry["pr_number"])
+            if float(entry["expires_at"]) <= current_now:
+                expired_prs.add(pr_num)
+            else:
+                live_by_pr[pr_num] = entry
+
+        sorted_requests = sorted(
+            requests_payload,
+            key=lambda r: (-int(r["priority"]), int(r["pr_number"])),
+        )
+        granted_globs: list[tuple[int, list[str]]] = []
+        decisions_py: list[LeaseArbitrationDecision] = []
+
+        for req in sorted_requests:
+            pr_num = int(req["pr_number"])
+            shard_id = str(req["shard_id"])
+            req_globs = list(req["owned_globs"])
+            handoff_token = str(req["handoff_from_token"])
+
+            holder = live_by_pr.get(pr_num)
+            if holder is not None:
+                if handoff_token and handoff_token == str(holder["lease_token"]):
+                    decisions_py.append(
+                        LeaseArbitrationDecision(
+                            pr_number=pr_num,
+                            shard_id=shard_id,
+                            granted=True,
+                            action="handoff",
+                            reason="handoff_approved",
+                        )
+                    )
+                    granted_globs.append((pr_num, req_globs))
+                elif shard_id == str(holder["shard_id"]):
+                    decisions_py.append(
+                        LeaseArbitrationDecision(
+                            pr_number=pr_num,
+                            shard_id=shard_id,
+                            granted=True,
+                            action="renew",
+                            reason="same_shard_renew",
+                        )
+                    )
+                    granted_globs.append((pr_num, req_globs))
+                else:
+                    decisions_py.append(
+                        LeaseArbitrationDecision(
+                            pr_number=pr_num,
+                            shard_id=shard_id,
+                            granted=False,
+                            action="deny",
+                            reason="already_leased",
+                            conflict_pr=int(holder["pr_number"]),
+                            conflicting_globs=[],
+                        )
+                    )
+                continue
+
+            conflict_pr = 0
+            conflicting: list[str] = []
+            for other_pr, other_entry in live_by_pr.items():
+                if other_pr == pr_num:
+                    continue
+                ov = _overlapping_globs(req_globs, other_entry["owned_globs"])
+                if ov:
+                    conflict_pr = other_pr
+                    conflicting = ov
+                    break
+
+            if not conflict_pr:
+                for other_pr, other_globs in granted_globs:
+                    if other_pr == pr_num:
+                        continue
+                    ov = _overlapping_globs(req_globs, other_globs)
+                    if ov:
+                        conflict_pr = other_pr
+                        conflicting = ov
+                        break
+
+            if conflict_pr:
+                decisions_py.append(
+                    LeaseArbitrationDecision(
+                        pr_number=pr_num,
+                        shard_id=shard_id,
+                        granted=False,
+                        action="deny",
+                        reason="glob_conflict",
+                        conflict_pr=conflict_pr,
+                        conflicting_globs=conflicting,
+                    )
+                )
+            else:
+                action = "reclaim_stale" if pr_num in expired_prs else "grant"
+                decisions_py.append(
+                    LeaseArbitrationDecision(
+                        pr_number=pr_num,
+                        shard_id=shard_id,
+                        granted=True,
+                        action=action,
+                        reason="granted",
+                    )
+                )
+                granted_globs.append((pr_num, req_globs))
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return LeaseArbitrationReceipt(
+            backend="python_fallback",
+            latency_ms=latency_ms,
+            binary_path=str(bin_path) if bin_path is not None else "",
+            fallback_reason=fallback_reason,
+            decisions=decisions_py,
+        )
+
     def inspect_lease(self, pr_number: int) -> PRLease | None:
         num = _validate_pr_number(pr_number)
         target = self.claim_path(num)
@@ -1091,17 +1470,59 @@ def main_merge_lock(
         yield receipt
 
 
+def handoff_lease(
+    pr_number: int,
+    from_token: str,
+    to_shard_id: str,
+    to_conversation_id: str,
+    *,
+    ttl_sec: float | None = None,
+    owned_globs: Sequence[str] | None = None,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> LeaseClaimResult:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    return registry.handoff_lease(
+        pr_number,
+        from_token,
+        to_shard_id,
+        to_conversation_id,
+        ttl_sec=ttl_sec,
+        owned_globs=owned_globs,
+    )
+
+
+def arbitrate_pr_leases(
+    requests: Sequence[Mapping[str, Any]],
+    *,
+    now: float | None = None,
+    force_python: bool = False,
+    leases_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> LeaseArbitrationReceipt:
+    registry = PRLeaseRegistry(leases_dir=leases_dir, repo_root=repo_root)
+    return registry.arbitrate_pr_leases(
+        requests,
+        now=now,
+        force_python=force_python,
+    )
+
+
 __all__ = [
     "PR_LEASE_SCHEMA_VERSION",
     "PRLease",
     "LeaseClaimResult",
     "MainMergeLockReceipt",
+    "LeaseArbitrationDecision",
+    "LeaseArbitrationReceipt",
     "PRLeaseRegistry",
     "resolve_default_leases_dir",
     "parse_legacy_claim_text",
     "claim_pr",
     "renew_lease",
     "release_lease",
+    "handoff_lease",
+    "arbitrate_pr_leases",
     "inspect_lease",
     "list_leases",
     "reap_expired_leases",

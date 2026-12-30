@@ -24,7 +24,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fractalpus.subprocess_utils import build_powershell_command
+from fractalpus.subprocess_utils import (
+    build_powershell_command,
+    windows_silent_subprocess_kwargs,
+)
 
 _DEFAULT_STALE_AFTER_SECONDS = 120.0
 _SUBPROCESS_TIMEOUT_SECONDS = 10.0
@@ -286,6 +289,7 @@ def _detect_live_git_pids_windows() -> list[int]:
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             return _parse_windows_tasklist_csv(proc.stdout)
@@ -304,6 +308,7 @@ def _detect_live_git_pids_windows() -> list[int]:
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             raw = proc.stdout.strip()
@@ -333,6 +338,7 @@ def _detect_live_git_pids_posix() -> list[int]:
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         # pgrep returns 0 when matches found, 1 when no matches, >=2 on error.
         if proc.returncode == 0:
@@ -351,6 +357,7 @@ def _detect_live_git_pids_posix() -> list[int]:
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             pids: list[int] = []

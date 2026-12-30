@@ -10,16 +10,20 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import hashlib
 import inspect
 import io
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,9 +44,12 @@ from fractalpus.local_self_upgrade import (
     run_local_self_upgrade_cli,
 )
 from fractalpus.upgrade_cells.activation_receipt import (
+    PLUGIN_RECEIPT_NAME,
     build_activation_receipt,
     compute_file_sha256,
+    normalize_stage_timings,
     probe_all_local_pythons,
+    probe_python_site_packages_version,
     read_plugin_json_version,
     write_activation_receipts,
 )
@@ -52,6 +59,325 @@ from fractalpus.upgrade_cells.shadow_eviction import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+PLUGIN_COPY_EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".ops",
+        ".worktrees",
+        "worktrees",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "__pycache__",
+        "build",
+        "dist",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+    }
+)
+
+_DEP_LOCK_FILES: tuple[str, ...] = (
+    "pyproject.toml",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "uv.lock",
+    "poetry.lock",
+)
+_PLUGIN_STATE_DIR_NAME: str = ".fractalpus-plugin-state"
+_DEP_HASH_CACHE_FILENAME: str = "dependency_lock_hash.txt"
+_REPEATED_STAGING_PREFIX_RE = re.compile(r"^(?:staging-)+", re.IGNORECASE)
+
+
+def is_excluded_plugin_relpath(
+    rel_path: Path | str,
+    *,
+    excluded_dirs: frozenset[str] = PLUGIN_COPY_EXCLUDED_DIRS,
+) -> bool:
+    """Return True if any path segment in ``rel_path`` is in ``excluded_dirs``."""
+    parts = Path(rel_path).parts
+    return any(part in excluded_dirs for part in parts)
+
+
+def plugin_copy_ignore(directory: str, names: list[str]) -> set[str]:
+    """``shutil.copytree`` ignore callback excluding dev/build/worktree directories."""
+    _ = directory
+    return {name for name in names if name in PLUGIN_COPY_EXCLUDED_DIRS}
+
+
+def resolve_clean_staging_dir(
+    plugins_dir: Path | str,
+    *,
+    prefix: str = "staging",
+    pid: int | None = None,
+    nonce: str | None = None,
+) -> Path:
+    """Resolve a non-nested plugin staging dir under ``.fractalpus-plugin-state``.
+
+    Deduplicates any trailing ``.fractalpus-plugin-state`` segments on ``plugins_dir``
+    and collapses repeated ``staging-`` prefixes in ``prefix``.
+    """
+    base = Path(plugins_dir).expanduser()
+    parts = list(base.parts)
+    while parts and parts[-1] == _PLUGIN_STATE_DIR_NAME:
+        parts.pop()
+    clean_plugins_dir = Path(*parts) if parts else base
+
+    raw_prefix = str(prefix or "staging").strip()
+    if raw_prefix:
+        if _REPEATED_STAGING_PREFIX_RE.match(raw_prefix):
+            remainder = _REPEATED_STAGING_PREFIX_RE.sub("", raw_prefix).strip("-")
+            clean_prefix = f"staging-{remainder}" if remainder else "staging"
+        else:
+            clean_prefix = raw_prefix.rstrip("-") or "staging"
+    else:
+        clean_prefix = "staging"
+
+    resolved_pid = os.getpid() if pid is None else int(pid)
+    resolved_nonce = uuid.uuid4().hex[:8] if nonce is None else str(nonce).strip()
+    return (
+        clean_plugins_dir
+        / _PLUGIN_STATE_DIR_NAME
+        / f"{clean_prefix}-{resolved_pid}-{resolved_nonce}"
+    )
+
+
+def _dependency_lock_cache_path(repo_root: Path, cache_dir: Path | None = None) -> Path:
+    base = Path(cache_dir).expanduser() if cache_dir is not None else (repo_root / ".ops" / "upgrade_cache")
+    return base / _DEP_HASH_CACHE_FILENAME
+
+
+def compute_dependency_lock_hash(repo_root: Path | str) -> str:
+    """Compute SHA-256 across dependency manifest/lock files present in ``repo_root``."""
+    root = Path(repo_root).expanduser()
+    hasher = hashlib.sha256()
+    for rel_name in _DEP_LOCK_FILES:
+        target = root / rel_name
+        if not target.is_file():
+            continue
+        hasher.update(rel_name.encode("utf-8"))
+        hasher.update(b"\x00")
+        try:
+            with target.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    hasher.update(chunk)
+        except OSError:
+            continue
+        hasher.update(b"\x00")
+    return hasher.hexdigest().lower()
+
+
+def should_use_no_deps_wheel_install(
+    repo_root: Path | str,
+    *,
+    cache_dir: Path | None = None,
+    force_deps: bool = False,
+) -> tuple[bool, str]:
+    """Return ``(use_no_deps, current_dep_hash)`` based on cached dependency lock hash."""
+    root = Path(repo_root).expanduser()
+    current_hash = compute_dependency_lock_hash(root)
+    if force_deps:
+        return (False, current_hash)
+    cache_path = _dependency_lock_cache_path(root, cache_dir=cache_dir)
+    if not cache_path.is_file():
+        return (False, current_hash)
+    try:
+        cached_hash = cache_path.read_text(encoding="utf-8-sig").strip().lower()
+    except OSError:
+        return (False, current_hash)
+    return (bool(cached_hash) and cached_hash == current_hash, current_hash)
+
+
+def record_dependency_lock_hash(
+    repo_root: Path | str,
+    dep_hash: str,
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Persist ``dep_hash`` to the dependency lock hash cache and return the path."""
+    root = Path(repo_root).expanduser()
+    cache_path = _dependency_lock_cache_path(root, cache_dir=cache_dir)
+    _atomic_write_bytes(cache_path, (str(dep_hash or "").strip().lower() + "\n").encode("utf-8"))
+    return cache_path
+
+
+def _install_file_incremental(
+    src_file: Path,
+    dest_file: Path,
+    *,
+    use_hardlinks: bool = True,
+) -> tuple[bool, bool]:
+    """Install ``src_file`` to ``dest_file`` atomically.
+
+    Returns ``(updated, hardlinked)``.
+    """
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_file.parent / f".{dest_file.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    hardlinked = False
+    try:
+        if use_hardlinks:
+            try:
+                os.link(src_file, tmp_path)
+                hardlinked = True
+            except OSError:
+                _atomic_copy_file(src_file, tmp_path)
+        else:
+            _atomic_copy_file(src_file, tmp_path)
+        os.replace(tmp_path, dest_file)
+        return (True, hardlinked)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def sync_plugin_tree_incremental(
+    source_dir: Path | str,
+    dest_dir: Path | str,
+    *,
+    excluded_dirs: frozenset[str] = PLUGIN_COPY_EXCLUDED_DIRS,
+    use_hardlinks: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Incrementally sync ``source_dir`` into ``dest_dir``, pruning excluded/stale entries."""
+    started = time.perf_counter()
+    src_root = Path(source_dir).expanduser().resolve()
+    dst_root = Path(dest_dir).expanduser().resolve()
+
+    unchanged_count = 0
+    updated_count = 0
+    hardlinked_count = 0
+    pruned_count = 0
+    excluded_dirs_skipped: list[str] = []
+    seen_rel_files: set[str] = set()
+
+    if not dry_run:
+        dst_root.mkdir(parents=True, exist_ok=True)
+
+    for dirpath, dirnames, filenames in os.walk(src_root, topdown=True):
+        dir_p = Path(dirpath)
+        rel_dir = dir_p.relative_to(src_root)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            if dname in excluded_dirs:
+                excluded_rel = (rel_dir / dname).as_posix() if str(rel_dir) != "." else dname
+                excluded_dirs_skipped.append(excluded_rel)
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            src_file = dir_p / fname
+            rel_file = src_file.relative_to(src_root)
+            if is_excluded_plugin_relpath(rel_file, excluded_dirs=excluded_dirs):
+                continue
+            rel_posix = rel_file.as_posix()
+            seen_rel_files.add(rel_posix)
+            dst_file = dst_root / rel_file
+
+            try:
+                src_stat = src_file.stat()
+            except OSError:
+                continue
+
+            if dst_file.is_file():
+                try:
+                    dst_stat = dst_file.stat()
+                except OSError:
+                    dst_stat = None
+                if dst_stat is not None and dst_stat.st_size == src_stat.st_size:
+                    if dst_stat.st_mtime_ns == src_stat.st_mtime_ns:
+                        unchanged_count += 1
+                        continue
+                    src_sha = compute_file_sha256(src_file)
+                    dst_sha = compute_file_sha256(dst_file)
+                    if src_sha and src_sha == dst_sha:
+                        unchanged_count += 1
+                        continue
+
+            if dry_run:
+                updated_count += 1
+                continue
+
+            did_update, did_hardlink = _install_file_incremental(
+                src_file,
+                dst_file,
+                use_hardlinks=use_hardlinks,
+            )
+            if did_update:
+                updated_count += 1
+            if did_hardlink:
+                hardlinked_count += 1
+
+    if dst_root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(dst_root, topdown=False):
+            dir_p = Path(dirpath)
+            rel_dir = dir_p.relative_to(dst_root)
+            if is_excluded_plugin_relpath(rel_dir, excluded_dirs=excluded_dirs):
+                continue
+            for fname in filenames:
+                if fname == PLUGIN_RECEIPT_NAME and str(rel_dir) == ".":
+                    continue
+                dst_file = dir_p / fname
+                rel_posix = dst_file.relative_to(dst_root).as_posix()
+                if rel_posix not in seen_rel_files:
+                    pruned_count += 1
+                    if not dry_run:
+                        try:
+                            dst_file.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            if dir_p != dst_root:
+                try:
+                    if not any(dir_p.iterdir()):
+                        pruned_count += 1
+                        if not dry_run:
+                            dir_p.rmdir()
+                except OSError:
+                    pass
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    return {
+        "ok": True,
+        "source": str(src_root),
+        "destination": str(dst_root),
+        "unchanged_count": unchanged_count,
+        "updated_count": updated_count,
+        "hardlinked_count": hardlinked_count,
+        "pruned_count": pruned_count,
+        "excluded_dirs_skipped": sorted(excluded_dirs_skipped),
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def run_fast_post_upgrade_canary(
+    *,
+    repo_root: Path,
+    plugins_dir: Path,
+    python_exe: str | None = None,
+    timeout_s: float = 8.0,
+) -> dict[str, Any]:
+    """Run a single consolidated out-of-CWD Python probe plus plugin manifest check."""
+    _ = repo_root
+    started = time.perf_counter()
+    exe = str(python_exe).strip() if python_exe else sys.executable
+    probe = probe_python_site_packages_version(exe, timeout=timeout_s)
+    plugin_json_version = read_plugin_json_version(Path(plugins_dir) / "fractalpus")
+    canary_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    ok = bool(probe.get("ok"))
+    error = str(probe.get("error") or "").strip()
+    return {
+        "ok": ok,
+        "version": str(probe.get("version") or "").strip(),
+        "plugin_json_version": plugin_json_version,
+        "canary_ms": canary_ms,
+        "subprocess_count": 1,
+        "error": "" if ok else error,
+    }
 
 
 def _is_retryable_rmtree_error(exc: OSError) -> bool:
@@ -589,12 +915,21 @@ def run_local_main_with_full_sync(
                 "receipt_paths": {},
             }
 
+    total_start = time.perf_counter()
+    stage_timings_raw: dict[str, float] = {
+        "download_ms": 0.0,
+        "wheel_install_ms": 0.0,
+        "plugin_sync_ms": 0.0,
+        "canary_ms": 0.0,
+    }
+
     # Step 2: Execute local-main upgrade runner under resilient shadow eviction.
     runner = upgrade_runner or run_local_self_upgrade_cli
     capture_json = bool(getattr(args, "json", False))
     upgrade_result: dict[str, Any] | None = None
     upgrade_output: str | None = None
     upgrade_ok = True
+    plugin_sync_start = time.perf_counter()
     with resilient_shadow_eviction_context(p_dir) as evict_ctx:
         try:
             if capture_json:
@@ -636,6 +971,8 @@ def run_local_main_with_full_sync(
                     "receipt_paths": {},
                 }
             raise
+
+    stage_timings_raw["plugin_sync_ms"] = round((time.perf_counter() - plugin_sync_start) * 1000.0, 2)
 
     if rc != 0:
         upgrade_ok = False
@@ -698,16 +1035,22 @@ def run_local_main_with_full_sync(
         target_sha = ""
 
     # Step 4: Probe all local Pythons strictly out-of-CWD.
+    canary_start = time.perf_counter()
     python_site_packages = probe_all_local_pythons(repo_root=root, prober=python_prober)
+    stage_timings_raw["canary_ms"] = round((time.perf_counter() - canary_start) * 1000.0, 2)
 
     # Step 5: Ensure wheel is installed across all missing/stale discovered Pythons (real runs only).
     norm_target = target_version.lstrip("v")
+    force_deps = bool(getattr(args, "force_deps", False))
+    use_no_deps, dep_lock_hash = should_use_no_deps_wheel_install(root, force_deps=force_deps)
     wheel_sync: dict[str, Any] = {
         "attempted": False,
         "ok": True,
         "stale_interpreters": [],
         "results": [],
         "error": "",
+        "no_deps_fast_path": use_no_deps,
+        "dependency_lock_hash": dep_lock_hash,
     }
     if rc == 0 and not dry_run and not upgrade_deferred and python_prober is None:
         stale_interpreters = [
@@ -719,6 +1062,7 @@ def run_local_main_with_full_sync(
         wheel_sync["stale_interpreters"] = stale_interpreters
         if stale_interpreters:
             wheel_sync["attempted"] = True
+            wheel_install_start = time.perf_counter()
             try:
                 cached_wheel = (
                     _read_cached_wheel_info(
@@ -729,11 +1073,17 @@ def run_local_main_with_full_sync(
                     if target_sha
                     else None
                 )
+                install_kwargs: dict[str, Any] = {"expected_version": target_version}
+                try:
+                    if "no_deps" in inspect.signature(install_wheel_across_interpreters).parameters:
+                        install_kwargs["no_deps"] = use_no_deps
+                except (TypeError, ValueError):
+                    pass
                 if cached_wheel is not None:
                     install_results = install_wheel_across_interpreters(
                         cached_wheel["wheel_path"],
                         stale_interpreters,
-                        expected_version=target_version,
+                        **install_kwargs,
                     )
                     wheel_info = cached_wheel
                 else:
@@ -751,10 +1101,15 @@ def run_local_main_with_full_sync(
                         install_results = install_wheel_across_interpreters(
                             wheel_info["wheel_path"],
                             stale_interpreters,
-                            expected_version=target_version,
+                            **install_kwargs,
                         )
                 wheel_sync["results"] = install_results
                 wheel_sync["ok"] = all(bool(r.get("ok")) for r in install_results)
+                if wheel_sync["ok"] and dep_lock_hash:
+                    try:
+                        record_dependency_lock_hash(root, dep_lock_hash)
+                    except OSError:
+                        pass
                 if not wheel_sync["ok"]:
                     failed_parts: list[str] = []
                     for item in install_results:
@@ -772,10 +1127,20 @@ def run_local_main_with_full_sync(
                     wheel_sync["error"] = "; ".join(failed_parts) or "wheel install failed"
                 wheel_sync["wheel_name"] = wheel_info.get("wheel_name", "")
                 wheel_sync["wheel_sha256"] = wheel_info.get("wheel_sha256", "")
+                canary_start = time.perf_counter()
                 python_site_packages = probe_all_local_pythons(repo_root=root, prober=None)
+                stage_timings_raw["canary_ms"] = round(
+                    stage_timings_raw["canary_ms"] + (time.perf_counter() - canary_start) * 1000.0,
+                    2,
+                )
             except Exception as exc:  # noqa: BLE001
                 wheel_sync["ok"] = False
                 wheel_sync["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                stage_timings_raw["wheel_install_ms"] = round(
+                    (time.perf_counter() - wheel_install_start) * 1000.0,
+                    2,
+                )
     elif dry_run:
         wheel_sync["skipped"] = "dry_run"
     elif upgrade_deferred:
@@ -850,6 +1215,8 @@ def run_local_main_with_full_sync(
     recycled_mcp_pids = _read_latest_recycled_mcp_pids(root)
 
     # Step 8: Build and (only on live full success) persist both activation receipts.
+    stage_timings_raw["total_ms"] = round((time.perf_counter() - total_start) * 1000.0, 2)
+    stage_timings = normalize_stage_timings(stage_timings_raw)
     receipt = build_activation_receipt(
         activated_version=target_version,
         activated_commit_sha=target_sha,
@@ -858,6 +1225,7 @@ def run_local_main_with_full_sync(
         native_binary_sha256=native_sha,
         recycled_mcp_pids=recycled_mcp_pids,
         source="local_main",
+        stage_timings=stage_timings,
     )
     receipt_paths: dict[str, Any] = {}
     write_errors: Any = None
@@ -936,6 +1304,12 @@ def run_local_main_with_full_sync(
         "native_sync": native_sync,
         "lockfile_sync": lockfile_sync,
         "python_site_packages": python_site_packages,
+        "stage_timings": stage_timings,
+        "download_ms": stage_timings["download_ms"],
+        "wheel_install_ms": stage_timings["wheel_install_ms"],
+        "plugin_sync_ms": stage_timings["plugin_sync_ms"],
+        "canary_ms": stage_timings["canary_ms"],
+        "total_ms": stage_timings["total_ms"],
         "receipt": receipt,
         "receipt_paths": receipt_paths,
     }

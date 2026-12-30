@@ -12,13 +12,14 @@ and imposes no invented slot or budget caps.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from fractalpus.epistemic_calibration.verifier_brier_engine import (
     build_decision_envelope,
@@ -30,10 +31,11 @@ _ACTIVATION_MECHANISM = "ActiveExperimentDesigner.run_sequential_plan"
 _PROB_EPS = 1e-6
 
 __all__ = [
+    "DEFAULT_PROBE_MENU",
     "ActiveExperimentDesigner",
     "ConformalRiskOracleProtocol",
-    "DEFAULT_PROBE_MENU",
     "ExperimentStepReceipt",
+    "FalsifiableExperimentSpec",
     "ProbeValuation",
     "SequentialExperimentPlanReceipt",
     "VerificationProbe",
@@ -283,6 +285,38 @@ DEFAULT_PROBE_MENU: tuple[VerificationProbe, ...] = (
         description="Deep adversarial red-team verification probe.",
     ),
 )
+
+
+@dataclass(frozen=True)
+class FalsifiableExperimentSpec:
+    """Falsifiable minimal verification experiment specification."""
+
+    experiment_id: str
+    target_id: str
+    hypothesis: str
+    falsification_condition: str
+    cost_estimate: float
+    latency_estimate_ms: float
+    expected_voi_lift: float
+    probe_id: str
+    horizon: int = 1
+    domain: str = "default"
+    schema_version: str = "FalsifiableExperimentSpecV1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "experiment_id": self.experiment_id,
+            "target_id": self.target_id,
+            "hypothesis": self.hypothesis,
+            "falsification_condition": self.falsification_condition,
+            "cost_estimate": self.cost_estimate,
+            "latency_estimate_ms": self.latency_estimate_ms,
+            "expected_voi_lift": self.expected_voi_lift,
+            "probe_id": self.probe_id,
+            "horizon": self.horizon,
+            "domain": self.domain,
+        }
 
 
 @dataclass(frozen=True)
@@ -785,7 +819,7 @@ class ActiveExperimentDesigner:
                         "selected_probes": list(selected_probes),
                     },
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
 
         return SequentialExperimentPlanReceipt(
@@ -831,4 +865,147 @@ class ActiveExperimentDesigner:
             "conformal_tau": float(stratum.get("tau", 0.5)),
             "conformal_backend": self.conformal_backend,
             "ranked_probes": [v.to_dict() for v in valuations],
+        }
+
+    def design_minimal_experiment(
+        self,
+        *,
+        target_id: str,
+        risk_prob: float,
+        hypothesis: str | None = None,
+        falsification_condition: str | None = None,
+        budget_usd: float | None = None,
+        horizon: int = 1,
+        domain: str = "default",
+        exclude_ids: set[str] | frozenset[str] | None = None,
+    ) -> FalsifiableExperimentSpec:
+        """Design a minimal, falsifiable verification experiment for a target."""
+        cleaned_target = target_id.strip() if isinstance(target_id, str) else ""
+        if not cleaned_target:
+            raise ValueError("target_id must be a non-empty string.")
+        if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+            raise ValueError(f"horizon must be an int >= 1, got {horizon!r}.")
+        if budget_usd is not None:
+            if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)):
+                raise ValueError(f"budget_usd must be a finite number >= 0.0, got {budget_usd!r}.")
+            budget_val = float(budget_usd)
+            if not math.isfinite(budget_val) or budget_val < 0.0:
+                raise ValueError(f"budget_usd must be finite and >= 0.0, got {budget_usd!r}.")
+        else:
+            budget_val = None
+
+        valuations = self.evaluate_probes(
+            risk_prob, domain=domain, exclude_ids=exclude_ids
+        )
+        if not valuations:
+            raise ValueError("No verification probes available to design experiment.")
+
+        probe_by_id = {p.probe_id: p for p in self.probes}
+        if budget_val is not None:
+            affordable = [
+                v
+                for v in valuations
+                if probe_by_id[v.probe_id].cost_usd <= budget_val + 1e-12
+            ]
+            if not affordable:
+                cheapest_val = min(
+                    valuations,
+                    key=lambda v: (probe_by_id[v.probe_id].cost_usd, v.probe_id),
+                )
+                affordable = [cheapest_val]
+        else:
+            affordable = valuations
+
+        positive_affordable = [v for v in affordable if v.net_voi > 0.0]
+        if positive_affordable:
+            chosen_valuation = positive_affordable[0]
+        else:
+            chosen_valuation = max(
+                affordable,
+                key=lambda v: (v.net_voi, -probe_by_id[v.probe_id].cost_usd),
+            )
+
+        probe = probe_by_id[chosen_valuation.probe_id]
+        eff_hypothesis = (
+            hypothesis.strip()
+            if isinstance(hypothesis, str) and hypothesis.strip()
+            else (
+                f"Target '{cleaned_target}' meets quality bar under probe "
+                f"'{probe.probe_id}' (prior risk {float(risk_prob):.2f})."
+            )
+        )
+        eff_falsification = (
+            falsification_condition.strip()
+            if isinstance(falsification_condition, str)
+            and falsification_condition.strip()
+            else (
+                f"Probe '{probe.probe_id}' observes a defect "
+                f"(sensitivity={probe.sensitivity:.2f}, specificity={probe.specificity:.2f}) "
+                f"raising posterior risk above conformal threshold."
+            )
+        )
+
+        id_payload: dict[str, Any] = {
+            "schema_version": "FalsifiableExperimentSpecV1",
+            "target_id": cleaned_target,
+            "probe_id": probe.probe_id,
+            "horizon": horizon,
+            "domain": domain,
+            "risk_prob": round(float(risk_prob), 8),
+            "hypothesis": eff_hypothesis,
+            "falsification_condition": eff_falsification,
+        }
+        experiment_id = f"exp-{_canonical_sha256(id_payload)[:16]}"
+
+        return FalsifiableExperimentSpec(
+            experiment_id=experiment_id,
+            target_id=cleaned_target,
+            hypothesis=eff_hypothesis,
+            falsification_condition=eff_falsification,
+            cost_estimate=probe.cost_usd,
+            latency_estimate_ms=probe.latency_ms,
+            expected_voi_lift=chosen_valuation.net_voi,
+            probe_id=probe.probe_id,
+            horizon=horizon,
+            domain=domain,
+        )
+
+    def plan_multi_horizon_experiments(
+        self,
+        *,
+        bets: Sequence[Any],
+        budget_usd: float,
+        budget_seconds: float | None = None,
+        min_voi_per_dollar_second: float = 0.0,
+        domain: str = "default",
+    ) -> dict[str, Any]:
+        """Rank multi-horizon engineering bets and design falsifiable experiments."""
+        from fractalpus.voi_planner.budgeted_multi_horizon_voi import (
+            BudgetedMultiHorizonVOI,
+        )
+
+        ranking = BudgetedMultiHorizonVOI().rank_engineering_bets(
+            bets,
+            budget_usd=budget_usd,
+            budget_seconds=budget_seconds,
+            min_voi_per_dollar_second=min_voi_per_dollar_second,
+        )
+        bet_map = {getattr(b, "bet_id", ""): b for b in bets}
+        experiments: list[FalsifiableExperimentSpec] = []
+        for ev in ranking.selected_bets:
+            bet = bet_map.get(ev.bet_id)
+            prior_success = float(getattr(bet, "prior_success_prob", 0.5)) if bet is not None else 0.5
+            risk_prob = min(1.0, max(0.0, 1.0 - prior_success))
+            experiments.append(
+                self.design_minimal_experiment(
+                    target_id=ev.bet_id,
+                    risk_prob=risk_prob,
+                    budget_usd=ev.cost_usd,
+                    horizon=ev.horizon,
+                    domain=domain,
+                )
+            )
+        return {
+            "ranking": ranking.to_dict(),
+            "experiments": [exp.to_dict() for exp in experiments],
         }

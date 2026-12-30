@@ -9,10 +9,11 @@ the consequential perturbation gate (SS-09..SS-11).
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-import hashlib
-import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,12 +23,17 @@ from .differential_oracle import (
     MIN_VECTORS_FLOOR,
     DifferentialOracleReport,
     canonical_json_bytes,
+    verify_oracle_receipt,
 )
 
 __all__ = [
     "DeletionCandidate",
+    "RetiredModuleSnapshot",
     "StranglerDeletionManifest",
+    "StranglerRollbackReceipt",
+    "execute_strangler_deletion",
     "plan_strangler_deletion",
+    "restore_from_rollback_receipt",
 ]
 
 _PRODUCER_ID = "fractalpus.crystallizer.strangler_deleter"
@@ -272,3 +278,248 @@ def plan_strangler_deletion(
         manifest_sha256=manifest_sha256,
         decision_effect=decision_effect,
     )
+
+
+@dataclass(frozen=True)
+class RetiredModuleSnapshot:
+    """Snapshot of a superseded Python module captured prior to strangler deletion."""
+
+    module_path: str
+    original_source: str
+    original_sha256: str
+    replacement_path: str
+    oracle_report_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this snapshot to a JSON-compatible dictionary."""
+        return {
+            "module_path": self.module_path,
+            "original_source": self.original_source,
+            "original_sha256": self.original_sha256,
+            "replacement_path": self.replacement_path,
+            "oracle_report_sha256": self.oracle_report_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class StranglerRollbackReceipt:
+    """Verifiable rollback receipt emitted by :func:`execute_strangler_deletion`."""
+
+    status: Literal["deleted", "blocked"]
+    manifest_sha256: str
+    retired_modules: tuple[RetiredModuleSnapshot, ...]
+    blocked_paths: dict[str, str]
+    rollback_sha256: str
+    receipt_path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this rollback receipt to a JSON-compatible dictionary."""
+        return {
+            "status": self.status,
+            "manifest_sha256": self.manifest_sha256,
+            "retired_modules": [snap.to_dict() for snap in self.retired_modules],
+            "blocked_paths": dict(self.blocked_paths),
+            "rollback_sha256": self.rollback_sha256,
+            "receipt_path": self.receipt_path,
+        }
+
+
+def _compute_rollback_sha256(
+    status: Literal["deleted", "blocked"],
+    manifest_sha256: str,
+    retired_modules: tuple[RetiredModuleSnapshot, ...],
+    blocked_paths: dict[str, str],
+) -> str:
+    payload = {
+        "status": status,
+        "manifest_sha256": manifest_sha256,
+        "retired_modules": [snap.to_dict() for snap in retired_modules],
+        "blocked_paths": dict(blocked_paths),
+    }
+    return hashlib.sha256(canonical_json_bytes(payload).encode("utf-8")).hexdigest()
+
+
+def _resolve_within_root(root: Path, rel_path: str) -> Path | None:
+    """Resolve *rel_path* under *root*, returning None if it escapes *root*."""
+    try:
+        resolved = (root / rel_path).resolve()
+    except OSError:
+        return None
+    if resolved == root or not resolved.is_relative_to(root):
+        return None
+    return resolved
+
+
+def execute_strangler_deletion(
+    candidates: Sequence[DeletionCandidate],
+    *,
+    repo_root: Path | str,
+    e_value_threshold: float = DEFAULT_E_VALUE_THRESHOLD,
+    ops_dir: Path | str | None = None,
+) -> StranglerRollbackReceipt:
+    """Safely delete superseded Python modules gated on verified oracle receipts.
+
+    Captures full UTF-8 source snapshots and SHA-256 digests before unlinking any
+    file so every deletion can be deterministically rolled back via
+    :func:`restore_from_rollback_receipt`.
+    """
+    manifest = plan_strangler_deletion(
+        candidates,
+        e_value_threshold=e_value_threshold,
+        ops_dir=ops_dir,
+    )
+    if manifest.status != "approved_delete":
+        blocked = dict(manifest.blocked_paths)
+        return StranglerRollbackReceipt(
+            status="blocked",
+            manifest_sha256=manifest.manifest_sha256,
+            retired_modules=(),
+            blocked_paths=blocked,
+            rollback_sha256=_compute_rollback_sha256(
+                "blocked",
+                manifest.manifest_sha256,
+                (),
+                blocked,
+            ),
+            receipt_path=None,
+        )
+
+    root = Path(repo_root).resolve()
+    staged: list[tuple[Path, RetiredModuleSnapshot]] = []
+    preflight_blocked: dict[str, str] = {}
+
+    for candidate in candidates:
+        if candidate.module_path not in manifest.delete_paths:
+            continue
+        if candidate.oracle_report is None:
+            preflight_blocked[candidate.module_path] = "oracle_receipt_invalid:missing_oracle"
+            continue
+        receipt_ok, receipt_reason = verify_oracle_receipt(candidate.oracle_report)
+        if not receipt_ok:
+            preflight_blocked[candidate.module_path] = (
+                f"oracle_receipt_invalid:{receipt_reason}"
+            )
+
+    if preflight_blocked:
+        return StranglerRollbackReceipt(
+            status="blocked",
+            manifest_sha256=manifest.manifest_sha256,
+            retired_modules=(),
+            blocked_paths=preflight_blocked,
+            rollback_sha256=_compute_rollback_sha256(
+                "blocked",
+                manifest.manifest_sha256,
+                (),
+                preflight_blocked,
+            ),
+            receipt_path=None,
+        )
+
+    for rel_path in manifest.delete_paths:
+        target = _resolve_within_root(root, rel_path)
+        if target is None:
+            preflight_blocked[rel_path] = "path_escapes_repo_root"
+            continue
+        if not target.is_file():
+            preflight_blocked[rel_path] = "target_file_missing"
+            continue
+        try:
+            original_source = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            preflight_blocked[rel_path] = f"target_read_failed:{type(exc).__name__}"
+            continue
+        original_sha256 = hashlib.sha256(original_source.encode("utf-8")).hexdigest()
+        staged.append(
+            (
+                target,
+                RetiredModuleSnapshot(
+                    module_path=rel_path,
+                    original_source=original_source,
+                    original_sha256=original_sha256,
+                    replacement_path=manifest.replacements[rel_path],
+                    oracle_report_sha256=manifest.oracle_digests[rel_path],
+                ),
+            )
+        )
+
+    if preflight_blocked:
+        return StranglerRollbackReceipt(
+            status="blocked",
+            manifest_sha256=manifest.manifest_sha256,
+            retired_modules=(),
+            blocked_paths=preflight_blocked,
+            rollback_sha256=_compute_rollback_sha256(
+                "blocked",
+                manifest.manifest_sha256,
+                (),
+                preflight_blocked,
+            ),
+            receipt_path=None,
+        )
+
+    retired_modules = tuple(snap for _target, snap in staged)
+    rollback_sha256 = _compute_rollback_sha256(
+        "deleted",
+        manifest.manifest_sha256,
+        retired_modules,
+        {},
+    )
+
+    receipt_path_str: str | None = None
+    if ops_dir is not None:
+        out_dir = Path(ops_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        receipt_file = out_dir / f"strangler_rollback_{manifest.manifest_sha256[:12]}.json"
+        receipt_path_str = str(receipt_file)
+        receipt_payload = StranglerRollbackReceipt(
+            status="deleted",
+            manifest_sha256=manifest.manifest_sha256,
+            retired_modules=retired_modules,
+            blocked_paths={},
+            rollback_sha256=rollback_sha256,
+            receipt_path=receipt_path_str,
+        ).to_dict()
+        receipt_file.write_text(
+            json.dumps(receipt_payload, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    for target, _snap in staged:
+        target.unlink()
+
+    return StranglerRollbackReceipt(
+        status="deleted",
+        manifest_sha256=manifest.manifest_sha256,
+        retired_modules=retired_modules,
+        blocked_paths={},
+        rollback_sha256=rollback_sha256,
+        receipt_path=receipt_path_str,
+    )
+
+
+def restore_from_rollback_receipt(
+    receipt: StranglerRollbackReceipt,
+    *,
+    repo_root: Path | str,
+) -> tuple[str, ...]:
+    """Restore retired Python modules from a verified :class:`StranglerRollbackReceipt`."""
+    root = Path(repo_root).resolve()
+    restored: list[str] = []
+
+    for snap in receipt.retired_modules:
+        target = _resolve_within_root(root, snap.module_path)
+        if target is None:
+            raise ValueError(
+                f"Rollback path escapes repo_root: {snap.module_path!r}"
+            )
+        actual_sha256 = hashlib.sha256(snap.original_source.encode("utf-8")).hexdigest()
+        if actual_sha256 != snap.original_sha256:
+            raise ValueError(
+                f"Rollback integrity mismatch for {snap.module_path!r}: "
+                f"expected {snap.original_sha256}, got {actual_sha256}"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(snap.original_source, encoding="utf-8")
+        restored.append(snap.module_path)
+
+    return tuple(restored)

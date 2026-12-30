@@ -7,6 +7,7 @@ import ipaddress
 import json
 import secrets
 import socket
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from fractalpus.mission_control.data import (
+    LiveMissionFeed,
     collect_cost_status,
     collect_handoffs_status,
     collect_snapshot,
@@ -77,6 +79,40 @@ def _tokens_match(provided: str, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _parse_non_negative_int(raw: Any, *, default: int = 0) -> int:
+    if raw is None:
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(value, 0)
+
+
+def _parse_optional_positive_int(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _parse_bool_flag(raw: Any) -> bool:
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _format_sse_frame(event_id: int | str, event_name: str, payload: Any) -> bytes:
+    safe_event = str(event_name or "message").replace("\r", "").replace("\n", "")
+    safe_id = str(event_id).replace("\r", "").replace("\n", "")
+    data_json = json.dumps(payload, separators=(",", ":"), default=str)
+    frame = f"id: {safe_id}\nevent: {safe_event}\ndata: {data_json}\n\n"
+    return frame.encode("utf-8")
+
+
 class CockpitHTTPServer(ThreadingHTTPServer):
     """Threaded loopback-only HTTP server storing session token and repo root."""
 
@@ -100,6 +136,7 @@ class CockpitHTTPServer(ThreadingHTTPServer):
         self.repo_root = repo_root
         self.session_token = session_token
         self.include_prs = include_prs
+        self.live_feed = LiveMissionFeed(repo_root=repo_root)
         super().__init__((host, int(server_address[1])), handler_class)
 
 
@@ -129,6 +166,68 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, payload: Any) -> None:
         raw = json.dumps(payload, indent=2, default=str).encode("utf-8")
         self._send_bytes(status, raw, content_type="application/json; charset=utf-8")
+
+    def _handle_sse_stream(self, query_params: dict[str, list[str]]) -> None:
+        since_raw = (query_params.get("since_seq") or [None])[0]
+        if since_raw is None:
+            since_raw = self.headers.get("Last-Event-ID")
+        cursor = _parse_non_negative_int(since_raw, default=0)
+
+        once = _parse_bool_flag((query_params.get("once") or [None])[0])
+        max_events = _parse_optional_positive_int((query_params.get("max_events") or [None])[0])
+        poll_interval_raw = (query_params.get("poll_interval_ms") or [None])[0]
+        poll_interval_ms = max(10, _parse_non_negative_int(poll_interval_raw, default=100))
+        bounded = once or (max_events is not None)
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Accel-Buffering", "no")
+        if bounded:
+            self.send_header("Connection", "close")
+        self.end_headers()
+
+        emitted = 0
+        try:
+            while True:
+                delta = self.server.live_feed.poll_delta(since_seq=cursor)
+                events = delta.get("events") or []
+                latest_seq = _parse_non_negative_int(delta.get("latest_seq"), default=cursor)
+
+                if events:
+                    for ev in events:
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_seq = _parse_non_negative_int(ev.get("seq"), default=latest_seq)
+                        category = str(ev.get("category") or "message")
+                        self.wfile.write(_format_sse_frame(ev_seq, category, ev))
+                        self.wfile.flush()
+                        emitted += 1
+                        cursor = max(cursor, ev_seq)
+                        if max_events is not None and emitted >= max_events:
+                            return
+                    cursor = max(cursor, latest_seq)
+                elif once:
+                    summary_payload = {
+                        "schema_version": delta.get("schema_version", ""),
+                        "seq": latest_seq,
+                        "category": "summary",
+                        "timestamp_utc": delta.get("generated_utc", ""),
+                        "counts": delta.get("counts") or {},
+                        "summary": delta.get("summary", ""),
+                    }
+                    self.wfile.write(_format_sse_frame(latest_seq, "summary", summary_payload))
+                    self.wfile.flush()
+                    return
+
+                if once:
+                    return
+                if max_events is not None and emitted >= max_events:
+                    return
+                time.sleep(poll_interval_ms / 1000.0)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
 
     def _is_authorized(self, query_params: dict[str, list[str]]) -> bool:
         provided = _extract_request_token(self.headers, query_params)
@@ -169,6 +268,17 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                         include_prs=self.server.include_prs,
                     ),
                 )
+                return
+            if path == "/api/live-feed":
+                since_raw = (query_params.get("since_seq") or [None])[0]
+                since_seq = _parse_non_negative_int(since_raw, default=0)
+                self._send_json(
+                    HTTPStatus.OK,
+                    self.server.live_feed.poll_delta(since_seq=since_seq),
+                )
+                return
+            if path == "/api/stream":
+                self._handle_sse_stream(query_params)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
             return

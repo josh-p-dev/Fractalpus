@@ -695,7 +695,8 @@ def test_merge_train_dry_run_cache_cannot_bypass_live_gate_and_transient_retry(
         "createdAt": "2026-12-26T10:00:00Z",
     }
     ev_skip = evaluate_pr_eligibility(py_pr_skipped)
-    assert ev_skip.eligible is True
+    assert ev_skip.eligible is False
+    assert ev_skip.reason == "zero_required_checks_unverified"
     assert ev_skip.ci_green is False
     assert ev_skip.ci_invariants_verified is False
 

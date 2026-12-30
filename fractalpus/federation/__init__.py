@@ -8,7 +8,7 @@ gating (``consent``), and the scar/SmartScript publish-pull-execute bridge
 
 from __future__ import annotations
 
-from fractalpus.federation import airlock, bridge, consent
+from fractalpus.federation import airlock, bridge, compounding_crucible, consent
 from fractalpus.federation.airlock import (
     AirlockDecision,
     AirlockRejectedError,
@@ -24,6 +24,14 @@ from fractalpus.federation.bridge import (
     publish_scar,
     publish_smartscript,
     pull_federated,
+)
+from fractalpus.federation.compounding_crucible import (
+    AirlockProofReceipt,
+    CompoundingCrucibleReceipt,
+    CrucibleRepoSpec,
+    FederationTransferReceipt,
+    UpgradeRollbackReceipt,
+    run_compounding_crucible,
 )
 from fractalpus.federation.consent import (
     ConsentRecord,
@@ -65,18 +73,23 @@ from fractalpus.federation_v2 import (
 __all__ = [
     "AirgapBlockedError",
     "AirlockDecision",
+    "AirlockProofReceipt",
     "AirlockRejectedError",
     "AirlockRejectionReceipt",
     "BucketAViolationError",
+    "CompoundingCrucibleReceipt",
     "ConsentGatedFederation",
     "ConsentRecord",
     "ConsentRequiredError",
+    "CrucibleRepoSpec",
+    "FederationTransferReceipt",
     "IntegrityError",
     "PublishReceipt",
     "PullReport",
     "SmartScriptExecutionReceipt",
     "StandingConsentCheck",
     "StandingConsentGrant",
+    "UpgradeRollbackReceipt",
     "airlock",
     "assert_bucket_a_airlock",
     "bridge",
@@ -85,6 +98,7 @@ __all__ = [
     "check_airgap_mode",
     "check_repo_consent",
     "check_standing_consent",
+    "compounding_crucible",
     "consent",
     "ensure_consent_git_exclude",
     "execute_imported_smartscript",
@@ -105,6 +119,7 @@ __all__ = [
     "require_explicit_consent",
     "revoke_repo_consent",
     "revoke_standing_consent",
+    "run_compounding_crucible",
     "scan_bucket_a_airlock",
     "standing_consent_status",
     "verify_federation_capsule",

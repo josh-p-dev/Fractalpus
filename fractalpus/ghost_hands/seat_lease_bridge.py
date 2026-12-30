@@ -21,15 +21,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 __all__ = [
     "InputLeaseArbiterClient",
+    "SeatFabricS0Client",
     "SeatLeaseBrokerClient",
     "acquire_input_lease",
     "acquire_seat_lease",
     "benchmark_broker",
     "broker_status",
+    "check_seat_conflict",
     "discover_input_lease_arbiter_binary",
+    "discover_seat_fabric_s0_binary",
     "discover_seat_lease_broker_binary",
+    "expire_stale_leases",
     "list_active_leases",
     "ping_broker",
     "release_input_lease",
@@ -51,12 +57,44 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def discover_seat_fabric_s0_binary(repo_root: Path | None = None) -> Path | None:
+    """Dynamically locate the compiled ``seat_fabric_s0`` Pure-Blood S0 binary.
+
+    Checks ``fractalpus-native/seat_fabric_s0/{build/release,build/debug,build,target/release,target/debug}``
+    and then ``PATH`` via ``shutil.which``. Never hardcodes machine-local paths.
+    """
+    root = repo_root if repo_root is not None else _repo_root()
+    exe_names = ("seat_fabric_s0.exe", "seat_fabric_s0") if os.name == "nt" else ("seat_fabric_s0",)
+    base = root / "fractalpus-native" / "seat_fabric_s0"
+    search_dirs = (
+        base / "build" / "release",
+        base / "build" / "debug",
+        base / "build",
+        base / "target" / "release",
+        base / "target" / "debug",
+        base,
+    )
+    for directory in search_dirs:
+        for exe in exe_names:
+            candidate = directory / exe
+            if candidate.is_file():
+                return candidate
+    for exe in exe_names:
+        found = shutil.which(exe)
+        if found:
+            path = Path(found)
+            if path.is_file():
+                return path
+    return None
+
+
 def discover_seat_lease_broker_binary(repo_root: Path | None = None) -> Path | None:
     """Dynamically locate the compiled ``seat_lease_broker`` binary.
 
     Checks standard release/debug/package build output directories under the
-    repository root and then ``PATH`` via ``shutil.which``. Never hardcodes
-    machine-local usernames or absolute paths.
+    repository root and then ``PATH`` via ``shutil.which``. Falls back to
+    ``discover_seat_fabric_s0_binary(root)`` if the legacy binary is absent.
+    Never hardcodes machine-local usernames or absolute paths.
     """
     root = repo_root if repo_root is not None else _repo_root()
     exe_names = ("seat_lease_broker.exe", "seat_lease_broker") if os.name == "nt" else ("seat_lease_broker",)
@@ -78,7 +116,7 @@ def discover_seat_lease_broker_binary(repo_root: Path | None = None) -> Path | N
             path = Path(found)
             if path.is_file():
                 return path
-    return None
+    return discover_seat_fabric_s0_binary(root)
 
 
 def discover_input_lease_arbiter_binary(repo_root: Path | None = None) -> Path | None:
@@ -86,7 +124,8 @@ def discover_input_lease_arbiter_binary(repo_root: Path | None = None) -> Path |
 
     Checks ``fractalpus-native/input_lease_arbiter/target/{release,debug}``,
     ``fractalpus-native/target/{release,debug}``, and ``PATH`` for
-    ``input_lease_arbiter`` or ``fractalpus-native``. Never hardcodes
+    ``input_lease_arbiter`` or ``fractalpus-native``. Falls back to
+    ``discover_seat_fabric_s0_binary(root)`` if absent. Never hardcodes
     machine-local usernames or absolute paths.
     """
     root = repo_root if repo_root is not None else _repo_root()
@@ -117,7 +156,7 @@ def discover_input_lease_arbiter_binary(repo_root: Path | None = None) -> Path |
             path = Path(found)
             if path.is_file():
                 return path
-    return None
+    return discover_seat_fabric_s0_binary(root)
 
 
 @dataclass(slots=True)
@@ -337,6 +376,50 @@ class _InMemoryLeaseBroker:
                 "leases": leases,
             }
 
+        if op == "expire_stale_leases":
+            now_ms = int(payload.get("now_ms", _now_ms()))
+            before = len(self._leases)
+            self._purge_expired(now_ms)
+            expired_count = before - len(self._leases)
+            return {
+                "ok": True,
+                "status": "OK",
+                "expired_count": expired_count,
+                "active_count": len(self._leases),
+            }
+
+        if op == "check_conflict":
+            seat_id = str(payload.get("seat_id", ""))
+            hwnd = str(payload.get("hwnd", ""))
+            profile_dir = str(payload.get("profile_dir", ""))
+            desktop_id = str(payload.get("desktop_id", ""))
+            input_channel = str(payload.get("input_channel", ""))
+            clipboard_slot = str(payload.get("clipboard_slot", ""))
+            now_ms = int(payload.get("now_ms", _now_ms()))
+            self._purge_expired(now_ms)
+
+            for kind, res_id, index in (
+                ("seat", seat_id, self._seat_index),
+                ("hwnd", hwnd, self._hwnd_index),
+                ("profile", profile_dir, self._profile_index),
+                ("desktop", desktop_id, self._desktop_index),
+                ("input_channel", input_channel, self._input_channel_index),
+                ("clipboard_slot", clipboard_slot, self._clipboard_slot_index),
+            ):
+                if res_id and res_id in index:
+                    holder = self._leases[index[res_id]]
+                    return {
+                        "ok": True,
+                        "status": "CONFLICT",
+                        "conflict": True,
+                        "conflict_resource_kind": kind,
+                        "conflict_resource_id": res_id,
+                        "holder_agent_id": holder.agent_id,
+                        "expires_at_ms": holder.expires_at_ms,
+                        "generation": holder.generation,
+                    }
+            return {"ok": True, "status": "CLEAR", "conflict": False}
+
         if op == "status":
             now_ms = int(payload.get("now_ms", _now_ms()))
             self._purge_expired(now_ms)
@@ -432,6 +515,7 @@ class SeatLeaseBrokerClient:
                 text=True,
                 encoding="utf-8",
                 bufsize=1,
+                **windows_silent_subprocess_kwargs(),
             )
         except OSError as exc:
             self._last_fallback_reason = f"spawn_failed:{exc}"
@@ -579,6 +663,38 @@ class SeatLeaseBrokerClient:
         with self._lock:
             return self._send_locked(payload)
 
+    def expire_stale_leases(self, now_ms: int | None = None) -> dict[str, Any]:
+        payload = {
+            "op": "expire_stale_leases",
+            "now_ms": int(_now_ms() if now_ms is None else now_ms),
+        }
+        with self._lock:
+            return self._send_locked(payload)
+
+    def check_conflict(
+        self,
+        seat_id: str = "",
+        hwnd: str = "",
+        profile_dir: str = "",
+        now_ms: int | None = None,
+        *,
+        desktop_id: str = "",
+        input_channel: str = "",
+        clipboard_slot: str = "",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "check_conflict",
+            "seat_id": seat_id,
+            "hwnd": hwnd,
+            "profile_dir": profile_dir,
+            "desktop_id": desktop_id,
+            "input_channel": input_channel,
+            "clipboard_slot": clipboard_slot,
+            "now_ms": int(_now_ms() if now_ms is None else now_ms),
+        }
+        with self._lock:
+            return self._send_locked(payload)
+
     def status(self, now_ms: int | None = None) -> dict[str, Any]:
         payload = {
             "op": "status",
@@ -602,6 +718,13 @@ class InputLeaseArbiterClient(SeatLeaseBrokerClient):
 
     def _discover_binary(self) -> Path | None:
         return discover_input_lease_arbiter_binary(self._repo_root)
+
+
+class SeatFabricS0Client(SeatLeaseBrokerClient):
+    """Thread-safe client targeting the Pure-Blood S0 ``seat_fabric_s0`` binary."""
+
+    def _discover_binary(self) -> Path | None:
+        return discover_seat_fabric_s0_binary(self._repo_root)
 
 
 _DEFAULT_CLIENT_LOCK = threading.Lock()
@@ -714,6 +837,40 @@ def list_active_leases(
 ) -> dict[str, Any]:
     target = client if client is not None else _get_default_client(force_fallback=force_fallback)
     return target.list_leases(now_ms=now_ms)
+
+
+def expire_stale_leases(
+    now_ms: int | None = None,
+    *,
+    client: SeatLeaseBrokerClient | None = None,
+    force_fallback: bool = False,
+) -> dict[str, Any]:
+    target = client if client is not None else _get_default_client(force_fallback=force_fallback)
+    return target.expire_stale_leases(now_ms=now_ms)
+
+
+def check_seat_conflict(
+    seat_id: str = "",
+    hwnd: str = "",
+    profile_dir: str = "",
+    now_ms: int | None = None,
+    *,
+    desktop_id: str = "",
+    input_channel: str = "",
+    clipboard_slot: str = "",
+    client: SeatLeaseBrokerClient | None = None,
+    force_fallback: bool = False,
+) -> dict[str, Any]:
+    target = client if client is not None else _get_default_client(force_fallback=force_fallback)
+    return target.check_conflict(
+        seat_id=seat_id,
+        hwnd=hwnd,
+        profile_dir=profile_dir,
+        desktop_id=desktop_id,
+        input_channel=input_channel,
+        clipboard_slot=clipboard_slot,
+        now_ms=now_ms,
+    )
 
 
 def broker_status(

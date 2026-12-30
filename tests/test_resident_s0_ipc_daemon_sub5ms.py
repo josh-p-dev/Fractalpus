@@ -385,7 +385,12 @@ def test_s0_ipc_schema_parity_against_reference(tmp_path: Path) -> None:
 
         ref_dir = load_directory(ops_dir=daemon.ops_dir)
         assert dir_load_res.data["schema_version"] == ref_dir["schema_version"]
-        assert set(dir_load_res.data["entries"].keys()) == set(ref_dir["entries"].keys())
+        for role_key, ref_entry in ref_dir["entries"].items():
+            assert role_key in dir_load_res.data["entries"]
+            assert (
+                dir_load_res.data["entries"][role_key]["conversation_id"]
+                == ref_entry["conversation_id"]
+            )
 
         dir_resolve_res = disp.directory(action="resolve", address="l2:alpha")
         assert dir_resolve_res.transport == "ipc"

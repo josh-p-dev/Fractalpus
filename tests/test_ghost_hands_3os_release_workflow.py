@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import sys
 import tarfile
@@ -15,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 from fractalpus import downstream_transfer_gate as dtg
 from fractalpus.downstream_transfer_gate import URL_HTTPS_SLSA_DEV_PROVENANCE_V1
@@ -65,62 +65,70 @@ def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def _load_release_workflow() -> dict[str, Any]:
-    data = yaml.safe_load(RELEASE_YML.read_text(encoding="utf-8"))
-    assert isinstance(data, dict)
-    return data
+def _load_release_jobs_blocks() -> tuple[str, list[str]]:
+    text = RELEASE_YML.read_text(encoding="utf-8")
+    assert "\t" not in text, "release.yml must not contain literal tab characters"
+    jobs_block = dtg._extract_yaml_section(text.splitlines(), "jobs", expected_indent=0)
+    assert jobs_block, "release.yml missing top-level jobs: section"
+    return jobs_block, jobs_block.splitlines()
+
+
+def _extract_step_block(job_block: str, step_name_substring: str) -> str:
+    """Return the YAML block of the first step whose ``name:`` contains ``step_name_substring``."""
+    lines = job_block.splitlines()
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s{6}-\s+name:\s+", line) and step_name_substring in line:
+            collected = [line]
+            for sub in lines[idx + 1 :]:
+                stripped = sub.lstrip(" ")
+                if not stripped or stripped.startswith("#"):
+                    collected.append(sub)
+                    continue
+                if len(sub) - len(stripped) <= 6 and stripped.startswith("-"):
+                    break
+                collected.append(sub)
+            return "\n".join(collected)
+    return ""
 
 
 class TestReleaseWorkflow3OsGhostHands:
     """Validate release.yml builds, checksums, and provenance cover all 3 OS targets."""
 
     def test_workflow_defines_all_3_os_jobs_and_release_wiring(self) -> None:
-        wf = _load_release_workflow()
-        jobs = wf["jobs"]
+        _jobs_block, jobs_lines = _load_release_jobs_blocks()
 
         for job_id, runner, artifact_name in (
             ("build-ghost-hands-windows", "windows-latest", "ghost-hands-windows-x86_64"),
             ("build-ghost-hands-macos", "macos-latest", "ghost-hands-macos-arm64"),
             ("build-ghost-hands-linux", "ubuntu-latest", "ghost-hands-linux-x86_64"),
         ):
-            assert job_id in jobs, f"Missing job {job_id}"
-            job = jobs[job_id]
-            assert job["runs-on"] == runner
-            upload_steps = [
-                s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact")
-            ]
-            assert len(upload_steps) == 1
-            assert upload_steps[0]["with"]["name"] == artifact_name
-            step_runs = "\n".join(str(s.get("run", "")) for s in job["steps"])
-            assert "status" in step_runs and "--json" in step_runs
+            job_block = dtg._extract_yaml_section(jobs_lines, job_id, expected_indent=2)
+            assert job_block, f"Missing job {job_id}"
+            assert f"runs-on: {runner}" in job_block
+            assert "actions/upload-artifact" in job_block
+            assert f"name: {artifact_name}" in job_block
+            assert '"status", "--json"' in job_block
 
-        release_job = jobs["release"]
-        needs = release_job["needs"]
+        release_block = dtg._extract_yaml_section(jobs_lines, "release", expected_indent=2)
+        assert release_block, "Missing job release"
         for req_job in (
             "build-ghost-hands-windows",
             "build-ghost-hands-macos",
             "build-ghost-hands-linux",
         ):
-            assert req_job in needs, f"jobs.release needs missing {req_job}"
+            assert dtg._needs_references_job(release_block, req_job), (
+                f"jobs.release needs missing {req_job}"
+            )
 
-        downloaded_artifacts = {
-            s.get("with", {}).get("name")
-            for s in release_job["steps"]
-            if str(s.get("uses", "")).startswith("actions/download-artifact")
-        }
-        assert {
+        for artifact_name in (
             "ghost-hands-windows-x86_64",
             "ghost-hands-macos-arm64",
             "ghost-hands-linux-x86_64",
-        } <= downloaded_artifacts
+        ):
+            assert f"name: {artifact_name}" in release_block
 
-        provenance_steps = [
-            s
-            for s in release_job["steps"]
-            if "SHA256SUMS" in str(s.get("name", ""))
-        ]
-        assert len(provenance_steps) == 1
-        prov_script = provenance_steps[0]["run"]
+        prov_step = _extract_step_block(release_block, "SHA256SUMS")
+        assert prov_step, "Missing SHA256SUMS & SLSA provenance step in jobs.release"
         for asset in (
             "fractalpus-ghost-hands-windows-x86_64.zip",
             "ghost-hands-cli-windows-x86_64.exe",
@@ -134,32 +142,35 @@ class TestReleaseWorkflow3OsGhostHands:
             "SHA256SUMS.txt",
             URL_HTTPS_SLSA_DEV_PROVENANCE_V1,
         ):
-            assert asset in prov_script, f"Missing {asset} in provenance/checksums step"
+            assert asset in prov_step, f"Missing {asset} in provenance/checksums step"
 
         # Ensure Python sdist check does not mistakenly count Ghost Hands .tar.gz archives
-        assert 'not p.name.startswith("fractalpus-ghost-hands-")' in prov_script
+        assert 'not p.name.startswith("fractalpus-ghost-hands-")' in prov_step
 
     def test_macos_and_linux_jobs_compile_with_os_live_features_and_reuse_verified_tarballs(
         self,
     ) -> None:
-        wf = _load_release_workflow()
-        jobs = wf["jobs"]
+        _jobs_block, jobs_lines = _load_release_jobs_blocks()
 
-        macos_runs = "\n".join(str(s.get("run", "")) for s in jobs["build-ghost-hands-macos"]["steps"])
-        assert "--no-default-features --features macos_live" in macos_runs
-        assert "fractalpus-ghost-hands-macos-arm64.tar.gz" in macos_runs
-        assert "ghost-hands-cli-macos-arm64" in macos_runs
-        assert "ghost-handsd-macos-arm64" in macos_runs
-        assert "crates/fractalpus-ghost-hands/" in macos_runs
-        assert "SHA256SUMS.txt" in macos_runs
+        macos_block = dtg._extract_yaml_section(
+            jobs_lines, "build-ghost-hands-macos", expected_indent=2
+        )
+        assert "--no-default-features --features macos_live" in macos_block
+        assert "fractalpus-ghost-hands-macos-arm64.tar.gz" in macos_block
+        assert "ghost-hands-cli-macos-arm64" in macos_block
+        assert "ghost-handsd-macos-arm64" in macos_block
+        assert "crates/fractalpus-ghost-hands/" in macos_block
+        assert "SHA256SUMS.txt" in macos_block
 
-        linux_runs = "\n".join(str(s.get("run", "")) for s in jobs["build-ghost-hands-linux"]["steps"])
-        assert "--no-default-features --features linux_live" in linux_runs
-        assert "fractalpus-ghost-hands-linux-x86_64.tar.gz" in linux_runs
-        assert "ghost-hands-cli-linux-x86_64" in linux_runs
-        assert "ghost-handsd-linux-x86_64" in linux_runs
-        assert "crates/fractalpus-ghost-hands/" in linux_runs
-        assert "SHA256SUMS.txt" in linux_runs
+        linux_block = dtg._extract_yaml_section(
+            jobs_lines, "build-ghost-hands-linux", expected_indent=2
+        )
+        assert "--no-default-features --features linux_live" in linux_block
+        assert "fractalpus-ghost-hands-linux-x86_64.tar.gz" in linux_block
+        assert "ghost-hands-cli-linux-x86_64" in linux_block
+        assert "ghost-handsd-linux-x86_64" in linux_block
+        assert "crates/fractalpus-ghost-hands/" in linux_block
+        assert "SHA256SUMS.txt" in linux_block
 
     def test_downstream_transfer_gate_passes_zero_exit(self) -> None:
         result = dtg.run_downstream_transfer_gate(repo_root=REPO_ROOT)

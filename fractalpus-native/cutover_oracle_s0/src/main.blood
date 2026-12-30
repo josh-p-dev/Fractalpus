@@ -1,0 +1,96 @@
+namespace cutover_oracle_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf)?
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: cutover_oracle_s0 <--version|health|--health|breaker-eval|parity-eval>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("cutover_oracle_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "cutover_oracle_s0",
+            version: "0.1.0",
+            capabilities: ["breaker_transition", "parity_diff", "tripwire_eval"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "breaker-eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            let out = breaker_eval_json(raw_json)
+            std.sys.Stdio.write_out("$out\n")?
+            if std.text.contains(out, "\"ok\":true") { 0u8 } else { 1u8 }
+        } else {
+            let out = std.json.encode(ErrorResponse {
+                ok: false,
+                error: "stdin_read_error",
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else if cmd == "parity-eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            let out = parity_eval_json(raw_json)
+            std.sys.Stdio.write_out("$out\n")?
+            if std.text.contains(out, "\"ok\":true") { 0u8 } else { 1u8 }
+        } else {
+            let out = std.json.encode(ErrorResponse {
+                ok: false,
+                error: "stdin_read_error",
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        std.sys.Stdio.eprintln("cutover_oracle_s0: unknown command '$cmd'")
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

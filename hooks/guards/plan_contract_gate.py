@@ -1447,6 +1447,15 @@ def evaluate_pre_tool_use(
     if not norm_targets:
         return None
 
+    # 1. Native/Python policy fast-path check for protected trust boundaries (hot path).
+    s0_res = evaluate_hook_policy_s0({"target_paths": norm_targets}, ws_root=ws_root)
+    if s0_res.get("protected_hit") and s0_res.get("decision") == "deny":
+        return _format_deny(
+            harness,
+            str(s0_res.get("reason") or REASON_PLAN_CONTRACT_PROTECTED),
+            f"Direct agent write to protected path is DENIED (engine={s0_res.get('engine')}).",
+        )
+
     # 2. Bootstrap exemptions (only after protected-path denial above).
     non_exempt = [t for t in norm_targets if not _is_bootstrap_exempt_path(t)]
     if not non_exempt:
@@ -1585,6 +1594,145 @@ def evaluate_pre_tool_use(
         )
 
 
+def _find_hook_policy_s0_binary(ws_root: Path | None = None) -> Path | None:
+    """Locate the native ``hook_policy_s0`` binary, or return ``None`` for Python fallback."""
+    env_raw = str(os.environ.get("FRACTALPUS_HOOK_POLICY_S0_BIN") or "").strip()
+    if env_raw:
+        if env_raw.lower() in {"0", "none", "disabled"}:
+            return None
+        cand = Path(env_raw)
+        return cand if cand.is_file() else None
+
+    exe_name = "hook_policy_s0.exe" if os.name == "nt" else "hook_policy_s0"
+    roots: list[Path] = []
+    if ws_root is not None:
+        roots.append(ws_root)
+    repo_root = Path(__file__).resolve().parents[2]
+    if repo_root not in roots:
+        roots.append(repo_root)
+
+    rel_candidates = (
+        Path("fractalpus-native") / "hook_policy_s0" / exe_name,
+        Path("fractalpus-native") / "hook_policy_s0" / "target" / "release" / exe_name,
+        Path("fractalpus-native") / "hook_policy_s0" / "target" / "debug" / exe_name,
+        Path("fractalpus-native") / "hook_policy_s0" / "target" / exe_name,
+    )
+    for root in roots:
+        for rel in rel_candidates:
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _evaluate_hook_policy_python(payload: Mapping[str, Any]) -> tuple[str, str, bool, bool, list[str]]:
+    """Pure-Python parity evaluator for ``evaluate_hook_policy_s0``."""
+    raw_targets = payload.get("target_paths")
+    targets: list[str] = [str(t) for t in raw_targets if isinstance(t, str) and t.strip()] if isinstance(raw_targets, (list, tuple)) else []
+    raw_globs = payload.get("owned_globs")
+    owned_globs: list[str] = [str(g) for g in raw_globs if isinstance(g, str) and g.strip()] if isinstance(raw_globs, (list, tuple)) else []
+
+    norm_targets: list[str] = []
+    protected_hit = False
+    protected_reason = ""
+    architectural = False
+
+    for raw_t in targets:
+        norm = normalize_guard_path(raw_t, ws_root=None)
+        if not norm:
+            continue
+        norm_targets.append(norm)
+        prot = classify_protected_path(norm)
+        if prot is not None and not protected_hit:
+            protected_hit = True
+            protected_reason = prot
+        if _is_architectural_path(norm):
+            architectural = True
+
+    if protected_hit:
+        return ("deny", protected_reason, True, architectural, [])
+
+    if not payload.get("has_contract", True):
+        return ("deny", REASON_CONTRACT_MISSING, False, architectural, [])
+    if not payload.get("contract_valid", True):
+        return ("deny", REASON_CONTRACT_INVALID, False, architectural, [])
+
+    expiry_epoch = float(payload.get("expiry_epoch") or 0.0)
+    now_epoch = float(payload.get("now_epoch") or 0.0)
+    if expiry_epoch > 0.0 and now_epoch >= expiry_epoch:
+        return ("deny", REASON_CONTRACT_EXPIRED, False, architectural, [])
+
+    expected_work_id = str(payload.get("expected_work_id") or "").strip()
+    work_id = str(payload.get("work_id") or "").strip()
+    if expected_work_id and work_id != expected_work_id:
+        return ("deny", REASON_CONTRACT_WORK_ID_MISMATCH, False, architectural, [])
+
+    expected_repo = str(payload.get("expected_repo") or "").strip()
+    repo = str(payload.get("repo") or "").strip()
+    if expected_repo and repo.lower() != expected_repo.lower():
+        return ("deny", REASON_CONTRACT_REPO_MISMATCH, False, architectural, [])
+
+    current_base_sha = str(payload.get("current_base_sha") or "").strip()
+    base_sha = str(payload.get("base_sha") or "").strip()
+    if current_base_sha and base_sha and not _sha_matches(base_sha, current_base_sha):
+        return ("deny", REASON_CONTRACT_BASE_SHA_DRIFT, False, architectural, [])
+
+    if owned_globs:
+        out_of_scope = [t for t in norm_targets if not matches_any_glob(t, owned_globs)]
+        if out_of_scope:
+            return ("deny", REASON_CONTRACT_SCOPE_VIOLATION, False, architectural, out_of_scope)
+
+    return ("allow", "ok", False, architectural, [])
+
+
+def evaluate_hook_policy_s0(
+    payload: Mapping[str, Any],
+    *,
+    ws_root: Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate a PlanContract/hook-policy payload via native ``hook_policy_s0`` or Python fallback."""
+    t0 = time.perf_counter()
+    bin_path = _find_hook_policy_s0_binary(ws_root=ws_root)
+    if bin_path is not None:
+        try:
+            proc = subprocess.run(
+                [str(bin_path), "plan-contract-eval"],
+                input=json.dumps(dict(payload)),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                if isinstance(data, Mapping) and data.get("decision") in {"allow", "deny"}:
+                    return {
+                        "ok": True,
+                        "engine": "blood_s0",
+                        "decision": str(data["decision"]),
+                        "reason": str(data.get("reason") or ("ok" if data["decision"] == "allow" else REASON_CONTRACT_SCOPE_VIOLATION)),
+                        "protected_hit": bool(data.get("protected_hit", False)),
+                        "architectural": bool(data.get("architectural", False)),
+                        "out_of_scope": [str(x) for x in (data.get("out_of_scope") or []) if isinstance(x, str)],
+                        "latency_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+                    }
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            pass
+
+    decision, reason, protected_hit, architectural, out_of_scope = _evaluate_hook_policy_python(payload)
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "decision": decision,
+        "reason": reason,
+        "protected_hit": protected_hit,
+        "architectural": architectural,
+        "out_of_scope": out_of_scope,
+        "latency_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+    }
+
+
 __all__ = [
     "ARCHITECTURAL_PATHS",
     "ARCHITECTURAL_PREFIXES",
@@ -1610,6 +1758,7 @@ __all__ = [
     "classify_protected_path",
     "compute_contract_sha256",
     "compute_scope_digest",
+    "evaluate_hook_policy_s0",
     "evaluate_pre_tool_use",
     "matches_any_glob",
     "normalize_guard_path",

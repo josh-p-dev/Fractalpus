@@ -314,6 +314,167 @@ def _card_silence_age_sec(card: dict[str, Any], card_path: pathlib.Path | None, 
     return explicit if explicit is not None else (max(0.0, now_ts - cts) if (cts := _card_ts(card, card_path)) is not None else None)
 
 
+def _find_hook_policy_s0_binary(repo_root: str = "") -> pathlib.Path | None:
+    """Locate the native ``hook_policy_s0`` binary, or return ``None`` for Python fallback."""
+    env_raw = str(os.environ.get("FRACTALPUS_HOOK_POLICY_S0_BIN") or "").strip()
+    if env_raw:
+        if env_raw.lower() in {"0", "none", "disabled"}:
+            return None
+        cand = pathlib.Path(env_raw)
+        return cand if cand.is_file() else None
+
+    exe_name = "hook_policy_s0.exe" if os.name == "nt" else "hook_policy_s0"
+    roots: list[pathlib.Path] = []
+    if repo_root:
+        roots.append(pathlib.Path(repo_root))
+    pkg_repo_root = pathlib.Path(__file__).resolve().parents[2]
+    if pkg_repo_root not in roots:
+        roots.append(pkg_repo_root)
+
+    rel_candidates = (
+        pathlib.Path("fractalpus-native") / "hook_policy_s0" / exe_name,
+        pathlib.Path("fractalpus-native") / "hook_policy_s0" / "target" / "release" / exe_name,
+        pathlib.Path("fractalpus-native") / "hook_policy_s0" / "target" / "debug" / exe_name,
+        pathlib.Path("fractalpus-native") / "hook_policy_s0" / "target" / exe_name,
+    )
+    for root in roots:
+        for rel in rel_candidates:
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _is_active_worktree(card: Mapping[str, Any], *, repo_root: str = "") -> bool:
+    """Return True if *card* points to an active registered git worktree ([scar-03ad243f92ec])."""
+    raw_wt = card_worktree(card)
+    if not raw_wt:
+        return False
+    wt_norm = _normalize_ws_path(raw_wt)
+    if not wt_norm:
+        return False
+    wt_path = pathlib.Path(raw_wt)
+    try:
+        if not wt_path.is_dir() or not (wt_path / ".git").exists():
+            return False
+    except OSError:
+        return True
+    base_repo = repo_root or raw_wt
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(base_repo), "worktree", "list", "--porcelain"],
+            **windows_silent_subprocess_kwargs(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return True
+        for line in proc.stdout.splitlines():
+            if line.startswith("worktree "):
+                listed = _normalize_ws_path(line[len("worktree "):].strip())
+                if listed and listed == wt_norm:
+                    return True
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return False
+
+
+def evaluate_orphan_reap_s0(
+    payload: Mapping[str, Any],
+    *,
+    repo_root: str = "",
+) -> dict[str, Any]:
+    """Evaluate orphan-reap eligibility via native ``hook_policy_s0`` or Python fallback."""
+    t0 = time.perf_counter()
+    active_wt = bool(payload.get("active_worktree", False))
+    bin_path = _find_hook_policy_s0_binary(repo_root=repo_root)
+    if bin_path is not None:
+        try:
+            proc = subprocess.run(
+                [str(bin_path), "orphan-reap-eval"],
+                **windows_silent_subprocess_kwargs(),
+                input=json.dumps(dict(payload)),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                if isinstance(data, Mapping) and isinstance(data.get("eligible"), bool):
+                    return {
+                        "ok": True,
+                        "engine": "blood_s0",
+                        "eligible": bool(data["eligible"]) and not active_wt,
+                        "skip_reason": "active_worktree" if active_wt else str(data.get("skip_reason") or ""),
+                        "active_worktree_preserved": bool(data.get("active_worktree_preserved", active_wt)) or active_wt,
+                        "latency_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+                    }
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            pass
+
+    live_state = str(payload.get("live_state") or "").strip().upper().removeprefix("RUN_STATE_").strip()
+    active_wt_preserved = active_wt or bool(payload.get("worktree_dirty_or_recent", False))
+    role = str(payload.get("role") or "").strip().lower()
+    level = str(payload.get("level") or "").strip().upper()
+    title = str(payload.get("title") or "").strip()
+    is_protected_cos = (
+        role in _PROTECTED_COS_ROLES
+        or any(
+            (v := str(payload.get(f) or "").strip().lower())
+            and (v.startswith(("@cos", "cos-")) or "@cos-" in v or "chief_of_staff" in v)
+            for f in ("slot", "handle", "name", "title")
+        )
+    )
+    rot_epoch = float(payload.get("rotation_epoch") or 0.0)
+    now_epoch = float(payload.get("now_epoch") or 0.0)
+    rot_grace = float(payload.get("rotation_grace_seconds") or _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS)
+    idle_grace = float(payload.get("idle_grace_seconds") or _IDLE_COORD_SNIPER_GRACE_SECONDS)
+    silence_age = float(payload.get("silence_age_seconds") if payload.get("silence_age_seconds") is not None else -1.0)
+    is_coord_sniper = (
+        level in _COORD_SNIPER_LEVELS
+        or payload.get("category") == "workspace_orphan"
+        or payload.get("sniper") is True
+        or payload.get("is_sniper") is True
+        or "[sniper]" in title.lower()
+        or any(m in role for m in _COORD_SNIPER_ROLE_MARKERS)
+    )
+
+    if live_state == "RUNNING":
+        skip_reason = "running"
+    elif live_state not in _NON_RUNNING_CONFIRMED_STATES:
+        skip_reason = "unknown"
+    elif active_wt_preserved:
+        skip_reason = "active_worktree"
+    elif payload.get("pinned") or payload.get("protected"):
+        skip_reason = "protected"
+    elif is_protected_cos:
+        skip_reason = "protected_cos"
+    elif rot_epoch > 0.0 and now_epoch >= rot_epoch and (now_epoch - rot_epoch) < rot_grace:
+        skip_reason = "rotation_grace"
+    elif (
+        live_state == "IDLE"
+        and is_coord_sniper
+        and not payload.get("has_done")
+        and payload.get("retired") is not True
+        and not title.startswith("[SHIFT-ENDED]")
+        and (silence_age < 0.0 or silence_age < idle_grace)
+    ):
+        skip_reason = "idle_grace"
+    else:
+        skip_reason = "eligible"
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "eligible": skip_reason == "eligible",
+        "skip_reason": skip_reason,
+        "active_worktree_preserved": active_wt_preserved,
+        "latency_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)),
+    }
+
+
 def _evaluate_antireap(
     card: dict[str, Any], *, live_state: str, has_done: bool, card_path: pathlib.Path | None,
     rebound_epochs: dict[str, float], now_ts: float, parent_card: dict[str, Any] | None = None,
@@ -594,7 +755,7 @@ def sweep_orphans(
             skips[k].append(cid)
 
     def _protect_wt(card: dict[str, Any]) -> bool:
-        if _worktree_has_recent_unpushed_work(card, now_ts=now_ts, recent_minutes=dirty_worktree_grace_minutes):
+        if _is_active_worktree(card, repo_root=repo_root) or _worktree_has_recent_unpushed_work(card, now_ts=now_ts, recent_minutes=dirty_worktree_grace_minutes):
             _skip("dirty_wt", _card_cid(card))
             return True
         return False

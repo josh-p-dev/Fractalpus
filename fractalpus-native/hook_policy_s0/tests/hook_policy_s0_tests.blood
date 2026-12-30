@@ -1,0 +1,87 @@
+namespace hook_policy_s0
+
+test "plan_contract protected paths" {
+    let pc = "{\"target_paths\":[\".OPS\\\\plan_contracts\\\\foo.json\"],\"owned_globs\":[\"**\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc123\",\"current_base_sha\":\"abc123\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    let out_pc = plan_contract_eval_json(pc)
+    assert(std.text.contains(out_pc, "\"decision\":\"deny\""))
+    assert(std.text.contains(out_pc, "\"reason\":\"plan_contract_protected_write\""))
+    assert(std.text.contains(out_pc, "\"protected_hit\":true"))
+
+    let sl = "{\"target_paths\":[\"sub/.ops/scope_ledgers/bar.json\"],\"owned_globs\":[\"**\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc123\",\"current_base_sha\":\"abc123\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    let out_sl = plan_contract_eval_json(sl)
+    assert(std.text.contains(out_sl, "\"reason\":\"scope_ledger_protected_write\""))
+    assert(std.text.contains(out_sl, "\"protected_hit\":true"))
+
+    let gw = "{\"target_paths\":[\".ops/eval/gravity_well_interventions.jsonl\"],\"owned_globs\":[\"**\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc123\",\"current_base_sha\":\"abc123\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    let out_gw = plan_contract_eval_json(gw)
+    assert(std.text.contains(out_gw, "\"reason\":\"gravity_well_log_protected_write\""))
+    assert(std.text.contains(out_gw, "\"protected_hit\":true"))
+}
+
+test "plan_contract architectural and glob matching" {
+    let arch = "{\"target_paths\":[\"fractalpus/hooks/guard.py\"],\"owned_globs\":[\"fractalpus/**/*.py\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"Owner/Repo\",\"expected_repo\":\"owner/repo\",\"base_sha\":\"abcdef12\",\"current_base_sha\":\"abcdef123456\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    let out_arch = plan_contract_eval_json(arch)
+    assert(std.text.contains(out_arch, "\"decision\":\"allow\""))
+    assert(std.text.contains(out_arch, "\"reason\":\"ok\""))
+    assert(std.text.contains(out_arch, "\"architectural\":true"))
+
+    let star = "{\"target_paths\":[\"src/a.blood\"],\"owned_globs\":[\"src/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(star), "\"decision\":\"allow\""))
+
+    let oos = "{\"target_paths\":[\"src/a.blood\",\"other/b.blood\"],\"owned_globs\":[\"src/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    let out_oos = plan_contract_eval_json(oos)
+    assert(std.text.contains(out_oos, "\"reason\":\"tier2_contract_scope_violation\""))
+    assert(std.text.contains(out_oos, "\"out_of_scope\":[\"other/b.blood\"]"))
+}
+
+test "plan_contract expiry and mismatches" {
+    let expired = "{\"target_paths\":[\"a.txt\"],\"owned_globs\":[\"**\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":200,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(expired), "\"reason\":\"tier2_contract_expired\""))
+
+    let work_mm = "{\"target_paths\":[\"a.txt\"],\"owned_globs\":[\"**\"],\"work_id\":\"w2\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(work_mm), "\"reason\":\"tier2_contract_work_id_mismatch\""))
+
+    let repo_mm = "{\"target_paths\":[\"a.txt\"],\"owned_globs\":[\"**\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/other\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(repo_mm), "\"reason\":\"tier2_contract_repo_mismatch\""))
+
+    let sha_mm = "{\"target_paths\":[\"a.txt\"],\"owned_globs\":[\"**\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"deadbeef\",\"current_base_sha\":\"cafebabe\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(sha_mm), "\"reason\":\"tier2_contract_base_sha_drift\""))
+}
+
+test "orphan_reap states and guards" {
+    let running = "{\"live_state\":\"RUN_STATE_RUNNING\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(running), "\"skip_reason\":\"running\""))
+
+    let unknown = "{\"live_state\":\"MYSTERY\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(unknown), "\"skip_reason\":\"unknown\""))
+
+    let active_wt = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":true,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    let out_wt = orphan_reap_eval_json(active_wt)
+    assert(std.text.contains(out_wt, "\"skip_reason\":\"active_worktree\""))
+    assert(std.text.contains(out_wt, "\"active_worktree_preserved\":true"))
+
+    let rot = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1030,\"rotation_epoch\":1000,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(rot), "\"skip_reason\":\"rotation_grace\""))
+
+    let idle_g = "{\"live_state\":\"IDLE\",\"level\":\"L1\",\"role\":\"lead\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":30,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(idle_g), "\"skip_reason\":\"idle_grace\""))
+
+    let elig = "{\"live_state\":\"IDLE\",\"level\":\"L1\",\"role\":\"lead\",\"slot\":\"w1\",\"title\":\"[SHIFT-ENDED] t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":30,\"idle_grace_seconds\":120}"
+    let out_elig = orphan_reap_eval_json(elig)
+    assert(std.text.contains(out_elig, "\"eligible\":true"))
+    assert(std.text.contains(out_elig, "\"skip_reason\":\"eligible\""))
+}
+
+test "cli version and health" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert(run_cli_args(["--version"]) == 0u8)
+            assert(run_cli_args(["health"]) == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "hook_policy_s0 0.1.0"))
+            assert(std.text.contains(out, "\"crate\":\"hook_policy_s0\""))
+            assert(std.text.contains(out, "\"plan_contract_eval\""))
+            assert(std.text.contains(out, "\"orphan_reap_eval\""))
+        }
+    }
+}

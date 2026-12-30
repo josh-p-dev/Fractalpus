@@ -1,0 +1,615 @@
+namespace hook_policy_s0
+
+@derive(std.Json)
+pub struct PlanContractEvalRequest {
+    pub target_paths: Vec<str>
+    pub owned_globs: Vec<str>
+    pub work_id: str
+    pub expected_work_id: str
+    pub repo: str
+    pub expected_repo: str
+    pub base_sha: str
+    pub current_base_sha: str
+    pub now_epoch: i64
+    pub expiry_epoch: i64
+    pub has_contract: bool
+    pub contract_valid: bool
+}
+
+@derive(std.Json)
+pub struct PlanContractEvalResponse {
+    pub ok: bool
+    pub engine: str
+    pub decision: str
+    pub reason: str
+    pub protected_hit: bool
+    pub architectural: bool
+    pub out_of_scope: Vec<str>
+}
+
+@derive(std.Json)
+pub struct OrphanReapEvalRequest {
+    pub live_state: str
+    pub level: str
+    pub role: str
+    pub slot: str
+    pub title: str
+    pub category: str
+    pub delegation_mode: str
+    pub is_sniper: bool
+    pub pinned: bool
+    pub protected: bool
+    pub terminal: bool
+    pub has_done: bool
+    pub retired: bool
+    pub active_worktree: bool
+    pub worktree_dirty_or_recent: bool
+    pub now_epoch: i64
+    pub rotation_epoch: i64
+    pub rotation_grace_seconds: i64
+    pub silence_age_seconds: i64
+    pub idle_grace_seconds: i64
+}
+
+@derive(std.Json)
+pub struct OrphanReapEvalResponse {
+    pub ok: bool
+    pub engine: str
+    pub eligible: bool
+    pub skip_reason: str
+    pub active_worktree_preserved: bool
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1u64)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1u64)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn normalize_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = trimmed.byte(i)
+        if b == 92u8 {
+            out.push_byte(47u8)
+        } else if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1u64)
+    }
+    let lowered = out.to_str() ?? ""
+    let ln = lowered.len()
+    let start: u64 = 0u64
+    loop (s: u64 = 0u64) {
+        if s >= ln || lowered.byte(s) != 47u8 {
+            start = s
+            break
+        }
+        continue(s + 1u64)
+    }
+    let end: u64 = ln
+    loop (e: u64 = ln) {
+        if e <= start || lowered.byte(e - 1u64) != 47u8 {
+            end = e
+            break
+        }
+        continue(e - 1u64)
+    }
+    if start == 0u64 && end == ln {
+        lowered
+    } else {
+        lowered[start..end].clone()
+    }
+}
+
+priv fn split_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let n = path.len()
+    let start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            if i > start {
+                segs.push(path[start..i].clone())
+            }
+            break
+        }
+        if path.byte(i) == 47u8 {
+            if i > start {
+                segs.push(path[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        continue(i + 1u64)
+    }
+    segs
+}
+
+priv fn match_segment_glob(pat: str, text: str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: u64 = pn + 1u64
+    let star_ti: u64 = 0u64
+
+    loop {
+        if ti >= tn {
+            break
+        }
+        if pi < pn && (pat.byte(pi) == 63u8 || pat.byte(pi) == text.byte(ti)) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if pi < pn && pat.byte(pi) == 42u8 {
+            star_pi = pi
+            star_ti = ti
+            pi = pi + 1u64
+        } else if star_pi <= pn {
+            pi = star_pi + 1u64
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+
+    loop {
+        if pi >= pn || pat.byte(pi) != 42u8 {
+            break
+        }
+        pi = pi + 1u64
+    }
+    pi == pn
+}
+
+priv fn match_path_glob(raw_glob: str, norm_path: str) -> bool {
+    let g = normalize_path(raw_glob)
+    if g == "" {
+        return false
+    }
+    if g == "**" {
+        return true
+    }
+    let pat_segs = split_segments(g)
+    let path_segs = split_segments(norm_path)
+    let pn = pat_segs.len()
+    let tn = path_segs.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: u64 = pn + 1u64
+    let star_ti: u64 = 0u64
+
+    loop {
+        if ti >= tn {
+            break
+        }
+        if pi < pn && pat_segs[pi] == "**" {
+            star_pi = pi
+            star_ti = ti
+            pi = pi + 1u64
+        } else if pi < pn && match_segment_glob(pat_segs[pi], path_segs[ti]) {
+            pi = pi + 1u64
+            ti = ti + 1u64
+        } else if star_pi <= pn {
+            pi = star_pi + 1u64
+            star_ti = star_ti + 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+
+    loop {
+        if pi >= pn || pat_segs[pi] != "**" {
+            break
+        }
+        pi = pi + 1u64
+    }
+    pi == pn
+}
+
+priv fn matches_any_glob(norm_path: str, globs: Vec<str>) -> bool {
+    let gn = globs.len()
+    loop (i: u64 = 0u64) {
+        if i >= gn {
+            break
+        }
+        if match_path_glob(globs[i], norm_path) {
+            return true
+        }
+        continue(i + 1u64)
+    }
+    false
+}
+
+priv fn sha_matches(a: str, b: str) -> bool {
+    let la = ascii_lower(a.trim())
+    let lb = ascii_lower(b.trim())
+    if la == "" || lb == "" {
+        return false
+    }
+    la == lb || la.starts_with(lb) || lb.starts_with(la)
+}
+
+priv fn check_protected_reason(norm_path: str) -> str {
+    if norm_path == ".ops/plan_contracts"
+        || norm_path.starts_with(".ops/plan_contracts/")
+        || std.text.contains(norm_path, "/.ops/plan_contracts/")
+        || norm_path.ends_with("/.ops/plan_contracts")
+    {
+        return "plan_contract_protected_write"
+    }
+    if norm_path == ".ops/scope_ledgers"
+        || norm_path.starts_with(".ops/scope_ledgers/")
+        || std.text.contains(norm_path, "/.ops/scope_ledgers/")
+        || norm_path.ends_with("/.ops/scope_ledgers")
+    {
+        return "scope_ledger_protected_write"
+    }
+    if norm_path == ".ops/eval/gravity_well_interventions.jsonl"
+        || norm_path.ends_with("/.ops/eval/gravity_well_interventions.jsonl")
+    {
+        return "gravity_well_log_protected_write"
+    }
+    ""
+}
+
+priv fn is_architectural_path(norm_path: str) -> bool {
+    norm_path == "ci.yml"
+        || norm_path == ".github/workflows/ci.yml"
+        || norm_path.ends_with("/ci.yml")
+        || norm_path.starts_with("hooks/")
+        || norm_path.starts_with("bus/")
+        || norm_path.starts_with("autopilot/")
+        || norm_path.starts_with("fractalpus/bus/")
+        || norm_path.starts_with("fractalpus/autopilot/")
+        || norm_path.starts_with("fractalpus/hooks/")
+}
+
+pub fn plan_contract_eval_json(raw_json: str) -> str {
+    let req = std.json.decode<PlanContractEvalRequest>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(PlanContractEvalResponse {
+                ok: false,
+                engine: "blood_s0",
+                decision: "deny",
+                reason: "invalid_json",
+                protected_hit: false,
+                architectural: false,
+                out_of_scope: [],
+            })
+        }
+    }
+
+    let protected_hit = false
+    let protected_reason = ""
+    let architectural = false
+    let norm_paths: Vec<str> = []
+    let tn = req.target_paths.len()
+
+    loop (i: u64 = 0u64) {
+        if i >= tn {
+            break
+        }
+        let np = normalize_path(req.target_paths[i])
+        if np != "" {
+            if !protected_hit {
+                let pr = check_protected_reason(np)
+                if pr != "" {
+                    protected_hit = true
+                    protected_reason = pr
+                }
+            }
+            if is_architectural_path(np) {
+                architectural = true
+            }
+            norm_paths.push(np)
+        }
+        continue(i + 1u64)
+    }
+
+    if protected_hit {
+        return std.json.encode(PlanContractEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            decision: "deny",
+            reason: protected_reason,
+            protected_hit: true,
+            architectural,
+            out_of_scope: [],
+        })
+    }
+
+    if !req.has_contract {
+        return std.json.encode(PlanContractEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            decision: "deny",
+            reason: "tier2_contract_missing",
+            protected_hit: false,
+            architectural,
+            out_of_scope: [],
+        })
+    }
+
+    if !req.contract_valid {
+        return std.json.encode(PlanContractEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            decision: "deny",
+            reason: "tier2_contract_invalid",
+            protected_hit: false,
+            architectural,
+            out_of_scope: [],
+        })
+    }
+
+    if req.expiry_epoch > 0i64 && req.now_epoch >= req.expiry_epoch {
+        return std.json.encode(PlanContractEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            decision: "deny",
+            reason: "tier2_contract_expired",
+            protected_hit: false,
+            architectural,
+            out_of_scope: [],
+        })
+    }
+
+    if req.expected_work_id != "" && req.work_id != req.expected_work_id {
+        return std.json.encode(PlanContractEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            decision: "deny",
+            reason: "tier2_contract_work_id_mismatch",
+            protected_hit: false,
+            architectural,
+            out_of_scope: [],
+        })
+    }
+
+    if req.expected_repo != "" && ascii_lower(req.repo) != ascii_lower(req.expected_repo) {
+        return std.json.encode(PlanContractEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            decision: "deny",
+            reason: "tier2_contract_repo_mismatch",
+            protected_hit: false,
+            architectural,
+            out_of_scope: [],
+        })
+    }
+
+    if req.current_base_sha != "" && req.base_sha != "" && !sha_matches(req.base_sha, req.current_base_sha) {
+        return std.json.encode(PlanContractEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            decision: "deny",
+            reason: "tier2_contract_base_sha_drift",
+            protected_hit: false,
+            architectural,
+            out_of_scope: [],
+        })
+    }
+
+    let out_of_scope: Vec<str> = []
+    let nn = norm_paths.len()
+    loop (j: u64 = 0u64) {
+        if j >= nn {
+            break
+        }
+        let p = norm_paths[j]
+        if !matches_any_glob(p, req.owned_globs) {
+            out_of_scope.push(p.clone())
+        }
+        continue(j + 1u64)
+    }
+
+    if !out_of_scope.is_empty() {
+        return std.json.encode(PlanContractEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            decision: "deny",
+            reason: "tier2_contract_scope_violation",
+            protected_hit: false,
+            architectural,
+            out_of_scope,
+        })
+    }
+
+    std.json.encode(PlanContractEvalResponse {
+        ok: true,
+        engine: "blood_s0",
+        decision: "allow",
+        reason: "ok",
+        protected_hit: false,
+        architectural,
+        out_of_scope: [],
+    })
+}
+
+priv fn normalize_live_state(raw: str) -> str {
+    let up = ascii_upper(raw.trim())
+    if up.starts_with("RUN_STATE_") {
+        up[10u64..up.len()].clone()
+    } else {
+        up.clone()
+    }
+}
+
+priv fn is_protected_cos(role: str, slot: str, title: str) -> bool {
+    let rl = ascii_lower(role)
+    let sl = ascii_lower(slot)
+    let tl = ascii_lower(title)
+    rl == "chief_of_staff"
+        || rl == "cos"
+        || std.text.contains(sl, "@cos")
+        || std.text.contains(sl, "cos-")
+        || std.text.contains(sl, "chief_of_staff")
+        || std.text.contains(tl, "@cos")
+        || std.text.contains(tl, "cos-")
+        || std.text.contains(tl, "chief_of_staff")
+}
+
+priv fn is_coord_or_sniper(
+    level: str,
+    category: str,
+    is_sniper: bool,
+    delegation_mode: str,
+    title: str,
+    role: str,
+) -> bool {
+    let lv = ascii_upper(level)
+    let dm = ascii_lower(delegation_mode)
+    let tl = ascii_lower(title)
+    let rl = ascii_lower(role)
+    lv == "L0"
+        || lv == "L1"
+        || lv == "L2"
+        || category == "workspace_orphan"
+        || is_sniper
+        || dm == "direct_sniper"
+        || std.text.contains(tl, "[sniper]")
+        || std.text.contains(rl, "coord")
+        || std.text.contains(rl, "lead")
+        || std.text.contains(rl, "orchestrator")
+        || std.text.contains(rl, "sniper")
+}
+
+pub fn orphan_reap_eval_json(raw_json: str) -> str {
+    let req = std.json.decode<OrphanReapEvalRequest>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(OrphanReapEvalResponse {
+                ok: false,
+                engine: "blood_s0",
+                eligible: false,
+                skip_reason: "invalid_json",
+                active_worktree_preserved: false,
+            })
+        }
+    }
+
+    let state = normalize_live_state(req.live_state)
+    if state == "RUNNING" {
+        return std.json.encode(OrphanReapEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            eligible: false,
+            skip_reason: "running",
+            active_worktree_preserved: false,
+        })
+    }
+
+    if state != "IDLE" && state != "ERROR" && state != "ARCHIVED" {
+        return std.json.encode(OrphanReapEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            eligible: false,
+            skip_reason: "unknown",
+            active_worktree_preserved: false,
+        })
+    }
+
+    if req.active_worktree || req.worktree_dirty_or_recent {
+        return std.json.encode(OrphanReapEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            eligible: false,
+            skip_reason: "active_worktree",
+            active_worktree_preserved: true,
+        })
+    }
+
+    if req.pinned || req.protected {
+        return std.json.encode(OrphanReapEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            eligible: false,
+            skip_reason: "protected",
+            active_worktree_preserved: false,
+        })
+    }
+
+    if is_protected_cos(req.role, req.slot, req.title) {
+        return std.json.encode(OrphanReapEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            eligible: false,
+            skip_reason: "protected_cos",
+            active_worktree_preserved: false,
+        })
+    }
+
+    if req.rotation_epoch > 0i64
+        && req.now_epoch >= req.rotation_epoch
+        && (req.now_epoch - req.rotation_epoch) < req.rotation_grace_seconds
+    {
+        return std.json.encode(OrphanReapEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            eligible: false,
+            skip_reason: "rotation_grace",
+            active_worktree_preserved: false,
+        })
+    }
+
+    if state == "IDLE"
+        && is_coord_or_sniper(req.level, req.category, req.is_sniper, req.delegation_mode, req.title, req.role)
+        && !req.has_done
+        && !req.retired
+        && !req.title.starts_with("[SHIFT-ENDED]")
+        && (req.silence_age_seconds < 0i64 || req.silence_age_seconds < req.idle_grace_seconds)
+    {
+        return std.json.encode(OrphanReapEvalResponse {
+            ok: true,
+            engine: "blood_s0",
+            eligible: false,
+            skip_reason: "idle_grace",
+            active_worktree_preserved: false,
+        })
+    }
+
+    std.json.encode(OrphanReapEvalResponse {
+        ok: true,
+        engine: "blood_s0",
+        eligible: true,
+        skip_reason: "eligible",
+        active_worktree_preserved: false,
+    })
+}

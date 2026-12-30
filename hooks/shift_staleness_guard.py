@@ -156,9 +156,15 @@ def _state_lock(sf: Path, timeout: float = 0.5) -> Iterator[None]:
 
 def _load_state_file(sf: Path) -> dict[str, Any]:
     try:
-        loaded = json.loads(sf.read_text(encoding="utf-8-sig"))
+        raw = sf.read_bytes()
     except FileNotFoundError:
         return {}
+    # Post-BSOD / power-loss NTFS unwritten extents are pure all-NUL bytes.
+    # Recover cleanly as empty state so the intact transcript rebuilds telemetry,
+    # while preserving fail-closed ValueError for any non-NUL malformed JSON.
+    if raw and raw.count(0) == len(raw):
+        return {}
+    loaded = json.loads(raw.decode("utf-8-sig"))
     if not isinstance(loaded, dict):
         raise ValueError("invalid shift state")
     return loaded
@@ -559,6 +565,8 @@ def _atomic_write(path: Path, data: dict[str, Any], *, retries: int = 5) -> None
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(data, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         for attempt in range(retries):
             try:
                 os.replace(tmp, path)

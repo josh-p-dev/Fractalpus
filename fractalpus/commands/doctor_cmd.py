@@ -100,6 +100,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         return int(report.get("exit_code", 0))
 
     if bool(getattr(args, "dry_run", False)):
+        self_repair_receipt: dict[str, Any] | None = None
+        if fix_mode:
+            from fractalpus.commands.cli_cells.doctor_fix_cell import (
+                format_doctor_fix_human,
+                run_doctor_fix,
+            )
+
+            self_repair_receipt = run_doctor_fix(repo_dir, dry_run=True, yes=yes_mode)
         report = doctor_mod.run_doctor(
             repo_dir,
             fix=fix_mode,
@@ -110,16 +118,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             plugins_dir=plugins_dir,
             verbose=verbose_mode,
         )
+        if self_repair_receipt is not None:
+            report["self_repair"] = self_repair_receipt
         if "elapsed_ms" not in report:
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
             report["elapsed_ms"] = total_ms
             report.setdefault("duration_ms", total_ms)
         out_path = getattr(args, "out", "") or ""
-        text = (
-            json.dumps(report, indent=2)
-            if getattr(args, "json", False)
-            else doctor_mod.format_human(report, verbose=verbose_mode)
-        )
+        if getattr(args, "json", False):
+            text = json.dumps(report, indent=2)
+        else:
+            human_parts = [doctor_mod.format_human(report, verbose=verbose_mode)]
+            if self_repair_receipt is not None:
+                human_parts.append(format_doctor_fix_human(self_repair_receipt))
+            text = "\n\n".join(human_parts)
         if out_path:
             Path(out_path).write_text(text + "\n", encoding="utf-8", newline="\n")
         else:
@@ -261,6 +273,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             ],
         }
     else:
+        from fractalpus.commands.cli_cells.doctor_fix_cell import run_doctor_fix
+
+        self_repair_receipt = run_doctor_fix(repo_dir, dry_run=False, yes=yes_mode)
         if resolved_plugins_dir.is_dir():
             from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
 
@@ -276,6 +291,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             verbose=verbose_mode,
         )
         result = run_legacy_checks(repo_dir=repo_dir, plugins_dir=resolved_plugins_dir)
+        result["self_repair"] = self_repair_receipt
+        sr_checks = list(result.get("checks") or [])
+        sr_checks.append(
+            {
+                "name": "doctor.self_repair",
+                "status": "PASS" if self_repair_receipt.get("healthy") else "FAIL",
+                "detail": (
+                    f"repaired={len(self_repair_receipt.get('repaired') or [])} "
+                    f"skipped_safety={len(self_repair_receipt.get('skipped_safety') or [])} "
+                    f"quarantined={len(self_repair_receipt.get('quarantined_paths') or [])} "
+                    f"after_faults={self_repair_receipt.get('after_fault_count', 0)}"
+                ),
+                "duration_ms": float((self_repair_receipt.get("summary") or {}).get("duration_ms", 0.0)),
+                "elapsed_ms": float((self_repair_receipt.get("summary") or {}).get("duration_ms", 0.0)),
+            }
+        )
+        result["checks"] = sr_checks
     checks = list(result.get("checks") or [])
     for c in checks:
         if not isinstance(c, dict):

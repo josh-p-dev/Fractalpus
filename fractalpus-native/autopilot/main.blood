@@ -793,6 +793,202 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
         return if receipt.ok { 0u8 } else { 1u8 }
     }
 
+    if cmd == "worktree-scan" {
+        let repo_path: str = ""
+        let shifts_dir: str = ""
+        let base_ref: str = "HEAD"
+        let min_age_sec: f64 = WH_DEFAULT_MIN_AGE_SEC
+        let protected_branches: Vec<str> = []
+        let active_paths: Vec<str> = []
+        let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--repo-path" {
+                    repo_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--shifts-dir" {
+                    shifts_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--base-ref" {
+                    base_ref = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--min-age-sec" {
+                    min_age_sec = wh_parse_f64_arg(val, min_age_sec)
+                    i += 2
+                    continue
+                } else if flag == "--protected-branch" {
+                    protected_branches.push(val.clone())
+                    i += 2
+                    continue
+                } else if flag == "--active-path" {
+                    active_paths.push(val.clone())
+                    i += 2
+                    continue
+                } else if flag == "--now" {
+                    now_sec = parse_i64_arg(val, now_sec)
+                    i += 2
+                    continue
+                }
+            }
+            write_cli_error("invalid_worktree_scan_arg")
+            return 2
+        }
+
+        if repo_path.is_empty() {
+            write_cli_error("missing_required_worktree_scan_args")
+            return 2
+        }
+
+        let res = try {
+            run_worktree_scan(
+                repo_path,
+                shifts_dir,
+                base_ref,
+                min_age_sec,
+                protected_branches.view_of(),
+                active_paths.view_of(),
+                now_sec,
+            )?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_cli_error("worktree_scan_failed")
+                return 1
+            },
+        }
+        write_stdout_line(encode_worktree_scan_json(res))
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "autopilot-tick" {
+        let tick_start_ns = std.sys.Clock.wall().ns
+        let shifts_dir: str = ""
+        let inbox_dir: str = ""
+        let repo_path: str = ""
+        let state_file: str = ""
+        let base_ref: str = "HEAD"
+        let min_age_sec: f64 = WH_DEFAULT_MIN_AGE_SEC
+        let nudge_sec: i64 = 120
+        let rescue_sec: i64 = 240
+        let protected_branches: Vec<str> = []
+        let active_paths: Vec<str> = []
+        let now_sec: i64 = tick_start_ns / 1_000_000_000
+        let dry_run = false
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if flag == "--dry-run" {
+                dry_run = true
+                i += 1
+                continue
+            }
+            if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--shifts-dir" {
+                    shifts_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--inbox-dir" {
+                    inbox_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--repo-path" {
+                    repo_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--state-file" {
+                    state_file = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--base-ref" {
+                    base_ref = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--min-age-sec" {
+                    min_age_sec = wh_parse_f64_arg(val, min_age_sec)
+                    i += 2
+                    continue
+                } else if flag == "--nudge-sec" {
+                    nudge_sec = parse_i64_arg(val, nudge_sec)
+                    i += 2
+                    continue
+                } else if flag == "--rescue-sec" {
+                    rescue_sec = parse_i64_arg(val, rescue_sec)
+                    i += 2
+                    continue
+                } else if flag == "--protected-branch" {
+                    protected_branches.push(val.clone())
+                    i += 2
+                    continue
+                } else if flag == "--active-path" {
+                    active_paths.push(val.clone())
+                    i += 2
+                    continue
+                } else if flag == "--now" {
+                    now_sec = parse_i64_arg(val, now_sec)
+                    i += 2
+                    continue
+                }
+            }
+            write_cli_error("invalid_autopilot_tick_arg")
+            return 2
+        }
+
+        if shifts_dir.is_empty() || inbox_dir.is_empty() || repo_path.is_empty() {
+            write_cli_error("missing_required_autopilot_tick_args")
+            return 2
+        }
+
+        let hb_receipt = try {
+            if dry_run {
+                scan_shifts_dry_run(shifts_dir, now_sec, nudge_sec, rescue_sec)?
+            } else {
+                scan_shifts(shifts_dir, inbox_dir, now_sec, nudge_sec, rescue_sec, state_file)?
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                write_cli_error("autopilot_tick_heartbeat_failed")
+                return 1
+            },
+        }
+
+        let wt_res = try {
+            run_worktree_scan(
+                repo_path,
+                shifts_dir,
+                base_ref,
+                min_age_sec,
+                protected_branches.view_of(),
+                active_paths.view_of(),
+                now_sec,
+            )?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_cli_error("autopilot_tick_worktree_scan_failed")
+                return 1
+            },
+        }
+
+        let tick_end_ns = std.sys.Clock.wall().ns
+        let elapsed_ms = if tick_end_ns > tick_start_ns {
+            (tick_end_ns - tick_start_ns).to_f64() / 1_000_000.0
+        } else {
+            0.0
+        }
+        let all_ok = hb_receipt.ok && wt_res.ok
+        let hb_json = std.json.encode(hb_receipt)
+        let wt_json = encode_worktree_scan_json(wt_res)
+        write_stdout_line(encode_autopilot_tick_json(dry_run, hb_json, wt_json, all_ok, elapsed_ms, now_sec))
+        return if all_ok { 0u8 } else { 1u8 }
+    }
+
     write_cli_error("unknown_subcommand")
     2
 }

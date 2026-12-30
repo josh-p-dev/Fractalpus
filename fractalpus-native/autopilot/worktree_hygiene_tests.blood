@@ -1,0 +1,262 @@
+namespace autopilot
+
+priv fn _wht_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(content).view_of())?
+}
+
+priv fn _wht_contains(haystack: str, needle: str) -> bool {
+    let res = try haystack.find(needle)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn _wht_git(args: [str], cwd: str) needs { std.sys.Process } {
+    let res = wh_run_git(args, cwd)
+    match res {
+        .Some((code, _)) => assert code == 0,
+        .None => assert false,
+    }
+}
+
+priv fn _wht_init_repo(repo_dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let _ = try std.sys.Fs.make_dir_all(repo_dir)
+    _wht_git(["init", "-b", "main"], repo_dir)
+    _wht_git(["config", "user.email", "test@fractalpus.local"], repo_dir)
+    _wht_git(["config", "user.name", "Fractalpus Test"], repo_dir)
+    _wht_write(wh_join_path(repo_dir, "README.md"), "hello\n")?
+    _wht_git(["add", "README.md"], repo_dir)
+    _wht_git(["commit", "-m", "initial commit"], repo_dir)
+}
+
+test "wh path normalization handles slashes case spaces and dot segments" {
+    let a = wh_normalize_path("D:\\Repo\\My Folder\\..\\Work Tree\\")
+    let b = wh_normalize_path("d:/repo/work tree")
+    if std.os.target() is .Windows {
+        assert a == b
+    } else {
+        assert wh_normalize_path("/tmp/my folder/../work tree/") == "/tmp/work tree"
+    }
+    assert wh_normalize_path("  /a/b/./c/  ") == "/a/b/c"
+}
+
+test "wh shift discovery collects active paths slots branches and skips retired" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_wh_shifts") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let repo = wh_join_path(base, "repo")
+        let shifts = wh_join_path(base, "shifts")
+        let active_dir = wh_join_path(shifts, "active")
+        let sub_dir = wh_join_path(shifts, "lane-a")
+        let archive_dir = wh_join_path(shifts, "archive")
+        let _ = try std.sys.Fs.make_dir_all(repo)
+        let _ = try std.sys.Fs.make_dir_all(active_dir)
+        let _ = try std.sys.Fs.make_dir_all(sub_dir)
+        let _ = try std.sys.Fs.make_dir_all(archive_dir)
+
+        _wht_write(
+            wh_join_path(shifts, "live_direct.json"),
+            "{\"status\":\"active\",\"worktree_path\":\"${wh_join_path(base, "wt_direct").replace("\\", "/")}\",\"branch\":\"refs/heads/feat/direct\"}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        _wht_write(
+            wh_join_path(active_dir, "live_active.json"),
+            "{\"status\":\"running\",\"slot\":\"slot-42\"}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        _wht_write(
+            wh_join_path(sub_dir, "card.json"),
+            "{\"status\":\"active\",\"cwd\":\"${wh_join_path(base, "wt_cwd").replace("\\", "/")}\"}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        _wht_write(
+            wh_join_path(shifts, "retired_card.json"),
+            "{\"status\":\"retired\",\"worktree_path\":\"${wh_join_path(base, "wt_retired").replace("\\", "/")}\",\"branch\":\"feat/retired\"}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        _wht_write(
+            wh_join_path(archive_dir, "old.json"),
+            "{\"status\":\"active\",\"branch\":\"feat/archived_dir\"}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let info = wh_collect_active_shift_info(repo, shifts) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert !info.ownership_error
+        assert info.active_paths.contains_str(wh_normalize_path(wh_join_path(base, "wt_direct")))
+        assert info.active_paths.contains_str(wh_normalize_path(wh_join_path(repo, ".worktrees/slot-42")))
+        assert info.active_paths.contains_str(wh_normalize_path(wh_join_path(base, "wt_cwd")))
+        assert !info.active_paths.contains_str(wh_normalize_path(wh_join_path(base, "wt_retired")))
+        assert info.active_branches.contains_str("feat/direct")
+        assert !info.active_branches.contains_str("feat/retired")
+        assert !info.active_branches.contains_str("feat/archived_dir")
+    }
+}
+
+test "wh real git repo classifies protected reasons and stale merged candidates" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_wh_git") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let repo = wh_join_path(base, "main repo")
+        let wt_stale = wh_join_path(base, "wt stale")
+        let wt_fresh = wh_join_path(base, "wt fresh")
+        let wt_dirty = wh_join_path(base, "wt dirty")
+        let wt_unmerged = wh_join_path(base, "wt unmerged")
+        let wt_locked = wh_join_path(base, "wt locked")
+        let wt_active = wh_join_path(base, "wt active")
+        let shifts = wh_join_path(base, "shifts")
+        let _ = try std.sys.Fs.make_dir_all(shifts)
+
+        _wht_init_repo(repo) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Create stale merged branch (ahead of initial commit, then merged into main)
+        _wht_git(["worktree", "add", "-b", "feat/stale-merged", wt_stale.clone()], repo)
+        _wht_write(wh_join_path(wt_stale, "stale.txt"), "done\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        _wht_git(["add", "stale.txt"], wt_stale)
+        _wht_git(["commit", "-m", "stale merged commit"], wt_stale)
+        _wht_git(["merge", "--no-ff", "feat/stale-merged", "-m", "merge stale"], repo)
+
+        // Advance main one more commit so base_head != wt_stale HEAD
+        _wht_write(wh_join_path(repo, "after.txt"), "after\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        _wht_git(["add", "after.txt"], repo)
+        _wht_git(["commit", "-m", "advance main"], repo)
+
+        // Fresh branch at exact same HEAD as main (no commits)
+        _wht_git(["worktree", "add", "-b", "feat/fresh", wt_fresh], repo)
+
+        // Dirty worktree
+        _wht_git(["worktree", "add", "-b", "feat/dirty", wt_dirty.clone()], repo)
+        _wht_write(wh_join_path(wt_dirty, "wip.txt"), "dirty\n") catch { std.sys.IoError { .. } => { assert false; return } }
+
+        // Unmerged worktree
+        _wht_git(["worktree", "add", "-b", "feat/unmerged", wt_unmerged.clone()], repo)
+        _wht_write(wh_join_path(wt_unmerged, "unmerged.txt"), "wip\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        _wht_git(["add", "unmerged.txt"], wt_unmerged)
+        _wht_git(["commit", "-m", "unmerged commit"], wt_unmerged)
+
+        // Locked worktree
+        _wht_git(["worktree", "add", "-b", "feat/locked", wt_locked.clone()], repo)
+        _wht_git(["worktree", "lock", wt_locked], repo)
+
+        // Active worktree via shift card
+        _wht_git(["worktree", "add", "-b", "feat/active", wt_active], repo)
+        _wht_write(
+            wh_join_path(shifts, "active_worker.json"),
+            "{\"status\":\"active\",\"branch\":\"feat/active\"}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let now_far = std.sys.Clock.wall().ns / 1_000_000_000 + 7200
+        let empty_prot: [str] = []
+        let empty_act: [str] = []
+
+        // First scan with min_age_sec=1800 and far future now -> wt_stale is eligible!
+        let res = run_worktree_scan(repo, shifts, "HEAD", 1800.0, empty_prot, empty_act, now_far) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert res.ok
+        assert res.total_worktrees == 7u64
+        assert res.stale_merged_candidates.len() == 1u64
+
+        let reasons = std.SecureMap.new<str, str>() catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        for i in 0u64..res.worktrees.len() {
+            let w = res.worktrees[i]
+            let r = match w.protected_reason {
+                .Some(s) => s.clone(),
+                .None => "<null>",
+            }
+            reasons.insert(w.branch.clone(), r)
+        }
+        assert (reasons.get_cloned_str("main") ?? "") == "main_worktree"
+        assert (reasons.get_cloned_str("feat/stale-merged") ?? "") == "<null>"
+        assert (reasons.get_cloned_str("feat/fresh") ?? "") == "fresh_branch_no_commits"
+        assert (reasons.get_cloned_str("feat/dirty") ?? "") == "dirty_worktree"
+        assert (reasons.get_cloned_str("feat/unmerged") ?? "") == "unmerged_worktree"
+        assert (reasons.get_cloned_str("feat/locked") ?? "") == "locked_worktree"
+        assert (reasons.get_cloned_str("feat/active") ?? "") == "active_worktree"
+
+        let encoded = encode_worktree_scan_json(res)
+        assert _wht_contains(encoded, "\"backend\":\"native_blood_s0\"")
+        assert _wht_contains(encoded, "\"protected_reason\":null")
+        let parsed = try std.json.Value.parse(encoded)
+        assert parsed.is_ok()
+
+        // Second scan with current time and min_age_sec=1800 -> wt_stale protected by recent_worktree
+        let now_cur = std.sys.Clock.wall().ns / 1_000_000_000
+        let res_recent = run_worktree_scan(repo, shifts, "HEAD", 1800.0, empty_prot, empty_act, now_cur) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert res_recent.ok
+        assert res_recent.stale_merged_candidates.len() == 0u64
+        let saw_recent = false
+        for i in 0u64..res_recent.worktrees.len() {
+            if res_recent.worktrees[i].branch == "feat/stale-merged" {
+                saw_recent = match res_recent.worktrees[i].protected_reason {
+                    .Some(r) => r == "recent_worktree",
+                    .None => false,
+                }
+            }
+        }
+        assert saw_recent
+    }
+}
+
+test "wh protected_branch and dry_run tick do not mutate inbox or state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32 } {
+        let td = std.r#test.TempDir.with_prefix("fp_wh_tick") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let repo = wh_join_path(base, "repo")
+        let wt_rel = wh_join_path(base, "wt_release")
+        let shifts = wh_join_path(base, "shifts")
+        let inbox = wh_join_path(base, "inbox")
+        let state_file = wh_join_path(base, "state.json")
+        let _ = try std.sys.Fs.make_dir_all(shifts)
+        let _ = try std.sys.Fs.make_dir_all(inbox)
+
+        _wht_init_repo(repo) catch { std.sys.IoError { .. } => { assert false; return } }
+        _wht_git(["worktree", "add", "-b", "release/v1", wt_rel], repo)
+
+        _wht_write(
+            wh_join_path(shifts, "silent_worker.json"),
+            "{\"cid\":\"cid-silent-1\",\"parent_cid\":\"cid-l0\",\"level\":\"L3\",\"role\":\"worker\",\"status\":\"active\",\"active\":true,\"canceled\":false,\"silence_age_sec\":300}"
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let now_sec = std.sys.Clock.wall().ns / 1_000_000_000
+        let tick_args: [str] = [
+            "autopilot-tick",
+            "--shifts-dir", shifts.clone(),
+            "--inbox-dir", inbox.clone(),
+            "--repo-path", repo.clone(),
+            "--state-file", state_file.clone(),
+            "--protected-branch", "release/v1",
+            "--now", "${now_sec}",
+            "--dry-run",
+        ]
+        let code = run_cli_args(tick_args)
+        assert code == 0u8
+
+        // Ensure dry-run did NOT create state file or write into inbox
+        assert !wh_exists_safe(state_file)
+        let inbox_entries = std.sys.Fs.list(inbox) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        assert inbox_entries.len() == 0u64
+
+        // Missing required args return exit code 2
+        let bad_wt: [str] = ["worktree-scan"]
+        assert run_cli_args(bad_wt) == 2u8
+        let bad_tick: [str] = ["autopilot-tick", "--shifts-dir", shifts]
+        assert run_cli_args(bad_tick) == 2u8
+    }
+}

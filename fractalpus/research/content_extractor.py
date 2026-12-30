@@ -8,11 +8,14 @@ sentence-boundary truncation.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from html.parser import HTMLParser
+import hashlib
 import re
-from typing import Any, Mapping, Sequence
-from urllib.parse import urlparse
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from typing import Any
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 DEFAULT_JEV_BATCH_CHAR_BUDGET = 12000
 
@@ -21,9 +24,15 @@ _VOID_TAGS = frozenset({
     "link", "meta", "param", "source", "track", "wbr",
 })
 
+_INVISIBLE_TAGS = frozenset({
+    "script", "style", "noscript", "svg",
+    "iframe", "object", "embed", "template", "textarea",
+})
+
 _CHROME_TAGS = frozenset({
     "nav", "header", "footer", "aside", "script", "style",
     "noscript", "svg", "form",
+    "iframe", "object", "embed", "template", "textarea",
 })
 
 _BLOCK_TAGS = frozenset({
@@ -39,10 +48,56 @@ _WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _SENTENCE_END_RE = re.compile(r"[.!?](?:\s|$)")
 
-_NAV_LINE_PATTERNS = (
-    re.compile(r"^\s*(skip to (main )?content|sign in|sign up|log in|log out|subscribe|cookie policy|accept cookies|privacy policy|terms of service)\s*$", re.I),
-    re.compile(r"^\s*(home|about|contact|menu|search|navigation|back to top|table of contents)\s*$", re.I),
+_CONTROL_AND_INVISIBLE_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f"
+    r"\u200b-\u200f\ufeff"
+    r"\u202a-\u202e\u2066-\u2069]"
 )
+
+_PROMPT_INJECTION_DELIMITERS_RE = re.compile(
+    r"<\|(?:im_start|im_end|system|assistant|user|endoftext|start_header_id|end_header_id|eot_id)\|>"
+    r"|</?(?:system|assistant|user)>",
+    re.IGNORECASE,
+)
+
+_UNSAFE_URI_SCHEMES = frozenset({"javascript", "data", "vbscript"})
+
+_NAV_LINE_PATTERNS = (
+    re.compile(r"^\s*(skip to (main )?content|sign in|sign up|log in|log out|subscribe|cookie policy|accept cookies|privacy policy|terms of service)\s*$", re.IGNORECASE),
+    re.compile(r"^\s*(home|about|contact|menu|search|navigation|back to top|table of contents)\s*$", re.IGNORECASE),
+)
+
+
+@dataclass(frozen=True)
+class CitationReceipt:
+    """Deterministic, verifiable receipt binding extracted prose to its source."""
+
+    source_uri: str
+    content_sha256: str
+    extracted_at_utc: str
+    extractor_kind: str
+    title: str
+    excerpt: str
+    span_start: int
+    span_end: int
+    raw_chars: int
+    extracted_chars: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a plain dictionary."""
+        return asdict(self)
+
+    def verify(self, text: str) -> bool:
+        """Verify that ``text`` matches this receipt's SHA-256 and excerpt span."""
+        sanitized = sanitize_extracted_text(text)
+        if compute_excerpt_sha256(sanitized) != self.content_sha256:
+            return False
+        if self.excerpt:
+            if self.span_start < 0 or self.span_end < self.span_start or self.span_end > len(sanitized):
+                return False
+            if sanitized[self.span_start:self.span_end] != self.excerpt:
+                return False
+        return True
 
 
 @dataclass
@@ -61,17 +116,139 @@ class ExtractedContent:
         "topics": [],
         "headings": [],
     })
+    citation_receipt: CitationReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a plain dictionary."""
         return asdict(self)
 
 
-def _normalize_text(text: str) -> str:
+def _collapse_whitespace(text: str) -> str:
     """Collapse redundant whitespace while preserving paragraph breaks."""
     lines = [_WHITESPACE_RE.sub(" ", line).strip() for line in text.splitlines()]
     joined = "\n".join(line for line in lines if line)
     return _MULTI_NEWLINE_RE.sub("\n\n", joined).strip()
+
+
+def sanitize_extracted_text(text: str) -> str:
+    """Strip control/bidi/zero-width chars, neutralize prompt delimiters, and normalize whitespace."""
+    if not text:
+        return ""
+    cleaned = _CONTROL_AND_INVISIBLE_CHARS_RE.sub("", text)
+    cleaned = _PROMPT_INJECTION_DELIMITERS_RE.sub(" ", cleaned)
+    return _collapse_whitespace(cleaned)
+
+
+def normalize_source_uri(uri: str) -> str:
+    """Normalize a source URI and reject unsafe schemes."""
+    cleaned = _CONTROL_AND_INVISIBLE_CHARS_RE.sub("", uri or "").strip()
+    if not cleaned:
+        return ""
+
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme in _UNSAFE_URI_SCHEMES:
+        raise ValueError(f"Unsafe URI scheme: {scheme!r}")
+
+    if scheme in ("http", "https"):
+        hostname = (parsed.hostname or "").lower()
+        if ":" in hostname and not hostname.startswith("["):
+            host_part = f"[{hostname}]"
+        else:
+            host_part = hostname
+
+        userinfo = ""
+        if parsed.username is not None:
+            userinfo = parsed.username
+            if parsed.password is not None:
+                userinfo = f"{userinfo}:{parsed.password}"
+            userinfo = f"{userinfo}@"
+
+        port = ""
+        if parsed.port is not None:
+            port = f":{parsed.port}"
+
+        netloc = f"{userinfo}{host_part}{port}" if host_part else parsed.netloc.lower()
+        return urlunsplit((scheme, netloc, parsed.path, parsed.query, ""))
+
+    return cleaned
+
+
+def compute_excerpt_sha256(text: str) -> str:
+    """Compute a deterministic SHA-256 hex digest of sanitized extracted text."""
+    sanitized = sanitize_extracted_text(text)
+    return hashlib.sha256(sanitized.encode("utf-8")).hexdigest()
+
+
+def build_citation_receipt(
+    extracted: ExtractedContent,
+    *,
+    source_uri: str = "",
+    excerpt_max_chars: int = 240,
+    extracted_at_utc: str | None = None,
+) -> CitationReceipt:
+    """Build a verifiable ``CitationReceipt`` for an ``ExtractedContent`` result."""
+    normalized_uri = normalize_source_uri(source_uri) if source_uri else ""
+    sanitized_text = sanitize_extracted_text(extracted.text)
+    content_sha256 = compute_excerpt_sha256(sanitized_text)
+    excerpt = (
+        truncate_at_sentence_boundary(sanitized_text, excerpt_max_chars)
+        if sanitized_text and excerpt_max_chars > 0
+        else ""
+    )
+    timestamp = (
+        extracted_at_utc
+        if extracted_at_utc is not None
+        else datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    )
+    return CitationReceipt(
+        source_uri=normalized_uri,
+        content_sha256=content_sha256,
+        extracted_at_utc=timestamp,
+        extractor_kind=extracted.extractor_kind,
+        title=extracted.title,
+        excerpt=excerpt,
+        span_start=0,
+        span_end=len(excerpt),
+        raw_chars=extracted.raw_chars,
+        extracted_chars=extracted.extracted_chars,
+    )
+
+
+def verify_citation_receipt(
+    receipt: CitationReceipt | Mapping[str, Any],
+    text: str,
+) -> bool:
+    """Verify a ``CitationReceipt`` or serialized receipt mapping against ``text``."""
+    if isinstance(receipt, CitationReceipt):
+        return receipt.verify(text)
+    if not isinstance(receipt, Mapping):
+        return False
+
+    content_sha256 = receipt.get("content_sha256")
+    if not isinstance(content_sha256, str) or not content_sha256:
+        return False
+
+    excerpt = receipt.get("excerpt", "")
+    span_start = receipt.get("span_start", 0)
+    span_end = receipt.get("span_end", 0)
+    if not isinstance(excerpt, str) or not isinstance(span_start, int) or not isinstance(span_end, int):
+        return False
+
+    sanitized = sanitize_extracted_text(text)
+    if compute_excerpt_sha256(sanitized) != content_sha256:
+        return False
+    if excerpt:
+        if span_start < 0 or span_end < span_start or span_end > len(sanitized):
+            return False
+        if sanitized[span_start:span_end] != excerpt:
+            return False
+    return True
+
+
+def _normalize_text(text: str) -> str:
+    """Sanitize and collapse redundant whitespace while preserving paragraph breaks."""
+    return sanitize_extracted_text(text)
 
 
 def _compute_nav_chrome_ratio(extracted_chars: int, raw_visible_chars: int) -> float:
@@ -91,7 +268,7 @@ def _host_matches(url: str, domain: str) -> bool:
 
 
 class _Node:
-    __slots__ = ("tag", "attrs", "children", "text_parts", "parent")
+    __slots__ = ("attrs", "children", "parent", "tag", "text_parts")
 
     def __init__(
         self,
@@ -153,8 +330,7 @@ class _Node:
         is_block = self.tag in _BLOCK_TAGS
         if is_block:
             parts.append("\n")
-        for item in self.text_parts:
-            parts.append(item)
+        parts.extend(self.text_parts)
         for child in self.children:
             child._collect_text(
                 parts,
@@ -182,14 +358,14 @@ class _DOMBuilder(HTMLParser):
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         node = _Node(tag, attr_map, parent=self._stack[-1])
         self._stack[-1].children.append(node)
-        if tag in ("script", "style", "noscript", "svg"):
+        if tag in _INVISIBLE_TAGS and tag not in _VOID_TAGS:
             self._in_invisible += 1
         if tag not in _VOID_TAGS:
             self._stack.append(node)
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
-        if tag in ("script", "style", "noscript", "svg") and self._in_invisible > 0:
+        if tag in _INVISIBLE_TAGS and tag not in _VOID_TAGS and self._in_invisible > 0:
             self._in_invisible -= 1
         for i in range(len(self._stack) - 1, 0, -1):
             if self._stack[i].tag == tag:
@@ -257,7 +433,7 @@ def _extract_arxiv(root: _Node, raw_chars: int, raw_visible_chars: int) -> Extra
 
     title = ""
     if title_node:
-        title = re.sub(r"^\s*Title:\s*", "", title_node.clean_text(), flags=re.I).strip()
+        title = re.sub(r"^\s*Title:\s*", "", title_node.clean_text(), flags=re.IGNORECASE).strip()
     if not title:
         title = _extract_html_title(root)
 
@@ -268,7 +444,7 @@ def _extract_arxiv(root: _Node, raw_chars: int, raw_visible_chars: int) -> Extra
         if author_links:
             authors = [a.clean_text() for a in author_links if a.clean_text()]
         else:
-            raw_authors = re.sub(r"^\s*Authors:\s*", "", authors_node.clean_text(), flags=re.I)
+            raw_authors = re.sub(r"^\s*Authors:\s*", "", authors_node.clean_text(), flags=re.IGNORECASE)
             authors = [a.strip() for a in raw_authors.split(",") if a.strip()]
 
     date = ""
@@ -284,7 +460,7 @@ def _extract_arxiv(root: _Node, raw_chars: int, raw_visible_chars: int) -> Extra
     if date:
         parts.append(date)
     if abstract_node:
-        abstract_text = re.sub(r"^\s*Abstract:\s*", "", abstract_node.clean_text(), flags=re.I).strip()
+        abstract_text = re.sub(r"^\s*Abstract:\s*", "", abstract_node.clean_text(), flags=re.IGNORECASE).strip()
         if abstract_text:
             parts.append(f"Abstract: {abstract_text}")
 
@@ -507,9 +683,18 @@ def _extract_plain_text(raw: str) -> ExtractedContent:
 
 def extract_main_content(raw_html_or_text: str, *, url: str = "") -> ExtractedContent:
     """Extract main prose and metadata from HTML or plain text/markdown."""
+    safe_source_uri = ""
+    if url:
+        try:
+            safe_source_uri = normalize_source_uri(url)
+        except ValueError:
+            safe_source_uri = ""
+
     raw = raw_html_or_text or ""
     if not _HTML_TAG_RE.search(raw):
-        return _extract_plain_text(raw)
+        res = _extract_plain_text(raw)
+        res.citation_receipt = build_citation_receipt(res, source_uri=safe_source_uri)
+        return res
 
     parser = _DOMBuilder()
     parser.feed(raw)
@@ -519,26 +704,24 @@ def extract_main_content(raw_html_or_text: str, *, url: str = "") -> ExtractedCo
     raw_chars = len(raw)
     raw_visible_chars = len(root.raw_text())
 
+    res: ExtractedContent | None = None
     if _host_matches(url, "arxiv.org"):
         res = _extract_arxiv(root, raw_chars, raw_visible_chars)
-        if res is not None:
-            return res
 
-    if _host_matches(url, "github.com"):
+    if res is None and _host_matches(url, "github.com"):
         res = _extract_github(root, raw_chars, raw_visible_chars)
-        if res is not None:
-            return res
 
-    if _host_matches(url, "wikipedia.org"):
+    if res is None and _host_matches(url, "wikipedia.org"):
         res = _extract_wikipedia(root, raw_chars, raw_visible_chars)
-        if res is not None:
-            return res
 
-    res = _extract_article_main(root, raw_chars, raw_visible_chars)
-    if res is not None:
-        return res
+    if res is None:
+        res = _extract_article_main(root, raw_chars, raw_visible_chars)
 
-    return _extract_density(root, raw_chars, raw_visible_chars)
+    if res is None:
+        res = _extract_density(root, raw_chars, raw_visible_chars)
+
+    res.citation_receipt = build_citation_receipt(res, source_uri=safe_source_uri)
+    return res
 
 
 def truncate_at_sentence_boundary(text: str, max_chars: int) -> str:

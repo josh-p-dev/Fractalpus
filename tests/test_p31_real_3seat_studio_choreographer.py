@@ -381,3 +381,105 @@ def test_av_mux_and_purity_audit_with_real_frames_and_wav(tmp_path: Path) -> Non
     assert manifest.purity_audit is not None
     assert manifest.purity_audit.get("ok") is True
     assert manifest.purity_audit.get("chain_verified") is True
+
+
+def test_av_mux_keyword_only_mux_av_showcase_staging_and_path_extraction(tmp_path: Path) -> None:
+    """Verify keyword-only mux_av_showcase signature stages frames and extracts real mp4 path/sha256."""
+    import hashlib
+
+    from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
+
+    real_fabric = SharedWorldStateFabric(prefer_native=False)
+    kw_calls: list[dict[str, Any]] = []
+    mp4_bytes = b"ftypmp42-real-mux-av-showcase"
+
+    def fake_kw_mux(
+        *,
+        audio_path: Path,
+        output_dir: Path,
+        video_path: Path | None = None,
+        frames_dir: Path | None = None,
+        fps: int = 24,
+        repo_root: Path | None = None,
+    ) -> dict[str, Any]:
+        kw_calls.append(
+            {
+                "audio_path": audio_path,
+                "output_dir": output_dir,
+                "video_path": video_path,
+                "frames_dir": frames_dir,
+                "fps": fps,
+                "repo_root": repo_root,
+            }
+        )
+        out_mp4 = Path(output_dir) / "showcase_final.mp4"
+        out_mp4.write_bytes(mp4_bytes)
+        return {
+            "ok": True,
+            "ffmpeg_mux_status": "muxed",
+            "output_path": str(out_mp4),
+            "sha256": hashlib.sha256(mp4_bytes).hexdigest(),
+        }
+
+    def make_media_runners() -> dict[str, Any]:
+        base = _make_concurrent_runners(0.01)
+
+        def browser_with_png(**kwargs: Any) -> dict[str, Any]:
+            res = base[SEAT_BROWSER](**kwargs)
+            out_dir: Path = kwargs["output_dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            f1 = out_dir / "b1.png"
+            f2 = out_dir / "b2.png"
+            f1.write_bytes(b"\x89PNG\r\n\x1a\nb1")
+            f2.write_bytes(b"\x89PNG\r\n\x1a\nb2")
+            res["artifacts"]["frames"] = [str(f1), str(f2)]
+            return res
+
+        def blender_with_png(**kwargs: Any) -> dict[str, Any]:
+            res = base[SEAT_BLENDER](**kwargs)
+            out_dir: Path = kwargs["output_dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            f1 = out_dir / "bl1.png"
+            f1.write_bytes(b"\x89PNG\r\n\x1a\nbl1")
+            res["artifacts"]["frames"] = [str(f1)]
+            return res
+
+        def audio_with_wav(**kwargs: Any) -> dict[str, Any]:
+            res = base[SEAT_AUDIO](**kwargs)
+            out_dir: Path = kwargs["output_dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            wav = out_dir / "daw_kw.wav"
+            wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            res["artifacts"]["wav_path"] = str(wav)
+            return res
+
+        return {
+            SEAT_BROWSER: browser_with_png,
+            SEAT_BLENDER: blender_with_png,
+            SEAT_AUDIO: audio_with_wav,
+        }
+
+    output_dir = tmp_path / "kw_mux_out"
+    manifest, _ = run_real_3seat_studio_choreography(
+        output_dir=output_dir,
+        live=False,
+        seat_runners=make_media_runners(),
+        fabric=real_fabric,
+        cursor_probe=lambda: (400, 300),
+        mux_fn=fake_kw_mux,
+    )
+
+    assert manifest.passed is True
+    assert len(kw_calls) == 1
+    call = kw_calls[0]
+    assert call["audio_path"].name == "daw_kw.wav"
+    assert call["fps"] == 1
+    staged_dir = call["frames_dir"]
+    assert staged_dir is not None and staged_dir.is_dir()
+    staged_names = sorted(p.name for p in staged_dir.glob("*.png"))
+    assert staged_names == ["frame_0001.png", "frame_0002.png", "frame_0003.png"]
+
+    expected_mp4 = output_dir / "showcase_final.mp4"
+    assert manifest.av_mux_proof["status"] == "ok"
+    assert Path(manifest.av_mux_proof["path"]) == expected_mp4
+    assert manifest.av_mux_proof["sha256"] == hashlib.sha256(mp4_bytes).hexdigest()

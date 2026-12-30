@@ -160,6 +160,27 @@ def test_composer_emits_animation_render_shortcut_for_multi_frame() -> None:
     assert "Control_L+F12" in keys
 
 
+def test_shading_and_render_dismisses_z_pie_menu_with_solid_or_material_preview() -> None:
+    phases = compose_blender_scene_phases(
+        render_engine="CYCLES",
+        frames=1,
+        backend="xdotool_xtest",
+    )
+    shading_phase = next(p for p in phases if p.phase == "shading_and_render")
+    key_steps = [
+        str(s["key"])
+        for s in shading_phase.steps
+        if s.get("action") == "key_press" and s.get("key")
+    ]
+    assert "z" in key_steps
+    z_idx = key_steps.index("z")
+    assert z_idx + 1 < len(key_steps)
+    assert key_steps[z_idx + 1] in {"6", "2"}, (
+        f"Expected Solid ('6') or Material Preview ('2') immediately after 'z' to dismiss "
+        f"the Z Shading pie menu, got {key_steps}"
+    )
+
+
 def test_smooth_mouse_drag_emits_intermediate_waypoints_before_drag() -> None:
     from_x, from_y = 200, 300
     to_x, to_y = 600, 500

@@ -666,6 +666,7 @@ def _run_subprocess_checked(
 
 _WM_CLASS_POLL_ATTEMPTS = 30
 _WM_CLASS_POLL_INTERVAL_S = 0.5
+_CAPTURE_SETTLE_DELAY_S = 0.5
 
 
 def _start_container_openbox(
@@ -913,6 +914,7 @@ def run_real_blender_chromium_driver(
             _capture_container_frame(
                 docker_bin, blender_name, int(plan["display"]), "blender_before.png"
             )
+            prev_key: str | None = None
             for idx, step in enumerate(blender_steps):
                 argv = build_xdotool_command(step, display=int(plan["display"]))
                 step_proc = _run_subprocess_checked(
@@ -924,10 +926,16 @@ def run_real_blender_chromium_driver(
                         f"Blender hardware step failed ({argv}): {step_proc.stderr.strip()}"
                     )
                 executed_steps_count += 1
+                cur_key = str(step.get("key") or "") if step.get("action") == "key_press" else None
+                if prev_key == "z" and cur_key in {"6", "2"}:
+                    time.sleep(_CAPTURE_SETTLE_DELAY_S)
+                prev_key = cur_key
                 if idx + 1 == midpoint:
+                    time.sleep(_CAPTURE_SETTLE_DELAY_S)
                     _capture_container_frame(
                         docker_bin, blender_name, int(plan["display"]), "blender_after.png"
                     )
+            time.sleep(_CAPTURE_SETTLE_DELAY_S)
             _capture_container_frame(
                 docker_bin, blender_name, int(plan["display"]), "blender_final.png"
             )

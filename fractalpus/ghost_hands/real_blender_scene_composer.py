@@ -431,14 +431,10 @@ def compose_blender_scene_phases(
     )
     shading_and_render_steps: list[dict[str, Any]] = [
         _key_press("z", backend=eff_backend, description="Open viewport shading pie menu"),
-        _mouse_move(640, 310, backend=eff_backend, description="Smoothly move toward Rendered shading slice"),
-        _mouse_move(640, 260, backend=eff_backend, description="Hover Rendered shading pie slice"),
-        _mouse_click(
-            640,
-            260,
-            button="left",
+        _key_press(
+            "6",
             backend=eff_backend,
-            description="Select Rendered viewport shading mode",
+            description="Select Solid shading mode and dismiss Z Shading pie menu",
         ),
         _key_press(render_key, backend=eff_backend, description=render_desc),
         _key_press(

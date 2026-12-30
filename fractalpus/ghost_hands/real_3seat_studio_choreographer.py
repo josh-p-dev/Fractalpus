@@ -28,6 +28,7 @@ import inspect
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -813,12 +814,63 @@ def run_real_3seat_studio_choreography(
     if frames and wav_path is not None:
         active_mux = mux_fn or mux_av_showcase
         mp4_path = validated_dir / "final_3seat_showcase.mp4"
-        mux_res = active_mux(frames, wav_path, mp4_path)
-        mux_status = "ok"
-        mp4_sha256 = _sha256_file(mp4_path) if mp4_path.exists() else None
+        use_kw_mux = active_mux is mux_av_showcase
+        if not use_kw_mux:
+            try:
+                sig = inspect.signature(active_mux)
+                params = sig.parameters
+                use_kw_mux = (
+                    "audio_path" in params
+                    and "output_dir" in params
+                    and (
+                        params["audio_path"].kind == inspect.Parameter.KEYWORD_ONLY
+                        or "frames_dir" in params
+                    )
+                )
+            except (TypeError, ValueError):
+                use_kw_mux = False
+
+        if use_kw_mux:
+            mux_frames_dir = validated_dir / "mux_frames"
+            mux_frames_dir.mkdir(parents=True, exist_ok=True)
+            for idx, frame_path in enumerate(frames, start=1):
+                shutil.copy2(frame_path, mux_frames_dir / f"frame_{idx:04d}.png")
+            mux_res = active_mux(
+                audio_path=wav_path,
+                output_dir=validated_dir,
+                frames_dir=mux_frames_dir,
+                fps=1,
+                repo_root=repo_root,
+            )
+        else:
+            mux_res = active_mux(frames, wav_path, mp4_path)
+
+        resolved_mp4_path = mp4_path
+        if isinstance(mux_res, Mapping):
+            raw_mp4 = (
+                mux_res.get("output_path")
+                or mux_res.get("output_mp4")
+                or mux_res.get("mp4_path")
+            )
+            if raw_mp4:
+                resolved_mp4_path = Path(str(raw_mp4))
+        mux_status = (
+            str(mux_res.get("ffmpeg_mux_status") or "error")
+            if isinstance(mux_res, Mapping) and mux_res.get("ok") is False
+            else "ok"
+        )
+        mp4_sha256 = (
+            _sha256_file(resolved_mp4_path)
+            if resolved_mp4_path.is_file()
+            else (
+                str(mux_res["sha256"])
+                if isinstance(mux_res, Mapping) and mux_res.get("sha256")
+                else None
+            )
+        )
         av_mux_proof: dict[str, Any] = {
             "status": mux_status,
-            "path": str(mp4_path),
+            "path": str(resolved_mp4_path),
             "sha256": mp4_sha256,
             "result": mux_res if isinstance(mux_res, Mapping) else {"raw": str(mux_res)},
         }

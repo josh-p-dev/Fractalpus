@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -378,3 +379,71 @@ def test_live_driver_starts_openbox_and_captures_before_after_final_frames(
         "blender_final.png",
     ]
     assert len(receipt["output_artifacts"]) == 3
+
+
+def test_live_driver_dismisses_shading_pie_menu_and_sleeps_before_after_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from fractalpus.ghost_hands import real_blender_chromium_driver as drv
+
+    out_dir = tmp_path / "live_settle_proof"
+    events: list[tuple[str, Any]] = []
+
+    monkeypatch.setattr(drv.shutil, "which", lambda _name: "docker")
+    monkeypatch.setattr(drv, "get_host_cursor_pos", lambda: (500, 500))
+    monkeypatch.setattr(drv.time, "sleep", lambda sec: events.append(("sleep", sec)))
+
+    def fake_run(
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(argv)
+        if "WM_CLASS" in joined:
+            if "fractalpus-real-browser-" in joined:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout='WM_CLASS(STRING) = "chromium", "Chromium"\n', stderr=""
+                )
+            return subprocess.CompletedProcess(
+                argv, 0, stdout='WM_CLASS(STRING) = "Blender", "Blender"\n', stderr=""
+            )
+        if "ffmpeg" in argv and "x11grab" in argv:
+            frame_file = Path(argv[-1]).name
+            events.append(("capture", frame_file))
+            (out_dir / frame_file).write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+        elif "xdotool" in argv:
+            events.append(("xdotool", list(argv)))
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(drv, "_run_subprocess_checked", fake_run)
+
+    receipt = run_real_blender_chromium_driver(output_dir=out_dir, live=True)
+    assert receipt["verification_level"] == "live_verified"
+
+    after_idx = events.index(("capture", "blender_after.png"))
+    assert after_idx > 0
+    assert events[after_idx - 1] == ("sleep", 0.5)
+
+    final_idx = events.index(("capture", "blender_final.png"))
+    assert final_idx > 0
+    assert events[final_idx - 1] == ("sleep", 0.5)
+
+    # Verify 'z' followed by '6' (Solid) or '2' (Material Preview) and settle sleep
+    xdotool_keys = [
+        (i, payload[-1])
+        for i, (kind, payload) in enumerate(events)
+        if kind == "xdotool" and "key" in payload
+    ]
+    z_dismiss_found = False
+    for pos in range(len(xdotool_keys) - 1):
+        _idx_a, key_a = xdotool_keys[pos]
+        idx_b, key_b = xdotool_keys[pos + 1]
+        if key_a == "z" and key_b in {"6", "2"}:
+            assert events[idx_b + 1] == ("sleep", 0.5)
+            z_dismiss_found = True
+            break
+    assert z_dismiss_found, "Expected 'z' followed by '6' or '2' and 0.5s settle sleep"

@@ -470,6 +470,9 @@ def test_run_real_daw_docker_seat_live_openbox_pulse_xtest_and_captures(tmp_path
     assert "openbox >/dev/null 2>&1 &" in shell_script
     assert "pulseaudio --start --exit-idle-time=-1" in shell_script
     assert "pactl load-module module-null-sink sink_name=studio_out" in shell_script
+    assert "mkdir -p /root/Documents/lmms/projects /root/Documents/lmms/samples" in shell_script
+    assert "cp /workspace/out/lmmsrc.xml /root/.lmmsrc.xml" in shell_script
+    assert "lmms --allowroot /workspace/out/original_orchestral_score.mmp" in shell_script
     assert "for i in $(seq 1 30)" in shell_script
     assert "wmctrl -lx" in shell_script
     assert "xdotool search --class lmms" in shell_script
@@ -480,6 +483,20 @@ def test_run_real_daw_docker_seat_live_openbox_pulse_xtest_and_captures(tmp_path
     assert "fluidsynth" not in shell_script.lower()
     assert "lmms -r" not in shell_script.lower()
     assert "lmms render" not in shell_script.lower()
+    assert "reaper -renderproject" not in shell_script.lower()
+
+    # Verify generated .lmmsrc.xml and original 3-track .mmp project
+    lmmsrc_text = Path(res["lmmsrc_path"]).read_text(encoding="utf-8")
+    assert 'workingdir="/root/Documents/lmms/"' in lmmsrc_text
+    assert 'audioiface="pulseaudio"' in lmmsrc_text
+    assert 'sf2dir="/usr/share/sounds/sf2"' in lmmsrc_text
+    assert 'showsplash="0"' in lmmsrc_text
+
+    mmp_text = Path(res["mmp_project_path"]).read_text(encoding="utf-8")
+    assert 'patch="48"' in mmp_text
+    assert 'patch="61"' in mmp_text
+    assert 'patch="47"' in mmp_text
+    assert "FluidR3_GM.sf2" in mmp_text
 
     # Verify generated XTest script
     xtest_script = Path(res["xtest_script_path"]).read_text(encoding="utf-8")

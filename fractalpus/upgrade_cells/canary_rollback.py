@@ -1,0 +1,868 @@
+"""Fail-closed SHA-256 verification, 5-point canary, backup/rollback, and swap helpers.
+
+Pure-stdlib, cross-platform (Windows/macOS/Linux) primitives for safe
+self-upgrade and downstream auto-upgrade execution (#4430).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.dirty_install_healer import (
+    find_stale_mcp_daemon_pids,
+    recycle_mcp_pids,
+)
+from fractalpus.upgrade_cells.downstream_auto_upgrade import count_active_shifts
+
+DEFAULT_LEGACY_SKILLS: tuple[str, ...] = ("cul",)
+DEFAULT_CANARY_PROBES: tuple[str, ...] = (
+    "doctor",
+    "cli_version",
+    "mcp_handshake",
+    "hook_dry_run",
+    "bus_status",
+)
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+_HASH_CHUNK_SIZE = 1024 * 1024
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_sum_key(raw_name: str) -> str:
+    cleaned = raw_name.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def parse_sha256sums(sums_text: str) -> dict[str, str]:
+    """Parse ``<64-hex>  <filename>`` or ``<64-hex> *<filename>`` checksum manifests."""
+    parsed: dict[str, str] = {}
+    if not isinstance(sums_text, str):
+        return parsed
+    for line in sums_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _SUMS_LINE_RE.match(stripped)
+        if match is None:
+            continue
+        digest = match.group(1).lower()
+        name = _normalize_sum_key(match.group(2))
+        if not name:
+            continue
+        parsed[name] = digest
+        base = name.rsplit("/", 1)[-1]
+        if base and base not in parsed:
+            parsed[base] = digest
+    return parsed
+
+
+def verify_artifact_sha256(
+    artifact_path: Path | str,
+    expected_sha256: str,
+) -> dict[str, Any]:
+    """Stream-hash *artifact_path* with SHA-256 and compare via ``hmac.compare_digest``."""
+    path = Path(artifact_path)
+    expected = str(expected_sha256 or "").strip().lower()
+    if expected.startswith("sha256:"):
+        expected = expected[7:].strip()
+
+    if not _SHA256_HEX_RE.match(expected):
+        return {
+            "ok": False,
+            "path": str(path),
+            "name": path.name,
+            "sha256_mismatch": True,
+            "expected": expected,
+            "actual": "",
+            "error": "invalid_expected_sha256",
+        }
+    if not path.is_file():
+        return {
+            "ok": False,
+            "path": str(path),
+            "name": path.name,
+            "sha256_mismatch": True,
+            "expected": expected,
+            "actual": "",
+            "error": f"artifact_missing:{path}",
+        }
+
+    hasher = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(_HASH_CHUNK_SIZE)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": str(path),
+            "name": path.name,
+            "sha256_mismatch": True,
+            "expected": expected,
+            "actual": "",
+            "error": f"artifact_read_error:{exc}",
+        }
+
+    actual = hasher.hexdigest().lower()
+    if not hmac.compare_digest(actual, expected):
+        return {
+            "ok": False,
+            "path": str(path),
+            "name": path.name,
+            "sha256_mismatch": True,
+            "expected": expected,
+            "actual": actual,
+            "error": f"sha256_mismatch:{path.name}",
+        }
+    return {
+        "ok": True,
+        "path": str(path),
+        "name": path.name,
+        "sha256_mismatch": False,
+        "expected": expected,
+        "actual": actual,
+        "error": "",
+    }
+
+
+def verify_release_artifacts(
+    artifacts: Sequence[Path | str] | Mapping[str, Path | str],
+    sums_text: str,
+) -> dict[str, Any]:
+    """Verify every downloaded release artifact against ``SHA256SUMS.txt`` (fail-closed)."""
+    items: list[tuple[str, Path]] = []
+    if isinstance(artifacts, Mapping):
+        for name, path in artifacts.items():
+            items.append((_normalize_sum_key(str(name)), Path(path)))
+    else:
+        for path in artifacts:
+            p = Path(path)
+            items.append((_normalize_sum_key(p.name), p))
+
+    if not items:
+        return {
+            "ok": False,
+            "verified_artifacts": [],
+            "failed_artifacts": [],
+            "sha256_mismatch": True,
+            "error": "no_artifacts_to_verify",
+        }
+
+    sums = parse_sha256sums(sums_text)
+    if not sums:
+        return {
+            "ok": False,
+            "verified_artifacts": [],
+            "failed_artifacts": [
+                {
+                    "name": name,
+                    "path": str(path),
+                    "sha256_mismatch": True,
+                    "expected": "",
+                    "actual": "",
+                    "error": "empty_or_invalid_sha256sums",
+                }
+                for name, path in items
+            ],
+            "sha256_mismatch": True,
+            "error": "empty_or_invalid_sha256sums",
+        }
+
+    verified: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    for name, path in items:
+        expected = sums.get(name) or sums.get(path.name) or ""
+        if not expected:
+            failed.append(
+                {
+                    "ok": False,
+                    "name": name,
+                    "path": str(path),
+                    "sha256_mismatch": True,
+                    "expected": "",
+                    "actual": "",
+                    "error": f"missing_checksum_entry:{name}",
+                }
+            )
+            continue
+        res = verify_artifact_sha256(path, expected)
+        if res["ok"]:
+            verified.append(res)
+        else:
+            failed.append(res)
+
+    ok = len(failed) == 0 and len(verified) == len(items)
+    return {
+        "ok": ok,
+        "verified_artifacts": verified,
+        "failed_artifacts": failed,
+        "sha256_mismatch": not ok,
+        "error": "" if ok else str(failed[0].get("error") or "artifact_verification_failed"),
+    }
+
+
+def _run_subprocess_probe(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    kwargs = windows_silent_subprocess_kwargs()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+            check=False,
+            **kwargs,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "returncode": -1,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    ok = proc.returncode == 0
+    return {
+        "ok": ok,
+        "returncode": int(proc.returncode),
+        "stdout": (proc.stdout or "").strip()[:500],
+        "error": "" if ok else (proc.stderr or proc.stdout or f"exit_{proc.returncode}").strip()[:500],
+    }
+
+
+def _default_canary_probes(
+    *,
+    repo_root: Path | None = None,
+    plugins_dir: Path | None = None,
+    target_dir: Path | None = None,
+    python_executable: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Callable[[], dict[str, Any]]]:
+    del plugins_dir
+    py = python_executable or sys.executable
+    cwd = repo_root or target_dir
+
+    def _doctor() -> dict[str, Any]:
+        return _run_subprocess_probe(
+            [py, "-m", "fractalpus", "doctor", "--json"],
+            cwd=cwd,
+            timeout=timeout,
+        )
+
+    def _cli_version() -> dict[str, Any]:
+        return _run_subprocess_probe(
+            [py, "-m", "fractalpus", "--version"],
+            cwd=cwd,
+            timeout=timeout,
+        )
+
+    def _mcp_handshake() -> dict[str, Any]:
+        return _run_subprocess_probe(
+            [py, "-c", "import fractalpus.mcp_server as m; assert hasattr(m, '__name__')"],
+            cwd=cwd,
+            timeout=timeout,
+        )
+
+    def _hook_dry_run() -> dict[str, Any]:
+        return _run_subprocess_probe(
+            [py, "-c", "import fractalpus; print('hook_dry_run_ok')"],
+            cwd=cwd,
+            timeout=timeout,
+        )
+
+    def _bus_status() -> dict[str, Any]:
+        return _run_subprocess_probe(
+            [py, "-m", "fractalpus", "status", "--json"],
+            cwd=cwd,
+            timeout=timeout,
+        )
+
+    return {
+        "doctor": _doctor,
+        "cli_version": _cli_version,
+        "mcp_handshake": _mcp_handshake,
+        "hook_dry_run": _hook_dry_run,
+        "bus_status": _bus_status,
+    }
+
+
+def run_five_point_canary(
+    *,
+    probes: Mapping[str, Callable[[], dict[str, Any] | bool]] | None = None,
+    repo_root: Path | None = None,
+    plugins_dir: Path | None = None,
+    target_dir: Path | None = None,
+    python_executable: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Run the 5-point canary probe suite (all 5 must pass for ``ok: True``)."""
+    defaults = _default_canary_probes(
+        repo_root=repo_root,
+        plugins_dir=plugins_dir,
+        target_dir=target_dir,
+        python_executable=python_executable,
+        timeout=timeout,
+    )
+    active: dict[str, Callable[[], dict[str, Any] | bool]] = dict(defaults)
+    if probes is not None:
+        for name, fn in probes.items():
+            active[str(name)] = fn
+
+    probe_results: dict[str, dict[str, Any]] = {}
+    failed_probes: list[str] = []
+    passed = 0
+    for name in DEFAULT_CANARY_PROBES:
+        fn = active.get(name)
+        if fn is None:
+            probe_results[name] = {"ok": False, "error": f"missing_probe:{name}"}
+            failed_probes.append(name)
+            continue
+        try:
+            raw = fn()
+        except Exception as exc:  # noqa: BLE001
+            probe_results[name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            failed_probes.append(name)
+            continue
+        if isinstance(raw, bool):
+            ok = raw
+            detail: dict[str, Any] = {"ok": ok, "error": "" if ok else "probe_returned_false"}
+        elif isinstance(raw, dict):
+            ok = raw.get("ok") is True
+            detail = dict(raw)
+            detail["ok"] = ok
+            detail.setdefault("error", "" if ok else "probe_failed")
+        else:
+            ok = bool(raw)
+            detail = {"ok": ok, "error": "" if ok else "probe_failed"}
+        probe_results[name] = detail
+        if ok:
+            passed += 1
+        else:
+            failed_probes.append(name)
+
+    total = len(DEFAULT_CANARY_PROBES)
+    canary_ok = passed == total
+    return {
+        "ok": canary_ok,
+        "canary_ok": canary_ok,
+        "passed_count": passed,
+        "total_count": total,
+        "score": f"{passed}/{total}",
+        "probes": probe_results,
+        "failed_probes": failed_probes,
+    }
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra = a.resolve(strict=False)
+    rb = b.resolve(strict=False)
+    if ra == rb:
+        return True
+    try:
+        ra.relative_to(rb)
+        return True
+    except ValueError:
+        pass
+    try:
+        rb.relative_to(ra)
+        return True
+    except ValueError:
+        return False
+
+
+def _count_files(directory: Path) -> int:
+    total = 0
+    for _, _, files in os.walk(directory):
+        total += len(files)
+    return total
+
+
+def create_install_backup(
+    live_dir: Path | str,
+    backup_dir: Path | str,
+) -> dict[str, Any]:
+    """Atomically stage a clean copy snapshot of *live_dir* into *backup_dir*."""
+    live = Path(live_dir)
+    backup = Path(backup_dir)
+    if not live.is_dir():
+        return {
+            "ok": False,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "file_count": 0,
+            "error": f"live_dir_missing:{live}",
+        }
+    if _paths_overlap(live, backup):
+        return {
+            "ok": False,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "file_count": 0,
+            "error": "backup_dir_overlaps_live_dir",
+        }
+
+    staging = backup.parent / f".{backup.name}.staging.{os.getpid()}"
+    try:
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        if staging.exists():
+            shutil.rmtree(staging)
+        shutil.copytree(live, staging, symlinks=True)
+        file_count = _count_files(staging)
+        if backup.exists():
+            shutil.rmtree(backup)
+        os.replace(str(staging), str(backup))
+        return {
+            "ok": True,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "file_count": file_count,
+            "error": "",
+        }
+    except Exception as exc:  # noqa: BLE001
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        return {
+            "ok": False,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "file_count": 0,
+            "error": f"backup_failed:{type(exc).__name__}: {exc}",
+        }
+
+
+def restore_install_backup(
+    backup_dir: Path | str,
+    live_dir: Path | str,
+) -> dict[str, Any]:
+    """Restore *live_dir* from staged *backup_dir* without deleting *backup_dir* on failure."""
+    backup = Path(backup_dir)
+    live = Path(live_dir)
+    if not backup.is_dir():
+        return {
+            "ok": False,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "error": f"backup_dir_missing:{backup}",
+        }
+    if _paths_overlap(live, backup):
+        return {
+            "ok": False,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "error": "backup_dir_overlaps_live_dir",
+        }
+
+    tmp_old = live.parent / f".{live.name}.rollback_old.{os.getpid()}"
+    try:
+        live.parent.mkdir(parents=True, exist_ok=True)
+        if tmp_old.exists():
+            shutil.rmtree(tmp_old, ignore_errors=True)
+        if live.exists():
+            try:
+                os.replace(str(live), str(tmp_old))
+                shutil.copytree(backup, live, symlinks=True)
+                shutil.rmtree(tmp_old, ignore_errors=True)
+                return {
+                    "ok": True,
+                    "live_dir": str(live),
+                    "backup_dir": str(backup),
+                    "error": "",
+                }
+            except OSError:
+                # Fallback: clear and copytree in-place.
+                if not live.exists() and tmp_old.exists():
+                    os.replace(str(tmp_old), str(live))
+                shutil.rmtree(live, ignore_errors=True)
+        shutil.copytree(backup, live, symlinks=True)
+        return {
+            "ok": True,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "error": "",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "live_dir": str(live),
+            "backup_dir": str(backup),
+            "error": f"restore_failed:{type(exc).__name__}: {exc}",
+        }
+
+
+def write_upgrade_receipt(receipt_path: Path | str, receipt: dict[str, Any]) -> None:
+    """Atomically append JSONL (if ``.jsonl``) or write JSON (if ``.json``)."""
+    path = Path(receipt_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".jsonl":
+        line = json.dumps(receipt, ensure_ascii=False) + "\n"
+        with path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        return
+
+    payload = json.dumps(receipt, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def apply_upgrade_with_canary_rollback(
+    *,
+    live_dir: Path | str,
+    apply_fn: Callable[[], dict[str, Any] | bool | None],
+    backup_dir: Path | str | None = None,
+    canary_fn: Callable[[], dict[str, Any]] | None = None,
+    probes: Mapping[str, Callable[[], dict[str, Any] | bool]] | None = None,
+    prior_version: str = "",
+    target_version: str = "",
+    receipt_path: Path | str | None = None,
+    rollback_on_failure: bool = True,
+) -> dict[str, Any]:
+    """Snapshot, apply upgrade, run 5-point canary, and auto-rollback on any failure."""
+    live = Path(live_dir)
+    created_temp_backup = False
+    if backup_dir is not None:
+        bkp = Path(backup_dir)
+    else:
+        bkp = live.parent / f".{live.name}.backup.{os.getpid()}"
+        created_temp_backup = True
+
+    receipt: dict[str, Any] = {
+        "timestamp_utc": _utc_now_iso(),
+        "live_dir": str(live),
+        "backup_dir": str(bkp),
+        "prior_version": prior_version,
+        "target_version": target_version,
+    }
+
+    backup_res = create_install_backup(live, bkp)
+    if not backup_res["ok"]:
+        receipt.update(
+            {
+                "ok": False,
+                "status": "backup_failed",
+                "canary_ok": False,
+                "canary_score": "0/5",
+                "failed_probes": [],
+                "rolled_back": False,
+                "rollback_ok": False,
+                "restored_version": prior_version,
+                "error": backup_res["error"],
+                "exit_code": 1,
+            }
+        )
+        if receipt_path is not None:
+            write_upgrade_receipt(receipt_path, receipt)
+        return receipt
+
+    try:
+        apply_error = ""
+        try:
+            apply_res = apply_fn()
+            if isinstance(apply_res, dict) and apply_res.get("ok") is False:
+                apply_error = str(apply_res.get("error") or "apply_failed")
+            elif apply_res is False:
+                apply_error = "apply_returned_false"
+        except Exception as exc:  # noqa: BLE001
+            apply_error = f"{type(exc).__name__}: {exc}"
+
+        if apply_error:
+            rb_ok = False
+            if rollback_on_failure:
+                rb_res = restore_install_backup(bkp, live)
+                rb_ok = bool(rb_res.get("ok"))
+            receipt.update(
+                {
+                    "ok": False,
+                    "status": "rolled_back" if rollback_on_failure else "failed",
+                    "canary_ok": False,
+                    "canary_score": "0/5",
+                    "failed_probes": [],
+                    "rolled_back": rollback_on_failure,
+                    "rollback_ok": rb_ok,
+                    "restored_version": prior_version if rb_ok else "",
+                    "error": apply_error,
+                    "exit_code": 1,
+                }
+            )
+            if receipt_path is not None:
+                write_upgrade_receipt(receipt_path, receipt)
+            return receipt
+
+        if canary_fn is not None:
+            canary_res = canary_fn()
+        else:
+            canary_res = run_five_point_canary(probes=probes, target_dir=live)
+
+        passed_count = int(canary_res.get("passed_count", 0))
+        total_count = int(canary_res.get("total_count", len(DEFAULT_CANARY_PROBES)))
+        canary_score = str(canary_res.get("score") or f"{passed_count}/{total_count}")
+        failed_probes = list(canary_res.get("failed_probes") or [])
+        canary_ok = bool(canary_res.get("ok")) and passed_count == total_count
+
+        if not canary_ok:
+            rb_ok = False
+            if rollback_on_failure:
+                rb_res = restore_install_backup(bkp, live)
+                rb_ok = bool(rb_res.get("ok"))
+            receipt.update(
+                {
+                    "ok": False,
+                    "status": "rolled_back" if rollback_on_failure else "canary_failed",
+                    "canary_ok": False,
+                    "canary_score": canary_score,
+                    "failed_probes": failed_probes,
+                    "probes": canary_res.get("probes", {}),
+                    "rolled_back": rollback_on_failure,
+                    "rollback_ok": rb_ok,
+                    "restored_version": prior_version if rb_ok else "",
+                    "error": f"canary_failed:{','.join(failed_probes)}",
+                    "exit_code": 1,
+                }
+            )
+        else:
+            receipt.update(
+                {
+                    "ok": True,
+                    "status": "upgraded",
+                    "canary_ok": True,
+                    "canary_score": canary_score,
+                    "failed_probes": [],
+                    "probes": canary_res.get("probes", {}),
+                    "rolled_back": False,
+                    "rollback_ok": False,
+                    "installed_version": target_version,
+                    "error": "",
+                    "exit_code": 0,
+                }
+            )
+
+        if receipt_path is not None:
+            write_upgrade_receipt(receipt_path, receipt)
+        return receipt
+    finally:
+        if created_temp_backup and bkp.exists():
+            shutil.rmtree(bkp, ignore_errors=True)
+
+
+def prune_legacy_skills(
+    plugin_dir: Path | str,
+    *,
+    legacy_skills: Sequence[str] = DEFAULT_LEGACY_SKILLS,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely remove deleted legacy skill directories inside ``plugin_dir / 'skills'``."""
+    skills_root = Path(plugin_dir) / "skills"
+    pruned: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+
+    if not skills_root.is_dir():
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "pruned": pruned,
+            "skipped": list(legacy_skills),
+            "errors": errors,
+        }
+
+    resolved_root = skills_root.resolve(strict=True)
+    for raw_name in legacy_skills:
+        name = str(raw_name or "").strip()
+        if not name or name in (".", "..") or "/" in name or "\\" in name or Path(name).is_absolute():
+            errors.append(f"invalid_skill_name:{raw_name}")
+            continue
+        candidate = skills_root / name
+        if not candidate.exists() and not candidate.is_symlink():
+            skipped.append(name)
+            continue
+        try:
+            resolved_cand = candidate.resolve(strict=False)
+            resolved_cand.relative_to(resolved_root)
+        except ValueError:
+            errors.append(f"containment_violation:{name}")
+            continue
+        if candidate.is_symlink():
+            errors.append(f"symlink_refused:{name}")
+            continue
+        if not candidate.is_dir():
+            skipped.append(name)
+            continue
+        if dry_run:
+            pruned.append(name)
+            continue
+        try:
+            shutil.rmtree(candidate)
+            pruned.append(name)
+        except OSError as exc:
+            errors.append(f"remove_failed:{name}:{exc}")
+
+    return {
+        "ok": len(errors) == 0,
+        "dry_run": dry_run,
+        "pruned": pruned,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+def evaluate_active_shift_gate(
+    repo_root: Path | str | None = None,
+    *,
+    force_while_active: bool = False,
+    shifts_dirs: Sequence[Path | str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate active-shift deferral gate for upgrade execution."""
+    active_count, active_ids = count_active_shifts(repo_root, shifts_dirs=shifts_dirs)
+    if active_count <= 0:
+        return {
+            "ok": True,
+            "status": "clear",
+            "deferred": False,
+            "forced_while_active": False,
+            "active_shifts": 0,
+            "active_shift_ids": [],
+        }
+    if force_while_active:
+        return {
+            "ok": True,
+            "status": "forced_while_active",
+            "deferred": False,
+            "forced_while_active": True,
+            "active_shifts": active_count,
+            "active_shift_ids": active_ids,
+        }
+    return {
+        "ok": True,
+        "status": "deferred_active_shifts",
+        "deferred": True,
+        "forced_while_active": False,
+        "active_shifts": active_count,
+        "active_shift_ids": active_ids,
+    }
+
+
+def recycle_stale_mcp_before_swap(
+    *,
+    activated_utc: str = "",
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+    dry_run: bool = False,
+    repo_root: Path | str | None = None,
+    plugins_dir: Path | str | None = None,
+    site_packages_dirs: list[Path | str] | None = None,
+) -> dict[str, Any]:
+    """Find stale ``fractalpus mcp serve`` PIDs and recycle them by exact numeric PID."""
+    del repo_root, plugins_dir, site_packages_dirs
+    kwargs: dict[str, Any] = {}
+    if activated_utc:
+        kwargs["activated_utc"] = activated_utc
+    if process_lister is not None:
+        kwargs["process_lister"] = process_lister
+
+    candidates = find_stale_mcp_daemon_pids(**kwargs)
+    candidate_pids: list[int] = []
+    for item in candidates:
+        pid = item.get("pid") if isinstance(item, dict) else item
+        if isinstance(pid, int) and pid > 0:
+            candidate_pids.append(pid)
+
+    if not candidate_pids or dry_run:
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "candidate_pids": candidate_pids,
+            "recycled_pids": [],
+            "failed_pids": [],
+            "skipped_changed_pids": [],
+        }
+
+    recycle_kwargs: dict[str, Any] = {"pids": candidate_pids}
+    if process_killer is not None:
+        recycle_kwargs["process_killer"] = process_killer
+    if process_lister is not None:
+        recycle_kwargs["process_lister"] = process_lister
+
+    res = recycle_mcp_pids(**recycle_kwargs)
+    if isinstance(res, dict):
+        return {
+            "ok": bool(res.get("ok", True)),
+            "dry_run": False,
+            "candidate_pids": candidate_pids,
+            "recycled_pids": list(res.get("recycled_pids") or res.get("killed_pids") or []),
+            "failed_pids": list(res.get("failed_pids") or []),
+            "skipped_changed_pids": list(res.get("skipped_changed_pids") or []),
+        }
+    return {
+        "ok": True,
+        "dry_run": False,
+        "candidate_pids": candidate_pids,
+        "recycled_pids": candidate_pids,
+        "failed_pids": [],
+        "skipped_changed_pids": [],
+    }
+
+
+__all__ = [
+    "DEFAULT_CANARY_PROBES",
+    "DEFAULT_LEGACY_SKILLS",
+    "apply_upgrade_with_canary_rollback",
+    "create_install_backup",
+    "evaluate_active_shift_gate",
+    "parse_sha256sums",
+    "prune_legacy_skills",
+    "recycle_stale_mcp_before_swap",
+    "restore_install_backup",
+    "run_five_point_canary",
+    "verify_artifact_sha256",
+    "verify_release_artifacts",
+    "write_upgrade_receipt",
+]

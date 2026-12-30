@@ -63,6 +63,8 @@ def _stage_plugin_upgrade(
     live: Path,
     mode: str,
     install_target: Callable[..., tuple[bool, str, str]],
+    *,
+    recycle_stale_mcp: bool = False,
 ) -> tuple[bool, str, str]:
     """Use the durable installer on a private sibling, never on the live copy."""
     from fractalpus.commands.cli_cells._install_helpers import (
@@ -95,6 +97,15 @@ def _stage_plugin_upgrade(
             return False, actual_mode, msg
         if not verify(staged):
             raise OSError("staged plugin failed isolated hook canary, activation aborted")
+        if recycle_stale_mcp:
+            try:
+                from fractalpus.upgrade_cells.canary_rollback import (
+                    recycle_stale_mcp_before_swap,
+                )
+
+                recycle_stale_mcp_before_swap(plugins_dir=live.parent)
+            except (ImportError, OSError, subprocess.SubprocessError):
+                pass
         activate_staged_plugin(staged, live, verify)
         return True, actual_mode, msg.replace(str(staged), str(live))
     finally:
@@ -110,6 +121,7 @@ def _refresh_plugin_install(
     plugins_dir: Path,
     mode: str,
     dry_run: bool,
+    recycle_stale_mcp: bool = False,
 ) -> dict[str, Any]:
     """Refresh `<plugins_dir>/fractalpus` unless already a live link pointing at `plugin_root`."""
     cleanup_fn = _lazy_install_helper("_cleanup_stale_plugin_temp_dirs")
@@ -199,6 +211,16 @@ def _refresh_plugin_install(
         report["install_target_after"] = str(plugin_root) if mode in ("link", "symlink", "junction") else None
         report["version_after"] = upstream_version
         report["reason"] = plan_reason
+        if (mode_before == "copy" or mode == "copy") and installed_path.is_dir():
+            try:
+                from fractalpus.upgrade_cells.canary_rollback import prune_legacy_skills
+
+                prune_rep = prune_legacy_skills(installed_path, dry_run=True)
+                report["legacy_skills_pruned"] = prune_rep
+                if prune_rep.get("pruned"):
+                    report["skills_pruned"] = list(prune_rep["pruned"])
+            except (ImportError, OSError, ValueError):
+                pass
         return report
 
     if not callable(install_target_fn):
@@ -217,6 +239,17 @@ def _refresh_plugin_install(
             if mode_before == "copy" or (is_missing and mode == "copy"):
                 if not is_missing and not is_managed_fn(installed_path):
                     raise OSError(f"refusing to replace unmanaged target: {installed_path}")
+                if recycle_stale_mcp:
+                    try:
+                        from fractalpus.upgrade_cells.canary_rollback import (
+                            recycle_stale_mcp_before_swap,
+                        )
+
+                        report["mcp_recycled"] = recycle_stale_mcp_before_swap(
+                            plugins_dir=plugins_dir,
+                        )
+                    except (ImportError, OSError, subprocess.SubprocessError) as exc:
+                        report["mcp_recycled"] = {"ok": False, "error": str(exc)}
                 ok, actual_mode, msg = _stage_plugin_upgrade(
                     plugin_root, installed_path, mode, install_target_fn
                 )
@@ -246,6 +279,16 @@ def _refresh_plugin_install(
         report["reason"] = f"refreshed copy install from {plugin_root}"
     else:
         report["reason"] = msg
+    if mode_before == "copy" or actual_mode == "copy":
+        try:
+            from fractalpus.upgrade_cells.canary_rollback import prune_legacy_skills
+
+            prune_rep = prune_legacy_skills(installed_path, dry_run=False)
+            report["legacy_skills_pruned"] = prune_rep
+            if prune_rep.get("pruned"):
+                report["skills_pruned"] = list(prune_rep["pruned"])
+        except Exception:
+            pass
     return report
 
 

@@ -148,7 +148,7 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["enabled"] = raw["enabled"] if isinstance(raw["enabled"], bool) else False
     if isinstance(raw.get("channel"), str) and raw["channel"].strip():
         ch = raw["channel"].strip().lower()
-        if ch in ("latest", "main"):
+        if ch in ("latest", "stable", "main", "local-main"):
             cfg["channel"] = ch
     if "check_interval_minutes" in raw:
         try:
@@ -223,7 +223,7 @@ def save_auto_upgrade_config(
         section["check_interval_minutes"] = max(1, int(interval_minutes))
     if allow_major is not None:
         section["allow_major"] = bool(allow_major) if isinstance(allow_major, bool) else False
-    if channel is not None and channel.strip().lower() in ("latest", "main"):
+    if channel is not None and channel.strip().lower() in ("latest", "stable", "main", "local-main"):
         section["channel"] = channel.strip().lower()
     data["auto_upgrade"] = _normalize_config(section)
     _atomic_write_json(target, data)
@@ -863,6 +863,7 @@ def run_downstream_auto_upgrade(
     repo_root: Path | str | None = None,
     *,
     force: bool = False,
+    force_while_active: bool = False,
     dry_run: bool = False,
     quiet: bool = False,
     user_config_path: Path | None = None,
@@ -907,14 +908,18 @@ def run_downstream_auto_upgrade(
     if not force:
         active_count, active_ids = count_active_shifts(root, shifts_dirs=shifts_dirs)
         if active_count > 0:
-            receipt["ok"] = True
-            receipt["action"] = "deferred_active_shifts"
-            receipt["status"] = "deferred_active_shifts"
-            receipt["skipped_reason"] = "active_shifts"
+            if not force_while_active:
+                receipt["ok"] = True
+                receipt["action"] = "deferred_active_shifts"
+                receipt["status"] = "deferred_active_shifts"
+                receipt["skipped_reason"] = "active_shifts"
+                receipt["active_shifts"] = active_count
+                receipt["active_shift_ids"] = active_ids
+                receipt["reason"] = f"Deferred auto-upgrade while {active_count} bus shift(s) are active"
+                return receipt
+            receipt["forced_while_active"] = True
             receipt["active_shifts"] = active_count
             receipt["active_shift_ids"] = active_ids
-            receipt["reason"] = f"Deferred auto-upgrade while {active_count} bus shift(s) are active"
-            return receipt
 
     with acquire_lock(lock_path) as acquired:
         if not acquired:

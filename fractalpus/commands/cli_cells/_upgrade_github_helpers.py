@@ -318,6 +318,127 @@ def _resolve_verified_release_wheel_spec(
     }
 
 
+def verify_all_release_assets_sha256(
+    release_data: dict[str, Any],
+    *,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Verify wheel, native Blood binary, and Ghost Hands zip assets against SHA256SUMS.txt."""
+    import urllib.error
+    import urllib.request
+
+    hashlib_mod = _cli_attr("hashlib", hashlib)
+    hmac_mod = _cli_attr("hmac", hmac)
+    urllib_mod = _cli_attr("urllib", None)
+    url_req = getattr(urllib_mod, "request", urllib.request)
+    url_err = getattr(urllib_mod, "error", urllib.error)
+
+    assets = release_data.get("assets") if isinstance(release_data, dict) else None
+    if not isinstance(assets, list) or not assets:
+        return {
+            "ok": False,
+            "verified_assets": [],
+            "failed_assets": [],
+            "sha256_mismatch": False,
+            "error": "release metadata contains no assets",
+        }
+
+    sums_url = ""
+    target_assets: list[tuple[str, str]] = []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip()
+        url = str(asset.get("browser_download_url") or "").strip()
+        if not name or not url:
+            continue
+        if name == "SHA256SUMS.txt":
+            sums_url = url
+        elif (
+            _WHEEL_ASSET_RE.match(name)
+            or name.startswith("fractalpus-native")
+            or (name.endswith(".zip") and "ghost" in name.lower())
+        ):
+            target_assets.append((name, url))
+
+    if not sums_url:
+        return {
+            "ok": False,
+            "verified_assets": [],
+            "failed_assets": [n for n, _ in target_assets],
+            "sha256_mismatch": False,
+            "error": "SHA256SUMS.txt asset missing from release",
+        }
+    if not target_assets:
+        return {
+            "ok": False,
+            "verified_assets": [],
+            "failed_assets": [],
+            "sha256_mismatch": False,
+            "error": "no verifiable release assets (wheel/native/ghost-hands zip) found",
+        }
+
+    try:
+        sums_req = url_req.Request(sums_url, headers={"User-Agent": "fractalpus-cli"})
+        with url_req.urlopen(sums_req, timeout=timeout) as resp:
+            sums_text = resp.read().decode("utf-8")
+    except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "verified_assets": [],
+            "failed_assets": [n for n, _ in target_assets],
+            "sha256_mismatch": False,
+            "error": f"failed to download SHA256SUMS.txt: {exc}",
+        }
+
+    try:
+        from fractalpus.upgrade_cells.canary_rollback import parse_sha256sums
+
+        expected_map = parse_sha256sums(sums_text)
+    except (ImportError, ValueError):
+        expected_map = {}
+        for line in sums_text.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and _SHA256_HEX_RE.match(parts[0]):
+                expected_map[parts[1].lstrip("*")] = parts[0].lower()
+
+    verified_assets: list[str] = []
+    failed_assets: list[dict[str, Any]] = []
+    mismatch = False
+    for name, url in target_assets:
+        expected = expected_map.get(name, "")
+        if not expected:
+            failed_assets.append({"name": name, "error": f"missing SHA256 entry for {name}"})
+            continue
+        try:
+            asset_req = url_req.Request(url, headers={"User-Agent": "fractalpus-cli"})
+            with url_req.urlopen(asset_req, timeout=timeout) as resp:
+                data = resp.read()
+        except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError) as exc:
+            failed_assets.append({"name": name, "error": f"download failed: {exc}"})
+            continue
+        actual = hashlib_mod.sha256(data).hexdigest().lower()
+        if not hmac_mod.compare_digest(actual, expected):
+            mismatch = True
+            failed_assets.append({
+                "name": name,
+                "sha256_mismatch": True,
+                "expected": expected,
+                "actual": actual,
+                "error": f"SHA256 mismatch for {name}",
+            })
+            continue
+        verified_assets.append(name)
+
+    return {
+        "ok": not failed_assets and bool(verified_assets),
+        "verified_assets": verified_assets,
+        "failed_assets": failed_assets,
+        "sha256_mismatch": mismatch,
+        "error": "" if not failed_assets else f"{len(failed_assets)} asset(s) failed SHA256 verification",
+    }
+
+
 def _fetch_latest_github_release(api_url: str = _LATEST_RELEASE_API_URL, timeout: float = 10.0) -> dict[str, Any]:
     """Fetch latest GitHub release metadata (mockable for offline tests)."""
     import urllib.request
@@ -377,6 +498,7 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_extract_resolved_commit_sha",
     "_pip_install_from_github",
     "_resolve_verified_release_wheel_spec",
+    "verify_all_release_assets_sha256",
     "_fetch_latest_github_release",
     "_parse_semver_tuple",
     "_is_auto_upgrade_hook_enabled",

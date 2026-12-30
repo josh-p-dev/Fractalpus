@@ -133,7 +133,7 @@ def run_downstream_auto_upgrade_tick(
 SUBSYSTEM_SPEC: dict[str, Any] = {
     "name": "downstream_auto_upgrade",
     "cadence_sec": 300.0,
-    "timeout_sec": 240.0,
+    "timeout_sec": 180.0,
     "run": run_downstream_auto_upgrade_tick,
 }
 

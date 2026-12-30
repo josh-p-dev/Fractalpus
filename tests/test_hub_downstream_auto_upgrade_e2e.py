@@ -272,9 +272,29 @@ def test_downstream_auto_upgrade_tick_telemetry_exceptions_and_timeout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert float(subsys_mod.SUBSYSTEM_SPEC["timeout_sec"]) >= 240.0
+    assert float(subsys_mod.SUBSYSTEM_SPEC["timeout_sec"]) == 180.0
 
     repo_dir = _init_downstream_repo(tmp_path, "repo-telemetry")
+    hub_dir = tmp_path / "hub-timeout-check"
+    state_path = hub_dir / "autopilot_hub.json"
+    enroll_repo(
+        repo_dir,
+        interval=0.05,
+        dry_run=True,
+        subsystems=["downstream_auto_upgrade"],
+        state_path=state_path,
+        hub_dir=hub_dir,
+    )
+    monkeypatch.setattr(
+        subsys_mod,
+        "run_downstream_auto_upgrade",
+        lambda **_kwargs: {"status": "ok", "action": "noop"},
+    )
+    hub = MultiRepoAutopilotHub(state_path=state_path, hub_dir=hub_dir)
+    hub.run_once()
+    assert len(hub._supervisors) == 1
+    sup = next(iter(hub._supervisors.values()))
+    assert float(sup.subsystem_timeouts["downstream_auto_upgrade"]) >= 240.0
     expected_fields = {
         "ok",
         "status",

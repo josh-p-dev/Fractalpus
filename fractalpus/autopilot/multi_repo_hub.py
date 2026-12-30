@@ -728,6 +728,7 @@ class MultiRepoAutopilotHub:
                 interval_seconds=float(entry.get("interval") or 5.0),
                 shifts_dir=entry.get("shifts_dir"),
                 subsystems=subsystems,
+                subsystem_timeouts={"downstream_auto_upgrade": 240.0},
                 force_merge_train=bool(entry.get("force_merge_train", False)),
             )
             self._supervisors[key] = sup

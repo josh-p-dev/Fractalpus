@@ -1199,11 +1199,67 @@ def _fleet_retire_verify_done(
     }
 
 
+_SAFE_EPHEMERAL_ROOT_FILES: frozenset[str] = frozenset(
+    {
+        "DONE.json",
+        "deliverable.md",
+        "SHIFT_HANDOFF.md",
+        "SHIFT_HANDOFF.json",
+    }
+)
+_SAFE_EPHEMERAL_CACHE_DIRS: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+    }
+)
+
+
+def _is_safe_ephemeral_worktree_path(rel_path: str) -> bool:
+    """Return True if an untracked worktree-relative path is a safe ephemeral artifact."""
+    norm = str(rel_path).strip().replace("\\", "/")
+    if norm.startswith('"') and norm.endswith('"') and len(norm) >= 2:
+        norm = norm[1:-1]
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    if not norm:
+        return False
+    if norm in _SAFE_EPHEMERAL_ROOT_FILES:
+        return True
+    if norm == ".ops" or norm.startswith(".ops/"):
+        return True
+    return any(part in _SAFE_EPHEMERAL_CACHE_DIRS for part in norm.split("/"))
+
+
+def _classify_worktree_dirty_entries(status_output: str) -> tuple[list[str], list[str]]:
+    """Classify ``git status --porcelain`` lines into ``(safe_ephemeral, unsafe_dirty)``."""
+    safe_ephemeral: list[str] = []
+    unsafe_dirty: list[str] = []
+    for raw_line in status_output.splitlines():
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            continue
+        if len(line) < 4:
+            unsafe_dirty.append(line)
+            continue
+        status_code = line[:2]
+        rel_path = line[3:]
+        if status_code == "??" and _is_safe_ephemeral_worktree_path(rel_path):
+            safe_ephemeral.append(rel_path)
+        else:
+            unsafe_dirty.append(line)
+    return safe_ephemeral, unsafe_dirty
+
+
 def _fleet_retire_lane_and_prune(
     *,
     repo_root: str,
     lane_id: str = "",
     worktree_path: str = "",
+    force: bool = False,
     dry_run: bool = False,
     **_: Any,
 ) -> dict[str, Any]:
@@ -1253,17 +1309,103 @@ def _fleet_retire_lane_and_prune(
         return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
 
     wt_cleaned = True
+    forced_ephemeral_cleanup = False
     if worktree_path:
         wt_p = Path(worktree_path)
         if not wt_p.is_absolute():
             wt_p = (root / wt_p).resolve()
         else:
             wt_p = wt_p.resolve()
-        if wt_p.exists():
-            rc_wt, out_wt, err_wt = _run_cmd(
-                ["git", "worktree", "remove", str(wt_p)],
-                cwd=root,
+        if wt_p.exists() and wt_p.is_dir():
+            safe_ephemeral: list[str] = []
+            rc_st, out_st, err_st = _run_cmd(["git", "status", "--porcelain"], cwd=wt_p)
+            if rc_st != 0:
+                if not force:
+                    return {
+                        "exit_code": 1,
+                        "error": err_st or out_st or "git status --porcelain failed",
+                        "reason": "git_status_failed",
+                        "retired_lane": clean_lane_id,
+                        "worktree_cleaned": False,
+                        "dry_run": False,
+                    }
+            else:
+                safe_ephemeral, unsafe_dirty = _classify_worktree_dirty_entries(out_st)
+                if unsafe_dirty and not force:
+                    return {
+                        "exit_code": 1,
+                        "error": (
+                            "refusing to remove worktree with unsafe dirty entries: "
+                            + ", ".join(unsafe_dirty)
+                        ),
+                        "reason": "uncommitted_tracked_changes",
+                        "retired_lane": clean_lane_id,
+                        "worktree_cleaned": False,
+                        "dry_run": False,
+                    }
+
+            if not force:
+                has_unpushed = False
+                unpushed_detail = ""
+                rc_up, out_up, _ = _run_cmd(
+                    ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                    cwd=wt_p,
+                )
+                if rc_up == 0 and out_up.strip():
+                    upstream_ref = out_up.strip()
+                    rc_cnt, out_cnt, _ = _run_cmd(
+                        ["git", "rev-list", "--count", "@{u}..HEAD"],
+                        cwd=wt_p,
+                    )
+                    if rc_cnt == 0:
+                        try:
+                            ahead = int(out_cnt.strip() or "0")
+                        except ValueError:
+                            ahead = 0
+                        if ahead > 0:
+                            has_unpushed = True
+                            unpushed_detail = f"{ahead} unpushed commit(s) ahead of {upstream_ref}"
+                else:
+                    existing_bases: list[str] = []
+                    for candidate in ("origin/main", "main", "master"):
+                        rc_ref, _, _ = _run_cmd(
+                            ["git", "rev-parse", "--verify", candidate],
+                            cwd=wt_p,
+                        )
+                        if rc_ref == 0:
+                            existing_bases.append(candidate)
+                    if existing_bases:
+                        is_ancestor = False
+                        for base_ref in existing_bases:
+                            rc_anc, _, _ = _run_cmd(
+                                ["git", "merge-base", "--is-ancestor", "HEAD", base_ref],
+                                cwd=wt_p,
+                            )
+                            if rc_anc == 0:
+                                is_ancestor = True
+                                break
+                        if not is_ancestor:
+                            has_unpushed = True
+                            unpushed_detail = (
+                                f"HEAD is not merged into any base ref ({', '.join(existing_bases)})"
+                            )
+                if has_unpushed:
+                    return {
+                        "exit_code": 1,
+                        "error": f"refusing to remove worktree with unpushed commits: {unpushed_detail}",
+                        "reason": "unpushed_commits",
+                        "retired_lane": clean_lane_id,
+                        "worktree_cleaned": False,
+                        "dry_run": False,
+                    }
+
+            forced_ephemeral_cleanup = bool(safe_ephemeral or force)
+            remove_cmd = (
+                ["git", "worktree", "remove", "--force", str(wt_p)]
+                if forced_ephemeral_cleanup
+                else ["git", "worktree", "remove", str(wt_p)]
             )
+            rc_wt, out_wt, err_wt = _run_cmd(remove_cmd, cwd=root)
             if rc_wt != 0:
                 return {
                     "exit_code": rc_wt,
@@ -1272,11 +1414,13 @@ def _fleet_retire_lane_and_prune(
                     "worktree_cleaned": False,
                     "dry_run": False,
                 }
+            _run_cmd(["git", "worktree", "prune"], cwd=root)
         wt_cleaned = not wt_p.exists()
     return {
         "exit_code": 0 if wt_cleaned else 1,
         "retired_lane": clean_lane_id,
         "worktree_cleaned": wt_cleaned,
+        "forced_ephemeral_cleanup": forced_ephemeral_cleanup,
         "dry_run": False,
     }
 

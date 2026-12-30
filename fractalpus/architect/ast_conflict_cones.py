@@ -16,6 +16,7 @@ import json
 import os
 import posixpath
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -38,6 +39,7 @@ from fractalpus.native_cutover.blood_s0_fastpath import (
     load_ops_cache_json,
     save_ops_cache_json,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 # Defensive merge so GDScript/TSCN/Blood work even if contention_radar.py lags.
 _EFFECTIVE_EXT_TO_LANG: dict[str, str] = {
@@ -2304,6 +2306,81 @@ def _normalize_lanes(lanes: list[dict[str, Any]]) -> list[tuple[str, list[str]]]
 
 
 # ---------------------------------------------------------------------------
+# Blood S0 native fast-path: conflict_cone_s0
+# ---------------------------------------------------------------------------
+
+
+def resolve_conflict_cone_s0_binary(repo_root: str | Path | None = None) -> Path | None:
+    """Resolve the compiled Blood S0 ``conflict_cone_s0`` binary if present."""
+    env_bin = str(os.environ.get("FRACTALPUS_CONFLICT_CONE_S0_BIN") or "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        if candidate.is_file():
+            return candidate
+
+    exe_names = (
+        ("conflict_cone_s0.exe", "conflict_cone_s0")
+        if os.name == "nt"
+        else ("conflict_cone_s0", "conflict_cone_s0.exe")
+    )
+
+    search_roots: list[Path] = []
+    if repo_root is not None:
+        search_roots.append(Path(repo_root).resolve())
+    pkg_root = Path(__file__).resolve().parents[2]
+    if pkg_root not in search_roots:
+        search_roots.append(pkg_root)
+
+    for root in search_roots:
+        crate_dir = root / "fractalpus-native" / "conflict_cone_s0"
+        for base_dir in (crate_dir / "build", crate_dir):
+            for name in exe_names:
+                candidate = base_dir / name
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _invoke_conflict_cone_s0(
+    payload: dict[str, Any],
+    repo_root: Path | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Any] | None:
+    """Invoke the ``conflict_cone_s0`` Blood S0 binary over stdin/stdout JSON."""
+    if os.environ.get("FRACTALPUS_CONFLICT_CONE_S0_DISABLE") == "1":
+        return None
+    binary = resolve_conflict_cone_s0_binary(repo_root)
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        return None
+    try:
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return parsed
+
+
+# ---------------------------------------------------------------------------
 # Public API 2: analyze_conflict_cones
 # ---------------------------------------------------------------------------
 
@@ -2345,209 +2422,301 @@ def analyze_conflict_cones(
     files_data: dict[str, dict[str, Any]] = graph["files"]
     reverse_edges: dict[str, list[dict[str, Any]]] = graph["reverse_edges"]
 
-    direct_glob_overlaps: list[dict[str, Any]] = [
-        {"file": f, "lanes": sorted(set(owners))}
-        for f, owners in sorted(file_to_lanes.items())
-        if len(set(owners)) >= 2
-    ]
-
-    # BFS reverse-dependency cone per lane
-    global_edges: list[dict[str, Any]] = []
-    seen_global_edge_keys: set[tuple[str, str, str, str, int]] = set()
-    lane_cones_raw: dict[str, dict[str, Any]] = {}
-
-    for lane_name, globs in norm_lanes:
-        owned = lane_files[lane_name]
-        # BFS over reverse_edges starting from owned files
-        # Queue items: (current_file, depth, origin_owned_file, first_hop_symbols, edge_type)
-        visited_depth: dict[str, int] = {}
-        queue: deque[tuple[str, int, str, list[str], str]] = deque()
-
-        for f in sorted(owned):
-            for rev in reverse_edges.get(f, []):
-                src = rev["source_file"]
-                if src in owned:
-                    continue
-                if src not in visited_depth or visited_depth[src] > 1:
-                    visited_depth[src] = 1
-                    queue.append((src, 1, f, list(rev["symbols"]), rev["edge_type"]))
-
-        imported_by: set[str] = set()
-        transitive_cone: set[str] = set()
-        lane_outgoing_edges: list[dict[str, Any]] = []
-
-        while queue:
-            curr, depth, origin_file, syms, etype = queue.popleft()
-            imported_by.add(curr)
-            transitive_cone.add(curr)
-
-            # Check if curr belongs to another lane
-            for other_lane in file_to_lanes.get(curr, []):
-                if other_lane == lane_name:
-                    continue
-                key = (lane_name, other_lane, curr, origin_file, depth)
-                edge = {
-                    "from_lane": lane_name,
-                    "to_lane": other_lane,
-                    "source_file": curr,
-                    "target_file": origin_file,
-                    "symbols": sorted(set(syms)),
-                    "edge_type": etype if depth == 1 else f"transitive_{etype}",
-                    "depth": depth,
-                }
-                lane_outgoing_edges.append(edge)
-                if key not in seen_global_edge_keys:
-                    seen_global_edge_keys.add(key)
-                    global_edges.append(edge)
-
-            if depth < max_depth:
-                for rev in reverse_edges.get(curr, []):
-                    nxt = rev["source_file"]
-                    if nxt in owned:
-                        continue
-                    next_depth = depth + 1
-                    if nxt not in visited_depth or visited_depth[nxt] > next_depth:
-                        visited_depth[nxt] = next_depth
-                        queue.append((nxt, next_depth, origin_file, syms, etype))
-
-        exported_symbols: list[dict[str, Any]] = []
-        for f in sorted(owned):
-            finfo = files_data[f]
-            sym_kind_map = {s["name"]: s["kind"] for s in finfo["symbols"]}
-            for sym_name in finfo["exports"]:
-                exported_symbols.append(
-                    {
-                        "file": f,
-                        "symbol": sym_name,
-                        "kind": sym_kind_map.get(sym_name, "export"),
-                        "language": finfo["language"],
-                    }
-                )
-
-        lane_cones_raw[lane_name] = {
-            "lane": lane_name,
-            "owned_globs": globs,
-            "matched_files": sorted(owned),
-            "exported_symbols": exported_symbols,
-            "imported_by_files": sorted(imported_by),
-            "transitive_cone_files": sorted(transitive_cone),
-            "outgoing_edges": lane_outgoing_edges,
-        }
-
-    # Attach incoming + outgoing cross-lane edges to each lane and score risk
-    cones: list[dict[str, Any]] = []
-    pair_map: dict[tuple[str, str], dict[str, Any]] = {}
-
-    for ov in direct_glob_overlaps:
-        owners = ov["lanes"]
-        for i in range(len(owners)):
-            for j in range(i + 1, len(owners)):
-                pair_key = (owners[i], owners[j])
-                p = pair_map.setdefault(
-                    pair_key,
-                    {
-                        "lane_a": owners[i],
-                        "lane_b": owners[j],
-                        "direct_overlaps": [],
-                        "symbol_edges": [],
-                        "max_depth_seen": 0,
-                        "risk_score": 0.0,
-                    },
-                )
-                p["direct_overlaps"].append(ov["file"])
-
-    for edge in global_edges:
-        pair_key = tuple(sorted((edge["from_lane"], edge["to_lane"])))
-        p = pair_map.setdefault(
-            pair_key,  # type: ignore[arg-type]
-            {
-                "lane_a": pair_key[0],
-                "lane_b": pair_key[1],
-                "direct_overlaps": [],
-                "symbol_edges": [],
-                "max_depth_seen": 0,
-                "risk_score": 0.0,
-            },
-        )
-        p["symbol_edges"].append(edge)
-        p["max_depth_seen"] = max(p["max_depth_seen"], edge["depth"])
-
-    for p in pair_map.values():
-        score = 50.0 * len(p["direct_overlaps"])
-        for e in p["symbol_edges"]:
-            if e["depth"] == 1:
-                score += 25.0 + 3.0 * min(len(e["symbols"]), 5)
-            else:
-                score += 15.0 / max(e["depth"], 1)
-        p["risk_score"] = round(min(100.0, score), 2)
-
-    for lane_name, _globs in norm_lanes:
-        raw = lane_cones_raw[lane_name]
-        lane_overlaps = [
-            ov["file"] for ov in direct_glob_overlaps if lane_name in ov["lanes"]
+    native_result: dict[str, Any] | None = None
+    if os.environ.get("FRACTALPUS_CONFLICT_CONE_S0_DISABLE") != "1":
+        native_lanes = [
+            {"lane": lane_name, "files": sorted(lane_files[lane_name])}
+            for lane_name, _globs in norm_lanes
         ]
-        lane_edges = [
-            e
-            for e in global_edges
-            if e["from_lane"] == lane_name or e["to_lane"] == lane_name
-        ]
-
-        score = 0.0
-        score += 50.0 * len(lane_overlaps)
-        for e in lane_edges:
-            if e["depth"] == 1:
-                score += 25.0 + 3.0 * min(len(e["symbols"]), 5)
-            else:
-                score += 15.0 / max(e["depth"], 1)
-        if score > 0.0 and raw["imported_by_files"]:
-            score += min(10.0, 0.5 * len(raw["imported_by_files"]))
-        score = round(min(100.0, score), 2)
-
-        if lane_overlaps:
-            rec = (
-                f"Split overlapping files {lane_overlaps[:3]} into disjoint lane globs "
-                f"or merge coupled lanes"
-            )
-        elif lane_edges:
-            d1_edges = [e for e in lane_edges if e["depth"] == 1]
-            if d1_edges:
-                top = d1_edges[0]
-                syms_preview = top["symbols"][:4] or ["<module>"]
-                rec = (
-                    f"Freeze compatibility facade on {top['target_file']} for symbols "
-                    f"{syms_preview} or sequence {top['from_lane']} before {top['to_lane']}"
-                )
-            else:
-                top = lane_edges[0]
-                rec = (
-                    f"Sequence {top['from_lane']} before {top['to_lane']} or stabilize "
-                    f"transitive contract between {top['target_file']} and {top['source_file']}"
-                )
-        else:
-            rec = "Disjoint: safe for parallel dispatch"
-
-        cones.append(
+        native_reverse_edges = [
             {
-                "lane": lane_name,
-                "owned_globs": raw["owned_globs"],
-                "matched_files": raw["matched_files"],
-                "exported_symbols": raw["exported_symbols"],
-                "imported_by_files": raw["imported_by_files"],
-                "transitive_cone_files": raw["transitive_cone_files"],
-                "cross_lane_symbol_edges": lane_edges,
-                "risk_score": score,
-                "risk_band": _risk_band(score),
-                "recommended_split_or_facade": rec,
+                "target_file": target_file,
+                "source_file": rev["source_file"],
+                "symbols": list(rev.get("symbols", [])),
+                "edge_type": rev.get("edge_type", "import"),
             }
+            for target_file, revs in sorted(reverse_edges.items())
+            for rev in revs
+        ]
+        native_result = _invoke_conflict_cone_s0(
+            {
+                "op": "conflict_cones",
+                "lanes": native_lanes,
+                "reverse_edges": native_reverse_edges,
+                "max_depth": max_depth,
+            },
+            repo_root=root,
         )
 
-    conflict_pairs = sorted(
-        pair_map.values(),
-        key=lambda p: (-p["risk_score"], p["lane_a"], p["lane_b"]),
-    )
-    max_risk = max((c["risk_score"] for c in cones), default=0.0)
-    overall_band = _risk_band(max_risk)
-    safe = len(direct_glob_overlaps) == 0 and len(global_edges) == 0
+    if (
+        native_result is not None
+        and native_result.get("ok") is True
+        and isinstance(native_result.get("direct_glob_overlaps"), list)
+        and isinstance(native_result.get("cross_lane_symbol_edges"), list)
+        and isinstance(native_result.get("conflict_pairs"), list)
+        and isinstance(native_result.get("cones"), list)
+    ):
+        direct_glob_overlaps = native_result["direct_glob_overlaps"]
+        global_edges = native_result["cross_lane_symbol_edges"]
+        conflict_pairs = native_result["conflict_pairs"]
+        raw_cones_by_name = {
+            c.get("lane"): c for c in native_result["cones"] if isinstance(c, dict)
+        }
+        cones = []
+        for lane_name, globs in norm_lanes:
+            owned = lane_files[lane_name]
+            nc = raw_cones_by_name.get(lane_name, {})
+            exported_symbols = []
+            for f in sorted(owned):
+                finfo = files_data[f]
+                sym_kind_map = {s["name"]: s["kind"] for s in finfo["symbols"]}
+                for sym_name in finfo["exports"]:
+                    exported_symbols.append(
+                        {
+                            "file": f,
+                            "symbol": sym_name,
+                            "kind": sym_kind_map.get(sym_name, "export"),
+                            "language": finfo["language"],
+                        }
+                    )
+            score = round(float(nc.get("risk_score", 0.0)), 2)
+            cones.append(
+                {
+                    "lane": lane_name,
+                    "owned_globs": globs,
+                    "matched_files": sorted(owned),
+                    "exported_symbols": exported_symbols,
+                    "imported_by_files": list(nc.get("imported_by_files", [])),
+                    "transitive_cone_files": list(nc.get("transitive_cone_files", [])),
+                    "cross_lane_symbol_edges": list(nc.get("cross_lane_symbol_edges", [])),
+                    "risk_score": score,
+                    "risk_band": nc.get("risk_band", _risk_band(score)),
+                    "recommended_split_or_facade": nc.get(
+                        "recommended_split_or_facade",
+                        "Disjoint: safe for parallel dispatch",
+                    ),
+                }
+            )
+        max_risk = round(
+            float(
+                native_result.get(
+                    "max_risk_score",
+                    max((c["risk_score"] for c in cones), default=0.0),
+                )
+            ),
+            2,
+        )
+        overall_band = native_result.get("overall_risk_band", _risk_band(max_risk))
+        safe = bool(
+            native_result.get(
+                "safe_for_parallel_dispatch",
+                len(direct_glob_overlaps) == 0 and len(global_edges) == 0,
+            )
+        )
+    else:
+        direct_glob_overlaps: list[dict[str, Any]] = [
+            {"file": f, "lanes": sorted(set(owners))}
+            for f, owners in sorted(file_to_lanes.items())
+            if len(set(owners)) >= 2
+        ]
+
+        # BFS reverse-dependency cone per lane
+        global_edges: list[dict[str, Any]] = []
+        seen_global_edge_keys: set[tuple[str, str, str, str, int]] = set()
+        lane_cones_raw: dict[str, dict[str, Any]] = {}
+
+        for lane_name, globs in norm_lanes:
+            owned = lane_files[lane_name]
+            # BFS over reverse_edges starting from owned files
+            # Queue items: (current_file, depth, origin_owned_file, first_hop_symbols, edge_type)
+            visited_depth: dict[str, int] = {}
+            queue: deque[tuple[str, int, str, list[str], str]] = deque()
+
+            for f in sorted(owned):
+                for rev in reverse_edges.get(f, []):
+                    src = rev["source_file"]
+                    if src in owned:
+                        continue
+                    if src not in visited_depth or visited_depth[src] > 1:
+                        visited_depth[src] = 1
+                        queue.append((src, 1, f, list(rev["symbols"]), rev["edge_type"]))
+
+            imported_by: set[str] = set()
+            transitive_cone: set[str] = set()
+            lane_outgoing_edges: list[dict[str, Any]] = []
+
+            while queue:
+                curr, depth, origin_file, syms, etype = queue.popleft()
+                imported_by.add(curr)
+                transitive_cone.add(curr)
+
+                # Check if curr belongs to another lane
+                for other_lane in file_to_lanes.get(curr, []):
+                    if other_lane == lane_name:
+                        continue
+                    key = (lane_name, other_lane, curr, origin_file, depth)
+                    edge = {
+                        "from_lane": lane_name,
+                        "to_lane": other_lane,
+                        "source_file": curr,
+                        "target_file": origin_file,
+                        "symbols": sorted(set(syms)),
+                        "edge_type": etype if depth == 1 else f"transitive_{etype}",
+                        "depth": depth,
+                    }
+                    lane_outgoing_edges.append(edge)
+                    if key not in seen_global_edge_keys:
+                        seen_global_edge_keys.add(key)
+                        global_edges.append(edge)
+
+                if depth < max_depth:
+                    for rev in reverse_edges.get(curr, []):
+                        nxt = rev["source_file"]
+                        if nxt in owned:
+                            continue
+                        next_depth = depth + 1
+                        if nxt not in visited_depth or visited_depth[nxt] > next_depth:
+                            visited_depth[nxt] = next_depth
+                            queue.append((nxt, next_depth, origin_file, syms, etype))
+
+            exported_symbols: list[dict[str, Any]] = []
+            for f in sorted(owned):
+                finfo = files_data[f]
+                sym_kind_map = {s["name"]: s["kind"] for s in finfo["symbols"]}
+                for sym_name in finfo["exports"]:
+                    exported_symbols.append(
+                        {
+                            "file": f,
+                            "symbol": sym_name,
+                            "kind": sym_kind_map.get(sym_name, "export"),
+                            "language": finfo["language"],
+                        }
+                    )
+
+            lane_cones_raw[lane_name] = {
+                "lane": lane_name,
+                "owned_globs": globs,
+                "matched_files": sorted(owned),
+                "exported_symbols": exported_symbols,
+                "imported_by_files": sorted(imported_by),
+                "transitive_cone_files": sorted(transitive_cone),
+                "outgoing_edges": lane_outgoing_edges,
+            }
+
+        # Attach incoming + outgoing cross-lane edges to each lane and score risk
+        cones: list[dict[str, Any]] = []
+        pair_map: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for ov in direct_glob_overlaps:
+            owners = ov["lanes"]
+            for i in range(len(owners)):
+                for j in range(i + 1, len(owners)):
+                    pair_key = (owners[i], owners[j])
+                    p = pair_map.setdefault(
+                        pair_key,
+                        {
+                            "lane_a": owners[i],
+                            "lane_b": owners[j],
+                            "direct_overlaps": [],
+                            "symbol_edges": [],
+                            "max_depth_seen": 0,
+                            "risk_score": 0.0,
+                        },
+                    )
+                    p["direct_overlaps"].append(ov["file"])
+
+        for edge in global_edges:
+            pair_key = tuple(sorted((edge["from_lane"], edge["to_lane"])))
+            p = pair_map.setdefault(
+                pair_key,  # type: ignore[arg-type]
+                {
+                    "lane_a": pair_key[0],
+                    "lane_b": pair_key[1],
+                    "direct_overlaps": [],
+                    "symbol_edges": [],
+                    "max_depth_seen": 0,
+                    "risk_score": 0.0,
+                },
+            )
+            p["symbol_edges"].append(edge)
+            p["max_depth_seen"] = max(p["max_depth_seen"], edge["depth"])
+
+        for p in pair_map.values():
+            score = 50.0 * len(p["direct_overlaps"])
+            for e in p["symbol_edges"]:
+                if e["depth"] == 1:
+                    score += 25.0 + 3.0 * min(len(e["symbols"]), 5)
+                else:
+                    score += 15.0 / max(e["depth"], 1)
+            p["risk_score"] = round(min(100.0, score), 2)
+
+        for lane_name, _globs in norm_lanes:
+            raw = lane_cones_raw[lane_name]
+            lane_overlaps = [
+                ov["file"] for ov in direct_glob_overlaps if lane_name in ov["lanes"]
+            ]
+            lane_edges = [
+                e
+                for e in global_edges
+                if e["from_lane"] == lane_name or e["to_lane"] == lane_name
+            ]
+
+            score = 0.0
+            score += 50.0 * len(lane_overlaps)
+            for e in lane_edges:
+                if e["depth"] == 1:
+                    score += 25.0 + 3.0 * min(len(e["symbols"]), 5)
+                else:
+                    score += 15.0 / max(e["depth"], 1)
+            if score > 0.0 and raw["imported_by_files"]:
+                score += min(10.0, 0.5 * len(raw["imported_by_files"]))
+            score = round(min(100.0, score), 2)
+
+            if lane_overlaps:
+                rec = (
+                    f"Split overlapping files {lane_overlaps[:3]} into disjoint lane globs "
+                    f"or merge coupled lanes"
+                )
+            elif lane_edges:
+                d1_edges = [e for e in lane_edges if e["depth"] == 1]
+                if d1_edges:
+                    top = d1_edges[0]
+                    syms_preview = top["symbols"][:4] or ["<module>"]
+                    rec = (
+                        f"Freeze compatibility facade on {top['target_file']} for symbols "
+                        f"{syms_preview} or sequence {top['from_lane']} before {top['to_lane']}"
+                    )
+                else:
+                    top = lane_edges[0]
+                    rec = (
+                        f"Sequence {top['from_lane']} before {top['to_lane']} or stabilize "
+                        f"transitive contract between {top['target_file']} and {top['source_file']}"
+                    )
+            else:
+                rec = "Disjoint: safe for parallel dispatch"
+
+            cones.append(
+                {
+                    "lane": lane_name,
+                    "owned_globs": raw["owned_globs"],
+                    "matched_files": raw["matched_files"],
+                    "exported_symbols": raw["exported_symbols"],
+                    "imported_by_files": raw["imported_by_files"],
+                    "transitive_cone_files": raw["transitive_cone_files"],
+                    "cross_lane_symbol_edges": lane_edges,
+                    "risk_score": score,
+                    "risk_band": _risk_band(score),
+                    "recommended_split_or_facade": rec,
+                }
+            )
+
+        conflict_pairs = sorted(
+            pair_map.values(),
+            key=lambda p: (-p["risk_score"], p["lane_a"], p["lane_b"]),
+        )
+        max_risk = max((c["risk_score"] for c in cones), default=0.0)
+        overall_band = _risk_band(max_risk)
+        safe = len(direct_glob_overlaps) == 0 and len(global_edges) == 0
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     if safe:

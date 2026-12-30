@@ -1,0 +1,92 @@
+namespace conflict_cone_s0
+
+test "conflict cones disjoint and safe" {
+    provide { std.sys.Host } {
+        let resp = analyze_conflict_cones(ConflictConesRequest {
+            op: "conflict_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-a", matched_files: ["src/a.py"] }
+                LaneFilesInput { lane: "lane-b", matched_files: ["src/b.py"] }
+            ]
+            reverse_edges: []
+            max_depth: 3u64
+        })
+        assert(resp.ok)
+        assert(resp.direct_glob_overlaps.len() == 0)
+        assert(resp.cross_lane_symbol_edges.len() == 0)
+        assert(resp.conflict_pairs.len() == 0)
+        assert(resp.safe_for_parallel_dispatch)
+        assert(resp.overall_risk_band == "low")
+    }
+}
+
+test "conflict cones direct overlap and transitive edge" {
+    provide { std.sys.Host } {
+        let resp = analyze_conflict_cones(ConflictConesRequest {
+            op: "conflict_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-a", matched_files: ["src/core.py", "src/shared.py"] }
+                LaneFilesInput { lane: "lane-b", matched_files: ["src/shared.py", "src/mid.py"] }
+                LaneFilesInput { lane: "lane-c", matched_files: ["src/leaf.py"] }
+            ]
+            reverse_edges: [
+                ReverseEdgeInput {
+                    target_file: "src/core.py"
+                    source_file: "src/mid.py"
+                    symbols: ["Core", "init"]
+                    edge_type: "import"
+                }
+                ReverseEdgeInput {
+                    target_file: "src/mid.py"
+                    source_file: "src/leaf.py"
+                    symbols: ["run"]
+                    edge_type: "import"
+                }
+            ]
+            max_depth: 2u64
+        })
+        assert(resp.ok)
+        assert(!resp.safe_for_parallel_dispatch)
+        assert(resp.direct_glob_overlaps.len() == 1)
+        assert(resp.direct_glob_overlaps[0].file == "src/shared.py")
+        assert(resp.cross_lane_symbol_edges.len() >= 2)
+        assert(resp.conflict_pairs.len() >= 2)
+        assert(resp.max_risk_score > 0.0)
+    }
+}
+
+test "score contention basic" {
+    provide { std.sys.Host } {
+        let resp = score_contention(ScoreContentionRequest {
+            op: "score_contention"
+            records: [
+                ContentionRecordInput {
+                    path: "src/hub.py"
+                    lines: 800u64
+                    definition_count: 40u64
+                    import_fan_in: 20u64
+                    is_dispatch_hub: true
+                    commit_touches: 30u64
+                    co_mod_density: 10.0
+                }
+                ContentionRecordInput {
+                    path: "src/leaf.py"
+                    lines: 20u64
+                    definition_count: 2u64
+                    import_fan_in: 0u64
+                    is_dispatch_hub: false
+                    commit_touches: 1u64
+                    co_mod_density: 0.0
+                }
+            ]
+            top_n: 2u64
+        })
+        assert(resp.ok)
+        assert(resp.scores.len() == 2)
+        assert(resp.scores[0].contention_score == 100.0)
+        assert(resp.top_paths.len() == 2)
+        assert(resp.top_paths[0] == "src/hub.py")
+        assert(resp.swarm_parallelism_score <= 100u64)
+        assert(resp.amdahl_serial_fraction_est >= 0.0)
+    }
+}

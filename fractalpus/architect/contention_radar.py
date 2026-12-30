@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.architect._source_paths import _path_within_root
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MB cap per file
@@ -972,6 +973,7 @@ def _collect_git_churn(
             errors="replace",
             timeout=git_timeout_s,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False, 0, touches, partners
@@ -1249,51 +1251,108 @@ def scan_contention(
                 for p, c in partner_counter.most_common(MAX_CO_MOD_PARTNERS)
             ]
 
-    max_lines = max((r["lines"] for r in records), default=1)
-    max_defs = max((r["definition_count"] for r in records), default=1)
-    max_fan_in = max((r["import_fan_in"] for r in records), default=1)
-    max_touches = max((r["commit_touches"] for r in records), default=1)
+    native_scored: dict[str, Any] | None = None
+    if os.environ.get("FRACTALPUS_CONFLICT_CONE_S0_DISABLE") != "1":
+        try:
+            from fractalpus.architect.ast_conflict_cones import (
+                _invoke_conflict_cone_s0,
+            )
 
-    for rec in records:
-        rec["contention_score"] = _compute_contention_score(
-            lines=rec["lines"],
-            definition_count=rec["definition_count"],
-            import_fan_in=rec["import_fan_in"],
-            is_dispatch_hub=rec["is_dispatch_hub"],
-            commit_touches=rec["commit_touches"],
-            co_mod_density=rec["co_mod_density"],
-            max_lines=max_lines,
-            max_defs=max_defs,
-            max_fan_in=max_fan_in,
-            max_touches=max_touches,
-        )
+            native_records = [
+                {
+                    "path": r["path"],
+                    "lines": r["lines"],
+                    "definition_count": r["definition_count"],
+                    "import_fan_in": r["import_fan_in"],
+                    "is_dispatch_hub": bool(r["is_dispatch_hub"]),
+                    "commit_touches": r["commit_touches"],
+                    "co_mod_density": float(r["co_mod_density"]),
+                }
+                for r in records
+            ]
+            native_scored = _invoke_conflict_cone_s0(
+                {
+                    "op": "score_contention",
+                    "records": native_records,
+                    "top_n": max(0, top_n),
+                },
+                repo_root=root,
+            )
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+            native_scored = None
 
-    records.sort(key=lambda r: (r["contention_score"], r["lines"]), reverse=True)
-    top_locks = records[: max(0, top_n)]
-    for rec in top_locks:
-        rec["recommendation"] = _build_recommendation(
-            rec["path"],
-            full_symbols_by_path.get(rec["path"], rec["symbols"]),
-            rec["lines"],
-            repo_root=root,
-        )
-
-    if top_locks:
-        peak = top_locks[0]["contention_score"]
-        mean_top3 = sum(r["contention_score"] for r in top_locks[:3]) / float(len(top_locks[:3]))
-        weighted_lock = 0.6 * peak + 0.4 * mean_top3
+    if (
+        native_scored is not None
+        and native_scored.get("ok") is True
+        and isinstance(native_scored.get("scores"), list)
+        and isinstance(native_scored.get("swarm_parallelism_score"), (int, float))
+    ):
+        score_by_path = {
+            item["path"]: float(item["contention_score"])
+            for item in native_scored["scores"]
+            if isinstance(item, dict) and "path" in item and "contention_score" in item
+        }
+        for rec in records:
+            if rec["path"] in score_by_path:
+                rec["contention_score"] = round(score_by_path[rec["path"]], 2)
+        records.sort(key=lambda r: (r["contention_score"], r["lines"]), reverse=True)
+        top_locks = records[: max(0, top_n)]
+        for rec in top_locks:
+            rec["recommendation"] = _build_recommendation(
+                rec["path"],
+                full_symbols_by_path.get(rec["path"], rec["symbols"]),
+                rec["lines"],
+                repo_root=root,
+            )
+        parallelism_score = int(native_scored["swarm_parallelism_score"])
+        band = str(native_scored.get("parallelism_band", "high"))
+        amdahl_serial = round(float(native_scored.get("amdahl_serial_fraction_est", 0.0)), 3)
     else:
-        weighted_lock = 0.0
+        max_lines = max((r["lines"] for r in records), default=1)
+        max_defs = max((r["definition_count"] for r in records), default=1)
+        max_fan_in = max((r["import_fan_in"] for r in records), default=1)
+        max_touches = max((r["commit_touches"] for r in records), default=1)
 
-    parallelism_score = int(round(max(0.0, min(100.0, 100.0 - weighted_lock * 0.85))))
-    if parallelism_score >= 80:
-        band = "high"
-    elif parallelism_score >= 55:
-        band = "moderate"
-    else:
-        band = "contended"
+        for rec in records:
+            rec["contention_score"] = _compute_contention_score(
+                lines=rec["lines"],
+                definition_count=rec["definition_count"],
+                import_fan_in=rec["import_fan_in"],
+                is_dispatch_hub=rec["is_dispatch_hub"],
+                commit_touches=rec["commit_touches"],
+                co_mod_density=rec["co_mod_density"],
+                max_lines=max_lines,
+                max_defs=max_defs,
+                max_fan_in=max_fan_in,
+                max_touches=max_touches,
+            )
 
-    amdahl_serial = round(min(1.0, max(0.0, weighted_lock / 120.0)), 3)
+        records.sort(key=lambda r: (r["contention_score"], r["lines"]), reverse=True)
+        top_locks = records[: max(0, top_n)]
+        for rec in top_locks:
+            rec["recommendation"] = _build_recommendation(
+                rec["path"],
+                full_symbols_by_path.get(rec["path"], rec["symbols"]),
+                rec["lines"],
+                repo_root=root,
+            )
+
+        if top_locks:
+            peak = top_locks[0]["contention_score"]
+            mean_top3 = sum(r["contention_score"] for r in top_locks[:3]) / float(len(top_locks[:3]))
+            weighted_lock = 0.6 * peak + 0.4 * mean_top3
+        else:
+            weighted_lock = 0.0
+
+        parallelism_score = int(round(max(0.0, min(100.0, 100.0 - weighted_lock * 0.85))))
+        if parallelism_score >= 80:
+            band = "high"
+        elif parallelism_score >= 55:
+            band = "moderate"
+        else:
+            band = "contended"
+
+        amdahl_serial = round(min(1.0, max(0.0, weighted_lock / 120.0)), 3)
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
     summary = (

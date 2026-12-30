@@ -1,0 +1,698 @@
+namespace conflict_cone_s0
+
+@derive(std.Json)
+pub struct OpOnlyRequest {
+    pub op: str
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct LaneFilesInput {
+    pub lane: str
+    pub matched_files: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ReverseEdgeInput {
+    pub target_file: str
+    pub source_file: str
+    pub symbols: Vec<str>
+    pub edge_type: str
+}
+
+@derive(std.Json)
+pub struct ConflictConesRequest {
+    pub op: str
+    pub lanes: Vec<LaneFilesInput>
+    pub reverse_edges: Vec<ReverseEdgeInput>
+    pub max_depth: u64
+}
+
+@derive(std.Json)
+pub struct DirectGlobOverlap {
+    pub file: str
+    pub lanes: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CrossLaneSymbolEdge {
+    pub from_lane: str
+    pub to_lane: str
+    pub source_file: str
+    pub target_file: str
+    pub symbols: Vec<str>
+    pub edge_type: str
+    pub depth: u64
+}
+
+@derive(std.Json)
+pub struct ConflictPair {
+    pub lane_a: str
+    pub lane_b: str
+    pub direct_overlaps: Vec<str>
+    pub symbol_edges: Vec<CrossLaneSymbolEdge>
+    pub max_depth_seen: u64
+    pub risk_score: f64
+}
+
+@derive(std.Json)
+pub struct LaneResult {
+    pub lane: str
+    pub imported_by_files: Vec<str>
+    pub transitive_cone_files: Vec<str>
+    pub cross_lane_symbol_edges: Vec<CrossLaneSymbolEdge>
+    pub risk_score: f64
+    pub risk_band: str
+}
+
+@derive(std.Json)
+pub struct ConflictConesResponse {
+    pub ok: bool
+    pub backend: str
+    pub direct_glob_overlaps: Vec<DirectGlobOverlap>
+    pub cross_lane_symbol_edges: Vec<CrossLaneSymbolEdge>
+    pub conflict_pairs: Vec<ConflictPair>
+    pub lane_results: Vec<LaneResult>
+    pub max_risk_score: f64
+    pub overall_risk_band: str
+    pub safe_for_parallel_dispatch: bool
+}
+
+@derive(std.Json)
+pub struct ContentionRecordInput {
+    pub path: str
+    pub lines: u64
+    pub definition_count: u64
+    pub import_fan_in: u64
+    pub is_dispatch_hub: bool
+    pub commit_touches: u64
+    pub co_mod_density: f64
+}
+
+@derive(std.Json)
+pub struct ScoreContentionRequest {
+    pub op: str
+    pub records: Vec<ContentionRecordInput>
+    pub top_n: u64
+}
+
+@derive(std.Json)
+pub struct ContentionScoreEntry {
+    pub path: str
+    pub contention_score: f64
+}
+
+@derive(std.Json)
+pub struct ScoreContentionResponse {
+    pub ok: bool
+    pub backend: str
+    pub scores: Vec<ContentionScoreEntry>
+    pub top_paths: Vec<str>
+    pub swarm_parallelism_score: u64
+    pub parallelism_band: str
+    pub amdahl_serial_fraction_est: f64
+}
+
+priv struct BfsNode {
+    file: str
+    depth: u64
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if (a < b) { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if (a > b) { a } else { b }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    max_f64(lo, min_f64(hi, x))
+}
+
+priv fn round2(x: f64) -> f64 {
+    let scaled = x * 100.0
+    let rounded: u64 = if (scaled <= 0.0) { 0u64 } else { (scaled + 0.5).to_u64() }
+    rounded.to_f64() / 100.0
+}
+
+priv fn round3(x: f64) -> f64 {
+    let scaled = x * 1000.0
+    let rounded: u64 = if (scaled <= 0.0) { 0u64 } else { (scaled + 0.5).to_u64() }
+    rounded.to_f64() / 1000.0
+}
+
+priv fn round_u64(x: f64) -> u64 {
+    if (x <= 0.0) { 0u64 } else { (x + 0.5).to_u64() }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if (a < b) { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if (a > b) { a } else { b }
+}
+
+priv fn risk_band_of(score: f64) -> str {
+    if (score >= 80.0) {
+        "critical"
+    } else if (score >= 55.0) {
+        "high"
+    } else if (score >= 25.0) {
+        "moderate"
+    } else {
+        "low"
+    }
+}
+
+priv fn contains_str(items: [str], target: str) -> bool {
+    for i in 0..items.len() {
+        if (items[i] == target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_strs(mut items: Vec<str>) {
+    let n = items.len()
+    for i in 0..n {
+        let min_idx = i
+        for j in (i + 1)..n {
+            if (items[j] < items[min_idx]) {
+                min_idx = j
+            }
+        }
+        if (min_idx != i) {
+            let tmp = items[i].clone()
+            items[i] = items[min_idx].clone()
+            items[min_idx] = tmp
+        }
+    }
+}
+
+priv fn dedup_and_sort_strs(items: Vec<str>) -> Vec<str> {
+    let tmp = clone_str_vec(items.view_of())
+    sort_strs(mut tmp)
+    let out: Vec<str> = []
+    for i in 0..tmp.len() {
+        if (out.len() == 0 || out[out.len() - 1] != tmp[i]) {
+            out.push(tmp[i].clone())
+        }
+    }
+    out
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn clone_edge(e: CrossLaneSymbolEdge) -> CrossLaneSymbolEdge {
+    CrossLaneSymbolEdge {
+        from_lane: e.from_lane.clone()
+        to_lane: e.to_lane.clone()
+        source_file: e.source_file.clone()
+        target_file: e.target_file.clone()
+        symbols: clone_str_vec(e.symbols.view_of())
+        edge_type: e.edge_type.clone()
+        depth: e.depth
+    }
+}
+
+priv fn edge_weight(e: CrossLaneSymbolEdge) -> f64 {
+    if (e.depth == 1u64) {
+        let sym_bonus = min_u64(e.symbols.len(), 5u64).to_f64()
+        25.0 + 3.0 * sym_bonus
+    } else {
+        let d = max_u64(e.depth, 1u64).to_f64()
+        15.0 / d
+    }
+}
+
+priv fn find_file_idx(files: [str], target: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if (files[i] == target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_pair_idx(pairs: [ConflictPair], a: str, b: str) -> Option<u64> {
+    for i in 0..pairs.len() {
+        if (pairs[i].lane_a == a && pairs[i].lane_b == b) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn edge_key(e: CrossLaneSymbolEdge) -> str {
+    "${e.from_lane}\x1f${e.to_lane}\x1f${e.source_file}\x1f${e.target_file}\x1f${e.depth}"
+}
+
+pub fn analyze_conflict_cones(req: ConflictConesRequest) -> ConflictConesResponse {
+    // Build file -> lanes mapping using parallel Vecs for determinism and simplicity
+    let all_files: Vec<str> = []
+    let file_lanes: Vec<Vec<str>> = []
+
+    for li in 0..req.lanes.len() {
+        let lane_name = req.lanes[li].lane.clone()
+        let mf = req.lanes[li].matched_files.view_of()
+        for fi in 0..mf.len() {
+            let f = mf[fi]
+            match (find_file_idx(all_files.view_of(), f)) {
+                .Some(idx) => {
+                    if (!contains_str(file_lanes[idx].view_of(), lane_name)) {
+                        file_lanes[idx].push(lane_name.clone())
+                    }
+                }
+                .None => {
+                    all_files.push(f.clone())
+                    let ls: Vec<str> = [lane_name.clone()]
+                    file_lanes.push(ls)
+                }
+            }
+        }
+    }
+
+    // Build direct_glob_overlaps (sorted by file, lanes deduplicated & sorted, >= 2 lanes)
+    let direct_glob_overlaps: Vec<DirectGlobOverlap> = []
+    for i in 0..all_files.len() {
+        let sorted_lanes = dedup_and_sort_strs(file_lanes[i].clone())
+        if (sorted_lanes.len() >= 2) {
+            direct_glob_overlaps.push(DirectGlobOverlap {
+                file: all_files[i].clone()
+                lanes: sorted_lanes
+            })
+        }
+    }
+    // Sort direct_glob_overlaps by file
+    let ov_n = direct_glob_overlaps.len()
+    for i in 0..ov_n {
+        let min_idx = i
+        for j in (i + 1)..ov_n {
+            if (direct_glob_overlaps[j].file < direct_glob_overlaps[min_idx].file) {
+                min_idx = j
+            }
+        }
+        if (min_idx != i) {
+            let tmp = DirectGlobOverlap {
+                file: direct_glob_overlaps[i].file.clone()
+                lanes: clone_str_vec(direct_glob_overlaps[i].lanes.view_of())
+            }
+            direct_glob_overlaps[i] = DirectGlobOverlap {
+                file: direct_glob_overlaps[min_idx].file.clone()
+                lanes: clone_str_vec(direct_glob_overlaps[min_idx].lanes.view_of())
+            }
+            direct_glob_overlaps[min_idx] = tmp
+        }
+    }
+
+    // BFS over reverse_edges for each lane
+    let cross_lane_symbol_edges: Vec<CrossLaneSymbolEdge> = []
+    let seen_edge_keys: Vec<str> = []
+    let per_lane_imported_by: Vec<Vec<str>> = []
+    let per_lane_cone: Vec<Vec<str>> = []
+
+    for li in 0..req.lanes.len() {
+        let lane_name = req.lanes[li].lane.clone()
+        let owned: Vec<str> = dedup_and_sort_strs(clone_str_vec(req.lanes[li].matched_files.view_of()))
+        let visited: Vec<str> = clone_str_vec(owned.view_of())
+        let imported_by: Vec<str> = []
+        let cone: Vec<str> = []
+
+        let queue: Vec<BfsNode> = []
+        for oi in 0..owned.len() {
+            queue.push(BfsNode {
+                file: owned[oi].clone()
+                depth: 0u64
+            })
+        }
+
+        let head: u64 = 0
+        while (head < queue.len()) {
+            let curr_file = queue[head].file.clone()
+            let curr_depth = queue[head].depth
+            head += 1
+
+            if (curr_depth >= req.max_depth) {
+                continue
+            }
+
+            let next_depth = curr_depth + 1
+            for ei in 0..req.reverse_edges.len() {
+                if (req.reverse_edges[ei].target_file != curr_file) {
+                    continue
+                }
+                let src = req.reverse_edges[ei].source_file.clone()
+                if (contains_str(owned.view_of(), src)) {
+                    continue
+                }
+
+                if (next_depth == 1u64) {
+                    if (!contains_str(imported_by.view_of(), src)) {
+                        imported_by.push(src.clone())
+                    }
+                }
+                if (!contains_str(cone.view_of(), src)) {
+                    cone.push(src.clone())
+                }
+
+                match (find_file_idx(all_files.view_of(), src)) {
+                    .Some(fidx) => {
+                        let owners = file_lanes[fidx].view_of()
+                        for owi in 0..owners.len() {
+                            let owner_lane = owners[owi]
+                            if (owner_lane == lane_name) {
+                                continue
+                            }
+                            let etype = if (next_depth == 1u64) {
+                                req.reverse_edges[ei].edge_type.clone()
+                            } else {
+                                "transitive_${req.reverse_edges[ei].edge_type}"
+                            }
+                            let candidate = CrossLaneSymbolEdge {
+                                from_lane: owner_lane.clone()
+                                to_lane: lane_name.clone()
+                                source_file: src.clone()
+                                target_file: curr_file.clone()
+                                symbols: clone_str_vec(req.reverse_edges[ei].symbols.view_of())
+                                edge_type: etype
+                                depth: next_depth
+                            }
+                            let k = edge_key(candidate)
+                            if (!contains_str(seen_edge_keys.view_of(), k)) {
+                                seen_edge_keys.push(k)
+                                cross_lane_symbol_edges.push(candidate)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+
+                if (!contains_str(visited.view_of(), src)) {
+                    visited.push(src.clone())
+                    queue.push(BfsNode {
+                        file: src
+                        depth: next_depth
+                    })
+                }
+            }
+        }
+
+        per_lane_imported_by.push(dedup_and_sort_strs(imported_by))
+        per_lane_cone.push(dedup_and_sort_strs(cone))
+    }
+
+    // Build conflict_pairs
+    let conflict_pairs: Vec<ConflictPair> = []
+    for oi in 0..direct_glob_overlaps.len() {
+        let ov_file = direct_glob_overlaps[oi].file.clone()
+        let ov_lanes = direct_glob_overlaps[oi].lanes.view_of()
+        for i in 0..ov_lanes.len() {
+            for j in (i + 1)..ov_lanes.len() {
+                let a = ov_lanes[i]
+                let b = ov_lanes[j]
+                match (find_pair_idx(conflict_pairs.view_of(), a, b)) {
+                    .Some(pidx) => {
+                        if (!contains_str(conflict_pairs[pidx].direct_overlaps.view_of(), ov_file)) {
+                            conflict_pairs[pidx].direct_overlaps.push(ov_file.clone())
+                        }
+                    }
+                    .None => {
+                        conflict_pairs.push(ConflictPair {
+                            lane_a: a.clone()
+                            lane_b: b.clone()
+                            direct_overlaps: [ov_file.clone()]
+                            symbol_edges: []
+                            max_depth_seen: 0u64
+                            risk_score: 0.0
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    for ei in 0..cross_lane_symbol_edges.len() {
+        let e = cross_lane_symbol_edges[ei]
+        let a = if (e.from_lane < e.to_lane) { e.from_lane.clone() } else { e.to_lane.clone() }
+        let b = if (e.from_lane < e.to_lane) { e.to_lane.clone() } else { e.from_lane.clone() }
+        match (find_pair_idx(conflict_pairs.view_of(), a, b)) {
+            .Some(pidx) => {
+                conflict_pairs[pidx].symbol_edges.push(clone_edge(e))
+                if (e.depth > conflict_pairs[pidx].max_depth_seen) {
+                    conflict_pairs[pidx].max_depth_seen = e.depth
+                }
+            }
+            .None => {
+                conflict_pairs.push(ConflictPair {
+                    lane_a: a
+                    lane_b: b
+                    direct_overlaps: []
+                    symbol_edges: [clone_edge(e)]
+                    max_depth_seen: e.depth
+                    risk_score: 0.0
+                })
+            }
+        }
+    }
+
+    let max_risk: f64 = 0.0
+    for pair in mut conflict_pairs {
+        let score: f64 = 50.0 * pair.direct_overlaps.len().to_f64()
+        for ei in 0..pair.symbol_edges.len() {
+            score += edge_weight(pair.symbol_edges[ei])
+        }
+        let final_score = round2(clamp_f64(score, 0.0, 100.0))
+        pair.risk_score = final_score
+        if (final_score > max_risk) {
+            max_risk = final_score
+        }
+    }
+
+    // Sort conflict_pairs by (-risk_score, lane_a, lane_b)
+    let cp_n = conflict_pairs.len()
+    for i in 0..cp_n {
+        let best = i
+        for j in (i + 1)..cp_n {
+            let better = if (conflict_pairs[j].risk_score > conflict_pairs[best].risk_score) {
+                true
+            } else if (conflict_pairs[j].risk_score < conflict_pairs[best].risk_score) {
+                false
+            } else if (conflict_pairs[j].lane_a < conflict_pairs[best].lane_a) {
+                true
+            } else if (conflict_pairs[j].lane_a > conflict_pairs[best].lane_a) {
+                false
+            } else {
+                conflict_pairs[j].lane_b < conflict_pairs[best].lane_b
+            }
+            if (better) {
+                best = j
+            }
+        }
+        if (best != i) {
+            let tmp_edges: Vec<CrossLaneSymbolEdge> = []
+            for k in 0..conflict_pairs[i].symbol_edges.len() {
+                tmp_edges.push(clone_edge(conflict_pairs[i].symbol_edges[k]))
+            }
+            let tmp = ConflictPair {
+                lane_a: conflict_pairs[i].lane_a.clone()
+                lane_b: conflict_pairs[i].lane_b.clone()
+                direct_overlaps: clone_str_vec(conflict_pairs[i].direct_overlaps.view_of())
+                symbol_edges: tmp_edges
+                max_depth_seen: conflict_pairs[i].max_depth_seen
+                risk_score: conflict_pairs[i].risk_score
+            }
+            let best_edges: Vec<CrossLaneSymbolEdge> = []
+            for k in 0..conflict_pairs[best].symbol_edges.len() {
+                best_edges.push(clone_edge(conflict_pairs[best].symbol_edges[k]))
+            }
+            conflict_pairs[i] = ConflictPair {
+                lane_a: conflict_pairs[best].lane_a.clone()
+                lane_b: conflict_pairs[best].lane_b.clone()
+                direct_overlaps: clone_str_vec(conflict_pairs[best].direct_overlaps.view_of())
+                symbol_edges: best_edges
+                max_depth_seen: conflict_pairs[best].max_depth_seen
+                risk_score: conflict_pairs[best].risk_score
+            }
+            conflict_pairs[best] = tmp
+        }
+    }
+
+    // Build lane_results
+    let lane_results: Vec<LaneResult> = []
+    for li in 0..req.lanes.len() {
+        let lane_name = req.lanes[li].lane.clone()
+        let overlap_count: u64 = 0
+        for oi in 0..direct_glob_overlaps.len() {
+            if (contains_str(direct_glob_overlaps[oi].lanes.view_of(), lane_name)) {
+                overlap_count += 1
+            }
+        }
+        let lane_edges: Vec<CrossLaneSymbolEdge> = []
+        let edge_score: f64 = 0.0
+        for ei in 0..cross_lane_symbol_edges.len() {
+            let e = cross_lane_symbol_edges[ei]
+            if (e.from_lane == lane_name || e.to_lane == lane_name) {
+                edge_score += edge_weight(e)
+                lane_edges.push(clone_edge(e))
+            }
+        }
+        let score: f64 = 50.0 * overlap_count.to_f64() + edge_score
+        if (score > 0.0 && per_lane_imported_by[li].len() > 0) {
+            score += min_f64(10.0, 0.5 * per_lane_imported_by[li].len().to_f64())
+        }
+        let final_score = round2(clamp_f64(score, 0.0, 100.0))
+        if (final_score > max_risk) {
+            max_risk = final_score
+        }
+        lane_results.push(LaneResult {
+            lane: lane_name
+            imported_by_files: clone_str_vec(per_lane_imported_by[li].view_of())
+            transitive_cone_files: clone_str_vec(per_lane_cone[li].view_of())
+            cross_lane_symbol_edges: lane_edges
+            risk_score: final_score
+            risk_band: risk_band_of(final_score)
+        })
+    }
+
+    let safe = direct_glob_overlaps.len() == 0 && cross_lane_symbol_edges.len() == 0
+    ConflictConesResponse {
+        ok: true
+        backend: "blood_s0"
+        direct_glob_overlaps: direct_glob_overlaps
+        cross_lane_symbol_edges: cross_lane_symbol_edges
+        conflict_pairs: conflict_pairs
+        lane_results: lane_results
+        max_risk_score: max_risk
+        overall_risk_band: risk_band_of(max_risk)
+        safe_for_parallel_dispatch: safe
+    }
+}
+
+pub fn score_contention(req: ScoreContentionRequest) -> ScoreContentionResponse {
+    let n = req.records.len()
+    let max_lines: u64 = 1
+    let max_defs: u64 = 1
+    let max_fan_in: u64 = 1
+    let max_touches: u64 = 1
+
+    for i in 0..n {
+        max_lines = max_u64(max_lines, req.records[i].lines)
+        max_defs = max_u64(max_defs, req.records[i].definition_count)
+        max_fan_in = max_u64(max_fan_in, req.records[i].import_fan_in)
+        max_touches = max_u64(max_touches, req.records[i].commit_touches)
+    }
+
+    let scores: Vec<ContentionScoreEntry> = Vec.with_capacity(n)
+    let sort_indices: Vec<u64> = Vec.with_capacity(n)
+
+    for i in 0..n {
+        let r = req.records[i]
+        let norm_loc = min_f64(1.0, r.lines.to_f64() / max_lines.to_f64())
+        let norm_defs = min_f64(1.0, r.definition_count.to_f64() / max_defs.to_f64())
+        let norm_fan_in = min_f64(1.0, r.import_fan_in.to_f64() / max_fan_in.to_f64())
+        let norm_churn = min_f64(1.0, r.commit_touches.to_f64() / max_touches.to_f64())
+        let norm_comod = min_f64(1.0, r.co_mod_density / 10.0)
+        let hub_bonus = if (r.is_dispatch_hub) { 1.0 } else { 0.0 }
+        let size_scale = min_f64(1.0, r.lines.to_f64() / 400.0)
+        let raw = 28.0 * norm_loc * size_scale
+            + 16.0 * norm_defs * size_scale
+            + 22.0 * norm_fan_in
+            + 14.0 * hub_bonus
+            + 12.0 * norm_churn
+            + 8.0 * norm_comod
+        let cscore = round2(clamp_f64(raw, 0.0, 100.0))
+        scores.push(ContentionScoreEntry {
+            path: r.path.clone()
+            contention_score: cscore
+        })
+        sort_indices.push(i)
+    }
+
+    // Sort indices by (-contention_score, -lines)
+    for i in 0..n {
+        let best = i
+        for j in (i + 1)..n {
+            let idx_j = sort_indices[j]
+            let idx_b = sort_indices[best]
+            let better = if (scores[idx_j].contention_score > scores[idx_b].contention_score) {
+                true
+            } else if (scores[idx_j].contention_score < scores[idx_b].contention_score) {
+                false
+            } else {
+                req.records[idx_j].lines > req.records[idx_b].lines
+            }
+            if (better) {
+                best = j
+            }
+        }
+        if (best != i) {
+            let tmp = sort_indices[i]
+            sort_indices[i] = sort_indices[best]
+            sort_indices[best] = tmp
+        }
+    }
+
+    let limit = min_u64(req.top_n, n)
+    let top_paths: Vec<str> = Vec.with_capacity(limit)
+    let top_scores: Vec<f64> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        let idx = sort_indices[i]
+        top_paths.push(scores[idx].path.clone())
+        top_scores.push(scores[idx].contention_score)
+    }
+
+    let weighted_lock: f64 = 0.0
+    if (top_scores.len() > 0) {
+        let peak = top_scores[0]
+        let k = min_u64(3u64, top_scores.len())
+        let sum_top3: f64 = 0.0
+        for i in 0..k {
+            sum_top3 += top_scores[i]
+        }
+        let mean_top3 = sum_top3 / k.to_f64()
+        weighted_lock = 0.6 * peak + 0.4 * mean_top3
+    }
+
+    let par_score = round_u64(clamp_f64(100.0 - weighted_lock * 0.85, 0.0, 100.0))
+    let par_band = if (par_score >= 80u64) {
+        "high"
+    } else if (par_score >= 55u64) {
+        "moderate"
+    } else {
+        "contended"
+    }
+    let amdahl = round3(clamp_f64(weighted_lock / 120.0, 0.0, 1.0))
+
+    ScoreContentionResponse {
+        ok: true
+        backend: "blood_s0"
+        scores: scores
+        top_paths: top_paths
+        swarm_parallelism_score: par_score
+        parallelism_band: par_band
+        amdahl_serial_fraction_est: amdahl
+    }
+}

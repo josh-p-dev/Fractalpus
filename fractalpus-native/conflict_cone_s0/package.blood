@@ -1,0 +1,6 @@
+Package {
+    name: "conflict_cone_s0"
+    version: "0.1.0"
+    entry: "conflict_cone_s0.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

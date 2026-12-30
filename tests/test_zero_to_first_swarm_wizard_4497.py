@@ -257,25 +257,39 @@ def test_quickstart_cli_non_interactive_cleanroom(cleanroom_repo: Path, tmp_path
     assert cfg_path.is_file()
     cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert isinstance(cfg_data, dict)
-    assert "models" in cfg_data
+    assert isinstance(cfg_data.get("models"), dict) and cfg_data["models"]
 
     assert ops_gitignore.is_file()
     assert ops_gitignore.read_text(encoding="utf-8").strip()
 
     assert agents_md.is_file()
     agents_text = agents_md.read_text(encoding="utf-8")
-    assert "<!-- FRACTALPUS:MANAGED:START -->" in agents_text
-    assert "<!-- FRACTALPUS:MANAGED:END -->" in agents_text
+    assert re.search(
+        r"<!-- FRACTALPUS:MANAGED:START -->.*?<!-- FRACTALPUS:MANAGED:END -->",
+        agents_text,
+        flags=re.DOTALL,
+    )
 
     assert arch_md.is_file()
     arch_text = arch_md.read_text(encoding="utf-8")
-    assert "src_pkg/core.py" in arch_text or "src_pkg.core" in arch_text
-    assert "SampleEngine" in arch_text
-    assert "build_greeting" in arch_text
-    assert "src_pkg/app.py" in arch_text or "src_pkg.app" in arch_text
-    assert "ci.yml" in arch_text
-    assert "flowchart TD" in arch_text
-    assert re.search(r'[A-Za-z0-9_]+\["[^"]+"\]', arch_text), (
+    arch_snapshot = scan_repo_architecture(cleanroom_repo)
+    mods_by_path = {m.path.replace("\\", "/"): m for m in arch_snapshot.modules}
+    core_mod = mods_by_path.get("src_pkg/core.py")
+    assert core_mod is not None
+    expected_symbols = {"SampleEngine", "build_greeting"}
+    assert expected_symbols.issubset(set(core_mod.symbols))
+    assert all(sym in arch_text for sym in expected_symbols)
+    app_mod = mods_by_path.get("src_pkg/app.py")
+    assert app_mod is not None and app_mod.is_entrypoint is True
+    assert any(Path(wf).name == "ci.yml" for wf in arch_snapshot.ci_workflows)
+    assert any(Path(wf).stem in arch_text for wf in arch_snapshot.ci_workflows)
+    mermaid_match = re.search(r"```mermaid\s*\n(.*?)\n```", arch_text, flags=re.DOTALL)
+    assert mermaid_match is not None, "Expected fenced Mermaid block in LIVING_ARCHITECTURE.md"
+    mermaid_lines = [line.strip() for line in mermaid_match.group(1).splitlines() if line.strip()]
+    assert mermaid_lines, "Mermaid block must not be empty"
+    header_tokens = mermaid_lines[0].split()
+    assert len(header_tokens) == 2 and header_tokens[0] == "flowchart" and header_tokens[1] == "TD"
+    assert any(re.match(r'[A-Za-z0-9_]+\["[^"]+"\]', line) for line in mermaid_lines[1:]), (
         "Expected quoted Mermaid node labels in LIVING_ARCHITECTURE.md"
     )
     assert re.search(r"<!-- arch-fingerprint: [0-9a-f]{64} -->", arch_text)

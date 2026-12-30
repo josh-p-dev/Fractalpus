@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -48,7 +49,7 @@ def _bootstrap_guards_package() -> Any:
         raise ImportError(f"Could not create module spec for {guards_init}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules["hooks.guards"] = mod
-    setattr(sys.modules["hooks"], "guards", mod)
+    sys.modules["hooks"].guards = mod
     try:
         spec.loader.exec_module(mod)
     except BaseException:
@@ -60,10 +61,11 @@ def _bootstrap_guards_package() -> Any:
 if __package__ in (None, ""):
     _guards = _bootstrap_guards_package()
 else:
-    from . import guards as _guards  # noqa: E402
+    from . import guards as _guards
 
-from hooks.guards._context import (  # noqa: E402
+from hooks.guards._context import (
     _DIRECT_EDIT_TOOLS_LOWER,
+    _extract_caller_id,
     _extract_command_text,
     _extract_target_paths,
     _extract_tool_info,
@@ -72,10 +74,11 @@ from hooks.guards._context import (  # noqa: E402
     _hook_envelope,
     _is_command_tool,
 )
-from hooks.guards._responses import _allow_response, _fail_closed_response  # noqa: E402
-from hooks.guards._roles import _resolve_velocity_tier  # noqa: E402
-from hooks.guards._topology import (  # noqa: E402
+from hooks.guards._responses import _allow_response, _fail_closed_response
+from hooks.guards._roles import _resolve_velocity_tier
+from hooks.guards._topology import (
     _load_topology,
+    _normalize_level,
     _resolve_workspace_root,
     resolve_caller_level,
 )
@@ -121,6 +124,150 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _read_shift_card_level(path: Path, conv_id: str, *, _max_depth: int = 2) -> str | None:
+    """Read and normalize `level` / `pcp_level` from a verified shift card (following `$ref`)."""
+    if not conv_id:
+        return None
+    cur_path = path
+    visited: set[str] = set()
+    for depth in range(_max_depth + 1):
+        try:
+            norm_key = os.path.normcase(os.path.normpath(str(cur_path.resolve(strict=False))))
+        except (OSError, ValueError):
+            return None
+        if norm_key in visited:
+            return None
+        visited.add(norm_key)
+        try:
+            if not cur_path.is_file():
+                return None
+            data = json.loads(cur_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        ref_val = data.get("$ref")
+        if isinstance(ref_val, str) and ref_val.strip():
+            if depth >= _max_depth:
+                return None
+            ref_path = Path(ref_val.strip())
+            if not ref_path.is_absolute():
+                ref_path = cur_path.parent / ref_path
+            cur_path = ref_path
+            continue
+        if str(data.get("conversation_id") or "").strip() != conv_id:
+            return None
+        raw_level = data.get("level") or data.get("pcp_level")
+        if isinstance(raw_level, str) and raw_level.strip():
+            return _normalize_level(raw_level)
+        return None
+    return None
+
+
+def _collect_fallback_shifts_dirs(ws_root: Path | None) -> list[Path]:
+    """Collect deduplicated candidate `shifts` directories across local and external ops roots."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            key = os.path.normcase(os.path.normpath(str(p.resolve(strict=False))))
+        except (OSError, ValueError):
+            return
+        if key not in seen:
+            seen.add(key)
+            dirs.append(p)
+
+    if ws_root is not None:
+        _add(ws_root / ".ops" / "shifts")
+
+    for env_key in ("FRACTALPUS_OPS_DIR", "FRACTALPUS_SPILLOVER_OPS_DIR"):
+        raw_ops = os.environ.get(env_key)
+        if raw_ops and raw_ops.strip():
+            _add(Path(raw_ops.strip()) / "shifts")
+
+    cwd_arg = str(ws_root) if ws_root is not None else None
+    try:
+        cfg_loader = _get_config_loader()
+        ops_root_fn = getattr(cfg_loader, "resolve_ops_root", None)
+        if callable(ops_root_fn):
+            try:
+                ops_root = ops_root_fn(cwd=cwd_arg)
+            except TypeError:
+                ops_root = ops_root_fn(cwd_arg)
+            if ops_root:
+                _add(Path(str(ops_root)) / "shifts")
+        paths_fn = getattr(cfg_loader, "resolve_paths", None)
+        if callable(paths_fn):
+            paths_cfg = paths_fn(cwd=cwd_arg)
+            if isinstance(paths_cfg, dict):
+                sdir_val = paths_cfg.get("shifts_dir")
+                if isinstance(sdir_val, str) and sdir_val.strip():
+                    _add(Path(sdir_val.strip()))
+                ops_rt = paths_cfg.get("ops_runtime_dir")
+                if isinstance(ops_rt, str) and ops_rt.strip():
+                    _add(Path(ops_rt.strip()) / "shifts")
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError, AttributeError):
+        ops_root = None
+
+    if ws_root is not None:
+        parent = ws_root.parent
+        try:
+            if parent.is_dir():
+                _add(parent / f"{ws_root.name}-ops" / "shifts")
+                for sib in sorted(parent.glob("*-ops"), key=lambda p: p.name):
+                    if sib.is_dir():
+                        _add(sib / "shifts")
+        except OSError:
+            pass
+
+    return dirs
+
+
+def _resolve_effective_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
+    """Resolve caller level, falling back to local/external ops shift cards when base returns L0."""
+    level = resolve_caller_level(payload, ws_root)
+    if level != "L0":
+        return level
+
+    for key in ("pcp_level", "shift_level"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            norm = _normalize_level(val)
+            if norm != "L0":
+                return norm
+
+    conv_id = _extract_caller_id(payload)
+    if not conv_id:
+        return "L0"
+
+    for sdir in _collect_fallback_shifts_dirs(ws_root):
+        try:
+            if not sdir.is_dir():
+                continue
+        except OSError:
+            continue
+        lvl = _read_shift_card_level(sdir / f"{conv_id}.json", conv_id)
+        if lvl and lvl != "L0":
+            return lvl
+        try:
+            children = sorted(sdir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            try:
+                if not child.is_dir():
+                    continue
+            except OSError:
+                continue
+            for name in (f"{conv_id}.json", "pcp_card.json"):
+                lvl = _read_shift_card_level(child / name, conv_id)
+                if lvl and lvl != "L0":
+                    return lvl
+
+    return "L0"
+
+
 def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Route `PreToolUse` and `PreInvocation` hook payloads through registered guard cells."""
     ws_root = _resolve_workspace_root(payload)
@@ -130,7 +277,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not topo.get("enforce_topology_hook", True):
         return _allow_response(harness) if tool_name is not None else {}
 
-    level = resolve_caller_level(payload, ws_root)
+    level = _resolve_effective_caller_level(payload, ws_root)
     forbid_edit_levels = set(topo.get("forbid_direct_code_edits_at") or [])
     fanout_law = topo.get("fanout_law") or {}
     law_val = str(fanout_law.get(level, "")).strip().lower()
@@ -226,7 +373,7 @@ def main() -> None:
         _hook_envelope.emit_response(
             _fail_closed_response(f"[FRACTAL-TOPOLOGY GUARD] FAIL-CLOSED: malformed JSON on stdin ({detail}).")
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         detail = _hook_envelope.redact_secret_text(f"{type(exc).__name__}: {exc}", max_len=200)
         sys.stderr.write(f"[fractal_topology_guard] ERROR: unhandled guard exception: {detail}\n")
         sys.stderr.flush()

@@ -35,6 +35,7 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
 )
+from fractalpus.effective_work import PROVENANCE_LIVE
 
 CASCADE_SCHEMA_VERSION: str = "cascade_telemetry.v1"
 CASCADE_TIERS: tuple[str, ...] = ("s0_blood", "s1_jev", "s2a_openrouter", "s2b_swarm")
@@ -937,7 +938,7 @@ def collect_cascade_telemetry(
             "latency_ms": _summarize_latencies(s0_latencies),
             "tokens_saved_est": s0_tokens_saved_est,
             "cost_usd_saved_est": round(s0_cost_usd_saved_est, 8),
-            "provenance": "measured_local_zero_cost",
+            "provenance": PROVENANCE_LIVE,
             "files_scanned": s0_files,
         },
         "s1_jev": {
@@ -959,7 +960,7 @@ def collect_cascade_telemetry(
             "latency_ms": _summarize_latencies(s1_latencies),
             "hash_chain": dict(jev_chain or {}),
             "budget_ledger": dict(daily_jev),
-            "provenance": "measured_hosted_api",
+            "provenance": PROVENANCE_LIVE,
             "files_scanned": s1_files,
         },
         "s2a_openrouter": {
@@ -983,7 +984,7 @@ def collect_cascade_telemetry(
             "cache_hit_rate": s2a_cache_hit_rate,
             "cache_savings_usd": round(s2a_cache_savings_usd, 8),
             "latency_ms": _summarize_latencies(s2a_latencies),
-            "provenance": "measured_hosted_api",
+            "provenance": PROVENANCE_LIVE,
             "files_scanned": s2a_files,
         },
         "s2b_swarm": {
@@ -1001,7 +1002,7 @@ def collect_cascade_telemetry(
             "cost_metered": s2b_cost_metered,
             "cost_status": s2b_cost_status,
             "latency_ms": _summarize_latencies(s2b_latencies),
-            "provenance": "measured_bus_and_decision_ledgers",
+            "provenance": PROVENANCE_LIVE,
             "files_scanned": s2b_files,
         },
     }
@@ -1033,7 +1034,8 @@ def collect_cascade_telemetry(
             "llm_used_events": routing_llm,
             "bytes_saved_verified": routing_bytes_saved_verified,
         },
-        "provenance": {
+        "provenance": PROVENANCE_LIVE,
+        "field_provenance": {
             "measured_fields": [
                 "tiers.s0_blood.calls",
                 "tiers.s0_blood.degraded_calls",

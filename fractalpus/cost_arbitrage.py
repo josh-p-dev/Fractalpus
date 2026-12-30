@@ -24,6 +24,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .budget.ledger import (
+    DEFAULT_DAILY_EMBEDDED_LLM_SCOPE,
+    DEFAULT_DOGFOOD_EMBEDDED_LLM_SCOPE,
+    OPENROUTER_DEEPSEEK_V41_1214_MODEL,
+)
 from .jev_chain_lock import JevChainLock, append_jev_chain_record
 from .jev_receipt_lock import compute_receipt_hash
 from .jev_response_cache import JevResponseCache, compute_cache_key, get_default_cache
@@ -31,6 +36,12 @@ from .jev_response_cache import JevResponseCache, compute_cache_key, get_default
 SCHEMA_VERSION = "cost_arbitrage.v1"
 VALID_SINCE_WINDOWS: tuple[str, ...] = ("24h", "7d", "all")
 SOURCE_KEYS: tuple[str, ...] = ("smartscripts", "jev_s1", "openrouter_s2", "blood_s0")
+OPENROUTER_S2_FLOOR_MODEL: str = f"{OPENROUTER_DEEPSEEK_V41_1214_MODEL}:floor"
+
+_EMBEDDED_LLM_SCOPES: frozenset[str] = frozenset({
+    DEFAULT_DAILY_EMBEDDED_LLM_SCOPE,
+    DEFAULT_DOGFOOD_EMBEDDED_LLM_SCOPE,
+})
 
 _WINDOW_DELTAS: dict[str, timedelta] = {
     "24h": timedelta(hours=24),
@@ -42,6 +53,7 @@ _TIMESTAMP_KEYS: tuple[str, ...] = (
     "timestamp_utc",
     "timestamp",
     "ts",
+    "committed_at",
     "completed_utc",
     "completed_at",
     "created_at",
@@ -471,19 +483,61 @@ def _classify_capability_ledger_row(record: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _extract_model_slug(record: Mapping[str, Any]) -> str:
+    """Return the normalized model slug from a telemetry record, if present."""
+    for key in ("model", "answered_model", "requested_model", "model_id"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for nested_key in ("detail", "details", "metadata", "meta"):
+        nested = record.get(nested_key)
+        if isinstance(nested, Mapping):
+            for key in ("model", "answered_model", "requested_model", "model_id"):
+                val = nested.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return ""
+
+
+def _is_s2_floor_model(model: str) -> bool:
+    """Return True when ``model`` targets the S2 ``:floor`` tier."""
+    cleaned = model.strip().lower()
+    if not cleaned:
+        return False
+    return cleaned == OPENROUTER_S2_FLOOR_MODEL.lower() or cleaned.endswith(":floor")
+
+
+def _empty_s2_floor() -> dict[str, Any]:
+    return {
+        "observed": False,
+        "model": OPENROUTER_S2_FLOOR_MODEL,
+        "events": 0,
+        "spend_usd": 0.0,
+        "cache_savings_usd": 0.0,
+        "cache_hits": 0,
+        "source": "none",
+    }
+
+
 def _is_openrouter_row(record: Mapping[str, Any], *, from_openrouter_file: bool) -> bool:
     if from_openrouter_file:
         return True
     provider = str(record.get("provider") or "").strip().lower()
-    model = str(record.get("model") or record.get("answered_model") or record.get("requested_model") or "").strip().lower()
+    model = _extract_model_slug(record).lower()
     source = str(record.get("source") or record.get("caller_scope") or "").strip().lower()
     endpoint = str(record.get("endpoint_url") or record.get("endpoint") or "").strip().lower()
     event = str(record.get("event") or "").strip().lower()
     if "openrouter" in provider or "openrouter" in endpoint or "openrouter" in source or "openrouter" in event:
         return True
+    has_cost_or_usage = any(
+        k in record
+        for k in (*_COST_KEYS, *_SAVINGS_KEYS, "cache_hit", "tokens_prompt", "input_tokens", "cached_tokens")
+    )
+    if _is_s2_floor_model(model) or model.startswith(OPENROUTER_DEEPSEEK_V41_1214_MODEL.lower()):
+        return has_cost_or_usage
     return bool(
         model.startswith(("deepseek/", "openai/", "anthropic/", "google/", "meta-llama/", "qwen/"))
-        and any(k in record for k in (*_COST_KEYS, *_SAVINGS_KEYS, "cache_hit", "tokens_prompt", "input_tokens"))
+        and has_cost_or_usage
     )
 
 
@@ -735,10 +789,12 @@ def collect_cost_arbitrage(
     buckets: dict[str, dict[str, Any]] = {key: _empty_bucket() for key in all_source_keys}
     scanned_sets: dict[str, set[str]] = {key: set() for key in all_source_keys}
     jev_chain = _empty_jev_chain()
+    s2_floor = _empty_s2_floor()
     s1_s2_cache_hits = 0
     cache_stats_hits = 0
     cache_stats_total = 0
     s2b_reservation_records: list[dict[str, Any]] = []
+    embedded_s2_sqlite_rows: list[tuple[Path, dict[str, Any]]] = []
 
     def _mark_scanned(source_key: str, path: Path) -> None:
         label = _rel_label(path, root)
@@ -840,12 +896,20 @@ def collect_cost_arbitrage(
         # 5. OpenRouter S2 dedicated logs / receipts
         openrouter_files = _discover_files(
             ops_dir,
-            direct_rels=(),
+            direct_rels=(
+                "openrouter_receipts.jsonl",
+                "embedded_llm_receipts.jsonl",
+            ),
             globs=(
                 "openrouter/*.jsonl",
                 "openrouter/*.json",
+                "openrouter*.jsonl",
+                "embedded_llm*.jsonl",
+                "embedded_llm*.json",
                 "telemetry/openrouter*.jsonl",
                 "telemetry/openrouter*.json",
+                "telemetry/embedded_llm*.jsonl",
+                "telemetry/embedded_llm*.json",
             ),
         )
         for path in openrouter_files:
@@ -855,8 +919,16 @@ def collect_cost_arbitrage(
                     continue
                 if _is_openrouter_row(rec, from_openrouter_file=True):
                     _record_event(buckets["openrouter_s2"], rec)
-                    if _is_cache_hit(rec):
+                    hit = _is_cache_hit(rec)
+                    if hit:
                         s1_s2_cache_hits += 1
+                    if _is_s2_floor_model(_extract_model_slug(rec)):
+                        s2_floor["events"] += 1
+                        s2_floor["spend_usd"] += _extract_first_amount(rec, _COST_KEYS)
+                        s2_floor["cache_savings_usd"] += _extract_first_amount(rec, _SAVINGS_KEYS)
+                        if hit:
+                            s2_floor["cache_hits"] += 1
+                        s2_floor["source"] = "jsonl"
 
         # 6. Check routing_ledger.jsonl strictly for actual OpenRouter S2 cost/cache rows
         routing_ledger = ops_dir / "routing_ledger.jsonl"
@@ -868,10 +940,18 @@ def collect_cost_arbitrage(
                 if not _in_window(rec, cutoff):
                     continue
                 _record_event(buckets["openrouter_s2"], rec)
-                if _is_cache_hit(rec):
+                hit = _is_cache_hit(rec)
+                if hit:
                     s1_s2_cache_hits += 1
+                if _is_s2_floor_model(_extract_model_slug(rec)):
+                    s2_floor["events"] += 1
+                    s2_floor["spend_usd"] += _extract_first_amount(rec, _COST_KEYS)
+                    s2_floor["cache_savings_usd"] += _extract_first_amount(rec, _SAVINGS_KEYS)
+                    if hit:
+                        s2_floor["cache_hits"] += 1
+                    s2_floor["source"] = "jsonl"
 
-        # 7. s2b_swarm JSONL & SQLite reservation ledgers
+        # 7. s2b_swarm JSONL & SQLite reservation ledgers (plus embedded S2 SQLite fallback)
         s2b_files = _discover_files(
             ops_dir,
             direct_rels=("s2b_swarm_reservations.jsonl",),
@@ -889,11 +969,45 @@ def collect_cost_arbitrage(
             if db_path.is_file():
                 sqlite_rows = _read_s2b_sqlite_reservations(db_path)
                 if sqlite_rows:
-                    _mark_scanned("s2b_swarm", db_path)
+                    has_s2b_rows = False
                     for rec in sqlite_rows:
+                        scope_key = str(rec.get("scope_key") or rec.get("scope") or "").strip().lower()
+                        if scope_key in _EMBEDDED_LLM_SCOPES:
+                            embedded_s2_sqlite_rows.append((db_path, rec))
+                            continue
+                        has_s2b_rows = True
                         if not _in_window(rec, cutoff):
                             continue
                         s2b_reservation_records.append(rec)
+                    if has_s2b_rows:
+                        _mark_scanned("s2b_swarm", db_path)
+
+        # Fallback: surface committed daily_embedded_llm SQLite rows only when no
+        # OpenRouter S2 JSONL/routing_ledger events were observed (prevents double-counting).
+        if buckets["openrouter_s2"]["events"] == 0 and embedded_s2_sqlite_rows:
+            for db_path, rec in embedded_s2_sqlite_rows:
+                state = str(rec.get("state") or rec.get("status") or "").strip().lower()
+                if state != "committed":
+                    continue
+                if not _in_window(rec, cutoff):
+                    continue
+                _mark_scanned("openrouter_s2", db_path)
+                _record_event(
+                    buckets["openrouter_s2"],
+                    rec,
+                    cost_keys=("actual_usd", "committed_usd", *_COST_KEYS),
+                )
+                hit = _is_cache_hit(rec)
+                if hit:
+                    s1_s2_cache_hits += 1
+                s2_floor["events"] += 1
+                s2_floor["spend_usd"] += _extract_first_amount(
+                    rec, ("actual_usd", "committed_usd", *_COST_KEYS)
+                )
+                s2_floor["cache_savings_usd"] += _extract_first_amount(rec, _SAVINGS_KEYS)
+                if hit:
+                    s2_floor["cache_hits"] += 1
+                s2_floor["source"] = "sqlite_fallback"
 
     s2b_reservations, committed_s2b_rows = _reconcile_reservation_records(
         s2b_reservation_records,
@@ -943,6 +1057,16 @@ def collect_cost_arbitrage(
         else 0.0
     )
 
+    s2_floor_final = {
+        "observed": int(s2_floor["events"]) > 0,
+        "model": OPENROUTER_S2_FLOOR_MODEL,
+        "events": int(s2_floor["events"]),
+        "spend_usd": round(float(s2_floor["spend_usd"]), 8),
+        "cache_savings_usd": round(float(s2_floor["cache_savings_usd"]), 8),
+        "cache_hits": int(s2_floor["cache_hits"]),
+        "source": str(s2_floor["source"]) if int(s2_floor["events"]) > 0 else "none",
+    }
+
     return {
         "schema_version": SCHEMA_VERSION,
         "since": since,
@@ -953,6 +1077,7 @@ def collect_cost_arbitrage(
         "jev_calls": jev_calls,
         "s0_blood_zero_cost_calls": s0_blood_zero_cost_calls,
         "jev_chain": jev_chain,
+        "s2_floor": s2_floor_final,
         "s2b_swarm_reservations": s2b_reservations,
         "totals": {
             "realized_spend_usd": realized_spend_usd,
@@ -1045,6 +1170,17 @@ def format_cost_summary(report: dict[str, Any]) -> str:
             f"spend=${src_spend:.6f} savings=${src_savings:.6f} files={len(files)}"
         )
 
+    s2_floor_info = report.get("s2_floor") or {}
+    if s2_floor_info.get("observed"):
+        lines.append(
+            f"S2 :floor ({s2_floor_info.get('model', OPENROUTER_S2_FLOOR_MODEL)}): "
+            f"events={int(s2_floor_info.get('events', 0))} "
+            f"spend=${float(s2_floor_info.get('spend_usd', 0.0)):.6f} "
+            f"cache_savings=${float(s2_floor_info.get('cache_savings_usd', 0.0)):.6f} "
+            f"cache_hits={int(s2_floor_info.get('cache_hits', 0))} "
+            f"source={s2_floor_info.get('source', 'unknown')}"
+        )
+
     s2b_res = report.get("s2b_swarm_reservations") or {}
     if int(s2b_res.get("total", 0)) > 0:
         lines.append(
@@ -1061,6 +1197,7 @@ def format_cost_summary(report: dict[str, Any]) -> str:
 
 
 __all__ = [
+    "OPENROUTER_S2_FLOOR_MODEL",
     "SCHEMA_VERSION",
     "SOURCE_KEYS",
     "VALID_SINCE_WINDOWS",

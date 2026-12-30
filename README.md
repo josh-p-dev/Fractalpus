@@ -11,11 +11,11 @@
       <p><strong>Single-chat AI coding feels fast for twenty minutes</strong> — then context decays, parallel edits collide, you burn frontier models on mechanical grunt work, and big projects stall at 60% done.</p>
       <p><strong>Fractalpus turns one chat into a parallel engineering team:</strong></p>
       <ul>
-        <li><strong>Real parallel teams</strong> — isolated git worktrees with strict disjoint file ownership (<code>one writer per file</code>).</li>
-        <li><strong>Smart model gearing</strong> — frontier models plan and review; faster, cheaper models execute disjoint slices.</li>
-        <li><strong>Lossless shift handoffs</strong> — fresh sessions pick up cleanly before context rots on long-horizon builds.</li>
-        <li><strong>Real PRs &amp; honest verification</strong> — feature branches, green CI, and end-to-end checks instead of stubs or fake green mocks.</li>
-        <li><strong>Ghost Hands</strong> — parallel browser and desktop automation that automatically pauses for logins, MFA, CAPTCHAs, and payments.</li>
+        <li><strong>Real parallel teams</strong> — <code>#unlimited</code> disjoint git worktrees with strict <code>one writer per file</code> ownership across a 4-tier <code>L0 → L1 → L2 → Mode A L3 → /swarm</code> org (plus 1-hop sniper fast lane).</li>
+        <li><strong>4-System Architecture</strong> — Pure-Blood S0 (<code>&lt;5ms</code>, <code>$0</code>), optional hosted <code>jev-1.16.0</code> System-1, optional DeepSeek V4.1-1214 <code>:floor</code> System-2, and multi-tier Antigravity/Codex swarms.</li>
+        <li><strong>SmartScripts v2 &amp; Emergent Adaptive Skills</strong> — SHA-256-sealed composable workflows and human-facing skills that inspect your live repo before generating tailored <code>ask_question</code> interviews.</li>
+        <li><strong>Ghost Hands (Default-ON)</strong> — Hybrid Read / Hardware Write desktop &amp; browser automation in isolated virtual desktops that auto-pauses for logins, MFA, CAPTCHAs, and payments.</li>
+        <li><strong>Lossless shift handoffs &amp; continuous micro-releases</strong> — fresh sessions pick up cleanly before context rots, with clean <code>fractalpus upgrade</code>.</li>
       </ul>
       <p>Type <strong><code>/fractalpus</code></strong> in any Antigravity chat to spin up a dedicated project lead (<code>[L0]</code>), or paste a setup prompt below.</p>
       <p>
@@ -34,6 +34,7 @@
   <a href="#how-it-works"><strong>How It Works</strong></a> &middot;
   <a href="#slash-commands"><strong>Slash Commands</strong></a> &middot;
   <a href="#ghost-hands"><strong>Ghost Hands</strong></a> &middot;
+  <a href="#share-downstream-feedback"><strong>Share Downstream Feedback</strong></a> &middot;
   <a href="#for-agents--docs"><strong>For Agents &amp; Docs</strong></a>
 </p>
 
@@ -104,7 +105,7 @@ fractalpus catalog                  # browse 50+ executable SmartScripts across 
 | `high` | `high` | `#unlimited` disjoint | On | Off | Off | On |
 | `ultra-aggro` | `overdrive` | `#unlimited` disjoint | On | On | On | On |
 
-> **Upgrade anytime:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel).
+> **Upgrade anytime:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel). Continuous micro-releases ship cleanly to every downstream repo.
 
 ---
 
@@ -114,25 +115,32 @@ fractalpus catalog                  # browse 50+ executable SmartScripts across 
 L0 Project Lead (strategy & ground-truth)
  └── L1 Workstream Leads (domain coordination & ops)
       └── L2 Feature Leads (scoped feature branches)
-           └── L3 Execution Leads (branch/shift execution)
-                └── Parallel Workers (disjoint file ownership)
+           └── Mode A L3 Execution Leads (branch/shift execution)
+                └── Native /swarm Workers (disjoint file ownership)
 ```
 
-1. **Disjoint Worktrees:** Each parallel worker owns a non-overlapping file set (`one writer per file`) in its own isolated git worktree, with `#unlimited` parallelism bounded only by file ownership and host resources.
-2. **Fast Path for Focused Fixes:** Focused fixes and isolated disjoint changes route directly via `fractalpus bus launch-sniper` without multi-tier overhead.
-3. **Smart Model Gearing & Optional Accelerators:** Frontier models plan and review while faster models execute. Optional OpenRouter `:floor`, hosted `jev-1.16.0` API, and Codex peer review are strictly opt-in and never block offline users.
-4. **Lossless Shift Handoffs:** Fresh sessions pick up cleanly from structured handoffs before context decays on long-horizon builds.
+1. **Disjoint `#unlimited` Worktrees & Adaptive Topology:** Complex multi-subsystem epics run the strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> /swarm` org with `one writer per file` in isolated git worktrees. Focused fixes and isolated disjoint codemods take the **1-hop sniper fast lane** (`fractalpus bus launch-sniper`) with zero multi-tier overhead.
+2. **4-System Architecture:**
+   - **System-0 (Pure-Blood `fractalpus-native`, `<5ms`, `$0`):** Deterministic policy, disjoint-glob locks, routing, and SHA-256-sealed **SmartScripts v2** workflows.
+   - **System-1 (Optional Hosted `jev-1.16.0`):** Fast calibrated visual grounding, triage, and semantic classification.
+   - **System-2 (Optional DeepSeek V4.1-1214 `:floor`):** Low-cost structured planning and synthesis.
+   - **Multi-Tier Antigravity & Codex Swarms:** Frontier models plan, review, and verify while faster models execute disjoint slices in parallel.
+3. **Emergent Adaptive Human-Facing Skills:** Interactive skills (`/fractalpus`, `/init-org`, `/podcast`, `/fractalpus-feedback`, `/exorcise`) inspect your real repository context first, then generate tailored multi-round `ask_question` prompts instead of rigid boilerplate forms.
+4. **Lossless Shift Handoffs & Continuous Micro-Releases:** Fresh sessions pick up cleanly from structured handoffs before context decays, and `fractalpus upgrade` keeps downstream repos current with zero friction.
 5. **Safety & Honesty Rails:** Every change lands through feature branches, PRs, and green CI with zero committed secrets and real end-to-end verification.
 
 ---
 
 ## Slash Commands
 
-Every `/` command includes interactive first-run setup saved durably via `fractalpus skill-config`. Featured highlight: **`/podcast`** turns your repo, git history, or swarm into a multi-host podcast or voice memo via modular SmartScripts and pluggable Local/Cloud TTS (Kokoro, OS native, Gemini, OpenAI, ElevenLabs).
+Every `/` command adapts to your live project context and saves durable preferences via `fractalpus skill-config`. Featured highlights: **`/podcast`** turns your repo, git history, or swarm into a multi-host podcast or voice memo via modular SmartScripts and pluggable Local/Cloud TTS (Kokoro, OS native, Gemini, OpenAI, ElevenLabs), and **`/fractalpus-feedback` + `/submit-feedback`** make sharing downstream feedback effortless and privacy-safe.
 
 | Command | What It Does |
 | :--- | :--- |
 | `/fractalpus` | Start a dedicated pinned `[L0]` project lead from any normal chat (handles setup, intent recovery, alignment, and parallel fan-out) |
+| `/fractalpus-feedback` | Run an emergent adaptive feedback interview, collect optional OS/system specs, and write a redacted local draft + Redaction Audit preview under `.ops/feedback/` (zero external sends) |
+| `/submit-feedback` | Review a local `.ops/feedback/` draft and, only after you type the exact verbatim consent phrase, post it publicly to `josh-p-dev/Fractalpus` GitHub Discussions (with automatic Issue fallback) |
+| `/ghost-hands` | Control desktop apps or parallel browsers with Hybrid Read / Hardware Write Ghost Hands (auto-pauses for logins, MFA, CAPTCHAs, payments, or destructive actions) |
 | `/podcast` | Turn your repo, git history, swarm run, or topic into a multi-host podcast or voice memo via modular SmartScripts + Local/Cloud TTS |
 | `/init-org` | Set up Fractalpus in a repository with an autonomy profile and feature toggles |
 | `/status` | One-tap plain-English health, active work, open PRs, blockers, and disk/worktree summary |
@@ -140,22 +148,51 @@ Every `/` command includes interactive first-run setup saved durably via `fracta
 | `/setup-keys` | Configure optional OpenRouter and Jev API keys securely without echoing secrets |
 | `/recover-intent` | Recover original project goals from repo history and map real gaps against live code |
 | `/exorcise` | Audit a repository to separate real safety invariants from outdated cruft and dead rules |
-| `/cul` | Control desktop apps or parallel browsers with Ghost Hands (auto-pauses for logins, MFA, CAPTCHAs, payments) |
-| `/smartscripts` | Create, inspect, and run fast reusable deterministic + AI workflows |
+| `/smartscripts` | Create, inspect, and run SHA-256-sealed reusable deterministic + AI SmartScripts v2 workflows |
 
 ---
 
 ## Ghost Hands
 
-Ghost Hands lets agents operate real desktop apps and parallel browser tabs in isolated virtual desktops without stealing your focus, while automatically pausing for human confirmation on logins, MFA, CAPTCHAs, payments, or destructive actions. Real captures stay strictly local outside git.
+Ghost Hands is **Default-ON** (`balanced`, `high`, `ultra-aggro`) and follows **Canon Law 1 — Hybrid Read / Hardware Write**:
+
+- **Hybrid Read (Read-Only Perception):** Reads OS accessibility trees (UIA/AX), live pixels (WGC/DXGI), and optional hosted `jev-1.16.0` Vision to understand any desktop app or browser UI.
+- **Hardware Write (100% Genuine OS Input):** Executes 100% genuine OS hardware-level mouse movement, clicks, drags, scrolls, and keyboard input inside isolated virtual desktops and private Chrome profiles — zero shortcut hollowing (`bpy`/`WM_SETTEXT`/CDP JS injection bypasses are hard-banned).
+- **Tier B Human Confirmation Pauses:** Automatically pauses for explicit human confirmation on logins, MFA, CAPTCHAs, payments, external posts/messages, or destructive actions. Real captures stay strictly local outside git.
 
 | Surface | Cost Model | Current Status |
 | :--- | :--- | :---: |
 | **Local safety rails, kill switch & prompt-injection fencing** | `$0` local pure Python | `UNIT_VERIFIED` |
-| **Local desktop & browser automation (UIA / DXGI / DOM / SmartScripts)** | `$0` local (host-dependent) | `UNIT_VERIFIED` |
+| **Local desktop & browser automation (UIA / AX / WGC / DXGI / SmartScripts)** | `$0` local (host-dependent) | `UNIT_VERIFIED` |
 | **Optional hosted `jev-1.16.0` visual grounding (`https://api.typesafe.ai`)** | Paid hosted HTTPS API (optional via `JEV_API_KEY`) | `LIVE_VERIFIED` |
 
 Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURITY-SHIELD.md`](docs/OSS-SECURITY-SHIELD.md).
+
+---
+
+## Share Downstream Feedback
+
+**Help Make Fractalpus Better for Everyone!**
+
+We genuinely love hearing how Fractalpus behaves in your real-world repositories — what flew, what snagged, what felt magical, and what we should fix next. Because real projects contain private code, internal names, and secrets, we built **`/fractalpus-feedback`** and **`/submit-feedback`** so sharing actionable feedback is effortless, strictly private by default, and 100% under your control:
+
+1. **Run `/fractalpus-feedback`** — Starts an emergent adaptive interview tailored to your project. You choose the depth, gearing, focus areas, redaction strictness, and whether to include effortless Fractalpus version + OS/system specs. Everything is written locally to `.ops/feedback/` alongside a clear **Redaction Audit** preview (zero external sends!).
+2. **Review & optionally edit the local draft** — Open the redacted markdown draft in `.ops/feedback/`, verify that zero private IP, PII, tokens, or repo secrets remain, and tweak anything you want.
+3. **Run `/submit-feedback`** — When you are completely happy with the draft, run `/submit-feedback` and type the exact verbatim consent phrase:
+   `I consent to public submission of this feedback.`
+   Fractalpus posts your approved draft publicly to `josh-p-dev/Fractalpus` GitHub Discussions (with an automatic labeled GitHub Issue fallback if Discussions are disabled).
+
+**Copy-Paste Downstream L0 Prompt (paste directly into your Fractalpus `[L0]` project chat):**
+
+```text
+Run `/fractalpus-feedback` in this repository to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
+
+1. Fan out an emergent adaptive feedback interview with me — let me choose depth, gearing, focus areas (wins, friction, bugs, feature ideas), and redaction strictness.
+2. Ask for my explicit consent before collecting Fractalpus version, OS, and high-level system specs (CPU/RAM/Python/install mode).
+3. Automatically redact all proprietary IP, private repo names, file paths, usernames, PII, and secrets, and write the draft + Redaction Audit preview locally under `.ops/feedback/` with ZERO external network sends.
+4. Pause and show me the local draft so I can review or edit it myself.
+5. Only when I am ready, hand off to `/submit-feedback` and wait for me to type the exact verbatim consent phrase (`I consent to public submission of this feedback.`) before posting to `josh-p-dev/Fractalpus` GitHub Discussions (or labeled Issue fallback).
+```
 
 ---
 
@@ -181,12 +218,12 @@ Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURIT
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v5.20.1` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `277` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `29` (`10` human `/` commands) | `skills/*/SKILL.md` |
+| **Top-Level CLI Commands** | `278` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Bundled Skills** | `31` (`12` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `73` | `scripts/*.py` |
-| **Core Python Modules** | `1793` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `47` | `fractalpus-native/*/package.blood` |
+| **Core Python Modules** | `1799` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `52` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `150/175` · L1–L3 `150/175` | `fractalpus.config.json` (`shift_budgets`) |
@@ -194,20 +231,22 @@ Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURIT
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 29 skills · 47 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 31 skills · 52 Blood crates)</summary>
 
-- **Native Blood Crates (47):** `architect` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `budget_ledger_s0` · `bus` · `bus_comms` · `bus_dispatch` · `bus_router_s0` · `bus_status_fast` · `cli`
-  `cli_doctor_fast` · `cutover_oracle_s0` · `dirty_tile_s0` · `disjoint_glob_s0` · `hook_policy_s0` · `hooks` · `humanizer` · `input_lease_arbiter` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `memory_cone_s0`
-  `multi_repo_hub_s0` · `octopus_brain` · `oracle_rsi` · `podcast` · `proc_hygiene_s0` · `quality_gates` · `release_verify_s0` · `seat_fabric_s0` · `skill_route_s0` · `smartscript_dag_s0` · `smartscript_match_s0`
-  `smartscript_runner` · `smartscript_seal_s0` · `smartscripts` · `stigmergy_s0` · `sys_ffi` · `train_queue_s0` · `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0`
+- **Native Blood Crates (52):** `architect` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `budget_ledger_s0` · `bus` · `bus_comms` · `bus_dispatch` · `bus_router_s0` · `bus_status_fast` · `cli`
+  `cli_doctor_fast` · `conflict_cone_s0` · `contract_verify_s0` · `cutover_oracle_s0` · `dirty_tile_s0` · `disjoint_glob_s0` · `doctrine_gate_s0` · `hook_policy_s0` · `hooks` · `humanizer` · `input_lease_arbiter`
+  `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `memory_cone_s0` · `multi_repo_hub_s0` · `octopus_brain` · `oracle_rsi` · `podcast` · `proc_hygiene_s0` · `quality_gates` · `release_verify_s0` · `seat_fabric_s0`
+  `skill_route_s0` · `smartscript_dag_s0` · `smartscript_match_s0` · `smartscript_runner` · `smartscript_seal_s0` · `smartscripts` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `sys_ffi` · `train_queue_s0`
+  `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (29):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/exorcise` · `/fractalpus` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2`
-  `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts` · `/status` · `/upgrade`
+- **Skills (31):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/exorcise` · `/fractalpus` · `/fractalpus-feedback` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/humanizer` · `/init-org`
+  `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/smartscripts`
+  `/status` · `/submit-feedback` · `/upgrade`
 
 </details>
 
-Full CLI inventory (277 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (278 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 </details>

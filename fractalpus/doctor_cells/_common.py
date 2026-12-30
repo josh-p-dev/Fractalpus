@@ -87,6 +87,7 @@ CHECK_IDS: tuple[str, ...] = (
     "config.banned_models",
     "config.local_gitignored",
     "env.path_shim_shadow",
+    "env.powershell_profile",
     "ops.state_files",
     "smartscripts.integrity",
     "prereq.toolchains",

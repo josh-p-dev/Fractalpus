@@ -39,6 +39,7 @@ from fractalpus.plugin_recovery import (
     quarantine_and_restore,
     staging_path,
 )
+from fractalpus.subprocess_utils import build_powershell_command
 
 _NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 _SCHEMA_VERSION = "1.0"
@@ -1596,7 +1597,7 @@ def _default_list_mcp_processes() -> list[dict[str, Any]]:
         )
         try:
             proc = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                build_powershell_command(ps_script, executable="powershell"),
                 capture_output=True,
                 text=True,
                 timeout=10.0,

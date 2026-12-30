@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from fractalpus.subprocess_utils import build_powershell_command
+
 
 @dataclass(frozen=True)
 class NotificationReceipt:
@@ -159,15 +161,11 @@ def notify_tier_b_pause(
                 error = "missing PowerShell binary for Windows toast"
             else:
                 script = _build_windows_toast_script(title, message, audio_cue=audio_cue)
-                command = [
-                    ps_bin,
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
+                command = build_powershell_command(
                     script,
-                ]
+                    executable=ps_bin,
+                    extra_args=("-WindowStyle", "Hidden"),
+                )
                 popen_kwargs["creationflags"] = getattr(
                     subprocess, "CREATE_NO_WINDOW", 0
                 )

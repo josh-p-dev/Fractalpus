@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import build_powershell_command
+
 _DEFAULT_STALE_AFTER_SECONDS = 120.0
 _SUBPROCESS_TIMEOUT_SECONDS = 10.0
 
@@ -294,12 +296,10 @@ def _detect_live_git_pids_windows() -> list[int]:
     # Fallback: PowerShell Get-Process.
     try:
         proc = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
+            build_powershell_command(
                 "@(Get-Process -Name git -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id) -join ','",
-            ],
+                executable="powershell",
+            ),
             capture_output=True,
             text=True,
             timeout=_SUBPROCESS_TIMEOUT_SECONDS,

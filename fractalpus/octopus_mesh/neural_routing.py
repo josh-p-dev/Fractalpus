@@ -60,7 +60,7 @@ from fractalpus.topology_router import (
 
 # Resolve canonical hosted-Jev model slug without duplicating literals.
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _JEV_MODEL_SLUG
+    from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0 as _JEV_MODEL_SLUG
 except Exception:
     _JEV_MODEL_SLUG = HOSTED_JEV_MODEL_ID
 

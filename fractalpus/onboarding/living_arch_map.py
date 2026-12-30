@@ -10,6 +10,7 @@ renders/validates ``.ops/LIVING_ARCHITECTURE.md`` with a valid Mermaid diagram.
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -257,6 +258,224 @@ def _resolve_py_target(name: str, py_index: dict[str, str]) -> str | None:
     return None
 
 
+_PY_TOP_LEVEL_DEF_RE = re.compile(
+    r"^(?:async[ \t]+def|def)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.MULTILINE,
+)
+_PY_TOP_LEVEL_CLASS_RE = re.compile(
+    r"^class[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.MULTILINE,
+)
+_PY_MAIN_GUARD_RE = re.compile(
+    r"""^if[ \t]+(?:__name__[ \t]*==[ \t]*['"]__main__['"]|['"]__main__['"][ \t]*==[ \t]*__name__)[ \t]*:""",
+    re.MULTILINE,
+)
+_PY_IMPORT_RE = re.compile(
+    r"^[ \t]*import[ \t]+([^\n#;]+)",
+    re.MULTILINE,
+)
+_PY_FROM_IMPORT_RE = re.compile(
+    r"^[ \t]*from[ \t]+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n#;]+))",
+    re.MULTILINE,
+)
+
+
+_PY_SCAN_MEM_CACHE: dict[tuple[str, int, int], tuple[tuple[str, ...], bool, tuple[tuple[str, str], ...]]] = {}
+
+
+def _extract_py_names(raw: str) -> list[str]:
+    names: list[str] = []
+    for part in raw.split(","):
+        cleaned = part.split("#", 1)[0].strip()
+        if not cleaned or cleaned == "\\":
+            continue
+        tok = cleaned.split()[0].strip()
+        if tok:
+            names.append(tok)
+    return names
+
+
+def _parse_py_file_fast(
+    full_path: Path,
+    *,
+    is_test: bool = False,
+) -> tuple[tuple[str, ...], bool, tuple[tuple[str, str], ...]]:
+    """Fast single-pass line scanner for Python symbols, entrypoints, and imports.
+
+    Returns ``(symbols, is_entrypoint, raw_imports)`` where ``raw_imports`` is a
+    tuple of ``("import", rhs)`` or ``("from", "<mod_spec>|<names_csv>")`` pairs,
+    cached by ``(path, mtime_ns, size)``.
+    """
+    try:
+        st = full_path.stat()
+        cache_key = (str(full_path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None:
+        cached = _PY_SCAN_MEM_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    source_text = _safe_read_text(full_path)
+    if source_text is None:
+        return (), False, ()
+
+    symbols: set[str] = set()
+    is_entrypoint = False
+    raw_imports: list[tuple[str, str]] = []
+
+    lines = source_text.splitlines()
+    n_lines = len(lines)
+    i = 0
+    while i < n_lines:
+        line = lines[i]
+        i += 1
+        if not line:
+            continue
+        first = line[0]
+        if first != " " and first != "\t":
+            # Top-level construct (column 0)
+            if first == "d" and line.startswith("def "):
+                rest = line[4:].lstrip()
+                name = rest.split("(", 1)[0].split(":", 1)[0].strip()
+                if name and name.isidentifier():
+                    symbols.add(name)
+                    if name == "main":
+                        is_entrypoint = True
+                continue
+            if first == "a" and line.startswith("async def "):
+                rest = line[10:].lstrip()
+                name = rest.split("(", 1)[0].split(":", 1)[0].strip()
+                if name and name.isidentifier():
+                    symbols.add(name)
+                    if name == "main":
+                        is_entrypoint = True
+                continue
+            if first == "c" and line.startswith("class "):
+                rest = line[6:].lstrip()
+                name = rest.split("(", 1)[0].split(":", 1)[0].strip()
+                if name and name.isidentifier():
+                    symbols.add(name)
+                continue
+            if first == "i" and not is_entrypoint and "__main__" in line and _PY_MAIN_GUARD_RE.match(line):
+                is_entrypoint = True
+                continue
+        elif is_test:
+            # Skip indented test-body walks when building module architecture edges
+            continue
+
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped[0] == "#":
+            continue
+        if stripped.startswith("import "):
+            rhs = stripped[7:].split("#", 1)[0].split(";", 1)[0].strip()
+            if rhs:
+                raw_imports.append(("import", rhs))
+        elif stripped.startswith("from "):
+            rest = stripped[5:].strip()
+            idx = rest.find(" import ")
+            if idx <= 0:
+                continue
+            mod_spec = rest[:idx].strip()
+            rhs = rest[idx + 8 :].split("#", 1)[0].strip()
+            if rhs.startswith("("):
+                buf = [rhs[1:]]
+                while ")" not in buf[-1] and i < n_lines:
+                    buf.append(lines[i].split("#", 1)[0])
+                    i += 1
+                joined = " ".join(buf)
+                rhs = joined.split(")", 1)[0]
+            else:
+                rhs = rhs.split(";", 1)[0]
+            if mod_spec and rhs:
+                raw_imports.append(("from", f"{mod_spec}|{rhs}"))
+
+    result = (tuple(sorted(symbols)), is_entrypoint, tuple(raw_imports))
+    if cache_key is not None:
+        _PY_SCAN_MEM_CACHE[cache_key] = result
+    return result
+
+
+def _scan_single_python_file(
+    root: Path,
+    rel: str,
+    py_index: dict[str, str],
+) -> tuple[ModuleInfo, list[tuple[str, str, str]], str | None]:
+    pkg = _py_package_name(rel)
+    base_name = posixpath.basename(rel)
+    is_test = (
+        base_name.startswith("test_")
+        or base_name.endswith("_test.py")
+        or _is_under_dir(rel, "tests")
+    )
+    symbols, is_entrypoint, raw_imports = _parse_py_file_fast(root / rel, is_test=is_test)
+    file_edges: list[tuple[str, str, str]] = []
+
+    for kind, payload in raw_imports:
+        if kind == "import":
+            for alias_name in _extract_py_names(payload):
+                target = _resolve_py_target(alias_name, py_index)
+                if target and target != rel:
+                    file_edges.append((rel, target, "import"))
+        else:
+            mod_spec, raw_names = payload.split("|", 1)
+            names = _extract_py_names(raw_names)
+            stripped = mod_spec.lstrip(".")
+            level = len(mod_spec) - len(stripped)
+            module = stripped or None
+            if level > 0:
+                parent = _dir_of(rel)
+                base_parts: list[str] = [] if parent == "." else parent.split("/")
+                up = level - 1
+                if up > 0:
+                    if up <= len(base_parts):
+                        base_parts = base_parts[: len(base_parts) - up]
+                    else:
+                        base_parts = []
+                if module:
+                    base_parts.extend(module.split("."))
+                base_name_mod = ".".join(base_parts)
+                matched = False
+                for alias_name in names:
+                    if alias_name == "*":
+                        continue
+                    cand = f"{base_name_mod}.{alias_name}" if base_name_mod else alias_name
+                    target = py_index.get(cand)
+                    if target and target != rel:
+                        file_edges.append((rel, target, "from_import"))
+                        matched = True
+                if not matched and base_name_mod:
+                    target = _resolve_py_target(base_name_mod, py_index)
+                    if target and target != rel:
+                        file_edges.append((rel, target, "from_import"))
+            elif module:
+                matched = False
+                for alias_name in names:
+                    if alias_name == "*":
+                        continue
+                    cand = f"{module}.{alias_name}"
+                    target = py_index.get(cand)
+                    if target and target != rel:
+                        file_edges.append((rel, target, "from_import"))
+                        matched = True
+                if not matched:
+                    target = _resolve_py_target(module, py_index)
+                    if target and target != rel:
+                        file_edges.append((rel, target, "from_import"))
+
+    init_pkg = pkg if rel.endswith("/__init__.py") else None
+    mod_info = ModuleInfo(
+        path=rel,
+        language="python",
+        package=pkg,
+        symbols=symbols,
+        is_entrypoint=is_entrypoint,
+        is_test=is_test,
+    )
+    return mod_info, file_edges, init_pkg
+
+
 def _analyze_python_files(
     root: Path,
     py_files: list[str],
@@ -277,59 +496,19 @@ def _analyze_python_files(
         if rel.endswith("/__init__.py"):
             packages.add(_py_package_name(rel))
 
-    for rel in py_files:
-        pkg = _py_package_name(rel)
-        base_name = posixpath.basename(rel)
-        is_test = (
-            base_name.startswith("test_")
-            or base_name.endswith("_test.py")
-            or _is_under_dir(rel, "tests")
-        )
-        source_text = _safe_read_text(root / rel)
-        symbols: list[str] = []
-        is_entrypoint = False
+    if len(py_files) >= 32:
+        workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda r: _scan_single_python_file(root, r, py_index), py_files))
+    else:
+        results = [_scan_single_python_file(root, r, py_index) for r in py_files]
 
-        tree: ast.Module | None = None
-        if source_text is not None:
-            try:
-                tree = ast.parse(source_text, filename=rel)
-            except (SyntaxError, ValueError):
-                tree = None
-
-        if tree is not None:
-            for node in tree.body:
-                if isinstance(node, ast.ClassDef):
-                    symbols.append(node.name)
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    symbols.append(node.name)
-                    if node.name == "main":
-                        is_entrypoint = True
-                elif isinstance(node, ast.If) and _is_main_guard(node):
-                    is_entrypoint = True
-
-            # Also detect nested imports inside functions/blocks for dependency edges
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        target = _resolve_py_target(alias.name, py_index)
-                        if target and target != rel:
-                            edges.add((rel, target, "import"))
-                elif isinstance(node, ast.ImportFrom):
-                    _collect_py_import_from(rel, node, py_index, edges)
-
-        if rel.endswith("/__init__.py"):
-            packages.add(pkg)
-
-        modules.append(
-            ModuleInfo(
-                path=rel,
-                language="python",
-                package=pkg,
-                symbols=tuple(sorted(set(symbols))),
-                is_entrypoint=is_entrypoint,
-                is_test=is_test,
-            )
-        )
+    for mod_info, file_edges, init_pkg in results:
+        if init_pkg is not None:
+            packages.add(init_pkg)
+        modules.append(mod_info)
+        if file_edges:
+            edges.update(file_edges)
 
 
 def _collect_py_import_from(

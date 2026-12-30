@@ -18,6 +18,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -746,46 +747,101 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
         **{f"script:{sc}": set() for sc in discovered_scripts_list},
     }
 
-    # 1. Scan active runtime entrypoints (capturing subpackages, facades, and dynamically loaded scripts)
-    runtime_files = _discover_runtime_entrypoint_files(root)
+    # 1. Discover runtime, CLI, core plumbing, and test files in parallel
+    max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        fut_runtime = pool.submit(_discover_runtime_entrypoint_files, root)
+        fut_cli = pool.submit(_discover_cli_entrypoint_files, root)
+        fut_plumbing = pool.submit(_discover_core_plumbing_subpackages, root)
+        fut_tests = pool.submit(_collect_group_files, root, ("tests",))
+
+        subpkg_files: dict[str, list[Path]] = {
+            subpkg: _iter_py_files(root / "fractalpus" / subpkg)
+            for subpkg in discovered_list
+        }
+        mod_files: dict[str, Path] = {
+            mod: root / "fractalpus" / f"{mod}.py"
+            for mod in discovered_mods_list
+        }
+        script_files: dict[str, Path] = {
+            sc: root / "scripts" / f"{sc}.py"
+            for sc in discovered_scripts_list
+        }
+
+        runtime_files = fut_runtime.result()
+        cli_files = fut_cli.result()
+        core_plumbing = fut_plumbing.result()
+        test_files = fut_tests.result()
+
+        # Deduplicate all non-test files to scan once in parallel
+        unique_scan_files: list[Path] = []
+        seen_scan: set[Path] = set()
+        for f in runtime_files:
+            if f not in seen_scan:
+                seen_scan.add(f)
+                unique_scan_files.append(f)
+        for files in subpkg_files.values():
+            for f in files:
+                if f not in seen_scan:
+                    seen_scan.add(f)
+                    unique_scan_files.append(f)
+        for f in mod_files.values():
+            if f not in seen_scan:
+                seen_scan.add(f)
+                unique_scan_files.append(f)
+        for f in script_files.values():
+            if f not in seen_scan:
+                seen_scan.add(f)
+                unique_scan_files.append(f)
+        for f in cli_files:
+            if f not in seen_scan:
+                seen_scan.add(f)
+                unique_scan_files.append(f)
+
+        def _scan_one(py_file: Path) -> tuple[Path, set[str]]:
+            return (
+                py_file,
+                _extract_imported_nodes(
+                    py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
+                ),
+            )
+
+        def _scan_test(py_file: Path) -> tuple[str, set[str]]:
+            return (_rel_posix(py_file, root), _extract_test_subpackages_fast(py_file, discovered))
+
+        scan_results = dict(pool.map(_scan_one, unique_scan_files))
+        test_results = list(pool.map(_scan_test, test_files))
+
+    # 2. Populate runtime callers and unified transitive import graph
     direct_runtime_nodes: set[str] = set()
     for py_file in runtime_files:
         owner = _owner_node_of_file(py_file, root, discovered, discovered_mods, discovered_scripts)
         rel = _rel_posix(py_file, root)
-        for target in _extract_imported_nodes(
-            py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
-        ):
+        for target in scan_results.get(py_file, ()):
             if target == owner:
                 continue
             direct_runtime_nodes.add(target)
             if target.startswith("pkg:"):
                 runtime_callers[target[4:]].add(rel)
 
-    # 2. Build unified transitive import graph across subpackages, facades, and scripts/*.py
     for subpkg in discovered_list:
         src = f"pkg:{subpkg}"
-        for py_file in _iter_py_files(root / "fractalpus" / subpkg):
-            for target in _extract_imported_nodes(
-                py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
-            ):
+        for py_file in subpkg_files[subpkg]:
+            for target in scan_results.get(py_file, ()):
                 if target != src:
                     graph_edges[src].add(target)
 
     for mod in discovered_mods_list:
         src = f"mod:{mod}"
-        py_file = root / "fractalpus" / f"{mod}.py"
-        for target in _extract_imported_nodes(
-            py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
-        ):
+        py_file = mod_files[mod]
+        for target in scan_results.get(py_file, ()):
             if target != src:
                 graph_edges[src].add(target)
 
     for script_stem in discovered_scripts_list:
         src = f"script:{script_stem}"
-        py_file = root / "scripts" / f"{script_stem}.py"
-        for target in _extract_imported_nodes(
-            py_file, root, discovered, discovered_mods, discovered_scripts, _fp=fp
-        ):
+        py_file = script_files[script_stem]
+        for target in scan_results.get(py_file, ()):
             if target != src:
                 graph_edges[src].add(target)
 
@@ -808,14 +864,11 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     }
 
     # 4. Scan CLI entrypoints and propagate through top-level fractalpus/*.py facades and scripts/*.py
-    cli_files = _discover_cli_entrypoint_files(root)
     direct_cli_nodes: set[str] = set()
     for py_file in cli_files:
         owner = _owner_node_of_file(py_file, root, discovered, discovered_mods, discovered_scripts)
         rel = _rel_posix(py_file, root)
-        for target in _extract_imported_nodes(
-            py_file, root, discovered, discovered_mods, discovered_scripts
-        ):
+        for target in scan_results.get(py_file, ()):
             if target == owner:
                 continue
             direct_cli_nodes.add(target)
@@ -837,11 +890,9 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
                 if not cli_callers[subpkg]:
                     cli_callers[subpkg].add(_node_transitive_label(curr))
 
-    # 5. Scan tests (fast regex scan avoids full ast.parse on hundreds of test files)
-    test_files = _collect_group_files(root, ("tests",))
-    for py_file in test_files:
-        rel = _rel_posix(py_file, root)
-        for target in _extract_test_subpackages_fast(py_file, discovered):
+    # 5. Populate test callers
+    for rel, targets in test_results:
+        for target in targets:
             test_callers[target].add(rel)
 
     # 6. Classify every discovered subpackage
@@ -851,7 +902,6 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     cli_only_shelfware: list[str] = []
     unit_only_unwired: list[str] = []
 
-    core_plumbing = _discover_core_plumbing_subpackages(root)
     for subpkg in discovered_list:
         is_core = subpkg in core_plumbing
         r_callers = sorted(runtime_callers[subpkg])

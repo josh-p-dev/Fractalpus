@@ -640,11 +640,20 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
             lines.append(f"Live probes: ok={lp_ok}")
         if "wiring_coverage" in payload:
             wc = payload["wiring_coverage"]
+            wc_ok = bool(wc.get("ok")) if isinstance(wc, dict) else False
+            wc_status = str(wc.get("status") or "") if isinstance(wc, dict) else ""
+            wc_error = str(wc.get("error") or "") if isinstance(wc, dict) else ""
             wc_sync = wc.get("sync") if isinstance(wc, dict) and isinstance(wc.get("sync"), dict) else {}
             open_gaps = wc_sync.get("open_count")
             if open_gaps is None:
                 open_gaps = len(wc_sync.get("open_gap_ids") or [])
-            lines.append(f"Wiring coverage: ok={bool(wc.get('ok')) if isinstance(wc, dict) else False} open_gaps={open_gaps}")
+            wc_line = f"Wiring coverage: ok={wc_ok} open_gaps={open_gaps}"
+            if not wc_ok or wc_status == "TIMED_OUT":
+                if wc_status:
+                    wc_line += f" status={wc_status}"
+                if wc_error:
+                    wc_line += f" error={wc_error}"
+            lines.append(wc_line)
         if "octopus_ledger_mcp" in payload:
             mcp = payload["octopus_ledger_mcp"]
             tool_count = len(mcp.get("tool_names") or []) if isinstance(mcp, dict) else 0

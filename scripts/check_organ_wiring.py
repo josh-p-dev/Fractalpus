@@ -178,6 +178,7 @@ def _build_import_mention_index(
                         _add_exact_module(by_target, resolved, mod_id)
     return by_target, ambiguous_importers
 _EXEMPT_TAG_RE = re.compile(r"#\s*wiring-exempt\s*:(.*)$", re.IGNORECASE)
+_CLI_ONLY_TAG_RE = re.compile(r"#\s*cli-only-intentional\s*:(.*)$", re.IGNORECASE)
 _EXEMPT_FIELDS_RE = re.compile(
     r"reason\s*=\s*(?P<reason>.+?)\s+expiry\s*=\s*(?P<expiry>\d{4}-\d{2}-\d{2})\b"
     r"|expiry\s*=\s*(?P<expiry2>\d{4}-\d{2}-\d{2})\s+reason\s*=\s*(?P<reason2>.+?)\s*$",
@@ -213,23 +214,50 @@ _LEDGER_CALL_NAMES = frozenset(
         "record_capability_event",
     }
 )
-_RUNTIME_AUTONOMIC_ENTRYPOINTS = frozenset(
-    {
-        "fractalpus/bus/__init__.py",
-        "fractalpus/bus/launch.py",
-        "fractalpus/bus/retire.py",
-        "fractalpus/mcp_server/server.py",
-        "fractalpus/mcp_server/tools.py",
-        "fractalpus/autopilot/__init__.py",
-        "fractalpus/autopilot/daemon_supervisor.py",
-        "fractalpus/autopilot/heartbeat_supervisor.py",
-        "fractalpus/supervisor/__init__.py",
-        "fractalpus/consolidation/__init__.py",
-        "fractalpus/consolidation/sleep_engine.py",
-        "fractalpus/octopus_bootstrap/__init__.py",
-        "fractalpus/octopus_bootstrap/day0.py",
-        "scripts/org_bus.py",
-    }
+_RUNTIME_AUTONOMIC_SEAM_MODULES: dict[str, tuple[str, ...]] = {
+    "fractalpus/bus": ("__init__.py", "launch.py", "retire.py"),
+    "fractalpus/mcp_server": ("server.py", "tools.py"),
+    "fractalpus/autopilot": (
+        "__init__.py",
+        "daemon_supervisor.py",
+        "multi_repo_hub.py",
+        "heartbeat_supervisor.py",
+    ),
+    "fractalpus/smartscripts": ("dag_executor.py",),
+    "fractalpus/ghost_hands": ("runner.py",),
+    "fractalpus/supervisor": ("__init__.py",),
+    "fractalpus/consolidation": ("__init__.py", "sleep_engine.py"),
+    "fractalpus/octopus_bootstrap": ("__init__.py", "day0.py"),
+    "scripts": ("org_bus.py",),
+}
+_RUNTIME_AUTONOMIC_ENTRYPOINTS: frozenset[str] = frozenset(
+    f"{pkg}/{mod}"
+    for pkg, mods in _RUNTIME_AUTONOMIC_SEAM_MODULES.items()
+    for mod in mods
+)
+_SUGGESTED_LIVE_SEAM_DIRS: tuple[str, ...] = (
+    "hooks/",
+    "fractalpus/bus/",
+    "fractalpus/release_train/",
+    "fractalpus/mcp_server/",
+    "fractalpus/consolidation/",
+    "fractalpus/supervisor/",
+    "fractalpus/octopus_bootstrap/",
+)
+_SUGGESTED_LIVE_SEAMS: tuple[str, ...] = (
+    _SUGGESTED_LIVE_SEAM_DIRS[0],
+    _SUGGESTED_LIVE_SEAM_DIRS[1],
+    *(
+        f"fractalpus/autopilot/{mod}"
+        for mod in _RUNTIME_AUTONOMIC_SEAM_MODULES["fractalpus/autopilot"]
+        if mod != "__init__.py"
+    ),
+    _SUGGESTED_LIVE_SEAM_DIRS[2],
+    "fractalpus/smartscripts/dag_executor.py",
+    "fractalpus/ghost_hands/runner.py",
+    "fractalpus/ghost_hands/studio*.py",
+    *_SUGGESTED_LIVE_SEAM_DIRS[3:],
+    "scripts/org_bus.py",
 )
 _CLI_PASSIVE_ENTRYPOINTS = frozenset(
     {
@@ -270,6 +298,33 @@ def _is_autonomic_organ_path(rel_path: str) -> bool:
     return any(norm.startswith(prefix) for prefix in _AUTONOMIC_ORGAN_PREFIXES)
 
 
+def _is_cli_shelfware_candidate(rel_path: str) -> bool:
+    norm = _norm_path(rel_path)
+    name = Path(norm).name
+    if _is_autonomic_organ_path(norm):
+        return True
+    if norm.startswith("fractalpus/autopilot/"):
+        return not name.endswith("_crucible.py") and norm not in {
+            "fractalpus/autopilot/daemon_supervisor.py",
+            "fractalpus/autopilot/multi_repo_hub.py",
+            "fractalpus/autopilot/heartbeat_supervisor.py",
+            "fractalpus/autopilot/__init__.py",
+        }
+    if norm.startswith("fractalpus/release_train/"):
+        return not name.endswith("_crucible.py") and name != "__init__.py"
+    if norm.startswith("fractalpus/vitals/"):
+        return name != "__init__.py"
+    if norm.startswith("fractalpus/smartscripts/"):
+        return (
+            not name.endswith("_crucible.py")
+            and norm != "fractalpus/smartscripts/dag_executor.py"
+            and name != "__init__.py"
+        )
+    if norm.startswith("fractalpus/ghost_hands/"):
+        return "wiring" in name or name.endswith("_driver.py")
+    return False
+
+
 def _is_runtime_autonomic_entrypoint(
     mod_id: str,
     rel_paths: dict[str, str],
@@ -280,9 +335,18 @@ def _is_runtime_autonomic_entrypoint(
         return False
     return (
         rel in active_hooks
-        or rel.startswith("hooks/")
         or rel in _RUNTIME_AUTONOMIC_ENTRYPOINTS
-        or rel.startswith("fractalpus/autopilot/")
+        or rel.startswith(
+            (
+                "hooks/",
+                "fractalpus/bus/",
+                "fractalpus/mcp_server/",
+                "fractalpus/consolidation/",
+                "fractalpus/supervisor/",
+                "fractalpus/octopus_bootstrap/",
+            )
+        )
+        or (rel.startswith("fractalpus/ghost_hands/") and Path(rel).name.startswith("studio"))
     )
 
 
@@ -356,6 +420,41 @@ def parse_wiring_exemption(source: str, today: date) -> dict[str, Any] | None:
     """Parse ``# wiring-exempt: reason=<...> expiry=YYYY-MM-DD`` comment."""
     for lineno, line in enumerate(source.splitlines(), start=1):
         tag = _EXEMPT_TAG_RE.search(line)
+        if not tag:
+            continue
+        body = tag.group(1).strip()
+        match = _EXEMPT_FIELDS_RE.search(body)
+        if not match:
+            return {"status": "malformed", "line": lineno, "raw": body}
+        reason = (match.group("reason") or match.group("reason2") or "").strip().strip('"').strip("'")
+        expiry_str = (match.group("expiry") or match.group("expiry2") or "").strip()
+        if not reason or reason in {"<...>", "TODO", "TBD"}:
+            return {"status": "malformed", "line": lineno, "raw": body}
+        try:
+            expiry_date = date.fromisoformat(expiry_str)
+        except ValueError:
+            return {"status": "malformed", "line": lineno, "raw": body}
+        if today > expiry_date:
+            return {
+                "status": "expired",
+                "line": lineno,
+                "reason": reason,
+                "expiry": expiry_str,
+                "today": today.isoformat(),
+            }
+        return {
+            "status": "valid",
+            "line": lineno,
+            "reason": reason,
+            "expiry": expiry_str,
+        }
+    return None
+
+
+def parse_cli_only_exemption(source: str, today: date) -> dict[str, Any] | None:
+    """Parse ``# cli-only-intentional: reason=<...> expiry=YYYY-MM-DD`` comment."""
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        tag = _CLI_ONLY_TAG_RE.search(line)
         if not tag:
             continue
         body = tag.group(1).strip()
@@ -3233,33 +3332,66 @@ def audit_organ_wiring(
                     "remediation": "Consume its return value or alter downstream state at a real live callsite.",
                 }
             )
-        elif mode == "diff_gate" and _is_autonomic_organ_path(rel):
-            active_hooks = py_graph.get("active_hooks", set())
-            rel_paths_map = py_graph.get("rel_paths", {})
-            runtime_roots = [
-                ep
-                for ep in entrypoints
-                if _is_runtime_autonomic_entrypoint(ep, rel_paths_map, active_hooks)
-            ]
-            if not runtime_roots:
-                findings.append(
-                    {
-                        "rule": "autonomic_cli_only_shelfware",
-                        "file": rel,
-                        "line": 1,
-                        "organ_id": mod_id,
-                        "classification": "INTEGRATION_GAP",
-                        "message": (
-                            f"Autonomic organ {mod_id!r} is only reachable from passive CLI entrypoints "
-                            f"({entrypoints}) with zero runtime hooks/bus/autopilot callers."
-                        ),
-                        "remediation": (
-                            "Wire into a runtime autonomic entrypoint (hooks/*.py, fractalpus/bus, "
-                            "fractalpus/autopilot/*, mcp_server, consolidation, supervisor, or bootstrap), "
-                            "or add an explicit # wiring-exempt: reason=... expiry=YYYY-MM-DD comment."
-                        ),
-                    }
-                )
+        elif mode == "diff_gate" and _is_cli_shelfware_candidate(rel):
+            cli_ex = parse_cli_only_exemption(src, today_date)
+            if cli_ex:
+                if cli_ex["status"] == "valid":
+                    exemptions.append({"organ_id": mod_id, "file": rel, "kind": "cli-only-intentional", **cli_ex})
+                else:
+                    msg = (
+                        f"Expired # cli-only-intentional annotation on {mod_id!r} "
+                        f"(expiry={cli_ex['expiry']} < {cli_ex['today']}). "
+                        f"Wire into a live runtime seam ({', '.join(_SUGGESTED_LIVE_SEAMS)})."
+                        if cli_ex["status"] == "expired"
+                        else (
+                            f"Malformed # cli-only-intentional annotation on {mod_id!r}; "
+                            "required format: # cli-only-intentional: reason=<...> expiry=YYYY-MM-DD. "
+                            f"Or wire into a live runtime seam ({', '.join(_SUGGESTED_LIVE_SEAMS)})."
+                        )
+                    )
+                    findings.append(
+                        {
+                            "rule": "cli_only_autonomic_shelfware",
+                            "file": rel,
+                            "line": cli_ex["line"],
+                            "organ_id": mod_id,
+                            "classification": "INTEGRATION_GAP",
+                            "message": msg,
+                            "remediation": (
+                                "Wire into a live runtime seam: "
+                                + ", ".join(_SUGGESTED_LIVE_SEAMS)
+                                + ", or fix the # cli-only-intentional: reason=... expiry=YYYY-MM-DD annotation."
+                            ),
+                        }
+                    )
+            else:
+                active_hooks = py_graph.get("active_hooks", set())
+                rel_paths_map = py_graph.get("rel_paths", {})
+                runtime_roots = [
+                    ep
+                    for ep in entrypoints
+                    if _is_runtime_autonomic_entrypoint(ep, rel_paths_map, active_hooks)
+                ]
+                if not runtime_roots:
+                    findings.append(
+                        {
+                            "rule": "cli_only_autonomic_shelfware",
+                            "file": rel,
+                            "line": 1,
+                            "organ_id": mod_id,
+                            "classification": "INTEGRATION_GAP",
+                            "message": (
+                                f"Autonomic runtime module {mod_id!r} only has CLI/test callers "
+                                f"({entrypoints}) with zero live runtime seam callers. "
+                                f"Wire into one of: {', '.join(_SUGGESTED_LIVE_SEAMS)}."
+                            ),
+                            "remediation": (
+                                "Wire into a live runtime seam ("
+                                + ", ".join(_SUGGESTED_LIVE_SEAMS)
+                                + "), or add an explicit # cli-only-intentional: reason=... expiry=YYYY-MM-DD annotation."
+                            ),
+                        }
+                    )
 
         # RULE 3: Newly added organs require a live-entrypoint behavioral test.
         if mode == "diff_gate" and changed_status.get(rel) == "A" and wired:
@@ -3533,6 +3665,69 @@ def audit_organ_wiring(
     }
 
 
+def audit_cli_shelfware(
+    repo_root: Path,
+    *,
+    today: date | None = None,
+) -> dict[str, Any]:
+    """Scan the whole repo for CLI-only autonomic shelfware modules."""
+    t0 = time.perf_counter()
+    root = Path(repo_root).resolve()
+    today_date = today or datetime.now(timezone.utc).date()
+    py_graph = _build_python_graph(root, compute_rule24=False)
+    active_hooks = py_graph.get("active_hooks", set())
+    rel_paths_map = py_graph.get("rel_paths", {})
+    shelfware_modules: list[dict[str, Any]] = []
+    for mod_id, rel in sorted(py_graph["py_organs"].items()):
+        if not _is_cli_shelfware_candidate(rel):
+            continue
+        if _is_static_exempt_python(rel) is not None:
+            continue
+        src = py_graph["sources"].get(mod_id, "")
+        w_ex = parse_wiring_exemption(src, today_date)
+        if w_ex and w_ex["status"] == "valid":
+            continue
+        cli_ex = parse_cli_only_exemption(src, today_date)
+        if cli_ex and cli_ex["status"] == "valid":
+            continue
+        entrypoints = py_graph["reachable_from"].get(mod_id, [])
+        runtime_roots = [
+            ep
+            for ep in entrypoints
+            if _is_runtime_autonomic_entrypoint(ep, rel_paths_map, active_hooks)
+        ]
+        if not runtime_roots:
+            shelfware_modules.append(
+                {
+                    "organ_id": mod_id,
+                    "file": rel,
+                    "reachable_from": entrypoints,
+                    "suggested_seams": list(_SUGGESTED_LIVE_SEAMS),
+                }
+            )
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "mode": "audit_cli_shelfware",
+        "repo_root": str(root),
+        "count": len(shelfware_modules),
+        "latency_ms": round(latency_ms, 2),
+        "shelfware_modules": shelfware_modules,
+    }
+
+
+def _format_cli_shelfware_text(report: dict[str, Any]) -> str:
+    lines = [
+        f"CLI-ONLY AUTONOMIC SHELFWARE AUDIT: count={report['count']} ({report['latency_ms']:.1f}ms)"
+    ]
+    for item in report["shelfware_modules"]:
+        lines.append(
+            f"  [cli_only_autonomic_shelfware] {item['file']} ({item['organ_id']}) "
+            f"reachable_from={item['reachable_from']}"
+        )
+    return "\n".join(lines)
+
+
 def _format_text(report: dict[str, Any]) -> str:
     c = report["counts"]
     status = "OK" if report["passed"] else "FAIL"
@@ -3564,6 +3759,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Explicit list of changed repo-relative paths (.py/.blood/.rs) for fast per-file wiring gate.",
     )
     parser.add_argument("--full-audit", action="store_true", help="Run repo-wide organ wiring census.")
+    parser.add_argument(
+        "--audit-cli-shelfware",
+        action="store_true",
+        help="Scan the whole repo for CLI-only autonomic shelfware modules.",
+    )
     parser.add_argument("--strict", action="store_true", help="Exit 1 on any finding or parse error.")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
@@ -3572,6 +3772,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     today_val = date.fromisoformat(args.today) if args.today else None
+    if args.audit_cli_shelfware:
+        shelfware_report = audit_cli_shelfware(Path(args.repo_root), today=today_val)
+        if args.as_json or args.format == "json":
+            print(json.dumps(shelfware_report, indent=2))
+        else:
+            print(_format_cli_shelfware_text(shelfware_report))
+        if args.strict and shelfware_report["count"] > 0:
+            return 1
+        return 0
     report = audit_organ_wiring(
         Path(args.repo_root),
         diff_base=args.diff_base,

@@ -13,20 +13,22 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import json
-import msvcrt
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import zlib
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 
-from PIL import Image, ImageChops
+if sys.platform == "win32":
+    import msvcrt
 
 from fractalpus.ghost_hands.culd_client import CuldClient, CuldError
 
@@ -727,6 +729,133 @@ def _launch_isolated_editor(
     )
 
 
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _write_png_rgb(output_path: Path, width: int, height: int, rgb_bytes: bytes) -> None:
+    """Write an 8-bit RGB PNG using pure Python stdlib (struct + zlib)."""
+    row_stride = width * 3
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # Filter type 0 (None)
+        start = y * row_stride
+        raw_rows.extend(rgb_bytes[start : start + row_stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    png_data = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(png_data)
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _read_png_rgb(path: Path) -> tuple[int, int, bytes]:
+    """Read an 8-bit RGB or RGBA PNG into (width, height, rgb_bytes) using pure stdlib."""
+    data = Path(path).read_bytes()
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"Not a valid PNG file: {path}")
+
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_parts: list[bytes] = []
+    while pos + 8 <= len(data):
+        length, chunk_type = struct.unpack(">I4s", data[pos : pos + 8])
+        pos += 8
+        chunk_data = data[pos : pos + length]
+        pos += length + 4  # skip data + CRC
+        if chunk_type == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data[:13]
+            )
+            if bit_depth != 8 or color_type not in (2, 6) or interlace != 0:
+                raise ValueError(
+                    f"Unsupported PNG format (depth={bit_depth}, color={color_type}, interlace={interlace})"
+                )
+        elif chunk_type == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+
+    if width <= 0 or height <= 0 or not idat_parts:
+        raise ValueError(f"Incomplete PNG file: {path}")
+
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat_parts))
+
+    prev_row = bytearray(stride)
+    rgb_out = bytearray(width * height * 3)
+    out_pos = 0
+    src_pos = 0
+
+    for _y in range(height):
+        filter_type = raw[src_pos]
+        src_pos += 1
+        row = bytearray(raw[src_pos : src_pos + stride])
+        src_pos += stride
+
+        if filter_type == 1:  # Sub
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif filter_type == 2:  # Up
+            for i in range(stride):
+                row[i] = (row[i] + prev_row[i]) & 0xFF
+        elif filter_type == 3:  # Average
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+        elif filter_type == 4:  # Paeth
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                up = prev_row[i]
+                up_left = prev_row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        elif filter_type != 0:
+            raise ValueError(f"Unsupported PNG filter type: {filter_type}")
+
+        if bpp == 3:
+            rgb_out[out_pos : out_pos + stride] = row
+            out_pos += stride
+        else:
+            for i in range(0, stride, 4):
+                rgb_out[out_pos] = row[i]
+                rgb_out[out_pos + 1] = row[i + 1]
+                rgb_out[out_pos + 2] = row[i + 2]
+                out_pos += 3
+        prev_row = row
+
+    return width, height, bytes(rgb_out)
+
+
+def _read_png_size(path: Path) -> tuple[int, int]:
+    """Read (width, height) from a PNG header without requiring Pillow."""
+    header = Path(path).read_bytes()[:24]
+    if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", header[16:24])
+        return int(width), int(height)
+    from PIL import Image
+
+    with Image.open(path) as img:
+        return img.size
+
+
 def _capture_hwnd_printwindow_direct(hwnd: int, output_path: Path) -> tuple[int, int]:
     """Capture a single Win32 HWND via PrintWindow(PW_RENDERFULLCONTENT=2)."""
     if sys.platform != "win32":
@@ -818,9 +947,12 @@ def _capture_hwnd_printwindow_direct(hwnd: int, output_path: Path) -> tuple[int,
         if scanlines != height:
             raise RuntimeError(f"GetDIBits returned {scanlines} scanlines, expected {height}")
 
-        img = Image.frombuffer("RGB", (width, height), buffer.raw, "raw", "BGRX", 0, 1)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        img.save(output_path, format="PNG")
+        raw_bgrx = buffer.raw
+        rgb_bytes = bytearray(width * height * 3)
+        rgb_bytes[0::3] = raw_bgrx[2::4]
+        rgb_bytes[1::3] = raw_bgrx[1::4]
+        rgb_bytes[2::3] = raw_bgrx[0::4]
+        _write_png_rgb(output_path, width, height, bytes(rgb_bytes))
         return width, height
     finally:
         if mem_dc and old_obj:
@@ -923,8 +1055,7 @@ def capture_hwnd_resilient(
                 check=False,
             )
             if proc.returncode == 0 and out.exists() and out.stat().st_size > 0:
-                with Image.open(out) as img:
-                    width, height = img.size
+                width, height = _read_png_size(out)
                 return CaptureResult(
                     ok=True,
                     output_path=out,
@@ -978,6 +1109,56 @@ def capture_hwnd_resilient(
         )
 
 
+def _compute_interior_pixel_diff_stdlib(
+    before_path: Path,
+    after_path: Path,
+    *,
+    margin_frac: tuple[float, float, float, float],
+) -> dict[str, Any]:
+    left_f, top_f, right_f, bottom_f = margin_frac
+    bw, bh, b_rgb = _read_png_rgb(before_path)
+    aw, ah, a_rgb = _read_png_rgb(after_path)
+
+    x0 = max(0, min(bw - 1, int(bw * left_f)))
+    y0 = max(0, min(bh - 1, int(bh * top_f)))
+    x1 = max(x0 + 1, min(bw, int(bw * (1.0 - right_f))))
+    y1 = max(y0 + 1, min(bh, int(bh * (1.0 - bottom_f))))
+    crop_box = (x0, y0, x1, y1)
+
+    total_pixels = (x1 - x0) * (y1 - y0)
+    changed_pixels = 0
+    non_blank_after_pixels = 0
+
+    for y in range(y0, y1):
+        ay = y if ah == bh else min(ah - 1, (y * ah) // bh)
+        b_row = y * bw * 3
+        a_row = ay * aw * 3
+        for x in range(x0, x1):
+            ax = x if aw == bw else min(aw - 1, (x * aw) // bw)
+            bi = b_row + x * 3
+            ai = a_row + ax * 3
+            dr = abs(b_rgb[bi] - a_rgb[ai])
+            dg = abs(b_rgb[bi + 1] - a_rgb[ai + 1])
+            db = abs(b_rgb[bi + 2] - a_rgb[ai + 2])
+            if ((299 * dr + 587 * dg + 114 * db + 500) // 1000) > 0:
+                changed_pixels += 1
+            after_luma = (299 * a_rgb[ai] + 587 * a_rgb[ai + 1] + 114 * a_rgb[ai + 2] + 500) // 1000
+            if after_luma < 245:
+                non_blank_after_pixels += 1
+
+    diff_ratio = (changed_pixels / total_pixels) if total_pixels > 0 else 0.0
+    return {
+        "changed_pixels": int(changed_pixels),
+        "total_pixels": int(total_pixels),
+        "diff_ratio": round(float(diff_ratio), 6),
+        "non_blank_after_pixels": int(non_blank_after_pixels),
+        "has_visible_change": bool(diff_ratio > 0.0 and changed_pixels > 0),
+        "crop_box": list(crop_box),
+        "before_size": [bw, bh],
+        "after_size": [aw, ah],
+    }
+
+
 def compute_interior_pixel_diff(
     before_path: Path,
     after_path: Path,
@@ -985,6 +1166,15 @@ def compute_interior_pixel_diff(
     margin_frac: tuple[float, float, float, float] = (0.08, 0.18, 0.08, 0.08),
 ) -> dict[str, Any]:
     """Crop BEFORE/AFTER captures to the document interior and measure visible pixel diff."""
+    try:
+        from PIL import Image, ImageChops
+    except ImportError:
+        return _compute_interior_pixel_diff_stdlib(
+            before_path,
+            after_path,
+            margin_frac=margin_frac,
+        )
+
     left_f, top_f, right_f, bottom_f = margin_frac
 
     with Image.open(before_path) as before_img_raw, Image.open(after_path) as after_img_raw:

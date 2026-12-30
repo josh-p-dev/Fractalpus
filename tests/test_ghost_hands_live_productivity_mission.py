@@ -19,7 +19,6 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from PIL import Image, ImageDraw
 
 from fractalpus.ghost_hands import desktop_matrix as dm
 from fractalpus.ghost_hands.crucibles import (
@@ -52,17 +51,27 @@ def _make_window_png(
     draw_interior_text: bool = False,
 ) -> Path:
     """Create a synthetic window PNG with a top title/toolbar bar and document interior."""
-    img = Image.new("RGB", size, interior_color)
-    draw = ImageDraw.Draw(img)
-    # Top 15% is title bar + toolbar chrome (outside default 0.18 top margin)
-    chrome_h = int(size[1] * 0.15)
-    draw.rectangle([0, 0, size[0], chrome_h], fill=chrome_color)
+    width, height = size
+    chrome_h = int(height * 0.15)
+    rgb = bytearray(width * height * 3)
+    chrome_row = bytes(chrome_color) * width
+    interior_row = bytes(interior_color) * width
+
+    for y in range(height):
+        row_start = y * width * 3
+        rgb[row_start : row_start + width * 3] = chrome_row if y <= chrome_h else interior_row
+
     if draw_interior_text:
         # Draw dark strokes well inside the document interior
-        draw.rectangle([80, 100, 260, 120], fill=(20, 20, 20))
-        draw.rectangle([80, 140, 220, 160], fill=(20, 20, 20))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(path, format="PNG")
+        dark = bytes((20, 20, 20))
+        for x0, y0, x1, y1 in ((80, 100, 260, 120), (80, 140, 220, 160)):
+            span = x1 - x0
+            dark_span = dark * span
+            for y in range(y0, y1):
+                offset = (y * width + x0) * 3
+                rgb[offset : offset + span * 3] = dark_span
+
+    pm._write_png_rgb(path, width, height, bytes(rgb))
     return path
 
 

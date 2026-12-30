@@ -1,0 +1,131 @@
+test "unbounded_lease_admission_under_headroom" {
+    let t = Telemetry {
+        total_ram_mb: 131072
+        available_ram_mb: 100000
+        cpu_load_pct: 20
+        ram_reserve_floor_mb: 4000
+        max_cpu_load_pct: 90
+    }
+    let reqs: Vec<LeaseRequest> = [
+        LeaseRequest {
+            repo_id: "repo-a"
+            requested_leases: 50
+            estimated_ram_per_lease_mb: 500
+            priority: 1
+        }
+        LeaseRequest {
+            repo_id: "repo-b"
+            requested_leases: 80
+            estimated_ram_per_lease_mb: 500
+            priority: 2
+        }
+    ]
+    let input = LeaseEvalInput {
+        schema_version: "1.0"
+        telemetry: t
+        requests: reqs
+    }
+    let out = run_lease_eval(input)
+    assert(out.ok)
+    assert(out.total_requested_leases == 130)
+    assert(out.total_admitted_leases == 130)
+    assert(out.total_deferred_leases == 0)
+    assert(out.remaining_usable_ram_mb == 31000)
+}
+
+test "ram_pressure_partial_and_full_deferral" {
+    let t = Telemetry {
+        total_ram_mb: 16384
+        available_ram_mb: 4500
+        cpu_load_pct: 30
+        ram_reserve_floor_mb: 2000
+        max_cpu_load_pct: 85
+    }
+    let reqs: Vec<LeaseRequest> = [
+        LeaseRequest {
+            repo_id: "r1"
+            requested_leases: 4
+            estimated_ram_per_lease_mb: 1000
+            priority: 1
+        }
+        LeaseRequest {
+            repo_id: "r2"
+            requested_leases: 3
+            estimated_ram_per_lease_mb: 1000
+            priority: 2
+        }
+    ]
+    let out = run_lease_eval(LeaseEvalInput {
+        schema_version: "1.0"
+        telemetry: t
+        requests: reqs
+    })
+    assert(out.total_admitted_leases == 2)
+    assert(out.total_deferred_leases == 5)
+    assert(out.decisions[0].lease_reason == "partial_ram_pressure")
+    assert(out.decisions[1].lease_reason == "ram_pressure")
+}
+
+test "cpu_pressure_defers_all_leases" {
+    let adm = evaluate_admission(64000, 95, 90, 10, 500)
+    assert(adm.admitted == 0)
+    assert(adm.deferred == 10)
+    assert(adm.remaining_ram_mb == 64000)
+    assert(adm.reason == "cpu_pressure")
+}
+
+test "per_repo_fault_isolation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo_ok/shifts/active")?
+        std.sys.write_text("repo_ok/shifts/active/s1.json", "{\"status\":\"running\",\"last_heartbeat_epoch_sec\":100}")?
+        std.sys.write_text("repo_ok/shifts/active/s2.json", "{\"status\":\"waiting_for_children\",\"last_heartbeat_epoch_sec\":10}")?
+        std.sys.write_text("repo_ok/shifts/active/bad.json", "{not valid json")?
+
+        let input = HubTickInput {
+            schema_version: "1.0"
+            now_epoch_sec: 1000
+            nudge_sec: 300
+            rescue_sec: 600
+            telemetry: Telemetry {
+                total_ram_mb: 32768
+                available_ram_mb: 16000
+                cpu_load_pct: 25
+                ram_reserve_floor_mb: 2000
+                max_cpu_load_pct: 90
+            }
+            repos: [
+                RepoInput {
+                    repo_id: "missing"
+                    repo_path: "does_not_exist"
+                    shifts_dir: ""
+                    requested_leases: 2
+                    estimated_ram_per_lease_mb: 1000
+                    priority: 1
+                }
+                RepoInput {
+                    repo_id: "healthy"
+                    repo_path: "repo_ok"
+                    shifts_dir: "repo_ok/shifts"
+                    requested_leases: 3
+                    estimated_ram_per_lease_mb: 1000
+                    priority: 2
+                }
+            ]
+        }
+        let out = run_hub_tick(input)
+        assert(out.ok)
+        assert(out.total_repos == 2)
+        assert(out.healthy_repos == 1)
+        assert(out.faulted_repos == 1)
+        assert(out.repos[0].status == "error")
+        assert(out.repos[0].error == "repo_path_missing")
+        assert(out.repos[1].status == "ok")
+        assert(out.repos[1].scanned_cards == 3)
+        assert(out.repos[1].active_shifts == 1)
+        assert(out.repos[1].protected_shifts == 1)
+        assert(out.repos[1].rescue_count == 1)
+        assert(out.repos[1].corrupt_cards == 1)
+        assert(out.repos[1].admitted_leases == 3)
+        assert(out.repos[1].lease_reason == "admitted")
+    }
+}

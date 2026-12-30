@@ -1,0 +1,4 @@
+Package {
+    name: "autopilot_hub"
+    entry: "autopilot_hub.main"
+}

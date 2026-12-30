@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus.commands import discover_commands, register_all_commands
 from fractalpus.commands.gh_canon_audit_cmd import (
     COMMAND_SPEC,
     cmd_gh_canon_audit,
@@ -423,3 +424,33 @@ def test_cli_command_spec_and_modes(
     assert cmd_gh_canon_audit(args_trace) == 0
     out_trace = json.loads(capsys.readouterr().out)
     assert out_trace["ok"] is True
+
+
+def test_live_commands_registry_discovers_and_executes_gh_canon_audit(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    discovered = discover_commands()
+    assert "gh-canon-audit" in discovered
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="cmd")
+    registered = register_all_commands(subparsers)
+    assert "gh-canon-audit" in registered
+
+    args_clean = parser.parse_args(
+        ["gh-canon-audit", "--command", "echo live-entrypoint-ok", "--json"]
+    )
+    assert args_clean.func(args_clean) == 0
+    out_clean = json.loads(capsys.readouterr().out)
+    assert out_clean["ok"] is True
+    assert out_clean["exit_code"] == 0
+
+    args_banned = parser.parse_args(
+        ["gh-canon-audit", "--command", "blender --background scene.blend", "--json"]
+    )
+    assert args_banned.func(args_banned) == 3
+    out_banned = json.loads(capsys.readouterr().out)
+    assert out_banned["ok"] is False
+    assert out_banned["exit_code"] == 3
+    violation_codes = {v["code"] for v in out_banned["violations"]}
+    assert "SHORTCUT_BLENDER_BG" in violation_codes

@@ -571,11 +571,11 @@ def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> N
         assert match is not None, f"Expected embedded Python heredoc in step {step.get('name')!r}"
         return ast.parse(match.group(1))
 
-    import yaml
-
     workflows_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
-    release_wf = yaml.safe_load((workflows_dir / "release.yml").read_text(encoding="utf-8"))
-    release_steps = release_wf["jobs"]["release"]["steps"]
+    release_steps = _parse_job_steps(
+        (workflows_dir / "release.yml").read_text(encoding="utf-8"),
+        "release",
+    )
     for step in release_steps:
         run_text = str(step.get("run", ""))
         if "<<'PY'" not in run_text:

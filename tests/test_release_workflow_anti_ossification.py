@@ -7,20 +7,163 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
-
-import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
 NIGHTLY_AUDITS_YML = REPO_ROOT / ".github" / "workflows" / "nightly-audits.yml"
 
 
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _parse_workflow(path: Path) -> dict[str, Any]:
+    """Pure-stdlib parser for GitHub Actions workflow top-level triggers, jobs, needs, and steps."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    triggers: list[str] = []
+    jobs: dict[str, dict[str, Any]] = {}
+
+    section: str | None = None
+    section_indent = -1
+    cur_job: str | None = None
+    job_indent = -1
+    in_steps = False
+    steps_indent = -1
+    item_indent = -1
+    key_indent = -1
+    cur_step: dict[str, str] | None = None
+    i = 0
+
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+
+        if indent == 0 and stripped.endswith(":"):
+            key = stripped[:-1].strip()
+            if cur_step is not None and cur_job is not None:
+                jobs[cur_job]["steps"].append(cur_step)
+                cur_step = None
+            section = key
+            section_indent = indent
+            cur_job = None
+            in_steps = False
+            i += 1
+            continue
+
+        if section == "on" and indent == 2 and ":" in stripped:
+            triggers.append(stripped.split(":", 1)[0].strip())
+            i += 1
+            continue
+
+        if section == "jobs":
+            if indent <= section_indent:
+                section = None
+                continue
+            if cur_job is None or indent <= job_indent:
+                if stripped.endswith(":"):
+                    if cur_step is not None and cur_job is not None:
+                        jobs[cur_job]["steps"].append(cur_step)
+                        cur_step = None
+                    cur_job = stripped[:-1].strip()
+                    job_indent = indent
+                    jobs[cur_job] = {"needs": [], "steps": []}
+                    in_steps = False
+                    item_indent = -1
+                i += 1
+                continue
+
+            if not in_steps:
+                if stripped.startswith("needs:"):
+                    rhs = stripped.split(":", 1)[1].strip()
+                    if rhs.startswith("[") and rhs.endswith("]"):
+                        jobs[cur_job]["needs"] = [
+                            item.strip().strip("'\"")
+                            for item in rhs[1:-1].split(",")
+                            if item.strip()
+                        ]
+                    elif rhs:
+                        jobs[cur_job]["needs"] = [rhs.strip("'\"")]
+                elif stripped == "steps:":
+                    in_steps = True
+                    steps_indent = indent
+                i += 1
+                continue
+
+            if indent <= steps_indent:
+                if cur_step is not None:
+                    jobs[cur_job]["steps"].append(cur_step)
+                    cur_step = None
+                in_steps = False
+                i += 1
+                continue
+
+            if stripped.startswith("- ") and (item_indent == -1 or indent == item_indent):
+                if cur_step is not None:
+                    jobs[cur_job]["steps"].append(cur_step)
+                cur_step = {}
+                item_indent = indent
+                key_indent = indent + 2
+                item_content = stripped[2:].strip()
+                if ":" in item_content:
+                    k, v = item_content.split(":", 1)
+                    k, v = k.strip(), v.strip()
+                    if v in ("|", "|-", "|+", ">", ">-", ">+"):
+                        block: list[str] = []
+                        i += 1
+                        while i < len(lines):
+                            braw = lines[i]
+                            bstripped = braw.strip()
+                            bindent = len(braw) - len(braw.lstrip(" "))
+                            if bstripped and bindent <= item_indent:
+                                break
+                            block.append(braw)
+                            i += 1
+                        if k in ("name", "run", "uses"):
+                            cur_step[k] = textwrap.dedent("\n".join(block))
+                        continue
+                    if k in ("name", "run", "uses"):
+                        cur_step[k] = _unquote(v)
+                i += 1
+                continue
+
+            if cur_step is not None and indent == key_indent and ":" in stripped:
+                k, v = stripped.split(":", 1)
+                k, v = k.strip(), v.strip()
+                if v in ("|", "|-", "|+", ">", ">-", ">+"):
+                    block = []
+                    i += 1
+                    while i < len(lines):
+                        braw = lines[i]
+                        bstripped = braw.strip()
+                        bindent = len(braw) - len(braw.lstrip(" "))
+                        if bstripped and bindent <= indent:
+                            break
+                        block.append(braw)
+                        i += 1
+                    if k in ("name", "run", "uses"):
+                        cur_step[k] = textwrap.dedent("\n".join(block))
+                    continue
+                if k in ("name", "run", "uses"):
+                    cur_step[k] = _unquote(v)
+        i += 1
+
+    if cur_step is not None and cur_job is not None:
+        jobs[cur_job]["steps"].append(cur_step)
+
+    return {"on": triggers, "jobs": jobs}
+
+
 def _load_yaml(path: Path) -> dict[str, Any]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert isinstance(data, dict), f"Expected YAML mapping in {path}"
-    return data
+    return _parse_workflow(path)
 
 
 def _step_by_name(job: dict[str, Any], name: str) -> dict[str, Any]:
@@ -183,13 +326,12 @@ def test_release_workflow_blocks_cement_and_meta_audits(tmp_path: Path) -> None:
 
 def test_nightly_audits_workflow_hosts_heavy_audits_outside_release_path() -> None:
     wf = _load_yaml(NIGHTLY_AUDITS_YML)
-    on_block = wf.get("on") if "on" in wf else wf.get(True)
-    assert isinstance(on_block, dict)
-    assert "schedule" in on_block
-    assert "workflow_dispatch" in on_block
-    assert "push" not in on_block
+    triggers = set(wf["on"])
+    assert "schedule" in triggers
+    assert "workflow_dispatch" in triggers
+    assert "push" not in triggers
 
-    raw = NIGHTLY_AUDITS_YML.read_text(encoding="utf-8")
+    all_runs = "\n".join(str(s.get("run", "")) for s in wf["jobs"]["nightly-audits"]["steps"])
     for moved in (
         "scripts/check_public_hygiene.py",
         "scripts/check_release_parity.py --dry-run",
@@ -199,4 +341,4 @@ def test_nightly_audits_workflow_hosts_heavy_audits_outside_release_path() -> No
         "scripts/clean_room_acceptance.py",
         "fractalpus.downstream_transfer_gate --json",
     ):
-        assert moved in raw, f"Expected audit {moved!r} in nightly-audits.yml"
+        assert moved in all_runs, f"Expected audit {moved!r} in nightly-audits.yml"

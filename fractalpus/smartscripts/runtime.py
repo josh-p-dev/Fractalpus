@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import logging
 import os  # noqa: F401 — Preserved for monkeypatch(runtime_module.os, ...) compatibility
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from fractalpus.smartscripts._primitives import (
     PIC_K_MAX,
@@ -17,21 +18,45 @@ from fractalpus.smartscripts._primitives import (
     TraceAbortTracker,
 )
 from fractalpus.smartscripts.compiler import SmartScriptManifest, SmartScriptStep
+from fractalpus.smartscripts.dag_executor import execute_step as _execute_step_impl
 from fractalpus.smartscripts.dag_executor import (
-    execute_step as _execute_step_impl,
     execute_step_once as _execute_step_once_impl,
+)
+from fractalpus.smartscripts.dag_executor import (
     get_skill_status,
-    get_stats as _get_stats_impl,
-    render_step_params as _render_step_params_impl,
     retire_skill,
-    run_canary_recovery as _run_canary_recovery_impl,
-    run_skill as _run_skill_impl,
     shadow_verify_skill,
     update_capability_index,
+)
+from fractalpus.smartscripts.dag_executor import get_stats as _get_stats_impl
+from fractalpus.smartscripts.dag_executor import (
+    render_step_params as _render_step_params_impl,
+)
+from fractalpus.smartscripts.dag_executor import (
+    run_canary_recovery as _run_canary_recovery_impl,
+)
+from fractalpus.smartscripts.dag_executor import run_skill as _run_skill_impl
+from fractalpus.smartscripts.dag_executor import (
     validate_inputs as _validate_inputs_impl,
+)
+from fractalpus.smartscripts.dag_executor import (
     verify_deterministic_replay as _verify_deterministic_replay_impl,
 )
+from fractalpus.smartscripts.pack_loader import (
+    dispatch_replay_envelope,
+    seal_pack_manifest,
+    verify_pack_manifest,
+)
 from fractalpus.smartscripts.runtime_cells import (
+    _FULL_PLACEHOLDER_RE,  # noqa: F401
+    _PLACEHOLDER_RE,  # noqa: F401
+    _POST_COMMIT_NONFATAL_MARKERS,  # noqa: F401
+    _RUNNABLE_HEALTH_STATES,  # noqa: F401
+    _STRUCTURAL_DRIFT_MARKERS,  # noqa: F401
+    _TRANSIENT_EXIT_CODES,  # noqa: F401
+    _TRANSIENT_MARKERS,  # noqa: F401
+    _TRIVIAL_NOOP_COMMANDS,  # noqa: F401
+    _VERSION_MANIFEST_RE,  # noqa: F401
     COOLING_DURATION_SECONDS,
     DEFAULT_DEGRADE_AFTER,
     FAILURE_CLASS_EXECUTION,
@@ -44,16 +69,6 @@ from fractalpus.smartscripts.runtime_cells import (
     TRANSIENT_DEGRADE_THRESHOLD,
     SmartScriptExecutionReceipt,
     SmartScriptStore,
-    _FULL_PLACEHOLDER_RE,  # noqa: F401
-    _PLACEHOLDER_RE,  # noqa: F401
-    _POST_COMMIT_NONFATAL_MARKERS,  # noqa: F401
-    _RUNNABLE_HEALTH_STATES,  # noqa: F401
-    _STRUCTURAL_DRIFT_MARKERS,  # noqa: F401
-    _TRANSIENT_EXIT_CODES,  # noqa: F401
-    _TRANSIENT_MARKERS,  # noqa: F401
-    _TRIVIAL_NOOP_COMMANDS,  # noqa: F401
-    _VERSION_MANIFEST_RE,  # noqa: F401
-    _SignedMissingStepIndexManifest,  # noqa: F401
     _append_rsi_deopt_event,  # noqa: F401
     _atomic_write_json,  # noqa: F401
     _discover_versions,  # noqa: F401
@@ -68,12 +83,19 @@ from fractalpus.smartscripts.runtime_cells import (
     _parse_utc_iso,  # noqa: F401
     _resolve_placeholder,  # noqa: F401
     _resolve_repo_root,  # noqa: F401
+    _SignedMissingStepIndexManifest,  # noqa: F401
     classify_execution_failure,
     emit_deopt_bailout,
     is_half_open_probe_due,
+)
+from fractalpus.smartscripts.runtime_cells import (
     make_failure_receipt as _make_failure_receipt_impl,
-    record_receipt as _record_receipt_impl,
+)
+from fractalpus.smartscripts.runtime_cells import record_receipt as _record_receipt_impl
+from fractalpus.smartscripts.runtime_cells import (
     update_health_on_failure as _update_health_on_failure_impl,
+)
+from fractalpus.smartscripts.runtime_cells import (
     update_health_on_success as _update_health_on_success_impl,
 )
 
@@ -81,24 +103,27 @@ if TYPE_CHECKING:
     from fractalpus.smartscripts.healer import SelfHealingEngine
 
 __all__ = [
-    "DEFAULT_DEGRADE_AFTER",
-    "STRUCTURAL_DEGRADE_THRESHOLD",
-    "TRANSIENT_DEGRADE_THRESHOLD",
     "COOLING_DURATION_SECONDS",
-    "HALF_OPEN_PROBE_AFTER_SECONDS",
-    "FAILURE_CLASS_TRANSIENT",
+    "DEFAULT_DEGRADE_AFTER",
+    "FAILURE_CLASS_EXECUTION",
     "FAILURE_CLASS_POST_COMMIT_NONFATAL",
     "FAILURE_CLASS_STRUCTURAL_DRIFT",
-    "FAILURE_CLASS_EXECUTION",
-    "classify_execution_failure",
-    "is_half_open_probe_due",
-    "SmartScriptStore",
+    "FAILURE_CLASS_TRANSIENT",
+    "HALF_OPEN_PROBE_AFTER_SECONDS",
+    "STRUCTURAL_DEGRADE_THRESHOLD",
+    "TRANSIENT_DEGRADE_THRESHOLD",
     "SmartScriptExecutionReceipt",
     "SmartScriptRuntime",
-    "update_capability_index",
-    "shadow_verify_skill",
-    "retire_skill",
+    "SmartScriptStore",
+    "classify_execution_failure",
+    "dispatch_replay_envelope",
     "get_skill_status",
+    "is_half_open_probe_due",
+    "retire_skill",
+    "seal_pack_manifest",
+    "shadow_verify_skill",
+    "update_capability_index",
+    "verify_pack_manifest",
 ]
 
 logger = logging.getLogger(__name__)
@@ -168,6 +193,54 @@ class SmartScriptRuntime:
             native_bin=self.native_bin if native_bin is None else native_bin,
         )
         return executor.execute(plan, context=context)
+
+    def seal_pack(
+        self,
+        manifest: Mapping[str, Any],
+        *,
+        prefer_native: bool | None = None,
+        native_bin: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Compute a deterministic SHA-256 seal for a SmartScript pack manifest."""
+        return seal_pack_manifest(
+            manifest,
+            prefer_native=self.prefer_native if prefer_native is None else bool(prefer_native),
+            native_bin=self.native_bin if native_bin is None else native_bin,
+        )
+
+    def verify_pack(
+        self,
+        manifest: Mapping[str, Any],
+        expected_sha256: str | None = None,
+        *,
+        prefer_native: bool | None = None,
+        native_bin: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Verify a SmartScript pack manifest against its expected SHA-256 seal."""
+        return verify_pack_manifest(
+            manifest,
+            expected_sha256=expected_sha256,
+            prefer_native=self.prefer_native if prefer_native is None else bool(prefer_native),
+            native_bin=self.native_bin if native_bin is None else native_bin,
+        )
+
+    def dispatch_replay_envelope(
+        self,
+        manifest: Mapping[str, Any],
+        expected_sha256: str | None = None,
+        *,
+        replay_nonce: str = "",
+        prefer_native: bool | None = None,
+        native_bin: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Verify a pack manifest and emit a deterministic replay envelope digest."""
+        return dispatch_replay_envelope(
+            manifest,
+            expected_sha256=expected_sha256,
+            replay_nonce=replay_nonce,
+            prefer_native=self.prefer_native if prefer_native is None else bool(prefer_native),
+            native_bin=self.native_bin if native_bin is None else native_bin,
+        )
 
     def render_step_params(
         self,

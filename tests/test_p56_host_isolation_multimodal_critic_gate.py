@@ -807,7 +807,13 @@ def _build_green_capture_dir(root: Path) -> Path:
         "av_mux_proof": {
             "status": "ok",
             "path": str(mp4_path),
-            "result": {"ok": True, "duration_s": 4.5, "frame_count": 18, "fps": 4},
+            "result": {
+                "ok": True,
+                "duration_s": 4.5,
+                "frame_count": 18,
+                "distinct_frame_count": 18,
+                "fps": 4,
+            },
         },
     }
     (root / "real_3seat_studio_manifest.json").write_text(

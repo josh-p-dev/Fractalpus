@@ -665,6 +665,10 @@ def run_real_daw_docker_seat(
     lmms_preseed_cmd = (
         "mkdir -p /root/Documents/lmms/projects /root/Documents/lmms/samples; "
         "cp /workspace/out/lmmsrc.xml /root/.lmmsrc.xml; "
+        'if [ -n "${HOME:-}" ] && [ "$HOME" != "/root" ]; then '
+        'mkdir -p "$HOME/Documents/lmms/projects" "$HOME/Documents/lmms/samples"; '
+        'cp /workspace/out/lmmsrc.xml "$HOME/.lmmsrc.xml"; '
+        "fi; "
         if daw_name == "lmms"
         else ""
     )
@@ -674,6 +678,13 @@ def run_real_daw_docker_seat(
         else daw_name
     )
     lmms_dismiss_dialog_cmd = (
+        'setup_wid=$(xdotool search --onlyvisible --name "Setup LMMS" 2>/dev/null | head -n 1); '
+        'if [ -n "$setup_wid" ]; then '
+        'xdotool windowactivate --sync "$setup_wid" >/dev/null 2>&1 || true; '
+        "sleep 0.3; "
+        "xdotool key --clearmodifiers Return >/dev/null 2>&1 || true; "
+        "sleep 0.8; "
+        "fi; "
         "xdotool mousemove --sync 718 577 click 1 >/dev/null 2>&1 || true; "
         "sleep 1.0; "
         "xdotool key --clearmodifiers Return >/dev/null 2>&1 || true; "

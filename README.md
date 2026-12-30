@@ -20,7 +20,7 @@
       <p>Type <strong><code>/fractalpus</code></strong> in any Antigravity chat to spin up a dedicated project lead (<code>[L0]</code>), or paste a setup prompt below.</p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.9.4" src="https://img.shields.io/badge/version-5.9.4-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+        <img alt="Version: 5.9.5" src="https://img.shields.io/badge/version-5.9.5-7e22ce?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
       </p>
@@ -88,7 +88,7 @@ Turn our plan into a strictly disjoint GitHub Epic + Sub-Issue roadmap and build
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.9.4/fractalpus-5.9.4-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.9.5/fractalpus-5.9.5-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
 fractalpus doctor                   # verify hooks, rules, and environment health
@@ -180,12 +180,12 @@ Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURIT
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.9.4` | `pyproject.toml` |
+| **Version** | `v5.9.5` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `174` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `29` (`10` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `79` | `scripts/*.py` |
-| **Core Python Modules** | `1472` | `fractalpus/**/*.py` |
+| **Core Python Modules** | `1483` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `19` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |

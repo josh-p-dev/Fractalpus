@@ -1,0 +1,816 @@
+/// Native Blood v0.0.23 Memory Cone & Pheromone Assembler (`memory_cone`).
+/// Uses `std.SecureMap` for untrusted key deduplication. Zero `std.Unsafe`.
+namespace memory_cone
+
+pub const SCHEMA_VERSION: str = "1.0"
+pub const NATIVE_BACKEND: str = "native_blood_s0"
+pub const DEFAULT_DECAY_RATE: f64 = 0.05
+pub const DEFAULT_MAX_CHARS: u64 = 8192u64
+pub const DEFAULT_TOP_K: u64 = 5u64
+pub const FNV1A_OFFSET: u64 = 14695981039346656037u64
+pub const FNV1A_PRIME: u64 = 1099511628211u64
+
+pub struct ScarItem {
+    record_id: str,
+    summary: str,
+    scope: str,
+    globs: Vec<str>,
+    score: f64,
+    trust_tier: str,
+    active: bool,
+    status: str,
+}
+
+pub struct PheromoneItem {
+    key: str,
+    kind: str,
+    strength: f64,
+    deposited_at: f64,
+    reason: str,
+    scope: str,
+    has_ttl: bool,
+    ttl_s: f64,
+}
+
+pub struct RankedScar {
+    record_id: str,
+    summary: str,
+    scope: str,
+    score: f64,
+    trust_tier: str,
+}
+
+pub struct RankedPheromone {
+    key: str,
+    kind: str,
+    scope: str,
+    reason: str,
+    effective_strength: f64,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn normalize_glob_path(p: str) -> str {
+    let replaced: str = p.trim().replace("\\", "/")
+    let n: u64 = replaced.len()
+    let start: u64 = 0u64
+    while start + 1u64 < n && replaced.byte(start) == '.' && replaced.byte(start + 1u64) == '/' {
+        start += 2u64
+    }
+    while start < n && replaced.byte(start) == '/' {
+        start += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    let i: u64 = start
+    while i < n {
+        out.push_byte(ascii_lower_byte(replaced.byte(i)))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn glob_match_rec(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    let plen: u64 = pat.len()
+    let tlen: u64 = txt.len()
+    let p: u64 = pi
+    let t: u64 = ti
+    while p < plen {
+        let pb: u8 = pat.byte(p)
+        if pb == '*' {
+            let is_double: bool = p + 1u64 < plen && pat.byte(p + 1u64) == '*'
+            if is_double {
+                let next_p: u64 = p + 2u64
+                while next_p < plen && pat.byte(next_p) == '*' {
+                    next_p += 1u64
+                }
+                if next_p < plen && pat.byte(next_p) == '/' {
+                    let after_slash: u64 = next_p + 1u64
+                    if glob_match_rec(pat, after_slash, txt, t) {
+                        return true
+                    }
+                    let scan: u64 = t
+                    while scan < tlen {
+                        if txt.byte(scan) == '/' {
+                            if glob_match_rec(pat, after_slash, txt, scan + 1u64) {
+                                return true
+                            }
+                        }
+                        scan += 1u64
+                    }
+                    return false
+                }
+                let scan: u64 = t
+                while scan <= tlen {
+                    if glob_match_rec(pat, next_p, txt, scan) {
+                        return true
+                    }
+                    scan += 1u64
+                }
+                return false
+            } else {
+                let next_p: u64 = p + 1u64
+                let scan: u64 = t
+                while scan <= tlen {
+                    if glob_match_rec(pat, next_p, txt, scan) {
+                        return true
+                    }
+                    if scan == tlen || txt.byte(scan) == '/' {
+                        break
+                    }
+                    scan += 1u64
+                }
+                return false
+            }
+        } else if pb == '?' {
+            if t >= tlen || txt.byte(t) == '/' {
+                return false
+            }
+            p += 1u64
+            t += 1u64
+        } else {
+            if t >= tlen || txt.byte(t) != pb {
+                return false
+            }
+            p += 1u64
+            t += 1u64
+        }
+    }
+    t == tlen
+}
+
+pub fn glob_matches(pattern: str, candidate: str) -> bool {
+    let pat = normalize_glob_path(pattern)
+    let txt = normalize_glob_path(candidate)
+    if pat.is_empty() {
+        return true
+    }
+    if txt.is_empty() {
+        return false
+    }
+    if pat == txt {
+        return true
+    }
+    if glob_match_rec(pat, 0u64, txt, 0u64) {
+        return true
+    }
+    // Directory prefix match: pattern "a/b" matches "a/b/c"
+    if txt.starts_with(pat) && txt.len() > pat.len() && txt.byte(pat.len()) == '/' {
+        return true
+    }
+    false
+}
+
+pub fn matches_owned_globs(owned_globs: Vec<str>, candidate: str) -> bool {
+    if owned_globs.len() == 0u64 {
+        return true
+    }
+    for g in owned_globs {
+        if glob_matches(g, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn normalize_scar_trust_tier(raw: str) -> str {
+    let t = ascii_lower(raw.trim())
+    if t == "receipt_verified" {
+        return "receipt_verified"
+    }
+    if t == "unverified_note" || t == "unverified" {
+        return "unverified_note"
+    }
+    if t.is_empty() {
+        return "receipt_verified"
+    }
+    t
+}
+
+pub fn is_excluded_status(status: str) -> bool {
+    let s = ascii_lower(status.trim())
+    s == "retired" || s == "inactive" || s == "archived" || s == "superseded" || s == "revoked"
+}
+
+pub fn round6(x: f64) -> f64 {
+    if !std.f64.is_finite(x) {
+        return 0.0
+    }
+    let scaled: f64 = x * 1000000.0
+    let rounded: f64 = if scaled >= 0.0 {
+        std.f64.floor(scaled + 0.5)
+    } else {
+        std.f64.ceil(scaled - 0.5)
+    }
+    rounded / 1000000.0
+}
+
+pub fn compute_effective_strength(
+    strength: f64,
+    deposited_at: f64,
+    now_ts: f64,
+    decay_rate: f64,
+    has_ttl: bool,
+    ttl_s: f64,
+) -> f64 {
+    if !std.f64.is_finite(strength) || strength <= 0.0 {
+        return 0.0
+    }
+    let dt: f64 = std.f64.max(0.0, now_ts - deposited_at)
+    if has_ttl && (!std.f64.is_finite(ttl_s) || ttl_s <= 0.0 || dt >= ttl_s) {
+        return 0.0
+    }
+    let lam: f64 = std.f64.max(0.0, decay_rate)
+    let eff: f64 = strength * std.f64.exp((0.0 - lam) * dt)
+    if !std.f64.is_finite(eff) || eff <= 0.0 {
+        return 0.0
+    }
+    round6(eff)
+}
+
+@overflow(wrap)
+pub fn fnv1a_64(text: str) -> u64 {
+    let h: u64 = FNV1A_OFFSET
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u64 = text.byte(i).to_u64()
+        h = h ^ b
+        h = h * FNV1A_PRIME
+        i += 1u64
+    }
+    h
+}
+
+pub fn u64_to_hex16(val: u64) -> str {
+    let hex_chars: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    let idx: u64 = 0u64
+    while idx < 16u64 {
+        let nibble: u64 = (val >> shift) & 15u64
+        out.push_byte(hex_chars.byte(nibble))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+        idx += 1u64
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub fn fnv1a_64_hex(text: str) -> str {
+    u64_to_hex16(fnv1a_64(text))
+}
+
+pub fn truncate_word_boundary(text: str, max_chars: u64) -> str {
+    let n: u64 = text.len()
+    if max_chars == 0u64 {
+        return ""
+    }
+    if n <= max_chars {
+        return text.clone()
+    }
+    if max_chars <= 3u64 {
+        let out = std.bytes.Bytes.with_capacity(max_chars)
+        let i: u64 = 0u64
+        while i < max_chars {
+            out.push_byte(text.byte(i))
+            i += 1u64
+        }
+        return out.to_str() ?? ""
+    }
+    let limit: u64 = max_chars - 3u64
+    let cut: u64 = limit
+    // Walk back to a whitespace boundary if one exists past halfway
+    let scan: u64 = limit
+    while scan > 0u64 {
+        let ch: u8 = text.byte(scan)
+        if ch == ' ' || ch == '\n' || ch == '\t' {
+            cut = scan
+            break
+        }
+        scan -= 1u64
+    }
+    while cut > 0u64 {
+        let prev: u8 = text.byte(cut - 1u64)
+        if prev == ' ' || prev == '\n' || prev == '\t' {
+            cut -= 1u64
+        } else {
+            break
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(cut + 3u64)
+    let i: u64 = 0u64
+    while i < cut {
+        out.push_byte(text.byte(i))
+        i += 1u64
+    }
+    out.push_str("...")
+    out.to_str() ?? ""
+}
+
+priv fn scar_comes_before(a: RankedScar, b: RankedScar) -> bool {
+    if a.score > b.score {
+        return true
+    }
+    if a.score < b.score {
+        return false
+    }
+    a.record_id < b.record_id
+}
+
+priv fn pheromone_comes_before(a: RankedPheromone, b: RankedPheromone) -> bool {
+    let a_repel: bool = ascii_lower(a.kind) == "repel"
+    let b_repel: bool = ascii_lower(b.kind) == "repel"
+    if a_repel && !b_repel {
+        return true
+    }
+    if !a_repel && b_repel {
+        return false
+    }
+    if a.effective_strength > b.effective_strength {
+        return true
+    }
+    if a.effective_strength < b.effective_strength {
+        return false
+    }
+    if a.scope < b.scope {
+        return true
+    }
+    if a.scope > b.scope {
+        return false
+    }
+    a.key < b.key
+}
+
+priv fn sort_scars(items: Vec<RankedScar>) -> Vec<RankedScar> {
+    let out = items.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 && scar_comes_before(cur, out[j - 1u64]) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+priv fn sort_pheromones(items: Vec<RankedPheromone>) -> Vec<RankedPheromone> {
+    let out = items.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 && pheromone_comes_before(cur, out[j - 1u64]) {
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+pub fn render_block(
+    ranked_scars: Vec<RankedScar>,
+    ranked_pheromones: Vec<RankedPheromone>,
+    max_chars: u64,
+) -> str {
+    let lines: Vec<str> = []
+    lines.push("[Cone Memory & Pheromones]")
+    for p in ranked_pheromones {
+        if ascii_lower(p.kind) == "repel" {
+            let s = if p.scope.is_empty() { p.key.clone() } else { p.scope.clone() }
+            let sum = p.reason.clone()
+            lines.push("[repel:$s] $sum")
+        }
+    }
+    for sc in ranked_scars {
+        let rid = sc.record_id.clone()
+        let sum = sc.summary.clone()
+        lines.push("[scar:$rid] $sum")
+    }
+    for p in ranked_pheromones {
+        let k = ascii_lower(p.kind)
+        if k != "repel" {
+            let s = if p.scope.is_empty() { p.key.clone() } else { p.scope.clone() }
+            let sum = p.reason.clone()
+            lines.push("[$k:$s] $sum")
+        }
+    }
+    let joined = std.text.join(lines, "\n")
+    truncate_word_boundary(joined, max_chars)
+}
+
+priv fn json_get_str(obj: std.json.Value, key: str, fallback: str) -> str {
+    match try obj.get(key) {
+        .Ok(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => fallback,
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn json_get_f64(obj: std.json.Value, key: str, fallback: f64) -> f64 {
+    match try obj.get(key) {
+        .Ok(v) => match v.as_f64() {
+            .Some(x) => x,
+            .None => fallback,
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn json_get_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    match try obj.get(key) {
+        .Ok(v) => match v.as_u64() {
+            .Some(x) => x,
+            .None => match v.as_f64() {
+                .Some(fx) => if fx >= 0.0 { fx.to_u64() } else { fallback },
+                .None => fallback,
+            },
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn json_get_bool(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    match try obj.get(key) {
+        .Ok(v) => match v.as_bool() {
+            .Some(b) => b,
+            .None => fallback,
+        },
+        .Err(_) => fallback,
+    }
+}
+
+priv fn json_get_str_vec(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match try obj.get(key) {
+        .Ok(v) => {
+            if v.is_array() {
+                match try std.json.decode<Vec<str>>(std.json.encode(v)) {
+                    .Ok(xs) => return xs,
+                    .Err(_) => (),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+priv fn json_get_val_vec(obj: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match try obj.get(key) {
+        .Ok(v) => {
+            if v.is_array() {
+                match try std.json.decode<Vec<std.json.Value>>(std.json.encode(v)) {
+                    .Ok(xs) => return xs,
+                    .Err(_) => (),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+priv fn vec_str_to_json(xs: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    let n: u64 = xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        buf.push_str(std.json.encode(xs[i].clone()))
+        i += 1u64
+    }
+    buf.push_byte(']')
+    buf.to_str() ?? "[]"
+}
+
+priv fn ranked_scars_to_json(xs: Vec<RankedScar>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    let n: u64 = xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        let sc = xs[i].clone()
+        let rid = std.json.encode(sc.record_id)
+        let sum = std.json.encode(sc.summary)
+        let scp = std.json.encode(sc.scope)
+        let tt = std.json.encode(sc.trust_tier)
+        let scr = sc.score
+        buf.push_str("{\"record_id\":$rid,\"summary\":$sum,\"scope\":$scp,\"score\":$scr,\"trust_tier\":$tt}")
+        i += 1u64
+    }
+    buf.push_byte(']')
+    buf.to_str() ?? "[]"
+}
+
+priv fn ranked_pheromones_to_json(xs: Vec<RankedPheromone>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    let n: u64 = xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        let p = xs[i].clone()
+        let k = std.json.encode(p.key)
+        let kd = std.json.encode(p.kind)
+        let scp = std.json.encode(p.scope)
+        let rsn = std.json.encode(p.reason)
+        let eff = p.effective_strength
+        buf.push_str("{\"key\":$k,\"kind\":$kd,\"scope\":$scp,\"reason\":$rsn,\"effective_strength\":$eff}")
+        i += 1u64
+    }
+    buf.push_byte(']')
+    buf.to_str() ?? "[]"
+}
+
+priv fn process_request(raw_json: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let t0_ns: u64 = std.sys.Clock.now()
+    let root = match try std.json.decode<std.json.Value>(raw_json) {
+        .Ok(v) => v,
+        .Err(_) => return "{\"ok\":false,\"schema_version\":\"1.0\",\"error\":\"invalid_json\"}",
+    }
+
+    let owned_globs = json_get_str_vec(root, "owned_globs")
+    let now_ts: f64 = json_get_f64(root, "now_ts", 0.0)
+    let decay_rate: f64 = json_get_f64(root, "decay_rate", DEFAULT_DECAY_RATE)
+    let max_chars: u64 = json_get_u64(root, "max_chars", DEFAULT_MAX_CHARS)
+    let top_k: u64 = json_get_u64(root, "top_k", DEFAULT_TOP_K)
+
+    // Deduplicate untrusted scar record_ids with std.SecureMap
+    let seen_scars = match try std.SecureMap<str, bool>.new() {
+        .Ok(m) => m,
+        .Err(_) => return "{\"ok\":false,\"schema_version\":\"1.0\",\"error\":\"secure_map_init_failed\"}",
+    }
+    let scars_out: Vec<RankedScar> = []
+    let scars_arr = json_get_val_vec(root, "scars")
+    for item in scars_arr {
+                    let record_id = json_get_str(item, "record_id", "")
+                    if record_id.is_empty() {
+                        continue
+                    }
+                    if seen_scars.contains(record_id.clone()) {
+                        continue
+                    }
+                    let active = json_get_bool(item, "active", true)
+                    if !active {
+                        continue
+                    }
+                    let status = json_get_str(item, "status", "active")
+                    if is_excluded_status(status) {
+                        continue
+                    }
+                    let trust_tier = normalize_scar_trust_tier(json_get_str(item, "trust_tier", "receipt_verified"))
+                    if trust_tier == "unverified_note" {
+                        continue
+                    }
+                    let scope = json_get_str(item, "scope", "")
+                    let globs = json_get_str_vec(item, "globs")
+                    let matched: bool = if owned_globs.len() == 0u64 {
+                        true
+                    } else if globs.len() > 0u64 {
+                        for g in globs {
+                            if matches_owned_globs(owned_globs, g) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    } else if !scope.is_empty() {
+                        matches_owned_globs(owned_globs, scope)
+                    } else {
+                        true
+                    }
+                    if !matched {
+                        continue
+                    }
+                    seen_scars.insert(record_id.clone(), true)
+                    scars_out.push(RankedScar {
+                        record_id: record_id,
+                        summary: json_get_str(item, "summary", ""),
+                        scope: scope,
+                        score: round6(json_get_f64(item, "score", 0.0)),
+                        trust_tier: trust_tier,
+                    })
+    }
+
+    // Deduplicate untrusted pheromone keys with std.SecureMap
+    let seen_phero = match try std.SecureMap<str, bool>.new() {
+        .Ok(m) => m,
+        .Err(_) => return "{\"ok\":false,\"schema_version\":\"1.0\",\"error\":\"secure_map_init_failed\"}",
+    }
+    let phero_out: Vec<RankedPheromone> = []
+    let phero_arr = json_get_val_vec(root, "pheromones")
+    for item in phero_arr {
+                    let key = json_get_str(item, "key", "")
+                    if key.is_empty() {
+                        continue
+                    }
+                    if seen_phero.contains(key.clone()) {
+                        continue
+                    }
+                    let kind = ascii_lower(json_get_str(item, "kind", "attract"))
+                    let strength = json_get_f64(item, "strength", 0.0)
+                    let deposited_at = json_get_f64(item, "deposited_at", 0.0)
+                    let has_ttl: bool = false
+                    let ttl_s: f64 = 0.0
+                    match try item.get("ttl_s") {
+                        .Ok(tv) => match tv.as_f64() {
+                            .Some(tx) => {
+                                has_ttl = true
+                                ttl_s = tx
+                            },
+                            .None => (),
+                        },
+                        .Err(_) => (),
+                    }
+                    let eff = compute_effective_strength(strength, deposited_at, now_ts, decay_rate, has_ttl, ttl_s)
+                    if eff <= 0.0 {
+                        continue
+                    }
+                    let scope = json_get_str(item, "scope", key)
+                    if !matches_owned_globs(owned_globs, scope) {
+                        continue
+                    }
+                    let p_reason_raw = json_get_str(item, "reason", "")
+                    let p_reason = if !p_reason_raw.is_empty() {
+                        p_reason_raw
+                    } else {
+                        let p_sum = json_get_str(item, "summary", "")
+                        if !p_sum.is_empty() { p_sum } else { key.clone() }
+                    }
+                    seen_phero.insert(key.clone(), true)
+                    phero_out.push(RankedPheromone {
+                        key: key,
+                        kind: kind,
+                        scope: scope,
+                        reason: p_reason,
+                        effective_strength: eff,
+                    })
+    }
+
+    let sorted_scars = sort_scars(scars_out)
+    let top_scars: Vec<RankedScar> = []
+    let sn: u64 = sorted_scars.len()
+    let si: u64 = 0u64
+    while si < sn && si < top_k {
+        top_scars.push(sorted_scars[si].clone())
+        si += 1u64
+    }
+
+    let sorted_pheros = sort_pheromones(phero_out)
+    let top_pheros: Vec<RankedPheromone> = []
+    let pn: u64 = sorted_pheros.len()
+    let pi: u64 = 0u64
+    while pi < pn && pi < top_k {
+        top_pheros.push(sorted_pheros[pi].clone())
+        pi += 1u64
+    }
+
+    let block = render_block(top_scars, top_pheros, max_chars)
+    let digest = fnv1a_64_hex(block)
+    let t1_ns: u64 = std.sys.Clock.now()
+    let elapsed_ns: u64 = if t1_ns >= t0_ns { t1_ns - t0_ns } else { 0u64 }
+    let elapsed_ms: f64 = elapsed_ns.to_f64() / 1000000.0
+
+    let sv = std.json.encode(SCHEMA_VERSION)
+    let bk = std.json.encode(NATIVE_BACKEND)
+    let blk = std.json.encode(block)
+    let dg = std.json.encode(digest)
+    let og = vec_str_to_json(owned_globs)
+    let rs = ranked_scars_to_json(top_scars)
+    let rp = ranked_pheromones_to_json(top_pheros)
+
+    "{\"ok\":true,\"schema_version\":$sv,\"backend\":$bk,\"block\":$blk,\"memory_cone_digest\":$dg,\"owned_globs\":$og,\"ranked_scars\":$rs,\"ranked_pheromones\":$rp,\"native_elapsed_ms\":$elapsed_ms}"
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    let input_path: str = ""
+    let i: u64 = 0u64
+    let argc: u64 = args.len()
+    while i < argc {
+        if args[i] == "--input" && i + 1u64 < argc {
+            input_path = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let raw: str = if !input_path.is_empty() {
+        let read_opt: Option<str> = try std.sys.Fs.read_text(input_path)
+        match read_opt {
+            .Some(s) => s,
+            .None => {
+                write_line("{\"ok\":false,\"schema_version\":\"1.0\",\"error\":\"input_read_failed\"}")
+                return 1u8
+            },
+        }
+    } else {
+        let stdin_buf = std.bytes.Bytes.with_capacity(65536u64)
+        match try std.sys.Stdio.read_in_max(mut stdin_buf, 16777216u64) {
+            .Ok(_) => stdin_buf.to_str() ?? "",
+            .Err(_) => {
+                write_line("{\"ok\":false,\"schema_version\":\"1.0\",\"error\":\"stdin_read_failed\"}")
+                return 1u8
+            },
+        }
+    }
+
+    let resp = process_request(raw)
+    write_line(resp)
+    0u8
+}
+
+test "glob matching wildcards and normalization" {
+    assert glob_matches("src/**/*.py", "./src/a/b/main.py")
+    assert glob_matches("src/*.py", "SRC/app.py")
+    assert !glob_matches("src/*.py", "src/sub/app.py")
+    assert glob_matches("src/?.py", "src/a.py")
+    assert !glob_matches("src/?.py", "src/ab.py")
+    assert glob_matches("fractalpus/memory", "fractalpus/memory/cone.py")
+}
+
+test "pheromone decay and TTL expiry" {
+    let fresh = compute_effective_strength(1.0, 100.0, 100.0, 0.05, true, 60.0)
+    assert fresh == 1.0
+    let decayed = compute_effective_strength(1.0, 100.0, 110.0, 0.05, true, 60.0)
+    assert decayed > 0.60 && decayed < 0.61
+    let expired = compute_effective_strength(1.0, 100.0, 160.0, 0.05, true, 60.0)
+    assert expired == 0.0
+    let non_pos_ttl = compute_effective_strength(1.0, 100.0, 101.0, 0.05, true, 0.0)
+    assert non_pos_ttl == 0.0
+}
+
+test "scar trust tier normalization and excluded status" {
+    assert normalize_scar_trust_tier("receipt_verified") == "receipt_verified"
+    assert normalize_scar_trust_tier("unverified") == "unverified_note"
+    assert normalize_scar_trust_tier("UNVERIFIED_NOTE") == "unverified_note"
+    assert is_excluded_status("retired")
+    assert is_excluded_status("ARCHIVED")
+    assert !is_excluded_status("active")
+}
+
+test "fnv1a 64-bit known vectors" {
+    assert fnv1a_64_hex("") == "cbf29ce484222325"
+    assert fnv1a_64_hex("foobar") == "85944171f73967e8"
+}
+
+test "truncate word boundary" {
+    let t = truncate_word_boundary("alpha beta gamma delta", 15u64)
+    assert t == "alpha beta..."
+}
+
+test "deterministic ranking repel first" {
+    let ps: Vec<RankedPheromone> = []
+    ps.push(RankedPheromone { key: "k1", kind: "attract", scope: "a", reason: "r1", effective_strength: 0.9 })
+    ps.push(RankedPheromone { key: "k2", kind: "repel", scope: "b", reason: "r2", effective_strength: 0.2 })
+    let sorted = sort_pheromones(ps)
+    assert sorted[0].kind == "repel"
+    assert sorted[1].kind == "attract"
+}

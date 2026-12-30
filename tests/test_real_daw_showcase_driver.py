@@ -6,8 +6,10 @@ import hashlib
 import json
 import math
 import struct
+import subprocess
 import wave
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -28,6 +30,7 @@ from fractalpus.ghost_hands.real_daw_showcase_driver import (
     RealDawWmClassViolationError,
     assemble_real_daw_showcase,
     build_real_daw_action_plan,
+    run_real_daw_docker_seat,
     validate_real_daw_actions,
     validate_real_daw_command,
     validate_real_daw_output_dir,
@@ -421,3 +424,75 @@ def test_cli_dispatch_plan_verify_wav_and_manifest(
     assert rc_manifest == 0
     manifest_payload = json.loads(capsys.readouterr().out)
     assert manifest_payload["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Live Docker Seat (Openbox + PulseAudio + 30x0.5s WM_CLASS + XTest + WAV/PNG)
+# ---------------------------------------------------------------------------
+
+
+def test_run_real_daw_docker_seat_live_openbox_pulse_xtest_and_captures(tmp_path: Path) -> None:
+    out_dir = tmp_path / "live_seat_out"
+    seen_commands: list[list[str]] = []
+
+    def fake_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_commands.append(cmd)
+        if "inspect" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+        # Simulate container writing before/after PNGs and live PulseAudio WAV
+        (out_dir / "lmms_before.png").write_bytes(b"\x89PNG\r\n\x1a\nbefore")
+        (out_dir / "lmms_after.png").write_bytes(b"\x89PNG\r\n\x1a\nafter")
+        _write_orchestral_chord_wav(out_dir / "lmms_orchestral_live.wav")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout='WM_CLASS(STRING) = "lmms", "LMMS"\n',
+            stderr="",
+        )
+
+    res = run_real_daw_docker_seat(
+        output_dir=out_dir,
+        daw="lmms",
+        duration_s=8.0,
+        display=99,
+        live=True,
+        runner=fake_runner,
+    )
+
+    assert res["ok"] is True
+    assert res["verification_level"] == "live_verified"
+    assert res["wm_class_verification"]["daw_name"] == "lmms"
+
+    # Verify container shell script contains Openbox, PulseAudio null sink, 30x0.5s loop, x11grab, pulse monitor
+    docker_run_cmd = seen_commands[-1]
+    shell_script = docker_run_cmd[-1]
+    assert "Xvfb :99 -screen 0 1280x720x24" in shell_script
+    assert "openbox >/dev/null 2>&1 &" in shell_script
+    assert "pulseaudio --start --exit-idle-time=-1" in shell_script
+    assert "pactl load-module module-null-sink sink_name=studio_out" in shell_script
+    assert "for i in $(seq 1 30)" in shell_script
+    assert "wmctrl -lx" in shell_script
+    assert "xdotool search --class lmms" in shell_script
+    assert 'xprop -id "$wid" WM_CLASS' in shell_script
+    assert "ffmpeg -y -f x11grab" in shell_script
+    assert "ffmpeg -y -f pulse -i studio_out.monitor -t 8" in shell_script
+    assert "xdotool key space" in shell_script
+    assert "fluidsynth" not in shell_script.lower()
+    assert "lmms -r" not in shell_script.lower()
+    assert "lmms render" not in shell_script.lower()
+
+    # Verify generated XTest script
+    xtest_script = Path(res["xtest_script_path"]).read_text(encoding="utf-8")
+    assert "xdotool mousemove --sync" in xtest_script
+    assert "fluidsynth" not in xtest_script.lower()
+
+    # Verify captured WAV/PNG paths and WAV quality gate
+    assert res["captured_wav_exists"] is True
+    assert res["before_png_exists"] is True
+    assert res["after_png_exists"] is True
+    assert Path(res["captured_wav_path"]) == out_dir / "lmms_orchestral_live.wav"
+    assert Path(res["before_png_path"]) == out_dir / "lmms_before.png"
+    assert Path(res["after_png_path"]) == out_dir / "lmms_after.png"
+    assert res["wav_quality"] is not None
+    assert res["wav_quality"]["passed"] is True
+    assert res["wav_quality"]["exit_code"] == 0

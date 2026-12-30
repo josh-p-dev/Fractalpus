@@ -275,3 +275,109 @@ def test_compute_3seat_concurrency_dynamic_headroom() -> None:
     )
     assert low_headroom >= 1
     assert low_headroom <= 3
+
+
+def test_default_seat_runner_with_real_shared_world_state_fabric(tmp_path: Path) -> None:
+    """Regression test: _default_seat_runner uses real SharedWorldStateFabric signatures."""
+    from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
+
+    real_fabric = SharedWorldStateFabric(prefer_native=False)
+    output_dir = tmp_path / "default_real_fabric"
+    manifest, manifest_path = run_real_3seat_studio_choreography(
+        output_dir=output_dir,
+        live=False,
+        seat_runners=None,
+        fabric=real_fabric,
+        cursor_probe=lambda: (250, 250),
+    )
+
+    assert manifest.passed is True, f"Violations: {manifest.violations}"
+    assert manifest.exit_code == 0
+    assert manifest_path.is_file()
+
+    ws = manifest.world_state_proof
+    assert ws["polyhaven_handoff_ok"] is True
+    assert ws["atlas_entries"] >= 1
+    assert ws["atlas_hits"] >= 1
+    assert ws["grounding_cache_hits"] >= 1
+    assert ws["model_slug"] == "jev-1.16.0"
+
+    assert manifest.purity_audit is not None
+    assert manifest.purity_audit.get("ok") is True
+    assert manifest.purity_audit.get("chain_verified") is True
+
+
+def test_av_mux_and_purity_audit_with_real_frames_and_wav(tmp_path: Path) -> None:
+    """Verify real .png frames and .wav audio flow into av_mux_proof and purity_audit."""
+    from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
+
+    real_fabric = SharedWorldStateFabric(prefer_native=False)
+    mux_calls: list[tuple[list[Path], Path, Path]] = []
+
+    def fake_mux(frames: list[Path], wav_path: Path, mp4_path: Path) -> dict[str, Any]:
+        mux_calls.append((list(frames), wav_path, mp4_path))
+        mp4_path.write_bytes(b"ftypmp42-test-showcase")
+        return {"ok": True, "frame_count": len(frames)}
+
+    def make_media_runners() -> dict[str, Any]:
+        base = _make_concurrent_runners(0.01)
+
+        def browser_with_png(**kwargs: Any) -> dict[str, Any]:
+            res = base[SEAT_BROWSER](**kwargs)
+            out_dir: Path = kwargs["output_dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            f1 = out_dir / "browser_before.png"
+            f2 = out_dir / "browser_after.png"
+            f1.write_bytes(b"\x89PNG\r\n\x1a\nbrowser-before")
+            f2.write_bytes(b"\x89PNG\r\n\x1a\nbrowser-after")
+            res["artifacts"]["frames"] = [str(f1), str(f2)]
+            res["artifacts"]["png_paths"] = [str(f1), str(f2)]
+            return res
+
+        def blender_with_png(**kwargs: Any) -> dict[str, Any]:
+            res = base[SEAT_BLENDER](**kwargs)
+            out_dir: Path = kwargs["output_dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            f1 = out_dir / "blender_before.png"
+            f2 = out_dir / "blender_after.png"
+            f1.write_bytes(b"\x89PNG\r\n\x1a\nblender-before")
+            f2.write_bytes(b"\x89PNG\r\n\x1a\nblender-after")
+            res["artifacts"]["frames"] = [str(f1), str(f2)]
+            res["artifacts"]["png_paths"] = [str(f1), str(f2)]
+            return res
+
+        def audio_with_wav(**kwargs: Any) -> dict[str, Any]:
+            res = base[SEAT_AUDIO](**kwargs)
+            out_dir: Path = kwargs["output_dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            wav = out_dir / "daw_export.wav"
+            wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            res["artifacts"]["wav_path"] = str(wav)
+            return res
+
+        return {
+            SEAT_BROWSER: browser_with_png,
+            SEAT_BLENDER: blender_with_png,
+            SEAT_AUDIO: audio_with_wav,
+        }
+
+    output_dir = tmp_path / "media_mux_out"
+    manifest, _ = run_real_3seat_studio_choreography(
+        output_dir=output_dir,
+        live=False,
+        seat_runners=make_media_runners(),
+        fabric=real_fabric,
+        cursor_probe=lambda: (400, 300),
+        mux_fn=fake_mux,
+    )
+
+    assert manifest.passed is True
+    assert manifest.av_mux_proof["status"] == "ok"
+    assert manifest.av_mux_proof["sha256"] is not None
+    assert len(mux_calls) == 1
+    assert len(mux_calls[0][0]) == 4
+    assert mux_calls[0][1].name == "daw_export.wav"
+
+    assert manifest.purity_audit is not None
+    assert manifest.purity_audit.get("ok") is True
+    assert manifest.purity_audit.get("chain_verified") is True

@@ -61,17 +61,20 @@ def _resolve_ops_dir(root: Path, *, filename: str | None = None) -> Path:
     ``scripts.config_loader.resolve_ops_root``), falling back to
     ``root / ".ops"`` so ``python -I`` / isolated runs never crash.
 
-    Fast path: if neither loader module is already imported, ``root`` is not a
-    linked git worktree (``.git`` is not a file), and ``root / ".ops"`` exists,
-    return ``root / ".ops"`` directly without paying loader import overhead.
+    Strictly scopes non-git directories (e.g. an empty stranger temp dir) and
+    standalone git repo roots to ``root / ".ops"`` so unrelated parent or temp
+    ``.ops/`` shift-card fixtures never bleed into ``fractalpus status``.
     """
+    is_linked_worktree = (root / ".git").is_file()
+    if not is_linked_worktree:
+        if (root / ".ops").is_dir() or (root / ".git").is_dir():
+            return root / ".ops"
+        # Not a git repo root and no local .ops: only inherit if inside a git repo.
+        has_git_ancestor = any((anc / ".git").exists() for anc in root.parents)
+        if not has_git_ancestor:
+            return root / ".ops"
+
     mod_names = ("fractalpus.config_loader", "scripts.config_loader")
-    if (
-        not any(m in sys.modules for m in mod_names)
-        and not (root / ".git").is_file()
-        and (root / ".ops").is_dir()
-    ):
-        return root / ".ops"
     for mod_name in mod_names:
         try:
             mod = sys.modules.get(mod_name)

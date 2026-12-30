@@ -299,10 +299,15 @@ def resolve_cul_cli_binary(
             if candidate.is_file():
                 return candidate
 
-    exe_names = (
-        ("ghost-hands-cli.exe", "ghost-hands-cli", "cul_cli.exe", "cul_cli")
+    modern_exe_names = (
+        ("ghost-hands.exe", "ghost-hands", "ghost-hands-cli.exe", "ghost-hands-cli")
         if _is_windows()
-        else ("ghost-hands-cli", "ghost-hands-cli.exe", "cul_cli", "cul_cli.exe")
+        else ("ghost-hands", "ghost-hands-cli", "ghost-hands.exe", "ghost-hands-cli.exe")
+    )
+    legacy_exe_names = (
+        ("cul_cli.exe", "cul_cli")
+        if _is_windows()
+        else ("cul_cli", "cul_cli.exe")
     )
     if repo_root is not None:
         root: Path | None = Path(repo_root).expanduser()
@@ -310,32 +315,38 @@ def resolve_cul_cli_binary(
         resolved_file = Path(__file__).resolve()
         root = resolved_file.parents[2] if len(resolved_file.parents) > 2 else None
 
-    if root is not None:
-        for profile in ("release", "debug"):
-            for exe_name in exe_names:
-                candidate = root / "crates" / "fractalpus-cul" / "target" / profile / exe_name
-                if candidate.is_file():
-                    return candidate
-
+    search_dirs: list[Path] = []
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app_data:
-        local_bin_dir = Path(local_app_data).expanduser() / "fractalpus" / "bin"
-        for exe_name in exe_names:
-            candidate = local_bin_dir / exe_name
-            if candidate.is_file():
-                return candidate
+        search_dirs.append(Path(local_app_data).expanduser() / "fractalpus" / "bin")
+    if root is not None:
+        for profile in ("release", "debug"):
+            search_dirs.append(root / "target" / profile)
+            search_dirs.append(root / "crates" / "fractalpus-ghost-hands" / "target" / profile)
+            search_dirs.append(root / "crates" / "fractalpus-cul" / "target" / profile)
 
-    which_names = (
-        ("ghost-hands-cli", "ghost-hands-cli.exe", "cul_cli", "cul_cli.exe")
+    modern_which = (
+        ("ghost-hands", "ghost-hands.exe", "ghost-hands-cli", "ghost-hands-cli.exe")
         if _is_windows()
-        else ("ghost-hands-cli", "cul_cli")
+        else ("ghost-hands", "ghost-hands-cli")
     )
-    for name in which_names:
-        which_path = shutil.which(name)
-        if which_path:
-            candidate = Path(which_path)
-            if candidate.is_file():
-                return candidate
+    legacy_which = ("cul_cli", "cul_cli.exe") if _is_windows() else ("cul_cli",)
+
+    for exe_names, which_names in (
+        (modern_exe_names, modern_which),
+        (legacy_exe_names, legacy_which),
+    ):
+        for directory in search_dirs:
+            for exe_name in exe_names:
+                candidate = directory / exe_name
+                if candidate.is_file():
+                    return candidate
+        for name in which_names:
+            which_path = shutil.which(name)
+            if which_path:
+                candidate = Path(which_path)
+                if candidate.is_file():
+                    return candidate
     return None
 
 

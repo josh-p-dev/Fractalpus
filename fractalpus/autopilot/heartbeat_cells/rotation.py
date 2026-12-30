@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.multi_repo_hub import resolve_repo_scoped_parent_cid
 from fractalpus.bus.reap_orphans import card_worktree
 from fractalpus.bus_io import file_lock
 
@@ -28,6 +30,54 @@ YELLOW_ROTATION_ALERT_COOLDOWN_SEC: float = 300.0
 RED_AUTO_ROTATION_GRACE_SEC: float = 60.0
 AUTO_ROTATION_RETRY_COOLDOWN_SEC: float = 120.0
 _SLOT_SHIFT_NUM_RE = re.compile(r"^(.*?)(_s|_shift)(\d+)$", re.IGNORECASE)
+
+
+def _normalize_repo_root(repo_root: str | Path | None) -> str:
+    """Normalize a repository root path for cross-OS comparison and keying."""
+    raw = str(repo_root or "").strip()
+    if not raw:
+        return ""
+    try:
+        resolved = str(Path(raw).expanduser().resolve())
+    except OSError:
+        resolved = os.path.abspath(raw)
+    return os.path.normcase(resolved) if os.name == "nt" else resolved
+
+
+def _rotation_single_flight_key(
+    repo_root: str | Path | None,
+    source_cid: str,
+    target_slot: str,
+) -> str:
+    """Build a deterministic single-flight lock/claim key scoped to (repo_root, source_cid, target_slot)."""
+    norm_repo = _normalize_repo_root(repo_root)
+    norm_cid = str(source_cid or "").strip().lower()
+    norm_slot = str(target_slot or "").strip().lower()
+    digest = hashlib.sha256(f"{norm_repo}|{norm_cid}|{norm_slot}".encode()).hexdigest()[:24]
+    safe_cid_fn = _f("_safe_inbox_cid", _safe_inbox_cid)
+    cid_prefix = safe_cid_fn(norm_cid)[:16] or "unknown"
+    return f"{cid_prefix}_{digest}"
+
+
+def _card_belongs_to_repo(card: dict[str, Any] | None, repo_root: str | Path | None) -> bool:
+    """Return True if ``card`` belongs to ``repo_root`` (fail-open when card lacks repo metadata)."""
+    if not isinstance(card, dict):
+        return False
+    norm_target = _normalize_repo_root(repo_root)
+    if not norm_target:
+        return True
+    cw_fn = _f("card_worktree", card_worktree)
+    candidates: list[str] = []
+    for key in ("repo_root", "workspace_root", "worktree", "cwd"):
+        raw = card.get(key)
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(raw.strip())
+    wt = cw_fn(card)
+    if isinstance(wt, str) and wt.strip():
+        candidates.append(wt.strip())
+    if not candidates:
+        return True
+    return any(_normalize_repo_root(c) == norm_target for c in candidates)
 
 
 def _write_claim_atomic(claim_path: Path, payload: dict[str, Any]) -> None:
@@ -885,11 +935,14 @@ class _RotationMixin:
         )
         norm_lvl = str(lvl or "").strip().upper()
         card_role = str(card.get("role") or card.get("pcp_role") or "").strip().lower()
+        target_slot = self._next_rotated_slot(card, cid, norm_lvl).strip().lower()
 
         for other_cid, other_card in cards_map.items():
             if not other_cid or other_cid.strip().lower() == norm_cid:
                 continue
             if self._is_entry_completed_or_inactive(other_card):
+                continue
+            if not _card_belongs_to_repo(other_card, self.repo_root):
                 continue
             other_lvl = str(other_card.get("level") or "").strip().upper()
             if other_lvl != norm_lvl:
@@ -917,6 +970,9 @@ class _RotationMixin:
                 for p in linked_parents
             ):
                 return other_cid, "active_successor_card"
+            other_slot = str(other_card.get("slot") or "").strip().lower()
+            if target_slot and other_slot and other_slot == target_slot:
+                return other_cid, "active_target_slot_successor"
 
         if norm_lvl == "L0":
             read_json = _f("_read_json", _read_json)
@@ -947,7 +1003,10 @@ class _RotationMixin:
                 if not l0_cid or l0_cid.lower() == norm_cid:
                     continue
                 l0_card = cards_map.get(l0_cid)
-                if l0_card is not None and self._is_entry_completed_or_inactive(l0_card):
+                if l0_card is not None and (
+                    self._is_entry_completed_or_inactive(l0_card)
+                    or not _card_belongs_to_repo(l0_card, self.repo_root)
+                ):
                     continue
                 return l0_cid, "bus_directory_l0_rebound"
 
@@ -1103,11 +1162,11 @@ class _RotationMixin:
                 return defer_event
 
         # Mark attempt timestamp atomically before spawning so concurrent ticks never double-spawn.
-        safe_cid_fn = _f("_safe_inbox_cid", _safe_inbox_cid)
+        sf_key = _rotation_single_flight_key(workspace_root, cid, next_slot)
         claim_dir = ops_dir / "autopilot" / "rotation_locks"
         claim_dir.mkdir(parents=True, exist_ok=True)
-        claim_path = claim_dir / f"{safe_cid_fn(cid)}.claim.json"
-        lock_path = claim_dir / f"{safe_cid_fn(cid)}.lock"
+        claim_path = claim_dir / f"{sf_key}.claim.json"
+        lock_path = claim_dir / f"{sf_key}.lock"
         claim_acquired = False
         with file_lock(lock_path, timeout_s=5.0):
             existing_claim = read_json(claim_path, None) if claim_path.is_file() else None
@@ -1177,6 +1236,8 @@ class _RotationMixin:
                 json.dump(
                     {
                         "from_cid": cid,
+                        "single_flight_key": sf_key,
+                        "repo_root": workspace_root,
                         "pid": os.getpid(),
                         "status": "in_progress",
                         "started_at": now,
@@ -1233,11 +1294,28 @@ class _RotationMixin:
             launch_cmd.extend(["--shifts-dir", str(self.shifts_dir)])
         if lvl == "L0":
             l0_model = self._resolve_l0_successor_model()
-            launch_cmd.extend(["--model", l0_model, "--allow-l0-model", "--goal", "--no-gh-issue"])
+            launch_cmd.extend(
+                [
+                    "--parent-cid",
+                    cid,
+                    "--model",
+                    l0_model,
+                    "--allow-l0-model",
+                    "--goal",
+                    "--no-gh-issue",
+                ]
+            )
         else:
             launch_cmd.append("--auto-role-layer")
-            if parent_cid and parent_cid != cid:
-                launch_cmd.extend(["--parent-cid", parent_cid])
+            effective_parent_cid = parent_cid
+            if effective_parent_cid and isinstance(all_cards_by_cid, dict):
+                parent_card = all_cards_by_cid.get(effective_parent_cid)
+                if parent_card is not None and not _card_belongs_to_repo(parent_card, workspace_root):
+                    effective_parent_cid = str(
+                        resolve_repo_scoped_parent_cid(workspace_root, shifts_dir=self.shifts_dir) or ""
+                    ).strip()
+            if effective_parent_cid and effective_parent_cid != cid:
+                launch_cmd.extend(["--parent-cid", effective_parent_cid])
             if epic_issue and ticket_issue:
                 launch_cmd.extend(["--epic", epic_issue, "--issue", ticket_issue])
             elif ticket_issue:
@@ -1257,10 +1335,20 @@ class _RotationMixin:
             import subprocess as _sub
             from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
+            launch_env = dict(os.environ)
+            for _env_key in (
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "FRACTALPUS_CONVERSATION_ID",
+                "FRACTALPUS_PARENT_CID",
+            ):
+                launch_env.pop(_env_key, None)
+            launch_env["FRACTALPUS_REPO_ROOT"] = workspace_root
+
             try:
                 proc = _sub.Popen(
                     launch_cmd,
                     cwd=str(self.repo_root),
+                    env=launch_env,
                     stdin=_sub.DEVNULL,
                     stdout=_sub.DEVNULL,
                     stderr=_sub.DEVNULL,
@@ -1269,6 +1357,8 @@ class _RotationMixin:
                 _update_claim(
                     {
                         "from_cid": cid,
+                        "single_flight_key": sf_key,
+                        "repo_root": workspace_root,
                         "pid": proc.pid,
                         "status": "dispatched",
                         "started_at": now,
@@ -1299,6 +1389,8 @@ class _RotationMixin:
                 _update_claim(
                     {
                         "from_cid": cid,
+                        "single_flight_key": sf_key,
+                        "repo_root": workspace_root,
                         "pid": os.getpid(),
                         "status": "failed",
                         "started_at": now,
@@ -1339,6 +1431,8 @@ class _RotationMixin:
             _update_claim(
                 {
                     "from_cid": cid,
+                    "single_flight_key": sf_key,
+                    "repo_root": workspace_root,
                     "pid": os.getpid(),
                     "status": "failed",
                     "started_at": now,
@@ -1368,6 +1462,8 @@ class _RotationMixin:
         _update_claim(
             {
                 "from_cid": cid,
+                "single_flight_key": sf_key,
+                "repo_root": workspace_root,
                 "pid": os.getpid(),
                 "status": "completed",
                 "started_at": now,

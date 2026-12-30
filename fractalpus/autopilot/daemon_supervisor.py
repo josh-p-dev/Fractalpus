@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import atexit
 import dataclasses
+import errno
 import json
 import logging
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -34,7 +36,6 @@ from fractalpus.autopilot.cross_os_proc import (
     CrashRestartPolicy,
     ProcessIdentity,
     SupervisorSelfHealer,
-    atomic_write_lockfile,
     build_pid_lock_payload,
     get_process_identity,
     inspect_pid_lock,
@@ -376,9 +377,62 @@ def _utc_iso(ts: float | None = None) -> str:
     return utc_iso(ts if ts is not None else _now_ts())
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
-    """Atomically write JSON via temp file in same directory + fsync + os.replace."""
-    return atomic_write_lockfile(path, payload)
+def _is_transient_windows_replace_error(exc: OSError) -> bool:
+    """Return True if ``exc`` is a transient Windows file-replace lock error."""
+    if isinstance(exc, PermissionError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (5, 32, 33):
+        return True
+    return exc.errno in (errno.EACCES, errno.EBUSY)
+
+
+def _atomic_write_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    max_retries: int = 6,
+    base_delay_sec: float = 0.02,
+    max_delay_sec: float = 0.5,
+    replace_fn: Callable[[str | Path, str | Path], Any] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+) -> Path:
+    """Atomically write JSON via same-dir temp file + fsync + bounded retry os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    do_replace = replace_fn or os.replace
+    do_sleep = sleep_fn or time.sleep
+    replaced = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        attempts = max(0, int(max_retries))
+        for attempt in range(attempts + 1):
+            try:
+                do_replace(tmp_path, path)
+                replaced = True
+                return path
+            except OSError as exc:
+                if not _is_transient_windows_replace_error(exc) or attempt >= attempts:
+                    raise
+                delay = min(max_delay_sec, base_delay_sec * (2**attempt))
+                jittered_delay = delay * random.uniform(0.5, 1.0)
+                do_sleep(jittered_delay)
+        return path
+    finally:
+        if not replaced:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _read_json(path: Path, default: Any) -> Any:

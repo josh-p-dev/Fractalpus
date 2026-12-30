@@ -411,6 +411,41 @@ class TabExecutionResult:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class AssetAcquisitionTask:
+    """A single parallel asset acquisition task executed via the tab-group broker."""
+
+    url: str
+    asset_id: str
+    expected_sha256: str
+    download_path: str | Path | None = None
+    hardware_steps: tuple[Mapping[str, Any], ...] = ()
+    profile_id: str | None = None
+    tab_group_id: str | None = None
+    capture_filename: str | None = None
+
+
+@dataclass
+class AssetAcquisitionResult:
+    """Structured result for a single parallel asset acquisition task."""
+
+    asset_id: str
+    url: str
+    ok: bool
+    lease_id: str = ""
+    profile_id: str = ""
+    tab_group_id: str = ""
+    capture_path: str = ""
+    download_path: str = ""
+    sha256_verified: bool = False
+    actual_sha256: str = ""
+    hardware_actions_executed: int = 0
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass
 class BrowserExecutorConfig:
     """Configuration for :class:`BrowserExecutor`."""
@@ -1502,6 +1537,144 @@ class BrowserExecutor:
 
         return list(await asyncio.gather(*(_run(t) for t in tasks)))
 
+    async def acquire_parallel_assets(
+        self,
+        tasks: Sequence[AssetAcquisitionTask],
+        *,
+        broker: Any | None = None,
+        hardware_dispatcher: Any | None = None,
+        profiles_root: Path | str | None = None,
+    ) -> list[AssetAcquisitionResult]:
+        """Acquire parallel assets via disjoint multi-profile tab-group broker leases."""
+        check_kill_switch(self.config.ops_dir)
+        if not tasks:
+            return []
+
+        from fractalpus.ghost_hands.real_browser_bridge import (
+            CanonLawViolationError,
+            MultiProfileTabGroupBroker,
+            validate_local_capture_path,
+            verify_download_sha256,
+        )
+
+        active_broker = (
+            broker
+            if broker is not None
+            else MultiProfileTabGroupBroker(
+                ops_dir=self.config.ops_dir,
+                profiles_root=profiles_root,
+            )
+        )
+        concurrency = active_broker.compute_headroom_capacity(len(tasks))
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def _acquire(idx: int, task: AssetAcquisitionTask) -> AssetAcquisitionResult:
+            async with sem:
+                try:
+                    validated_url = validate_navigation_url(
+                        task.url,
+                        allow_loopback=self.config.allow_loopback,
+                        loopback_grant=self.config.loopback_grant,
+                        allowed_origins=self.config.allowed_origins,
+                    )
+                except (SsrfBlockedError, BlockedOriginError) as exc:
+                    return AssetAcquisitionResult(
+                        asset_id=task.asset_id,
+                        url=task.url,
+                        ok=False,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+
+                lease = active_broker.acquire_lease(
+                    task.profile_id or f"profile-{idx}-{task.asset_id}",
+                    owner_id=task.asset_id,
+                    tab_group_id=task.tab_group_id,
+                )
+                capture_path_str = ""
+                executed = 0
+                dl_path_str = str(task.download_path) if task.download_path is not None else ""
+                try:
+                    if task.capture_filename:
+                        resolved_capture = validate_local_capture_path(
+                            Path(lease.capture_dir) / task.capture_filename,
+                            ops_dir=self.config.ops_dir,
+                        )
+                        capture_path_str = str(resolved_capture)
+
+                    for step in task.hardware_steps:
+                        step_params = step.get("params") if isinstance(step.get("params"), Mapping) else None
+                        active_broker.dispatch_hardware_mutation(
+                            lease.lease_id,
+                            action=str(step.get("action", "")),
+                            mechanism=str(step.get("mechanism", "")),
+                            params=step_params,
+                            hardware_dispatcher=hardware_dispatcher,
+                        )
+                        executed += 1
+
+                    sha_res = verify_download_sha256(task.download_path or "", task.expected_sha256)
+                    if not sha_res["ok"]:
+                        return AssetAcquisitionResult(
+                            asset_id=task.asset_id,
+                            url=validated_url,
+                            ok=False,
+                            lease_id=lease.lease_id,
+                            profile_id=lease.profile_id,
+                            tab_group_id=lease.tab_group_id,
+                            capture_path=capture_path_str,
+                            download_path=dl_path_str,
+                            sha256_verified=False,
+                            actual_sha256=sha_res["actual_sha256"],
+                            hardware_actions_executed=executed,
+                            error=sha_res["error"],
+                        )
+
+                    return AssetAcquisitionResult(
+                        asset_id=task.asset_id,
+                        url=validated_url,
+                        ok=True,
+                        lease_id=lease.lease_id,
+                        profile_id=lease.profile_id,
+                        tab_group_id=lease.tab_group_id,
+                        capture_path=capture_path_str,
+                        download_path=dl_path_str,
+                        sha256_verified=True,
+                        actual_sha256=sha_res["actual_sha256"],
+                        hardware_actions_executed=executed,
+                    )
+                except CanonLawViolationError as exc:
+                    return AssetAcquisitionResult(
+                        asset_id=task.asset_id,
+                        url=validated_url,
+                        ok=False,
+                        lease_id=lease.lease_id,
+                        profile_id=lease.profile_id,
+                        tab_group_id=lease.tab_group_id,
+                        capture_path=capture_path_str,
+                        download_path=dl_path_str,
+                        hardware_actions_executed=executed,
+                        error=f"CanonLawViolationError: {exc}",
+                    )
+                except (asyncio.CancelledError, KillSwitchError):
+                    raise
+                except Exception as exc:
+                    return AssetAcquisitionResult(
+                        asset_id=task.asset_id,
+                        url=validated_url,
+                        ok=False,
+                        lease_id=lease.lease_id,
+                        profile_id=lease.profile_id,
+                        tab_group_id=lease.tab_group_id,
+                        capture_path=capture_path_str,
+                        download_path=dl_path_str,
+                        hardware_actions_executed=executed,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                finally:
+                    active_broker.release_lease(lease.lease_id)
+
+        return list(await asyncio.gather(*(_acquire(i, t) for i, t in enumerate(tasks))))
+
     async def run_fleet_stress(
         self,
         tasks: Sequence[BrowserTask],
@@ -1589,6 +1762,8 @@ emit_cul_decision_effect = _emit_cul_decision_effect
 __all__ = [
     "ActionTier",
     "AIMDBackoffController",
+    "AssetAcquisitionResult",
+    "AssetAcquisitionTask",
     "AuthCredentialRejectedError",
     "BLOCKED_SSRF_MARKER",
     "BloodBrowserTransport",

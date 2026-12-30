@@ -122,7 +122,10 @@ priv fn normalize_path(raw: str) -> NormPath {
         }
     }
 
-    let cleaned = out.to_str() catch { std.Malformed { .. } => "" }
+    let cleaned = match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => raw.trim()
+    }
     let cbytes = std.bytes.of_str(cleaned)
     let clen = cbytes.len()
 
@@ -149,7 +152,10 @@ priv fn normalize_path(raw: str) -> NormPath {
     for i in start..end {
         final_buf.push_byte(cbytes[i])
     }
-    let final_str = final_buf.to_str() catch { std.Malformed { .. } => "" }
+    let final_str = match (try final_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => cleaned.clone()
+    }
 
     NormPath {
         path: final_str
@@ -167,8 +173,10 @@ priv fn split_segments(path: str) -> Vec<str> {
         let b = bytes[i]
         if (b == 47u8) {
             if (cur.len() > 0) {
-                let s = cur.to_str() catch { std.Malformed { .. } => "" }
-                segs.push(s)
+                let res = try cur.to_str()
+                if (res is .Ok(s)) {
+                    segs.push(s)
+                }
                 cur = std.bytes.Bytes.new()
             }
         } else {
@@ -176,8 +184,10 @@ priv fn split_segments(path: str) -> Vec<str> {
         }
     }
     if (cur.len() > 0) {
-        let s = cur.to_str() catch { std.Malformed { .. } => "" }
-        segs.push(s)
+        let res = try cur.to_str()
+        if (res is .Ok(s)) {
+            segs.push(s)
+        }
     }
     segs
 }
@@ -191,8 +201,10 @@ priv fn ancestor_prefixes(path: str) -> Vec<str> {
         let b = bytes[i]
         if (b == 47u8) {
             if (cur.len() > 0) {
-                let s = cur.to_str() catch { std.Malformed { .. } => "" }
-                out.push(s)
+                let res = try cur.to_str()
+                if (res is .Ok(s)) {
+                    out.push(s)
+                }
             }
         }
         cur.push_byte(b)
@@ -528,11 +540,11 @@ pub fn arbitrate_lanes(req: ArbitrateRequest) -> ArbitrateResponse needs { std.s
                 }
 
                 // O(1) exact-path lock conflict check
-                let lock_owner = lock_map.get(np.path) catch {
-                    NotFound { .. } => ""
-                }
-                if (!lock_owner.is_empty() && lock_owner != slot) {
-                    add_lock_conflict(mut seen_lc, mut lock_conflicts, np.path, lock_owner, slot)
+                let lock_res = try lock_map.get(np.path)
+                if (lock_res is .Ok(lock_owner)) {
+                    if (!lock_owner.is_empty() && lock_owner != slot) {
+                        add_lock_conflict(mut seen_lc, mut lock_conflicts, np.path, lock_owner, slot)
+                    }
                 }
 
                 exact_entries.push(ExactEntry {

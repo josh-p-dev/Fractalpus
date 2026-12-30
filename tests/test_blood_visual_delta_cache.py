@@ -371,3 +371,32 @@ def test_ssot_vision_model_and_shared_world_state_fabric_cross_instance_sharing(
     # Verify groundings written by agent-a are visible to agent-b via SharedWorldStateFabric
     hit_0_0 = next(h for h in res_b.cached_hits if h.col == 0 and h.row == 0)
     assert "btn-0-0" in hit_0_0.grounding_json
+
+
+def test_live_entrypoint_runtime_visual_delta_wiring(tmp_path: Path) -> None:
+    """Verify visual_delta_bridge is live-wired through GhostHandsRuntime and fractalpus.cli."""
+    import fractalpus.cli as cli_entrypoint
+    from fractalpus.ghost_hands.runtime import WIRED_ORGAN_IDS, create_runtime
+
+    assert hasattr(cli_entrypoint, "main")
+    assert "fractalpus.ghost_hands.visual_delta_bridge" in WIRED_ORGAN_IDS
+
+    runtime = create_runtime(repo_root=tmp_path)
+    frame = bytes(((i * 31) + 7) % 256 for i in range(128 * 128 * 4))
+    r1 = runtime.diff_visual_frame("hwnd:live-rt", frame, 128, 128, now_ms=10_000)
+    assert r1.total_tiles == 4
+    assert r1.cache_misses == 4
+    assert r1.cache_hits == 0
+
+    r2 = runtime.diff_visual_frame("hwnd:live-rt", frame, 128, 128, now_ms=10_050)
+    assert r2.cache_hits == 4
+    assert r2.cache_misses == 0
+    assert r2.dirty_tiles == []
+
+    inv = runtime.invalidate_visual_regions(
+        "hwnd:live-rt", [DirtyRegion(x=0, y=0, w=64, h=64)], now_ms=10_060
+    )
+    assert inv == [(0, 0)]
+    telem = runtime.visual_delta_telemetry()
+    assert telem.cache_hits >= 4
+    assert telem.vision_model == MODEL_SLUG_JEV_1_16_0

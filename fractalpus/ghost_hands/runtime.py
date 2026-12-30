@@ -79,6 +79,13 @@ from fractalpus.ghost_hands.spatial_ui_memory import (
     SpatialElementAnchor,
     SpatialUIMemoryGraph,
 )
+from fractalpus.ghost_hands.visual_delta_bridge import (
+    DirtyRegion,
+    DirtyTile,
+    TileDeltaResult,
+    VisualDeltaCache,
+    VisualDeltaTelemetry,
+)
 from fractalpus.ghost_hands.watch_server import (
     WatchServer,
     validate_loopback_host,
@@ -101,6 +108,7 @@ WIRED_ORGAN_IDS: tuple[str, ...] = (
     "fractalpus.ghost_hands.platform_matrix_ssrf_guard",
     "fractalpus.ghost_hands.prove_live",
     "fractalpus.ghost_hands.spatial_ui_memory",
+    "fractalpus.ghost_hands.visual_delta_bridge",
     "fractalpus.ghost_hands.watch_server",
 )
 
@@ -265,6 +273,60 @@ class GhostHandsRuntime:
     ) -> PlatformMatrixReport:
         """Probe honest cross-OS Ghost Hands backend availability."""
         return probe_platform_matrix(os_override, probe_overrides=probe_overrides)
+
+    # ------------------------------------------------------------------
+    # 64x64 Visual Delta Cache (Pure-Blood S0 + fail-closed fallback)
+    # ------------------------------------------------------------------
+
+    def get_visual_delta_cache(self) -> VisualDeltaCache:
+        """Return the runtime's shared 64x64 visual delta cache."""
+        cache = getattr(self, "_visual_delta_cache", None)
+        if cache is None:
+            cache = VisualDeltaCache()
+            self._visual_delta_cache = cache
+        return cache
+
+    def diff_visual_frame(
+        self,
+        surface_id: str,
+        frame_bytes: bytes,
+        width: int,
+        height: int,
+        *,
+        agent_id: str = "ghost_hands_runtime",
+        channels: int = 4,
+        now_ms: int | None = None,
+        ttl_ms: int | None = None,
+        vision_callback: Callable[[str, list[DirtyTile]], dict[tuple[int, int], str]] | None = None,
+    ) -> TileDeltaResult:
+        """Deduplicate 64x64 tiles for a desktop surface frame."""
+        return self.get_visual_delta_cache().process_frame(
+            surface_id,
+            frame_bytes,
+            width,
+            height,
+            agent_id=agent_id,
+            channels=channels,
+            now_ms=now_ms,
+            ttl_ms=ttl_ms,
+            vision_callback=vision_callback,
+        )
+
+    def invalidate_visual_regions(
+        self,
+        surface_id: str,
+        regions: list[DirtyRegion],
+        *,
+        now_ms: int | None = None,
+    ) -> list[tuple[int, int]]:
+        """Invalidate localized dirty regions in the runtime visual delta cache."""
+        return self.get_visual_delta_cache().invalidate_regions(
+            surface_id, regions, now_ms=now_ms
+        )
+
+    def visual_delta_telemetry(self) -> VisualDeltaTelemetry:
+        """Return visual delta cache hit/miss/savings telemetry."""
+        return self.get_visual_delta_cache().telemetry()
 
     def check_target_url(
         self,

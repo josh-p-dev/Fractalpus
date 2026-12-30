@@ -217,20 +217,39 @@ def test_root_help_matches_domain_router_byte_for_byte() -> None:
     assert fast_text == canonical_text
 
 
-def test_status_help_matches_registered_flags() -> None:
+_FACADE_MODULES: tuple[str, ...] = (
+    "scripts.fractalpus_cli",
+    "fractalpus_cli",
+    "scripts.org_bus",
+    "org_bus",
+    "scripts.gh_board",
+    "gh_board",
+    "scripts.org_vitals",
+    "org_vitals",
+)
+
+
+def _isolate_fastpath_sys_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove loaded CLI/facade modules so fast-path tests stay xdist-order-independent."""
+    for mod_name in _FACADE_MODULES:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+
+def test_status_help_matches_registered_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
 
     from fractalpus.commands.cli_cells.install_status_cell import register_parser
 
-    ap = argparse.ArgumentParser(prog="fractalpus")
-    sub = ap.add_subparsers(dest="command")
-    p_status = register_parser(sub) or sub.choices["status"]
-
+    _isolate_fastpath_sys_modules(monkeypatch)
     out = io.StringIO()
     with redirect_stdout(out):
         rc = cli.main(["status", "--help"])
     assert rc == 0
     fast_out = out.getvalue()
+
+    ap = argparse.ArgumentParser(prog="fractalpus")
+    sub = ap.add_subparsers(dest="command")
+    p_status = register_parser(sub) or sub.choices["status"]
 
     for act in p_status._actions:
         for opt in act.option_strings:
@@ -238,28 +257,36 @@ def test_status_help_matches_registered_flags() -> None:
     assert "nested 'status' subcommands:" in fast_out
 
 
-def test_vitals_help_matches_org_vitals_flags() -> None:
+def test_vitals_help_matches_org_vitals_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     from fractalpus._paths import load_plugin_script
 
-    vitals_mod = load_plugin_script("org_vitals")
-    parser = vitals_mod._build_parser()
-
+    _isolate_fastpath_sys_modules(monkeypatch)
     out = io.StringIO()
     with redirect_stdout(out):
         rc = cli.main(["vitals", "--help"])
     assert rc == 0
     fast_out = out.getvalue()
 
+    vitals_mod = load_plugin_script("org_vitals")
+    parser = vitals_mod._build_parser()
+
     for act in parser._actions:
         for opt in act.option_strings:
             assert opt in fast_out, f"vitals --help missing flag {opt!r}"
 
 
-def test_bus_status_help_matches_registered_flags() -> None:
+def test_bus_status_help_matches_registered_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
     import types
 
     from fractalpus.bus.status import register_status_commands
+
+    _isolate_fastpath_sys_modules(monkeypatch)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = cli.main(["bus", "status", "--help"])
+    assert rc == 0
+    fast_out = out.getvalue()
 
     class _StubAction(argparse.Action):
         def __call__(self, parser, namespace, values, option_string=None):
@@ -270,35 +297,31 @@ def test_bus_status_help_matches_registered_flags() -> None:
     register_status_commands(sub, org_bus_mod=types.SimpleNamespace(_ManifestCompatAction=_StubAction))
     p_status = sub.choices["status"]
 
-    out = io.StringIO()
-    with redirect_stdout(out):
-        rc = cli.main(["bus", "status", "--help"])
-    assert rc == 0
-    fast_out = out.getvalue()
-
     for act in p_status._actions:
         for opt in act.option_strings:
             assert opt in fast_out, f"bus status --help missing flag {opt!r}"
 
 
-def test_board_help_matches_registered_subcommands() -> None:
+def test_board_help_matches_registered_subcommands(monkeypatch: pytest.MonkeyPatch) -> None:
     from fractalpus._paths import load_plugin_script
 
-    board_mod = load_plugin_script("gh_board")
-    parser = board_mod._build_parser(prog="fractalpus board")
-    sub_action = next(a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
-
+    _isolate_fastpath_sys_modules(monkeypatch)
     out = io.StringIO()
     with redirect_stdout(out):
         rc = cli.main(["board", "--help"])
     assert rc == 0
     fast_out = out.getvalue()
 
+    board_mod = load_plugin_script("gh_board")
+    parser = board_mod._build_parser(prog="fractalpus board")
+    sub_action = next(a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
+
     for subcmd_name in sub_action.choices:
         assert subcmd_name in fast_out, f"board --help missing subcommand {subcmd_name!r}"
 
 
-def test_bus_root_help_discovers_live_subcommands() -> None:
+def test_bus_root_help_discovers_live_subcommands(monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_fastpath_sys_modules(monkeypatch)
     out = io.StringIO()
     with redirect_stdout(out):
         rc = cli.main(["bus", "--help"])
@@ -395,17 +418,7 @@ def test_fastpath_inproc_latency_under_80ms(
 ) -> None:
     """20-run dispatch p50/p95 must stay well under the 80ms cold-start target."""
     # Ensure cold fast-path isolation from earlier pytest modules that loaded facades.
-    for mod_name in (
-        "scripts.fractalpus_cli",
-        "fractalpus_cli",
-        "scripts.org_bus",
-        "org_bus",
-        "scripts.gh_board",
-        "gh_board",
-        "scripts.org_vitals",
-        "org_vitals",
-    ):
-        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    _isolate_fastpath_sys_modules(monkeypatch)
 
     # Warmup
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):

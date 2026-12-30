@@ -201,9 +201,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         }
 
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
-        let ws = WorldState.new()?
+        let world_state = WorldState.new()?
         for line in input.lines() {
-            let out = dispatch_line(mut ws, line)
+            let out = dispatch_line(mut world_state, line)
             if !out.is_empty() {
                 write_line(out)?
             }

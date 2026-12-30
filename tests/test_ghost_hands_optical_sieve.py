@@ -345,8 +345,8 @@ def test_debiased_choice_questions_and_reconcile() -> None:
         }
     )
     assert [q["id"] for q in pair] == ["outcome__fwd", "outcome__rev"]
-    assert list(pair[0]["criteria"].keys()) == ["a", "b", "c"]
-    assert list(pair[1]["criteria"].keys()) == ["c", "b", "a"]
+    assert list(pair[0]["criteria"]) == ["a", "b", "c"]
+    assert list(pair[1]["criteria"]) == ["c", "b", "a"]
 
     consistent = reconcile_debiased_choices(
         {"a": 0.85, "b": 0.10, "c": 0.05},

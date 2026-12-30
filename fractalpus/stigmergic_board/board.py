@@ -7,28 +7,30 @@ isolated Git worktrees sharing a common Git directory.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import random
 import sqlite3
 import subprocess
 import threading
 import time
-from typing import Any
 import uuid
 import weakref
+from collections.abc import Iterable, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
 
 from fractalpus.stigmergic_board.pheromone import (
     DEFAULT_DECAY_LAMBDA,
     DEFAULT_REINFORCE_ALPHA,
     DEFAULT_TTL_SECONDS,
+    VALID_PHEROMONE_KINDS,
     Pheromone,
     PheromoneKind,
-    VALID_PHEROMONE_KINDS,
+    _compute_decay_python,
     normalize_scope,
+    resolve_stigmergy_s0_binary,
 )
 from fractalpus.stigmergic_board.privacy import _emit_stigmergy_decision_effect
 
@@ -41,6 +43,8 @@ _DB_FILENAME = "board.sqlite3"
 # via FRACTALPUS_STIGMERGY_BUSY_TIMEOUT_MS and FRACTALPUS_STIGMERGY_WRITE_RETRIES.
 _DEFAULT_BUSY_TIMEOUT_MS = 5000
 _DEFAULT_WRITE_RETRY_ATTEMPTS = 12
+_SCORE_SIGNALS_ARG_MAX_CHARS = 8192
+_WIN32_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -189,6 +193,186 @@ def _ancestor_scopes(scope: str) -> list[str]:
     """Return all ancestor prefixes of a normalized slash-delimited scope."""
     parts = scope.split("/")
     return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+def _cone_match_rank(scope: str, norm_prefix: str) -> int:
+    """Return cone-memory match specificity: 3=exact, 2=child, 1=ancestor/open, 0=unrelated."""
+    if not norm_prefix:
+        return 1
+    if scope == norm_prefix:
+        return 3
+    if scope.startswith(f"{norm_prefix}/"):
+        return 2
+    if norm_prefix.startswith(f"{scope}/"):
+        return 1
+    return 0
+
+
+def _score_signals_python(
+    pheromones: Sequence[Pheromone],
+    *,
+    now: float,
+    min_strength: float,
+    decay_lambda: float,
+    reinforce_alpha: float,
+    norm_prefix: str,
+) -> dict[str, Any]:
+    """Pure-Python scoring and repel-vs-attract arbitration with full Blood S0 parity."""
+    scored_entries: list[tuple[float, float, dict[str, Any]]] = []
+    by_scope: dict[str, list[float]] = {}
+
+    for ph in pheromones:
+        eff, _reason = _compute_decay_python(
+            strength=ph.strength,
+            created_at=ph.created_at,
+            ttl_seconds=ph.ttl_seconds,
+            access_count=ph.access_count,
+            now=now,
+            decay_lambda=decay_lambda,
+            reinforce_alpha=reinforce_alpha,
+            superseded=ph.superseded_by is not None,
+        )
+        if eff < min_strength:
+            continue
+        cone_match = _cone_match_rank(ph.scope, norm_prefix)
+        scored_entries.append(
+            (
+                eff,
+                ph.created_at,
+                {
+                    "pheromone_id": ph.pheromone_id,
+                    "effective_strength": eff,
+                    "cone_match": cone_match,
+                },
+            )
+        )
+        bucket = by_scope.setdefault(ph.scope, [0.0, 0.0, 0.0])
+        if ph.kind == "attract":
+            bucket[0] += eff
+        elif ph.kind == "repel":
+            bucket[1] += eff
+        else:
+            bucket[2] += eff
+
+    scored_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    scores = [item[2] for item in scored_entries]
+    ranked_ids = [item["pheromone_id"] for item in scores]
+
+    scope_arbitration: list[dict[str, Any]] = []
+    for scope_key in sorted(by_scope):
+        attract_score, repel_score, claim_score = by_scope[scope_key]
+        net_score = attract_score + 0.5 * claim_score - repel_score
+        if net_score > 0.0:
+            verdict = "attract"
+        elif net_score < 0.0:
+            verdict = "repel"
+        else:
+            verdict = "neutral"
+        scope_arbitration.append(
+            {
+                "scope": scope_key,
+                "attract_score": attract_score,
+                "repel_score": repel_score,
+                "claim_score": claim_score,
+                "net_score": net_score,
+                "verdict": verdict,
+            }
+        )
+
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "ranked_ids": ranked_ids,
+        "scores": scores,
+        "scope_arbitration": scope_arbitration,
+    }
+
+
+def score_signals_s0(
+    pheromones: Sequence[Pheromone],
+    *,
+    now: float,
+    min_strength: float = 0.05,
+    decay_lambda: float = DEFAULT_DECAY_LAMBDA,
+    reinforce_alpha: float = DEFAULT_REINFORCE_ALPHA,
+    prefix: str = "",
+    repo_root: str | Path | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Score, rank, and arbitrate pheromones via Blood S0 binary with Python fallback.
+
+    Returns ``{"ok": True, "engine": "blood_s0" | "python_fallback",
+    "ranked_ids": [...], "scores": [...], "scope_arbitration": [...]}``.
+    """
+    norm_prefix = normalize_scope(prefix) if prefix else ""
+    bin_path = resolve_stigmergy_s0_binary(repo_root=repo_root)
+    if bin_path is not None:
+        payload = {
+            "now": float(now),
+            "min_strength": float(min_strength),
+            "decay_lambda": float(decay_lambda),
+            "reinforce_alpha": float(reinforce_alpha),
+            "prefix": norm_prefix,
+            "signals": [
+                {
+                    "pheromone_id": ph.pheromone_id,
+                    "kind": ph.kind,
+                    "scope": ph.scope,
+                    "created_at": float(ph.created_at),
+                    "ttl_seconds": float(ph.ttl_seconds),
+                    "strength": float(ph.strength),
+                    "access_count": int(ph.access_count),
+                    "superseded": ph.superseded_by is not None,
+                }
+                for ph in pheromones
+            ],
+        }
+        payload_json = json.dumps(payload, separators=(",", ":"))
+        if len(payload_json) <= _SCORE_SIGNALS_ARG_MAX_CHARS:
+            cmd = [str(bin_path), "score-signals", payload_json]
+            stdin_data: str | None = None
+        else:
+            cmd = [str(bin_path), "score-signals"]
+            stdin_data = payload_json
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_data,
+                capture_output=True,
+                text=True,
+                shell=False,
+                check=False,
+                timeout=timeout_s,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout.strip())
+                if (
+                    isinstance(data, dict)
+                    and data.get("ok") is True
+                    and isinstance(data.get("ranked_ids"), list)
+                    and isinstance(data.get("scores"), list)
+                    and isinstance(data.get("scope_arbitration"), list)
+                ):
+                    return {
+                        "ok": True,
+                        "engine": "blood_s0",
+                        "ranked_ids": list(data["ranked_ids"]),
+                        "scores": list(data["scores"]),
+                        "scope_arbitration": list(data["scope_arbitration"]),
+                    }
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            pass
+
+    return _score_signals_python(
+        pheromones,
+        now=float(now),
+        min_strength=float(min_strength),
+        decay_lambda=float(decay_lambda),
+        reinforce_alpha=float(reinforce_alpha),
+        norm_prefix=norm_prefix,
+    )
 
 
 def _row_to_pheromone(row: sqlite3.Row) -> Pheromone:
@@ -579,21 +763,26 @@ class StigmergicBoard:
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
 
-        scored: list[tuple[float, float, Pheromone]] = []
+        candidates: dict[str, Pheromone] = {}
         for row in rows:
             ph = _row_to_pheromone(row)
             if required_tags and not required_tags.issubset(ph.tags):
                 continue
-            eff = ph.effective_strength(
-                ts,
-                decay_lambda=decay_lambda,
-                reinforce_alpha=reinforce_alpha,
-            )
-            if eff >= min_strength:
-                scored.append((eff, ph.created_at, ph))
+            candidates[ph.pheromone_id] = ph
 
-        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        hits = [item[2] for item in scored]
+        score_result = score_signals_s0(
+            list(candidates.values()),
+            now=ts,
+            min_strength=min_strength,
+            decay_lambda=decay_lambda,
+            reinforce_alpha=reinforce_alpha,
+            prefix=norm_prefix,
+        )
+        hits = [
+            candidates[pid]
+            for pid in score_result["ranked_ids"]
+            if pid in candidates
+        ]
         result = hits
 
         if reinforce_hits and hits:
@@ -711,7 +900,9 @@ class StigmergicBoard:
         )
 
         ts = time.time() if now is None else float(now)
+        norm_prefix = normalize_scope(prefix) if prefix else ""
         hits = self.recall(prefix=prefix, kind=kind, now=ts)
+        s0_score = score_signals_s0(hits, now=ts, min_strength=0.0, prefix=norm_prefix)
         grouped: dict[str, list[dict[str, Any]]] = {
             "repel": [],
             "attract": [],
@@ -802,7 +993,7 @@ class StigmergicBoard:
                 thermo_summary = None
 
         base_digest: dict[str, Any] = {
-            "prefix": normalize_scope(prefix) if prefix else "",
+            "prefix": norm_prefix,
             "count": len(hits),
             "digest_mode": "deterministic_fallback",
             "model": HOSTED_JEV_MODEL_ID,
@@ -811,6 +1002,8 @@ class StigmergicBoard:
             "grouped": grouped,
             "replay_summary": replay_summary,
             "thermodynamics": thermo_summary,
+            "scope_arbitration": s0_score["scope_arbitration"],
+            "s0_engine": s0_score["engine"],
         }
 
         api_key = os.environ.get("JEV_API_KEY", "").strip()

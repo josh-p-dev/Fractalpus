@@ -289,7 +289,7 @@ def test_forbidden_path_in_prompt_raises_policy_violation(
         enforce_pre_dispatch_guards(
             req,
             provider_id="antigravity_headless",
-            model="gemini-helium-medium",
+            model=AntigravityHeadlessProvider().default_model,
             supported_modalities=frozenset({"text", "image", "audio", "video"}),
             cwd=tmp_path,
         )
@@ -312,7 +312,7 @@ def test_forbidden_path_in_attachment_raises_policy_violation(
         enforce_pre_dispatch_guards(
             req,
             provider_id="antigravity_headless",
-            model="gemini-helium-medium",
+            model=AntigravityHeadlessProvider().default_model,
             supported_modalities=frozenset({"text", "image", "audio", "video"}),
             cwd=tmp_path,
         )
@@ -328,7 +328,7 @@ def test_redact_egress_text_strips_base64_data_uris_and_receipts_stay_clean() ->
         payload={"ok": True},
         raw_text=f"saw {data_uri}",
         provider_id="antigravity_headless",
-        model="gemini-helium-medium",
+        model=AntigravityHeadlessProvider().default_model,
         latency_ms=5.0,
         cost_usd=0.0,
         marginal_subscription=True,

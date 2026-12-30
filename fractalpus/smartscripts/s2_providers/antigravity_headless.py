@@ -25,12 +25,18 @@ from fractalpus.smartscripts.s2_providers.base import (
 )
 from fractalpus.smartscripts.s2_providers.registry import register_s2_provider
 
-try:
-    from scripts.config_loader import (
-        MODEL_SLUG_GEMINI_HELIUM_MEDIUM as _DEFAULT_MODEL_SLUG,
-    )
-except ImportError:
-    _DEFAULT_MODEL_SLUG = "gemini-helium-medium"
+
+def _resolve_default_model_slug() -> str:
+    """Resolve the default model slug from canonical config (wheel-safe)."""
+    try:
+        from scripts.config_loader import MODEL_SLUG_GEMINI_HELIUM_MEDIUM
+
+        return MODEL_SLUG_GEMINI_HELIUM_MEDIUM
+    except ImportError:
+        return ""
+
+
+_DEFAULT_MODEL_SLUG = _resolve_default_model_slug()
 
 _LEASE_LOCK = threading.Lock()
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)

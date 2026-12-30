@@ -194,6 +194,7 @@ def test_wheel_sync_transient_winerror32_retry_succeeds_without_warning(
         plugins_dir=str(plugins_dir),
         dry_run=False,
         json=False,
+        skip_native=True,
     )
     try:
         result = run_local_main_with_full_sync(
@@ -283,6 +284,7 @@ def test_wheel_sync_persistent_winerror32_exhaustion_degrades_gracefully(
         plugins_dir=str(plugins_dir),
         dry_run=False,
         json=False,
+        skip_native=True,
     )
     try:
         result = run_local_main_with_full_sync(

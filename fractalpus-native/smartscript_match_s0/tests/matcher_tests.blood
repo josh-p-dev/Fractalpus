@@ -1,0 +1,130 @@
+namespace smartscript_match_s0
+
+test "query_index empty intent filters by required_tags and sorts by capability_id" {
+    let entries: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "cap.zeta"
+            name: "Zeta"
+            intent: "do zeta"
+            tags: ["Git", "Verify"]
+        }
+        IndexEntry {
+            capability_id: "cap.alpha"
+            name: "Alpha"
+            intent: "do alpha"
+            tags: ["git", "verify"]
+        }
+        IndexEntry {
+            capability_id: "cap.other"
+            name: "Other"
+            intent: "do other"
+            tags: ["docs"]
+        }
+    ]
+    let req_tags: Vec<str> = ["GIT"]
+    let resp = query_index("", req_tags.view_of(), entries.view_of())
+    assert(resp.ok)
+    assert(resp.op == "query_index")
+    assert(resp.engine == "blood_s0")
+    assert(resp.matches.len() == 2u64)
+    assert(resp.matches[0u64].capability_id == "cap.alpha")
+    assert(resp.matches[0u64].score == 0.0)
+    assert(resp.matches[1u64].capability_id == "cap.zeta")
+    assert(resp.matches[1u64].score == 0.0)
+}
+
+test "query_index scoring and descending sort" {
+    let entries: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "cap.partial"
+            name: "PR Check"
+            intent: "inspect repository"
+            tags: ["review"]
+        }
+        IndexEntry {
+            capability_id: "cap.exact"
+            name: "PR Reviewer"
+            intent: "pr review automation"
+            tags: ["git"]
+        }
+    ]
+    let no_tags: Vec<str> = []
+    let resp = query_index("PR review", no_tags.view_of(), entries.view_of())
+    assert(resp.ok)
+    assert(resp.matches.len() == 2u64)
+    assert(resp.matches[0u64].capability_id == "cap.exact")
+    assert(resp.matches[0u64].score == 20.0)
+    assert(resp.matches[1u64].capability_id == "cap.partial")
+    assert(resp.matches[1u64].score == 5.0)
+}
+
+test "match_command motif match and replacement" {
+    let entries: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.py_lint"
+            name: "Python Linter"
+            intent: "run python linter checks"
+            tags: ["python", "lint"]
+            motifs: ["ruff check . --fix"]
+            replacement_command: "fractalpus lint --fix"
+        }
+    ]
+    let resp = match_command("ruff check . --fix", entries.view_of())
+    assert(resp.ok)
+    assert(resp.matched)
+    assert(!resp.bypassed)
+    assert(resp.capability_id == "cap.py_lint")
+    assert(resp.rule_id == "cap.py_lint")
+    assert(resp.replacement_command == "fractalpus lint --fix")
+    assert(resp.score == 20.0)
+    assert(resp.tokens_saved == 1200u64)
+}
+
+test "match_command explicit allow-adhoc bypasses" {
+    let entries: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.py_lint"
+            name: "Python Linter"
+            intent: "run python linter checks"
+            tags: ["python", "lint"]
+            motifs: ["ruff check"]
+            replacement_command: "fractalpus lint"
+        }
+    ]
+    let b1 = match_command("ruff check . --allow-adhoc", entries.view_of())
+    assert(b1.ok && !b1.matched && b1.bypassed && b1.bypass_reason == "explicit_allow_adhoc")
+
+    let b2 = match_command("ruff check . # allow-adhoc", entries.view_of())
+    assert(b2.ok && !b2.matched && b2.bypassed && b2.bypass_reason == "explicit_allow_adhoc")
+
+    let b3 = match_command("ruff check . #allow-adhoc", entries.view_of())
+    assert(b3.ok && !b3.matched && b3.bypassed && b3.bypass_reason == "explicit_allow_adhoc")
+
+    let b4 = match_command("ruff check . # fractalpus:allow-adhoc", entries.view_of())
+    assert(b4.ok && !b4.matched && b4.bypassed && b4.bypass_reason == "explicit_allow_adhoc")
+
+    let b5 = match_command("ruff check . #fractalpus:allow-adhoc", entries.view_of())
+    assert(b5.ok && !b5.matched && b5.bypassed && b5.bypass_reason == "explicit_allow_adhoc")
+}
+
+test "match_command zero false positives on everyday commands" {
+    let entries: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.py_lint"
+            name: "Python Linter"
+            intent: "run python linter checks"
+            tags: ["python", "lint"]
+            motifs: ["ruff check"]
+            replacement_command: "fractalpus lint"
+        }
+    ]
+    let cmds: Vec<str> = ["git status", "ls -la", "pytest -q", "echo hello"]
+    for i in 0u64..cmds.len() {
+        let resp = match_command(cmds[i], entries.view_of())
+        assert(resp.ok)
+        assert(!resp.matched)
+        assert(!resp.bypassed)
+        assert(resp.score == 0.0)
+        assert(resp.tokens_saved == 0u64)
+    }
+}

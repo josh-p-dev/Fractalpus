@@ -10,18 +10,48 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 CAPABILITY_INDEX_SCHEMA = "fractalpus.capability_index.v1"
 SMARTSCRIPT_V2_SCHEMA = "smartscript.v2"
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_BIN_ENV_VAR = "FRACTALPUS_SMARTSCRIPT_MATCH_S0_BIN"
+_BIN_NAMES = ("smartscript_match_s0.exe", "smartscript_match_s0")
+
+
+def resolve_smartscript_match_s0_binary(binary_path: Path | str | None = None) -> Path | None:
+    """Resolve the compiled Pure-Blood S0 ``smartscript_match_s0`` binary path."""
+    if binary_path is not None:
+        raw = str(binary_path).strip()
+        if not raw:
+            return None
+        cand = Path(raw)
+        return cand if cand.is_file() else None
+    candidates: list[Path] = []
+    env_bin = os.environ.get(_BIN_ENV_VAR, "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin))
+    native_crate = _REPO_ROOT / "fractalpus-native" / "smartscript_match_s0"
+    native_target = native_crate / "target"
+    for base in (native_target / "release", native_target / "debug", native_target, native_crate):
+        for name in _BIN_NAMES:
+            candidates.append(base / name)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
 
 
 class CapabilityIndexError(RuntimeError):
@@ -210,6 +240,7 @@ class CapabilityIndex:
         )
         self._entries: dict[str, CapabilityEntry] = {}
         self.updated_utc: str = ""
+        self.last_query_receipt: dict[str, Any] | None = None
 
     def load(self) -> CapabilityIndex:
         """Load index entries from ``self.index_path`` if it exists."""
@@ -403,17 +434,86 @@ class CapabilityIndex:
         intent: str = "",
         tags: Sequence[str] = (),
         verify: bool = True,
+        binary_path: Path | str | None = None,
+        use_blood_s0: bool = True,
     ) -> list[CapabilityEntry]:
         """Query capabilities by optional ``intent`` ranking and required ``tags``."""
-        required_tags = {t.strip().lower() for t in tags if str(t).strip()}
+        t0 = time.perf_counter()
+        required_tags_list = [str(t).strip() for t in tags if str(t).strip()]
+        required_tags = {t.lower() for t in required_tags_list}
         intent_norm = intent.strip().lower()
         intent_tokens = _tokenize(intent_norm)
 
-        scored: list[tuple[float, str, CapabilityEntry]] = []
+        verified_entries: list[CapabilityEntry] = []
         for entry in self.list_entries():
             if verify and not self.verify_entry(entry.capability_id):
                 continue
+            verified_entries.append(entry)
 
+        fallback_reason: str | None = None
+        if use_blood_s0:
+            resolved_bin = resolve_smartscript_match_s0_binary(binary_path)
+            if resolved_bin is None:
+                fallback_reason = "binary_not_found"
+            else:
+                req_payload = {
+                    "op": "query_index",
+                    "intent": intent.strip(),
+                    "required_tags": required_tags_list,
+                    "entries": [
+                        {
+                            "capability_id": entry.capability_id,
+                            "name": entry.name,
+                            "intent": entry.intent,
+                            "tags": list(entry.tags),
+                        }
+                        for entry in verified_entries
+                    ],
+                }
+                try:
+                    proc = subprocess.run(
+                        [str(resolved_bin)],
+                        input=json.dumps(req_payload, ensure_ascii=False),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=5,
+                        check=False,
+                        **windows_silent_subprocess_kwargs(),
+                    )
+                    if proc.returncode != 0:
+                        fallback_reason = f"binary_exit_{proc.returncode}"
+                    else:
+                        data = json.loads(proc.stdout)
+                        if isinstance(data, Mapping) and data.get("ok") is True and isinstance(data.get("matches"), list):
+                            by_id = {e.capability_id: e for e in verified_entries}
+                            results: list[CapabilityEntry] = []
+                            for m in data["matches"]:
+                                if isinstance(m, Mapping):
+                                    cid = str(m.get("capability_id") or "")
+                                    if cid in by_id:
+                                        results.append(by_id[cid])
+                            elapsed_ms = float(
+                                data.get("latency_ms", (time.perf_counter() - t0) * 1000.0)
+                            )
+                            self.last_query_receipt = {
+                                "engine": "blood_s0",
+                                "latency_ms": elapsed_ms,
+                                "tokens_saved": int(data.get("tokens_saved", 0)),
+                                "usd_cost": 0.0,
+                                "fallback_used": False,
+                                "fallback_reason": None,
+                                "matched_count": len(results),
+                            }
+                            return results
+                        fallback_reason = "invalid_response"
+                except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+                    fallback_reason = f"binary_error:{type(exc).__name__}"
+        else:
+            fallback_reason = "disabled"
+
+        scored: list[tuple[float, str, CapabilityEntry]] = []
+        for entry in verified_entries:
             if required_tags:
                 entry_tags = {t.lower() for t in entry.tags}
                 if not required_tags.issubset(entry_tags):
@@ -442,7 +542,17 @@ class CapabilityIndex:
 
         if intent_norm:
             scored.sort(key=lambda item: (-item[0], item[1]))
-        return [item[2] for item in scored]
+        results = [item[2] for item in scored]
+        self.last_query_receipt = {
+            "engine": "python_fallback",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+            "tokens_saved": 0,
+            "usd_cost": 0.0,
+            "fallback_used": True,
+            "fallback_reason": fallback_reason,
+            "matched_count": len(results),
+        }
+        return results
 
 
 def load_capability_index(index_path: Path | str) -> CapabilityIndex:
@@ -480,4 +590,5 @@ __all__ = [
     "load_capability_index",
     "promote_smartscript",
     "query_capabilities",
+    "resolve_smartscript_match_s0_binary",
 ]

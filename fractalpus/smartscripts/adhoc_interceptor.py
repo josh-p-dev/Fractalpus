@@ -88,6 +88,7 @@ __all__ = [
     "strip_quoted_message_args",
     "extract_command_facts", "load_adhoc_intent_router_dag", "route_command_3gear",
     "build_interception_decision_receipt", "evaluate_shell_command",
+    "match_command_blood_s0",
     "suggest_smartscript_for_command", "distill_intercepted_trajectories",
     "INTERCEPTION_RULES", "CURATED_PORTAL_PACK_IDS", "get_curated_portal_pack",
     "match_curated_portal_for_command", "validate_curated_portal_packs",
@@ -1488,11 +1489,175 @@ def _build_replacement_command(
     return rendered
 
 
+def match_command_blood_s0(
+    command: str,
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    binary_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Match a shell command against capability entries via Blood S0 with pure-Python fallback."""
+    import subprocess
+    from fractalpus.smartscripts.capability_index import resolve_smartscript_match_s0_binary
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+    t0 = time.perf_counter()
+    norm_entries: list[dict[str, Any]] = []
+    for raw in entries:
+        if not isinstance(raw, Mapping):
+            continue
+        norm_entries.append(
+            {
+                "capability_id": str(raw.get("capability_id") or ""),
+                "name": str(raw.get("name") or raw.get("capability_id") or ""),
+                "intent": str(raw.get("intent") or ""),
+                "tags": [str(t) for t in (raw.get("tags") or ()) if str(t).strip()],
+                "motifs": [str(m) for m in (raw.get("motifs") or ()) if str(m).strip()],
+                "replacement_command": str(raw.get("replacement_command") or ""),
+            }
+        )
+
+    fallback_reason: str | None = None
+    resolved_bin = resolve_smartscript_match_s0_binary(binary_path)
+    if resolved_bin is None:
+        fallback_reason = "binary_not_found"
+    else:
+        req_payload = {
+            "op": "match_command",
+            "command": command,
+            "entries": norm_entries,
+        }
+        try:
+            proc = subprocess.run(
+                [str(resolved_bin)],
+                input=json.dumps(req_payload, ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=5,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode != 0:
+                fallback_reason = f"binary_exit_{proc.returncode}"
+            else:
+                data = json.loads(proc.stdout)
+                if isinstance(data, Mapping) and data.get("ok") is True:
+                    return {
+                        "ok": True,
+                        "matched": bool(data.get("matched", False)),
+                        "bypassed": bool(data.get("bypassed", False)),
+                        "bypass_reason": str(data.get("bypass_reason") or ""),
+                        "capability_id": str(data.get("capability_id") or ""),
+                        "rule_id": str(data.get("rule_id") or ""),
+                        "replacement_command": str(data.get("replacement_command") or ""),
+                        "score": float(data.get("score", 0.0)),
+                        "engine": "blood_s0",
+                        "latency_ms": float(data.get("latency_ms", (time.perf_counter() - t0) * 1000.0)),
+                        "tokens_saved": int(data.get("tokens_saved", 0)),
+                        "usd_cost": 0.0,
+                        "fallback_used": False,
+                        "fallback_reason": None,
+                    }
+                fallback_reason = "invalid_response"
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+            fallback_reason = f"binary_error:{type(exc).__name__}"
+
+    # Pure-Python fallback with exact parity.
+    cmd_str = command if isinstance(command, str) else ""
+    if _BYPASS_CMD_RE.search(cmd_str):
+        return {
+            "ok": True,
+            "matched": False,
+            "bypassed": True,
+            "bypass_reason": "allow_adhoc_bypass",
+            "capability_id": "",
+            "rule_id": "",
+            "replacement_command": "",
+            "score": 0.0,
+            "engine": "python_fallback",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+            "tokens_saved": 0,
+            "usd_cost": 0.0,
+            "fallback_used": True,
+            "fallback_reason": fallback_reason,
+        }
+
+    cmd_norm = strip_quoted_message_args(cmd_str).strip().lower()
+    if not cmd_norm:
+        return {
+            "ok": True,
+            "matched": False,
+            "bypassed": False,
+            "bypass_reason": "",
+            "capability_id": "",
+            "rule_id": "",
+            "replacement_command": "",
+            "score": 0.0,
+            "engine": "python_fallback",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+            "tokens_saved": 0,
+            "usd_cost": 0.0,
+            "fallback_used": True,
+            "fallback_reason": fallback_reason,
+        }
+
+    best: tuple[float, dict[str, Any]] | None = None
+    for entry in norm_entries:
+        score = 0.0
+        for motif in entry["motifs"]:
+            m_norm = motif.strip().lower()
+            if m_norm and m_norm in cmd_norm:
+                score = max(score, 10.0)
+        if score > 0.0 and (best is None or score > best[0]):
+            best = (score, entry)
+
+    if best is not None:
+        b_score, b_entry = best
+        cid = b_entry["capability_id"]
+        repl = b_entry["replacement_command"] or f"fractalpus smartscripts run {cid} --input repo_root=."
+        return {
+            "ok": True,
+            "matched": True,
+            "bypassed": False,
+            "bypass_reason": "",
+            "capability_id": cid,
+            "rule_id": cid,
+            "replacement_command": repl,
+            "score": float(b_score),
+            "engine": "python_fallback",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+            "tokens_saved": 0,
+            "usd_cost": 0.0,
+            "fallback_used": True,
+            "fallback_reason": fallback_reason,
+        }
+
+    return {
+        "ok": True,
+        "matched": False,
+        "bypassed": False,
+        "bypass_reason": "",
+        "capability_id": "",
+        "rule_id": "",
+        "replacement_command": "",
+        "score": 0.0,
+        "engine": "python_fallback",
+        "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        "tokens_saved": 0,
+        "usd_cost": 0.0,
+        "fallback_used": True,
+        "fallback_reason": fallback_reason,
+    }
+
+
 def evaluate_shell_command(
     command: str, *, ws_root: Path | str | None = None, ops_dir: Path | str | None = None,
     mode: str | None = None, payload: dict[str, Any] | None = None,
     env: Mapping[str, str] | None = None, write_ledger: bool = True,
     enable_live_s1: bool = False, enable_live_s2: bool = False,
+    binary_path: Path | str | None = None,
+    capability_entries: Sequence[Mapping[str, Any]] | None = None,
+    use_blood_s0: bool = True,
 ) -> InterceptionDecision:
     """Evaluate a shell command against SmartScript & CLI organ interception rules.
 
@@ -1537,6 +1702,41 @@ def evaluate_shell_command(
             matched_rule = _coerce_curated_portal_rule(portal_match)
 
         if matched_rule is None:
+            if use_blood_s0 and capability_entries:
+                s0_match = match_command_blood_s0(
+                    command, capability_entries, binary_path=binary_path
+                )
+                if s0_match.get("matched") and not s0_match.get("bypassed"):
+                    cid = str(s0_match.get("capability_id") or "")
+                    rule_id = str(s0_match.get("rule_id") or cid)
+                    repl = str(
+                        s0_match.get("replacement_command")
+                        or f"fractalpus smartscripts run {cid} --input repo_root=."
+                    )
+                    action = "deny" if eff_mode == "enforce" else "advisory"
+                    eid = uuid.uuid4().hex
+                    receipt = build_interception_decision_receipt(
+                        action=action,
+                        rule_id=rule_id,
+                        target_id=cid,
+                        replacement_command=repl,
+                        latency_ms=float(s0_match.get("latency_ms", (time.perf_counter() - t0) * 1000.0)),
+                        event_id=eid,
+                        mode=eff_mode,
+                        estimated_tokens_saved=int(s0_match.get("tokens_saved", 0)),
+                    )
+                    effect = receipt["decision_effect"]
+                    effect["engine"] = s0_match.get("engine")
+                    effect["latency_ms"] = s0_match.get("latency_ms")
+                    effect["tokens_saved"] = s0_match.get("tokens_saved", 0)
+                    effect["usd_cost"] = 0.0
+                    effect["fallback_used"] = bool(s0_match.get("fallback_used", False))
+                    return InterceptionDecision(
+                        action, True, rule_id, cid, repl, None,
+                        f"Blood S0 motif matched '{cid}'; run `{repl}`.",
+                        eff_mode, None, (time.perf_counter() - t0) * 1000.0,
+                        effect, receipt["decision_contract"],
+                    )
             if enable_live_s1 and not facts.is_readonly_search:
                 route = route_command_3gear(
                     command, ws_root=ws_root, ops_dir=ops_dir, mode=eff_mode,
@@ -2099,8 +2299,11 @@ def suggest_smartscript_for_command(
     command: str, *, ws_root: Path | str | None = None, ops_dir: Path | str | None = None,
     semantic_matcher: Callable[[str, list[str]], Mapping[str, Any] | None] | None = None,
     env: Mapping[str, str] | None = None, use_s1_jev: bool = False, use_s2_openrouter: bool = False,
+    binary_path: Path | str | None = None,
+    capability_entries: Sequence[Mapping[str, Any]] | None = None,
+    use_blood_s0: bool = True,
 ) -> dict[str, Any]:
-    """Suggest a healthy SmartScript for ``command``: S0 exact (<1ms), optional S1 Jev/S2, or semantic hook."""
+    """Suggest a healthy SmartScript for ``command``: S0 exact (<1ms), Blood S0 motif, optional S1 Jev/S2, or semantic hook."""
     t0 = time.perf_counter()
     dec = evaluate_shell_command(command, ws_root=ws_root, ops_dir=ops_dir, mode="advisory", env=env, write_ledger=False)
     if dec.matched and dec.bypass_reason is None and dec.target_id:
@@ -2108,7 +2311,23 @@ def suggest_smartscript_for_command(
             "matched": True, "match_tier": "s0_exact", "rule_id": dec.rule_id,
             "target_id": dec.target_id, "replacement_command": dec.replacement_command,
             "latency_ms": (time.perf_counter() - t0) * 1000.0,
+            "engine": "s0_exact", "tokens_saved": 0, "usd_cost": 0.0, "fallback_used": False,
         }
+    if use_blood_s0 and capability_entries and isinstance(command, str) and command.strip():
+        s0_match = match_command_blood_s0(command, capability_entries, binary_path=binary_path)
+        if s0_match.get("matched") and not s0_match.get("bypassed"):
+            return {
+                "matched": True, "match_tier": "blood_s0",
+                "rule_id": s0_match.get("rule_id"),
+                "target_id": s0_match.get("capability_id"),
+                "replacement_command": s0_match.get("replacement_command"),
+                "confidence": s0_match.get("score"),
+                "latency_ms": float(s0_match.get("latency_ms", (time.perf_counter() - t0) * 1000.0)),
+                "engine": s0_match.get("engine"),
+                "tokens_saved": int(s0_match.get("tokens_saved", 0)),
+                "usd_cost": 0.0,
+                "fallback_used": bool(s0_match.get("fallback_used", False)),
+            }
     if use_s1_jev and isinstance(command, str) and command.strip():
         route = route_command_3gear(command, ws_root=ws_root, ops_dir=ops_dir, mode="advisory", env=env, enable_s1=True, enable_s2=use_s2_openrouter, _skip_s0=True)
         return {

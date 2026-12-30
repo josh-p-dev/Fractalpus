@@ -32,6 +32,7 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"proc_hygiene_s0\""))
     assert(std.text.contains(out, "\"smartscript_seal_s0\""))
     assert(std.text.contains(out, "\"disjoint_glob_s0\""))
+    assert(std.text.contains(out, "\"stigmergy_s0\""))
     assert(std.text.contains(out, "\"train_queue_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
@@ -95,6 +96,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"proc_hygiene_s0\""))
     assert(std.text.contains(out, "\"smartscript_seal_s0\""))
     assert(std.text.contains(out, "\"disjoint_glob_s0\""))
+    assert(std.text.contains(out, "\"stigmergy_s0\""))
     assert(std.text.contains(out, "\"train_queue_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
@@ -330,6 +332,7 @@ test "stdio capture run_cli self-test json" {
                 assert(std.text.contains(out, "\"proc_hygiene_s0\""))
                 assert(std.text.contains(out, "\"smartscript_seal_s0\""))
                 assert(std.text.contains(out, "\"disjoint_glob_s0\""))
+                assert(std.text.contains(out, "\"stigmergy_s0\""))
                 assert(std.text.contains(out, "\"train_queue_s0\""))
                 assert(std.text.contains(out, "\"sys_ffi\""))
                 assert(std.text.contains(out, "\"cli\""))
@@ -462,6 +465,22 @@ test "bus_dispatch wired entrypoint health check" {
         provide { std.sys.Stdio.Capture } {
             let code = test_bus_dispatch_health()
             assert(code == 0u8)
+        }
+    }
+}
+
+test "stigmergy_s0 wired entrypoint health check" {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["stigmergy-s0", "health"])?
+                assert(code == 0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert(std.text.contains(out, "\"package\":\"stigmergy_s0\""))
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
         }
     }
 }

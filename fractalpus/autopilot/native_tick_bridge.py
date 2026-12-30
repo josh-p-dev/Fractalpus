@@ -389,6 +389,7 @@ def run_native_worktree_scan(
     protected_branches: Iterable[str] = DEFAULT_PROTECTED_BRANCHES,
     active_worktree_paths: Iterable[str | Path] = (),
     now_sec: float | None = None,
+    ancestry_cache_path: str | Path | None = None,
     native_bin: str | Path | None = None,
     timeout_s: float = 5.0,
     prefer_native: bool = True,
@@ -396,6 +397,9 @@ def run_native_worktree_scan(
     """Run native Blood ``worktree-scan`` with strict validation and Python fallback."""
     root = Path(repo_root).resolve()
     resolved_shifts = Path(shifts_dir).expanduser() if shifts_dir is not None else None
+    resolved_ancestry_cache = (
+        Path(ancestry_cache_path).expanduser() if ancestry_cache_path is not None else None
+    )
     branches = _normalize_protected_branches(protected_branches)
     active_paths = _normalize_active_paths(active_worktree_paths)
 
@@ -422,6 +426,8 @@ def run_native_worktree_scan(
                 cmd.extend(["--active-path", active_path])
             if now_sec is not None:
                 cmd.extend(["--now", str(int(now_sec) if _is_strict_int(now_sec) else now_sec)])
+            if resolved_ancestry_cache is not None:
+                cmd.extend(["--ancestry-cache", str(resolved_ancestry_cache)])
 
             payload, err, native_wall_ms = _invoke_native_json(cmd, timeout_s=timeout_s)
             if err is not None:
@@ -479,6 +485,7 @@ def run_native_autopilot_tick(
     protected_branches: Iterable[str] = DEFAULT_PROTECTED_BRANCHES,
     active_worktree_paths: Iterable[str | Path] = (),
     now_sec: float | None = None,
+    ancestry_cache_path: str | Path | None = None,
     dry_run: bool = True,
     native_bin: str | Path | None = None,
     timeout_s: float = 5.0,
@@ -493,6 +500,9 @@ def run_native_autopilot_tick(
         Path(inbox_dir).expanduser() if inbox_dir is not None else root / ".ops" / "inbox"
     )
     resolved_state = Path(state_file).expanduser() if state_file is not None else None
+    resolved_ancestry_cache = (
+        Path(ancestry_cache_path).expanduser() if ancestry_cache_path is not None else None
+    )
     branches = _normalize_protected_branches(protected_branches)
     active_paths = _normalize_active_paths(active_worktree_paths)
 
@@ -539,6 +549,8 @@ def run_native_autopilot_tick(
                 cmd.extend(["--active-path", active_path])
             if now_sec is not None:
                 cmd.extend(["--now", str(int(now_sec) if _is_strict_int(now_sec) else now_sec)])
+            if resolved_ancestry_cache is not None:
+                cmd.extend(["--ancestry-cache", str(resolved_ancestry_cache)])
             if dry_run:
                 cmd.append("--dry-run")
 
@@ -678,12 +690,18 @@ def measure_tick_benchmark(
     repo_root: str | Path,
     *,
     ticks: int = 10,
+    warmup_ticks: int = 0,
     dry_run: bool = True,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Benchmark live ``run_native_autopilot_tick`` latency and process RSS."""
     if not _is_strict_int(ticks) or ticks < 1:
         raise ValueError(f"ticks must be an integer >= 1, got {ticks!r}")
+    if not _is_strict_int(warmup_ticks) or warmup_ticks < 0:
+        raise ValueError(f"warmup_ticks must be an integer >= 0, got {warmup_ticks!r}")
+
+    for _ in range(warmup_ticks):
+        run_native_autopilot_tick(repo_root, dry_run=dry_run, **kwargs)
 
     samples: list[dict[str, Any]] = []
     wall_values: list[float] = []
@@ -717,6 +735,7 @@ def measure_tick_benchmark(
     native_stats = _compute_timing_stats(native_values)
     return {
         "ticks": ticks,
+        "warmup_ticks": warmup_ticks,
         "dry_run": bool(dry_run),
         "native_ticks": native_ticks,
         "fallback_ticks": ticks - native_ticks,

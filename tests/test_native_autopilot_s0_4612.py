@@ -509,6 +509,7 @@ def test_live_native_autopilot_tick_dry_run_no_mutation(
 
 def test_live_native_10_tick_benchmark(
     multi_worktree_repo: MultiWorktreeFixture,
+    tmp_path: Path,
 ) -> None:
     native_bin = _find_live_native_bin()
     if native_bin is None:
@@ -518,6 +519,7 @@ def test_live_native_10_tick_benchmark(
     bench = measure_tick_benchmark(
         fx.repo_root,
         ticks=10,
+        warmup_ticks=1,
         dry_run=True,
         shifts_dir=fx.shifts_dir,
         inbox_dir=fx.inbox_dir,
@@ -525,11 +527,13 @@ def test_live_native_10_tick_benchmark(
         base_ref="HEAD",
         min_age_seconds=TEST_MIN_AGE_SECONDS,
         protected_branches=("main", "master"),
+        ancestry_cache_path=tmp_path / "wh_ancestry_cache.txt",
         native_bin=native_bin,
     )
 
     print("\nBENCHMARK_RECEIPT=" + json.dumps(bench, sort_keys=True))
 
+    assert bench["used_native_all"] is True, f"Not all ticks used native backend: {bench}"
     native_stats = bench.get("native_elapsed_ms")
     assert isinstance(native_stats, dict), f"Missing native_elapsed_ms stats: {bench}"
     assert isinstance(native_stats.get("p95_ms"), (int, float))

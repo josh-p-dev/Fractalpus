@@ -157,7 +157,8 @@ test "wh real git repo classifies protected reasons and stale merged candidates"
         let empty_act: [str] = []
 
         // First scan with min_age_sec=1800 and far future now -> wt_stale is eligible!
-        let res = run_worktree_scan(repo, shifts, "HEAD", 1800.0, empty_prot, empty_act, now_far) catch {
+        let cache_file = wh_join_path(base, "ancestry.cache")
+        let res = run_worktree_scan(repo, shifts, "HEAD", 1800.0, empty_prot, empty_act, now_far, cache_file) catch {
             std.sys.IoError { .. } => { assert false; return }
         }
         assert res.ok
@@ -191,7 +192,7 @@ test "wh real git repo classifies protected reasons and stale merged candidates"
 
         // Second scan with current time and min_age_sec=1800 -> wt_stale protected by recent_worktree
         let now_cur = std.sys.Clock.wall().ns / 1_000_000_000
-        let res_recent = run_worktree_scan(repo, shifts, "HEAD", 1800.0, empty_prot, empty_act, now_cur) catch {
+        let res_recent = run_worktree_scan(repo, shifts, "HEAD", 1800.0, empty_prot, empty_act, now_cur, cache_file) catch {
             std.sys.IoError { .. } => { assert false; return }
         }
         assert res_recent.ok
@@ -258,5 +259,106 @@ test "wh protected_branch and dry_run tick do not mutate inbox or state" {
         assert run_cli_args(bad_wt) == 2u8
         let bad_tick: [str] = ["autopilot-tick", "--shifts-dir", shifts]
         assert run_cli_args(bad_tick) == 2u8
+    }
+}
+
+priv fn _wht_push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push((v & 0xFFu32).to_u8())
+}
+
+priv fn _wht_push_u16_be(mut buf: Vec<u8>, v: u16) {
+    buf.push(((v >> 8u16) & 0xFFu16).to_u8())
+    buf.push((v & 0xFFu16).to_u8())
+}
+
+test "wh DIRC v2 index dirty checker detects clean untracked and gitignore fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fp_wh_dirc") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let base = td.path()
+        let wt = wh_join_path(base, "wt")
+        let git_dir = wh_join_path(wt, ".git")
+        let _ = try std.sys.Fs.make_dir_all(git_dir)
+
+        let tracked_path = wh_join_path(wt, "hello.txt")
+        _wht_write(tracked_path, "hello world\n") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let st = std.sys.Fs.stat(tracked_path) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let mtime_sec = (st.modified.ns / 1_000_000_000).to_u32()
+        let file_size = st.len.to_u32()
+        // Use index_mtime_sec > file mtime_sec to test non-racy DIRC v2 path without sleeping.
+        let index_mtime_sec = mtime_sec.to_i64() + 2
+
+        // Build minimal valid DIRC v2 index with 1 entry ("hello.txt").
+        let idx: Vec<u8> = []
+        // Header: "DIRC", version=2, count=1
+        idx.push(0x44u8)
+        idx.push(0x49u8)
+        idx.push(0x52u8)
+        idx.push(0x43u8)
+        _wht_push_u32_be(mut idx, 2u32)
+        _wht_push_u32_be(mut idx, 1u32)
+        // Entry: ctime(8), mtime(8), dev(4), ino(4), mode(4), uid(4), gid(4), size(4), sha1(20), flags(2)
+        _wht_push_u32_be(mut idx, mtime_sec)
+        _wht_push_u32_be(mut idx, 0u32)
+        _wht_push_u32_be(mut idx, mtime_sec)
+        _wht_push_u32_be(mut idx, 0u32)
+        _wht_push_u32_be(mut idx, 0u32)
+        _wht_push_u32_be(mut idx, 0u32)
+        _wht_push_u32_be(mut idx, 0x81A4u32) // 0100644 regular file
+        _wht_push_u32_be(mut idx, 0u32)
+        _wht_push_u32_be(mut idx, 0u32)
+        _wht_push_u32_be(mut idx, file_size)
+        for _ in 0u64..20u64 {
+            idx.push(0u8)
+        }
+        let name = "hello.txt"
+        _wht_push_u16_be(mut idx, name.len().to_u16())
+        let nb: [u8] = name
+        for i in 0u64..nb.len {
+            idx.push(nb[i])
+        }
+        // Pad entry to 8-byte boundary (62 + 9 = 71 -> 1 NUL byte -> 72)
+        idx.push(0u8)
+
+        let idx_path = wh_join_path(git_dir, "index")
+        std.sys.Fs.write_atomic(idx_path, idx.view_of()) catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+
+        // 1. Clean DIRC v2 index -> .Some(false)
+        let r1 = wh_check_dirty_via_index_at(wt, git_dir, index_mtime_sec)
+        assert match r1 {
+            .Some(dirty) => !dirty,
+            .None => false,
+        }
+
+        // 2. Untracked file without .gitignore -> .Some(true)
+        _wht_write(wh_join_path(wt, "untracked.txt"), "new\n") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let r2 = wh_check_dirty_via_index_at(wt, git_dir, index_mtime_sec)
+        assert match r2 {
+            .Some(dirty) => dirty,
+            .None => false,
+        }
+
+        // 3. Untracked file with .gitignore -> .None (fall back to git)
+        _wht_write(wh_join_path(wt, ".gitignore"), "untracked.txt\n") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let r3 = wh_check_dirty_via_index_at(wt, git_dir, index_mtime_sec)
+        assert match r3 {
+            .Some(_) => false,
+            .None => true,
+        }
     }
 }

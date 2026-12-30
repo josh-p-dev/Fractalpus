@@ -801,6 +801,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
         let protected_branches: Vec<str> = []
         let active_paths: Vec<str> = []
         let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+        let ancestry_cache_path: str = ""
 
         let i: u64 = 1
         while i < args.len() {
@@ -835,6 +836,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
                     now_sec = parse_i64_arg(val, now_sec)
                     i += 2
                     continue
+                } else if flag == "--ancestry-cache" {
+                    ancestry_cache_path = val.clone()
+                    i += 2
+                    continue
                 }
             }
             write_cli_error("invalid_worktree_scan_arg")
@@ -855,6 +860,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
                 protected_branches.view_of(),
                 active_paths.view_of(),
                 now_sec,
+                ancestry_cache_path,
             )?
         } catch {
             std.sys.IoError { .. } => {
@@ -879,6 +885,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
         let protected_branches: Vec<str> = []
         let active_paths: Vec<str> = []
         let now_sec: i64 = tick_start_ns / 1_000_000_000
+        let ancestry_cache_path: str = ""
         let dry_run = false
 
         let i: u64 = 1
@@ -935,6 +942,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
                     now_sec = parse_i64_arg(val, now_sec)
                     i += 2
                     continue
+                } else if flag == "--ancestry-cache" {
+                    ancestry_cache_path = val.clone()
+                    i += 2
+                    continue
                 }
             }
             write_cli_error("invalid_autopilot_tick_arg")
@@ -968,6 +979,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
                 protected_branches.view_of(),
                 active_paths.view_of(),
                 now_sec,
+                ancestry_cache_path,
             )?
         } catch {
             std.sys.IoError { .. } => {

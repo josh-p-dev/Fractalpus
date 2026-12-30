@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -39,17 +40,45 @@ def _extract_owner_pid(obj: dict[str, Any]) -> int | None:
     return None
 
 
+def _is_reclaiming_tmp(path: Path) -> bool:
+    name = path.name
+    return name.startswith(".reclaiming.") and name.endswith(".tmp")
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON atomically using a sibling temp file and ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".reclaiming.{os.getpid()}.{path.name}.tmp")
+    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    try:
+        tmp_path.write_text(encoded, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_remove_file(path: Path) -> None:
+    """Atomically reclaim a file by renaming to a ``.reclaiming.<pid>.<name>.tmp`` sibling then unlinking."""
+    tmp_path = path.with_name(f".reclaiming.{os.getpid()}.{path.name}.tmp")
+    try:
+        os.replace(path, tmp_path)
+    except FileNotFoundError:
+        return
+    tmp_path.unlink(missing_ok=True)
+
+
 def _iter_shift_card_files(ops_dir: Path) -> list[Path]:
     found: set[Path] = set()
     for sub in ("shifts", "cards", "shift_cards", "bus/cards"):
         d = ops_dir / sub
         if d.is_dir():
             for p in d.rglob("*.json"):
-                if p.is_file() and "quarantine" not in p.parts:
+                if p.is_file() and "quarantine" not in p.parts and not _is_reclaiming_tmp(p):
                     found.add(p)
     for p in ops_dir.glob("*.json"):
         name = p.name.lower()
-        if p.is_file() and ("shift" in name or "card" in name):
+        if p.is_file() and not _is_reclaiming_tmp(p) and ("shift" in name or "card" in name):
             found.add(p)
     return sorted(found)
 
@@ -60,12 +89,44 @@ def _iter_lease_files(ops_dir: Path) -> list[Path]:
         d = ops_dir / sub
         if d.is_dir():
             for p in d.rglob("*.json"):
-                if p.is_file() and "quarantine" not in p.parts:
+                if p.is_file() and "quarantine" not in p.parts and not _is_reclaiming_tmp(p):
                     found.add(p)
     for p in ops_dir.glob("*lease*.json"):
-        if p.is_file():
+        if p.is_file() and not _is_reclaiming_tmp(p):
             found.add(p)
     return sorted(found)
+
+
+def _has_active_worktree(
+    obj: dict[str, Any],
+    now_epoch: float | None = None,
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` if ``obj`` references an active on-disk worktree.
+
+    Per ``[scar-03ad243f92ec]``, a lease or shift card whose ``worktree_path`` or
+    ``worktree`` exists on disk must be strictly preserved when it has a live
+    numeric owner PID, OR when it has no dead PID and is not expired.
+    """
+    wt_raw = obj.get("worktree_path") or obj.get("worktree")
+    if not isinstance(wt_raw, str) or not wt_raw.strip():
+        return False, ""
+    wt_path = Path(wt_raw.strip())
+    if not wt_path.exists():
+        return False, f"Referenced worktree path does not exist: {wt_raw}"
+
+    owner_pid = _extract_owner_pid(obj)
+    if owner_pid is not None:
+        if is_pid_alive(owner_pid):
+            return True, f"Active worktree {wt_raw} owned by live PID {owner_pid}."
+        return False, f"Worktree {wt_raw} owner PID {owner_pid} is dead."
+
+    if now_epoch is None:
+        now_epoch = datetime.now(timezone.utc).timestamp()
+
+    expired, exp_reason = _is_lease_expired(obj, now_epoch)
+    if expired:
+        return False, exp_reason
+    return True, f"Active worktree {wt_raw} exists and is not expired."
 
 
 def _is_lease_expired(obj: dict[str, Any], now_epoch: float) -> tuple[bool, str]:
@@ -122,7 +183,9 @@ def scan_and_repair_cards_and_leases(
     if not ops_dir.is_dir():
         return findings, repairs, skips, quarantined
 
-    # 1. Corrupt / truncated JSON shift cards
+    now_epoch = datetime.now(timezone.utc).timestamp()
+
+    # 1. Corrupt / truncated JSON shift cards & active worktree protection
     for card_path in _iter_shift_card_files(ops_dir):
         rel_str = str(card_path.relative_to(repo_root)).replace("\\", "/")
         try:
@@ -153,7 +216,7 @@ def scan_and_repair_cards_and_leases(
             )
             applied = False
             if not dry_run:
-                card_path.unlink(missing_ok=True)
+                _atomic_remove_file(card_path)
                 applied = True
             repairs.append(
                 RepairAction(
@@ -164,11 +227,23 @@ def scan_and_repair_cards_and_leases(
                     detail=detail,
                     applied=applied,
                     quarantined_to=q_rel,
+                    metadata={"reclaimed_atomically": True, "was_torn_json": True},
+                )
+            )
+            continue
+
+        wt_active, wt_reason = _has_active_worktree(parsed, now_epoch=now_epoch)
+        if wt_active:
+            skips.append(
+                SafetySkip(
+                    category="shift_card",
+                    code="active_worktree_lease_protected",
+                    path=rel_str,
+                    reason=wt_reason,
                 )
             )
 
     # 2. Expired or corrupt bus directory / desktop leases
-    now_epoch = datetime.now(timezone.utc).timestamp()
     for lease_path in _iter_lease_files(ops_dir):
         rel_str = str(lease_path.relative_to(repo_root)).replace("\\", "/")
         try:
@@ -199,7 +274,7 @@ def scan_and_repair_cards_and_leases(
             )
             applied = False
             if not dry_run:
-                lease_path.unlink(missing_ok=True)
+                _atomic_remove_file(lease_path)
                 applied = True
             repairs.append(
                 RepairAction(
@@ -210,6 +285,19 @@ def scan_and_repair_cards_and_leases(
                     detail=detail,
                     applied=applied,
                     quarantined_to=q_rel,
+                    metadata={"reclaimed_atomically": True, "was_torn_json": True},
+                )
+            )
+            continue
+
+        wt_active, wt_reason = _has_active_worktree(parsed, now_epoch=now_epoch)
+        if wt_active:
+            skips.append(
+                SafetySkip(
+                    category="lease",
+                    code="active_worktree_lease_protected",
+                    path=rel_str,
+                    reason=wt_reason,
                 )
             )
             continue
@@ -238,7 +326,7 @@ def scan_and_repair_cards_and_leases(
         )
         applied = False
         if not dry_run:
-            lease_path.unlink(missing_ok=True)
+            _atomic_remove_file(lease_path)
             applied = True
         repairs.append(
             RepairAction(

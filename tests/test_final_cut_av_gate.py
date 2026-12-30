@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import math
@@ -15,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus.commands import get_command_spec
 from fractalpus.ghost_hands.crucibles.final_cut_av_gate import (
     EXIT_CODE_AV_FAILURE,
     EXIT_CODE_PASS,
@@ -337,6 +339,60 @@ def test_cli_gh_final_cut_gate_exit_codes_and_json(tmp_path: Path, case: str) ->
     }[case]
     assert proc.returncode == expected_code, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     payload = json.loads(proc.stdout)
+    assert payload["exit_code"] == expected_code
+    assert payload["passed"] is (case == "pass")
+    _assert_no_absolute_paths(payload, tmp_path)
+
+
+@pytest.mark.parametrize("case", ["pass", "av_fail", "purity_fail"])
+def test_command_spec_live_entrypoint_exit_codes_and_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    spec = get_command_spec("gh-final-cut-gate")
+    assert spec is not None
+    assert spec.name == "gh-final-cut-gate"
+
+    frames_dir = _write_moving_sequence(tmp_path / f"spec_frames_{case}", frame_count=12)
+    audio_dur = 1.5 if case == "av_fail" else 1.0
+    wav_path = _write_wav(tmp_path / f"spec_audio_{case}.wav", _healthy_wav_samples(audio_dur))
+
+    receipt_data = _build_valid_purity_chain().to_dict()
+    if case == "purity_fail":
+        receipt_data["entries"][0]["app_id"] = "fluidsynth"
+    receipt_path = _write_json(tmp_path / f"spec_receipt_{case}.json", receipt_data)
+
+    root_parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = root_parser.add_subparsers(dest="command", required=True)
+    spec.register_parser(subparsers)
+
+    args = root_parser.parse_args(
+        [
+            "gh-final-cut-gate",
+            "check",
+            str(frames_dir),
+            "--audio",
+            str(wav_path),
+            "--purity-receipt",
+            str(receipt_path),
+            "--fps",
+            "12.0",
+            "--max-drift-ms",
+            "100.0",
+            "--verification-tier",
+            "unit_verified",
+            "--json",
+        ]
+    )
+    rc = args.func(args)
+    captured = capsys.readouterr()
+
+    expected_code = {
+        "pass": EXIT_CODE_PASS,
+        "av_fail": EXIT_CODE_AV_FAILURE,
+        "purity_fail": EXIT_CODE_PURITY_FAILURE,
+    }[case]
+    assert rc == expected_code, f"stdout={captured.out}\nstderr={captured.err}"
+    payload = json.loads(captured.out)
     assert payload["exit_code"] == expected_code
     assert payload["passed"] is (case == "pass")
     _assert_no_absolute_paths(payload, tmp_path)

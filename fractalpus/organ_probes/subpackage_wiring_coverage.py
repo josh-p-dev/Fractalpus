@@ -37,6 +37,10 @@ _AST_IMPORT_DISK_LOADED: set[str] = set()
 _AST_IMPORT_LOCK = threading.Lock()
 _REPORT_MEM_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
 _REPORT_CACHE_FILENAME = "subpackage_wiring_report_cache.json"
+_REPORT_CACHE_TESTS_FILENAME = "subpackage_wiring_report_cache_tests.json"
+_SYMBOL_DEF_MEM_CACHE: dict[tuple[str, int, int, frozenset[str]], bool] = {}
+_LEDGER_EVENTS_MEM_CACHE: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+_CORE_PLUMBING_SUBPACKAGES_CACHE: frozenset[str] | None = None
 
 
 def _schema_fingerprint(
@@ -101,17 +105,35 @@ def _code_root() -> Path:
 def _file_defines_any_symbol(py_file: Path, symbols: frozenset[str]) -> bool:
     if not symbols:
         return False
+    cache_key: tuple[str, int, int, frozenset[str]] | None = None
+    try:
+        st = os.stat(py_file)
+        cache_key = (str(py_file), int(st.st_mtime_ns), int(st.st_size), symbols)
+        with _AST_IMPORT_LOCK:
+            cached = _SYMBOL_DEF_MEM_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        return False
     try:
         source = py_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     matched = [sym for sym in symbols if sym in source]
     if not matched:
+        with _AST_IMPORT_LOCK:
+            _SYMBOL_DEF_MEM_CACHE[cache_key] = False
         return False
     pattern = "|".join(re.escape(sym) for sym in matched)
-    if re.search(rf"(?m)^[ \t]*(?:async[ \t]+def|def)[ \t]+(?:{pattern})\b|^[ \t]*(?:{pattern})[ \t]*(?::[^=\n]+)?=", source):
-        return True
-    return False
+    result = bool(
+        re.search(
+            rf"(?m)^[ \t]*(?:async[ \t]+def|def)[ \t]+(?:{pattern})\b|^[ \t]*(?:{pattern})[ \t]*(?::[^=\n]+)?=",
+            source,
+        )
+    )
+    with _AST_IMPORT_LOCK:
+        _SYMBOL_DEF_MEM_CACHE[cache_key] = result
+    return result
 
 
 def _is_script_loader_func(name: str | None) -> bool:
@@ -219,18 +241,29 @@ def _iter_py_files(base_dir: Path) -> list[Path]:
     return files
 
 
-def _discover_core_plumbing_subpackages(repo_root: Path) -> frozenset[str]:
+def _discover_core_plumbing_subpackages(
+    repo_root: Path,
+    *,
+    discovered_subpkgs: Sequence[str] | None = None,
+    subpkg_files: dict[str, list[Path]] | None = None,
+) -> frozenset[str]:
     """Dynamically discover core plumbing subpackages without hardcoded lists."""
     plumbing: set[str] = {Path(__file__).resolve().parent.name}
     if (repo_root / "hooks").is_dir() or (repo_root / "fractalpus" / "hooks").is_dir():
         plumbing.add("hooks")
 
     plumbing_symbols = frozenset({"BUS_COMMAND_SPEC", "register_parser"})
-    for subpkg in _discover_subpackages(repo_root):
+    subpkgs = discovered_subpkgs if discovered_subpkgs is not None else _discover_subpackages(repo_root)
+    for subpkg in subpkgs:
         if subpkg.startswith("bus") or subpkg == "commands":
             plumbing.add(subpkg)
             continue
-        for py_file in _iter_py_files(repo_root / "fractalpus" / subpkg):
+        files = (
+            subpkg_files[subpkg]
+            if subpkg_files is not None and subpkg in subpkg_files
+            else _iter_py_files(repo_root / "fractalpus" / subpkg)
+        )
+        for py_file in files:
             if _file_defines_any_symbol(py_file, plumbing_symbols):
                 plumbing.add(subpkg)
                 break
@@ -278,7 +311,12 @@ def _discover_pyproject_console_files(repo_root: Path) -> list[Path]:
     return found
 
 
-def _discover_runtime_entrypoint_files(repo_root: Path) -> list[Path]:
+def _discover_runtime_entrypoint_files(
+    repo_root: Path,
+    *,
+    discovered_subpkgs: Sequence[str] | None = None,
+    subpkg_files: dict[str, list[Path]] | None = None,
+) -> list[Path]:
     """Dynamically discover active runtime entrypoint files for ``repo_root``."""
     seen: set[str] = set()
     result: list[Path] = []
@@ -304,17 +342,26 @@ def _discover_runtime_entrypoint_files(repo_root: Path) -> list[Path]:
         if isinstance(cfg, dict):
             for key, val in cfg.items():
                 if isinstance(val, dict) and val.get("enabled") is True:
-                    sub_dir = repo_root / "fractalpus" / key
-                    if sub_dir.is_dir():
-                        for py_file in _iter_py_files(sub_dir):
+                    if subpkg_files is not None and key in subpkg_files:
+                        for py_file in subpkg_files[key]:
                             _add(py_file)
+                    else:
+                        sub_dir = repo_root / "fractalpus" / key
+                        if sub_dir.is_dir():
+                            for py_file in _iter_py_files(sub_dir):
+                                _add(py_file)
 
     bus_symbols = frozenset({"BUS_COMMAND_SPEC"})
     consolidation_symbols = frozenset(
         {"run_sleep_consolidation", "run_post_wave_consolidation"}
     )
-    for subpkg in _discover_subpackages(repo_root):
-        sub_files = _iter_py_files(repo_root / "fractalpus" / subpkg)
+    subpkgs = discovered_subpkgs if discovered_subpkgs is not None else _discover_subpackages(repo_root)
+    for subpkg in subpkgs:
+        sub_files = (
+            subpkg_files[subpkg]
+            if subpkg_files is not None and subpkg in subpkg_files
+            else _iter_py_files(repo_root / "fractalpus" / subpkg)
+        )
         if subpkg.startswith("bus") or any(
             _file_defines_any_symbol(py_file, bus_symbols) for py_file in sub_files
         ):
@@ -329,7 +376,12 @@ def _discover_runtime_entrypoint_files(repo_root: Path) -> list[Path]:
     return result
 
 
-def _discover_cli_entrypoint_files(repo_root: Path) -> list[Path]:
+def _discover_cli_entrypoint_files(
+    repo_root: Path,
+    *,
+    discovered_subpkgs: Sequence[str] | None = None,
+    subpkg_files: dict[str, list[Path]] | None = None,
+) -> list[Path]:
     """Dynamically discover CLI entrypoint files for ``repo_root``."""
     seen: set[str] = set()
     result: list[Path] = []
@@ -344,8 +396,13 @@ def _discover_cli_entrypoint_files(repo_root: Path) -> list[Path]:
         _add(py_file)
 
     cli_symbols = frozenset({"register_parser"})
-    for subpkg in _discover_subpackages(repo_root):
-        sub_files = _iter_py_files(repo_root / "fractalpus" / subpkg)
+    subpkgs = discovered_subpkgs if discovered_subpkgs is not None else _discover_subpackages(repo_root)
+    for subpkg in subpkgs:
+        sub_files = (
+            subpkg_files[subpkg]
+            if subpkg_files is not None and subpkg in subpkg_files
+            else _iter_py_files(repo_root / "fractalpus" / subpkg)
+        )
         if subpkg == "commands" or any(
             _file_defines_any_symbol(py_file, cli_symbols) for py_file in sub_files
         ):
@@ -356,7 +413,13 @@ def _discover_cli_entrypoint_files(repo_root: Path) -> list[Path]:
     return result
 
 
-CORE_PLUMBING_SUBPACKAGES: frozenset[str] = _discover_core_plumbing_subpackages(_code_root())
+def __getattr__(name: str) -> Any:
+    global _CORE_PLUMBING_SUBPACKAGES_CACHE
+    if name == "CORE_PLUMBING_SUBPACKAGES":
+        if _CORE_PLUMBING_SUBPACKAGES_CACHE is None:
+            _CORE_PLUMBING_SUBPACKAGES_CACHE = _discover_core_plumbing_subpackages(_code_root())
+        return _CORE_PLUMBING_SUBPACKAGES_CACHE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _collect_group_files(
@@ -687,27 +750,56 @@ def _node_transitive_label(node: str) -> str:
     return f"{node} (transitive)"
 
 
-def _wiring_tree_fingerprint(repo_root: Path, fp: str) -> str:
+def _scandir_py_stats(base_dir: str, out: list[str]) -> None:
+    """Recursively collect ``path\\0mtime_ns\\0size\\n`` for ``*.py`` files via ``os.scandir``."""
+    try:
+        with os.scandir(base_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                if not is_canonical_skip_dir(entry.name):
+                    _scandir_py_stats(entry.path, out)
+            elif entry.name.endswith(".py") and entry.is_file(follow_symlinks=False):
+                st = entry.stat(follow_symlinks=False)
+                out.append(f"{entry.path}\0{st.st_mtime_ns}\0{st.st_size}\n")
+        except OSError:
+            continue
+
+
+def _wiring_tree_fingerprint(
+    repo_root: Path,
+    fp: str,
+    *,
+    include_test_callers: bool = False,
+) -> str:
     h = hashlib.sha256()
     h.update(fp.encode("utf-8"))
-    for sub in ("fractalpus", "hooks", "scripts", "tests"):
-        for py_file in _iter_py_files(repo_root / sub):
-            try:
-                st = os.stat(py_file)
-                h.update(f"{py_file}\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8", errors="replace"))
-            except OSError:
-                continue
+    h.update(f"\0include_test_callers={int(include_test_callers)}\n".encode())
+    subdirs = ("fractalpus", "hooks", "scripts", "tests") if include_test_callers else ("fractalpus", "hooks", "scripts")
+    parts: list[str] = []
+    for sub in subdirs:
+        sub_path = str(repo_root / sub)
+        if os.path.isdir(sub_path):
+            _scandir_py_stats(sub_path, parts)
+    if parts:
+        h.update("".join(parts).encode("utf-8", errors="replace"))
     pyproject = repo_root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            st = os.stat(pyproject)
-            h.update(f"pyproject\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8", errors="replace"))
-        except OSError:
-            pass
+    try:
+        st = os.stat(pyproject)
+        h.update(f"pyproject\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8", errors="replace"))
+    except OSError:
+        pass
     return h.hexdigest()[:24]
 
 
-def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
+def audit_subpackage_wiring(
+    repo_root: Path,
+    *,
+    include_test_callers: bool = False,
+) -> dict[str, Any]:
     """Scan ``repo_root`` with Python ``ast`` and classify every ``fractalpus/<subpkg>``."""
     root = Path(repo_root).resolve()
     discovered_list = _discover_subpackages(root)
@@ -717,15 +809,16 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     discovered_scripts_list = _discover_scripts(root)
     discovered_scripts = frozenset(discovered_scripts_list)
     fp = _schema_fingerprint(discovered, discovered_mods, discovered_scripts)
-    tree_sig = _wiring_tree_fingerprint(root, fp)
-    root_key = str(root)
+    tree_sig = _wiring_tree_fingerprint(root, fp, include_test_callers=include_test_callers)
+    root_key = f"{root}::{int(include_test_callers)}"
+    report_cache_filename = _REPORT_CACHE_TESTS_FILENAME if include_test_callers else _REPORT_CACHE_FILENAME
 
     with _AST_IMPORT_LOCK:
         mem_hit = _REPORT_MEM_CACHE.get(root_key)
     if mem_hit is not None and mem_hit[0] == tree_sig:
         return dict(mem_hit[1])
 
-    disk_report = load_ops_cache_json(root, _REPORT_CACHE_FILENAME)
+    disk_report = load_ops_cache_json(root, report_cache_filename)
     if (
         isinstance(disk_report, dict)
         and disk_report.get("tree_sig") == tree_sig
@@ -747,31 +840,50 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
         **{f"script:{sc}": set() for sc in discovered_scripts_list},
     }
 
-    # 1. Discover runtime, CLI, core plumbing, and test files in parallel
+    # 1. Collect subpkg files once, then discover runtime, CLI, core plumbing (and optionally tests) in parallel
+    subpkg_files: dict[str, list[Path]] = {
+        subpkg: _iter_py_files(root / "fractalpus" / subpkg)
+        for subpkg in discovered_list
+    }
+    mod_files: dict[str, Path] = {
+        mod: root / "fractalpus" / f"{mod}.py"
+        for mod in discovered_mods_list
+    }
+    script_files: dict[str, Path] = {
+        sc: root / "scripts" / f"{sc}.py"
+        for sc in discovered_scripts_list
+    }
+
     max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        fut_runtime = pool.submit(_discover_runtime_entrypoint_files, root)
-        fut_cli = pool.submit(_discover_cli_entrypoint_files, root)
-        fut_plumbing = pool.submit(_discover_core_plumbing_subpackages, root)
-        fut_tests = pool.submit(_collect_group_files, root, ("tests",))
-
-        subpkg_files: dict[str, list[Path]] = {
-            subpkg: _iter_py_files(root / "fractalpus" / subpkg)
-            for subpkg in discovered_list
-        }
-        mod_files: dict[str, Path] = {
-            mod: root / "fractalpus" / f"{mod}.py"
-            for mod in discovered_mods_list
-        }
-        script_files: dict[str, Path] = {
-            sc: root / "scripts" / f"{sc}.py"
-            for sc in discovered_scripts_list
-        }
+        fut_runtime = pool.submit(
+            _discover_runtime_entrypoint_files,
+            root,
+            discovered_subpkgs=discovered_list,
+            subpkg_files=subpkg_files,
+        )
+        fut_cli = pool.submit(
+            _discover_cli_entrypoint_files,
+            root,
+            discovered_subpkgs=discovered_list,
+            subpkg_files=subpkg_files,
+        )
+        fut_plumbing = pool.submit(
+            _discover_core_plumbing_subpackages,
+            root,
+            discovered_subpkgs=discovered_list,
+            subpkg_files=subpkg_files,
+        )
+        fut_tests = (
+            pool.submit(_collect_group_files, root, ("tests",))
+            if include_test_callers
+            else None
+        )
 
         runtime_files = fut_runtime.result()
         cli_files = fut_cli.result()
         core_plumbing = fut_plumbing.result()
-        test_files = fut_tests.result()
+        test_files = fut_tests.result() if fut_tests is not None else []
 
         # Deduplicate all non-test files to scan once in parallel
         unique_scan_files: list[Path] = []
@@ -810,7 +922,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
             return (_rel_posix(py_file, root), _extract_test_subpackages_fast(py_file, discovered))
 
         scan_results = dict(pool.map(_scan_one, unique_scan_files))
-        test_results = list(pool.map(_scan_test, test_files))
+        test_results = list(pool.map(_scan_test, test_files)) if include_test_callers else []
 
     # 2. Populate runtime callers and unified transitive import graph
     direct_runtime_nodes: set[str] = set()
@@ -929,6 +1041,18 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
             "is_core_plumbing": is_core,
         }
 
+    # Lazily scan tests/ only for UNIT_ONLY_UNWIRED subpackages when include_test_callers=False
+    # so zero-unwired repos (the hot path) skip tests/ traversal completely.
+    if not include_test_callers and unit_only_unwired:
+        unwired_set = frozenset(unit_only_unwired)
+        lazy_test_files = _collect_group_files(root, ("tests",))
+        for py_file in lazy_test_files:
+            rel = _rel_posix(py_file, root)
+            for target in _extract_test_subpackages_fast(py_file, unwired_set):
+                test_callers[target].add(rel)
+        for subpkg in unit_only_unwired:
+            subpackages_report[subpkg]["test_callers"] = sorted(test_callers[subpkg])
+
     counts = {
         "WIRED_IN_DEFAULT_LOOP": len(wired_in_default_loop),
         "HOOK_OR_BUS_WIRED": len(hook_or_bus_wired),
@@ -949,7 +1073,7 @@ def audit_subpackage_wiring(repo_root: Path) -> dict[str, Any]:
     }
     with _AST_IMPORT_LOCK:
         _REPORT_MEM_CACHE[root_key] = (tree_sig, report)
-    save_ops_cache_json(root, _REPORT_CACHE_FILENAME, {"tree_sig": tree_sig, "report": report})
+    save_ops_cache_json(root, report_cache_filename, {"tree_sig": tree_sig, "report": report})
     return report
 
 
@@ -1425,7 +1549,22 @@ def sync_wiring_coverage_to_integration_backlog(
         else {}
     )
 
-    events = read_ledger_events(ledger_path=target_ledger)
+    events: list[dict[str, Any]]
+    ledger_cache_key: tuple[str, int, int] | None = None
+    try:
+        st = os.stat(target_ledger)
+        ledger_cache_key = (str(target_ledger), int(st.st_mtime_ns), int(st.st_size))
+        with _AST_IMPORT_LOCK:
+            cached_events = _LEDGER_EVENTS_MEM_CACHE.get(ledger_cache_key)
+    except OSError:
+        cached_events = None
+    if cached_events is not None:
+        events = cached_events
+    else:
+        events = read_ledger_events(ledger_path=target_ledger)
+        if ledger_cache_key is not None:
+            with _AST_IMPORT_LOCK:
+                _LEDGER_EVENTS_MEM_CACHE[ledger_cache_key] = events
     verified_effects_count = 0
     verified_state_by_organ: dict[str, str] = {}
     for event in events:

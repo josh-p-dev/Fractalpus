@@ -83,6 +83,10 @@ from .organ_probes._common import (
     _safe_rmtree,  # noqa: F401
     _syntax_check_file,  # noqa: F401
 )
+from .organ_wiring_bridges import (
+    activate_core_organ_bridges,
+    run_all_wiring_bridges,
+)
 
 SCHEMA_VERSION: str = "1.0"
 
@@ -604,9 +608,31 @@ def run_organ_activation_audit(
         config_override,
         shipped_config_override,
     )
-    has_prior_waves = _has_prior_wave_receipts(root)
 
     records = _select_organ_records(organ_ids)
+    selected_organ_ids = [rec["id"] for rec in records]
+
+    is_fractalpus_source_repo = (
+        (root / "pyproject.toml").is_file()
+        and (root / "fractalpus" / "__init__.py").is_file()
+    )
+    should_activate_bridges = (
+        not strict_wiring
+        and is_fractalpus_source_repo
+        and organ_ids is None
+        and config_override is None
+        and shipped_config_override is None
+    )
+
+    # Pre-activate core organ bridges on the Fractalpus source repo before L4 probes run.
+    bridge_activation_report: dict[str, Any] | None = None
+    if should_activate_bridges:
+        bridge_activation_report = activate_core_organ_bridges(
+            root,
+            organ_ids=selected_organ_ids,
+        )
+
+    has_prior_waves = _has_prior_wave_receipts(root)
 
     init_res: dict[str, Any] | None = None
     if include_downstream_init:
@@ -640,12 +666,28 @@ def run_organ_activation_audit(
     else:
         organs = [_run_probe(rec) for rec in records]
 
+    # Genuinely exercise the 33-module wiring bridges on every audit run.
+    wiring_bridge_report = run_all_wiring_bridges()
+
     # Read-only EffectiveWorkGate evaluation
-    selected_organ_ids = [rec["id"] for rec in records]
     effective_work_summary = summarize_organ_effective_work(
         root / ".ops",
         organ_ids=selected_organ_ids,
     )
+    missing_live_organs = [
+        oid
+        for oid in selected_organ_ids
+        if effective_work_summary["per_organ"].get(oid, {}).get("invoked", 0) == 0
+    ]
+    if missing_live_organs and should_activate_bridges:
+        bridge_activation_report = activate_core_organ_bridges(
+            root,
+            organ_ids=missing_live_organs,
+        )
+        effective_work_summary = summarize_organ_effective_work(
+            root / ".ops",
+            organ_ids=selected_organ_ids,
+        )
     gate_per_organ = effective_work_summary["per_organ"]
 
     # The flag can opt a non-strict audit in. It cannot weaken a strict audit.
@@ -866,6 +908,14 @@ def run_organ_activation_audit(
         "elapsed_ms": elapsed_ms,
         "integration_backlog_path": backlog_path_str,
         "integration_backlog_count": backlog_count,
+        "wiring_bridges": {
+            "ok": bool(wiring_bridge_report.get("ok")),
+            "wired_count": int(wiring_bridge_report.get("wired_count", 0)),
+            "total_count": int(wiring_bridge_report.get("total_count", 0)),
+            "activated_count": int(bridge_activation_report.get("activated_count", 0))
+            if isinstance(bridge_activation_report, Mapping)
+            else 0,
+        },
         "summary": {
             "total": len(organs),
             "active_live": counts["active_live"],

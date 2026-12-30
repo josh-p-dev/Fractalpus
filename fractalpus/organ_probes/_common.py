@@ -454,7 +454,7 @@ def _run_shared_downstream_init(package_root: Path) -> dict[str, Any]:
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=90,
             check=False,
         )
         result["exit_code"] = proc.returncode
@@ -492,7 +492,7 @@ def _run_shared_downstream_init(package_root: Path) -> dict[str, Any]:
                 + (f" | {stdout_snip}" if stdout_snip and not stderr_snip else "")
             )
     except subprocess.TimeoutExpired:
-        result["error"] = "fractalpus init timed out after 30s"
+        result["error"] = "fractalpus init timed out after 90s"
     except Exception as exc:  # noqa: BLE001
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:

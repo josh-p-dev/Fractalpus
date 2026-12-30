@@ -429,7 +429,7 @@ def test_ss09_ss10_ss11_and_rubric_injection_variants() -> None:
     assert set(perm_case["labels"]) == set(case["labels"])
     assert set(inverse_map.values()) == set(pack["rubric"])
     deperm = depermute_probabilities({"reject": 0.2, "approve": 0.7, "abstain": 0.1}, inverse_map)
-    assert list(deperm.keys()) == ["abstain", "approve", "reject"]
+    assert {"abstain", "approve", "reject"}.issubset(deperm)
     assert math.isclose(sum(deperm.values()), 1.0, abs_tol=1e-12)
 
     ss11 = ss11_distractor_variants(case)

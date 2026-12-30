@@ -606,8 +606,16 @@ def audit_capture_bundle(
 
         before_frame: Path | None = None
         after_frame: Path | None = None
-        pre_rel = entry.get("pre_capture_path") or entry.get("pre_frame")
-        post_rel = entry.get("post_capture_path") or entry.get("post_frame")
+        pre_rel = (
+            entry.get("before_frame")
+            or entry.get("pre_capture_path")
+            or entry.get("pre_frame")
+        )
+        post_rel = (
+            entry.get("after_frame")
+            or entry.get("post_capture_path")
+            or entry.get("post_frame")
+        )
         if isinstance(pre_rel, str) and pre_rel.strip() and isinstance(post_rel, str) and post_rel.strip():
             pre_path = Path(pre_rel) if Path(pre_rel).is_absolute() else (base_dir / pre_rel)
             post_path = Path(post_rel) if Path(post_rel).is_absolute() else (base_dir / post_rel)
@@ -629,6 +637,27 @@ def audit_capture_bundle(
                     before_frame = pre_path
                     after_frame = post_path
 
+        frame_seq: list[Path] | None = None
+        raw_frames = entry.get("frames") if "frames" in entry else entry.get("anim_frames")
+        if isinstance(raw_frames, list):
+            resolved_frames: list[Path] = []
+            for f_item in raw_frames:
+                if not isinstance(f_item, str) or not f_item.strip():
+                    continue
+                f_path = Path(f_item) if Path(f_item).is_absolute() else (base_dir / f_item)
+                if not f_path.is_file():
+                    violations.append("MISSING_CAPTURE_FILE")
+                    reasons.append(f"entry[{idx}] referenced sequence frame not found: '{f_path}'")
+                elif f_path.suffix.lower() == ".png":
+                    resolved_frames.append(f_path)
+            frame_seq = resolved_frames
+
+        mp4_path: Path | None = None
+        raw_mp4 = entry.get("mp4_path")
+        if isinstance(raw_mp4, str) and raw_mp4.strip():
+            candidate_mp4 = Path(raw_mp4) if Path(raw_mp4).is_absolute() else (base_dir / raw_mp4)
+            mp4_path = candidate_mp4
+
         audio_clip: Path | None = None
         audio_rel = entry.get("audio_clip_path") or entry.get("audio_path") or entry.get("audio_clip")
         if isinstance(audio_rel, str) and audio_rel.strip():
@@ -639,15 +668,30 @@ def audit_capture_bundle(
             elif audio_path.suffix.lower() == ".wav":
                 audio_clip = audio_path
 
+        has_visual_inputs = (
+            before_frame is not None
+            or after_frame is not None
+            or frame_seq is not None
+            or mp4_path is not None
+        )
+        require_audio_richness = bool(
+            strict
+            or entry.get("require_audio_richness")
+            or entry.get("require_orchestral_richness")
+        )
+
         critic_verdict = run_adversarial_anti_hollowing_critic(
             before_frame=before_frame,
             after_frame=after_frame,
+            frames=frame_seq,
+            mp4_path=mp4_path,
             audio_clip=audio_clip,
             window_meta=entry.get("window_meta") or entry.get("target_window") or entry,
             payload=entry,
             enforce_privacy_rail=False,
-            require_visual_mutation=False,
-            require_audio=False,
+            require_visual_mutation=has_visual_inputs,
+            require_audio=(audio_clip is not None),
+            require_audio_richness=require_audio_richness,
             reject_clipping=True,
         )
         critic_verdicts.append(critic_verdict.to_dict())

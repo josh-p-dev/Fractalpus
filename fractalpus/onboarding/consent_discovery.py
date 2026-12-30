@@ -20,17 +20,18 @@ Invariants:
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from fractalpus.federation_consent.consent_store import (
@@ -78,7 +79,7 @@ def _resolve_model_and_pricing() -> tuple[str, float, str, float]:
             HOSTED_JEV_MODEL_ID,
             TYPESAFE_STD_2027_INPUT_USD_PER_1M,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return (
             "deepseek/deepseek-v4.1-flash-1214",
             0.02,
@@ -138,47 +139,43 @@ def _config_file_lock(cfg_path: Path) -> Iterator[None]:
     lock_path = cfg_path.parent / f".{cfg_path.name}.lock"
     lock_key = os.path.normcase(str(lock_path.resolve()))
     thread_lock = _get_thread_lock(lock_key)
-    with thread_lock:
-        handle = open(lock_path, "a+b")
-        try:
-            handle.seek(0)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
+    with thread_lock, open(lock_path, "a+b") as handle:
+        handle.seek(0)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
 
-                deadline = time.monotonic() + 5.0
-                while True:
-                    try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError(f"Timed out acquiring lock {lock_path}") from None
-                        time.sleep(0.005)
+            deadline = time.monotonic() + 5.0
+            while True:
                 try:
-                    yield
-                finally:
-                    handle.seek(0)
-                    try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        pass
-            else:
-                import fcntl
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring lock {lock_path}") from None
+                    time.sleep(0.005)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
                 try:
-                    yield
-                finally:
-                    try:
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-        finally:
-            handle.close()
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -975,7 +972,7 @@ def is_non_interactive_env(env: Mapping[str, str] | None = None) -> bool:
             return True
     try:
         return not sys.stdin.isatty()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return True
 
 
@@ -1254,4 +1251,527 @@ def run_day0_consent_discovery(
         git_exclude_status=git_exclude_res,
         user_config_path=str(cfg_path),
         elapsed_ms=elapsed_ms,
+    )
+
+
+# ---------------------------------------------------------------------------
+# P53-2: Multi-Stack Repository Discovery & Explicit Autonomy Consent
+# ---------------------------------------------------------------------------
+
+AUTONOMY_PROFILES: tuple[str, ...] = ("careful", "balanced", "high", "ultra-aggro")
+
+_IGNORED_WALK_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".ops",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+    }
+)
+
+_STALE_CRUFT_MARKERS: tuple[str, ...] = (
+    "error: no test specified",
+    "todo",
+    "placeholder",
+    "<your-command>",
+    "<command>",
+    "exit 1",
+)
+
+_CARGO_WORKSPACE_RE = re.compile(
+    r"\[workspace\](.*?)(?:\n\[|\Z)",
+    re.DOTALL,
+)
+_MEMBERS_ARRAY_RE = re.compile(
+    r"\bmembers\s*=\s*\[(.*?)\]",
+    re.DOTALL,
+)
+_QUOTED_STR_RE = re.compile(r'["\']([^"\']+)["\']')
+
+
+def _dedupe_str(items: Sequence[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return tuple(out)
+
+
+def _is_stale_cruft_command(cmd: str) -> bool:
+    lowered = cmd.strip().lower()
+    if not lowered:
+        return True
+    return any(marker in lowered for marker in _STALE_CRUFT_MARKERS)
+
+
+def _parse_toml_workspace_members(text: str) -> list[str]:
+    match = _CARGO_WORKSPACE_RE.search(text)
+    if not match:
+        return []
+    members_match = _MEMBERS_ARRAY_RE.search(match.group(1))
+    if not members_match:
+        return []
+    return [m.strip() for m in _QUOTED_STR_RE.findall(members_match.group(1)) if m.strip()]
+
+
+@dataclass(frozen=True)
+class StackSignal:
+    """Discovered stack metadata and inferred build/test commands for one stack."""
+
+    stack: str
+    workspace_roots: tuple[str, ...]
+    manifests: tuple[str, ...]
+    build_commands: tuple[str, ...]
+    test_commands: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stack": self.stack,
+            "workspace_roots": list(self.workspace_roots),
+            "manifests": list(self.manifests),
+            "build_commands": list(self.build_commands),
+            "test_commands": list(self.test_commands),
+        }
+
+
+@dataclass(frozen=True)
+class MultiStackDiscoveryResult:
+    """Aggregate multi-stack repository discovery result (zero writes, zero subprocesses)."""
+
+    repo_root: str
+    stacks: tuple[str, ...]
+    signals: tuple[StackSignal, ...]
+    build_commands: tuple[str, ...]
+    test_commands: tuple[str, ...]
+    stale_cruft_filtered: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo_root": self.repo_root,
+            "stacks": list(self.stacks),
+            "signals": [s.to_dict() for s in self.signals],
+            "build_commands": list(self.build_commands),
+            "test_commands": list(self.test_commands),
+            "stale_cruft_filtered": list(self.stale_cruft_filtered),
+        }
+
+
+def _scan_repo_files(root: Path, *, max_depth: int = 4) -> list[Path]:
+    """Walk *root* up to *max_depth* skipping ignored directories (no symlinks)."""
+    found: list[Path] = []
+    if not root.is_dir():
+        return found
+    base_parts = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        depth = len(current.parts) - base_parts
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _IGNORED_WALK_DIRS and not d.startswith(".git")
+        )
+        if depth >= max_depth:
+            dirnames[:] = []
+        for fname in sorted(filenames):
+            found.append(current / fname)
+    return found
+
+
+def _rel_posix(path: Path, root: Path) -> str:
+    try:
+        rel = path.relative_to(root).as_posix()
+        return rel if rel else "."
+    except ValueError:
+        return path.as_posix()
+
+
+def discover_repo_stacks(repo_root: str | Path) -> MultiStackDiscoveryResult:
+    """Discover Python, Rust, TypeScript/Node, and Blood stacks in *repo_root*.
+
+    Pure Python 3.10+ stdlib, zero subprocesses, zero network calls, zero writes.
+    """
+    root = Path(repo_root).expanduser()
+    files = _scan_repo_files(root)
+
+    py_manifests: list[str] = []
+    py_roots: list[str] = []
+    has_py_files = False
+    has_pytest_signal = False
+    has_py_build_system = False
+
+    rust_manifests: list[str] = []
+    rust_roots: list[str] = []
+    has_rs_files = False
+
+    ts_manifests: list[str] = []
+    ts_roots: list[str] = []
+    has_ts_files = False
+    has_js_files = False
+    has_tsconfig = False
+    ts_build_cmds: list[str] = []
+    ts_test_cmds: list[str] = []
+    stale_cruft: list[str] = []
+
+    blood_manifests: list[str] = []
+    blood_roots: list[str] = []
+    has_blood_files = False
+
+    if (root / "tests").is_dir() or (root / "test").is_dir():
+        has_pytest_signal = True
+
+    for fpath in files:
+        name = fpath.name
+        rel = _rel_posix(fpath, root)
+        parent_rel = _rel_posix(fpath.parent, root)
+
+        # Python detection (individual checks to avoid literal manifest-tuple duplication)
+        if name == "pyproject.toml":
+            py_manifests.append(rel)
+            py_roots.append(parent_rel)
+            try:
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+            if "[build-system]" in text:
+                has_py_build_system = True
+            if "[tool.pytest" in text or "pytest" in text:
+                has_pytest_signal = True
+        elif name in {"requirements.txt", "setup.py"}:
+            py_manifests.append(rel)
+            py_roots.append(parent_rel)
+        elif name == "setup.cfg":
+            py_manifests.append(rel)
+            py_roots.append(parent_rel)
+            try:
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+            if "[tool:pytest]" in text:
+                has_pytest_signal = True
+        elif name in {"pytest.ini", "conftest.py"}:
+            has_pytest_signal = True
+        elif fpath.suffix == ".py":
+            has_py_files = True
+            if not py_roots:
+                py_roots.append(parent_rel)
+
+        # Rust detection
+        if name == "Cargo.toml":
+            rust_manifests.append(rel)
+            rust_roots.append(parent_rel)
+            try:
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+            for member in _parse_toml_workspace_members(text):
+                member_rel = member if parent_rel == "." else f"{parent_rel}/{member}"
+                rust_roots.append(member_rel)
+        elif fpath.suffix == ".rs":
+            has_rs_files = True
+            if not rust_roots:
+                rust_roots.append(parent_rel)
+
+        # TypeScript / Node detection
+        if name == "package.json":
+            ts_manifests.append(rel)
+            ts_roots.append(parent_rel)
+            pkg_data, pkg_status = _read_json_dict(fpath)
+            if pkg_status == "ok" and isinstance(pkg_data, Mapping):
+                scripts = pkg_data.get("scripts")
+                if isinstance(scripts, Mapping):
+                    for script_name in ("build", "typecheck", "test", "lint"):
+                        raw_cmd = scripts.get(script_name)
+                        if not isinstance(raw_cmd, str):
+                            continue
+                        if _is_stale_cruft_command(raw_cmd):
+                            stale_cruft.append(f"{rel}:scripts.{script_name}: {raw_cmd.strip()}")
+                            continue
+                        if script_name == "test":
+                            ts_test_cmds.append("npm test")
+                        elif script_name == "lint":
+                            ts_test_cmds.append("npm run lint")
+                        elif script_name == "build":
+                            ts_build_cmds.append("npm run build")
+                        elif script_name == "typecheck":
+                            ts_build_cmds.append("npm run typecheck")
+        elif name == "tsconfig.json":
+            ts_manifests.append(rel)
+            ts_roots.append(parent_rel)
+            has_tsconfig = True
+        elif fpath.suffix in {".ts", ".tsx"}:
+            has_ts_files = True
+            if not ts_roots:
+                ts_roots.append(parent_rel)
+        elif fpath.suffix == ".js":
+            has_js_files = True
+            if not ts_roots:
+                ts_roots.append(parent_rel)
+
+        # Blood detection
+        if name in {"package.blood", "workspace.blood"}:
+            blood_manifests.append(rel)
+            blood_roots.append(parent_rel)
+            if name == "workspace.blood":
+                try:
+                    text = fpath.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    text = ""
+                for member in _parse_toml_workspace_members(text):
+                    member_rel = member if parent_rel == "." else f"{parent_rel}/{member}"
+                    blood_roots.append(member_rel)
+        elif fpath.suffix == ".blood":
+            has_blood_files = True
+            if not blood_roots:
+                blood_roots.append(parent_rel)
+
+    signals: list[StackSignal] = []
+
+    if py_manifests or has_py_files:
+        py_build: list[str] = ["python -m build"] if has_py_build_system else []
+        py_test: list[str] = ["pytest -q"] if has_pytest_signal else ["python -m unittest discover"]
+        signals.append(
+            StackSignal(
+                stack="python",
+                workspace_roots=_dedupe_str(py_roots or ["."]),
+                manifests=_dedupe_str(py_manifests),
+                build_commands=_dedupe_str(py_build),
+                test_commands=_dedupe_str(py_test),
+            )
+        )
+
+    if rust_manifests or has_rs_files:
+        signals.append(
+            StackSignal(
+                stack="rust",
+                workspace_roots=_dedupe_str(rust_roots or ["."]),
+                manifests=_dedupe_str(rust_manifests),
+                build_commands=("cargo check", "cargo build"),
+                test_commands=("cargo test",),
+            )
+        )
+
+    if ts_manifests or has_ts_files or has_js_files:
+        if has_tsconfig:
+            ts_build_cmds.append("npx tsc --noEmit")
+        stack_name = "typescript" if (has_tsconfig or has_ts_files) else "node"
+        signals.append(
+            StackSignal(
+                stack=stack_name,
+                workspace_roots=_dedupe_str(ts_roots or ["."]),
+                manifests=_dedupe_str(ts_manifests),
+                build_commands=_dedupe_str(ts_build_cmds),
+                test_commands=_dedupe_str(ts_test_cmds),
+            )
+        )
+
+    if blood_manifests or has_blood_files:
+        signals.append(
+            StackSignal(
+                stack="blood",
+                workspace_roots=_dedupe_str(blood_roots or ["."]),
+                manifests=_dedupe_str(blood_manifests),
+                build_commands=("blood check", "blood build"),
+                test_commands=("blood test",),
+            )
+        )
+
+    all_build = _dedupe_str([cmd for sig in signals for cmd in sig.build_commands])
+    all_test = _dedupe_str([cmd for sig in signals for cmd in sig.test_commands])
+    return MultiStackDiscoveryResult(
+        repo_root=str(root),
+        stacks=tuple(sig.stack for sig in signals),
+        signals=tuple(signals),
+        build_commands=all_build,
+        test_commands=all_test,
+        stale_cruft_filtered=_dedupe_str(stale_cruft),
+    )
+
+
+@dataclass(frozen=True)
+class AutonomyConsentReceipt:
+    """Persisted explicit autonomy consent receipt stored in user config."""
+
+    schema_version: str
+    profile: str
+    feature_toggles: dict[str, bool]
+    explicit_consent: bool
+    consented_by: str
+    consented_utc: str
+    harness: str
+    repo_stacks: tuple[str, ...]
+    discovered_build_commands: tuple[str, ...]
+    discovered_test_commands: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "profile": self.profile,
+            "feature_toggles": dict(self.feature_toggles),
+            "explicit_consent": self.explicit_consent,
+            "consented_by": self.consented_by,
+            "consented_utc": self.consented_utc,
+            "harness": self.harness,
+            "repo_stacks": list(self.repo_stacks),
+            "discovered_build_commands": list(self.discovered_build_commands),
+            "discovered_test_commands": list(self.discovered_test_commands),
+        }
+
+
+def validate_autonomy_consent(
+    receipt: AutonomyConsentReceipt | Mapping[str, Any],
+) -> tuple[bool, tuple[str, ...]]:
+    """Validate an ``AutonomyConsentReceipt`` or raw mapping (fail-closed)."""
+    data: Mapping[str, Any] = receipt.to_dict() if isinstance(receipt, AutonomyConsentReceipt) else receipt
+    if not isinstance(data, Mapping):
+        return False, ("receipt_must_be_mapping",)
+
+    errors: list[str] = []
+    schema_version = data.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version != SCHEMA_VERSION:
+        errors.append(f"invalid_schema_version:{schema_version!r}")
+
+    profile = data.get("profile")
+    if not isinstance(profile, str) or profile not in AUTONOMY_PROFILES:
+        errors.append(f"invalid_profile:{profile!r}")
+
+    if data.get("explicit_consent") is not True:
+        errors.append("explicit_consent_required")
+
+    consented_by = data.get("consented_by")
+    if not isinstance(consented_by, str) or not consented_by.strip():
+        errors.append("missing_consented_by")
+
+    consented_utc = data.get("consented_utc")
+    if not isinstance(consented_utc, str) or not consented_utc.strip():
+        errors.append("missing_consented_utc")
+
+    harness = data.get("harness")
+    if not isinstance(harness, str) or harness not in SUPPORTED_HARNESSES:
+        errors.append(f"invalid_harness:{harness!r}")
+
+    toggles = data.get("feature_toggles")
+    if not isinstance(toggles, Mapping) or any(
+        not isinstance(k, str) or not isinstance(v, bool) for k, v in toggles.items()
+    ):
+        errors.append("invalid_feature_toggles")
+
+    for list_field in ("repo_stacks", "discovered_build_commands", "discovered_test_commands"):
+        val = data.get(list_field)
+        if isinstance(val, (str, bytes)) or not isinstance(val, Sequence) or any(
+            not isinstance(item, str) for item in val
+        ):
+            errors.append(f"invalid_{list_field}")
+
+    return (len(errors) == 0), tuple(errors)
+
+
+def capture_autonomy_consent(
+    repo_root: str | Path,
+    *,
+    profile: str = "balanced",
+    feature_toggles: Mapping[str, bool] | None = None,
+    explicit_consent: bool = False,
+    actor: str = "user",
+    harness: str = "antigravity",
+    user_config_path: str | Path | None = None,
+) -> AutonomyConsentReceipt:
+    """Capture and atomically persist explicit autonomy consent in user config.
+
+    Fail-closed: raises ``ValueError`` if ``explicit_consent is not True`` or
+    ``profile`` is not in ``AUTONOMY_PROFILES``. Refuses to write inside
+    ``repo_root``.
+    """
+    if explicit_consent is not True:
+        raise ValueError(
+            "Explicit user consent is required (explicit_consent=True); refusing silent autonomy activation."
+        )
+    if profile not in AUTONOMY_PROFILES:
+        raise ValueError(
+            f"Invalid autonomy profile {profile!r}; expected one of: {', '.join(AUTONOMY_PROFILES)}"
+        )
+
+    normalized_toggles: dict[str, bool] = {}
+    if feature_toggles is not None:
+        for key, val in feature_toggles.items():
+            if not isinstance(key, str) or not isinstance(val, bool):
+                raise TypeError(f"Invalid feature toggle ({key!r}: {val!r}); expected str -> bool")
+            normalized_toggles[key] = val
+
+    cfg_path = Path(user_config_path).expanduser() if user_config_path is not None else default_user_config_path()
+    _assert_not_inside_repo(cfg_path, repo_root)
+
+    discovery = discover_repo_stacks(repo_root)
+    receipt = AutonomyConsentReceipt(
+        schema_version=SCHEMA_VERSION,
+        profile=profile,
+        feature_toggles=normalized_toggles,
+        explicit_consent=True,
+        consented_by=str(actor or "user").strip() or "user",
+        consented_utc=_utc_now_iso(),
+        harness=_normalize_harness(harness),
+        repo_stacks=discovery.stacks,
+        discovered_build_commands=discovery.build_commands,
+        discovered_test_commands=discovery.test_commands,
+    )
+
+    with _config_file_lock(cfg_path):
+        existing, status = _read_json_dict(cfg_path)
+        if status == "corrupt":
+            raise ValueError(f"Refusing to overwrite corrupt user config at {cfg_path}")
+
+        merged: dict[str, Any] = dict(existing) if existing is not None else {}
+        if USER_CONFIG_SECTION in merged and not isinstance(merged[USER_CONFIG_SECTION], dict):
+            raise ValueError(
+                f"Refusing to overwrite malformed {USER_CONFIG_SECTION!r} section in {cfg_path}"
+            )
+        section_dict: dict[str, Any] = (
+            dict(merged[USER_CONFIG_SECTION]) if USER_CONFIG_SECTION in merged else {}
+        )
+        section_dict["schema_version"] = SCHEMA_VERSION
+        section_dict["autonomy_consent"] = receipt.to_dict()
+        merged[USER_CONFIG_SECTION] = section_dict
+        _atomic_write_json(cfg_path, merged)
+
+    return receipt
+
+
+def load_autonomy_consent(
+    user_config_path: str | Path | None = None,
+) -> AutonomyConsentReceipt | None:
+    """Load and validate persisted autonomy consent from user config (fail-closed)."""
+    cfg_path = Path(user_config_path).expanduser() if user_config_path is not None else default_user_config_path()
+    data, status = _read_json_dict(cfg_path)
+    if status != "ok" or not isinstance(data, Mapping):
+        return None
+    section = data.get(USER_CONFIG_SECTION)
+    if not isinstance(section, Mapping):
+        return None
+    raw = section.get("autonomy_consent")
+    if not isinstance(raw, Mapping):
+        return None
+    is_valid, _ = validate_autonomy_consent(raw)
+    if not is_valid:
+        return None
+    return AutonomyConsentReceipt(
+        schema_version=str(raw["schema_version"]),
+        profile=str(raw["profile"]),
+        feature_toggles={str(k): bool(v) for k, v in raw["feature_toggles"].items()},
+        explicit_consent=True,
+        consented_by=str(raw["consented_by"]),
+        consented_utc=str(raw["consented_utc"]),
+        harness=str(raw["harness"]),
+        repo_stacks=tuple(str(s) for s in raw["repo_stacks"]),
+        discovered_build_commands=tuple(str(c) for c in raw["discovered_build_commands"]),
+        discovered_test_commands=tuple(str(c) for c in raw["discovered_test_commands"]),
     )

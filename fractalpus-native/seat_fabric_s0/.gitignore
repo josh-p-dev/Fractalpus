@@ -1,0 +1,7 @@
+build/
+.blood_db*
+seat_fabric_s0
+seat_fabric_s0.exe
+*.exe
+
+target/

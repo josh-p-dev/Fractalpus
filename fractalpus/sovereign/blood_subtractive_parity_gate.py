@@ -12,13 +12,17 @@ import hashlib
 import json
 import re
 import subprocess
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "BloodSubtractiveParityReceiptV1"
+RUNTIME_PARITY_SCHEMA_VERSION = "PureBloodSubtractiveRuntimeParityReceiptV1"
 
 _BRACE_RENAME_RE = re.compile(r"^(?P<prefix>.*?)\{(?P<old>.*?) => (?P<new>.*?)\}(?P<suffix>.*)$")
 
@@ -341,12 +345,12 @@ def parse_parity_manifest(manifest_path: str | Path) -> tuple[BloodParityCutover
     elif isinstance(data, list):
         entries = data
     else:
-        raise ValueError("Manifest root must be a JSON object or list")
+        raise ValueError("Manifest root must be a JSON object or list")  # noqa: TRY004
 
     declarations: list[BloodParityCutoverDeclaration] = []
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
-            raise ValueError(f"Declaration at index {idx} must be a JSON object")
+            raise ValueError(f"Declaration at index {idx} must be a JSON object")  # noqa: TRY004
 
         crate_name = entry.get("crate_name")
         if not isinstance(crate_name, str) or not crate_name.strip():
@@ -367,7 +371,9 @@ def parse_parity_manifest(manifest_path: str | Path) -> tuple[BloodParityCutover
 
         facade_mode = entry.get("facade_mode", False)
         if not isinstance(facade_mode, bool):
-            raise ValueError(f"Declaration '{crate_name}' field 'facade_mode' must be a boolean")
+            raise ValueError(  # noqa: TRY004
+                f"Declaration '{crate_name}' field 'facade_mode' must be a boolean"
+            )
 
         max_facade_loc = entry.get("max_facade_loc", 80)
         if isinstance(max_facade_loc, bool) or not isinstance(max_facade_loc, int) or max_facade_loc < 0:
@@ -377,7 +383,7 @@ def parse_parity_manifest(manifest_path: str | Path) -> tuple[BloodParityCutover
 
         notes = entry.get("notes", "")
         if not isinstance(notes, str):
-            raise ValueError(f"Declaration '{crate_name}' field 'notes' must be a string")
+            raise ValueError(f"Declaration '{crate_name}' field 'notes' must be a string")  # noqa: TRY004
 
         declarations.append(
             BloodParityCutoverDeclaration(
@@ -610,6 +616,7 @@ def _resolve_merge_base(repo_root: Path, base_ref: str, head_ref: str) -> str:
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -628,6 +635,7 @@ def _count_git_blob_lines(repo_root: Path, rev: str, rel_path: str) -> int | Non
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         return None
@@ -644,6 +652,7 @@ def _run_git_diff(repo_root: Path, base_ref: str, head_ref: str, flag: str) -> s
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -687,6 +696,344 @@ def verify_git_range(
         python_diffs,
         repo_root=None,
         enforce_pr_wide_net_reduction=enforce_pr_wide_net_reduction,
+    )
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return repr(value)
+
+
+@dataclass(frozen=True)
+class ParityMismatchDiagnostic:
+    """Structured diagnostic describing a single Blood vs Python output mismatch."""
+
+    case_id: str
+    field_path: str
+    expected_python_value: Any
+    actual_blood_value: Any
+    message: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "field_path": self.field_path,
+            "expected_python_value": _json_safe(self.expected_python_value),
+            "actual_blood_value": _json_safe(self.actual_blood_value),
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class SubtractiveBenchmarkCase:
+    """Executable Pure-Blood S0 vs Python fallback parity and latency benchmark case."""
+
+    case_id: str
+    blood_fn: Callable[[], Any]
+    python_fn: Callable[[], Any]
+    iterations: int = 1
+    max_overhead_ratio: float = 1.0
+
+
+@dataclass(frozen=True)
+class SubtractiveCaseResult:
+    """Per-case runtime parity and latency/overhead verification result."""
+
+    case_id: str
+    exact_parity: bool
+    blood_latency_ms: float
+    python_latency_ms: float
+    latency_delta_ms: float
+    overhead_reduction_pct: float
+    speedup_ratio: float
+    passed: bool
+    mismatches: tuple[ParityMismatchDiagnostic, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "exact_parity": self.exact_parity,
+            "blood_latency_ms": self.blood_latency_ms,
+            "python_latency_ms": self.python_latency_ms,
+            "latency_delta_ms": self.latency_delta_ms,
+            "overhead_reduction_pct": self.overhead_reduction_pct,
+            "speedup_ratio": self.speedup_ratio,
+            "passed": self.passed,
+            "mismatches": [m.to_dict() for m in self.mismatches],
+        }
+
+
+@dataclass(frozen=True)
+class PureBloodSubtractiveRuntimeParityReceiptV1:
+    """Deterministic receipt for Pure-Blood S0 vs Python fallback runtime parity."""
+
+    passed: bool
+    verdict: Literal["PASS", "FAIL"]
+    cases_checked: int
+    cases_passed: int
+    exact_parity_all: bool
+    total_blood_latency_ms: float
+    total_python_latency_ms: float
+    total_latency_delta_ms: float
+    overall_overhead_reduction_pct: float
+    results: tuple[SubtractiveCaseResult, ...]
+    mismatches: tuple[ParityMismatchDiagnostic, ...]
+    receipt_sha256: str
+    timestamp_utc: str
+    schema_version: str = RUNTIME_PARITY_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "passed": self.passed,
+            "verdict": self.verdict,
+            "cases_checked": self.cases_checked,
+            "cases_passed": self.cases_passed,
+            "exact_parity_all": self.exact_parity_all,
+            "total_blood_latency_ms": self.total_blood_latency_ms,
+            "total_python_latency_ms": self.total_python_latency_ms,
+            "total_latency_delta_ms": self.total_latency_delta_ms,
+            "overall_overhead_reduction_pct": self.overall_overhead_reduction_pct,
+            "results": [r.to_dict() for r in self.results],
+            "mismatches": [m.to_dict() for m in self.mismatches],
+            "receipt_sha256": self.receipt_sha256,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+def diff_parity_values(
+    expected: Any,
+    actual: Any,
+    *,
+    case_id: str,
+    prefix: str = "$",
+) -> tuple[ParityMismatchDiagnostic, ...]:
+    """Recursively compare expected Python output against actual Blood output."""
+    diagnostics: list[ParityMismatchDiagnostic] = []
+
+    if isinstance(expected, Mapping) and isinstance(actual, Mapping):
+        all_keys = sorted(set(expected.keys()) | set(actual.keys()), key=str)
+        for key in all_keys:
+            child_path = f"{prefix}.{key}"
+            if key not in actual:
+                diagnostics.append(
+                    ParityMismatchDiagnostic(
+                        case_id=case_id,
+                        field_path=child_path,
+                        expected_python_value=expected[key],
+                        actual_blood_value=None,
+                        message=f"Missing key '{key}' in Blood output.",
+                    )
+                )
+            elif key not in expected:
+                diagnostics.append(
+                    ParityMismatchDiagnostic(
+                        case_id=case_id,
+                        field_path=child_path,
+                        expected_python_value=None,
+                        actual_blood_value=actual[key],
+                        message=f"Unexpected key '{key}' in Blood output.",
+                    )
+                )
+            else:
+                diagnostics.extend(
+                    diff_parity_values(
+                        expected[key],
+                        actual[key],
+                        case_id=case_id,
+                        prefix=child_path,
+                    )
+                )
+        return tuple(diagnostics)
+
+    if isinstance(expected, (list, tuple)) and isinstance(actual, (list, tuple)):
+        if len(expected) != len(actual):
+            diagnostics.append(
+                ParityMismatchDiagnostic(
+                    case_id=case_id,
+                    field_path=prefix,
+                    expected_python_value=len(expected),
+                    actual_blood_value=len(actual),
+                    message=(
+                        f"Sequence length mismatch at '{prefix}': "
+                        f"expected {len(expected)}, got {len(actual)}."
+                    ),
+                )
+            )
+        for idx in range(min(len(expected), len(actual))):
+            diagnostics.extend(
+                diff_parity_values(
+                    expected[idx],
+                    actual[idx],
+                    case_id=case_id,
+                    prefix=f"{prefix}[{idx}]",
+                )
+            )
+        return tuple(diagnostics)
+
+    if isinstance(expected, bool) != isinstance(actual, bool) or expected != actual:
+        diagnostics.append(
+            ParityMismatchDiagnostic(
+                case_id=case_id,
+                field_path=prefix,
+                expected_python_value=expected,
+                actual_blood_value=actual,
+                message=(
+                    f"Value mismatch at '{prefix}': "
+                    f"expected {expected!r}, got {actual!r}."
+                ),
+            )
+        )
+
+    return tuple(diagnostics)
+
+
+def evaluate_premeasured_subtractive_parity(
+    samples: Sequence[Mapping[str, Any]],
+    *,
+    require_latency_reduction: bool = True,
+) -> PureBloodSubtractiveRuntimeParityReceiptV1:
+    """Evaluate pre-measured Pure-Blood S0 vs Python fallback parity and latency samples."""
+    results: list[SubtractiveCaseResult] = []
+    all_mismatches: list[ParityMismatchDiagnostic] = []
+
+    for sample in samples:
+        case_id = str(sample["case_id"])
+        blood_output = sample["blood_output"]
+        python_output = sample["python_output"]
+        blood_ms = float(sample["blood_latency_ms"])
+        python_ms = float(sample["python_latency_ms"])
+        max_overhead_ratio = float(sample.get("max_overhead_ratio", 1.0))
+
+        mismatches = diff_parity_values(python_output, blood_output, case_id=case_id)
+        exact_parity = len(mismatches) == 0
+        latency_delta_ms = blood_ms - python_ms
+        overhead_reduction_pct = (
+            ((python_ms - blood_ms) / python_ms) * 100.0 if python_ms > 0.0 else 0.0
+        )
+        if blood_ms > 0.0:
+            speedup_ratio = python_ms / blood_ms
+        elif python_ms > 0.0:
+            speedup_ratio = python_ms / 1e-9
+        else:
+            speedup_ratio = 1.0
+
+        if require_latency_reduction:
+            if max_overhead_ratio == 1.0 and python_ms > 0.0:
+                latency_ok = blood_ms < python_ms
+            else:
+                latency_ok = blood_ms <= python_ms * max_overhead_ratio
+        else:
+            latency_ok = True
+
+        case_passed = exact_parity and latency_ok
+        results.append(
+            SubtractiveCaseResult(
+                case_id=case_id,
+                exact_parity=exact_parity,
+                blood_latency_ms=blood_ms,
+                python_latency_ms=python_ms,
+                latency_delta_ms=latency_delta_ms,
+                overhead_reduction_pct=overhead_reduction_pct,
+                speedup_ratio=speedup_ratio,
+                passed=case_passed,
+                mismatches=mismatches,
+            )
+        )
+        all_mismatches.extend(mismatches)
+
+    cases_checked = len(results)
+    cases_passed = sum(1 for item in results if item.passed)
+    exact_parity_all = all(item.exact_parity for item in results)
+    total_blood_ms = sum(item.blood_latency_ms for item in results)
+    total_python_ms = sum(item.python_latency_ms for item in results)
+    total_latency_delta_ms = total_blood_ms - total_python_ms
+    overall_overhead_reduction_pct = (
+        ((total_python_ms - total_blood_ms) / total_python_ms) * 100.0
+        if total_python_ms > 0.0
+        else 0.0
+    )
+
+    passed = cases_checked > 0 and cases_passed == cases_checked
+    verdict: Literal["PASS", "FAIL"] = "PASS" if passed else "FAIL"
+
+    deterministic_payload: dict[str, Any] = {
+        "schema_version": RUNTIME_PARITY_SCHEMA_VERSION,
+        "passed": passed,
+        "verdict": verdict,
+        "cases_checked": cases_checked,
+        "cases_passed": cases_passed,
+        "exact_parity_all": exact_parity_all,
+        "total_blood_latency_ms": total_blood_ms,
+        "total_python_latency_ms": total_python_ms,
+        "total_latency_delta_ms": total_latency_delta_ms,
+        "overall_overhead_reduction_pct": overall_overhead_reduction_pct,
+        "results": [r.to_dict() for r in results],
+        "mismatches": [m.to_dict() for m in all_mismatches],
+    }
+    receipt_sha256 = _compute_receipt_sha256(deterministic_payload)
+
+    return PureBloodSubtractiveRuntimeParityReceiptV1(
+        schema_version=RUNTIME_PARITY_SCHEMA_VERSION,
+        passed=passed,
+        verdict=verdict,
+        cases_checked=cases_checked,
+        cases_passed=cases_passed,
+        exact_parity_all=exact_parity_all,
+        total_blood_latency_ms=total_blood_ms,
+        total_python_latency_ms=total_python_ms,
+        total_latency_delta_ms=total_latency_delta_ms,
+        overall_overhead_reduction_pct=overall_overhead_reduction_pct,
+        results=tuple(results),
+        mismatches=tuple(all_mismatches),
+        receipt_sha256=receipt_sha256,
+        timestamp_utc=_utc_now_iso(),
+    )
+
+
+def verify_pure_blood_subtractive_parity(
+    cases: Sequence[SubtractiveBenchmarkCase],
+    *,
+    require_latency_reduction: bool = True,
+) -> PureBloodSubtractiveRuntimeParityReceiptV1:
+    """Execute Pure-Blood S0 vs Python fallback benchmark cases and verify parity + latency."""
+    samples: list[dict[str, Any]] = []
+    for case in cases:
+        iterations = max(1, case.iterations)
+
+        blood_output: Any = None
+        blood_start = time.perf_counter()
+        for _ in range(iterations):
+            blood_output = case.blood_fn()
+        blood_total_ms = (time.perf_counter() - blood_start) * 1000.0
+        blood_avg_ms = blood_total_ms / iterations
+
+        python_output: Any = None
+        python_start = time.perf_counter()
+        for _ in range(iterations):
+            python_output = case.python_fn()
+        python_total_ms = (time.perf_counter() - python_start) * 1000.0
+        python_avg_ms = python_total_ms / iterations
+
+        samples.append(
+            {
+                "case_id": case.case_id,
+                "blood_output": blood_output,
+                "python_output": python_output,
+                "blood_latency_ms": blood_avg_ms,
+                "python_latency_ms": python_avg_ms,
+                "max_overhead_ratio": case.max_overhead_ratio,
+            }
+        )
+
+    return evaluate_premeasured_subtractive_parity(
+        samples,
+        require_latency_reduction=require_latency_reduction,
     )
 
 

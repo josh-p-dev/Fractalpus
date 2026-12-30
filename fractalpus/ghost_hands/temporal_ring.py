@@ -20,6 +20,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 DEFAULT_MAX_RAM_BYTES = 512 * 1024 * 1024
 DEFAULT_WINDOW_SECONDS = 30.0
 DEFAULT_CLIP_TTL_HOURS = 24.0
@@ -951,14 +953,13 @@ class TemporalAVRingBuffer:
                 cmd.extend(["-c:a", "aac", "-b:a", "192k"])
             cmd.extend(["-movflags", "+faststart", str(clip_path)])
 
-            run_kwargs: dict[str, Any] = {
-                "capture_output": True,
-                "text": True,
-            }
-            if sys.platform == "win32":
-                run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-
-            proc = subprocess.run(cmd, check=False, **run_kwargs)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
             if proc.returncode != 0:
                 stderr = (proc.stderr or "").strip()
                 raise RuntimeError(f"ffmpeg failed with exit code {proc.returncode}: {stderr}")
@@ -1113,6 +1114,98 @@ def capture_clip(
     )
 
 
+def order_temporal_events(
+    events: Sequence[dict[str, Any]],
+    *,
+    cutoff_us: int | None = None,
+    repo_root: Path | None = None,
+    binary_path: str | Path | None = None,
+    force_fallback: bool = False,
+) -> dict[str, Any]:
+    """Deterministically order temporal events by ``(timestamp_us, seq, seat_id, event_id)``.
+
+    Routes to the compiled ``seat_fabric_s0`` Pure-Blood S0 binary (invoked with
+    ``windows_silent_subprocess_kwargs()`` / ``CREATE_NO_WINDOW``) when available
+    and ``force_fallback`` is False, otherwise falls back cleanly to pure Python.
+    """
+    normalized: list[dict[str, Any]] = [
+        {
+            "event_id": str(ev.get("event_id", "")),
+            "timestamp_us": int(ev.get("timestamp_us", 0)),
+            "seq": int(ev.get("seq", 0)),
+            "seat_id": str(ev.get("seat_id", "")),
+            "kind": str(ev.get("kind", "")),
+            "payload_hash": str(ev.get("payload_hash", "")),
+        }
+        for ev in events
+    ]
+    cutoff = int(cutoff_us) if cutoff_us is not None else None
+
+    if not force_fallback:
+        from fractalpus.ghost_hands.seat_lease_bridge import (
+            discover_seat_fabric_s0_binary,
+        )
+
+        if binary_path is not None:
+            candidate = Path(binary_path)
+            binary: Path | None = candidate if candidate.is_file() else None
+        else:
+            binary = discover_seat_fabric_s0_binary(repo_root)
+
+        if binary is not None:
+            payload: dict[str, Any] = {
+                "op": "order_events",
+                "events": normalized,
+                "cutoff_us": cutoff,
+            }
+            try:
+                proc = subprocess.run(
+                    [str(binary)],
+                    input=json.dumps(payload, separators=(",", ":")) + "\n",
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    first_line = proc.stdout.strip().splitlines()[0]
+                    parsed = json.loads(first_line)
+                    if isinstance(parsed, dict) and parsed.get("ok"):
+                        ordered_native = parsed.get("ordered_events", parsed.get("events", []))
+                        result = dict(parsed)
+                        result["backend"] = "blood_s0"
+                        result["ordered_events"] = ordered_native
+                        result["events"] = ordered_native
+                        result["event_count"] = len(ordered_native)
+                        return result
+            except (OSError, ValueError):
+                pass
+
+    filtered = [
+        ev for ev in normalized if cutoff is None or int(ev.get("timestamp_us", 0)) >= cutoff
+    ]
+    pruned_count = len(normalized) - len(filtered)
+    ordered = sorted(
+        filtered,
+        key=lambda ev: (
+            int(ev.get("timestamp_us", 0)),
+            int(ev.get("seq", 0)),
+            str(ev.get("seat_id", "")),
+            str(ev.get("event_id", "")),
+        ),
+    )
+    return {
+        "ok": True,
+        "status": "OK",
+        "backend": "python_fallback",
+        "ordered_events": ordered,
+        "events": ordered,
+        "event_count": len(ordered),
+        "pruned_count": pruned_count,
+    }
+
+
 __all__ = [
     "DEFAULT_CLIP_TTL_HOURS",
     "DEFAULT_MAX_RAM_BYTES",
@@ -1125,6 +1218,7 @@ __all__ = [
     "detect_visual_flash_onsets",
     "get_default_temporal_ring",
     "measure_tone_isolation_db",
+    "order_temporal_events",
     "validate_ops_capture_file",
     "validate_ops_captures_dir",
 ]

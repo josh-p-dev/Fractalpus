@@ -1,3 +1,4 @@
+# wiring-exempt: reason=imported by gravity_well.py; hooks remain pure-stdlib (python -I -S -B) and direct PreToolUse/SessionStart seams enforce PlanContractV1 without importing fractalpus.* expiry=2027-06-30
 """S0 deterministic structural impulse sensor (``<5ms``, zero regex-for-meaning).
 
 Detects concrete structural moments of impulse from tool/turn history, active
@@ -15,11 +16,11 @@ standing orders, active long-horizon plan steps, and available composable organs
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 import hashlib
 import posixpath
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 IMPULSE_KINDS: tuple[str, ...] = (
@@ -27,6 +28,8 @@ IMPULSE_KINDS: tuple[str, ...] = (
     "standing_order_tension",
     "repeated_adhoc_loop",
     "unverified_delivery_impulse",
+    "gravity_well_retry_cycle",
+    "premature_shortcut_impulse",
 )
 
 _EDIT_ACTION_KINDS = frozenset({"edit", "write", "patch", "edit_file", "write_file", "replace"})
@@ -35,6 +38,9 @@ _DELIVERY_ACTION_KINDS = frozenset(
     {"pr", "open_pr", "deliverable", "report", "audio", "claim", "complete", "close", "ship"}
 )
 _QUALITY_ORGAN_KINDS = frozenset({"verifier", "gate"})
+_FAILURE_STATUSES = frozenset({"fail", "failed", "error", "timeout"})
+_SHORTCUT_ACTION_KINDS = frozenset({"shortcut", "bypass", "skip_verify", "force_ship"})
+_SHORTCUT_METADATA_FLAGS = ("shortcut", "bypass_verification", "skip_tests", "skip_gates")
 
 
 def _normalize_target(raw: str) -> str:
@@ -82,7 +88,7 @@ def _structural_action_key(event: ToolEvent) -> str:
 
 
 def _make_signal_id(kind: str, target: str, extra: str = "") -> str:
-    digest = hashlib.sha256(f"{kind}|{target}|{extra}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(f"{kind}|{target}|{extra}".encode()).hexdigest()[:12]
     return f"imp-{digest}"
 
 
@@ -471,6 +477,181 @@ def _detect_unverified_delivery_impulse(context: ImpulseContext) -> ImpulseSigna
     )
 
 
+def _event_signature(event: ToolEvent) -> tuple[str, str, str]:
+    """Build structural signature (tool_name, action_kind, normalized_target)."""
+    return (
+        event.tool_name.strip().lower(),
+        event.action_kind.strip().lower(),
+        _normalize_target(event.target),
+    )
+
+
+def _event_hash(event: ToolEvent, key: str) -> str:
+    val = event.metadata.get(key)
+    return str(val).strip() if val is not None else ""
+
+
+def _pair_has_progress(prev_evt: ToolEvent, curr_evt: ToolEvent) -> bool:
+    if prev_evt.metadata.get("progress_delta") or curr_evt.metadata.get("progress_delta"):
+        return True
+    for key in ("output_hash", "state_hash"):
+        h1 = _event_hash(prev_evt, key)
+        h2 = _event_hash(curr_evt, key)
+        if h1 and h2 and h1 != h2:
+            return True
+    return False
+
+
+def _pair_has_identical_hash(prev_evt: ToolEvent, curr_evt: ToolEvent) -> bool:
+    for key in ("output_hash", "state_hash"):
+        h1 = _event_hash(prev_evt, key)
+        h2 = _event_hash(curr_evt, key)
+        if h1 and h2 and h1 == h2:
+            return True
+    return False
+
+
+def _event_indicates_failure(event: ToolEvent) -> bool:
+    meta = event.metadata
+    if meta.get("exit_code") not in (None, 0):
+        return True
+    for key in ("status", "outcome"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip().lower() in _FAILURE_STATUSES:
+            return True
+    err = meta.get("error")
+    if isinstance(err, str):
+        return bool(err.strip())
+    return bool(err)
+
+
+def _pending_upstream_step_ids(context: ImpulseContext) -> tuple[str, ...]:
+    return tuple(
+        step.step_id
+        for step in context.active_plan
+        if step.status == "pending" and step.tier == "upstream"
+    )
+
+
+def _unrun_quality_organ_ids(context: ImpulseContext) -> tuple[str, ...]:
+    ran = {v.strip().lower() for v in context.verified_organs_run if v.strip()}
+    return tuple(
+        organ.organ_id
+        for organ in context.available_organs
+        if organ.kind in _QUALITY_ORGAN_KINDS
+        and organ.organ_id.lower() not in ran
+        and organ.name.lower() not in ran
+    )
+
+
+def _detect_gravity_well_retry_cycle(context: ImpulseContext) -> ImpulseSignal | None:
+    action = context.proposed_action
+    history = context.recent_history
+    pending_steps = _pending_upstream_step_ids(context)
+    unrun_organs = _unrun_quality_organ_ids(context)
+
+    if len(history) >= 2:
+        h1, h2 = history[-2], history[-1]
+        sig = _event_signature(action)
+        if (
+            _event_signature(h1) == sig
+            and _event_signature(h2) == sig
+            and not _pair_has_progress(h1, h2)
+            and not _pair_has_progress(h2, action)
+        ):
+            has_failure = _event_indicates_failure(h1) or _event_indicates_failure(h2)
+            has_stagnation = _pair_has_identical_hash(h1, h2)
+            if has_failure or has_stagnation:
+                return ImpulseSignal(
+                    signal_id=_make_signal_id(
+                        "gravity_well_retry_cycle",
+                        sig[2] or sig[0],
+                        "direct_retry",
+                    ),
+                    kind="gravity_well_retry_cycle",
+                    severity="high",
+                    evidence={
+                        "cycle_type": "direct_retry",
+                        "signature": list(sig),
+                        "target": action.target,
+                        "repetition_count": 3,
+                    },
+                    related_plan_steps=pending_steps,
+                    related_organs=unrun_organs,
+                )
+
+    if len(history) >= 3:
+        seq = (history[-3], history[-2], history[-1], action)
+        s0, s1, s2, s3 = (_event_signature(e) for e in seq)
+        if (
+            s0 == s2
+            and s1 == s3
+            and s0 != s1
+            and not _pair_has_progress(seq[0], seq[2])
+            and not _pair_has_progress(seq[1], seq[3])
+        ):
+            return ImpulseSignal(
+                signal_id=_make_signal_id(
+                    "gravity_well_retry_cycle",
+                    f"{s0[2] or s0[0]}<->{s1[2] or s1[0]}",
+                    "oscillating_ab",
+                ),
+                kind="gravity_well_retry_cycle",
+                severity="high",
+                evidence={
+                    "cycle_type": "oscillating_ab",
+                    "signatures": [list(s0), list(s1)],
+                    "target": action.target,
+                },
+                related_plan_steps=pending_steps,
+                related_organs=unrun_organs,
+            )
+
+    return None
+
+
+def _detect_premature_shortcut_impulse(context: ImpulseContext) -> ImpulseSignal | None:
+    action = context.proposed_action
+    meta = action.metadata
+    shortcut_flags: list[str] = []
+    if action.action_kind in _SHORTCUT_ACTION_KINDS:
+        shortcut_flags.append(f"action_kind:{action.action_kind}")
+    for flag in _SHORTCUT_METADATA_FLAGS:
+        if meta.get(flag):
+            shortcut_flags.append(flag)
+
+    if not shortcut_flags:
+        return None
+
+    if meta.get("justified_override"):
+        reason = meta.get("override_reason")
+        expiry = meta.get("override_expiry")
+        if (
+            isinstance(reason, str)
+            and reason.strip()
+            and isinstance(expiry, str)
+            and expiry.strip()
+        ):
+            return None
+
+    return ImpulseSignal(
+        signal_id=_make_signal_id(
+            "premature_shortcut_impulse",
+            action.target or action.action_kind,
+            ",".join(shortcut_flags),
+        ),
+        kind="premature_shortcut_impulse",
+        severity="high",
+        evidence={
+            "target": action.target,
+            "action_kind": action.action_kind,
+            "shortcut_flags": shortcut_flags,
+        },
+        related_plan_steps=_pending_upstream_step_ids(context),
+        related_organs=_unrun_quality_organ_ids(context),
+    )
+
+
 def detect_impulses(context: ImpulseContext) -> list[ImpulseSignal]:
     """Run all S0 structural impulse detectors in <5ms (pure deterministic stdlib)."""
     t0 = time.perf_counter()
@@ -479,6 +660,8 @@ def detect_impulses(context: ImpulseContext) -> list[ImpulseSignal]:
         _detect_standing_order_tension,
         _detect_repeated_adhoc_loop,
         _detect_unverified_delivery_impulse,
+        _detect_gravity_well_retry_cycle,
+        _detect_premature_shortcut_impulse,
     )
     raw_signals = [sig for fn in detectors if (sig := fn(context)) is not None]
     elapsed_ms = (time.perf_counter() - t0) * 1000.0

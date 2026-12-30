@@ -85,6 +85,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "cutover_oracle_s0",
         "worktree_diff_s0",
         "budget_ledger_s0",
+        "seat_fabric_s0",
         "sys_ffi",
         "cli",
     ]
@@ -171,6 +172,7 @@ priv fn capabilities_json() -> str needs {} {
             "cutover-oracle-s0",
             "worktree-diff-s0",
             "budget-ledger-s0",
+            "seat-fabric-s0",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),

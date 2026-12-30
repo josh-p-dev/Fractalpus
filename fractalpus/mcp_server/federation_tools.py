@@ -228,15 +228,23 @@ def _handle_federation_registry(
 
             mcp_command = args.get("mcp_command")
             if mcp_command is not None:
-                if not isinstance(mcp_command, list) or not all(isinstance(c, str) for c in mcp_command):
-                    raise MCPToolError("Field 'mcp_command' must be an array of strings when provided.")
+                if not isinstance(mcp_command, list) or not all(
+                    isinstance(c, str) and bool(c.strip()) and "\x00" not in c for c in mcp_command
+                ):
+                    raise MCPToolError(
+                        "Field 'mcp_command' must be an array of non-empty strings without null bytes when provided."
+                    )
+                if transport_mode == "mcp_stdio" and len(mcp_command) == 0:
+                    raise MCPToolError(
+                        "Field 'mcp_command' must be a non-empty array when 'transport_mode' is 'mcp_stdio'."
+                    )
 
             subscribed_topics = args.get("subscribed_topics")
-            if subscribed_topics is not None:
-                if not isinstance(subscribed_topics, list) or not all(
-                    isinstance(t, str) for t in subscribed_topics
-                ):
-                    raise MCPToolError("Field 'subscribed_topics' must be an array of strings when provided.")
+            if subscribed_topics is not None and (
+                not isinstance(subscribed_topics, list)
+                or not all(isinstance(t, str) for t in subscribed_topics)
+            ):
+                raise MCPToolError("Field 'subscribed_topics' must be an array of strings when provided.")
 
             target_address = args.get("target_address", "@l0")
             if not isinstance(target_address, str) or not target_address.strip():
@@ -269,7 +277,7 @@ def _handle_federation_registry(
             topic = _require_non_empty_str(args, "topic")
             result = subscribe_repo_topic(repo_id=repo_id, topic=topic, ops_dir=ops_dir)
             return {"action": "subscribe", "result": result}
-    except ValueError as exc:
+    except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
         raise MCPToolError(str(exc)) from exc
 
     raise MCPToolError(f"Unsupported federation_registry action: {action!r}.")
@@ -328,7 +336,7 @@ def _handle_federation_publish(
             transport=transport,
             fallback_to_local_inbox=fallback_to_local_inbox,
         )
-    except ValueError as exc:
+    except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
         raise MCPToolError(str(exc)) from exc
 
 
@@ -352,7 +360,7 @@ def _handle_federation_status(
 
     try:
         return get_federation_status(ops_dir=ops_dir, recent_limit=raw_limit)
-    except ValueError as exc:
+    except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
         raise MCPToolError(str(exc)) from exc
 
 
@@ -512,6 +520,8 @@ def call_federation_tool(
     transport: Any = None,
 ) -> dict[str, Any]:
     """Invoke a federation MCP tool by name with fail-closed validation and JSON-safe output."""
+    if not isinstance(name, str) or not name.strip():
+        raise MCPToolError("Tool name must be a non-empty string.")
     spec = _FEDERATION_TOOL_MAP.get(name)
     if spec is None:
         raise MCPToolError(f"Unknown federation MCP tool: '{name}'.")

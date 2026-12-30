@@ -1,0 +1,127 @@
+namespace seat_fabric_s0
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (true) {
+            let n = std.sys.Stdio.read_in(mut buf)?
+            if (n == 0u64) {
+                break
+            }
+        }
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn run_serve() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let arb = new_arbiter()
+    let r = std.io.StdinLineReader.new(.{})
+    while (true) {
+        let line_opt = r.next_line() catch {
+            std.io.TooLong { .. } => {
+                let err_out = std.json.encode(ErrorResponse {
+                    ok: false
+                    status: "ERROR"
+                    backend: "blood_s0"
+                    error: "input line too long"
+                    error_code: "LINE_TOO_LONG"
+                })
+                std.sys.Stdio.write_out(err_out)?
+                std.sys.Stdio.write_out("\n")?
+                continue
+            }
+            std.Malformed { .. } => {
+                let err_out = std.json.encode(ErrorResponse {
+                    ok: false
+                    status: "ERROR"
+                    backend: "blood_s0"
+                    error: "malformed UTF-8 in input line"
+                    error_code: "MALFORMED_UTF8"
+                })
+                std.sys.Stdio.write_out(err_out)?
+                std.sys.Stdio.write_out("\n")?
+                continue
+            }
+            _ => ?
+        }
+        if (line_opt is .Some(line)) {
+            let trimmed = line.trim()
+            if (!trimmed.is_empty()) {
+                let out = dispatch_json_line(mut arb, trimmed)
+                std.sys.Stdio.write_out(out)?
+                std.sys.Stdio.write_out("\n")?
+            }
+        } else {
+            break
+        }
+    }
+    0u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0u64) {
+        let first = args[0u64]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("seat_fabric_s0 0.1.0\n")?
+            return 0u8
+        }
+        if (first == "--serve") {
+            return run_serve()?
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1u64 < args.len()) {
+            input_path = args[i + 1u64].clone()
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let arb = new_arbiter()
+        let out = dispatch_json_line(mut arb, raw_json)
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        0u8
+    } else {
+        let out = std.json.encode(ErrorResponse {
+            ok: false
+            status: "ERROR"
+            backend: "blood_s0"
+            error: "failed to read input"
+            error_code: "IO_ERROR"
+        })
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        1u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

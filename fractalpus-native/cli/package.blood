@@ -47,7 +47,7 @@ Package {
         Dep { name: "cutover_oracle_s0", source: .Path { path: "../cutover_oracle_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "worktree_diff_s0", source: .Path { path: "../worktree_diff_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "budget_ledger_s0", source: .Path { path: "../budget_ledger_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
-        Dep { name: "hook_policy_s0", source: .Path { path: "../hook_policy_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "seat_fabric_s0", source: .Path { path: "../seat_fabric_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

@@ -50,6 +50,7 @@ from fractalpus.ghost_hands.purity_auditor import (
     PurityAuditReport,
     audit_capture_bundle,
 )
+from fractalpus.vitals.common import windows_silent_subprocess_kwargs
 
 __all__ = [
     "DEFAULT_OUTPUT_DIR",
@@ -57,6 +58,7 @@ __all__ = [
     "assemble_live_av_showcase_bundle",
     "inspect_av_showcase_manifest",
     "mux_av_showcase",
+    "select_distinct_animation_frames",
     "validate_showcase_output_dir",
     "verify_av_showcase_manifest",
     "verify_frame_sequence_coherence",
@@ -288,6 +290,115 @@ def verify_frame_sequence_coherence(
     }
 
 
+def select_distinct_animation_frames(
+    frames_or_dir: str | Path | Sequence[str | Path],
+    *,
+    min_mean_luminance: float = 4.0,
+    max_mean_luminance: float = 251.0,
+    min_luma_std: float = 1.0,
+    min_inter_frame_delta: float = 0.002,
+) -> dict[str, Any]:
+    """Select distinct, non-blank animation frames from a directory or sequence."""
+    if isinstance(frames_or_dir, (str, Path)):
+        target = Path(frames_or_dir)
+        if not target.is_dir():
+            return {
+                "selected_frames": [],
+                "rejected_frames": [
+                    {"path": str(target), "reason": f"frames directory does not exist: {target}"}
+                ],
+                "total_candidates": 0,
+                "distinct_frame_count": 0,
+            }
+        anim_frames = sorted(p for p in target.glob("anim_frame_*.png") if p.is_file())
+        if anim_frames:
+            frame_paths = anim_frames
+        else:
+            frame_paths = sorted(p for p in target.glob("*.png") if p.is_file())
+    else:
+        frame_paths = [Path(p) for p in frames_or_dir]
+
+    selected_frames: list[Path] = []
+    rejected_frames: list[dict[str, str]] = []
+    last_kept: tuple[int, int, bytearray] | None = None
+
+    for fpath in frame_paths:
+        res = _decode_and_summarize_frame(fpath)
+        if len(res) == 2:
+            rejected_frames.append({"path": str(fpath), "reason": res[1]})
+            continue
+        _p, _size, _sha, w, h, rgb, mean_luma, std_luma = res
+        if mean_luma < min_mean_luminance or mean_luma > max_mean_luminance:
+            rejected_frames.append(
+                {
+                    "path": str(fpath),
+                    "reason": (
+                        f"blank luminance: mean={mean_luma:.3f} "
+                        f"outside [{min_mean_luminance}, {max_mean_luminance}]"
+                    ),
+                }
+            )
+            continue
+        if std_luma < min_luma_std:
+            rejected_frames.append(
+                {
+                    "path": str(fpath),
+                    "reason": f"flat frame: luma_std={std_luma:.3f} < {min_luma_std}",
+                }
+            )
+            continue
+        if last_kept is not None:
+            prev_w, prev_h, prev_rgb = last_kept
+            if (w, h) == (prev_w, prev_h) and len(prev_rgb) > 0:
+                abs_diff_sum = sum(abs(a - b) for a, b in zip(prev_rgb, rgb))
+                delta = abs_diff_sum / (len(prev_rgb) * 255.0)
+                if delta < min_inter_frame_delta:
+                    rejected_frames.append(
+                        {
+                            "path": str(fpath),
+                            "reason": f"static duplicate: delta={delta:.6f} < {min_inter_frame_delta}",
+                        }
+                    )
+                    continue
+        selected_frames.append(fpath)
+        last_kept = (w, h, rgb)
+
+    return {
+        "selected_frames": selected_frames,
+        "rejected_frames": rejected_frames,
+        "total_candidates": len(frame_paths),
+        "distinct_frame_count": len(selected_frames),
+    }
+
+
+def _probe_media_duration_s(media_path: Path) -> float | None:
+    ffprobe_path = shutil.which("ffprobe")
+    if not ffprobe_path:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_path,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return round(float(proc.stdout.strip()), 4)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def mux_av_showcase(
     *,
     audio_path: str | Path,
@@ -295,6 +406,9 @@ def mux_av_showcase(
     video_path: str | Path | None = None,
     frames_dir: str | Path | None = None,
     fps: int = 24,
+    min_duration_s: float = 4.0,
+    min_distinct_frames: int | None = None,
+    filter_frames: bool = True,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Mux video/frames + audio into ``<output_dir>/showcase_final.mp4`` via ``ffmpeg``.
@@ -313,6 +427,10 @@ def mux_av_showcase(
             "ffmpeg_path": None,
             "returncode": None,
             "error": "ffmpeg not found in PATH",
+            "frame_count": 0,
+            "distinct_frame_count": 0,
+            "effective_fps": None,
+            "duration_s": None,
         }
 
     audio_file = Path(audio_path)
@@ -326,6 +444,10 @@ def mux_av_showcase(
             "ffmpeg_path": ffmpeg_path,
             "returncode": None,
             "error": f"audio file not found: {audio_file}",
+            "frame_count": 0,
+            "distinct_frame_count": 0,
+            "effective_fps": None,
+            "duration_s": None,
         }
 
     if video_path is None and frames_dir is None:
@@ -338,19 +460,39 @@ def mux_av_showcase(
             "ffmpeg_path": ffmpeg_path,
             "returncode": None,
             "error": "either video_path or frames_dir must be provided",
+            "frame_count": 0,
+            "distinct_frame_count": 0,
+            "effective_fps": None,
+            "duration_s": None,
         }
 
     validated_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = validated_dir / "showcase_final.mp4"
     concat_file: Path | None = None
+    frame_count = 0
+    distinct_frame_count = 0
+    effective_fps: float | None = None
+    computed_duration_s: float | None = None
     try:
         cmd: list[str] = [ffmpeg_path, "-y"]
         if video_path is not None:
             cmd.extend(["-i", str(Path(video_path))])
         else:
             fdir = Path(frames_dir)  # type: ignore[arg-type]
-            pngs = sorted(p for p in fdir.glob("*.png") if p.is_file())
-            if not pngs:
+            if filter_frames:
+                selection = select_distinct_animation_frames(fdir)
+                selected_frames: list[Path] = selection["selected_frames"]
+                distinct_frame_count = int(selection["distinct_frame_count"])
+            else:
+                anim_frames = sorted(p for p in fdir.glob("anim_frame_*.png") if p.is_file())
+                selected_frames = (
+                    anim_frames
+                    if anim_frames
+                    else sorted(p for p in fdir.glob("*.png") if p.is_file())
+                )
+                distinct_frame_count = len(selected_frames)
+            frame_count = len(selected_frames)
+            if not selected_frames:
                 return {
                     "ok": False,
                     "ffmpeg_mux_status": "error",
@@ -359,17 +501,43 @@ def mux_av_showcase(
                     "sha256": None,
                     "ffmpeg_path": ffmpeg_path,
                     "returncode": None,
-                    "error": f"no PNG frames found in {fdir}",
+                    "error": f"no valid animation PNG frames found in {fdir}",
+                    "frame_count": 0,
+                    "distinct_frame_count": 0,
+                    "effective_fps": None,
+                    "duration_s": None,
                 }
-            frame_dur = 1.0 / max(1, int(fps))
+            if min_distinct_frames is not None and distinct_frame_count < min_distinct_frames:
+                return {
+                    "ok": False,
+                    "ffmpeg_mux_status": "error",
+                    "output_path": None,
+                    "size_bytes": 0,
+                    "sha256": None,
+                    "ffmpeg_path": ffmpeg_path,
+                    "returncode": None,
+                    "error": (
+                        f"insufficient distinct frames in {fdir}: "
+                        f"found {distinct_frame_count}, required >= {min_distinct_frames}"
+                    ),
+                    "frame_count": frame_count,
+                    "distinct_frame_count": distinct_frame_count,
+                    "effective_fps": None,
+                    "duration_s": None,
+                }
+            effective_fps = max(1.0, float(fps))
+            if frame_count >= 2 and (frame_count / effective_fps) < float(min_duration_s):
+                effective_fps = max(0.5, frame_count / float(min_duration_s))
+            frame_dur = 1.0 / effective_fps
+            computed_duration_s = round(frame_count * frame_dur, 4)
             fd, tmp_name = tempfile.mkstemp(prefix="ffconcat_", suffix=".txt", dir=str(validated_dir))
             concat_file = Path(tmp_name)
             with os.fdopen(fd, "w", encoding="utf-8") as cf:
-                for p in pngs:
+                for p in selected_frames:
                     escaped = str(p.resolve()).replace("'", "'\\''")
                     cf.write(f"file '{escaped}'\n")
                     cf.write(f"duration {frame_dur:.6f}\n")
-                last_escaped = str(pngs[-1].resolve()).replace("'", "'\\''")
+                last_escaped = str(selected_frames[-1].resolve()).replace("'", "'\\''")
                 cf.write(f"file '{last_escaped}'\n")
             cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_file)])
 
@@ -387,7 +555,13 @@ def mux_av_showcase(
                 str(out_mp4),
             ]
         )
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
         if proc.returncode != 0 or not out_mp4.is_file():
             return {
                 "ok": False,
@@ -398,6 +572,10 @@ def mux_av_showcase(
                 "ffmpeg_path": ffmpeg_path,
                 "returncode": proc.returncode,
                 "error": (proc.stderr or proc.stdout or "ffmpeg mux failed").strip()[-500:],
+                "frame_count": frame_count,
+                "distinct_frame_count": distinct_frame_count,
+                "effective_fps": round(effective_fps, 4) if effective_fps is not None else None,
+                "duration_s": None,
             }
         size_bytes, sha256_hex = _sha256_file(out_mp4)
         if size_bytes <= 0:
@@ -410,7 +588,13 @@ def mux_av_showcase(
                 "ffmpeg_path": ffmpeg_path,
                 "returncode": proc.returncode,
                 "error": "ffmpeg produced empty output file",
+                "frame_count": frame_count,
+                "distinct_frame_count": distinct_frame_count,
+                "effective_fps": round(effective_fps, 4) if effective_fps is not None else None,
+                "duration_s": None,
             }
+        probed_duration = _probe_media_duration_s(out_mp4)
+        duration_s = probed_duration if probed_duration is not None else computed_duration_s
         return {
             "ok": True,
             "ffmpeg_mux_status": "muxed",
@@ -420,6 +604,10 @@ def mux_av_showcase(
             "ffmpeg_path": ffmpeg_path,
             "returncode": proc.returncode,
             "error": None,
+            "frame_count": frame_count,
+            "distinct_frame_count": distinct_frame_count,
+            "effective_fps": round(effective_fps, 4) if effective_fps is not None else None,
+            "duration_s": duration_s,
         }
     finally:
         if concat_file is not None and concat_file.exists():

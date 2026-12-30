@@ -1,3 +1,4 @@
+# ruff: noqa: BLE001, S110, SIM103
 """Dynamic, fail-open capability bridge for ``smartscript-depot`` Studio (v0.3.0+).
 
 Introspects the installed ``smartscript_depot`` and ``smartscript_depot.studio``
@@ -12,13 +13,22 @@ raising ``ImportError``.
 from __future__ import annotations
 
 import hashlib
-import importlib
 import ipaddress
 import json
-from pathlib import Path
 import time
-from typing import Any
 import webbrowser
+from pathlib import Path
+from typing import Any
+
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    get_depot_version as _adapter_get_depot_version,
+)
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    probe_v040_capabilities as _adapter_probe_v040_capabilities,
+)
+from fractalpus.bridges.ssdepot_v040_adapter import (
+    safe_import_subpackage as _adapter_safe_import,
+)
 
 MISSING_STUDIO_HINT = (
     "Install smartscript-depot with studio support "
@@ -61,11 +71,8 @@ _MAX_FILE_BYTES = 512 * 1024
 
 
 def _safe_import(module_name: str) -> Any | None:
-    """Import ``module_name`` fail-open, returning ``None`` if unavailable."""
-    try:
-        return importlib.import_module(module_name)
-    except Exception:
-        return None
+    """Import ``module_name`` fail-open via ``ssdepot_v040_adapter``."""
+    return _adapter_safe_import(module_name)
 
 
 def _is_secret_like(path: Path) -> bool:
@@ -97,7 +104,7 @@ def probe_studio_capability() -> dict[str, Any]:
     installed = base_mod is not None
     version: str | None = None
     if installed:
-        raw_version = getattr(base_mod, "__version__", None)
+        raw_version = _adapter_get_depot_version() or getattr(base_mod, "__version__", None)
         version = str(raw_version) if raw_version is not None else None
 
     studio_mod = _safe_import(STUDIO_MODULE_NAME) if installed else None
@@ -132,6 +139,7 @@ def probe_studio_capability() -> dict[str, Any]:
         "symbols_found": symbols_found,
         "symbols_missing": symbols_missing,
         "capabilities": capabilities,
+        "v040_capabilities": _adapter_probe_v040_capabilities() if installed else None,
         "missing_hint": None if available else MISSING_STUDIO_HINT,
     }
 
@@ -357,7 +365,7 @@ def export_studio_html(
         "</script>"
     )
 
-    render_fn = getattr(studio_mod, "render_studio_html")
+    render_fn = studio_mod.render_studio_html
     rendered = render_fn(title=resolved_title, version=probe["version"])
     if "</body>" in rendered:
         html = rendered.replace("</body>", f"{state_tag}\n</body>", 1)
@@ -457,7 +465,7 @@ def launch_studio_server(
             "missing_hint": MISSING_STUDIO_HINT,
         }
 
-    is_loopback = getattr(studio_mod, "is_loopback_host")
+    is_loopback = studio_mod.is_loopback_host
     if not is_loopback(host):
         return {
             "ok": False,
@@ -473,10 +481,10 @@ def launch_studio_server(
         }
 
     _ = _resolve_repo_root(repo_root)
-    broker = getattr(studio_mod, "SSEEventBroker")()
-    registry = getattr(studio_mod, "build_studio_registry")()
-    api = getattr(studio_mod, "StudioAPI")(registry=registry, broker=broker)
-    server = getattr(studio_mod, "StudioServer")(
+    broker = studio_mod.SSEEventBroker()
+    registry = studio_mod.build_studio_registry()
+    api = studio_mod.StudioAPI(registry=registry, broker=broker)
+    server = studio_mod.StudioServer(
         host=host,
         port=int(port),
         allow_non_loopback=False,

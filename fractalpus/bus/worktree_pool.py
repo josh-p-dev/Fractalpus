@@ -3,20 +3,18 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
-from typing import Any
 import uuid
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.bus import register_bus_command
 from fractalpus.bus_io import file_lock
-from fractalpus.storage_io import atomic_write_json
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.infra.card_hints import (
     CARD_HINTS_PATH_ENV,
     lookup_card_hint,
@@ -35,6 +33,9 @@ from fractalpus.infra.volume_pool import (
     discover_local_volumes,
     select_best_volume,
 )
+from fractalpus.storage_io import atomic_write_json
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.worktree_ops import classify_worktree_s0, parse_porcelain_s0
 
 __all__ = [
     "CARD_HINTS_PATH_ENV",
@@ -605,9 +606,30 @@ def cleanup_retired_lanes(
                         ["git", "-C", str(wt), "status", "--porcelain", "--untracked-files=all"],
                         run_cmd=run_cmd,
                     )
-                    if rc or out.strip():
-                        reason = "status_check_failed" if rc else "dirty_worktree"
-                        skipped_worktrees.append({"path": raw, "reason": reason, "stderr": err})
+                    porcelain = parse_porcelain_s0(out, repo_root=resolved_root) if rc == 0 else None
+                    safety = classify_worktree_s0(
+                        path=str(wt),
+                        is_dirty=bool(porcelain["dirty"]) if porcelain is not None else True,
+                        is_active_pool=False,
+                        has_ambiguity=(rc != 0),
+                        age_hours=999999.0,
+                        stale_hours=0.0,
+                        repo_root=resolved_root,
+                    )
+                    if rc or not safety["safe_to_prune"]:
+                        reason = (
+                            "status_check_failed"
+                            if rc
+                            else ("dirty_worktree" if porcelain and porcelain["dirty"] else "protected_worktree")
+                        )
+                        skipped_worktrees.append(
+                            {
+                                "path": raw,
+                                "reason": reason,
+                                "reasons": safety["reasons"],
+                                "stderr": err,
+                            }
+                        )
                         continue
                     if dry_run:
                         removed_worktrees.append(raw)

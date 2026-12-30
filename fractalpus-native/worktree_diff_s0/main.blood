@@ -1,0 +1,404 @@
+namespace worktree_diff_s0
+
+@derive(Eq, Show, std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub crate: str,
+    pub version: str,
+    pub blood_toolchain: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorktreeReceipt {
+    pub ok: bool,
+    pub safe_to_prune: bool,
+    pub protected: bool,
+    pub reasons: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LockfileReceipt {
+    pub ok: bool,
+    pub status: str,
+    pub stale: bool,
+    pub reason: str,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PorcelainReceipt {
+    pub ok: bool,
+    pub dirty: bool,
+    pub staged_count: u64,
+    pub modified_count: u64,
+    pub untracked_count: u64,
+    pub conflict_count: u64,
+    pub total_entries: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GatesReceipt {
+    pub ok: bool,
+    pub gates: Vec<str>,
+    pub file_count: u64,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    try {
+        let bytes = std.sys.Stdio.read_all_bytes(16_777_216u64)?
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdin_read_failed")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("stdin_utf8_failed")
+            ""
+        },
+    }
+}
+
+priv fn get_bool(obj: std.json.Value, key: str, default_val: bool) -> bool {
+    try {
+        obj.get(key)?.as_bool() ?? default_val
+    } catch {
+        std.NotFound { .. } => default_val,
+    }
+}
+
+priv fn get_f64(obj: std.json.Value, key: str, default_val: f64) -> f64 {
+    try {
+        obj.get(key)?.as_f64() ?? default_val
+    } catch {
+        std.NotFound { .. } => default_val,
+    }
+}
+
+priv fn get_i64(obj: std.json.Value, key: str, default_val: i64) -> i64 {
+    try {
+        obj.get(key)?.as_i64() ?? default_val
+    } catch {
+        std.NotFound { .. } => default_val,
+    }
+}
+
+pub fn classify_worktree_json(raw: str) -> WorktreeReceipt {
+    try {
+        let obj = std.json.Value.parse(raw)?
+        let reasons: Vec<str> = []
+        if get_bool(obj, "is_main", false) {
+            reasons.push("main_worktree")
+        }
+        if get_bool(obj, "is_current", false) {
+            reasons.push("current_worktree")
+        }
+        if get_bool(obj, "is_locked", false) {
+            reasons.push("locked_worktree")
+        }
+        if get_bool(obj, "is_dirty", false) {
+            reasons.push("dirty_worktree")
+        }
+        if get_bool(obj, "is_shift_bound", false) {
+            reasons.push("active_shift_bound")
+        }
+        if get_bool(obj, "is_manifest_bound", false) {
+            reasons.push("manifest_bound")
+        }
+        if get_bool(obj, "is_active_pool", false) {
+            reasons.push("active_pool_lane")
+        }
+        if get_bool(obj, "matches_protect_glob", false) {
+            reasons.push("protected_glob")
+        }
+        if get_bool(obj, "has_ambiguity", false) {
+            reasons.push("ambiguous_state_fail_closed")
+        }
+        let age_hours = get_f64(obj, "age_hours", 0.0)
+        let stale_hours = get_f64(obj, "stale_hours", 0.0)
+        if age_hours < stale_hours {
+            reasons.push("below_stale_threshold")
+        }
+        let is_protected = reasons.len() > 0u64
+        WorktreeReceipt {
+            ok: true,
+            safe_to_prune: !is_protected,
+            protected: is_protected,
+            reasons: reasons,
+        }
+    } catch {
+        std.json.Bad { .. } => WorktreeReceipt {
+            ok: true,
+            safe_to_prune: false,
+            protected: true,
+            reasons: ["ambiguous_state_fail_closed"],
+        },
+    }
+}
+
+pub fn classify_lockfile_json(raw: str) -> LockfileReceipt {
+    try {
+        let obj = std.json.Value.parse(raw)?
+        let exists = get_bool(obj, "exists", false)
+        if !exists {
+            return LockfileReceipt {
+                ok: true,
+                status: "absent",
+                stale: false,
+                reason: "lockfile_absent",
+            }
+        }
+        let corrupt = get_bool(obj, "corrupt", false)
+        let pid = get_i64(obj, "pid", 0)
+        let pid_alive = get_bool(obj, "pid_alive", false)
+        let age_seconds = get_f64(obj, "age_seconds", 0.0)
+        let stale_threshold_seconds = get_f64(obj, "stale_threshold_seconds", 0.0)
+
+        if corrupt {
+            if age_seconds >= stale_threshold_seconds {
+                return LockfileReceipt {
+                    ok: true,
+                    status: "stale",
+                    stale: true,
+                    reason: "corrupt_lock_expired",
+                }
+            }
+            return LockfileReceipt {
+                ok: true,
+                status: "active",
+                stale: false,
+                reason: "corrupt_lock_recent_fail_closed",
+            }
+        }
+
+        if pid > 0 {
+            if pid_alive {
+                return LockfileReceipt {
+                    ok: true,
+                    status: "active",
+                    stale: false,
+                    reason: "pid_alive",
+                }
+            }
+            return LockfileReceipt {
+                ok: true,
+                status: "stale",
+                stale: true,
+                reason: "dead_pid",
+            }
+        }
+
+        if age_seconds >= stale_threshold_seconds {
+            return LockfileReceipt {
+                ok: true,
+                status: "stale",
+                stale: true,
+                reason: "no_pid_expired",
+            }
+        }
+
+        LockfileReceipt {
+            ok: true,
+            status: "active",
+            stale: false,
+            reason: "no_pid_recent_fail_closed",
+        }
+    } catch {
+        std.json.Bad { .. } => LockfileReceipt {
+            ok: true,
+            status: "active",
+            stale: false,
+            reason: "corrupt_lock_recent_fail_closed",
+        },
+    }
+}
+
+priv fn is_conflict_pair(x: u8, y: u8) -> bool {
+    (x == 85u8 && y == 85u8)
+        || (x == 65u8 && y == 65u8)
+        || (x == 68u8 && y == 68u8)
+        || (x == 65u8 && y == 85u8)
+        || (x == 85u8 && y == 65u8)
+        || (x == 68u8 && y == 85u8)
+        || (x == 85u8 && y == 68u8)
+}
+
+pub fn parse_porcelain_text(raw: str) -> PorcelainReceipt {
+    let staged: u64 = 0u64
+    let modified: u64 = 0u64
+    let untracked: u64 = 0u64
+    let conflicts: u64 = 0u64
+    let total: u64 = 0u64
+
+    let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = normalized.split("\n")
+    for line in lines {
+        if line.len() == 0u64 {
+            continue
+        }
+        if line.starts_with("!!") {
+            continue
+        }
+        total += 1u64
+        if line.starts_with("??") {
+            untracked += 1u64
+            continue
+        }
+        let bs = std.bytes.of_str(line)
+        if bs.len() >= 2u64 {
+            let x = bs[0]
+            let y = bs[1]
+            if is_conflict_pair(x, y) {
+                conflicts += 1u64
+                continue
+            }
+            if x != 32u8 && x != 63u8 {
+                staged += 1u64
+            }
+            if y != 32u8 && y != 63u8 {
+                modified += 1u64
+            }
+        }
+    }
+
+    PorcelainReceipt {
+        ok: true,
+        dirty: total > 0u64,
+        staged_count: staged,
+        modified_count: modified,
+        untracked_count: untracked,
+        conflict_count: conflicts,
+        total_entries: total,
+    }
+}
+
+priv fn matches_basename(path: str, name: str) -> bool {
+    path == name || path.ends_with("/$name")
+}
+
+pub fn select_gates_text(raw: str) -> GatesReceipt {
+    let has_python = false
+    let has_blood = false
+    let has_rust = false
+    let has_ts = false
+    let has_docs = false
+    let has_workflow = false
+    let file_count: u64 = 0u64
+
+    let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let lines = normalized.split("\n")
+    for line in lines {
+        let p = line.trim().replace("\\", "/")
+        if p.len() == 0u64 {
+            continue
+        }
+        file_count += 1u64
+
+        if p.ends_with(".py") || p.ends_with(".pyi") || matches_basename(p, "pyproject.toml") {
+            has_python = true
+        }
+        if p.ends_with(".blood")
+            || matches_basename(p, "package.blood")
+            || matches_basename(p, "workspace.blood")
+            || matches_basename(p, "blood-lint.json")
+        {
+            has_blood = true
+        }
+        if p.ends_with(".rs")
+            || matches_basename(p, "Cargo.toml")
+            || matches_basename(p, "Cargo.lock")
+        {
+            has_rust = true
+        }
+        if p.ends_with(".ts")
+            || p.ends_with(".tsx")
+            || p.ends_with(".js")
+            || p.ends_with(".jsx")
+            || p.ends_with(".mjs")
+            || p.ends_with(".cjs")
+            || matches_basename(p, "package.json")
+            || matches_basename(p, "tsconfig.json")
+        {
+            has_ts = true
+        }
+        if p.ends_with(".md") || p.ends_with(".rst") || p.ends_with(".txt") {
+            has_docs = true
+        }
+        if std.text.contains(p, ".github/workflows/")
+            || p.ends_with(".yml")
+            || p.ends_with(".yaml")
+        {
+            has_workflow = true
+        }
+    }
+
+    let gates: Vec<str> = []
+    if has_python { gates.push("python") }
+    if has_blood { gates.push("blood") }
+    if has_rust { gates.push("rust") }
+    if has_ts { gates.push("ts") }
+    if has_docs { gates.push("docs") }
+    if has_workflow { gates.push("workflow") }
+
+    GatesReceipt {
+        ok: true,
+        gates: gates,
+        file_count: file_count,
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let cmd = if args.len() == 0u64 { "health" } else { args[0] }
+
+    if cmd == "version" || cmd == "--version" || cmd == "health" {
+        write_stdout_line(std.json.encode(HealthReceipt {
+            ok: true,
+            crate: "worktree_diff_s0",
+            version: "0.1.0",
+            blood_toolchain: "0.0.23",
+        }))
+        return 0u8
+    }
+
+    if cmd == "classify-worktree" {
+        let input = read_stdin_text()
+        write_stdout_line(std.json.encode(classify_worktree_json(input)))
+        return 0u8
+    }
+
+    if cmd == "classify-lockfile" {
+        let input = read_stdin_text()
+        write_stdout_line(std.json.encode(classify_lockfile_json(input)))
+        return 0u8
+    }
+
+    if cmd == "parse-porcelain" {
+        let input = read_stdin_text()
+        write_stdout_line(std.json.encode(parse_porcelain_text(input)))
+        return 0u8
+    }
+
+    if cmd == "select-gates" {
+        let input = read_stdin_text()
+        write_stdout_line(std.json.encode(select_gates_text(input)))
+        return 0u8
+    }
+
+    write_stdout_line("{\"ok\":false,\"crate\":\"worktree_diff_s0\",\"error\":\"unknown_subcommand\"}")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

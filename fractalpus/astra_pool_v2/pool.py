@@ -10,10 +10,12 @@ Enforces:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -25,15 +27,22 @@ from fractalpus._paths import load_plugin_script
 from fractalpus.astra_pool.dispatcher import parse_astra_audit_report
 from fractalpus.astra_pool_v2.risk import (
     DiffRiskAssessment,
+    RiskTierPolicy,
     classify_diff_risk,
     collect_git_diff,
+    resolve_risk_tier_policy,
 )
 from fractalpus.astra_pool_v2.witness import (
     UnverifiedFinding,
     WitnessScar,
+    WitnessVerdict,
+    WitnessVerificationResult,
+    aggregate_witness_verdict,
     verify_astra_findings,
 )
-from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
+from fractalpus.infra.subprocess_util import (
+    headless_subprocess_kwargs as windows_silent_subprocess_kwargs,
+)
 
 
 def resolve_peer_sniper_model(repo_root: Path | None = None) -> str:
@@ -72,6 +81,8 @@ class AuditReceipt:
     unverified_findings: list[UnverifiedFinding] = field(default_factory=list)
     dry_run: bool = False
     degraded_reason: str = ""
+    risk_policy: RiskTierPolicy | None = None
+    witness_verdict: WitnessVerdict | None = None
     timestamp_utc: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     )
@@ -87,6 +98,8 @@ class AuditReceipt:
             "model": self.model,
             "dry_run": bool(self.dry_run),
             "degraded_reason": self.degraded_reason,
+            "risk_policy": self.risk_policy.to_dict() if self.risk_policy else None,
+            "witness_verdict": self.witness_verdict.to_dict() if self.witness_verdict else None,
             "verified_scars": [s.to_dict() for s in self.verified_scars],
             "unverified_findings": [u.to_dict() for u in self.unverified_findings],
             "verified_scar_count": len(self.verified_scars),
@@ -100,6 +113,7 @@ class OnePassLedger:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._lock = threading.RLock()
 
     def _load(self) -> dict[str, Any]:
         if not self.path.is_file():
@@ -124,39 +138,43 @@ class OnePassLedger:
             tmp_path.unlink(missing_ok=True)
 
     def get_entry(self, pr_id: str) -> dict[str, Any] | None:
-        prs = self._load().get("prs", {})
-        entry = prs.get(str(pr_id))
-        return dict(entry) if isinstance(entry, dict) else None
+        with self._lock:
+            prs = self._load().get("prs", {})
+            entry = prs.get(str(pr_id))
+            return dict(entry) if isinstance(entry, dict) else None
 
     def has_completed_pass(self, pr_id: str) -> bool:
-        entry = self.get_entry(pr_id)
-        return bool(entry and int(entry.get("pass_count", 0)) >= 1)
+        with self._lock:
+            entry = self.get_entry(pr_id)
+            return bool(entry and int(entry.get("pass_count", 0)) >= 1)
 
     def record_pass(self, receipt: AuditReceipt) -> int:
-        data = self._load()
-        prs = data.setdefault("prs", {})
-        existing = prs.get(receipt.pr_id) if isinstance(prs.get(receipt.pr_id), dict) else {}
-        new_count = int(existing.get("pass_count", 0)) + 1
-        prs[receipt.pr_id] = {
-            "pr_id": receipt.pr_id,
-            "head_sha": receipt.head_sha,
-            "pass_count": new_count,
-            "status": receipt.status,
-            "model": receipt.model,
-            "verified_scar_count": len(receipt.verified_scars),
-            "unverified_finding_count": len(receipt.unverified_findings),
-            "timestamp_utc": receipt.timestamp_utc,
-        }
-        self._save(data)
-        return new_count
+        with self._lock:
+            data = self._load()
+            prs = data.setdefault("prs", {})
+            existing = prs.get(receipt.pr_id) if isinstance(prs.get(receipt.pr_id), dict) else {}
+            new_count = int(existing.get("pass_count", 0)) + 1
+            prs[receipt.pr_id] = {
+                "pr_id": receipt.pr_id,
+                "head_sha": receipt.head_sha,
+                "pass_count": new_count,
+                "status": receipt.status,
+                "model": receipt.model,
+                "verified_scar_count": len(receipt.verified_scars),
+                "unverified_finding_count": len(receipt.unverified_findings),
+                "timestamp_utc": receipt.timestamp_utc,
+            }
+            self._save(data)
+            return new_count
 
     def summary(self) -> dict[str, Any]:
-        prs = self._load().get("prs", {})
-        return {
-            "ledger_path": str(self.path),
-            "audited_prs_count": len(prs),
-            "prs": prs,
-        }
+        with self._lock:
+            prs = self._load().get("prs", {})
+            return {
+                "ledger_path": str(self.path),
+                "audited_prs_count": len(prs),
+                "prs": prs,
+            }
 
 
 def _discover_codex_exe() -> Path | None:
@@ -173,6 +191,7 @@ def _default_codex_runner(
     repo_root: Path,
     model: str,
     prompt: str,
+    effort: str = "medium",
     timeout_s: int = 300,
 ) -> list[dict[str, Any]]:
     """Invoke Codex CLI read-only and parse findings from the report."""
@@ -184,7 +203,7 @@ def _default_codex_runner(
             mode="audit",
             cwd=repo_root,
             model=model,
-            effort="medium",
+            effort=effort,
             output_path=report_path,
             images=[],
             strict_config=False,
@@ -204,7 +223,7 @@ def _default_codex_runner(
             capture_output=True,
             text=True,
             timeout=timeout_s,
-            **headless_subprocess_kwargs(),
+            **windows_silent_subprocess_kwargs(),
         )
         report_text = (
             report_path.read_text(encoding="utf-8-sig", errors="replace")
@@ -273,6 +292,7 @@ class AstraPoolV2:
             jev_scorer=self._jev_scorer,
             audit_threshold=audit_threshold,
         )
+        policy = resolve_risk_tier_policy(assessment)
 
         # 1. Strict 1-pass-per-PR cap (checked before invoking Codex)
         existing = self.ledger.get_entry(resolved_pr)
@@ -285,6 +305,10 @@ class AstraPoolV2:
                 status="skipped_one_pass_cap",
                 model=self.model,
                 dry_run=dry_run,
+                risk_policy=policy,
+                witness_verdict=aggregate_witness_verdict(
+                    WitnessVerificationResult(), risk_band=assessment.band
+                ),
             )
 
         # 2. Semantic diff-risk gate (zero wasted calls on doc-only/low-risk diffs)
@@ -297,6 +321,10 @@ class AstraPoolV2:
                 status="skipped_low_risk",
                 model=self.model,
                 dry_run=dry_run,
+                risk_policy=policy,
+                witness_verdict=aggregate_witness_verdict(
+                    WitnessVerificationResult(), risk_band=assessment.band
+                ),
             )
 
         # 3. Dry-run mode (never invokes Codex or mutates ledger)
@@ -309,11 +337,21 @@ class AstraPoolV2:
                 status="audited",
                 model=self.model,
                 dry_run=True,
+                risk_policy=policy,
+                witness_verdict=aggregate_witness_verdict(
+                    WitnessVerificationResult(), risk_band=assessment.band
+                ),
             )
 
         # 4. Graceful degradation when codex CLI is unavailable
         codex_exe = self._codex_discover()
         if codex_exe is None:
+            degraded_reason = "codex CLI executable not found on PATH or local install"
+            verdict = aggregate_witness_verdict(
+                WitnessVerificationResult(),
+                risk_band=assessment.band,
+                degraded_reason=degraded_reason,
+            )
             return AuditReceipt(
                 pr_id=resolved_pr,
                 head_sha=head_sha,
@@ -321,7 +359,9 @@ class AstraPoolV2:
                 pass_count=0,
                 status="degraded_codex_unavailable",
                 model=self.model,
-                degraded_reason="codex CLI executable not found on PATH or local install",
+                degraded_reason=degraded_reason,
+                risk_policy=policy,
+                witness_verdict=verdict,
             )
 
         # 5. Execute scoped cross-harness audit and auto-verify witness scars
@@ -330,15 +370,23 @@ class AstraPoolV2:
             f"High-risk paths: {', '.join(assessment.high_risk_paths or assessment.changed_files)}. "
             "Report P0/P1 findings with exact file:line citations and a reproducible verification command."
         )
-        raw_findings = list(
-            self._codex_runner(
-                codex_exe=codex_exe,
-                repo_root=self.repo_root,
-                model=self.model,
-                prompt=prompt,
-            )
-        )
+        runner_kwargs: dict[str, Any] = {
+            "codex_exe": codex_exe,
+            "repo_root": self.repo_root,
+            "model": self.model,
+            "prompt": prompt,
+        }
+        try:
+            sig = inspect.signature(self._codex_runner)
+            if "effort" in sig.parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                runner_kwargs["effort"] = policy.effort
+        except (TypeError, ValueError):
+            pass
+        raw_findings = list(self._codex_runner(**runner_kwargs))
         verification = verify_astra_findings(raw_findings, repo_root=self.repo_root)
+        verdict = aggregate_witness_verdict(verification, risk_band=assessment.band)
 
         provisional = AuditReceipt(
             pr_id=resolved_pr,
@@ -349,6 +397,8 @@ class AstraPoolV2:
             model=self.model,
             verified_scars=verification.verified_scars,
             unverified_findings=verification.unverified_findings,
+            risk_policy=policy,
+            witness_verdict=verdict,
         )
         recorded_pass = self.ledger.record_pass(provisional)
         return AuditReceipt(
@@ -360,6 +410,8 @@ class AstraPoolV2:
             model=provisional.model,
             verified_scars=provisional.verified_scars,
             unverified_findings=provisional.unverified_findings,
+            risk_policy=policy,
+            witness_verdict=verdict,
             timestamp_utc=provisional.timestamp_utc,
         )
 

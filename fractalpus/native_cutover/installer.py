@@ -445,6 +445,32 @@ def _slot_dedupe_key(path: Path) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
+def _windowless_companion_names(target: str, platform_name: str) -> tuple[str, str] | None:
+    """Return ``(asset_name, installed_name)`` for the Windows GUI companion binary, or None."""
+    if target == UNIFIED_BINARY_TARGET and platform_name.startswith("windows-"):
+        return (f"fractalpus-nativew-{platform_name}.exe", "fractalpus-nativew.exe")
+    return None
+
+
+def _append_dual_sha256sums_entries(
+    sums_path: Path,
+    *,
+    installed_name: str,
+    asset_name: str,
+    sha256: str,
+) -> None:
+    """Idempotently upsert both installed and asset SHA256SUMS entries, preserving existing lines."""
+    entries: dict[str, str] = {}
+    if sums_path.is_file():
+        entries.update(parse_sha256sums(sums_path))
+    digest = sha256.lower()
+    entries[installed_name] = digest
+    entries[asset_name] = digest
+    lines = [f"{entries[name]}  {name}" for name in sorted(entries)]
+    sums_path.parent.mkdir(parents=True, exist_ok=True)
+    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def discover_native_binary_slots(
     *,
     primary_dir: Path | str | None = None,
@@ -530,6 +556,20 @@ def mirror_installed_native_binary(
     actual_sha = sha256 or sha256_file(src_path)
     asset_name = asset_name_for(target, platform_name)
     installed_name = installed_binary_name(target, platform_name)
+    companion_names = _windowless_companion_names(target, platform_name)
+    companion_src: Path | None = None
+    companion_sha: str | None = None
+    if companion_names is not None:
+        _, companion_installed_name = companion_names
+        candidate_companion = src_path.parent / companion_installed_name
+        if candidate_companion.is_file():
+            try:
+                is_same_as_src = candidate_companion.resolve() == src_path.resolve()
+            except OSError:
+                is_same_as_src = False
+            if not is_same_as_src:
+                companion_src = candidate_companion
+                companion_sha = sha256_file(companion_src)
 
     if slots is not None:
         resolved_slots: list[Path] = []
@@ -598,6 +638,35 @@ def mirror_installed_native_binary(
                 sha256=actual_sha,
                 include_prefixed_file=True,
             )
+            companion_mirrored = False
+            if companion_src is not None and companion_names is not None and companion_sha is not None:
+                companion_asset_name, companion_installed_name = companion_names
+                companion_dest = slot / companion_installed_name
+                try:
+                    companion_is_self = companion_src.resolve() == companion_dest.resolve()
+                except OSError:
+                    companion_is_self = False
+                if companion_is_self:
+                    companion_copy_ok = True
+                else:
+                    companion_copy_res = replace_file_rename_aside(
+                        companion_src, companion_dest, make_executable=True
+                    )
+                    companion_copy_ok = bool(companion_copy_res.get("ok"))
+                if companion_copy_ok:
+                    _append_dual_sha256sums_entries(
+                        slot / SHA256SUMS_FILENAME,
+                        installed_name=companion_installed_name,
+                        asset_name=companion_asset_name,
+                        sha256=companion_sha,
+                    )
+                    _append_dual_sha256sums_entries(
+                        slot / MAIN_RELEASE_SHA256SUMS_FILENAME,
+                        installed_name=companion_installed_name,
+                        asset_name=companion_asset_name,
+                        sha256=companion_sha,
+                    )
+                    companion_mirrored = True
             slot_results.append(
                 {
                     "slot": str(slot),
@@ -605,6 +674,7 @@ def mirror_installed_native_binary(
                     "method": copy_res.get("method"),
                     "path": str(dest_path),
                     "sha256sums": sums_receipt,
+                    "companion_mirrored": companion_mirrored,
                 }
             )
             mirrored_slots.append(str(slot))
@@ -843,6 +913,49 @@ class NativeBinaryInstaller:
                 return _fail(f"source_verification_failed:{target}:{vr.reason}")
             source_assets[target] = (src_path, vr.expected_sha256)
 
+        companion_names = (
+            _windowless_companion_names(UNIFIED_BINARY_TARGET, resolved_platform)
+            if UNIFIED_BINARY_TARGET in selected_targets
+            else None
+        )
+        companion_source: tuple[Path, str, str, str] | None = None
+        if companion_names is not None:
+            companion_asset_name, companion_installed_name = companion_names
+            companion_src_path: Path | None = None
+            if (dist_path / companion_asset_name).is_file():
+                companion_src_path = dist_path / companion_asset_name
+            elif (dist_path / companion_installed_name).is_file():
+                companion_src_path = dist_path / companion_installed_name
+            if companion_src_path is not None:
+                actual_companion_sha = sha256_file(companion_src_path)
+                expected_companion_sha: str | None = None
+                if (
+                    companion_asset_name in combined_sum_keys
+                    or companion_installed_name in combined_sum_keys
+                ):
+                    for candidate_sums in (sums_path, fallback_sums_path):
+                        if candidate_sums is None:
+                            continue
+                        parsed_sums = parse_sha256sums(candidate_sums)
+                        for key in (companion_asset_name, companion_installed_name):
+                            if key in parsed_sums:
+                                expected_companion_sha = parsed_sums[key]
+                                break
+                        if expected_companion_sha is not None:
+                            break
+                    if expected_companion_sha is None or not hmac.compare_digest(
+                        actual_companion_sha.lower(), expected_companion_sha.lower()
+                    ):
+                        return _fail("source_verification_failed:nativew:sha256_mismatch")
+                else:
+                    expected_companion_sha = actual_companion_sha
+                companion_source = (
+                    companion_src_path,
+                    expected_companion_sha,
+                    companion_asset_name,
+                    companion_installed_name,
+                )
+
         token = secrets.token_hex(8)
         staging_dir = self.install_root / f".staging-{clean_version}-{token}"
         backup_dir: Path | None = None
@@ -865,6 +978,26 @@ class NativeBinaryInstaller:
                 staged_paths[target] = staged_path
                 verified_hashes[target] = actual_sha
                 installed_binaries[target] = str(target_dir / dest_name)
+
+            staged_companion_path: Path | None = None
+            if companion_source is not None:
+                (
+                    companion_src_path,
+                    expected_companion_sha,
+                    companion_asset_name,
+                    companion_installed_name,
+                ) = companion_source
+                staged_companion_path = staging_dir / companion_installed_name
+                shutil.copy2(companion_src_path, staged_companion_path)
+                if os.name != "nt":
+                    os.chmod(staged_companion_path, 0o755)
+                actual_companion_sha = sha256_file(staged_companion_path)
+                if not hmac.compare_digest(
+                    actual_companion_sha.lower(), expected_companion_sha.lower()
+                ):
+                    return _fail("staged_hash_mismatch:nativew")
+                verified_hashes["nativew"] = actual_companion_sha
+                installed_binaries["nativew"] = str(target_dir / companion_installed_name)
 
             if check_abi:
                 abi_targets: dict[str, dict[str, Any]] = {}
@@ -927,6 +1060,21 @@ class NativeBinaryInstaller:
                 if not vr.verified:
                     return _fail(f"staging_manifest_verification_failed:{name}:{vr.reason}")
 
+            if companion_source is not None and "nativew" in verified_hashes:
+                _, _, companion_asset_name, companion_installed_name = companion_source
+                _append_dual_sha256sums_entries(
+                    staged_sums_path,
+                    installed_name=companion_installed_name,
+                    asset_name=companion_asset_name,
+                    sha256=verified_hashes["nativew"],
+                )
+                _append_dual_sha256sums_entries(
+                    staged_main_sums_path,
+                    installed_name=companion_installed_name,
+                    asset_name=companion_asset_name,
+                    sha256=verified_hashes["nativew"],
+                )
+
             promoted_in_place = False
             if target_dir.exists():
                 backup_dir = self.install_root / f".backup-{clean_version}-{token}"
@@ -946,6 +1094,17 @@ class NativeBinaryInstaller:
                         )
                         if not res.get("ok"):
                             return _fail(f"in_place_promote_failed:{target}:{res.get('error')}")
+                    if staged_companion_path is not None and companion_source is not None:
+                        _, _, _, companion_installed_name = companion_source
+                        comp_res = replace_file_rename_aside(
+                            staged_companion_path,
+                            target_dir / companion_installed_name,
+                            make_executable=True,
+                        )
+                        if not comp_res.get("ok"):
+                            return _fail(
+                                f"in_place_promote_failed:nativew:{comp_res.get('error')}"
+                            )
                     for meta_path in (staged_sums_path, staged_main_sums_path, staged_manifest_path):
                         meta_res = replace_file_rename_aside(
                             meta_path,
@@ -1247,6 +1406,22 @@ class NativeBinaryInstaller:
             except Exception as exc:
                 return _fail(f"download_asset_failed:{UNIFIED_BINARY_TARGET}:{exc}")
             (tmp_path / asset_name).write_bytes(asset_data)
+
+            companion_names = _windowless_companion_names(UNIFIED_BINARY_TARGET, resolved_platform)
+            if companion_names is not None:
+                companion_asset_name, _ = companion_names
+                companion_url = validate_github_release_url(f"{base_url}/{companion_asset_name}")
+                try:
+                    companion_data: bytes | None = _fetch_url_bytes(
+                        companion_url, active_opener, timeout
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if _is_not_found(exc):
+                        companion_data = None
+                    else:
+                        companion_data = None
+                if companion_data is not None:
+                    (tmp_path / companion_asset_name).write_bytes(companion_data)
 
             return self.install_from_dist(
                 tmp_path,

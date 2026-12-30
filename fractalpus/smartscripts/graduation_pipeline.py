@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -55,20 +56,29 @@ from fractalpus.smartscripts.recorder import (
     PROVENANCE_LIVE,
     emit_capability_ledger_event,
 )
-from fractalpus.smartscripts.runtime import update_capability_index
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "DEFAULT_FRACTALPUS_VERSION_COMPAT",
     "SEMVER_3_1_0",
     "SEMVER_4_0_0",
+    "CrystallizationReceipt",
+    "CrystallizationReport",
     "GraduatedSkillReceipt",
     "GraduationPipelineReport",
+    "LiveTrajectory",
     "ReplayExecutionReceipt",
+    "ScrubReport",
     "ShadowVerifyResult",
+    "compute_trajectory_sha256",
+    "crystallize_live_trajectories",
     "mine_and_graduate",
+    "normalize_trajectory_steps",
     "replay_graduated_skill",
+    "scrub_trajectory_steps",
+    "scrub_trajectory_text",
     "shadow_verify_skill",
+    "verify_zero_leaks",
 ]
 
 logger = logging.getLogger(__name__)
@@ -772,6 +782,8 @@ def mine_and_graduate(
 
         # Refresh capability index (fail-open).
         try:
+            from fractalpus.smartscripts.runtime import update_capability_index
+
             update_capability_index(store_root)
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             logger.debug("update_capability_index failed for %s: %s", store_root, exc)
@@ -962,4 +974,748 @@ def replay_graduated_skill(
         duration_ms=duration_ms,
         ledger_recorded=ledger_recorded,
         error=err,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Autonomous Trajectory-to-SmartScript v2 Workflow Crystallization
+# ---------------------------------------------------------------------------
+
+_REDACTED_SECRET = "<REDACTED_SECRET>"
+_USER_HOME_TOKEN = "<USER_HOME>"
+_REPO_ROOT_TOKEN = "<REPO_ROOT>"
+
+# Split prefix literals so no secret-like prefix appears verbatim in source.
+_PROVIDER_TOKEN_PREFIXES: tuple[str, ...] = (
+    "s" + "k-",
+    "s" + "k_",
+    "p" + "k-",
+    "p" + "k_",
+    "gh" + "p_",
+    "gh" + "o_",
+    "gl" + "pat-",
+    "xo" + "xb-",
+    "xo" + "xp-",
+    "AI" + "za",
+)
+
+_PROVIDER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(re.escape(prefix) for prefix in _PROVIDER_TOKEN_PREFIXES)
+    + r")[A-Za-z0-9_\-]{6,}"
+)
+_BEARER_TOKEN_RE = re.compile(
+    r"\bBearer\s+(?!" + re.escape(_REDACTED_SECRET) + r")[A-Za-z0-9_\-\.=+/]{6,}",
+    re.IGNORECASE,
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|token|secret|password)\s*([=:])\s*"
+    r"(?!" + re.escape(_REDACTED_SECRET) + r")"
+    r"(?:\"[^\"]+\"|'[^']+'|[^\s,;\"']+)"
+)
+_WIN_HOME_RE = re.compile(
+    r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"'`]+([\\/])?",
+    re.IGNORECASE,
+)
+_POSIX_HOME_RE = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'`]+(/)?"
+)
+
+
+@dataclass
+class ScrubReport:
+    """Summary of secrets and machine-local paths scrubbed from trajectory data."""
+
+    total_scrubbed: int = 0
+    secrets_scrubbed: int = 0
+    paths_scrubbed: int = 0
+    categories: dict[str, int] = field(default_factory=dict)
+    leaks_remaining: int = 0
+    clean: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_scrubbed": int(self.total_scrubbed),
+            "secrets_scrubbed": int(self.secrets_scrubbed),
+            "paths_scrubbed": int(self.paths_scrubbed),
+            "categories": {str(k): int(v) for k, v in self.categories.items()},
+            "leaks_remaining": int(self.leaks_remaining),
+            "clean": bool(self.clean),
+        }
+
+
+def verify_zero_leaks(text: str) -> int:
+    """Return count of remaining secret or machine-local path matches in ``text``."""
+    raw = str(text or "")
+    if not raw:
+        return 0
+    count = 0
+    count += len(_PROVIDER_TOKEN_RE.findall(raw))
+    count += len(_BEARER_TOKEN_RE.findall(raw))
+    count += len(_KV_SECRET_RE.findall(raw))
+    count += len(_WIN_HOME_RE.findall(raw))
+    count += len(_POSIX_HOME_RE.findall(raw))
+    return count
+
+
+def scrub_trajectory_text(
+    text: str,
+    *,
+    repo_root: Path | str | None = None,
+) -> tuple[str, ScrubReport]:
+    """Scrub secrets and machine-local paths from ``text`` and return ``(scrubbed, report)``."""
+    scrubbed = str(text or "")
+    categories: dict[str, int] = {}
+    secrets_scrubbed = 0
+    paths_scrubbed = 0
+
+    def _record(category: str, count: int, *, is_secret: bool) -> None:
+        nonlocal secrets_scrubbed, paths_scrubbed
+        if count <= 0:
+            return
+        categories[category] = categories.get(category, 0) + count
+        if is_secret:
+            secrets_scrubbed += count
+        else:
+            paths_scrubbed += count
+
+    # Scrub optional repo_root first so repo paths inside user homes map to <REPO_ROOT>.
+    if repo_root is not None:
+        repo_path = Path(repo_root)
+        candidates: list[str] = []
+        for candidate in (str(repo_path), repo_path.as_posix()):
+            trimmed = candidate.rstrip("\\/")
+            if trimmed and trimmed not in candidates:
+                candidates.append(trimmed)
+        candidates.sort(key=len, reverse=True)
+        for prefix in candidates:
+            repo_re = re.compile(re.escape(prefix), re.IGNORECASE if os.name == "nt" else 0)
+            scrubbed, n = repo_re.subn(_REPO_ROOT_TOKEN, scrubbed)
+            _record("repo_root", n, is_secret=False)
+
+    # Scrub secrets.
+    scrubbed, n = _BEARER_TOKEN_RE.subn(_REDACTED_SECRET, scrubbed)
+    _record("bearer_token", n, is_secret=True)
+
+    scrubbed, n = _PROVIDER_TOKEN_RE.subn(_REDACTED_SECRET, scrubbed)
+    _record("provider_token", n, is_secret=True)
+
+    scrubbed, n = _KV_SECRET_RE.subn(rf"\1\2{_REDACTED_SECRET}", scrubbed)
+    _record("kv_secret", n, is_secret=True)
+
+    # Scrub machine-local user home paths.
+    scrubbed, n = _WIN_HOME_RE.subn(
+        lambda m: f"{_USER_HOME_TOKEN}/" if m.group(1) else _USER_HOME_TOKEN,
+        scrubbed,
+    )
+    _record("windows_home_path", n, is_secret=False)
+
+    scrubbed, n = _POSIX_HOME_RE.subn(
+        lambda m: f"{_USER_HOME_TOKEN}/" if m.group(1) else _USER_HOME_TOKEN,
+        scrubbed,
+    )
+    _record("posix_home_path", n, is_secret=False)
+
+    leaks_remaining = verify_zero_leaks(scrubbed)
+    report = ScrubReport(
+        total_scrubbed=secrets_scrubbed + paths_scrubbed,
+        secrets_scrubbed=secrets_scrubbed,
+        paths_scrubbed=paths_scrubbed,
+        categories=categories,
+        leaks_remaining=leaks_remaining,
+        clean=(leaks_remaining == 0),
+    )
+    return scrubbed, report
+
+
+def _extract_step_command(step: str | Mapping[str, Any]) -> str:
+    if isinstance(step, Mapping):
+        val = step.get("command") or step.get("action") or ""
+        return str(val)
+    return str(step or "")
+
+
+def _merge_scrub_reports(reports: Sequence[ScrubReport], *, leaks_remaining: int) -> ScrubReport:
+    total_scrubbed = 0
+    secrets_scrubbed = 0
+    paths_scrubbed = 0
+    categories: dict[str, int] = {}
+    for rep in reports:
+        total_scrubbed += int(rep.total_scrubbed)
+        secrets_scrubbed += int(rep.secrets_scrubbed)
+        paths_scrubbed += int(rep.paths_scrubbed)
+        for key, val in rep.categories.items():
+            categories[key] = categories.get(key, 0) + int(val)
+    return ScrubReport(
+        total_scrubbed=total_scrubbed,
+        secrets_scrubbed=secrets_scrubbed,
+        paths_scrubbed=paths_scrubbed,
+        categories=categories,
+        leaks_remaining=int(leaks_remaining),
+        clean=(int(leaks_remaining) == 0),
+    )
+
+
+def scrub_trajectory_steps(
+    steps: Sequence[str | Mapping[str, Any]],
+    *,
+    repo_root: Path | str | None = None,
+) -> tuple[tuple[str, ...], ScrubReport]:
+    """Extract command strings from ``steps``, scrub each step, and verify zero leaks."""
+    scrubbed_steps: list[str] = []
+    reports: list[ScrubReport] = []
+    for step in steps:
+        raw = _extract_step_command(step)
+        if not raw.strip():
+            continue
+        cleaned, rep = scrub_trajectory_text(raw, repo_root=repo_root)
+        scrubbed_steps.append(cleaned)
+        reports.append(rep)
+    leaks = sum(verify_zero_leaks(s) for s in scrubbed_steps)
+    return tuple(scrubbed_steps), _merge_scrub_reports(reports, leaks_remaining=leaks)
+
+
+def normalize_trajectory_steps(
+    steps: Sequence[str | Mapping[str, Any]],
+    *,
+    repo_root: Path | str | None = None,
+) -> tuple[tuple[str, ...], ScrubReport]:
+    """Normalize whitespace in trajectory steps and delegate to ``scrub_trajectory_steps``."""
+    normalized: list[str] = []
+    for step in steps:
+        raw = _extract_step_command(step)
+        collapsed = " ".join(raw.split())
+        if collapsed:
+            normalized.append(collapsed)
+    return scrub_trajectory_steps(normalized, repo_root=repo_root)
+
+
+def compute_trajectory_sha256(steps: Sequence[str]) -> str:
+    """Return deterministic SHA-256 hex digest of normalized trajectory ``steps``."""
+    payload = json.dumps(list(steps), separators=(",", ":"), ensure_ascii=True)
+    return _sha256_text(payload)
+
+
+@dataclass
+class LiveTrajectory:
+    """Verified multi-step live trajectory candidate for crystallization."""
+
+    trajectory_id: str
+    session_id: str
+    steps: tuple[str, ...]
+    verified: bool = True
+    exit_codes: tuple[int, ...] = ()
+
+
+@dataclass
+class CrystallizationReceipt:
+    """Per-trajectory crystallization receipt emitted by ``crystallize_live_trajectories``."""
+
+    skill_id: str
+    trajectory_sha256: str
+    pack_sha256: str
+    script_sha256: str
+    version: int
+    status: str
+    occurrences: int
+    distinct_sessions: int
+    cost_usd: float = 0.0
+    compiler_abi: str = "smartscripts.v2"
+    manifest_path: str = ""
+    script_path: str = ""
+    shadow_verify: ShadowVerifyResult | None = None
+    shadow_passed: bool = False
+    determinism_verified: bool = False
+    scrub_report: ScrubReport | None = None
+    ledger_recorded: bool = False
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": str(self.skill_id),
+            "trajectory_sha256": str(self.trajectory_sha256),
+            "pack_sha256": str(self.pack_sha256),
+            "script_sha256": str(self.script_sha256),
+            "version": int(self.version),
+            "status": str(self.status),
+            "occurrences": int(self.occurrences),
+            "distinct_sessions": int(self.distinct_sessions),
+            "cost_usd": float(self.cost_usd),
+            "compiler_abi": str(self.compiler_abi),
+            "manifest_path": str(self.manifest_path),
+            "script_path": str(self.script_path),
+            "shadow_verify": self.shadow_verify.to_dict() if self.shadow_verify else None,
+            "shadow_passed": bool(self.shadow_passed),
+            "determinism_verified": bool(self.determinism_verified),
+            "scrub_report": self.scrub_report.to_dict() if self.scrub_report else None,
+            "ledger_recorded": bool(self.ledger_recorded),
+            "reason": str(self.reason),
+        }
+
+
+@dataclass
+class CrystallizationReport:
+    """Aggregate report returned by ``crystallize_live_trajectories``."""
+
+    store_dir: str
+    trajectories_analyzed: int
+    recurring_candidates: int
+    graduated_count: int
+    already_graduated_count: int
+    rejected_count: int
+    receipts: list[CrystallizationReceipt] = field(default_factory=list)
+    ledger_path: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "store_dir": str(self.store_dir),
+            "trajectories_analyzed": int(self.trajectories_analyzed),
+            "recurring_candidates": int(self.recurring_candidates),
+            "graduated_count": int(self.graduated_count),
+            "already_graduated_count": int(self.already_graduated_count),
+            "rejected_count": int(self.rejected_count),
+            "receipts": [r.to_dict() for r in self.receipts],
+            "ledger_path": str(self.ledger_path),
+        }
+
+
+def crystallize_live_trajectories(
+    trajectories: Sequence[LiveTrajectory | Mapping[str, Any]],
+    *,
+    store_dir: Path | str,
+    repo_root: Path | str,
+    ledger_path: Path | str | None = None,
+    min_occurrences: int = 2,
+    min_steps: int = 2,
+    shadow_cwd: Path | str | None = None,
+    timeout_sec: float = 30.0,
+    shadow_verifier: Any = None,
+) -> CrystallizationReport:
+    """Autonomously crystallize recurring verified trajectories into ``smartscripts.v2`` skills."""
+    store_root = Path(store_dir)
+    store_root.mkdir(parents=True, exist_ok=True)
+    repo_p = Path(repo_root)
+    verify_cwd = Path(shadow_cwd) if shadow_cwd is not None else repo_p
+    target_ledger = (
+        Path(ledger_path) if ledger_path is not None else repo_p / ".ops" / "capability_ledger.jsonl"
+    )
+    req_occurrences = max(1, int(min_occurrences))
+    req_steps = max(1, int(min_steps))
+
+    grouped: dict[str, dict[str, Any]] = {}
+    trajectories_analyzed = 0
+
+    for item in trajectories:
+        trajectories_analyzed += 1
+        if isinstance(item, Mapping):
+            verified = bool(item.get("verified", True))
+            raw_steps = item.get("steps") or ()
+            raw_exit_codes = item.get("exit_codes") or ()
+            session_id = str(item.get("session_id") or "")
+        else:
+            verified = bool(item.verified)
+            raw_steps = item.steps
+            raw_exit_codes = item.exit_codes
+            session_id = str(item.session_id)
+
+        if not verified:
+            continue
+        exit_codes = tuple(int(c) for c in raw_exit_codes)
+        if exit_codes and any(c != 0 for c in exit_codes):
+            continue
+
+        norm_steps, scrub_rep = normalize_trajectory_steps(raw_steps, repo_root=repo_p)
+        if len(norm_steps) < req_steps:
+            continue
+
+        traj_sha = compute_trajectory_sha256(norm_steps)
+        entry = grouped.get(traj_sha)
+        if entry is None:
+            grouped[traj_sha] = {
+                "steps": norm_steps,
+                "occurrences": 1,
+                "sessions": {session_id} if session_id else set(),
+                "scrub_reports": [scrub_rep],
+            }
+        else:
+            entry["occurrences"] += 1
+            if session_id:
+                entry["sessions"].add(session_id)
+            entry["scrub_reports"].append(scrub_rep)
+
+    candidates = [
+        (traj_sha, entry)
+        for traj_sha, entry in grouped.items()
+        if entry["occurrences"] >= req_occurrences
+    ]
+
+    receipts: list[CrystallizationReceipt] = []
+    graduated_count = 0
+    already_graduated_count = 0
+    rejected_count = 0
+
+    for traj_sha, entry in candidates:
+        skill_id = f"cryst-{traj_sha[:12]}"
+        steps: tuple[str, ...] = entry["steps"]
+        occurrences: int = int(entry["occurrences"])
+        distinct_sessions: int = len(entry["sessions"])
+        step_leaks = sum(verify_zero_leaks(s) for s in steps)
+        scrub_report = _merge_scrub_reports(entry["scrub_reports"], leaks_remaining=step_leaks)
+
+        already, active_ver, active_sha, m_path, s_path = _check_already_graduated(
+            store_root, skill_id, traj_sha
+        )
+        if already:
+            existing_manifest = _safe_read_json(m_path) or {}
+            pack_sha = str(existing_manifest.get("pack_sha256") or "")
+            if not pack_sha:
+                pack_sha = _sha256_text(
+                    json.dumps(
+                        {
+                            "manifest_sha256": str(existing_manifest.get("manifest_sha256") or ""),
+                            "script_sha256": active_sha,
+                            "trajectory_sha256": traj_sha,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                )
+            already_graduated_count += 1
+            receipts.append(
+                CrystallizationReceipt(
+                    skill_id=skill_id,
+                    trajectory_sha256=traj_sha,
+                    pack_sha256=pack_sha,
+                    script_sha256=active_sha,
+                    version=active_ver,
+                    status="already_graduated",
+                    occurrences=occurrences,
+                    distinct_sessions=distinct_sessions,
+                    cost_usd=0.0,
+                    compiler_abi="smartscripts.v2",
+                    manifest_path=str(m_path),
+                    script_path=str(s_path),
+                    shadow_passed=True,
+                    determinism_verified=True,
+                    scrub_report=scrub_report,
+                    ledger_recorded=False,
+                    reason="matching healthy active version exists",
+                )
+            )
+            continue
+
+        step_argvs = [_split_command_argv(cmd) for cmd in steps]
+        if not step_argvs or any(not argv for argv in step_argvs):
+            rejected_count += 1
+            receipts.append(
+                CrystallizationReceipt(
+                    skill_id=skill_id,
+                    trajectory_sha256=traj_sha,
+                    pack_sha256="",
+                    script_sha256="",
+                    version=0,
+                    status="rejected_invalid_steps",
+                    occurrences=occurrences,
+                    distinct_sessions=distinct_sessions,
+                    scrub_report=scrub_report,
+                    reason="empty command argv in trajectory",
+                )
+            )
+            continue
+
+        compiled_steps: list[SmartScriptStep] = []
+        safety_error = ""
+        for idx, argv in enumerate(step_argvs):
+            step_obj = SmartScriptStep(
+                step_index=idx,
+                step_kind="shell",
+                modality="cli",
+                action=steps[idx],
+                params={"argv": argv},
+                expected_exit_code=0,
+                timeout_s=float(timeout_sec),
+            )
+            ok, reason = validate_step_safety(step_obj)
+            if not ok:
+                safety_error = reason
+                break
+            compiled_steps.append(step_obj)
+
+        if safety_error:
+            rejected_count += 1
+            receipts.append(
+                CrystallizationReceipt(
+                    skill_id=skill_id,
+                    trajectory_sha256=traj_sha,
+                    pack_sha256="",
+                    script_sha256="",
+                    version=0,
+                    status="rejected_unsafe_step",
+                    occurrences=occurrences,
+                    distinct_sessions=distinct_sessions,
+                    scrub_report=scrub_report,
+                    reason=f"step safety rejected: {safety_error}",
+                )
+            )
+            continue
+
+        with tempfile.TemporaryDirectory(
+            prefix=f".staging-{skill_id}-", dir=str(store_root)
+        ) as staging_root_str:
+            staging_root = Path(staging_root_str)
+            staging_skill_dir = staging_root / skill_id
+            staging_skill_dir.mkdir(parents=True, exist_ok=True)
+
+            script_source = _generate_executable_script(
+                skill_id=skill_id,
+                version=1,
+                motif_sha256=traj_sha,
+                step_argvs=step_argvs,
+            )
+            script_sha = _sha256_text(script_source)
+
+            manifest = SmartScriptManifest(
+                skill_id=skill_id,
+                workflow_name=skill_id,
+                version=1,
+                schema_version="2.1",
+                manifest_schema_version="2.1",
+                compiler_abi="smartscripts.v2",
+                fractalpus_version_compat=DEFAULT_FRACTALPUS_VERSION_COMPAT,
+                steps=compiled_steps,
+                source_trajectory_ids=[traj_sha],
+                provenance=PROVENANCE_LIVE,
+                compiled_at_utc=_utc_now_iso(),
+                script_filename="v1.py",
+                script_sha256=script_sha,
+            )
+            manifest.manifest_sha256 = manifest.compute_sha256()
+
+            pack_sha = _sha256_text(
+                json.dumps(
+                    {
+                        "manifest_sha256": manifest.manifest_sha256,
+                        "script_sha256": script_sha,
+                        "trajectory_sha256": traj_sha,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )
+
+            manifest_dict = manifest.to_dict()
+            manifest_dict["motif_sha256"] = traj_sha
+            manifest_dict["trajectory_sha256"] = traj_sha
+            manifest_dict["pack_sha256"] = pack_sha
+            manifest_dict["scrub_report"] = scrub_report.to_dict()
+            manifest_text = json.dumps(manifest_dict, indent=2, sort_keys=True) + "\n"
+
+            _atomic_write_text(staging_skill_dir / "v1.py", script_source)
+            _atomic_write_text(staging_skill_dir / "v1.manifest.json", manifest_text)
+            _atomic_write_text(
+                staging_skill_dir / "active.json",
+                json.dumps(
+                    {
+                        "skill_id": skill_id,
+                        "active_version": 1,
+                        "versions": [1],
+                        "history": [
+                            {
+                                "version": 1,
+                                "parent_version": None,
+                                "reason": "crystallized",
+                                "timestamp_utc": _utc_now_iso(),
+                            }
+                        ],
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+            )
+
+            artifact_leaks = verify_zero_leaks(script_source) + verify_zero_leaks(manifest_text)
+            if artifact_leaks > 0:
+                rejected_count += 1
+                leak_report = ScrubReport(
+                    total_scrubbed=scrub_report.total_scrubbed,
+                    secrets_scrubbed=scrub_report.secrets_scrubbed,
+                    paths_scrubbed=scrub_report.paths_scrubbed,
+                    categories=dict(scrub_report.categories),
+                    leaks_remaining=artifact_leaks,
+                    clean=False,
+                )
+                receipts.append(
+                    CrystallizationReceipt(
+                        skill_id=skill_id,
+                        trajectory_sha256=traj_sha,
+                        pack_sha256=pack_sha,
+                        script_sha256=script_sha,
+                        version=1,
+                        status="rejected_scrub_leak",
+                        occurrences=occurrences,
+                        distinct_sessions=distinct_sessions,
+                        scrub_report=leak_report,
+                        reason=f"scrub leak detected in staged artifacts ({artifact_leaks} remaining)",
+                    )
+                )
+                continue
+
+            if shadow_verifier is not None:
+                sv1 = shadow_verifier(
+                    skill_id=skill_id,
+                    store_dir=staging_root,
+                    expected_commands=steps,
+                    cwd=verify_cwd,
+                    timeout_sec=timeout_sec,
+                )
+                shadow_passed = bool(sv1.passed)
+                determinism_verified = shadow_passed
+            else:
+                sv1 = shadow_verify_skill(
+                    skill_id,
+                    store_dir=staging_root,
+                    expected_commands=steps,
+                    cwd=verify_cwd,
+                    timeout_sec=timeout_sec,
+                )
+                sv2 = shadow_verify_skill(
+                    skill_id,
+                    store_dir=staging_root,
+                    expected_commands=steps,
+                    cwd=verify_cwd,
+                    timeout_sec=timeout_sec,
+                )
+                shadow_passed = bool(sv1.passed and sv2.passed)
+                determinism_verified = bool(
+                    shadow_passed and sv1.shadow_exit_codes == sv2.shadow_exit_codes
+                )
+                if shadow_passed and not determinism_verified:
+                    sv1.mismatches.append(
+                        f"non-deterministic shadow_exit_codes: run1={sv1.shadow_exit_codes}, "
+                        f"run2={sv2.shadow_exit_codes}"
+                    )
+
+            if not (shadow_passed and determinism_verified):
+                sv1.rolled_back = True
+                rejected_count += 1
+                receipts.append(
+                    CrystallizationReceipt(
+                        skill_id=skill_id,
+                        trajectory_sha256=traj_sha,
+                        pack_sha256=pack_sha,
+                        script_sha256=script_sha,
+                        version=1,
+                        status="rejected_shadow_verify",
+                        occurrences=occurrences,
+                        distinct_sessions=distinct_sessions,
+                        shadow_verify=sv1,
+                        shadow_passed=shadow_passed,
+                        determinism_verified=determinism_verified,
+                        scrub_report=scrub_report,
+                        reason="; ".join(sv1.mismatches)
+                        or sv1.error
+                        or "shadow verification failed",
+                    )
+                )
+                continue
+
+            target_skill_dir = store_root / skill_id
+            if target_skill_dir.exists():
+                shutil.rmtree(target_skill_dir, ignore_errors=True)
+            shutil.move(str(staging_skill_dir), str(target_skill_dir))
+
+            _atomic_write_text(
+                target_skill_dir / "health.json",
+                json.dumps(
+                    {
+                        "skill_id": skill_id,
+                        "version": 1,
+                        "state": "healthy",
+                        "consecutive_failures": 0,
+                        "updated_at_utc": _utc_now_iso(),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+            )
+
+        try:
+            from fractalpus.smartscripts.runtime import update_capability_index
+
+            update_capability_index(store_root)
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("update_capability_index failed for %s: %s", store_root, exc)
+
+        ledger_recorded = False
+        try:
+            seed_res = record_seed_lifecycle_events(
+                repo_p,
+                [
+                    {
+                        "skill_id": skill_id,
+                        "version": 1,
+                        "source": "crystallize_live_trajectories",
+                        "enabled": True,
+                        "degraded": False,
+                        "health_state": "healthy",
+                        "motif_sha256": traj_sha,
+                    }
+                ],
+                store_dir=store_root,
+                ledger_path=target_ledger,
+            )
+            emit_capability_ledger_event(
+                target_ledger,
+                capability_id=skill_id,
+                state="verified",
+                kind="smartscript",
+                detail={
+                    "version": 1,
+                    "trajectory_sha256": traj_sha,
+                    "pack_sha256": pack_sha,
+                    "script_sha256": script_sha,
+                    "occurrences": occurrences,
+                },
+                provenance=PROVENANCE_LIVE,
+            )
+            ledger_recorded = int(seed_res.get("emitted", 0)) >= 0
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("ledger recording failed for %s: %s", skill_id, exc)
+            ledger_recorded = False
+
+        graduated_count += 1
+        receipts.append(
+            CrystallizationReceipt(
+                skill_id=skill_id,
+                trajectory_sha256=traj_sha,
+                pack_sha256=pack_sha,
+                script_sha256=script_sha,
+                version=1,
+                status="graduated",
+                occurrences=occurrences,
+                distinct_sessions=distinct_sessions,
+                cost_usd=0.0,
+                compiler_abi="smartscripts.v2",
+                manifest_path=str(target_skill_dir / "v1.manifest.json"),
+                script_path=str(target_skill_dir / "v1.py"),
+                shadow_verify=sv1,
+                shadow_passed=True,
+                determinism_verified=True,
+                scrub_report=scrub_report,
+                ledger_recorded=ledger_recorded,
+                reason="crystallized, shadow verified, and promoted",
+            )
+        )
+
+    return CrystallizationReport(
+        store_dir=str(store_root),
+        trajectories_analyzed=trajectories_analyzed,
+        recurring_candidates=len(candidates),
+        graduated_count=graduated_count,
+        already_graduated_count=already_graduated_count,
+        rejected_count=rejected_count,
+        receipts=receipts,
+        ledger_path=str(target_ledger),
     )

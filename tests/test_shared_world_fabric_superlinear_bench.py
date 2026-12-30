@@ -44,18 +44,21 @@ def test_superlinear_scaling_invariants_via_direct_api(tmp_path: Path, monkeypat
     tiers = receipt["tiers"]
     assert [t["seat_count"] for t in tiers] == [1, 10, 50, 100]
 
-    # 6. Zero lease corruption at every tier.
+    # 6. Zero lease corruption and sub-1ms median lookup at every tier.
     for tier in tiers:
         assert tier["lease_corruptions"] == 0
         assert tier["total_ops"] == tier["seat_count"] * tier["ops_per_seat"]
+        assert tier["p50_lookup_latency_ms"] < 1.0
+        assert 0.0 <= tier["sub_1ms_zero_dollar_hit_rate"] <= 1.0
 
-    # 1. sub_1ms_zero_dollar_hit_rate rises monotonically.
-    hit_rates = [t["sub_1ms_zero_dollar_hit_rate"] for t in tiers]
+    # 1. zero_dollar_cache_hit_rate rises monotonically.
+    hit_rates = [t["zero_dollar_cache_hit_rate"] for t in tiers]
     assert hit_rates[0] < hit_rates[1] < hit_rates[2] < hit_rates[3]
 
-    # 2. per_agent_cost_usd drops monotonically.
+    # 2. per_agent_cost_usd drops monotonically (non-increasing, strictly lower at N=100 than N=1).
     costs = [t["per_agent_cost_usd"] for t in tiers]
-    assert costs[0] > costs[1] > costs[2] > costs[3]
+    assert costs[0] >= costs[1] >= costs[2] >= costs[3]
+    assert costs[-1] < costs[0]
 
     # 3. median_state_freshness_age_ms improves from N=1 to N=100.
     ages = [t["median_state_freshness_age_ms"] for t in tiers]

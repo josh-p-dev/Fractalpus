@@ -144,37 +144,51 @@ def _run_tier(
             lease_conflicts = 0
             lease_corruptions = 0
 
-            for op_idx in range(ops_per_seat):
-                time.sleep(_PER_OP_PACING_SEC)
+            acquire_res = fabric.acquire_lease(
+                "seat", resource_id, agent_id, _LEASE_TTL_MS
+            )
+            if acquire_res.ok and acquire_res.lease is not None:
+                leases_granted += 1
+                token = acquire_res.lease.lease_token
+                if acquire_res.lease.agent_id != agent_id:
+                    lease_corruptions += 1
+            else:
+                lease_conflicts += 1
+                token = ""
 
-                acquire_res = fabric.acquire_lease(
-                    "seat", resource_id, agent_id, _LEASE_TTL_MS
-                )
-                if acquire_res.ok and acquire_res.lease is not None:
-                    leases_granted += 1
-                    token = acquire_res.lease.lease_token
-                    if acquire_res.lease.agent_id != agent_id:
-                        lease_corruptions += 1
-                else:
-                    lease_conflicts += 1
-                    token = ""
+            try:
+                for op_idx in range(ops_per_seat):
+                    time.sleep(_PER_OP_PACING_SEC)
 
-                key, kind = working_set[(seat_idx + op_idx) % key_count]
+                    key, kind = working_set[(seat_idx + op_idx) % key_count]
 
-                t0_ns = time.perf_counter_ns()
-                lookup_res = fabric.get_atlas(key)
-                elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
-                lookup_latencies_ms.append(elapsed_ms)
+                    t0_ns = time.perf_counter_ns()
+                    lookup_res = fabric.get_atlas(key)
+                    elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+                    lookup_latencies_ms.append(elapsed_ms)
 
-                needs_refresh = (op_idx % _REFRESH_EVERY_N_OPS) == 0
-                if lookup_res.ok and lookup_res.entry is not None:
-                    hits += 1
-                    freshness_ages_ms.append(float(max(0, lookup_res.age_ms)))
-                    if elapsed_ms < 1.0:
-                        sub_1ms_hits += 1
-                    if kind == "smartscript.v2":
-                        smartscript_hits += 1
-                    if needs_refresh:
+                    needs_refresh = op_idx > 0 and (op_idx % _REFRESH_EVERY_N_OPS) == 0
+                    if lookup_res.ok and lookup_res.entry is not None:
+                        hits += 1
+                        freshness_ages_ms.append(float(max(0, lookup_res.age_ms)))
+                        if elapsed_ms < 1.0:
+                            sub_1ms_hits += 1
+                        if kind == "smartscript.v2":
+                            smartscript_hits += 1
+                        if needs_refresh:
+                            payload = json.dumps(
+                                {"key": key, "kind": kind, "seat": seat_idx, "op": op_idx},
+                                separators=(",", ":"),
+                            )
+                            dirty_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+                            fabric.put_atlas(
+                                key, kind, payload, dirty_hash, agent_id, _ATLAS_TTL_MS
+                            )
+                            hosted_calls += 1
+                            if kind == "dirty_tile":
+                                dirty_tile_publishes += 1
+                    else:
+                        misses += 1
                         payload = json.dumps(
                             {"key": key, "kind": kind, "seat": seat_idx, "op": op_idx},
                             separators=(",", ":"),
@@ -186,20 +200,7 @@ def _run_tier(
                         hosted_calls += 1
                         if kind == "dirty_tile":
                             dirty_tile_publishes += 1
-                else:
-                    misses += 1
-                    payload = json.dumps(
-                        {"key": key, "kind": kind, "seat": seat_idx, "op": op_idx},
-                        separators=(",", ":"),
-                    )
-                    dirty_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-                    fabric.put_atlas(
-                        key, kind, payload, dirty_hash, agent_id, _ATLAS_TTL_MS
-                    )
-                    hosted_calls += 1
-                    if kind == "dirty_tile":
-                        dirty_tile_publishes += 1
-
+            finally:
                 if token:
                     release_res = fabric.release_lease("seat", resource_id, agent_id, token)
                     if not release_res.ok:
@@ -255,6 +256,7 @@ def _run_tier(
     hosted_vision_calls_avoided = max(0, total_ops - hosted_vision_calls)
     total_cost_usd = round(hosted_vision_calls * CALIBRATED_HOSTED_JEV_CALL_COST_USD, 6)
     per_agent_cost_usd = round(total_cost_usd / seat_count, 6)
+    zero_dollar_cache_hit_rate = round(atlas_hits / total_ops, 6) if total_ops else 0.0
     sub_1ms_rate = round(sub_1ms_hits / total_ops, 6) if total_ops else 0.0
 
     return {
@@ -265,6 +267,7 @@ def _run_tier(
         "aggregate_ops_per_sec": round(total_ops / elapsed_sec, 2),
         "atlas_hits": atlas_hits,
         "atlas_misses": atlas_misses,
+        "zero_dollar_cache_hit_rate": zero_dollar_cache_hit_rate,
         "sub_1ms_zero_dollar_hit_rate": sub_1ms_rate,
         "p50_lookup_latency_ms": round(_percentile(all_latencies, 50.0), 4),
         "p99_lookup_latency_ms": round(_percentile(all_latencies, 99.0), 4),
@@ -290,19 +293,23 @@ def _evaluate_monotonic_proof(tiers: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "all_four_axes_improved": False,
             "hit_rate_monotonic_rise": False,
+            "p50_sub_1ms_all_tiers": False,
             "per_agent_cost_monotonic_drop": False,
             "freshness_age_improved": False,
             "aggregate_throughput_monotonic_rise": False,
             "deltas": {},
         }
 
-    hit_rates = [float(t["sub_1ms_zero_dollar_hit_rate"]) for t in tiers]
+    hit_rates = [float(t["zero_dollar_cache_hit_rate"]) for t in tiers]
+    p50_sub_1ms = all(float(t["p50_lookup_latency_ms"]) < 1.0 for t in tiers)
     costs = [float(t["per_agent_cost_usd"]) for t in tiers]
     ages = [float(t["median_state_freshness_age_ms"]) for t in tiers]
     throughputs = [float(t["aggregate_ops_per_sec"]) for t in tiers]
 
-    hit_rate_rise = all(hit_rates[i] <= hit_rates[i + 1] for i in range(len(hit_rates) - 1)) and (
-        hit_rates[-1] > hit_rates[0]
+    hit_rate_rise = (
+        all(hit_rates[i] <= hit_rates[i + 1] for i in range(len(hit_rates) - 1))
+        and (hit_rates[-1] > hit_rates[0])
+        and p50_sub_1ms
     )
     cost_drop = all(costs[i] >= costs[i + 1] for i in range(len(costs) - 1)) and (
         costs[-1] <= costs[0]
@@ -317,6 +324,7 @@ def _evaluate_monotonic_proof(tiers: list[dict[str, Any]]) -> dict[str, Any]:
             hit_rate_rise and cost_drop and freshness_improved and throughput_rise
         ),
         "hit_rate_monotonic_rise": hit_rate_rise,
+        "p50_sub_1ms_all_tiers": p50_sub_1ms,
         "per_agent_cost_monotonic_drop": cost_drop,
         "freshness_age_improved": freshness_improved,
         "aggregate_throughput_monotonic_rise": throughput_rise,

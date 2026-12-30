@@ -40,6 +40,7 @@ Workspace {
     "bus_status_fast",
     "dirty_tile_s0",
     "proc_hygiene_s0",
+    "input_lease_arbiter",
   ],
   toolchain: "0.0.23",
 }

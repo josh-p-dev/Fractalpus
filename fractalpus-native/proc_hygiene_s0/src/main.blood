@@ -24,7 +24,7 @@ priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys
     .Some(text)
 }
 
-priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     if (args.is_empty()) {
         std.sys.Stdio.write_out("usage: proc_hygiene_s0 <--version|self-test|validate-pid|analyze-tree>\n")?
         return 0u8
@@ -90,7 +90,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
     }
 }
 
-pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Random, std.sys.Stdio } {
     try {
         run_cli_args_inner(args)?
     } catch {

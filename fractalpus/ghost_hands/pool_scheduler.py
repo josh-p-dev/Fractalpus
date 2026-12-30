@@ -36,6 +36,11 @@ from fractalpus.ghost_hands.errors import (
     TerminalUIError,
     is_terminal_error,
 )
+from fractalpus.ghost_hands.seat_lease_bridge import (
+    DEFAULT_TTL_MS,
+    InputLeaseArbiterClient,
+    SeatLeaseBrokerClient,
+)
 
 T = TypeVar("T")
 
@@ -326,6 +331,7 @@ class PoolScheduler:
         desktop_watchable_vd_slots: int | None = None,
         browser_tab_group_slots: int | None = None,
         clipboard_slots: int = 1,
+        input_lease_arbiter: SeatLeaseBrokerClient | None = None,
     ) -> None:
         if (
             isinstance(per_slot_ram_mb, bool)
@@ -541,6 +547,13 @@ class PoolScheduler:
         self._next_clipboard_ticket = 0
         self._clipboard_leases_issued = 0
         self._clipboard_collision_rejections = 0
+
+        if input_lease_arbiter is None:
+            self._input_lease_arbiter: SeatLeaseBrokerClient = InputLeaseArbiterClient()
+            self._owns_input_lease_arbiter = True
+        else:
+            self._input_lease_arbiter = input_lease_arbiter
+            self._owns_input_lease_arbiter = False
 
         self._local = threading.local()
         self._conns_lock = threading.Lock()
@@ -2123,6 +2136,65 @@ class PoolScheduler:
             "watchable_vd_status": watchable_vd_status,
         }
 
+    def acquire_seat_input_lease(
+        self,
+        agent_id: str,
+        seat_id: str = "",
+        *,
+        desktop_id: str = "",
+        hwnd: str = "",
+        profile_dir: str = "",
+        input_channel: str = "",
+        clipboard_slot: str = "",
+        ttl_ms: int = DEFAULT_TTL_MS,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Acquire an atomic multi-resource seat/input lease via the arbiter."""
+        return self._input_lease_arbiter.acquire_lease(
+            agent_id=agent_id,
+            seat_id=seat_id,
+            hwnd=hwnd,
+            profile_dir=profile_dir,
+            desktop_id=desktop_id,
+            input_channel=input_channel,
+            clipboard_slot=clipboard_slot,
+            ttl_ms=ttl_ms,
+            now_ms=now_ms,
+        )
+
+    def release_seat_input_lease(
+        self,
+        lease_token: str,
+        agent_id: str,
+    ) -> dict[str, Any]:
+        """Release a seat/input lease previously granted by the arbiter."""
+        return self._input_lease_arbiter.release_lease(
+            lease_token=lease_token,
+            agent_id=agent_id,
+        )
+
+    def renew_seat_input_lease(
+        self,
+        lease_token: str,
+        agent_id: str,
+        ttl_ms: int = DEFAULT_TTL_MS,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Renew an active seat/input lease via the arbiter."""
+        return self._input_lease_arbiter.renew_lease(
+            lease_token=lease_token,
+            agent_id=agent_id,
+            ttl_ms=ttl_ms,
+            now_ms=now_ms,
+        )
+
+    def input_lease_arbiter_status(
+        self,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Return live status and backend info from the input lease arbiter."""
+        return self._input_lease_arbiter.status(now_ms=now_ms)
+
     def close(self) -> None:
         """Idempotently close all SQLite connections opened by this scheduler."""
         with self._conns_lock:
@@ -2151,6 +2223,8 @@ class PoolScheduler:
             if self._budget_temp_dir is not None:
                 self._budget_temp_dir.cleanup()
                 self._budget_temp_dir = None
+        if self._owns_input_lease_arbiter:
+            self._input_lease_arbiter.close()
 
 
 __all__ = [

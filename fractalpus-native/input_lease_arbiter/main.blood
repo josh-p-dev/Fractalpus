@@ -1,0 +1,674 @@
+namespace input_lease_arbiter
+
+// Lock-free Pure-Blood S0 OS input/desktop/clipboard lease arbitrator.
+// Supports arbitrary concurrent seats with ZERO invented seat caps.
+// Uses std.SecureMap for all untrusted keys (HashDoS protection) and zero std.Unsafe.
+
+@derive(Eq, Show, std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub engine: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+    pub secure_map_enforced: bool,
+    pub zero_seat_caps: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LeaseRecord {
+    pub seat_id: str,
+    pub desktop_id: str,
+    pub hwnd: str,
+    pub input_channel: str,
+    pub clipboard_slot: str,
+    pub generation: u64,
+    pub expires_at_ms: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ResourceHolder {
+    pub resource_key: str,
+    pub seat_id: str,
+    pub generation: u64,
+    pub expires_at_ms: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcquireRequest {
+    pub seat_id: str,
+    pub desktop_id: str,
+    pub hwnd: str,
+    pub input_channel: str,
+    pub clipboard_slot: str,
+    pub ttl_ms: u64,
+    pub now_ms: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RenewRequest {
+    pub seat_id: str,
+    pub generation: u64,
+    pub ttl_ms: u64,
+    pub now_ms: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReleaseRequest {
+    pub seat_id: str,
+    pub generation: u64,
+    pub now_ms: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ArbiterResponse {
+    pub ok: bool,
+    pub engine: str,
+    pub op: str,
+    pub error: str,
+    pub conflict_resource: str,
+    pub holder_seat_id: str,
+    pub holder_generation: u64,
+    pub generation: u64,
+    pub expires_at_ms: u64,
+    pub active_seats: u64,
+    pub active_resources: u64,
+    pub next_generation: u64,
+    pub released: bool,
+    pub pong: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListResponse {
+    pub ok: bool,
+    pub engine: str,
+    pub op: str,
+    pub active_seats: u64,
+    pub active_resources: u64,
+    pub next_generation: u64,
+    pub leases: Vec<LeaseRecord>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServeCommand {
+    pub op: str,
+    pub seat_id: str,
+    pub desktop_id: str,
+    pub hwnd: str,
+    pub input_channel: str,
+    pub clipboard_slot: str,
+    pub generation: u64,
+    pub ttl_ms: u64,
+    pub now_ms: u64,
+}
+
+pub struct ArbiterState {
+    pub seats: std.SecureMap<str, LeaseRecord>,
+    pub resources: std.SecureMap<str, ResourceHolder>,
+    pub next_generation: u64,
+}
+
+pub fn new_arbiter() -> ArbiterState needs { std.sys.Random } fails { std.sys.IoError } {
+    ArbiterState {
+        seats: std.SecureMap.new<str, LeaseRecord>()?,
+        resources: std.SecureMap.new<str, ResourceHolder>()?,
+        next_generation: 1u64,
+    }
+}
+
+priv fn make_resource_keys(desktop_id: str, hwnd: str, input_channel: str, clipboard_slot: str) -> Vec<str> needs {} {
+    let keys: Vec<str> = []
+    if !desktop_id.is_empty() {
+        keys.push("desktop:$desktop_id")
+    }
+    if !hwnd.is_empty() {
+        keys.push("hwnd:$hwnd")
+    }
+    if !input_channel.is_empty() {
+        keys.push("input:$input_channel")
+    }
+    if !clipboard_slot.is_empty() {
+        keys.push("clipboard:$clipboard_slot")
+    }
+    keys
+}
+
+priv fn is_expired(expires_at_ms: u64, now_ms: u64) -> bool needs {} {
+    now_ms >= expires_at_ms
+}
+
+priv fn release_seat_resources(mut state: ArbiterState, lease: LeaseRecord) needs {} {
+    let keys = make_resource_keys(lease.desktop_id, lease.hwnd, lease.input_channel, lease.clipboard_slot)
+    for k in keys {
+        match state.resources.get_cloned(k) {
+            .Some(holder) => {
+                if holder.seat_id == lease.seat_id && holder.generation == lease.generation {
+                    let _ = state.resources.remove(k)
+                }
+            }
+            .None => (),
+        }
+    }
+}
+
+pub fn reap_expired(mut state: ArbiterState, now_ms: u64) -> u64 needs {} {
+    let expired_seats: Vec<str> = []
+    state.seats.for_each { k, v =>
+        if is_expired(v.expires_at_ms, now_ms) {
+            expired_seats.push(k.clone())
+        }
+    }
+    let reaped: u64 = 0u64
+    for seat_id in expired_seats {
+        match state.seats.remove(seat_id) {
+            .Some(lease) => {
+                release_seat_resources(mut state, lease)
+                reaped += 1u64
+            }
+            .None => (),
+        }
+    }
+    reaped
+}
+
+priv fn empty_response(ok: bool, op: str, error: str, state: view ArbiterState) -> ArbiterResponse needs {} {
+    ArbiterResponse {
+        ok,
+        engine: "blood_s0",
+        op: op.clone(),
+        error: error.clone(),
+        conflict_resource: "",
+        holder_seat_id: "",
+        holder_generation: 0u64,
+        generation: 0u64,
+        expires_at_ms: 0u64,
+        active_seats: state.seats.len(),
+        active_resources: state.resources.len(),
+        next_generation: state.next_generation,
+        released: false,
+        pong: false,
+    }
+}
+
+pub fn acquire(mut state: ArbiterState, req: AcquireRequest) -> ArbiterResponse needs {} {
+    let _ = reap_expired(mut state, req.now_ms)
+    if req.seat_id.is_empty() {
+        return empty_response(false, "acquire", "empty_seat_id", state)
+    }
+    if req.ttl_ms == 0u64 {
+        return empty_response(false, "acquire", "invalid_ttl_ms", state)
+    }
+
+    let req_keys = make_resource_keys(req.desktop_id, req.hwnd, req.input_channel, req.clipboard_slot)
+    if req_keys.is_empty() {
+        return empty_response(false, "acquire", "no_resources_requested", state)
+    }
+
+    // Phase 1: atomic all-or-nothing conflict check (no mutations yet).
+    for k in req_keys.view_of() {
+        match state.resources.get_cloned(k) {
+            .Some(holder) => {
+                if !is_expired(holder.expires_at_ms, req.now_ms) && holder.seat_id != req.seat_id {
+                    return ArbiterResponse {
+                        ok: false,
+                        engine: "blood_s0",
+                        op: "acquire",
+                        error: "resource_conflict",
+                        conflict_resource: k.clone(),
+                        holder_seat_id: holder.seat_id.clone(),
+                        holder_generation: holder.generation,
+                        generation: 0u64,
+                        expires_at_ms: 0u64,
+                        active_seats: state.seats.len(),
+                        active_resources: state.resources.len(),
+                        next_generation: state.next_generation,
+                        released: false,
+                        pong: false,
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+
+    // Phase 2: release previous lease held by the same seat_id (if any) before installing new one.
+    match state.seats.remove(req.seat_id) {
+        .Some(prev) => release_seat_resources(mut state, prev),
+        .None => (),
+    }
+
+    let gen = state.next_generation
+    state.next_generation = gen + 1u64
+    let expires_at = req.now_ms + req.ttl_ms
+
+    let lease = LeaseRecord {
+        seat_id: req.seat_id.clone(),
+        desktop_id: req.desktop_id.clone(),
+        hwnd: req.hwnd.clone(),
+        input_channel: req.input_channel.clone(),
+        clipboard_slot: req.clipboard_slot.clone(),
+        generation: gen,
+        expires_at_ms: expires_at,
+    }
+    state.seats.insert(req.seat_id.clone(), lease)
+
+    for k in req_keys {
+        let holder = ResourceHolder {
+            resource_key: k.clone(),
+            seat_id: req.seat_id.clone(),
+            generation: gen,
+            expires_at_ms: expires_at,
+        }
+        state.resources.insert(k.clone(), holder)
+    }
+
+    ArbiterResponse {
+        ok: true,
+        engine: "blood_s0",
+        op: "acquire",
+        error: "",
+        conflict_resource: "",
+        holder_seat_id: "",
+        holder_generation: 0u64,
+        generation: gen,
+        expires_at_ms: expires_at,
+        active_seats: state.seats.len(),
+        active_resources: state.resources.len(),
+        next_generation: state.next_generation,
+        released: false,
+        pong: false,
+    }
+}
+
+pub fn renew(mut state: ArbiterState, req: RenewRequest) -> ArbiterResponse needs {} {
+    let _ = reap_expired(mut state, req.now_ms)
+    if req.seat_id.is_empty() {
+        return empty_response(false, "renew", "empty_seat_id", state)
+    }
+    if req.ttl_ms == 0u64 {
+        return empty_response(false, "renew", "invalid_ttl_ms", state)
+    }
+
+    let existing = match state.seats.get_cloned(req.seat_id) {
+        .Some(l) => l,
+        .None => return empty_response(false, "renew", "lease_not_found", state),
+    }
+    if is_expired(existing.expires_at_ms, req.now_ms) {
+        let _ = state.seats.remove(req.seat_id)
+        release_seat_resources(mut state, existing)
+        return empty_response(false, "renew", "lease_expired", state)
+    }
+    if existing.generation != req.generation {
+        return ArbiterResponse {
+            ok: false,
+            engine: "blood_s0",
+            op: "renew",
+            error: "stale_generation",
+            conflict_resource: "",
+            holder_seat_id: existing.seat_id.clone(),
+            holder_generation: existing.generation,
+            generation: existing.generation,
+            expires_at_ms: existing.expires_at_ms,
+            active_seats: state.seats.len(),
+            active_resources: state.resources.len(),
+            next_generation: state.next_generation,
+            released: false,
+            pong: false,
+        }
+    }
+
+    let new_gen = state.next_generation
+    state.next_generation = new_gen + 1u64
+    let new_expires = req.now_ms + req.ttl_ms
+
+    let updated = LeaseRecord {
+        seat_id: existing.seat_id.clone(),
+        desktop_id: existing.desktop_id.clone(),
+        hwnd: existing.hwnd.clone(),
+        input_channel: existing.input_channel.clone(),
+        clipboard_slot: existing.clipboard_slot.clone(),
+        generation: new_gen,
+        expires_at_ms: new_expires,
+    }
+    state.seats.insert(req.seat_id.clone(), updated)
+
+    let keys = make_resource_keys(existing.desktop_id, existing.hwnd, existing.input_channel, existing.clipboard_slot)
+    for k in keys {
+        let holder = ResourceHolder {
+            resource_key: k.clone(),
+            seat_id: req.seat_id.clone(),
+            generation: new_gen,
+            expires_at_ms: new_expires,
+        }
+        state.resources.insert(k.clone(), holder)
+    }
+
+    ArbiterResponse {
+        ok: true,
+        engine: "blood_s0",
+        op: "renew",
+        error: "",
+        conflict_resource: "",
+        holder_seat_id: "",
+        holder_generation: 0u64,
+        generation: new_gen,
+        expires_at_ms: new_expires,
+        active_seats: state.seats.len(),
+        active_resources: state.resources.len(),
+        next_generation: state.next_generation,
+        released: false,
+        pong: false,
+    }
+}
+
+pub fn release(mut state: ArbiterState, req: ReleaseRequest) -> ArbiterResponse needs {} {
+    let _ = reap_expired(mut state, req.now_ms)
+    if req.seat_id.is_empty() {
+        return empty_response(false, "release", "empty_seat_id", state)
+    }
+
+    let existing = match state.seats.get_cloned(req.seat_id) {
+        .Some(l) => l,
+        .None => return empty_response(false, "release", "lease_not_found", state),
+    }
+
+    if req.generation > 0u64 && existing.generation != req.generation {
+        return ArbiterResponse {
+            ok: false,
+            engine: "blood_s0",
+            op: "release",
+            error: "stale_generation",
+            conflict_resource: "",
+            holder_seat_id: existing.seat_id.clone(),
+            holder_generation: existing.generation,
+            generation: existing.generation,
+            expires_at_ms: existing.expires_at_ms,
+            active_seats: state.seats.len(),
+            active_resources: state.resources.len(),
+            next_generation: state.next_generation,
+            released: false,
+            pong: false,
+        }
+    }
+
+    let _ = state.seats.remove(req.seat_id)
+    release_seat_resources(mut state, existing)
+
+    ArbiterResponse {
+        ok: true,
+        engine: "blood_s0",
+        op: "release",
+        error: "",
+        conflict_resource: "",
+        holder_seat_id: "",
+        holder_generation: 0u64,
+        generation: existing.generation,
+        expires_at_ms: 0u64,
+        active_seats: state.seats.len(),
+        active_resources: state.resources.len(),
+        next_generation: state.next_generation,
+        released: true,
+        pong: false,
+    }
+}
+
+pub fn status(mut state: ArbiterState, seat_id: str, now_ms: u64) -> ArbiterResponse needs {} {
+    let _ = reap_expired(mut state, now_ms)
+    if seat_id.is_empty() {
+        return empty_response(true, "status", "", state)
+    }
+    match state.seats.get_cloned(seat_id) {
+        .Some(lease) => ArbiterResponse {
+            ok: true,
+            engine: "blood_s0",
+            op: "status",
+            error: "",
+            conflict_resource: "",
+            holder_seat_id: lease.seat_id.clone(),
+            holder_generation: lease.generation,
+            generation: lease.generation,
+            expires_at_ms: lease.expires_at_ms,
+            active_seats: state.seats.len(),
+            active_resources: state.resources.len(),
+            next_generation: state.next_generation,
+            released: false,
+            pong: false,
+        },
+        .None => empty_response(false, "status", "lease_not_found", state),
+    }
+}
+
+pub fn list_leases(mut state: ArbiterState, now_ms: u64) -> ListResponse needs {} {
+    let _ = reap_expired(mut state, now_ms)
+    let out: Vec<LeaseRecord> = []
+    state.seats.for_each { _k, v =>
+        out.push(v.clone())
+    }
+    ListResponse {
+        ok: true,
+        engine: "blood_s0",
+        op: "list",
+        active_seats: state.seats.len(),
+        active_resources: state.resources.len(),
+        next_generation: state.next_generation,
+        leases: out,
+    }
+}
+
+pub fn ping(state: view ArbiterState) -> ArbiterResponse needs {} {
+    ArbiterResponse {
+        ok: true,
+        engine: "blood_s0",
+        op: "ping",
+        error: "",
+        conflict_resource: "",
+        holder_seat_id: "",
+        holder_generation: 0u64,
+        generation: 0u64,
+        expires_at_ms: 0u64,
+        active_seats: state.seats.len(),
+        active_resources: state.resources.len(),
+        next_generation: state.next_generation,
+        released: false,
+        pong: true,
+    }
+}
+
+pub fn health_json() -> str needs {} {
+    let r = HealthReceipt {
+        ok: true,
+        package: "input_lease_arbiter",
+        engine: "blood_s0",
+        unsafe_used: false,
+        crypto_std_used: false,
+        secure_map_enforced: true,
+        zero_seat_caps: true,
+    }
+    std.json.encode(r)
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn handle_serve_line(mut state: ArbiterState, line: str) -> bool needs { std.sys.Stdio } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let decoded = try {
+        std.json.decode<ServeCommand>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_json\"}")
+            return true
+        }
+    }
+    match decoded.op {
+        "quit" | "exit" => {
+            write_stdout_line("{\"ok\":true,\"engine\":\"blood_s0\",\"op\":\"quit\"}")
+            false
+        }
+        "ping" => {
+            let r = ping(state)
+            write_stdout_line(std.json.encode(r))
+            true
+        }
+        "health" => {
+            write_stdout_line(health_json())
+            true
+        }
+        "acquire" => {
+            let r = acquire(mut state, AcquireRequest {
+                seat_id: decoded.seat_id,
+                desktop_id: decoded.desktop_id,
+                hwnd: decoded.hwnd,
+                input_channel: decoded.input_channel,
+                clipboard_slot: decoded.clipboard_slot,
+                ttl_ms: decoded.ttl_ms,
+                now_ms: decoded.now_ms,
+            })
+            write_stdout_line(std.json.encode(r))
+            true
+        }
+        "renew" => {
+            let r = renew(mut state, RenewRequest {
+                seat_id: decoded.seat_id,
+                generation: decoded.generation,
+                ttl_ms: decoded.ttl_ms,
+                now_ms: decoded.now_ms,
+            })
+            write_stdout_line(std.json.encode(r))
+            true
+        }
+        "release" => {
+            let r = release(mut state, ReleaseRequest {
+                seat_id: decoded.seat_id,
+                generation: decoded.generation,
+                now_ms: decoded.now_ms,
+            })
+            write_stdout_line(std.json.encode(r))
+            true
+        }
+        "status" => {
+            let r = status(mut state, decoded.seat_id, decoded.now_ms)
+            write_stdout_line(std.json.encode(r))
+            true
+        }
+        "list" => {
+            let r = list_leases(mut state, decoded.now_ms)
+            write_stdout_line(std.json.encode(r))
+            true
+        }
+        _ => {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"unknown_op\"}")
+            true
+        }
+    }
+}
+
+priv fn run_serve_loop() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    let state = try {
+        new_arbiter()?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"rng_error\"}")
+            return 1u8
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let n = try {
+        std.sys.Stdio.read_in(mut buf)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if n == 0u64 {
+        return 0u8
+    }
+    let text = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_utf8\"}")
+            return 1u8
+        }
+    }
+    let lines = text.lines()
+    for line in lines {
+        if !handle_serve_line(mut state, line) {
+            return 0u8
+        }
+    }
+    0u8
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        write_stdout_line(health_json())
+        return 0u8
+    }
+    let cmd = args[0]
+    match cmd {
+        "health" | "--version" | "-V" | "version" => {
+            write_stdout_line(health_json())
+            0u8
+        }
+        "ping" => {
+            let state = try {
+                new_arbiter()?
+            } catch {
+                std.sys.IoError { .. } => {
+                    write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"rng_error\"}")
+                    return 1u8
+                }
+            }
+            let r = ping(state)
+            write_stdout_line(std.json.encode(r))
+            0u8
+        }
+        "status" => {
+            let state = try {
+                new_arbiter()?
+            } catch {
+                std.sys.IoError { .. } => {
+                    write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"rng_error\"}")
+                    return 1u8
+                }
+            }
+            let seat_id = if args.len() > 1u64 { args[1] } else { "" }
+            let r = status(mut state, seat_id, 0u64)
+            write_stdout_line(std.json.encode(r))
+            0u8
+        }
+        "list" => {
+            let state = try {
+                new_arbiter()?
+            } catch {
+                std.sys.IoError { .. } => {
+                    write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"rng_error\"}")
+                    return 1u8
+                }
+            }
+            let r = list_leases(mut state, 0u64)
+            write_stdout_line(std.json.encode(r))
+            0u8
+        }
+        "--serve" | "serve" => run_serve_loop(),
+        _ => {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"unknown_subcommand\"}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

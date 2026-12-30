@@ -22,14 +22,19 @@ from pathlib import Path
 from typing import Any, Self
 
 __all__ = [
+    "InputLeaseArbiterClient",
     "SeatLeaseBrokerClient",
+    "acquire_input_lease",
     "acquire_seat_lease",
     "benchmark_broker",
     "broker_status",
+    "discover_input_lease_arbiter_binary",
     "discover_seat_lease_broker_binary",
     "list_active_leases",
     "ping_broker",
+    "release_input_lease",
     "release_seat_lease",
+    "renew_input_lease",
     "renew_seat_lease",
 ]
 
@@ -76,6 +81,45 @@ def discover_seat_lease_broker_binary(repo_root: Path | None = None) -> Path | N
     return None
 
 
+def discover_input_lease_arbiter_binary(repo_root: Path | None = None) -> Path | None:
+    """Dynamically locate the compiled ``input_lease_arbiter`` binary.
+
+    Checks ``fractalpus-native/input_lease_arbiter/target/{release,debug}``,
+    ``fractalpus-native/target/{release,debug}``, and ``PATH`` for
+    ``input_lease_arbiter`` or ``fractalpus-native``. Never hardcodes
+    machine-local usernames or absolute paths.
+    """
+    root = repo_root if repo_root is not None else _repo_root()
+    if os.name == "nt":
+        exe_names = (
+            "input_lease_arbiter.exe",
+            "input_lease_arbiter",
+            "fractalpus-native.exe",
+            "fractalpus-native",
+        )
+    else:
+        exe_names = ("input_lease_arbiter", "fractalpus-native")
+    native_root = root / "fractalpus-native"
+    search_dirs = (
+        native_root / "input_lease_arbiter" / "target" / "release",
+        native_root / "input_lease_arbiter" / "target" / "debug",
+        native_root / "target" / "release",
+        native_root / "target" / "debug",
+    )
+    for directory in search_dirs:
+        for exe in exe_names:
+            candidate = directory / exe
+            if candidate.is_file():
+                return candidate
+    for exe in exe_names:
+        found = shutil.which(exe)
+        if found:
+            path = Path(found)
+            if path.is_file():
+                return path
+    return None
+
+
 @dataclass(slots=True)
 class _LeaseEntry:
     lease_token: str
@@ -86,6 +130,9 @@ class _LeaseEntry:
     agent_id: str
     acquired_at_ms: int
     expires_at_ms: int
+    desktop_id: str = ""
+    input_channel: str = ""
+    clipboard_slot: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,6 +141,9 @@ class _LeaseEntry:
             "seat_id": self.seat_id,
             "hwnd": self.hwnd,
             "profile_dir": self.profile_dir,
+            "desktop_id": self.desktop_id,
+            "input_channel": self.input_channel,
+            "clipboard_slot": self.clipboard_slot,
             "agent_id": self.agent_id,
             "acquired_at_ms": self.acquired_at_ms,
             "expires_at_ms": self.expires_at_ms,
@@ -108,6 +158,9 @@ class _InMemoryLeaseBroker:
         self._seat_index: dict[str, str] = {}
         self._hwnd_index: dict[str, str] = {}
         self._profile_index: dict[str, str] = {}
+        self._desktop_index: dict[str, str] = {}
+        self._input_channel_index: dict[str, str] = {}
+        self._clipboard_slot_index: dict[str, str] = {}
         self._generation: int = 0
         self._total_granted: int = 0
         self._total_conflicts: int = 0
@@ -122,6 +175,18 @@ class _InMemoryLeaseBroker:
             del self._hwnd_index[entry.hwnd]
         if entry.profile_dir and self._profile_index.get(entry.profile_dir) == entry.lease_token:
             del self._profile_index[entry.profile_dir]
+        if entry.desktop_id and self._desktop_index.get(entry.desktop_id) == entry.lease_token:
+            del self._desktop_index[entry.desktop_id]
+        if (
+            entry.input_channel
+            and self._input_channel_index.get(entry.input_channel) == entry.lease_token
+        ):
+            del self._input_channel_index[entry.input_channel]
+        if (
+            entry.clipboard_slot
+            and self._clipboard_slot_index.get(entry.clipboard_slot) == entry.lease_token
+        ):
+            del self._clipboard_slot_index[entry.clipboard_slot]
 
     def _purge_expired(self, now_ms: int) -> None:
         expired_tokens = [
@@ -156,14 +221,20 @@ class _InMemoryLeaseBroker:
             seat_id = str(payload.get("seat_id", ""))
             hwnd = str(payload.get("hwnd", ""))
             profile_dir = str(payload.get("profile_dir", ""))
+            desktop_id = str(payload.get("desktop_id", ""))
+            input_channel = str(payload.get("input_channel", ""))
+            clipboard_slot = str(payload.get("clipboard_slot", ""))
             ttl_ms = max(0, int(payload.get("ttl_ms", DEFAULT_TTL_MS)))
             now_ms = int(payload.get("now_ms", _now_ms()))
 
-            if not seat_id and not hwnd and not profile_dir:
+            if not any((seat_id, hwnd, profile_dir, desktop_id, input_channel, clipboard_slot)):
                 return {
                     "ok": False,
                     "status": "INVALID_REQUEST",
-                    "error": "at least one of seat_id, hwnd, or profile_dir must be non-empty",
+                    "error": (
+                        "at least one of seat_id, hwnd, profile_dir, desktop_id, "
+                        "input_channel, or clipboard_slot must be non-empty"
+                    ),
                 }
 
             self._purge_expired(now_ms)
@@ -178,6 +249,15 @@ class _InMemoryLeaseBroker:
             if profile_dir and profile_dir in self._profile_index:
                 holder = self._leases[self._profile_index[profile_dir]]
                 return self._conflict_response("profile", profile_dir, holder)
+            if desktop_id and desktop_id in self._desktop_index:
+                holder = self._leases[self._desktop_index[desktop_id]]
+                return self._conflict_response("desktop", desktop_id, holder)
+            if input_channel and input_channel in self._input_channel_index:
+                holder = self._leases[self._input_channel_index[input_channel]]
+                return self._conflict_response("input_channel", input_channel, holder)
+            if clipboard_slot and clipboard_slot in self._clipboard_slot_index:
+                holder = self._leases[self._clipboard_slot_index[clipboard_slot]]
+                return self._conflict_response("clipboard_slot", clipboard_slot, holder)
 
             self._generation += 1
             self._total_granted += 1
@@ -188,6 +268,9 @@ class _InMemoryLeaseBroker:
                 seat_id=seat_id,
                 hwnd=hwnd,
                 profile_dir=profile_dir,
+                desktop_id=desktop_id,
+                input_channel=input_channel,
+                clipboard_slot=clipboard_slot,
                 agent_id=agent_id,
                 acquired_at_ms=now_ms,
                 expires_at_ms=now_ms + ttl_ms,
@@ -199,6 +282,12 @@ class _InMemoryLeaseBroker:
                 self._hwnd_index[hwnd] = token
             if profile_dir:
                 self._profile_index[profile_dir] = token
+            if desktop_id:
+                self._desktop_index[desktop_id] = token
+            if input_channel:
+                self._input_channel_index[input_channel] = token
+            if clipboard_slot:
+                self._clipboard_slot_index[clipboard_slot] = token
             return {"ok": True, "status": "GRANTED", "lease": entry.to_dict()}
 
         if op == "renew_lease":
@@ -301,6 +390,9 @@ class SeatLeaseBrokerClient:
         with self._lock:
             return self._resolve_binary_locked()
 
+    def _discover_binary(self) -> Path | None:
+        return discover_seat_lease_broker_binary(self._repo_root)
+
     def _resolve_binary_locked(self) -> Path | None:
         if self._force_fallback:
             return None
@@ -308,7 +400,7 @@ class SeatLeaseBrokerClient:
             return self._configured_binary if self._configured_binary.is_file() else None
         if self._resolved_binary is not None and self._resolved_binary.is_file():
             return self._resolved_binary
-        self._resolved_binary = discover_seat_lease_broker_binary(self._repo_root)
+        self._resolved_binary = self._discover_binary()
         return self._resolved_binary
 
     def _effective_backend_locked(self) -> str:
@@ -433,13 +525,20 @@ class SeatLeaseBrokerClient:
         profile_dir: str = "",
         ttl_ms: int = DEFAULT_TTL_MS,
         now_ms: int | None = None,
+        *,
+        desktop_id: str = "",
+        input_channel: str = "",
+        clipboard_slot: str = "",
     ) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "op": "acquire_lease",
             "agent_id": agent_id,
             "seat_id": seat_id,
             "hwnd": hwnd,
             "profile_dir": profile_dir,
+            "desktop_id": desktop_id,
+            "input_channel": input_channel,
+            "clipboard_slot": clipboard_slot,
             "ttl_ms": int(ttl_ms),
             "now_ms": int(_now_ms() if now_ms is None else now_ms),
         }
@@ -493,9 +592,23 @@ class SeatLeaseBrokerClient:
             return self._send_locked({"op": "ping"})
 
 
+class InputLeaseArbiterClient(SeatLeaseBrokerClient):
+    """Thread-safe client for the multi-seat input lease arbiter.
+
+    Discovers ``input_lease_arbiter`` (or ``fractalpus-native``) under
+    ``fractalpus-native/`` and ``PATH``, falling back deterministically to the
+    in-memory Python parity broker when the native binary is absent.
+    """
+
+    def _discover_binary(self) -> Path | None:
+        return discover_input_lease_arbiter_binary(self._repo_root)
+
+
 _DEFAULT_CLIENT_LOCK = threading.Lock()
 _DEFAULT_CLIENT: SeatLeaseBrokerClient | None = None
 _FALLBACK_CLIENT: SeatLeaseBrokerClient | None = None
+_DEFAULT_ARBITER_CLIENT: InputLeaseArbiterClient | None = None
+_FALLBACK_ARBITER_CLIENT: InputLeaseArbiterClient | None = None
 
 
 def _get_default_client(*, force_fallback: bool = False) -> SeatLeaseBrokerClient:
@@ -510,8 +623,20 @@ def _get_default_client(*, force_fallback: bool = False) -> SeatLeaseBrokerClien
         return _DEFAULT_CLIENT
 
 
+def _get_default_arbiter_client(*, force_fallback: bool = False) -> InputLeaseArbiterClient:
+    global _DEFAULT_ARBITER_CLIENT, _FALLBACK_ARBITER_CLIENT
+    with _DEFAULT_CLIENT_LOCK:
+        if force_fallback:
+            if _FALLBACK_ARBITER_CLIENT is None:
+                _FALLBACK_ARBITER_CLIENT = InputLeaseArbiterClient(force_fallback=True)
+            return _FALLBACK_ARBITER_CLIENT
+        if _DEFAULT_ARBITER_CLIENT is None:
+            _DEFAULT_ARBITER_CLIENT = InputLeaseArbiterClient()
+        return _DEFAULT_ARBITER_CLIENT
+
+
 def _shutdown_default_clients() -> None:
-    global _DEFAULT_CLIENT, _FALLBACK_CLIENT
+    global _DEFAULT_CLIENT, _FALLBACK_CLIENT, _DEFAULT_ARBITER_CLIENT, _FALLBACK_ARBITER_CLIENT
     with _DEFAULT_CLIENT_LOCK:
         if _DEFAULT_CLIENT is not None:
             _DEFAULT_CLIENT.close()
@@ -519,6 +644,12 @@ def _shutdown_default_clients() -> None:
         if _FALLBACK_CLIENT is not None:
             _FALLBACK_CLIENT.close()
             _FALLBACK_CLIENT = None
+        if _DEFAULT_ARBITER_CLIENT is not None:
+            _DEFAULT_ARBITER_CLIENT.close()
+            _DEFAULT_ARBITER_CLIENT = None
+        if _FALLBACK_ARBITER_CLIENT is not None:
+            _FALLBACK_ARBITER_CLIENT.close()
+            _FALLBACK_ARBITER_CLIENT = None
 
 
 atexit.register(_shutdown_default_clients)
@@ -593,6 +724,75 @@ def broker_status(
 ) -> dict[str, Any]:
     target = client if client is not None else _get_default_client(force_fallback=force_fallback)
     return target.status(now_ms=now_ms)
+
+
+def acquire_input_lease(
+    agent_id: str,
+    seat_id: str = "",
+    hwnd: str = "",
+    profile_dir: str = "",
+    *,
+    desktop_id: str = "",
+    input_channel: str = "",
+    clipboard_slot: str = "",
+    ttl_ms: int = DEFAULT_TTL_MS,
+    now_ms: int | None = None,
+    client: SeatLeaseBrokerClient | None = None,
+    force_fallback: bool = False,
+) -> dict[str, Any]:
+    target = (
+        client
+        if client is not None
+        else _get_default_arbiter_client(force_fallback=force_fallback)
+    )
+    return target.acquire_lease(
+        agent_id=agent_id,
+        seat_id=seat_id,
+        hwnd=hwnd,
+        profile_dir=profile_dir,
+        desktop_id=desktop_id,
+        input_channel=input_channel,
+        clipboard_slot=clipboard_slot,
+        ttl_ms=ttl_ms,
+        now_ms=now_ms,
+    )
+
+
+def release_input_lease(
+    lease_token: str,
+    agent_id: str,
+    *,
+    client: SeatLeaseBrokerClient | None = None,
+    force_fallback: bool = False,
+) -> dict[str, Any]:
+    target = (
+        client
+        if client is not None
+        else _get_default_arbiter_client(force_fallback=force_fallback)
+    )
+    return target.release_lease(lease_token=lease_token, agent_id=agent_id)
+
+
+def renew_input_lease(
+    lease_token: str,
+    agent_id: str,
+    ttl_ms: int = DEFAULT_TTL_MS,
+    now_ms: int | None = None,
+    *,
+    client: SeatLeaseBrokerClient | None = None,
+    force_fallback: bool = False,
+) -> dict[str, Any]:
+    target = (
+        client
+        if client is not None
+        else _get_default_arbiter_client(force_fallback=force_fallback)
+    )
+    return target.renew_lease(
+        lease_token=lease_token,
+        agent_id=agent_id,
+        ttl_ms=ttl_ms,
+        now_ms=now_ms,
+    )
 
 
 def ping_broker(

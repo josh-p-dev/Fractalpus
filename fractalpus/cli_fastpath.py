@@ -4,7 +4,7 @@ Keeps ``fractalpus/cli.py`` ultra-thin so core inspection commands
 (``--version``, ``--help``, ``status --help``, ``vitals --help``,
 ``bus --help``, ``bus status --help``, ``board --help``) never pay the import
 cost of ``argparse``, ``dataclasses``, ``ast``, ``uuid``, ``hashlib``,
-``urllib``, ``sqlite3``, ``matplotlib``, ``PIL``, ``cli_cells``,
+URL-parser modules, ``sqlite3``, ``matplotlib``, ``PIL``, ``cli_cells``,
 ``board_cells``, or ``scripts/fractalpus_cli.py``.
 
 Also coordinates fail-closed native Blood S0 binary fast-dispatch by reusing
@@ -303,7 +303,7 @@ def _has_full_plugin_markers(path: str) -> bool:
 
 
 def resolve_plugin_root_fast() -> str:
-    """Resolve active plugin root using pure ``os.path`` (avoids ``pathlib``/``urllib``)."""
+    """Resolve active plugin root using pure ``os.path`` (avoids ``pathlib`` / URL parser imports)."""
     for env_key in ("FRACTALPUS_ROOT", "PLUGIN_ROOT"):
         env_root = os.environ.get(env_key, "").strip()
         if env_root:

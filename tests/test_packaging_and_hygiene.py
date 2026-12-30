@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -57,12 +58,13 @@ def _copy_manifest_repo(dest: Path) -> Path:
     return dest
 
 
-def _run_hygiene_cli(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_hygiene_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPTS_DIR / "check_public_hygiene.py"), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env=env,
         check=False,
     )
 
@@ -340,6 +342,14 @@ def _copy_doc_sync_full_repo(dest: Path) -> Path:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(skill_md, dst)
 
+    for cmd_dir_rel in ("fractalpus/commands", "fractalpus/commands/cli_cells"):
+        src_dir = REPO_ROOT / cmd_dir_rel
+        if src_dir.is_dir():
+            dst_dir = dest / cmd_dir_rel
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for py_file in sorted(src_dir.glob("*.py")):
+                shutil.copy2(py_file, dst_dir / py_file.name)
+
     return dest
 
 
@@ -393,7 +403,13 @@ def test_level_registry_parity_live_and_drift_detection(tmp_path: Path) -> None:
     assert any(f["rule"] == "missing_or_empty_pcp_levels" for f in empty_findings)
 
 
-def test_v140_version_and_docs_sync_consistency() -> None:
+def test_plugin_and_pyproject_version_parity() -> None:
+    """Verify plugin.json and pyproject.toml version parity.
+
+    Exorcism refactor: removed the brittle CHANGELOG.md heading prose assertion
+    because changelog prose headings are advisory warnings unless --strict-docs
+    is explicitly enabled.
+    """
     plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
     meta = _parse_pyproject_metadata(REPO_ROOT / "pyproject.toml")
     expected_ver = meta["version"]
@@ -401,8 +417,226 @@ def test_v140_version_and_docs_sync_consistency() -> None:
     assert plugin["version"] == expected_ver
     assert meta["version"] == expected_ver
 
-    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert f"## [{expected_ver}]" in changelog
+
+def _introduce_all_doc_drift(repo: Path) -> str:
+    """Introduce drift across all 6 demoted doc/prose rules in a synthetic repo."""
+    version, err = check_public_hygiene._read_pyproject_version(repo / "pyproject.toml")
+    assert err is None and version
+
+    # 1-3. Remove one CLI subcommand, one PCP role, and one skill mention from llms.txt.
+    llms_path = repo / "llms.txt"
+    llms_text = llms_path.read_text(encoding="utf-8")
+    cli_commands, cli_err = check_public_hygiene._discover_cli_subcommands(repo)
+    assert cli_err is None and cli_commands
+    target_cmd = next(
+        cmd for cmd in cli_commands if re.search(rf"fractalpus\s+{re.escape(cmd)}\b", llms_text)
+    )
+    llms_text = re.sub(
+        rf"fractalpus\s+{re.escape(target_cmd)}\b",
+        "fractalpus __removed_cmd__",
+        llms_text,
+    )
+
+    pcp_roles, roles_err = check_public_hygiene._discover_pcp_roles(repo)
+    assert roles_err is None and pcp_roles
+    target_role = next(
+        role for role in pcp_roles if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(role)}(?![A-Za-z0-9_-])", llms_text)
+    )
+    llms_text = re.sub(
+        rf"(?<![A-Za-z0-9_-]){re.escape(target_role)}(?![A-Za-z0-9_-])",
+        "__removed_role__",
+        llms_text,
+    )
+
+    skills, skills_err = check_public_hygiene._discover_skills(repo)
+    assert skills_err is None and skills
+    target_skill = next(
+        skill for skill in skills if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(skill)}(?![A-Za-z0-9_-])", llms_text)
+    )
+    llms_text = re.sub(
+        rf"(?<![A-Za-z0-9_-]){re.escape(target_skill)}(?![A-Za-z0-9_-])",
+        "__removed_skill__",
+        llms_text,
+    )
+    llms_path.write_text(llms_text, encoding="utf-8")
+
+    # 4. Remove the live version string from README.md (doc_missing_version).
+    readme_path = repo / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8")
+    assert version in readme_text
+    readme_path.write_text(readme_text.replace(version, "0.0.0-drifted"), encoding="utf-8")
+
+    # 5. Remove ## [<version>] from CHANGELOG.md (changelog_missing_version).
+    changelog_path = repo / "CHANGELOG.md"
+    changelog_text = changelog_path.read_text(encoding="utf-8")
+    changelog_path.write_text(
+        changelog_text.replace(f"## [{version}]", "## [0.0.0-drifted]"),
+        encoding="utf-8",
+    )
+
+    # 6. Delete docs/AGENT-SETUP.md (missing_doc_file).
+    (repo / "docs" / "AGENT-SETUP.md").unlink()
+    return version
+
+
+def test_doc_drift_warns_by_default_and_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FRACTALPUS_STRICT_DOC_PARITY", raising=False)
+    repo = _copy_doc_sync_full_repo(tmp_path / "doc_drift_warn")
+    _introduce_all_doc_drift(repo)
+
+    env = dict(os.environ)
+    env.pop("FRACTALPUS_STRICT_DOC_PARITY", None)
+    proc = _run_hygiene_cli("--repo", str(repo), "--json", env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+
+    demoted_rules = {
+        "doc_missing_cli_command",
+        "doc_missing_pcp_role",
+        "doc_missing_skill",
+        "doc_missing_version",
+        "changelog_missing_version",
+        "missing_doc_file",
+    }
+    findings_by_rule: dict[str, list[dict[str, object]]] = {}
+    for finding in payload["findings"]:
+        findings_by_rule.setdefault(finding["rule"], []).append(finding)
+    for rule in demoted_rules:
+        assert rule in findings_by_rule, f"Expected warning rule {rule!r} in findings"
+        assert all(f.get("severity") == "warning" for f in findings_by_rule[rule]), findings_by_rule[rule]
+
+    warning_rules = {w["rule"] for w in payload["warnings"]}
+    assert demoted_rules.issubset(warning_rules), warning_rules
+
+    report = check_public_hygiene.scan_repo(repo)
+    assert report["ok"] is True
+
+
+def test_doc_drift_fails_with_strict_docs_and_strict_alias_and_env(tmp_path: Path) -> None:
+    repo = _copy_doc_sync_full_repo(tmp_path / "doc_drift_strict")
+    version, err = check_public_hygiene._read_pyproject_version(repo / "pyproject.toml")
+    assert err is None and version
+
+    # Introduce doc drift: missing CHANGELOG heading, deleted core doc, missing README version.
+    changelog_path = repo / "CHANGELOG.md"
+    changelog_path.write_text(
+        changelog_path.read_text(encoding="utf-8").replace(f"## [{version}]", "## [0.0.0-drifted]"),
+        encoding="utf-8",
+    )
+    (repo / "docs" / "AGENT-SETUP.md").unlink()
+    readme_path = repo / "README.md"
+    readme_path.write_text(
+        readme_path.read_text(encoding="utf-8").replace(version, "0.0.0-drifted"),
+        encoding="utf-8",
+    )
+
+    clean_env = dict(os.environ)
+    clean_env.pop("FRACTALPUS_STRICT_DOC_PARITY", None)
+
+    # --strict-docs
+    proc_strict_docs = _run_hygiene_cli("--repo", str(repo), "--json", "--strict-docs", env=clean_env)
+    assert proc_strict_docs.returncode == 1, proc_strict_docs.stdout + proc_strict_docs.stderr
+    payload_strict_docs = json.loads(proc_strict_docs.stdout)
+    assert payload_strict_docs["ok"] is False
+    doc_findings = [
+        f
+        for f in payload_strict_docs["findings"]
+        if f["rule"] in {"changelog_missing_version", "missing_doc_file", "doc_missing_version"}
+    ]
+    assert len(doc_findings) >= 3
+    assert all(f.get("severity") != "warning" for f in doc_findings), doc_findings
+
+    # --strict (backwards-compatible alias)
+    proc_strict_alias = _run_hygiene_cli("--repo", str(repo), "--json", "--strict", env=clean_env)
+    assert proc_strict_alias.returncode == 1, proc_strict_alias.stdout + proc_strict_alias.stderr
+    payload_strict_alias = json.loads(proc_strict_alias.stdout)
+    assert payload_strict_alias["ok"] is False
+
+    # FRACTALPUS_STRICT_DOC_PARITY=1
+    strict_env = dict(clean_env)
+    strict_env["FRACTALPUS_STRICT_DOC_PARITY"] = "1"
+    proc_env = _run_hygiene_cli("--repo", str(repo), "--json", env=strict_env)
+    assert proc_env.returncode == 1, proc_env.stdout + proc_env.stderr
+    payload_env = json.loads(proc_env.stdout)
+    assert payload_env["ok"] is False
+
+
+def test_github_ref_type_tag_does_not_fail_on_doc_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_REF_TYPE", "tag")
+    monkeypatch.delenv("FRACTALPUS_STRICT_DOC_PARITY", raising=False)
+
+    repo = _copy_doc_sync_full_repo(tmp_path / "doc_drift_tag")
+    version, err = check_public_hygiene._read_pyproject_version(repo / "pyproject.toml")
+    assert err is None and version
+
+    changelog_path = repo / "CHANGELOG.md"
+    changelog_path.write_text(
+        changelog_path.read_text(encoding="utf-8").replace(f"## [{version}]", "## [0.0.0-drifted]"),
+        encoding="utf-8",
+    )
+    (repo / "docs" / "AGENT-SETUP.md").unlink()
+    readme_path = repo / "README.md"
+    readme_path.write_text(
+        readme_path.read_text(encoding="utf-8").replace(version, "0.0.0-drifted"),
+        encoding="utf-8",
+    )
+
+    tag_env = dict(os.environ)
+    tag_env["GITHUB_REF_TYPE"] = "tag"
+    tag_env.pop("FRACTALPUS_STRICT_DOC_PARITY", None)
+
+    proc = _run_hygiene_cli("--repo", str(repo), "--json", env=tag_env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    warning_rules = {w["rule"] for w in payload["warnings"]}
+    assert {"changelog_missing_version", "missing_doc_file", "doc_missing_version"}.issubset(warning_rules)
+
+
+def test_security_and_version_mismatch_hard_fail_without_strict_docs(tmp_path: Path) -> None:
+    clean_env = dict(os.environ)
+    clean_env.pop("FRACTALPUS_STRICT_DOC_PARITY", None)
+
+    # 1. Secret leak
+    secret_repo = _copy_manifest_repo(tmp_path / "secret_leak")
+    (secret_repo / "leak.txt").write_text("token=" + "ghp_" + "X" * 24 + "\n", encoding="utf-8")
+    proc_secret = _run_hygiene_cli("--repo", str(secret_repo), "--json", env=clean_env)
+    assert proc_secret.returncode == 1
+    assert json.loads(proc_secret.stdout)["ok"] is False
+
+    # 2. Private path
+    path_repo = _copy_manifest_repo(tmp_path / "private_path")
+    (path_repo / "path.txt").write_text(_win_user_path("alice") + "\n", encoding="utf-8")
+    proc_path = _run_hygiene_cli("--repo", str(path_repo), "--json", env=clean_env)
+    assert proc_path.returncode == 1
+    assert json.loads(proc_path.stdout)["ok"] is False
+
+    # 3. Hard Privacy Rail artifact (.ops/captures/foo.png)
+    capture_repo = _copy_manifest_repo(tmp_path / "privacy_capture")
+    capture_file = capture_repo / ".ops" / "captures" / "foo.png"
+    capture_file.parent.mkdir(parents=True, exist_ok=True)
+    capture_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+    proc_capture = _run_hygiene_cli("--repo", str(capture_repo), "--json", env=clean_env)
+    assert proc_capture.returncode == 1
+    assert json.loads(proc_capture.stdout)["ok"] is False
+
+    # 4. Version mismatch (plugin.json != pyproject.toml)
+    mismatch_repo = _copy_manifest_repo(tmp_path / "version_mismatch")
+    plugin = json.loads((mismatch_repo / "plugin.json").read_text(encoding="utf-8"))
+    plugin["version"] = "9.9.9"
+    (mismatch_repo / "plugin.json").write_text(json.dumps(plugin, indent=2), encoding="utf-8")
+    proc_mismatch = _run_hygiene_cli("--repo", str(mismatch_repo), "--json", env=clean_env)
+    assert proc_mismatch.returncode == 1
+    mismatch_payload = json.loads(proc_mismatch.stdout)
+    assert mismatch_payload["ok"] is False
+    assert any(f["rule"] == "version_mismatch" for f in mismatch_payload["findings"])
 
 
 # ---------------------------------------------------------------------------

@@ -2224,6 +2224,10 @@ def dispatch_lazy_cli(effective_argv: list[str], *, get_cli_mod: Any) -> int:
         from fractalpus import ci_local
 
         return int(ci_local.main(effective_argv[1:]))
+    if head == "git-status":
+        from fractalpus import git_fast_status
+
+        return int(git_fast_status.main(effective_argv[1:]))
     if head == "elegance":
         from fractalpus import elegance_gate
 

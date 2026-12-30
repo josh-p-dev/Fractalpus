@@ -139,6 +139,37 @@ def _provision_sniper_worktree(
     }
 
 
+def validate_sniper_files_for_root(
+    sniper_files: list[str],
+    repo_root: pathlib.Path | str | None,
+) -> list[str]:
+    """Validate normalized sniper target files against ``repo_root``."""
+    effective_root = (
+        pathlib.Path(repo_root) if repo_root else pathlib.Path.cwd()
+    ).expanduser().resolve()
+    validated: list[str] = []
+    for raw_sf in sniper_files:
+        sf = str(raw_sf or "").strip().replace("\\", "/")
+        if not sf:
+            continue
+        sf_path = pathlib.PurePosixPath(sf)
+        if sf_path.is_absolute() or re.match(r"^[a-zA-Z]:", sf):
+            raise ValueError(f"Sniper target file must be repo-relative, not absolute: {sf}")
+        if ".." in sf_path.parts:
+            raise ValueError(f"Sniper target file must not contain '..' traversal: {sf}")
+        candidate = (effective_root / sf).resolve()
+        if not candidate.is_relative_to(effective_root):
+            raise ValueError(
+                f"Sniper target file escapes repo_root ({effective_root}): {sf}"
+            )
+        if not any(ch in sf for ch in ("*", "?", "[")) and not candidate.exists():
+            raise ValueError(
+                f"Sniper target file does not exist under repo_root ({effective_root}): {sf}"
+            )
+        validated.append(sf)
+    return validated
+
+
 def _write_cold_start_shift_card(
     ob: Any,
     *,

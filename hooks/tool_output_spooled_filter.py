@@ -1,6 +1,6 @@
 """PostToolUse oversized output keep-filter and lossless SHA-256 disk spool.
 
-When tool output exceeds ``DEFAULT_THRESHOLD_BYTES`` (16KB), writes the full
+When tool output reaches ``DEFAULT_THRESHOLD_BYTES`` (4KB), writes the full
 raw text to ``.ops/tool_spools/<sha256>.txt``, extracts deterministic receipts
 (exit code, file paths, SHAs, PR URLs, failing assertions), runs a two-stage
 Jev System-1 -> Fast LLM (gemini-helium-low) keep-filter reusing
@@ -135,7 +135,7 @@ def _load_hook_accelerators() -> Any | None:
     except Exception:
         return None
 
-DEFAULT_THRESHOLD_BYTES = 16384
+DEFAULT_THRESHOLD_BYTES = 4096
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
 DEFAULT_JEV_BUDGET_TILES = 16
@@ -171,6 +171,42 @@ _SECRET_HINT_RE = re.compile(
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _append_capability_ledger_event(
+    ops_dir: Path,
+    capability_id: str,
+    *,
+    kind: str,
+    outcome: str = "ok",
+    detail: Mapping[str, Any] | None = None,
+) -> None:
+    """Append a genuine stdlib-safe JSONL record to `<ops_dir>/capability_ledger.jsonl` (fail-open)."""
+    try:
+        ledger_path = ops_dir / "capability_ledger.jsonl"
+        record: dict[str, Any] = {
+            "ts": _utc_now(),
+            "capability_id": capability_id,
+            "kind": kind,
+            "status": outcome,
+            "outcome": outcome,
+            "provenance": "live_execution",
+        }
+        if detail:
+            record["detail"] = dict(detail)
+        line_bytes = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(ledger_path), flags, 0o644)
+        except FileNotFoundError:
+            ops_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(ledger_path), flags, 0o644)
+        try:
+            os.write(fd, line_bytes)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
 
 
 def _unique_capped(items: Sequence[str], cap: int = 8) -> list[str]:
@@ -1273,8 +1309,17 @@ def filter_tool_output(
             except Exception:
                 pass
 
+    if keep.get("source") == "jev":
+        _append_capability_ledger_event(
+            ops_dir,
+            "s1_jev",
+            kind="s1_jev",
+            outcome="ok",
+            detail={"action": action, "original_bytes": original_bytes, "spool_sha256": digest},
+        )
+
     # Stage 2: Fast LLM summarizer runs ONLY on spans flagged compress_to_receipt,
-    # or embedded Rev-65 semantic log spooler on >8KB outputs (strictly fail-open).
+    # or embedded Rev-65 semantic log spooler on >=4KB outputs (strictly fail-open).
     llm_used = False
     summary: str | None = None
     semantic_engine: str | None = None
@@ -1282,7 +1327,7 @@ def filter_tool_output(
     if action == "compress_to_receipt" and llm_summarizer is not None:
         summary = llm_summarizer(raw_text, receipts)
         llm_used = True
-    elif original_bytes > 8192 and os.environ.get("FRACTALPUS_DISABLE_EMBEDDED_LLM", "").strip().lower() not in (
+    elif original_bytes >= DEFAULT_THRESHOLD_BYTES and os.environ.get("FRACTALPUS_DISABLE_EMBEDDED_LLM", "").strip().lower() not in (
         "1", "true", "yes", "on"
     ):
         try:
@@ -1292,7 +1337,7 @@ def filter_tool_output(
                 sem_res = fn(
                     raw_text,
                     spool_path=str(spool_path),
-                    threshold_bytes=8192,
+                    threshold_bytes=DEFAULT_THRESHOLD_BYTES,
                     cache_dir=resolved_spool_dir,
                 )
                 if isinstance(sem_res, Mapping):
@@ -1301,6 +1346,18 @@ def filter_tool_output(
                     if semantic_engine == "embedded_s2_deepseek_v4_1_1214" and semantic_digest:
                         summary = semantic_digest
                         llm_used = True
+                        _append_capability_ledger_event(
+                            ops_dir,
+                            "s2_deepseek_floor",
+                            kind="s2_deepseek_floor",
+                            outcome="ok",
+                            detail={
+                                "engine": semantic_engine,
+                                "original_bytes": original_bytes,
+                                "spool_sha256": digest,
+                                "cache_hit": bool(sem_res.get("cache_hit")),
+                            },
+                        )
         except Exception:
             pass
 

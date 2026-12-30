@@ -209,6 +209,18 @@ _TELEMETRY_TOOLS: frozenset[str] = frozenset({
 })
 
 
+_COMPOSITION_REFLEX_TOOLS: frozenset[str] = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "execute_command",
+    "exec_command",
+    "terminal",
+})
+
 _ANTIGRAVITY_PRE_TOOL_USE_ALLOWED_KEYS: frozenset[str] = frozenset({
     "decision",
     "reason",
@@ -1394,6 +1406,25 @@ def _format_skills_mesh_receipt(boundary: str, receipt: Any) -> str:
     return advisory
 
 
+def _run_composition_reflex_pre_tool_use(
+    payload: dict[str, Any],
+    event: Any,
+) -> dict[str, Any] | None:
+    """Run in-the-moment Composition Reflex hook for shell tools (<5ms S0, fail-open)."""
+    if str(event.tool_name or "").strip().lower() not in _COMPOSITION_REFLEX_TOOLS:
+        return None
+    try:
+        comp_mod = _load_sibling_module("composition_reflex_hook")
+        comp_handler = getattr(comp_mod, "handle_event", None)
+        if callable(comp_handler):
+            comp_res = comp_handler(payload)
+            if isinstance(comp_res, dict) and comp_res:
+                return comp_res
+    except Exception as exc:
+        _log_stderr("composition_reflex_hook degraded", f"{type(exc).__name__}: {exc}")
+    return None
+
+
 def _run_skills_mesh_pre_tool_use(
     payload: dict[str, Any],
     event: Any | None = None,
@@ -1542,6 +1573,10 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 cell_deny = _run_pre_tool_use_cells(payload, event)
                 if _is_deny_response(cell_deny):
                     return _sanitize_pre_tool_use_response(cell_deny, event.harness)
+                # 4.5 Composition Reflex hook (shell tools only; <5ms S0, fail-open)
+                comp_res = _run_composition_reflex_pre_tool_use(payload, event)
+                if comp_res is not None:
+                    _merge_advisory_into_response(native_resp, comp_res, event=event)
                 sm_ctx = _run_skills_mesh_pre_tool_use(payload, event=event)
                 if sm_ctx:
                     _merge_advisory_into_response(native_resp, {"additionalContext": sm_ctx}, event=event)
@@ -1663,6 +1698,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     )
     if _is_deny_response(cell_deny):
         return _sanitize_pre_tool_use_response(cell_deny, event.harness)
+
+    # 4.4 Composition Reflex hook (shell tools only; <5ms S0, fail-open)
+    comp_res = _run_composition_reflex_pre_tool_use(payload, event)
+    if comp_res is not None:
+        _collect_advisories(comp_res, additional_contexts, system_messages, extras)
 
     # 4.5 Skills Reflex Mesh autonomic dispatch (fail-open, <5ms fast-path skip when unindexed)
     sm_ctx = _run_skills_mesh_pre_tool_use(payload, event=event)

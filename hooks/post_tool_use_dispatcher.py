@@ -240,10 +240,10 @@ def _resolve_safe_spool_path(candidate: str) -> Path | None:
 
 
 def _read_bounded_spool_file(path: Path, threshold_bytes: int) -> str:
-    """Read a ``.system_generated`` spool file (head+tail bounded to 64KB) if > threshold."""
+    """Read a ``.system_generated`` spool file (head+tail bounded to 64KB) if >= threshold."""
     try:
         size = path.stat().st_size
-        if size <= threshold_bytes:
+        if size < threshold_bytes:
             return ""
         with path.open("rb") as fh:
             if size <= _SPOOL_MAX_READ_BYTES:
@@ -256,7 +256,7 @@ def _read_bounded_spool_file(path: Path, threshold_bytes: int) -> str:
         return ""
 
 
-def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int = 8192) -> str:
+def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int = 4096) -> str:
     """Fast-path extraction of raw tool output text (inline or ``.system_generated`` spool)."""
     candidate_texts: list[str] = []
     for key in ("output_file", "spool_path", "outputFile", "spoolPath"):
@@ -267,7 +267,7 @@ def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int =
     for key in ("toolResult", "tool_result", "tool_output", "tool_response", "output", "result"):
         val = payload.get(key)
         if isinstance(val, str):
-            if len(val.encode("utf-8", errors="replace")) > threshold_bytes:
+            if len(val.encode("utf-8", errors="replace")) >= threshold_bytes:
                 return val
             if val.strip():
                 candidate_texts.append(val)
@@ -284,7 +284,7 @@ def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int =
             ]
             if parts:
                 joined = "\n".join(parts)
-                if len(joined.encode("utf-8", errors="replace")) > threshold_bytes:
+                if len(joined.encode("utf-8", errors="replace")) >= threshold_bytes:
                     return joined
                 candidate_texts.append(joined)
             break
@@ -946,6 +946,47 @@ def _record_canonical_wal(
         return None
 
 
+def _append_capability_ledger_event(
+    payload: dict[str, Any],
+    event: Any,
+    capability_id: str,
+    *,
+    kind: str,
+    outcome: str = "ok",
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """Append a genuine stdlib-safe JSONL record to `<repo>/.ops/capability_ledger.jsonl` (fail-open)."""
+    try:
+        repo_root = _resolve_wal_repo_root(payload, event)
+        if repo_root is None:
+            return
+        ops_dir = repo_root / ".ops"
+        ledger_path = ops_dir / "capability_ledger.jsonl"
+        record: dict[str, Any] = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "capability_id": capability_id,
+            "kind": kind,
+            "status": outcome,
+            "outcome": outcome,
+            "provenance": "live_execution",
+        }
+        if detail:
+            record["detail"] = detail
+        line_bytes = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(ledger_path), flags, 0o644)
+        except FileNotFoundError:
+            ops_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(ledger_path), flags, 0o644)
+        try:
+            os.write(fd, line_bytes)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
 def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
     """Dispatch a parsed PostToolUse payload through native Blood fast-path and active post-hooks."""
     env = _get_envelope()
@@ -987,7 +1028,7 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
 
     if allow_native and not native_handled_done:
         daemon_resp = _try_s0_daemon_fallback(payload, event)
-        if daemon_resp is not None:
+        if daemon_resp is not None and daemon_resp:
             return daemon_resp
 
     # 1. post_tool_use (preserves Python-only reread telemetry, DONE audit & output spooling)
@@ -1013,18 +1054,18 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
         except Exception as exc:
             _log_stderr("post_tool_use degraded", f"{type(exc).__name__}: {exc}")
 
-    # 1b. Rev-65 Semantic Log Spooler (>8KB outputs only; <0.5ms no-op otherwise, fail-open)
+    # 1b. Rev-65 Semantic Log Spooler (>=4KB outputs only; <0.5ms no-op otherwise, fail-open)
     if (
         tool_lower in _POST_TOOL_USE_TOOLS
         and os.environ.get("FRACTALPUS_DISABLE_EMBEDDED_LLM", "").strip().lower() not in _OPT_OUT_TRUTHY
     ):
         try:
-            oversized_text = _extract_oversized_tool_text(payload, threshold_bytes=8192)
+            oversized_text = _extract_oversized_tool_text(payload, threshold_bytes=4096)
             if oversized_text:
                 acc = _load_hook_accelerators()
                 sum_fn = getattr(acc, "summarize_spooled_output", None) if acc is not None else None
                 if callable(sum_fn):
-                    sem_res = sum_fn(oversized_text, threshold_bytes=8192)
+                    sem_res = sum_fn(oversized_text, threshold_bytes=4096)
                     if isinstance(sem_res, dict) and sem_res.get("digest"):
                         extras["semanticSpool"] = {
                             "engine": sem_res.get("engine"),
@@ -1032,6 +1073,18 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
                             "cache_hit": bool(sem_res.get("cache_hit")),
                         }
                         if sem_res.get("engine") == "embedded_s2_deepseek_v4_1_1214":
+                            _append_capability_ledger_event(
+                                payload,
+                                event,
+                                "s2_deepseek_floor",
+                                kind="s2_deepseek_floor",
+                                outcome="ok",
+                                detail={
+                                    "engine": sem_res.get("engine"),
+                                    "sha256": sem_res.get("sha256"),
+                                    "cache_hit": bool(sem_res.get("cache_hit")),
+                                },
+                            )
                             advisory = f"[SEMANTIC-SPOOL] {sem_res['digest']}"
                             if advisory not in additional_contexts:
                                 additional_contexts.append(advisory)

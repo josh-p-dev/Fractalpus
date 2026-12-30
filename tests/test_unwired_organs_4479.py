@@ -59,6 +59,51 @@ def test_cmd_route_ledger_and_budget_unchanged(capsys) -> None:
         assert payload["ledger"] == "BudgetLedger"
 
 
+def test_cmd_route_risk_scores_diff_escalation(capsys) -> None:
+    rc_low = cmd_route(
+        argparse.Namespace(
+            route_command="risk",
+            files=["docs/notes.md"],
+            diff_text=None,
+            json=True,
+        )
+    )
+    assert rc_low == 0
+    low = json.loads(capsys.readouterr().out)
+    assert low["ok"] is True
+    assert low["subcommand"] == "risk"
+    assert low["escalate"] is False
+    assert low["escalation_target"] is None
+
+    rc_crit = cmd_route(
+        argparse.Namespace(
+            route_command="risk",
+            files=["hooks/guard.py"],
+            diff_text=None,
+            json=True,
+        )
+    )
+    assert rc_crit == 0
+    crit = json.loads(capsys.readouterr().out)
+    assert crit["escalate"] is True
+    assert crit["escalation_target"] == "peer_sniper"
+    assert "critical:hooks" in crit["matched_rules"]
+
+    # Human output path
+    rc_txt = cmd_route(
+        argparse.Namespace(
+            route_command="risk",
+            files=["hooks/guard.py"],
+            diff_text=None,
+            json=False,
+        )
+    )
+    assert rc_txt == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith("route risk ok=True ")
+    assert "escalate=True" in out
+
+
 def test_collect_status_and_cmd_status_wire_public_api(tmp_path: Path, capsys) -> None:
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir()

@@ -727,3 +727,46 @@ def test_pkgutil_importlib_dynamic_package_discovery_positive_and_negative(tmp_p
         f["rule"] == "unwired_organ" and f["organ_id"] == "fractalpus.plugins.orphan_cell"
         for f in rep_neg["findings"]
     )
+
+
+def test_aliased_reexport_consumption_positive_and_negative(tmp_path: Path) -> None:
+    """``from facade import orig as alias; alias()`` attributes consumption to ``orig``, not ``alias``."""
+    cow = _load_gate_module()
+    repo = tmp_path / "repo"
+    _write(repo / "fractalpus" / "__init__.py", "")
+    _write(repo / "fractalpus" / "live_cell.py", "def live_fn(x: int) -> int:\n    return x + 1\n")
+    _write(repo / "fractalpus" / "dead_cell.py", "def dead_fn() -> int:\n    return 0\n")
+    _write(
+        repo / "fractalpus" / "facade.py",
+        "from fractalpus.live_cell import live_fn\n"
+        "from fractalpus.dead_cell import dead_fn\n"
+        "__all__ = ['live_fn', 'dead_fn']\n",
+    )
+    # Aliasing live_fn as dead_fn MUST credit live_cell and MUST NOT falsely credit dead_cell.
+    _write(
+        repo / "scripts" / "init_org.py",
+        "from fractalpus.facade import live_fn as dead_fn, dead_fn as unused_alias\n"
+        "def run() -> int:\n"
+        "    return dead_fn(7)\n",
+    )
+
+    rep = cow.audit_organ_wiring(repo, full_audit=True, emit_ledger=False)
+    by_organ = {o["organ_id"]: o for o in rep["organs"]}
+    assert by_organ["fractalpus.live_cell"]["consumed"] is True
+    assert by_organ["fractalpus.dead_cell"]["consumed"] is False
+    assert any(
+        f["rule"] == "static_import_theater" and f["organ_id"] == "fractalpus.dead_cell"
+        for f in rep["findings"]
+    )
+
+    # Diff-gate mode parity.
+    g_live = cow._build_python_graph(
+        repo, target_organs_hint={"fractalpus.live_cell"}, compute_rule24=False
+    )
+    assert g_live["reachable_from"].get("fractalpus.live_cell") == ["scripts.init_org"]
+    assert cow._has_real_downstream_consumption("fractalpus.live_cell", g_live) is True
+    g_dead = cow._build_python_graph(
+        repo, target_organs_hint={"fractalpus.dead_cell"}, compute_rule24=False
+    )
+    assert g_dead["reachable_from"].get("fractalpus.dead_cell") == ["scripts.init_org"]
+    assert cow._has_real_downstream_consumption("fractalpus.dead_cell", g_dead) is False

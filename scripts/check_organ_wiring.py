@@ -1308,6 +1308,37 @@ def _consumer_uses_target(
     return False
 
 
+def _extract_import_alias_map(
+    tree: ast.Module,
+    *,
+    package: str,
+    known_modules: set[str],
+) -> dict[tuple[str, str], str]:
+    """Map ``(resolved_target_mod, local_name) -> original_exported_name`` for ``from ... import a as b``."""
+    alias_map: dict[tuple[str, str], str] = {}
+    for node in _iter_runtime_nodes(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        base = (
+            _resolve_relative_import(package, node.level, node.module)
+            if node.level > 0
+            else node.module
+        )
+        if not base:
+            continue
+        resolved_base = _resolve_target_module(base, known_modules)
+        if not resolved_base:
+            continue
+        for alias in node.names:
+            if alias.name == "*" or not alias.asname or alias.asname == alias.name:
+                continue
+            sub = f"{base}.{alias.name}"
+            if sub in known_modules:
+                continue
+            alias_map[(resolved_base, alias.asname)] = alias.name
+    return alias_map
+
+
 def _consumed_symbols_for_target(
     tree: ast.Module,
     target_mod: str,
@@ -1316,11 +1347,13 @@ def _consumed_symbols_for_target(
     all_attr_chains: set[str],
     *,
     required_symbols: set[str] | None = None,
+    import_alias_map: dict[tuple[str, str], str] | None = None,
 ) -> set[str]:
     """Return the subset of symbols from ``target_mod`` genuinely consumed by ``tree``.
 
-    Supports both direct symbol imports (``from facade import sym``) and module-attribute
-    accesses (``from pkg import facade; facade.sym()`` or ``import facade as f; f.sym()``).
+    Supports both direct symbol imports (``from facade import sym`` and
+    ``from facade import orig as alias``) and module-attribute accesses
+    (``from pkg import facade; facade.sym()`` or ``import facade as f; f.sym()``).
     """
     binding_list = bindings_by_target.get(target_mod)
     if not binding_list:
@@ -1344,10 +1377,15 @@ def _consumed_symbols_for_target(
             continue
         if local_name not in all_loaded:
             continue
-        # Direct symbol import (e.g. `from facade import sym`): check the symbol itself.
-        if required_symbols is None or local_name in required_symbols:
+        # Direct symbol import (e.g. `from facade import orig as alias`): resolve exported name.
+        exported_name = (
+            import_alias_map.get((target_mod, local_name), local_name)
+            if import_alias_map is not None
+            else local_name
+        )
+        if required_symbols is None or exported_name in required_symbols:
             if _scope_has_real_consumption(tree.body, [(local_name, attr_tail)]):
-                consumed.add(local_name)
+                consumed.add(exported_name)
         # Module/facade binding (e.g. `from pkg import facade; facade.sym()`): check attrs.
         base_chain = f"{local_name}.{attr_tail}" if attr_tail else local_name
         attrs = attr_prefix_map.get(base_chain)
@@ -1367,6 +1405,8 @@ def _extract_consumed_symbols_map(
     tree: ast.Module,
     bindings_by_target: dict[str, list[tuple[str, str | None]]],
     mod_id: str,
+    *,
+    import_alias_map: dict[tuple[str, str], str] | None = None,
 ) -> tuple[set[str], dict[str, set[str]]]:
     """Compute ``(consumed_targets, {target: set_of_consumed_symbols})`` in one ref pass."""
     all_loaded, all_attr_chains = _collect_binding_refs(tree)
@@ -1381,6 +1421,7 @@ def _extract_consumed_symbols_map(
             bindings_by_target,
             all_loaded,
             all_attr_chains,
+            import_alias_map=import_alias_map,
         )
         if syms:
             consumed_targets.add(tgt)
@@ -1759,7 +1800,13 @@ def _analyze_python_module_summary(
     )
     edges.discard(mod_id)
 
-    consumed_targets, consumed_symbols = _extract_consumed_symbols_map(tree, bindings, mod_id)
+    import_aliases = _extract_import_alias_map(tree, package=pkg, known_modules=all_nodes)
+    consumed_targets, consumed_symbols = _extract_consumed_symbols_map(
+        tree,
+        bindings,
+        mod_id,
+        import_alias_map=import_aliases,
+    )
     reexports = _extract_reexport_map(tree, package=pkg, known_modules=all_nodes)
     facade_getters = _extract_facade_getters(tree, mod_id=mod_id, package=pkg, known_modules=all_nodes)
     getter_call_attrs = _extract_facade_getter_call_attrs(tree, package=pkg, known_modules=all_nodes)
@@ -1992,6 +2039,11 @@ def _build_python_graph(
                             return True
                     else:
                         ln, ac = _collect_binding_refs(ct)
+                        cons_aliases = _extract_import_alias_map(
+                            ct,
+                            package=_module_package(rel_paths.get(cons, ""), cons),
+                            known_modules=all_nodes,
+                        )
                         if _consumed_symbols_for_target(
                             ct,
                             t_n,
@@ -1999,6 +2051,7 @@ def _build_python_graph(
                             ln,
                             ac,
                             required_symbols=req_syms,
+                            import_alias_map=cons_aliases,
                         ):
                             return True
                     reexp = reexports_by_consumer.get(cons, {}).get(t_n)
@@ -2303,6 +2356,11 @@ def _has_real_downstream_consumption(mod_id: str, py_graph: dict[str, Any]) -> b
                         return True
                 else:
                     ln, ac = _collect_binding_refs(tree)
+                    cons_aliases = _extract_import_alias_map(
+                        tree,
+                        package=_module_package(rel_paths.get(consumer, ""), consumer),
+                        known_modules=set(rel_paths.keys()),
+                    )
                     if _consumed_symbols_for_target(
                         tree,
                         target,
@@ -2310,6 +2368,7 @@ def _has_real_downstream_consumption(mod_id: str, py_graph: dict[str, Any]) -> b
                         ln,
                         ac,
                         required_symbols=req_syms,
+                        import_alias_map=cons_aliases,
                     ):
                         return True
             # Multi-hop re-export facade bridge (strictly scoped to re-exported symbols).

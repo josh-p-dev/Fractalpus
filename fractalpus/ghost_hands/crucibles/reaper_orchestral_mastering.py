@@ -750,9 +750,42 @@ def execute_reaper_mastering_plan(
 
     receipt_path_str: str | None = None
     if write_receipt:
+        from fractalpus.ghost_hands.purity_auditor import (
+            GENESIS_PREV_HASH,
+            compute_receipt_chain_hash,
+        )
+
         out_dir = resolve_mastering_output_dir(output_dir, repo_root=repo_root)
-        receipt_file = out_dir / "reaper_mastering_receipt.json"
-        receipt_file.write_text(json.dumps(receipt_dict, indent=2, sort_keys=True), encoding="utf-8")
+        receipt_file = out_dir / "reaper_mastering_receipt.jsonl"
+        lines: list[str] = []
+        prev_audit_hash = GENESIS_PREV_HASH
+        for idx, entry in enumerate(receipt_dict.get("entries", [])):
+            audit_action = "key_press" if entry["action_kind"] == "type_keys" else entry["action_kind"]
+            audit_entry: dict[str, Any] = {
+                "schema_version": "1.0",
+                "run_id": run_id,
+                "index": idx,
+                "app_id": entry["app_id"],
+                "action_kind": entry["action_kind"],
+                "input_backend": entry["input_backend"],
+                "hardware_input_events": [
+                    {
+                        "backend": entry["input_backend"],
+                        "action": audit_action,
+                        "timestamp_ms": idx * 50,
+                    }
+                ],
+                "pre_capture_sha256": entry["before_sha256"],
+                "post_capture_sha256": entry["after_sha256"],
+                "changed_pixel_ratio": entry["changed_ratio"],
+                "purity_entry_hash": entry["entry_hash"],
+                "prev_hash": prev_audit_hash,
+            }
+            audit_hash = compute_receipt_chain_hash(audit_entry, prev_audit_hash)
+            audit_entry["chain_hash"] = audit_hash
+            prev_audit_hash = audit_hash
+            lines.append(json.dumps(audit_entry, sort_keys=True))
+        receipt_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
         receipt_path_str = str(receipt_file)
 
     return ReaperMasteringPlanResult(

@@ -656,7 +656,9 @@ def verify_orchestral_mix_wav(
     *,
     min_duration_s: float = 1.0,
     min_sample_rate: int = 22050,
+    min_rms: float = 0.01,
     min_dynamic_range_db: float = 3.0,
+    min_active_bands: int = 3,
 ) -> dict[str, Any]:
     """Fail-closed spectral and dynamic-range verification for an exported orchestral WAV."""
     path = Path(wav_path)
@@ -697,8 +699,10 @@ def verify_orchestral_mix_wav(
 
     peak = max(abs(s) for s in samples)
     rms = math.sqrt(sum(s * s for s in samples) / len(samples))
-    if rms < 1e-4 or peak < 1e-3:
-        failures.append(f"silence detected (rms={rms:.6f}, peak={peak:.6f})")
+    if rms <= min_rms or peak < 1e-3:
+        failures.append(
+            f"silence/near-silence detected (rms={rms:.6f}, peak={peak:.6f}, min_rms={min_rms:.6f})"
+        )
 
     estimated_lufs = round(20.0 * math.log10(max(rms, 1e-9)) - 0.691, 3)
 
@@ -724,9 +728,11 @@ def verify_orchestral_mix_wav(
     band_ratios = _compute_band_energies(samples, sample_rate)
     active_bands = sum(1 for ratio in band_ratios.values() if ratio >= 0.01)
     max_band_ratio = max(band_ratios.values()) if band_ratios else 0.0
-    if active_bands < 2 or max_band_ratio > 0.95:
+    if active_bands < min_active_bands or max_band_ratio > 0.95:
         failures.append(
-            f"narrowband/single-tone signal rejected (active_bands={active_bands}, band_ratios={band_ratios})"
+            f"narrowband/single-tone signal rejected (active_bands={active_bands}, "
+            f"min_active_bands={min_active_bands}, max_band_ratio={max_band_ratio:.4f}, "
+            f"band_ratios={band_ratios})"
         )
 
     passed = not failures
@@ -859,7 +865,7 @@ class DawOrchestralMixerAdapter:
 
         wav_verification: dict[str, Any] | None = None
         integrated_lufs = active_spec.master_lufs_target
-        wav_path = context.get("wav_path")
+        wav_path = context.get("wav_path") or context.get("audio_path")
         if wav_path is not None:
             wav_verification = verify_orchestral_mix_wav(wav_path)
             if not wav_verification["passed"]:

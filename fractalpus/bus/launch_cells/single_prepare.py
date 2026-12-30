@@ -101,7 +101,7 @@ def prepare_launch_one_context(
             print(err_p, file=sys.stderr, flush=True)
             return {"exit_code": 2}
 
-    proj_id = ob.resolve_project_id(args.project_id, cwd=resolved_cwd)
+    proj_id = ob.resolve_project_id(getattr(args, "project_id", ""), cwd=resolved_cwd)
     out_dir, _done_sentinel_str = ob._validate_and_resolve_output_dir(
         str(getattr(args, "output_dir", "") or ""),
         slot=args.slot,
@@ -160,7 +160,7 @@ def prepare_launch_one_context(
                 brief_text = f"{prev_brief.rstrip()}\n\n{section}" if prev_brief.strip() else section
                 brief_text = lf.preserve_leading_slash_command_across(prev_brief, brief_text)
 
-    tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+    tags = [t.strip() for t in str(getattr(args, "tags", "") or "").split(",") if t.strip()]
     inferred_lvl, inferred_role = ob._infer_level_and_role(slot=args.slot, tags=tags, title=args.title)
     is_sniper = bool(getattr(args, "sniper", False))
     sniper_files: list[str] = []
@@ -257,7 +257,7 @@ def prepare_launch_one_context(
         raw_issue = standalone_issue
     epic_val = raw_epic or parent_issue_val or standalone_issue
     is_l3 = norm_bus_lvl == "l3"
-    is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
+    is_no_gh = bool(getattr(args, "no_gh_issue", False) or ((not is_l3) and parent_issue_val and not raw_issue))
 
     explicit_one_model = str(args.model or "").strip()
     route_exec = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="bus-route-model")

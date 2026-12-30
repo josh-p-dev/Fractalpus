@@ -134,8 +134,6 @@ def _resolve_effective_shifts_dir(
 ) -> pathlib.Path | None:
     if str(shifts_dir or "").strip():
         return pathlib.Path(shifts_dir)
-    if str(repo_root or "").strip():
-        return pathlib.Path(repo_root) / ".ops" / "shifts"
     try:
         cand = ob._resolve_shifts_dir_for_manifest(
             {}, shifts_dir=shifts_dir, repo_root=repo_root
@@ -143,7 +141,9 @@ def _resolve_effective_shifts_dir(
         if cand is not None:
             return pathlib.Path(cand)
     except Exception:
-        return None
+        pass
+    if str(repo_root or "").strip():
+        return pathlib.Path(repo_root) / ".ops" / "shifts"
     return None
 
 
@@ -391,10 +391,23 @@ def rebind_children(
     )
     valid_card_paths: list[pathlib.Path] = []
     if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
-        try:
-            candidate_files = sorted(resolved_shifts_dir.glob("*.json"))
-        except OSError:
-            candidate_files = []
+        scan_dirs: list[pathlib.Path] = []
+        active_dir = resolved_shifts_dir / "active"
+        if active_dir.is_dir():
+            scan_dirs.append(active_dir)
+        scan_dirs.append(resolved_shifts_dir)
+        candidate_files: list[pathlib.Path] = []
+        seen_names: set[str] = set()
+        for scan_dir in scan_dirs:
+            try:
+                files = sorted(scan_dir.glob("*.json"))
+            except OSError:
+                continue
+            for f in files:
+                if f.name in seen_names:
+                    continue
+                seen_names.add(f.name)
+                candidate_files.append(f)
         for p in candidate_files:
             if _is_manifest_filename(p.name):
                 skipped_manifests.append(p.name)
@@ -478,12 +491,16 @@ def rebind_children(
             result, rc = ob.org_bus_supervisor.rebind_children(**rebind_kwargs)
 
             if isinstance(result, dict):
+                staged_to_real = {str(s): str(r) for s, r in staged_card_paths.items()}
                 rebound_list = result.get("rebound")
                 if isinstance(rebound_list, list):
                     for rec in rebound_list:
                         if isinstance(rec, dict) and isinstance(rec.get("cards_updated"), list):
                             rec["cards_updated"] = [
-                                _rewrite_staged_path(str(cp), staging_dir, resolved_shifts_dir)
+                                staged_to_real.get(
+                                    str(pathlib.Path(str(cp)).resolve()),
+                                    _rewrite_staged_path(str(cp), staging_dir, resolved_shifts_dir),
+                                )
                                 for cp in rec["cards_updated"]
                             ]
     else:

@@ -14,13 +14,14 @@ Pure Python 3.10+ stdlib + in-repo Fractalpus imports only. Zero network calls.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import contextlib
 import hashlib
 import hmac
 import json
-from pathlib import Path
 import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -82,6 +83,7 @@ class HoldoutFingerprint:
     task_id_sha256: str
     prompt_sha256: str
     prompt_ngram_hashes: tuple[str, ...]
+    solution_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -90,7 +92,7 @@ class ContaminationFinding:
 
     artifact_path: str
     store_kind: str
-    match_type: str  # "task_id_exact" | "task_id_hash" | "prompt_hash" | "prompt_ngram_match"
+    match_type: str  # "task_id_exact" | "task_id_hash" | "prompt_hash" | "prompt_ngram_match" | "solution_hash"
     cluster_id: str
     task_id_sha256: str
     evidence_sha256: str
@@ -171,7 +173,7 @@ def _compute_ngram_hashes(
     if n_tokens < _MIN_NGRAM_TOKENS:
         return ()
 
-    effective_window = window_size if n_tokens >= window_size else n_tokens
+    effective_window = min(window_size, n_tokens)
     seen: set[str] = set()
     hashes: list[str] = []
     for idx in range(n_tokens - effective_window + 1):
@@ -222,16 +224,28 @@ def _extract_cluster_fields(item: Any) -> tuple[str, str, str] | None:
     return cluster_id, task_id, prompt
 
 
+def _extract_cluster_solution(item: Any) -> str:
+    if item is None:
+        return ""
+    if isinstance(item, Mapping):
+        raw_solution = item.get("canonical_solution")
+    else:
+        raw_solution = getattr(item, "canonical_solution", None)
+    return str(raw_solution) if raw_solution is not None else ""
+
+
 def _fingerprint_digest(fingerprints: Sequence[HoldoutFingerprint]) -> str:
-    payload = [
-        {
+    payload: list[dict[str, Any]] = []
+    for fp in fingerprints:
+        entry: dict[str, Any] = {
             "cluster_id": fp.cluster_id,
             "task_id_sha256": fp.task_id_sha256,
             "prompt_sha256": fp.prompt_sha256,
             "prompt_ngram_hashes": list(fp.prompt_ngram_hashes),
         }
-        for fp in fingerprints
-    ]
+        if fp.solution_sha256:
+            entry["solution_sha256"] = fp.solution_sha256
+        payload.append(entry)
     return _sha256_text(_canonical_json(payload))
 
 
@@ -300,6 +314,7 @@ class _FingerprintIndex:
         self.task_id_patterns: list[tuple[re.Pattern[str], HoldoutFingerprint]] = []
         self.by_task_id_hash: dict[str, list[HoldoutFingerprint]] = {}
         self.by_prompt_hash: dict[str, list[HoldoutFingerprint]] = {}
+        self.by_solution_hash: dict[str, list[HoldoutFingerprint]] = {}
         self.by_ngram_hash: dict[str, list[HoldoutFingerprint]] = {}
         self.ngram_lengths: set[int] = set()
 
@@ -330,6 +345,10 @@ class _FingerprintIndex:
             if fp.prompt_sha256:
                 self.by_prompt_hash.setdefault(
                     fp.prompt_sha256.lower(), []
+                ).append(fp)
+            if fp.solution_sha256:
+                self.by_solution_hash.setdefault(
+                    fp.solution_sha256.lower(), []
                 ).append(fp)
             if fp.prompt_ngram_hashes:
                 for ng_hash in fp.prompt_ngram_hashes:
@@ -449,8 +468,8 @@ def _scan_text(
                 _record("task_id_exact", fp, ev_sha, line_no)
                 line_level_matches.add(("task_id_exact", fp.cluster_id, ev_sha))
 
-        # 2. SHA-256 digests matching task_id_hash or prompt_hash.
-        if index.by_task_id_hash or index.by_prompt_hash:
+        # 2. SHA-256 digests matching task_id_hash, prompt_hash, or solution_hash.
+        if index.by_task_id_hash or index.by_prompt_hash or index.by_solution_hash:
             for hex_match in _SHA256_HEX_RE.findall(line):
                 digest = hex_match.lower()
                 for fp in index.by_task_id_hash.get(digest, ()):
@@ -459,15 +478,21 @@ def _scan_text(
                 for fp in index.by_prompt_hash.get(digest, ()):
                     _record("prompt_hash", fp, digest, line_no)
                     line_level_matches.add(("prompt_hash", fp.cluster_id, digest))
+                for fp in index.by_solution_hash.get(digest, ()):
+                    _record("solution_hash", fp, digest, line_no)
+                    line_level_matches.add(("solution_hash", fp.cluster_id, digest))
 
-        # 3. Full normalized line matching a prompt hash.
-        if index.by_prompt_hash:
+        # 3. Full normalized line matching a prompt hash or solution hash.
+        if index.by_prompt_hash or index.by_solution_hash:
             norm_line = _normalize_text(line)
             if norm_line:
                 line_sha = _sha256_text(norm_line)
                 for fp in index.by_prompt_hash.get(line_sha, ()):
                     _record("prompt_hash", fp, line_sha, line_no)
                     line_level_matches.add(("prompt_hash", fp.cluster_id, line_sha))
+                for fp in index.by_solution_hash.get(line_sha, ()):
+                    _record("solution_hash", fp, line_sha, line_no)
+                    line_level_matches.add(("solution_hash", fp.cluster_id, line_sha))
 
         # 4. Word n-gram hash matches within the line.
         if index.by_ngram_hash:
@@ -479,9 +504,9 @@ def _scan_text(
                         ("prompt_ngram_match", fp.cluster_id, ng_hash)
                     )
 
-    # Full-text pass catches prompts/n-grams wrapped across multiple lines.
+    # Full-text pass catches prompts/solutions/n-grams wrapped across multiple lines.
     if len(lines) > 1 or line_number_override is not None:
-        if index.by_prompt_hash:
+        if index.by_prompt_hash or index.by_solution_hash:
             norm_full = _normalize_text(text)
             if norm_full:
                 full_sha = _sha256_text(norm_full)
@@ -492,6 +517,13 @@ def _scan_text(
                         or triple not in line_level_matches
                     ):
                         _record("prompt_hash", fp, full_sha, None)
+                for fp in index.by_solution_hash.get(full_sha, ()):
+                    triple = ("solution_hash", fp.cluster_id, full_sha)
+                    if (
+                        line_number_override is not None
+                        or triple not in line_level_matches
+                    ):
+                        _record("solution_hash", fp, full_sha, None)
 
         if index.by_ngram_hash:
             full_ngrams = _iter_token_ngram_hashes(text, index.ngram_lengths)
@@ -608,6 +640,9 @@ def build_holdout_fingerprints(
         norm_prompt = _normalize_text(prompt)
         prompt_sha256 = _sha256_text(norm_prompt) if norm_prompt else ""
         ngram_hashes = _compute_ngram_hashes(prompt) if norm_prompt else ()
+        solution = _extract_cluster_solution(item)
+        norm_solution = _normalize_text(solution)
+        solution_sha256 = _sha256_text(norm_solution) if norm_solution else ""
         fingerprints.append(
             HoldoutFingerprint(
                 cluster_id=cluster_id,
@@ -615,6 +650,7 @@ def build_holdout_fingerprints(
                 task_id_sha256=task_id_sha256,
                 prompt_sha256=prompt_sha256,
                 prompt_ngram_hashes=ngram_hashes,
+                solution_sha256=solution_sha256,
             )
         )
     return tuple(fingerprints)
@@ -639,18 +675,20 @@ def _resolve_candidate_ops_dirs(root: Path) -> list[Path]:
     _add(root / ".ops")
 
     # Resolve shared/effective .ops for linked git worktrees (matches scar_store.py).
-    try:
+    with contextlib.suppress(ImportError, OSError, ValueError, RuntimeError):
         from fractalpus.graveyard_cells.scar_store import resolve_graveyard_path
 
         _add(resolve_graveyard_path(root).parent)
-    except Exception:
-        pass
 
     # Pure-filesystem git worktree fallback (.git file -> gitdir -> commondir -> .ops).
     dot_git = root / ".git"
     if dot_git.is_file():
-        try:
-            first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            first_line = (
+                dot_git.read_text(encoding="utf-8", errors="replace")
+                .splitlines()[0]
+                .strip()
+            )
             if first_line.lower().startswith("gitdir:"):
                 raw_gitdir = first_line.split(":", 1)[1].strip()
                 gitdir = Path(raw_gitdir)
@@ -658,15 +696,15 @@ def _resolve_candidate_ops_dirs(root: Path) -> list[Path]:
                     gitdir = (root / gitdir).resolve()
                 commondir_file = gitdir / "commondir"
                 if commondir_file.is_file():
-                    raw_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    raw_common = commondir_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).strip()
                     common_git = Path(raw_common)
                     if not common_git.is_absolute():
                         common_git = (gitdir / common_git).resolve()
                     _add(common_git.parent / ".ops")
                 elif gitdir.parent.name == "worktrees":
                     _add(gitdir.parent.parent.parent / ".ops")
-        except Exception:
-            pass
 
     return ops_dirs
 
@@ -764,12 +802,6 @@ def discover_rsi_artifact_paths(
                 for path in sorted(tdir.rglob("*")):
                     if path.is_file():
                         candidates.append((path, "tablet"))
-
-        smartscripts_dir = ops_dir / "smartscripts"
-        if smartscripts_dir.is_dir():
-            for path in sorted(smartscripts_dir.rglob("*")):
-                if path.is_file() and path.suffix.lower() != ".lock":
-                    candidates.append((path, "smartscript"))
 
     if extra_paths:
         for raw_extra in extra_paths:
@@ -974,14 +1006,14 @@ __all__ = [
     "CONTAMINATION_GUARD_SCHEMA_VERSION",
     "STATUS_CLEAN",
     "STATUS_CONTAMINATED",
-    "HoldoutContaminationError",
-    "HoldoutFingerprint",
     "ContaminationFinding",
     "ContaminationScanReport",
+    "HoldoutContaminationError",
+    "HoldoutFingerprint",
     "build_holdout_fingerprints",
     "discover_rsi_artifact_paths",
-    "scan_payload_for_contamination",
     "scan_for_holdout_contamination",
+    "scan_payload_for_contamination",
     "verify_clean_holdout_preflight",
     "verify_contamination_report_seal",
 ]

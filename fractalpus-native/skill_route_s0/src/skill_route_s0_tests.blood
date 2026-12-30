@@ -99,3 +99,18 @@ test "check_secrets_json detects secret prefixes without literal tokens" {
     assert(std.text.contains(r_pem, "\"has_secret\":true"))
     assert(std.text.contains(r_pem, "\"matched_label\":\"PRIVATE KEY\""))
 }
+
+priv fn test_run_cli_args_entrypoint() needs { std.sys.Stdio } {
+    let v_args = ["--version"]
+    assert(run_cli_args(v_args) == 0u8)
+    let s_args = ["self-test"]
+    assert(run_cli_args(s_args) == 0u8)
+    let bad_args = ["nonexistent-cmd"]
+    assert(run_cli_args(bad_args) == 2u8)
+}
+
+test "run_cli_args handles version, self-test, and unknown command" {
+    provide { std.sys.Host } {
+        test_run_cli_args_entrypoint()
+    }
+}

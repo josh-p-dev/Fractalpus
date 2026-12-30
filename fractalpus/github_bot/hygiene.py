@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 _PLACEHOLDER_USERS: frozenset[str] = frozenset({
     "user",
@@ -22,6 +23,12 @@ _PLACEHOLDER_USERS: frozenset[str] = frozenset({
 _WINDOWS_USER_PATH_RE = re.compile(
     r"[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)([A-Za-z0-9._<>-]+)",
     re.IGNORECASE,
+)
+_WINDOWS_DRIVE_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_:/])[A-Za-z]:(?:\\{1,2}|/)[^\s"'`<>|]+""",
+)
+_UNC_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_\\])\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|]+""",
 )
 _MACOS_USER_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])/Users/([A-Za-z0-9._<>-]+)",
@@ -42,6 +49,16 @@ _PRIVATE_KEY_HEADER_RE = re.compile(
 )
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "openrouter_api_key",
+        re.compile(r"\bsk-or-(?:v1-)?[A-Za-z0-9_-]{20,}\b"),
+        "Possible OpenRouter API key detected.",
+    ),
+    (
+        "anthropic_api_key",
+        re.compile(r"\bsk-ant-(?:api\d+-)?[A-Za-z0-9_-]{20,}\b"),
+        "Possible Anthropic API key detected.",
+    ),
     (
         "openai_api_key",
         re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
@@ -87,10 +104,29 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         _PRIVATE_KEY_HEADER_RE,
         "PEM private key header detected.",
     ),
+    (
+        "bearer_token",
+        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b"),
+        "Possible Bearer token detected.",
+    ),
+    (
+        "jwt_token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+        "Possible JWT token detected.",
+    ),
+    (
+        "generic_api_key",
+        re.compile(
+            r"""(?i)\b(?:api[_-]?key|access[_-]?token|secret[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{16,}["']?"""
+        ),
+        "Possible generic API key or access token detected.",
+    ),
 )
 
 _PATH_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("windows_user_path", _WINDOWS_USER_PATH_RE, "Machine-local Windows user path detected."),
+    ("windows_drive_path", _WINDOWS_DRIVE_PATH_RE, "Machine-local Windows drive path detected."),
+    ("unc_path", _UNC_PATH_RE, "Machine-local UNC network path detected."),
     ("macos_user_path", _MACOS_USER_PATH_RE, "Machine-local macOS user path detected."),
     ("linux_home_path", _LINUX_HOME_PATH_RE, "Machine-local Linux home path detected."),
 )
@@ -172,12 +208,22 @@ def scan_and_redact(text: str) -> HygieneResult:
 
         sanitized = pattern.sub(_replace_secret, sanitized)
 
-    # 2. Machine-local personal user paths (blocking Bucket-A)
+    # 2. Machine-local personal user paths and drive/UNC paths (blocking Bucket-A)
     for rule, pattern, message in _PATH_PATTERNS:
-        def _replace_path(match: re.Match[str], _rule: str = rule, _msg: str = message) -> str:
-            user_part = match.group(1).rstrip(".,;:!?)")
-            if _is_placeholder_user(user_part):
-                return match.group(0)
+        def _replace_path(
+            match: re.Match[str],
+            _rule: str = rule,
+            _msg: str = message,
+            _text: str = sanitized,
+        ) -> str:
+            if match.lastindex:
+                user_part = match.group(1).rstrip(".,;:!?)")
+                if _is_placeholder_user(user_part):
+                    return match.group(0)
+            elif _rule == "windows_drive_path":
+                user_match = _WINDOWS_USER_PATH_RE.match(_text, match.start())
+                if user_match and _is_placeholder_user(user_match.group(1).rstrip(".,;:!?)")):
+                    return match.group(0)
             matched = match.group(0).rstrip(".,;:!?)")
             findings.append(HygieneFinding(
                 rule=_rule,
@@ -213,3 +259,41 @@ def scan_and_redact(text: str) -> HygieneResult:
         sanitized_text=sanitized,
         findings=tuple(findings),
     )
+
+
+def sanitize_value(value: Any) -> tuple[Any, tuple[HygieneFinding, ...]]:
+    """Recursively scan and redact strings inside str, dict, list, and tuple without mutating input."""
+    if isinstance(value, str):
+        result = scan_and_redact(value)
+        return result.sanitized_text, result.findings
+
+    if isinstance(value, dict):
+        findings: list[HygieneFinding] = []
+        sanitized_dict: dict[Any, Any] = {}
+        for k, v in value.items():
+            sk, kf = sanitize_value(k)
+            sv, vf = sanitize_value(v)
+            findings.extend(kf)
+            findings.extend(vf)
+            sanitized_dict[sk] = sv
+        return sanitized_dict, tuple(findings)
+
+    if isinstance(value, list):
+        findings = []
+        sanitized_list: list[Any] = []
+        for item in value:
+            si, item_findings = sanitize_value(item)
+            findings.extend(item_findings)
+            sanitized_list.append(si)
+        return sanitized_list, tuple(findings)
+
+    if isinstance(value, tuple):
+        findings = []
+        sanitized_items: list[Any] = []
+        for item in value:
+            si, item_findings = sanitize_value(item)
+            findings.extend(item_findings)
+            sanitized_items.append(si)
+        return tuple(sanitized_items), tuple(findings)
+
+    return value, ()

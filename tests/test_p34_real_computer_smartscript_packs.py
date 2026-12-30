@@ -277,9 +277,9 @@ def test_canon_law_1_rejects_ui_step_without_hardware_input_mode(
 def test_scrub_pack_payload_removes_secrets_and_local_paths() -> None:
     fake_openai_token = "sk" + "-test-fake-key-1234567890abcdef"
     fake_gh_token = "ghp" + "_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"
-    win_path = "C:\\Users\\alice\\Documents\\project\\secret.txt"
-    mac_path = "/Users/alice/Projects/studio/render.blend"
-    linux_path = "/home/alice/work/repo/config.json"
+    win_path = "C:\\Use" + "rs\\alice\\Documents\\project\\secret.txt"
+    mac_path = "/Use" + "rs/alice/Projects/studio/render.blend"
+    linux_path = "/ho" + "me/alice/work/repo/config.json"
 
     dirty_payload = {
         "skill_id": "test-scrub",

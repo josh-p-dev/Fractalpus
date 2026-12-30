@@ -187,7 +187,7 @@ test "release_respects_fencing_token" {
     }
 }
 
-priv fn test_cli_helper(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Random } {
+priv fn test_cli_helper(args: [str]) -> u8 needs { std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         run_cli(args)
     }

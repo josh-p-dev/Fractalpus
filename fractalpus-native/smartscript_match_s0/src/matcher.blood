@@ -195,12 +195,12 @@ priv fn token_overlap_count(a: [str], b: [str]) -> u64 {
 priv fn has_all_required_tags(entry_tags: [str], required_tags: [str]) -> bool {
     for i in 0u64..required_tags.len() {
         let req = to_lower_ascii(required_tags[i])
-        let found = false
-        for j in 0u64..entry_tags.len() {
+        let found = for j in 0u64..entry_tags.len() {
             if (to_lower_ascii(entry_tags[j]) == req) {
-                found = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if (!found) {
             return false

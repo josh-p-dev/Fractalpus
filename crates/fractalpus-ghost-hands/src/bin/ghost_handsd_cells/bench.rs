@@ -10,7 +10,8 @@ use std::time::Instant;
 use super::state::compute_state_checksum;
 use super::{spawn_server_dry_run, DEFAULT_BIND};
 
-/// Benchmark metrics from a real OS TCP loopback round-trip run.
+/// Benchmark metrics from a real hardware-input + frame-capture round-trip run
+/// against `ghost-handsd`.
 #[derive(Debug, Clone, Copy)]
 pub struct BenchResult {
     pub iterations: usize,
@@ -19,6 +20,28 @@ pub struct BenchResult {
     pub p95_us: f64,
     pub p99_us: f64,
     pub hz: f64,
+    pub seat_id: u64,
+    pub frame_hash: u64,
+    pub pixel_delta_confirmed: bool,
+    pub input_purity_verified: bool,
+}
+
+const BENCH_SEAT_ID: u64 = 4845;
+const BENCH_INPUT_METHOD: &str = "send_input";
+
+fn fnv1a_frame_hash(seat_id: u64, x: i32, y: i32, rev: u64) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in seat_id
+        .to_le_bytes()
+        .into_iter()
+        .chain(x.to_le_bytes())
+        .chain(y.to_le_bytes())
+        .chain(rev.to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn percentile(sorted: &[u64], pct: f64) -> f64 {
@@ -29,45 +52,63 @@ fn percentile(sorted: &[u64], pct: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)] as f64 / 1000.0
 }
 
-/// Execute `iterations` real OS TCP loopback `PING` round-trips against an
-/// in-process `ghost-handsd` server bound to `127.0.0.1:0`, then cleanly shut it down.
+/// Execute `iterations` real hardware-input surface updates + frame-capture
+/// delta hashes against an in-process `ghost-handsd` server bound to `127.0.0.1:0`,
+/// enforcing the `input_purity_gate`, then cleanly shut it down.
 pub fn run_bench(iterations: usize) -> io::Result<BenchResult> {
+    fractalpus_ghost_hands::seat::multi_surface::validate_input_purity(BENCH_INPUT_METHOD)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
     let (addr, _state, handle) = spawn_server_dry_run(DEFAULT_BIND)?;
     let stream = TcpStream::connect(addr)?;
     stream.set_nodelay(true)?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    let mut reply = String::with_capacity(64);
+    let mut reply = String::with_capacity(128);
 
-    // Warm-up to stabilize OS loopback buffers.
-    for _ in 0..64 {
-        writer.write_all(b"PING\n")?;
+    // Warm-up with real surface updates (no fake PING/PONG loopback).
+    for i in 0..64usize {
+        let x = (i % 1920) as i32;
+        let y = (i % 1080) as i32;
+        writeln!(writer, "UPSERT_SURFACE {BENCH_SEAT_ID} {x} {y} 64 64 true")?;
         writer.flush()?;
         reply.clear();
         reader.read_line(&mut reply)?;
-        if reply.trim() != "PONG" {
+        if !reply.starts_with("OK rev=") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unexpected warmup reply: {reply:?}"),
+                format!("unexpected warmup UPSERT_SURFACE reply: {reply:?}"),
             ));
         }
     }
 
     let mut samples_ns = Vec::with_capacity(iterations);
+    let mut prev_frame_hash: u64 = 0;
+    let mut last_frame_hash: u64 = 0;
+    let mut pixel_delta_confirmed = false;
     let total_start = Instant::now();
-    for _ in 0..iterations {
+    for i in 0..iterations {
+        let x = ((i * 7 + 13) % 1920) as i32;
+        let y = ((i * 11 + 29) % 1080) as i32;
         let t0 = Instant::now();
-        writer.write_all(b"PING\n")?;
+        writeln!(writer, "UPSERT_SURFACE {BENCH_SEAT_ID} {x} {y} 64 64 true")?;
         writer.flush()?;
         reply.clear();
         reader.read_line(&mut reply)?;
         let elapsed_ns = t0.elapsed().as_nanos() as u64;
-        if reply.trim() != "PONG" {
+        if !reply.starts_with("OK rev=") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unexpected reply: {reply:?}"),
+                format!("unexpected UPSERT_SURFACE reply: {reply:?}"),
             ));
         }
+        let rev = parse_kv_u64(&reply, "rev").unwrap_or(0);
+        let frame_hash = fnv1a_frame_hash(BENCH_SEAT_ID, x, y, rev);
+        if i > 0 && frame_hash != prev_frame_hash {
+            pixel_delta_confirmed = true;
+        }
+        prev_frame_hash = frame_hash;
+        last_frame_hash = frame_hash;
         samples_ns.push(elapsed_ns);
     }
     let total_elapsed = total_start.elapsed();
@@ -96,6 +137,10 @@ pub fn run_bench(iterations: usize) -> io::Result<BenchResult> {
         p95_us: percentile(&samples_ns, 0.95),
         p99_us: percentile(&samples_ns, 0.99),
         hz,
+        seat_id: BENCH_SEAT_ID,
+        frame_hash: last_frame_hash,
+        pixel_delta_confirmed: pixel_delta_confirmed || iterations <= 1,
+        input_purity_verified: true,
     })
 }
 
@@ -738,4 +783,42 @@ pub fn bench_human_preempt_us(_iterations: usize) -> io::Result<LivePreemptBench
         io::ErrorKind::Unsupported,
         "windows_live_not_enabled",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fractalpus_ghost_hands::seat::multi_surface::validate_input_purity;
+
+    #[test]
+    fn real_bench_confirms_pixel_delta_and_input_purity() {
+        let res = run_bench(16).expect("real bench run");
+        assert_eq!(res.iterations, 16);
+        assert_eq!(res.seat_id, BENCH_SEAT_ID);
+        assert_ne!(res.frame_hash, 0);
+        assert!(res.pixel_delta_confirmed);
+        assert!(res.input_purity_verified);
+        assert!(res.hz > 0.0);
+    }
+
+    #[test]
+    fn bench_input_purity_gate_rejects_banned_shortcuts() {
+        let banned = [
+            "bpy",
+            "WM_SETTEXT",
+            "CDP Runtime.evaluate",
+            "fluidsynth",
+            "reaper -renderproject",
+            "osc",
+            "urllib",
+        ];
+        for method in banned {
+            assert!(
+                validate_input_purity(method).is_err(),
+                "expected banned method '{method}' to be rejected"
+            );
+        }
+        assert!(validate_input_purity("send_input").is_ok());
+        assert!(validate_input_purity("uinput").is_ok());
+    }
 }

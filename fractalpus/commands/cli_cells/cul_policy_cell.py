@@ -68,8 +68,11 @@ def cmd_cul_policy(args: argparse.Namespace) -> int:
             ctx = _build_action_context(args)
             evaluation = engine.evaluate(ctx)
             sanitized = ctx.sanitized_dict()
+            policy_ok = engine.is_healthy
             payload = {
-                "ok": True,
+                "ok": policy_ok,
+                "policy_ok": policy_ok,
+                "policy_error": engine.load_error,
                 "evaluation": evaluation.to_dict(),
                 "action_context": sanitized,
             }
@@ -82,8 +85,10 @@ def cmd_cul_policy(args: argparse.Namespace) -> int:
                 ),
                 f"matched_rules={','.join(evaluation.matched_rules) or 'none'} reason={evaluation.reason}",
             ]
+            if engine.load_error:
+                lines.append(f"policy_error={engine.load_error}")
             _emit(payload, as_json=as_json, text_lines=lines)
-            return 0
+            return 0 if policy_ok else 1
 
         if subcmd == "approve":
             ctx = _build_action_context(args)
@@ -138,9 +143,13 @@ def cmd_cul_policy(args: argparse.Namespace) -> int:
             audit_log = _load_audit_log(audit_log_path)
             chain_ok, chain_errors = audit_log.verify_chain()
             audit_summary = audit_log.summary()
+            policy_ok = engine.is_healthy
+            overall_ok = policy_ok and chain_ok
             action_classes = sorted({rule.action_class.value for rule in engine.rules})
             payload = {
-                "ok": chain_ok,
+                "ok": overall_ok,
+                "policy_ok": policy_ok,
+                "policy_error": engine.load_error,
                 "rule_count": len(engine.rules),
                 "action_classes": action_classes,
                 "audit": audit_summary,
@@ -149,7 +158,7 @@ def cmd_cul_policy(args: argparse.Namespace) -> int:
             }
             lines = [
                 (
-                    f"status={'OK' if chain_ok else 'FAIL'} "
+                    f"status={'OK' if overall_ok else 'FAIL'} "
                     f"rules={len(engine.rules)} "
                     f"action_classes={','.join(action_classes) or 'none'}"
                 ),
@@ -161,10 +170,12 @@ def cmd_cul_policy(args: argparse.Namespace) -> int:
                     f"chain_ok={chain_ok}"
                 ),
             ]
+            if engine.load_error:
+                lines.append(f"policy_error={engine.load_error}")
             if chain_errors:
                 lines.append(f"chain_errors={chain_errors}")
             _emit(payload, as_json=as_json, text_lines=lines)
-            return 0 if chain_ok else 1
+            return 0 if overall_ok else 1
 
         return 2
     except (OSError, RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:

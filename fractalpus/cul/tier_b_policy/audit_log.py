@@ -5,13 +5,34 @@ Pure Python 3.10+ standard library implementation.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import threading
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[resolved] = lock
+        return lock
 
 
 class AuditLogError(RuntimeError):
@@ -37,7 +58,28 @@ class TierBAuditLog:
 
     def __init__(self, audit_path: str | Path | None = None) -> None:
         self._audit_path = Path(audit_path) if audit_path is not None else DEFAULT_AUDIT_LOG_PATH
-        self._lock = threading.Lock()
+        self._lock = _get_path_lock(self._audit_path)
+
+    @contextlib.contextmanager
+    def _acquire_lock(self) -> Iterator[None]:
+        """Acquire both a shared per-path thread lock and a cross-OS process file lock."""
+        with self._lock:
+            self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self._audit_path.with_suffix(self._audit_path.suffix + ".lock")
+            with lock_path.open("a+b") as lock_fh:
+                if os.name == "nt":
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if os.name == "nt":
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     @property
     def audit_path(self) -> Path:
@@ -79,7 +121,7 @@ class TierBAuditLog:
                 f"receipt must be a Mapping or expose to_dict(), got {type(receipt).__name__}"
             )
 
-        with self._lock:
+        with self._acquire_lock():
             self._audit_path.parent.mkdir(parents=True, exist_ok=True)
             index, prev_hash = self._read_tail_locked()
             entry = dict(raw_dict)
@@ -94,7 +136,7 @@ class TierBAuditLog:
 
     def read_all(self) -> list[dict[str, Any]]:
         """Read and parse all entries from the audit log, returning ``[]`` if absent."""
-        with self._lock:
+        with self._acquire_lock():
             if not self._audit_path.exists():
                 return []
             raw = self._audit_path.read_text(encoding="utf-8")
@@ -107,7 +149,7 @@ class TierBAuditLog:
 
     def verify_chain(self) -> tuple[bool, list[str]]:
         """Verify sequential indices, ``prev_hash`` links, and SHA-256 ``entry_hash`` values."""
-        with self._lock:
+        with self._acquire_lock():
             if not self._audit_path.exists():
                 return True, []
             raw = self._audit_path.read_text(encoding="utf-8")

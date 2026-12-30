@@ -275,15 +275,41 @@ def _write_request_jsonl(request_path: str | Path, request: ApprovalRequest) -> 
         fh.flush()
 
 
-def _read_last_jsonl_entry(response_path: str | Path) -> Any | None:
+_CONSUMED_LEDGER_LOCK = threading.Lock()
+_CONSUMED_LEDGER_ENTRIES: dict[Path, set[tuple[int, str]]] = {}
+
+
+def _read_matching_jsonl_entry(response_path: str | Path, request_id: str) -> Mapping[str, Any] | None:
+    """Return the first unconsumed JSON object matching *request_id* and consume it atomically.
+
+    ID-less entries and entries for other ``request_id`` values are never accepted.
+    """
     path = Path(response_path)
     if not path.exists():
         return None
-    content = path.read_text(encoding="utf-8")
-    lines = [line.strip() for line in content.splitlines() if line.strip()]
-    if not lines:
-        return None
-    return lines[-1]
+    resolved = path.resolve()
+    with _CONSUMED_LEDGER_LOCK:
+        consumed = _CONSUMED_LEDGER_ENTRIES.setdefault(resolved, set())
+        content = path.read_text(encoding="utf-8")
+        for idx, raw_line in enumerate(content.splitlines()):
+            stripped = raw_line.strip()
+            if not stripped or not stripped.startswith("{"):
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, Mapping):
+                continue
+            entry_req_id = parsed.get("request_id")
+            if not isinstance(entry_req_id, str) or entry_req_id != request_id:
+                continue
+            key = (idx, entry_req_id)
+            if key in consumed:
+                continue
+            consumed.add(key)
+            return parsed
+    return None
 
 
 def _run_in_daemon_thread(fn: Callable[[], Any], timeout_s: float) -> Any:
@@ -308,14 +334,20 @@ def _run_in_daemon_thread(fn: Callable[[], Any], timeout_s: float) -> Any:
     return result_box.get("value")
 
 
-def _parse_tui_payload(payload: Any, request_id: str) -> ApprovalDecision:
+def _parse_tui_payload(
+    payload: Any, request_id: str, *, require_request_id: bool = False
+) -> ApprovalDecision:
     raw_input = ""
     operator_note = ""
     decision_str = ""
 
     if isinstance(payload, Mapping):
         raw_input = json.dumps(dict(payload), sort_keys=True)
-        if "request_id" in payload and str(payload["request_id"]) != request_id:
+        if require_request_id and "request_id" not in payload:
+            raise ApprovalChannelError("missing_request_id")
+        if "request_id" in payload and (
+            not isinstance(payload["request_id"], str) or payload["request_id"] != request_id
+        ):
             raise ApprovalChannelError("request_id_mismatch")
         raw_decision = payload.get("decision")
         if not isinstance(raw_decision, str):
@@ -335,7 +367,9 @@ def _parse_tui_payload(payload: Any, request_id: str) -> ApprovalDecision:
                 raise ApprovalChannelError("invalid_json") from exc
             if not isinstance(parsed, Mapping):
                 raise ApprovalChannelError("invalid_json_object")
-            return _parse_tui_payload(parsed, request_id)
+            return _parse_tui_payload(parsed, request_id, require_request_id=require_request_id)
+        if require_request_id:
+            raise ApprovalChannelError("missing_request_id")
         decision_str = stripped.lower()
     else:
         raise ApprovalChannelError("unsupported_response_type")
@@ -352,9 +386,15 @@ def _parse_tui_payload(payload: Any, request_id: str) -> ApprovalDecision:
     )
 
 
-def _extract_voice_text(payload: Any, request_id: str) -> str:
+def _extract_voice_text(
+    payload: Any, request_id: str, *, require_request_id: bool = False
+) -> str:
     if isinstance(payload, Mapping):
-        if "request_id" in payload and str(payload["request_id"]) != request_id:
+        if require_request_id and "request_id" not in payload:
+            raise ApprovalChannelError("missing_request_id")
+        if "request_id" in payload and (
+            not isinstance(payload["request_id"], str) or payload["request_id"] != request_id
+        ):
             raise ApprovalChannelError("request_id_mismatch")
         if "utterance" in payload and isinstance(payload["utterance"], str):
             return payload["utterance"]
@@ -370,7 +410,9 @@ def _extract_voice_text(payload: Any, request_id: str) -> str:
                 raise ApprovalChannelError("invalid_json") from exc
             if not isinstance(parsed, Mapping):
                 raise ApprovalChannelError("invalid_json_object")
-            return _extract_voice_text(parsed, request_id)
+            return _extract_voice_text(parsed, request_id, require_request_id=require_request_id)
+        if require_request_id:
+            raise ApprovalChannelError("missing_request_id")
         return payload
     raise ApprovalChannelError("unsupported_response_type")
 
@@ -423,9 +465,13 @@ class TUIApprovalAdapter:
 
         if self.response_path is not None:
             while True:
-                entry = _read_last_jsonl_entry(self.response_path)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("approval_timeout")
+                entry = _read_matching_jsonl_entry(self.response_path, request.request_id)
                 if entry is not None:
-                    return _parse_tui_payload(entry, request.request_id)
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("approval_timeout")
+                    return _parse_tui_payload(entry, request.request_id, require_request_id=True)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("approval_timeout")
@@ -477,8 +523,12 @@ class VoiceApprovalAdapter:
         elif self.response_path is not None:
             payload = None
             while True:
-                entry = _read_last_jsonl_entry(self.response_path)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("approval_timeout")
+                entry = _read_matching_jsonl_entry(self.response_path, request.request_id)
                 if entry is not None:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("approval_timeout")
                     payload = entry
                     break
                 remaining = deadline - time.monotonic()
@@ -488,7 +538,9 @@ class VoiceApprovalAdapter:
         else:
             raise ApprovalChannelError("no_voice_input_source")
 
-        raw_text = _extract_voice_text(payload, request.request_id)
+        raw_text = _extract_voice_text(
+            payload, request.request_id, require_request_id=self.response_path is not None
+        )
         normalized = normalize_voice_command(raw_text)
         if normalized is None:
             raise AmbiguousVoiceCommandError("ambiguous_voice_command")
@@ -512,6 +564,8 @@ class TierBApprovalBroker:
     ) -> None:
         self.default_adapter = default_adapter
         self.audit_log = audit_log
+        self._consumed_lock = threading.Lock()
+        self._consumed_request_ids: set[str] = set()
 
     def _build_receipt(
         self,
@@ -550,6 +604,7 @@ class TierBApprovalBroker:
     ) -> TierBPolicyReceiptV1:
         """Request a human approval decision with strict fail-closed handling."""
         start_mono = time.monotonic()
+        deadline_mono = start_mono + max(0.0, float(timeout_s))
         active_adapter = adapter if adapter is not None else self.default_adapter
         if active_adapter is None:
             return self._build_receipt(
@@ -560,6 +615,18 @@ class TierBApprovalBroker:
                 reason="fail_closed_no_adapter",
                 start_mono=start_mono,
             )
+
+        with self._consumed_lock:
+            if request.request_id in self._consumed_request_ids:
+                return self._build_receipt(
+                    request,
+                    channel="error",
+                    decision="abort",
+                    allowed=False,
+                    reason="fail_closed_replay_request_id",
+                    start_mono=start_mono,
+                )
+            self._consumed_request_ids.add(request.request_id)
 
         try:
             decision = active_adapter.request_decision(request, timeout_s=timeout_s)
@@ -588,6 +655,16 @@ class TierBApprovalBroker:
                 decision="abort",
                 allowed=False,
                 reason="fail_closed_channel_error",
+                start_mono=start_mono,
+            )
+
+        if time.monotonic() > deadline_mono:
+            return self._build_receipt(
+                request,
+                channel="timeout",
+                decision="abort",
+                allowed=False,
+                reason="fail_closed_timeout",
                 start_mono=start_mono,
             )
 

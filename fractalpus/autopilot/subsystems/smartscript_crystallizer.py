@@ -1,0 +1,833 @@
+"""Drop-in autopilot subsystem for bounded, incremental SmartScript crystallization.
+
+Discovered automatically via ``SUBSYSTEM_SPEC`` with zero edits to
+``daemon_supervisor.py``.
+
+Design invariants (Issue #4826, Epic #4824):
+- Never calls ``.read_text()`` or unbounded ``.read()`` on WAL/JIT/receipt JSONL files.
+- Opens files in binary mode (``"rb"``), seeks to persisted byte offsets, handles
+  truncation (``st_size < offset``) and inode rotation, and reads bounded chunks
+  under a strict ``time_budget_ms`` (default ``400.0`` ms, strictly ``< 500 ms``).
+- Persists byte-offset cursors atomically via ``tempfile`` + ``os.replace``.
+- Wires ``fractalpus.smartscripts.graduation_pipeline.mine_and_graduate()`` on
+  newly read WAL + JIT candidate entries.
+- Detects repeated multi-SmartScript child chains and composes SHA-256-sealed
+  higher-order modular ``S0 -> S1 -> S2`` Meta-SmartScripts referencing
+  ``HOSTED_JEV_MODEL_ID`` and ``OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL``.
+- Enforces one-time repo opt-in (``smartscripts.auto_activate``) and Bucket-A
+  secret/local-path scrubbing before depot federation.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_MODEL_ID,
+    OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+)
+from fractalpus.smartscripts.graduation_pipeline import mine_and_graduate
+from fractalpus.smartscripts.native_wal_motif_miner import mine_wal_motifs
+
+SUBSYSTEM_NAME = "smartscript_crystallizer"
+DEFAULT_CADENCE_SEC = 300.0
+DEFAULT_TIMEOUT_SEC = 30.0
+DEFAULT_TIME_BUDGET_MS = 400.0
+DEFAULT_CHUNK_BYTES = 64 * 1024  # 64 KiB
+DEFAULT_MAX_BYTES_PER_TICK = 2 * 1024 * 1024  # 2 MiB
+CURSOR_SCHEMA_VERSION = 1
+
+DEFAULT_CURSOR_RELPATH = Path(".ops") / "smartscripts" / "crystallizer_cursor.json"
+DEFAULT_WAL_RELPATHS: tuple[Path, ...] = (
+    Path(".ops") / "trajectory_wal.jsonl",
+    Path(".ops") / "jit_candidates.jsonl",
+    Path(".ops") / "smartscripts" / "exec_receipts.jsonl",
+)
+
+_CHAIN_MIN_OCCURRENCES = 2
+_SLUG_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("sk_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b")),
+    ("ghp_token", re.compile(r"\bghp_[A-Za-z0-9]{16,}\b")),
+    ("gho_token", re.compile(r"\bgho_[A-Za-z0-9]{16,}\b")),
+    ("aws_akia", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("private_key", re.compile(r"BEGIN\s+(?:[A-Z]+\s+)?PRIVATE\s+KEY")),
+    ("password_assign", re.compile(r"(?i)\bpassword\s*=")),
+    ("api_key_assign", re.compile(r"(?i)\bapi_key\s*=")),
+    ("token_assign", re.compile(r"(?i)\btoken\s*=")),
+    ("bearer_header", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}")),
+)
+
+_LOCAL_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("win_users_path", re.compile(r"(?i)[A-Z]:\\Users\\")),
+    ("win_drive_path", re.compile(r"\b[CD]:\\")),
+    ("mac_users_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
+    ("linux_home_path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
+)
+
+
+def _utc_iso(ts: float | None = None) -> str:
+    dt = (
+        datetime.now(timezone.utc)
+        if ts is None
+        else datetime.fromtimestamp(ts, tz=timezone.utc)
+    )
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return _sha256_bytes(text.encode("utf-8"))
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write JSON payload atomically using a sibling temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(serialized)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_repo_config(repo_root: Path) -> dict[str, Any]:
+    cfg_path = repo_root / ".ops" / "fractalpus.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def is_auto_activate_enabled(repo_root: Path) -> bool:
+    """Return True when the repo opted into automatic SmartScript activation."""
+    cfg = _load_repo_config(Path(repo_root))
+    if cfg.get("smartscripts_auto_activate") is True:
+        return True
+    ss_cfg = cfg.get("smartscripts")
+    return bool(isinstance(ss_cfg, Mapping) and ss_cfg.get("auto_activate") is True)
+
+
+def is_federation_opt_in_enabled(repo_root: Path) -> bool:
+    """Return True when the repo opted into Bucket-A depot federation."""
+    cfg = _load_repo_config(Path(repo_root))
+    ss_cfg = cfg.get("smartscripts")
+    return bool(isinstance(ss_cfg, Mapping) and ss_cfg.get("federation_opt_in") is True)
+
+
+def passes_bucket_a_scrub(payload: Any) -> tuple[bool, list[str]]:
+    """Check serialized payload for secrets and machine-local paths.
+
+    Returns ``(is_clean, violation_codes)``.
+    """
+    if isinstance(payload, bytes):
+        text = payload.decode("utf-8", errors="replace")
+    elif isinstance(payload, str):
+        text = payload
+    else:
+        try:
+            text = json.dumps(payload, sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            text = str(payload)
+
+    violations: list[str] = []
+    for name, pattern in _SECRET_PATTERNS:
+        if pattern.search(text):
+            violations.append(f"secret:{name}")
+    for name, pattern in _LOCAL_PATH_PATTERNS:
+        if pattern.search(text):
+            violations.append(f"local_path:{name}")
+
+    return (len(violations) == 0, violations)
+
+
+def load_crystallizer_cursor(cursor_path: Path) -> dict[str, Any]:
+    """Load persisted byte-offset cursor state, failing open to empty structure."""
+    if not cursor_path.is_file():
+        return {"version": CURSOR_SCHEMA_VERSION, "files": {}, "updated_at_utc": ""}
+    try:
+        raw = json.loads(cursor_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {"version": CURSOR_SCHEMA_VERSION, "files": {}, "updated_at_utc": ""}
+    if not isinstance(raw, Mapping):
+        return {"version": CURSOR_SCHEMA_VERSION, "files": {}, "updated_at_utc": ""}
+    raw_files = raw.get("files")
+    files: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_files, Mapping):
+        for key, entry in raw_files.items():
+            if not isinstance(key, str) or not isinstance(entry, Mapping):
+                continue
+            try:
+                offset = max(0, int(entry.get("offset", 0)))
+                size = max(0, int(entry.get("size", 0)))
+                mtime_ns = int(entry.get("mtime_ns", 0))
+                inode = int(entry.get("inode", 0))
+            except (TypeError, ValueError):
+                continue
+            files[key] = {
+                "offset": offset,
+                "size": size,
+                "mtime_ns": mtime_ns,
+                "inode": inode,
+                "updated_at_utc": str(entry.get("updated_at_utc", "")),
+            }
+    return {
+        "version": int(raw.get("version", CURSOR_SCHEMA_VERSION)),
+        "files": files,
+        "updated_at_utc": str(raw.get("updated_at_utc", "")),
+    }
+
+
+def save_crystallizer_cursor(cursor_path: Path, state: Mapping[str, Any]) -> None:
+    """Atomically persist byte-offset cursor state to ``cursor_path``."""
+    raw_files = state.get("files")
+    files = (
+        {str(k): dict(v) for k, v in sorted(raw_files.items()) if isinstance(v, Mapping)}
+        if isinstance(raw_files, Mapping)
+        else {}
+    )
+    payload: dict[str, Any] = {
+        "version": int(state.get("version", CURSOR_SCHEMA_VERSION)),
+        "updated_at_utc": _utc_iso(),
+        "files": files,
+    }
+    _atomic_write_json(cursor_path, payload)
+
+
+def _read_file_incremental(
+    path: Path,
+    cursor_files: dict[str, dict[str, Any]],
+    *,
+    deadline: float,
+    max_bytes_remaining: int,
+    chunk_bytes: int = DEFAULT_CHUNK_BYTES,
+) -> tuple[list[dict[str, Any]], int, bool, bool]:
+    """Read new JSONL entries incrementally from ``path`` in binary mode.
+
+    Returns ``(entries, bytes_read, cursor_advanced, budget_hit)``.
+    """
+    if not path.is_file():
+        return ([], 0, False, False)
+    if max_bytes_remaining <= 0 or time.monotonic() >= deadline:
+        return ([], 0, False, True)
+
+    try:
+        key = str(path.resolve())
+    except OSError:
+        key = str(path)
+
+    try:
+        st = path.stat()
+    except OSError:
+        return ([], 0, False, False)
+
+    current_size = int(st.st_size)
+    current_mtime_ns = int(getattr(st, "st_mtime_ns", 0) or 0)
+    current_inode = int(getattr(st, "st_ino", 0) or 0)
+
+    prev = cursor_files.get(key)
+    saved_offset = int(prev.get("offset", 0)) if prev else 0
+    saved_inode = int(prev.get("inode", 0)) if prev else 0
+
+    truncated_or_rotated = prev is not None and (
+        current_size < saved_offset
+        or (current_inode != 0 and saved_inode != 0 and current_inode != saved_inode)
+    )
+    start_offset = 0 if truncated_or_rotated else saved_offset
+
+    if start_offset >= current_size and not truncated_or_rotated:
+        cursor_files[key] = {
+            "offset": start_offset,
+            "size": current_size,
+            "mtime_ns": current_mtime_ns,
+            "inode": current_inode,
+            "updated_at_utc": _utc_iso(),
+        }
+        return ([], 0, False, False)
+
+    raw_chunks: list[bytes] = []
+    bytes_read = 0
+    end_offset = start_offset
+    eof_reached = False
+    budget_hit = False
+    last_newline_offset: int | None = None
+
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start_offset)
+            while True:
+                if time.monotonic() >= deadline:
+                    budget_hit = True
+                    break
+                remaining = max_bytes_remaining - bytes_read
+                if remaining <= 0:
+                    budget_hit = True
+                    break
+                chunk = fh.read(min(chunk_bytes, remaining))
+                if not chunk:
+                    eof_reached = True
+                    break
+                raw_chunks.append(chunk)
+                chunk_len = len(chunk)
+                bytes_read += chunk_len
+                nl_pos = chunk.rfind(b"\n")
+                if nl_pos != -1:
+                    last_newline_offset = end_offset + nl_pos + 1
+                end_offset += chunk_len
+                if end_offset >= current_size:
+                    eof_reached = True
+                    break
+    except OSError:
+        return ([], 0, False, False)
+
+    if not eof_reached and last_newline_offset is not None and last_newline_offset > start_offset:
+        committed_offset = last_newline_offset
+        valid_len = last_newline_offset - start_offset
+        data = b"".join(raw_chunks)[:valid_len]
+    else:
+        committed_offset = end_offset
+        data = b"".join(raw_chunks)
+
+    entries: list[dict[str, Any]] = []
+    for raw_line in data.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line.decode("utf-8", errors="replace"))
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(obj, Mapping):
+            entries.append(dict(obj))
+
+    cursor_advanced = committed_offset != saved_offset or truncated_or_rotated
+    cursor_files[key] = {
+        "offset": committed_offset,
+        "size": current_size,
+        "mtime_ns": current_mtime_ns,
+        "inode": current_inode,
+        "updated_at_utc": _utc_iso(),
+    }
+    return (entries, bytes_read, cursor_advanced, budget_hit)
+
+
+def _extract_skill_id(entry: Mapping[str, Any]) -> str | None:
+    """Extract a SmartScript / skill identifier from a WAL or receipt entry."""
+    for field in ("skill_id", "smartscript", "pack_id"):
+        val = entry.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    cmd = entry.get("command")
+    if isinstance(cmd, str) and "smartscript" in cmd.lower():
+        parts = cmd.strip().split()
+        for part in parts:
+            if part.endswith(".smartscript.json") or part.startswith("wal-motif-"):
+                return part
+    return None
+
+
+def _detect_repeated_chains(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    min_occurrences: int = _CHAIN_MIN_OCCURRENCES,
+) -> list[tuple[tuple[str, ...], int]]:
+    """Detect repeated consecutive multi-SmartScript child invocation chains."""
+    chain_counts: Counter[tuple[str, ...]] = Counter()
+    skills: list[str] = []
+    for entry in entries:
+        sid = _extract_skill_id(entry)
+        if sid:
+            skills.append(sid)
+    if len(skills) < 2:
+        return []
+    for i in range(len(skills) - 1):
+        pair = (skills[i], skills[i + 1])
+        if pair[0] != pair[1]:
+            chain_counts[pair] += 1
+    return [
+        (chain, count)
+        for chain, count in chain_counts.most_common()
+        if count >= min_occurrences
+    ]
+
+
+def _slugify_chain(chain: Sequence[str]) -> str:
+    raw = "-to-".join(s.lower().strip() for s in chain)
+    slug = _SLUG_SAFE_RE.sub("-", raw).strip("-")
+    if not slug:
+        slug = "chain"
+    digest = _sha256_text("->".join(chain))[:8]
+    return f"meta-{slug[:48]}-{digest}"
+
+
+def _build_meta_smartscript_payload(
+    chain: Sequence[str],
+    occurrences: int,
+) -> dict[str, Any]:
+    """Build a SHA-256-sealed higher-order ``S0 -> S1 -> S2`` Meta-SmartScript dict."""
+    slug = _slugify_chain(chain)
+    steps: list[dict[str, Any]] = []
+    for idx, child_id in enumerate(chain, start=1):
+        steps.append(
+            {
+                "step_id": f"s0_child_{idx}",
+                "tier": "S0",
+                "step_kind": "sub_smartscript",
+                "sub_smartscript": child_id,
+                "output_namespace": f"child_{idx}",
+            }
+        )
+    steps.append(
+        {
+            "step_id": "s1_jev_verify",
+            "tier": "S1",
+            "step_kind": "jev_gate",
+            "model_id": HOSTED_JEV_MODEL_ID,
+        }
+    )
+    steps.append(
+        {
+            "step_id": "s2_synthesis_fallback",
+            "tier": "S2",
+            "step_kind": "llm_fallback",
+            "model_id": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+        }
+    )
+    body: dict[str, Any] = {
+        "schema_version": "smartscript.v2",
+        "kind": "meta_composition",
+        "slug": slug,
+        "chain": list(chain),
+        "occurrences": occurrences,
+        "tiers": {
+            "S0": {"kind": "deterministic_sub_smartscript"},
+            "S1": {"model_id": HOSTED_JEV_MODEL_ID},
+            "S2": {"model_id": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL},
+        },
+        "steps": steps,
+        "created_at_utc": _utc_iso(),
+    }
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    digest = _sha256_text(canonical)
+    body["sha256"] = digest
+    body["script_sha256"] = digest
+    return body
+
+
+def _append_pre_invocation_notice(repo_root: Path, notice: Mapping[str, Any]) -> None:
+    notices_path = repo_root / ".ops" / "smartscripts" / "pending_pre_invocation_notices.json"
+    existing: list[dict[str, Any]] = []
+    if notices_path.is_file():
+        try:
+            raw = json.loads(notices_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                existing = [dict(x) for x in raw if isinstance(x, Mapping)]
+            elif isinstance(raw, Mapping) and isinstance(raw.get("notices"), list):
+                existing = [dict(x) for x in raw["notices"] if isinstance(x, Mapping)]
+        except (OSError, json.JSONDecodeError, ValueError):
+            existing = []
+    existing.append(dict(notice))
+    _atomic_write_json(notices_path, {"notices": existing})
+
+
+def _resolve_depot_packs_dir(config: Mapping[str, Any]) -> Path:
+    raw = config.get("depot_packs_dir") or os.environ.get("FRACTALPUS_DEPOT_PACKS_DIR")
+    if raw:
+        return Path(str(raw))
+    return Path.home() / ".smartscript-depot" / "packs"
+
+
+def _resolve_enrolled_repos(repo_root: Path, config: Mapping[str, Any]) -> list[Path]:
+    raw_repos = config.get("enrolled_repos")
+    if isinstance(raw_repos, (list, tuple)) and raw_repos:
+        return [Path(r) for r in raw_repos]
+    return [repo_root]
+
+
+def _process_repo(
+    repo_root: Path,
+    config: Mapping[str, Any],
+    *,
+    dry_run: bool,
+    deadline: float,
+) -> dict[str, Any]:
+    cursor_path = repo_root / DEFAULT_CURSOR_RELPATH
+    cursor_state = load_crystallizer_cursor(cursor_path)
+    cursor_files = cursor_state.setdefault("files", {})
+    if not isinstance(cursor_files, dict):
+        cursor_files = {}
+        cursor_state["files"] = cursor_files
+
+    max_bytes = int(config.get("max_bytes_per_tick", DEFAULT_MAX_BYTES_PER_TICK))
+    chunk_bytes = int(config.get("chunk_bytes", DEFAULT_CHUNK_BYTES))
+    bytes_remaining = max_bytes
+
+    new_entries: list[dict[str, Any]] = []
+    new_bytes_read = 0
+    cursor_advanced = False
+    budget_hit = False
+
+    for rel_path in DEFAULT_WAL_RELPATHS:
+        if time.monotonic() >= deadline or bytes_remaining <= 0:
+            budget_hit = True
+            break
+        target = repo_root / rel_path
+        entries, read_bytes, advanced, hit = _read_file_incremental(
+            target,
+            cursor_files,
+            deadline=deadline,
+            max_bytes_remaining=bytes_remaining,
+            chunk_bytes=chunk_bytes,
+        )
+        new_entries.extend(entries)
+        new_bytes_read += read_bytes
+        bytes_remaining -= read_bytes
+        if advanced:
+            cursor_advanced = True
+        if hit:
+            budget_hit = True
+            break
+
+    auto_activate = is_auto_activate_enabled(repo_root)
+    federation_opt_in = is_federation_opt_in_enabled(repo_root)
+    shadow_verify = bool(config.get("shadow_verify", True))
+    store_dir = repo_root / ".ops" / "smartscripts"
+    staged_dir = store_dir / "staged"
+    compositions_dir = store_dir / "compositions"
+    depot_packs_dir = _resolve_depot_packs_dir(config)
+
+    graduated_packs: list[dict[str, Any]] = []
+    composed_packs: list[dict[str, Any]] = []
+    staged_packs: list[str] = []
+    activated_packs: list[str] = []
+    federated_packs: list[str] = []
+    federation_blocked: list[dict[str, Any]] = []
+
+    # 1. Atomic Motif Graduation via mine_and_graduate()
+    if new_entries and not budget_hit and time.monotonic() < deadline:
+        target_store = store_dir if auto_activate else staged_dir
+        target_store.mkdir(parents=True, exist_ok=True)
+        fd, tmp_wal_name = tempfile.mkstemp(prefix=".crystallizer_wal_", suffix=".jsonl")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                for entry in new_entries:
+                    fh.write(json.dumps(entry, sort_keys=True) + "\n")
+                fh.flush()
+            remaining_sec = max(0.05, min(DEFAULT_TIMEOUT_SEC, deadline - time.monotonic()))
+            graduated_items: list[dict[str, Any]] = []
+            if shadow_verify:
+                report = mine_and_graduate(
+                    tmp_wal_name,
+                    store_dir=target_store,
+                    repo_root=repo_root,
+                    shadow_cwd=repo_root,
+                    timeout_sec=remaining_sec,
+                )
+                for rcpt in report.receipts:
+                    if rcpt.status == "graduated":
+                        graduated_items.append(
+                            {
+                                "skill_id": rcpt.skill_id,
+                                "script_sha256": rcpt.script_sha256,
+                                "sha256": rcpt.script_sha256,
+                                "manifest_path": rcpt.manifest_path,
+                                "script_path": rcpt.script_path,
+                            }
+                        )
+            else:
+                mine_res = mine_wal_motifs(tmp_wal_name, emit_receipt=False)
+                for motif in mine_res.get("motifs") or []:
+                    motif_sha = str(
+                        motif.get("digest_sha256")
+                        if isinstance(motif, Mapping)
+                        else getattr(motif, "digest_sha256", "")
+                    )
+                    if not motif_sha:
+                        continue
+                    skill_id = f"wal-motif-{motif_sha[:12]}"
+                    skill_dir = target_store / skill_id
+                    steps = (
+                        motif.get("steps")
+                        if isinstance(motif, Mapping)
+                        else getattr(motif, "steps", ())
+                    ) or ()
+                    script_src = (
+                        f"# Auto-crystallized SmartScript {skill_id}\n"
+                        f"STEPS = {list(steps)!r}\n"
+                    )
+                    script_sha = _sha256_text(script_src)
+                    manifest_path = skill_dir / "manifest.json"
+                    script_path = skill_dir / "script.py"
+                    manifest_payload = {
+                        "schema_version": "smartscript.v2",
+                        "skill_id": skill_id,
+                        "motif_sha256": motif_sha,
+                        "script_sha256": script_sha,
+                        "sha256": script_sha,
+                        "steps": list(steps),
+                        "created_at_utc": _utc_iso(),
+                    }
+                    if not dry_run:
+                        skill_dir.mkdir(parents=True, exist_ok=True)
+                        script_path.write_text(script_src, encoding="utf-8")
+                        _atomic_write_json(manifest_path, manifest_payload)
+                        _atomic_write_json(
+                            skill_dir / "health.json",
+                            {
+                                "skill_id": skill_id,
+                                "version": 1,
+                                "state": "healthy",
+                                "updated_at_utc": _utc_iso(),
+                            },
+                        )
+                    graduated_items.append(
+                        {
+                            "skill_id": skill_id,
+                            "script_sha256": script_sha,
+                            "sha256": script_sha,
+                            "manifest_path": str(manifest_path),
+                            "script_path": str(script_path),
+                        }
+                    )
+
+            for item in graduated_items:
+                skill_id = item["skill_id"]
+                script_sha = item["script_sha256"]
+                manifest_path_str = item["manifest_path"]
+                graduated_packs.append(item)
+                if auto_activate:
+                    activated_packs.append(skill_id)
+                else:
+                    staged_packs.append(skill_id)
+                    if not dry_run:
+                        _append_pre_invocation_notice(
+                            repo_root,
+                            {
+                                "kind": "staged_smartscript",
+                                "skill_id": skill_id,
+                                "sha256": script_sha,
+                                "action": "fractalpus smartscripts activate",
+                                "timestamp_utc": _utc_iso(),
+                            },
+                        )
+                if federation_opt_in and not dry_run:
+                    clean, violations = passes_bucket_a_scrub(item)
+                    if clean and manifest_path_str and Path(manifest_path_str).is_file():
+                        depot_packs_dir.mkdir(parents=True, exist_ok=True)
+                        dest = depot_packs_dir / Path(manifest_path_str).name
+                        shutil.copy2(manifest_path_str, dest)
+                        federated_packs.append(skill_id)
+                    else:
+                        federation_blocked.append(
+                            {"pack_id": skill_id, "violations": violations}
+                        )
+        except Exception as exc:  # noqa: BLE001
+            federation_blocked.append(
+                {"pack_id": "graduation_pipeline", "violations": [f"{type(exc).__name__}: {exc}"]}
+            )
+        finally:
+            try:
+                os.unlink(tmp_wal_name)
+            except OSError:
+                pass
+
+    # 2. Higher-Order Modular Chain Composition (S0 -> S1 -> S2)
+    chains = _detect_repeated_chains(new_entries)
+    for chain, count in chains:
+        payload = _build_meta_smartscript_payload(chain, count)
+        slug = payload["slug"]
+        out_path = compositions_dir / f"{slug}.smartscript.json"
+        if not dry_run:
+            _atomic_write_json(out_path, payload)
+        composed_packs.append(
+            {
+                "slug": slug,
+                "chain": list(chain),
+                "occurrences": count,
+                "sha256": payload["sha256"],
+                "path": str(out_path),
+            }
+        )
+        if auto_activate:
+            activated_packs.append(slug)
+        else:
+            staged_packs.append(slug)
+            if not dry_run:
+                _append_pre_invocation_notice(
+                    repo_root,
+                    {
+                        "kind": "staged_composition",
+                        "slug": slug,
+                        "sha256": payload["sha256"],
+                        "action": "fractalpus smartscripts activate",
+                        "timestamp_utc": _utc_iso(),
+                    },
+                )
+        if federation_opt_in and not dry_run:
+            clean, violations = passes_bucket_a_scrub(payload)
+            if clean:
+                depot_packs_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(depot_packs_dir / f"{slug}.smartscript.json", payload)
+                federated_packs.append(slug)
+            else:
+                federation_blocked.append({"pack_id": slug, "violations": violations})
+
+    if not dry_run and cursor_advanced:
+        save_crystallizer_cursor(cursor_path, cursor_state)
+
+    return {
+        "new_bytes_read": new_bytes_read,
+        "cursor_advanced": cursor_advanced,
+        "budget_hit": budget_hit,
+        "graduated_packs": graduated_packs,
+        "composed_packs": composed_packs,
+        "staged_packs": staged_packs,
+        "activated_packs": activated_packs,
+        "federated_packs": federated_packs,
+        "federation_blocked": federation_blocked,
+    }
+
+
+def run_smartscript_crystallizer_tick(
+    repo_root: Path | str,
+    config: Mapping[str, Any] | None = None,
+    *,
+    dry_run: bool | None = None,
+) -> dict[str, Any]:
+    """Execute one bounded, incremental SmartScript crystallizer autopilot tick."""
+    t0 = time.monotonic()
+    cfg = config if isinstance(config, Mapping) else {}
+    effective_dry_run = bool(dry_run) if dry_run is not None else bool(cfg.get("dry_run", False))
+    time_budget_ms = min(
+        float(cfg.get("time_budget_ms", DEFAULT_TIME_BUDGET_MS)),
+        499.0,
+    )
+    deadline = t0 + (max(1.0, time_budget_ms) / 1000.0)
+
+    repos = _resolve_enrolled_repos(Path(repo_root), cfg)
+    repos_processed = 0
+    budget_hit = False
+    new_bytes_read = 0
+    cursor_advanced = False
+    graduated_packs: list[dict[str, Any]] = []
+    composed_packs: list[dict[str, Any]] = []
+    staged_packs: list[str] = []
+    activated_packs: list[str] = []
+    federated_packs: list[str] = []
+    federation_blocked: list[dict[str, Any]] = []
+
+    try:
+        for repo in repos:
+            if time.monotonic() >= deadline:
+                budget_hit = True
+                break
+            res = _process_repo(repo, cfg, dry_run=effective_dry_run, deadline=deadline)
+            repos_processed += 1
+            new_bytes_read += int(res["new_bytes_read"])
+            cursor_advanced = cursor_advanced or bool(res["cursor_advanced"])
+            budget_hit = budget_hit or bool(res["budget_hit"])
+            graduated_packs.extend(res["graduated_packs"])
+            composed_packs.extend(res["composed_packs"])
+            staged_packs.extend(res["staged_packs"])
+            activated_packs.extend(res["activated_packs"])
+            federated_packs.extend(res["federated_packs"])
+            federation_blocked.extend(res["federation_blocked"])
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
+        status = "budget_exhausted" if budget_hit else ("idle" if new_bytes_read == 0 else "ok")
+        return {
+            "status": status,
+            "subsystem": SUBSYSTEM_NAME,
+            "timestamp_utc": _utc_iso(),
+            "dry_run": effective_dry_run,
+            "elapsed_ms": elapsed_ms,
+            "budget_hit": budget_hit,
+            "repos_processed": repos_processed,
+            "graduated_packs": graduated_packs,
+            "composed_packs": composed_packs,
+            "staged_packs": staged_packs,
+            "activated_packs": activated_packs,
+            "federated_packs": federated_packs,
+            "federation_blocked": federation_blocked,
+            "new_bytes_read": new_bytes_read,
+            "cursor_advanced": cursor_advanced,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "error",
+            "error": f"{type(exc).__name__}: {exc}",
+            "subsystem": SUBSYSTEM_NAME,
+            "timestamp_utc": _utc_iso(),
+            "dry_run": effective_dry_run,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            "budget_hit": budget_hit,
+            "repos_processed": repos_processed,
+            "graduated_packs": graduated_packs,
+            "composed_packs": composed_packs,
+            "staged_packs": staged_packs,
+            "activated_packs": activated_packs,
+            "federated_packs": federated_packs,
+            "federation_blocked": federation_blocked,
+            "new_bytes_read": new_bytes_read,
+            "cursor_advanced": cursor_advanced,
+        }
+
+
+SUBSYSTEM_SPEC: dict[str, Any] = {
+    "name": SUBSYSTEM_NAME,
+    "cadence_sec": DEFAULT_CADENCE_SEC,
+    "timeout_sec": DEFAULT_TIMEOUT_SEC,
+    "run": run_smartscript_crystallizer_tick,
+}
+
+__all__ = [
+    "CURSOR_SCHEMA_VERSION",
+    "DEFAULT_CADENCE_SEC",
+    "DEFAULT_CHUNK_BYTES",
+    "DEFAULT_CURSOR_RELPATH",
+    "DEFAULT_MAX_BYTES_PER_TICK",
+    "DEFAULT_TIMEOUT_SEC",
+    "DEFAULT_TIME_BUDGET_MS",
+    "DEFAULT_WAL_RELPATHS",
+    "SUBSYSTEM_NAME",
+    "SUBSYSTEM_SPEC",
+    "is_auto_activate_enabled",
+    "is_federation_opt_in_enabled",
+    "load_crystallizer_cursor",
+    "passes_bucket_a_scrub",
+    "run_smartscript_crystallizer_tick",
+    "save_crystallizer_cursor",
+]

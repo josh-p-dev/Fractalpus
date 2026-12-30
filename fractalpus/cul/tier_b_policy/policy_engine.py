@@ -43,8 +43,20 @@ _RISK_ORDER: dict[str, int] = {
     "critical": 4,
 }
 _NEVER_BYPASS_CLASSES: frozenset[ActionClass] = frozenset(
-    {ActionClass.PAYMENT, ActionClass.AUTH_MFA_CAPTCHA}
+    {
+        ActionClass.PAYMENT,
+        ActionClass.AUTH_MFA_CAPTCHA,
+        ActionClass.DESTRUCTIVE_DELETE,
+    }
 )
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise PolicyValidationError(
+            f"Field {field_name!r} must be a JSON boolean, got {type(value).__name__}: {value!r}"
+        )
+    return value
 
 _SECRET_KEY_SUBSTRINGS: tuple[str, ...] = (
     "password",
@@ -296,6 +308,9 @@ class TierBPolicyRule:
                         f"Invalid regex in app_titles {pat!r} for rule {self.rule_id!r}: {exc}"
                     ) from exc
 
+        _require_bool(self.require_approval, "require_approval")
+        _require_bool(self.allow_auto_approve, "allow_auto_approve")
+
         if coerced_class in _NEVER_BYPASS_CLASSES:
             if self.allow_auto_approve:
                 raise PolicyValidationError(
@@ -516,9 +531,9 @@ def _rule_from_mapping(raw: Mapping[str, Any]) -> TierBPolicyRule:
         element_roles=tuple(raw.get("element_roles", ())),
         keywords=tuple(raw.get("keywords", ())),
         risk_level=raw.get("risk_level", "high"),
-        require_approval=bool(raw.get("require_approval", True)),
+        require_approval=_require_bool(raw.get("require_approval", True), "require_approval"),
         description=str(raw.get("description", "")),
-        allow_auto_approve=bool(raw.get("allow_auto_approve", False)),
+        allow_auto_approve=_require_bool(raw.get("allow_auto_approve", False), "allow_auto_approve"),
     )
 
 
@@ -543,10 +558,27 @@ class TierBPolicyEngine:
         _fail_closed_error: str | None = None,
     ) -> None:
         self._fail_closed_error: str | None = _fail_closed_error
+        if _fail_closed_error is not None:
+            self._standing_rules: tuple[TierBPolicyRule, ...] = ()
+            self._rules: tuple[TierBPolicyRule, ...] = ()
+            return
+        self._standing_rules = default_standing_rules()
         if rules is None:
-            self._rules: tuple[TierBPolicyRule, ...] = default_standing_rules()
+            self._rules = self._standing_rules
         else:
-            self._rules = tuple(rules)
+            standing_ids = {r.rule_id for r in self._standing_rules}
+            extra_rules = tuple(r for r in rules if r.rule_id not in standing_ids)
+            self._rules = self._standing_rules + extra_rules
+
+    @property
+    def is_healthy(self) -> bool:
+        """Return True when the policy engine loaded without errors."""
+        return self._fail_closed_error is None
+
+    @property
+    def load_error(self) -> str | None:
+        """Return the policy load/validation error message, or None if healthy."""
+        return self._fail_closed_error
 
     @property
     def rules(self) -> tuple[TierBPolicyRule, ...]:

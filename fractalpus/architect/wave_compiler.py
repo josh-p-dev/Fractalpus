@@ -2205,10 +2205,18 @@ def compile_parallel_wave(
         stage2_contention=stage2_contention,
         native_meta=dag_native_meta,
     )
+    disjoint_arbiter_s0 = predict_wave_merge_conflicts_s0(
+        all_lanes,
+        repo_root=root,
+        prefer_native=prefer_native,
+    )
     bus_launch_manifest.setdefault("metadata", {}).update(
         {
             "execution_dag_engine": execution_dag.engine,
             "used_native_architect": execution_dag.used_native,
+            "disjoint_arbiter_backend": str(
+                disjoint_arbiter_s0.get("backend") or "python_fallback"
+            ),
         }
     )
     report = {
@@ -2233,6 +2241,7 @@ def compile_parallel_wave(
         "micro_lanes": micro_lanes,
         "squad_binding_summary": squad_binding_summary,
         "native_architect": native_summary,
+        "disjoint_arbiter_s0": disjoint_arbiter_s0,
         "execution_dag": execution_dag.to_dict(),
         "board_apply_plan": board_apply_plan,
         "bus_launch_manifest": bus_launch_manifest,
@@ -2289,6 +2298,24 @@ def compile_parallel_wave(
     return report
 
 
+def predict_wave_merge_conflicts_s0(
+    lanes: Sequence[Mapping[str, Any]],
+    *,
+    active_locks: Sequence[Mapping[str, Any]] | None = None,
+    repo_root: str | Path | None = None,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Predict cross-lane ownership overlaps and merge conflicts via Blood S0 arbiter."""
+    from fractalpus.bus.shatter import arbitrate_lanes_disjoint_s0
+
+    return arbitrate_lanes_disjoint_s0(
+        lanes,
+        active_locks=active_locks,
+        repo_root=repo_root,
+        prefer_native=prefer_native,
+    )
+
+
 def format_wave_compile_summary(report: Mapping[str, Any]) -> str:
     """Format a concise human-readable summary of a ``compile_parallel_wave`` report."""
     repo_root = str(report.get("repo_root") or "")
@@ -2331,4 +2358,5 @@ __all__ = [
     "build_execution_dag",
     "compile_parallel_wave",
     "format_wave_compile_summary",
+    "predict_wave_merge_conflicts_s0",
 ]

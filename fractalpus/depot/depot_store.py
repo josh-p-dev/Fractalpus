@@ -18,7 +18,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +29,7 @@ from .depot_verifier import (
     DepotVerificationError,
     VerificationResult,
     compute_sha256,
+    verify_manifest_signature_or_raise,
     verify_pack,
     verify_pack_or_raise,
 )
@@ -171,6 +172,12 @@ class DepotStore:
         ref_str: str,
         registry: DepotRegistry,
         verifier: Callable[..., VerificationResult] = verify_pack_or_raise,
+        *,
+        require_signed: bool = False,
+        signature_secret: bytes | str | None = None,
+        trusted_keys: Mapping[str, bytes | str] | None = None,
+        public_key: bytes | str | None = None,
+        verify_shell_patterns: bool = True,
     ) -> InstalledPackRecord:
         """Resolve, verify, cache, and pin a Depot pack atomically.
 
@@ -182,12 +189,42 @@ class DepotStore:
         payload = registry.load_payload(entry)
         expected_hash = parsed_ref.sha256 or entry.sha256
 
-        result = verifier(
-            payload,
-            expected_sha256=expected_hash,
-            require_hash=True,
-            pack_id=entry.pack_id,
+        # Fail-closed verification of collection manifest signature when declared.
+        if registry.manifest.signature is not None:
+            verify_manifest_signature_or_raise(
+                registry.manifest.to_dict(),
+                secret=signature_secret,
+                trusted_keys=trusted_keys,
+                public_key=public_key,
+                require_signature=True,
+                pack_id=entry.pack_id,
+            )
+
+        sig_requested = bool(
+            require_signed
+            or entry.signature is not None
+            or signature_secret is not None
+            or trusted_keys is not None
+            or public_key is not None
         )
+        verifier_kwargs: dict[str, Any] = {
+            "expected_sha256": expected_hash,
+            "require_hash": True,
+            "pack_id": entry.pack_id,
+        }
+        if verifier is verify_pack_or_raise or verifier is verify_pack:
+            verifier_kwargs["check_shell_patterns"] = verify_shell_patterns
+        if sig_requested:
+            verifier_kwargs["manifest"] = entry.to_dict()
+            verifier_kwargs["signature"] = entry.signature
+            verifier_kwargs["signature_alg"] = entry.signature_alg
+            verifier_kwargs["signer"] = entry.signer
+            verifier_kwargs["signature_secret"] = signature_secret
+            verifier_kwargs["trusted_keys"] = trusted_keys
+            verifier_kwargs["public_key"] = public_key
+            verifier_kwargs["require_signed"] = require_signed
+
+        result = verifier(payload, **verifier_kwargs)
         if not result.ok:
             raise DepotVerificationError(
                 f"Verification failed for {entry.pack_id}: {result.reason}",
@@ -205,6 +242,14 @@ class DepotStore:
         metadata.setdefault("version", entry.version)
         metadata.setdefault("inputs", [p.to_dict() for p in entry.inputs])
         metadata.setdefault("outputs", [p.to_dict() for p in entry.outputs])
+        if entry.signature is not None or registry.manifest.signature is not None:
+            metadata["signed"] = True
+            if entry.signature is not None:
+                metadata["signature"] = entry.signature
+            if entry.signature_alg is not None:
+                metadata["signature_alg"] = entry.signature_alg
+            if entry.signer is not None:
+                metadata["signer"] = entry.signer
 
         record = InstalledPackRecord(
             pack_id=entry.pack_id,

@@ -151,6 +151,9 @@ class DepotPackEntry:
     payload_content: str | bytes | Mapping[str, Any] | None = None
     tags: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+    signature: str | None = None
+    signature_alg: str | None = None
+    signer: str | None = None
 
     @property
     def ref(self) -> str:
@@ -162,7 +165,7 @@ class DepotPackEntry:
             payload_content_out = payload_content_out.decode("utf-8", errors="replace")
         elif isinstance(payload_content_out, Mapping):
             payload_content_out = dict(payload_content_out)
-        return {
+        data: dict[str, Any] = {
             "pack_id": self.pack_id,
             "namespace": self.namespace,
             "name": self.name,
@@ -177,6 +180,13 @@ class DepotPackEntry:
             "tags": list(self.tags),
             "metadata": dict(self.metadata),
         }
+        if self.signature is not None:
+            data["signature"] = self.signature
+        if self.signature_alg is not None:
+            data["signature_alg"] = self.signature_alg
+        if self.signer is not None:
+            data["signer"] = self.signer
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DepotPackEntry:
@@ -226,6 +236,17 @@ class DepotPackEntry:
         payload_path = str(payload_path_raw) if payload_path_raw else None
         payload_content = data.get("payload_content")
 
+        raw_sig = data.get("signature")
+        signature = str(raw_sig).strip() if isinstance(raw_sig, str) and raw_sig.strip() else None
+        raw_sig_alg = data.get("signature_alg")
+        signature_alg = (
+            str(raw_sig_alg).strip().lower()
+            if isinstance(raw_sig_alg, str) and raw_sig_alg.strip()
+            else None
+        )
+        raw_signer = data.get("signer")
+        signer = str(raw_signer).strip() if isinstance(raw_signer, str) and raw_signer.strip() else None
+
         return cls(
             pack_id=pack_id,
             namespace=namespace,
@@ -239,6 +260,9 @@ class DepotPackEntry:
             payload_content=payload_content,
             tags=tags,
             metadata=metadata,
+            signature=signature,
+            signature_alg=signature_alg,
+            signer=signer,
         )
 
 
@@ -250,14 +274,24 @@ class DepotManifest:
     name: str = "local"
     packs: tuple[DepotPackEntry, ...] = ()
     source: str = ""
+    signature: str | None = None
+    signature_alg: str | None = None
+    signer: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "schema_version": self.schema_version,
             "name": self.name,
             "source": self.source,
             "packs": [p.to_dict() for p in self.packs],
         }
+        if self.signature is not None:
+            data["signature"] = self.signature
+        if self.signature_alg is not None:
+            data["signature_alg"] = self.signature_alg
+        if self.signer is not None:
+            data["signer"] = self.signer
+        return data
 
     @classmethod
     def from_dict(
@@ -282,11 +316,24 @@ class DepotManifest:
                 packs.append(DepotPackEntry.from_dict(item))
             else:
                 raise DepotRegistryError(f"Invalid pack entry type: {type(item).__name__}")
+        raw_sig = data.get("signature")
+        signature = str(raw_sig).strip() if isinstance(raw_sig, str) and raw_sig.strip() else None
+        raw_sig_alg = data.get("signature_alg")
+        signature_alg = (
+            str(raw_sig_alg).strip().lower()
+            if isinstance(raw_sig_alg, str) and raw_sig_alg.strip()
+            else None
+        )
+        raw_signer = data.get("signer")
+        signer = str(raw_signer).strip() if isinstance(raw_signer, str) and raw_signer.strip() else None
         return cls(
             schema_version=schema_version,
             name=name,
             packs=tuple(packs),
             source=manifest_source,
+            signature=signature,
+            signature_alg=signature_alg,
+            signer=signer,
         )
 
 

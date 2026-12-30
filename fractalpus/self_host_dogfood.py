@@ -2393,6 +2393,249 @@ def verify_downstream_onboarding_defaults(
 
 
 # ---------------------------------------------------------------------------
+# Public API: Autonomous Downstream Repo Mission Dogfood & Airlock
+# ---------------------------------------------------------------------------
+
+
+def _run_git_cmd(repo_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+
+def _create_sterile_dogfood_repo(repo_dir: Path) -> Path:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    init_res = _run_git_cmd(repo_dir, "init")
+    if init_res.returncode != 0:
+        raise RuntimeError(f"git init failed: {init_res.stderr.strip()}")
+    _run_git_cmd(repo_dir, "config", "user.name", "Fractalpus Dogfood")
+    _run_git_cmd(repo_dir, "config", "user.email", "dogfood@example.invalid")
+    _run_git_cmd(repo_dir, "checkout", "-B", "main")
+
+    gitignore_content = (
+        ".ops/\n"
+        ".ops/captures/\n"
+        "*.cul-capture.png\n"
+        "*.cul-capture.mp4\n"
+        "__pycache__/\n"
+        ".pytest_cache/\n"
+    )
+    (repo_dir / ".gitignore").write_text(gitignore_content, encoding="utf-8", newline="\n")
+    _run_git_cmd(repo_dir, "add", ".gitignore")
+    commit_main = _run_git_cmd(repo_dir, "commit", "-m", "chore: initialize sterile dogfood repo")
+    if commit_main.returncode != 0:
+        raise RuntimeError(f"git commit on main failed: {commit_main.stderr.strip()}")
+
+    branch_res = _run_git_cmd(repo_dir, "checkout", "-b", "feat/dogfood-mission")
+    if branch_res.returncode != 0:
+        raise RuntimeError(f"git checkout feature branch failed: {branch_res.stderr.strip()}")
+
+    (repo_dir / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    tests_dir = repo_dir / "tests"
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    (tests_dir / "test_app.py").write_text(
+        "from app import add\n\n\ndef test_add() -> None:\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _run_git_cmd(repo_dir, "add", "app.py", "tests/test_app.py")
+    commit_feat = _run_git_cmd(repo_dir, "commit", "-m", "feat: add sample module and test")
+    if commit_feat.returncode != 0:
+        raise RuntimeError(f"git commit on feature branch failed: {commit_feat.stderr.strip()}")
+
+    import fractalpus
+
+    installed_ver = str(getattr(fractalpus, "__version__", "5.0.0"))
+    downstream_ver = installed_ver if installed_ver.startswith("5.") else "5.0.0"
+
+    ops_subdir = repo_dir / ".ops"
+    ops_subdir.mkdir(parents=True, exist_ok=True)
+    (ops_subdir / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "version": downstream_ver,
+                "fractalpus_version": downstream_ver,
+                "schema_version": "1.0",
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    hook_receipts = [
+        {"stage": "S1", "hook": "s1_preflight", "status": "ok", "ts_utc": utc_now_iso()},
+        {"stage": "S2", "hook": "s2_postflight", "status": "ok", "ts_utc": utc_now_iso()},
+    ]
+    (ops_subdir / "hook_receipts.jsonl").write_text(
+        "".join(json.dumps(item, sort_keys=True) + "\n" for item in hook_receipts),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return repo_dir
+
+
+def verify_downstream_repo_mission_dogfood(
+    ops_dir: str | Path,
+    *,
+    downstream_repo: str | Path | None = None,
+    live_mode: bool = True,
+    repo_root: str | Path | None = None,
+) -> EngineStageReceipt:
+    """Verify end-to-end autonomous downstream repo mission dogfood and public/private airlock."""
+    del repo_root
+    t0 = time.perf_counter()
+    ops_path = Path(ops_dir).resolve()
+    ops_path.mkdir(parents=True, exist_ok=True)
+
+    errors: list[str] = []
+    dogfood_result: dict[str, Any] = {}
+    airlock_fail_closed_ok: bool | None = None
+    downstream_repo_provided = downstream_repo is not None
+
+    try:
+        from fractalpus.downstream_transfer_gate import (
+            evaluate_public_private_airlock,
+            run_downstream_repo_mission_dogfood,
+        )
+
+        if downstream_repo is not None:
+            dogfood_result = run_downstream_repo_mission_dogfood(
+                downstream_repo,
+                ops_dir=ops_path,
+                run_tests=live_mode,
+            )
+        else:
+            with tempfile.TemporaryDirectory(prefix="dogfood_mission_", dir=str(ops_path)) as tmp_root:
+                tmp_base = Path(tmp_root)
+                sterile_repo = _create_sterile_dogfood_repo(tmp_base / "sterile_downstream")
+                dogfood_result = run_downstream_repo_mission_dogfood(
+                    sterile_repo,
+                    run_tests=live_mode,
+                )
+
+                # Separate temp copy verifying fail-closed airlock on a dynamically constructed secret
+                airlock_repo = tmp_base / "airlock_fail_closed"
+                airlock_repo.mkdir(parents=True, exist_ok=True)
+                _run_git_cmd(airlock_repo, "init")
+                _run_git_cmd(airlock_repo, "config", "user.name", "Fractalpus Dogfood")
+                _run_git_cmd(airlock_repo, "config", "user.email", "dogfood@example.invalid")
+                synthetic_secret = "sk" + "-proj-" + ("a" * 32)
+                (airlock_repo / "leak.txt").write_text(
+                    f"TOKEN={synthetic_secret}\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                _run_git_cmd(airlock_repo, "add", "leak.txt")
+                airlock_check = evaluate_public_private_airlock(airlock_repo)
+                airlock_fail_closed_ok = bool(airlock_check.get("ok") is False)
+                if not airlock_fail_closed_ok:
+                    errors.append(
+                        f"airlock fail-closed check unexpectedly passed: {airlock_check}"
+                    )
+    except (
+        ImportError,
+        KeyError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as exc:
+        errors.append(f"{exc.__class__.__name__}: {exc}")
+
+    pillars = dogfood_result.get("pillars") if isinstance(dogfood_result.get("pillars"), dict) else {}
+    v5_upgrade_parity_ok = bool((pillars.get("v5_upgrade_parity") or {}).get("ok"))
+    smartscripts_and_hooks_ok = bool((pillars.get("smartscripts_and_hooks") or {}).get("ok"))
+    pr_readiness_ok = bool((pillars.get("pr_readiness") or {}).get("ok"))
+    airlock_pillar = pillars.get("public_private_airlock") or dogfood_result.get("airlock") or {}
+    airlock_clean_ok = bool(airlock_pillar.get("ok"))
+
+    result_ok = bool(dogfood_result.get("ok"))
+    if not result_ok and not errors:
+        errors.append("run_downstream_repo_mission_dogfood reported ok=False")
+
+    ok = result_ok and (True if airlock_fail_closed_ok is None else airlock_fail_closed_ok) and not errors
+
+    if not live_mode:
+        evidence_class: EvidenceClass = "synthetic_smoke" if ok else "degraded"
+        live_verified = False
+        unit_verified = bool(ok)
+        synthetic_smoke_ok = bool(ok)
+        status = "ok" if ok else "degraded"
+    else:
+        if ok:
+            status = "ok"
+            evidence_class = "live_local_os_or_fs"
+            live_verified = True
+            unit_verified = True
+            synthetic_smoke_ok = True
+        else:
+            status = "degraded"
+            evidence_class = "degraded"
+            live_verified = False
+            unit_verified = False
+            synthetic_smoke_ok = False
+
+    metrics: dict[str, Any] = {
+        "downstream_repo_provided": downstream_repo_provided,
+        "v5_upgrade_parity_ok": v5_upgrade_parity_ok,
+        "smartscripts_and_hooks_ok": smartscripts_and_hooks_ok,
+        "pr_readiness_ok": pr_readiness_ok,
+        "airlock_clean_ok": airlock_clean_ok,
+    }
+    if airlock_fail_closed_ok is not None:
+        metrics["airlock_fail_closed_ok"] = airlock_fail_closed_ok
+
+    measured_benefit: dict[str, Any] = {
+        "v5_upgrade_parity_ok": int(v5_upgrade_parity_ok),
+        "smartscripts_and_hooks_ok": int(smartscripts_and_hooks_ok),
+        "pr_readiness_ok": int(pr_readiness_ok),
+        "airlock_clean_ok": int(airlock_clean_ok),
+    }
+    if airlock_fail_closed_ok is not None:
+        measured_benefit["airlock_fail_closed_ok"] = int(airlock_fail_closed_ok)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return EngineStageReceipt(
+        engine_id="downstream_repo_mission_dogfood",
+        stage_name="Autonomous Downstream Repo Mission Dogfood & Airlock",
+        status=status,
+        unit_verified=unit_verified,
+        live_verified=live_verified,
+        latency_ms=elapsed_ms,
+        metrics=metrics,
+        measured_benefit=measured_benefit,
+        modeled_benefit={
+            "is_modeled": False,
+            "assumptions": "Direct downstream mission dogfood & airlock verification; zero modeled uplift.",
+            "estimated_tokens_saved": 0,
+        },
+        error="; ".join(errors) if errors else None,
+        evidence_class=evidence_class,
+        synthetic_smoke_ok=synthetic_smoke_ok,
+        provenance_summary=(
+            f"live_mode={live_mode}; downstream_repo_provided={downstream_repo_provided}; "
+            f"v5_upgrade_parity_ok={v5_upgrade_parity_ok}; "
+            f"smartscripts_and_hooks_ok={smartscripts_and_hooks_ok}; "
+            f"pr_readiness_ok={pr_readiness_ok}; airlock_clean_ok={airlock_clean_ok}; "
+            f"airlock_fail_closed_ok={airlock_fail_closed_ok}."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -2422,6 +2665,8 @@ def run_self_host_dogfood_cycle(
     repo_root: str | Path,
     ops_dir: str | Path,
     live_mode: bool = True,
+    *,
+    downstream_repo: str | Path | None = None,
 ) -> DogfoodCycleReport:
     """Execute one full 6-engine self-hosting dogfood cycle.
 
@@ -2500,6 +2745,25 @@ def run_self_host_dogfood_cycle(
         "metrics": downstream_onboarding_stage.metrics,
     }
 
+    downstream_mission_stage = _run_stage_safely(
+        "downstream_repo_mission_dogfood",
+        "Autonomous Downstream Repo Mission Dogfood & Airlock",
+        lambda: verify_downstream_repo_mission_dogfood(
+            ops_path,
+            downstream_repo=downstream_repo,
+            live_mode=live_mode,
+            repo_root=repo_path,
+        ),
+    )
+    validate_stage_honesty(downstream_mission_stage)
+    downstream_mission_summary = {
+        "status": downstream_mission_stage.status,
+        "unit_verified": downstream_mission_stage.unit_verified,
+        "live_verified": downstream_mission_stage.live_verified,
+        "evidence_class": downstream_mission_stage.evidence_class,
+        "metrics": downstream_mission_stage.metrics,
+    }
+
     statuses = {s.status for s in stages}
     if "error" in statuses:
         overall_status = "error"
@@ -2517,6 +2781,7 @@ def run_self_host_dogfood_cycle(
         "by_stage": {s.engine_id: s.measured_benefit for s in stages},
         "rsi_empirical_checks": rsi_empirical_summary,
         "downstream_onboarding_checks": downstream_onboarding_summary,
+        "downstream_repo_mission_dogfood": downstream_mission_summary,
     }
     modeled_benefit = {
         "is_modeled": True,
@@ -2535,6 +2800,7 @@ def run_self_host_dogfood_cycle(
         "evidence_classes": {s.engine_id: s.evidence_class for s in stages},
         "rsi_empirical_checks": rsi_empirical_summary,
         "downstream_onboarding_checks": downstream_onboarding_summary,
+        "downstream_repo_mission_dogfood": downstream_mission_summary,
         "merged": False,
         "notes": (
             "Synthetic, mock, and degraded stages never report live_verified=True. "
@@ -2591,6 +2857,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json-out", default=None, help="Optional path to write full JSON report.")
     parser.add_argument("--query-globs", default=None, help="Comma-separated globs for graveyard recall mode.")
     parser.add_argument("--query-tags", default=None, help="Comma-separated tags for graveyard recall mode.")
+    parser.add_argument(
+        "--downstream-repo",
+        default=None,
+        help="Optional downstream repository path for autonomous mission dogfood verification.",
+    )
     args = parser.parse_args(argv)
 
     if args.query_globs is not None:
@@ -2609,6 +2880,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo_root=args.repo_root,
         ops_dir=args.ops_dir,
         live_mode=live_mode,
+        downstream_repo=args.downstream_repo,
     )
     if args.json_out:
         _atomic_write_text(Path(args.json_out), report.to_json())

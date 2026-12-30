@@ -90,3 +90,20 @@ test "score contention basic" {
         assert(resp.amdahl_serial_fraction_est >= 0.0)
     }
 }
+
+priv fn test_conflict_cone_s0_entrypoint() -> bool {
+    let resp = conflict_cone_s0.analyze_conflict_cones(ConflictConesRequest {
+        op: "conflict_cones"
+        lanes: [
+            LaneFilesInput { lane: "lane-a", matched_files: ["src/a.py"] }
+            LaneFilesInput { lane: "lane-b", matched_files: ["src/b.py"] }
+        ]
+        reverse_edges: []
+        max_depth: 1u64
+    })
+    resp.ok && resp.safe_for_parallel_dispatch && resp.overall_risk_band == "low"
+}
+
+test "conflict_cone_s0 entrypoint direct invocation" {
+    assert(test_conflict_cone_s0_entrypoint())
+}

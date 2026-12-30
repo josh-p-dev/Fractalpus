@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 from .behavioral_delta_gate import CommandRunner, run_behavioral_delta_gate
 from .changelog import build_structured_changelog, render_markdown_changelog
 from .ci_gate import CIStatus, StatusProvider, check_ci_status
@@ -447,6 +449,7 @@ def verify_published_release_assets(
                 errors="replace",
                 timeout=timeout_seconds,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode != 0:
                 error_msg = (proc.stderr or proc.stdout or f"gh exited {proc.returncode}").strip()
@@ -592,6 +595,7 @@ def run_release(
             encoding="utf-8",
             errors="replace",
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             tag_created = True
@@ -603,6 +607,7 @@ def run_release(
                     encoding="utf-8",
                     errors="replace",
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 if push_proc.returncode == 0:
                     tag_pushed = True

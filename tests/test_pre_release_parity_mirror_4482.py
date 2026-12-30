@@ -186,7 +186,7 @@ def test_repo_fixture_passes_without_docs_skills_pcp_or_workflow_cement(tmp_path
     assert not (repo / "docs").exists()
     assert not (repo / "skills").exists()
     assert not (repo / "pcp").exists()
-    assert not (repo / ".github" / "workflows" / "release.yml").exists()
+    assert not (repo / ".github").exists()
 
     report = run_pre_release_parity_mirror(repo, expected_version="1.1.0")
     assert report.ok is True, f"failures={report.failures}"

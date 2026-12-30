@@ -17,6 +17,13 @@ priv fn smoke_hooks() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random 
     }
 }
 
+priv fn smoke_bus() -> bool needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = bus_s0.run_cli(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_bus_comms() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = bus_comms.run_cli_full_args(["--version"])
@@ -177,6 +184,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
 
     if kernel_self_check() { passed_crates.push("kernel") }
     if smoke_hooks() { passed_crates.push("hooks") }
+    if smoke_bus() { passed_crates.push("bus") }
     if smoke_bus_comms() { passed_crates.push("bus_comms") }
     if smoke_autopilot() { passed_crates.push("autopilot") }
     if smoke_smartscripts() { passed_crates.push("smartscripts") }

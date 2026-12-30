@@ -32,6 +32,7 @@ from fractalpus.rsi_nightly.safety import (
     load_safety_policy,
     read_roi_ledger,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 def _run_cmd(
@@ -41,8 +42,19 @@ def _run_cmd(
     timeout: int = 60,
     runner: Callable[..., Any] | None = None,
 ) -> subprocess.CompletedProcess[str] | Any:
-    fn = runner or subprocess.run
-    return fn(
+    if runner is None:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    return runner(
         cmd,
         cwd=str(cwd),
         capture_output=True,

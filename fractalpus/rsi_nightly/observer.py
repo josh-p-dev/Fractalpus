@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.rsi_nightly.models import FrictionSignal, sanitize_text, utc_now_iso
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _PRUNED_DIRS: frozenset[str] = frozenset(
     {".git", ".worktrees", "node_modules", "__pycache__", "pytest_tmp", "tool_spools", ".venv"}
@@ -270,9 +271,11 @@ def _harvest_ops_receipts_and_ci_logs(
             if low.endswith(".json") and (
                 low == "done.json"
                 or "receipt" in low
+                or "handoff" in low
                 or "ci" in low
                 or "ci" in rel_dir
                 or "receipts" in rel_dir
+                or "shift" in rel_dir
                 or "rsi" in rel_dir
             ):
                 scanned_json += 1
@@ -329,18 +332,30 @@ def _harvest_gh_ci_failures(
         "--json",
         "databaseId,workflowName,displayTitle,headBranch,createdAt,url,conclusion",
     ]
-    runner = gh_runner or subprocess.run
     try:
-        proc = runner(
-            cmd,
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            check=False,
-        )
+        if gh_runner is None:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+        else:
+            proc = gh_runner(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
     except (OSError, subprocess.SubprocessError) as exc:
         return [], {"source": "ci_failure_gh", "ok": False, "error": str(exc), "signals": 0}
     if getattr(proc, "returncode", 1) != 0:

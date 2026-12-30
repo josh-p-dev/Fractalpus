@@ -262,6 +262,6 @@ def test_resolve_forbidden_patterns_safe_extracts_compiled_regex_patterns(
         enforce_pre_dispatch_guards(
             req,
             provider_id="test_provider",
-            model="gemini-2.5-pro",
+            model="test-s2-model",
             supported_modalities=frozenset({"text"}),
         )

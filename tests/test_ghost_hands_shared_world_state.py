@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import multiprocessing
 import threading
 import time
 from pathlib import Path
@@ -243,8 +244,9 @@ def test_multiprocess_sqlite_lease_contention_and_shared_atlas(tmp_path: Path) -
     db_path = str(tmp_path / "world_state.db")
     t0 = 200_000
     n_procs = 4
+    mp_ctx = multiprocessing.get_context("spawn")
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=n_procs) as pool:
+    with concurrent.futures.ProcessPoolExecutor(max_workers=n_procs, mp_context=mp_ctx) as pool:
         futures = [pool.submit(_proc_try_acquire, db_path, "hdesk", "shared-desk", f"proc-{i}", t0) for i in range(n_procs)]
         results = [f.result(timeout=30) for f in futures]
 
@@ -253,7 +255,7 @@ def test_multiprocess_sqlite_lease_contention_and_shared_atlas(tmp_path: Path) -
     assert len(winners) == 1
     assert len(conflicts) == n_procs - 1
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=n_procs) as pool:
+    with concurrent.futures.ProcessPoolExecutor(max_workers=n_procs, mp_context=mp_ctx) as pool:
         disjoint_futures = [pool.submit(_proc_disjoint_and_atlas, db_path, i, t0 + 100) for i in range(n_procs)]
         disjoint_results = [f.result(timeout=30) for f in disjoint_futures]
 

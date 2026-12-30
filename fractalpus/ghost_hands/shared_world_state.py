@@ -5,14 +5,36 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import sqlite3
 import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Self, TypeVar
+
+_T = TypeVar("_T")
+
+_SQLITE_LOCK_MAX_ATTEMPTS = 20
+
+
+def _is_sqlite_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _sqlite_retry(fn: Callable[[], _T], *, max_attempts: int = _SQLITE_LOCK_MAX_ATTEMPTS) -> _T:
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_lock_error(exc) or attempt >= max_attempts:
+                raise
+            time.sleep(0.005 * attempt + random.uniform(0.0, 0.005))
+    raise RuntimeError("unreachable")
 
 __all__ = [
     "AtlasEntry",
@@ -161,57 +183,78 @@ class SharedWorldStateFabric:
             isolation_level=None,
             check_same_thread=False,
         )
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS leases (
-                resource_kind TEXT NOT NULL,
-                resource_id TEXT NOT NULL,
-                agent_id TEXT NOT NULL,
-                lease_token TEXT NOT NULL,
-                generation INTEGER NOT NULL,
-                acquired_at_ms INTEGER NOT NULL,
-                expires_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (resource_kind, resource_id)
+        conn.execute("PRAGMA busy_timeout = 30000")
+
+        def _init_schema() -> None:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS leases (
+                    resource_kind TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    lease_token TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    acquired_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (resource_kind, resource_id)
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS atlas (
-                key TEXT PRIMARY KEY,
-                kind TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                dirty_hash TEXT NOT NULL,
-                author_agent_id TEXT NOT NULL,
-                generation INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                ttl_ms INTEGER NOT NULL
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS atlas (
+                    key TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    dirty_hash TEXT NOT NULL,
+                    author_agent_id TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    ttl_ms INTEGER NOT NULL
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS counters (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                generation INTEGER NOT NULL,
-                leases_granted INTEGER NOT NULL,
-                lease_conflicts INTEGER NOT NULL,
-                atlas_hits INTEGER NOT NULL,
-                atlas_misses INTEGER NOT NULL
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS counters (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    generation INTEGER NOT NULL,
+                    leases_granted INTEGER NOT NULL,
+                    lease_conflicts INTEGER NOT NULL,
+                    atlas_hits INTEGER NOT NULL,
+                    atlas_misses INTEGER NOT NULL
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO counters
-                (id, generation, leases_granted, lease_conflicts, atlas_hits, atlas_misses)
-            VALUES (1, 0, 0, 0, 0, 0)
-            """
-        )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO counters
+                    (id, generation, leases_granted, lease_conflicts, atlas_hits, atlas_misses)
+                VALUES (1, 0, 0, 0, 0, 0)
+                """
+            )
+
+        _sqlite_retry(_init_schema)
         self._conn = conn
+
+    def _sqlite_tx(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        assert self._conn is not None
+        conn = self._conn
+
+        def _attempt() -> _T:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = fn(conn)
+                conn.execute("COMMIT")
+                return result
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+        return _sqlite_retry(_attempt)
 
     def _init_native(
         self,
@@ -385,10 +428,7 @@ class SharedWorldStateFabric:
         ttl_ms: int,
         now_ms: int,
     ) -> LeaseResult:
-        assert self._conn is not None
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        def _tx(conn: sqlite3.Connection) -> LeaseResult:
             row = conn.execute(
                 """
                 SELECT agent_id, lease_token, generation, acquired_at_ms, expires_at_ms
@@ -404,7 +444,6 @@ class SharedWorldStateFabric:
                     conn.execute(
                         "UPDATE counters SET lease_conflicts = lease_conflicts + 1 WHERE id = 1"
                     )
-                    conn.execute("COMMIT")
                     return LeaseResult(
                         ok=False,
                         status="LEASE_CONFLICT",
@@ -440,7 +479,6 @@ class SharedWorldStateFabric:
                 """,
                 (resource_kind, resource_id, agent_id, token, gen, now_ms, expires_at_ms),
             )
-            conn.execute("COMMIT")
             lease = ResourceLease(
                 resource_kind=resource_kind,
                 resource_id=resource_id,
@@ -458,9 +496,8 @@ class SharedWorldStateFabric:
                 expires_at_ms=expires_at_ms,
                 generation=gen,
             )
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+
+        return self._sqlite_tx(_tx)
 
     def renew_lease(
         self,
@@ -565,10 +602,7 @@ class SharedWorldStateFabric:
         ttl_ms: int,
         now_ms: int,
     ) -> LeaseResult:
-        assert self._conn is not None
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        def _tx(conn: sqlite3.Connection) -> LeaseResult:
             row = conn.execute(
                 """
                 SELECT agent_id, lease_token, generation, expires_at_ms
@@ -578,7 +612,6 @@ class SharedWorldStateFabric:
                 (resource_kind, resource_id),
             ).fetchone()
             if row is None:
-                conn.execute("COMMIT")
                 return LeaseResult(ok=False, status="LEASE_NOT_FOUND")
 
             holder, existing_token, existing_gen, expires_at = row
@@ -587,7 +620,6 @@ class SharedWorldStateFabric:
                     "DELETE FROM leases WHERE resource_kind = ? AND resource_id = ?",
                     (resource_kind, resource_id),
                 )
-                conn.execute("COMMIT")
                 return LeaseResult(
                     ok=False,
                     status="LEASE_EXPIRED",
@@ -596,7 +628,6 @@ class SharedWorldStateFabric:
                     generation=existing_gen,
                 )
             if holder != agent_id or existing_token != lease_token:
-                conn.execute("COMMIT")
                 return LeaseResult(
                     ok=False,
                     status="LEASE_CONFLICT",
@@ -616,7 +647,6 @@ class SharedWorldStateFabric:
                 """,
                 (gen, now_ms, new_expires, resource_kind, resource_id),
             )
-            conn.execute("COMMIT")
             lease = ResourceLease(
                 resource_kind=resource_kind,
                 resource_id=resource_id,
@@ -634,9 +664,8 @@ class SharedWorldStateFabric:
                 expires_at_ms=new_expires,
                 generation=gen,
             )
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+
+        return self._sqlite_tx(_tx)
 
     def release_lease(
         self,
@@ -708,10 +737,7 @@ class SharedWorldStateFabric:
         agent_id: str,
         lease_token: str,
     ) -> LeaseResult:
-        assert self._conn is not None
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        def _tx(conn: sqlite3.Connection) -> LeaseResult:
             row = conn.execute(
                 """
                 SELECT agent_id, lease_token, generation, expires_at_ms
@@ -721,12 +747,10 @@ class SharedWorldStateFabric:
                 (resource_kind, resource_id),
             ).fetchone()
             if row is None:
-                conn.execute("COMMIT")
                 return LeaseResult(ok=False, status="LEASE_NOT_FOUND")
 
             holder, existing_token, existing_gen, expires_at = row
             if holder != agent_id or existing_token != lease_token:
-                conn.execute("COMMIT")
                 return LeaseResult(
                     ok=False,
                     status="LEASE_CONFLICT",
@@ -739,7 +763,6 @@ class SharedWorldStateFabric:
                 "DELETE FROM leases WHERE resource_kind = ? AND resource_id = ?",
                 (resource_kind, resource_id),
             )
-            conn.execute("COMMIT")
             return LeaseResult(
                 ok=True,
                 status="LEASE_RELEASED",
@@ -748,9 +771,8 @@ class SharedWorldStateFabric:
                 expires_at_ms=expires_at,
                 generation=existing_gen,
             )
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+
+        return self._sqlite_tx(_tx)
 
     def put_atlas(
         self,
@@ -822,10 +844,7 @@ class SharedWorldStateFabric:
         ttl_ms: int,
         now_ms: int,
     ) -> AtlasEntry:
-        assert self._conn is not None
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        def _tx(conn: sqlite3.Connection) -> AtlasEntry:
             conn.execute("UPDATE counters SET generation = generation + 1 WHERE id = 1")
             gen = int(conn.execute("SELECT generation FROM counters WHERE id = 1").fetchone()[0])
             conn.execute(
@@ -844,7 +863,6 @@ class SharedWorldStateFabric:
                 """,
                 (key, kind, payload_json, dirty_hash, author_agent_id, gen, now_ms, ttl_ms),
             )
-            conn.execute("COMMIT")
             return AtlasEntry(
                 key=key,
                 kind=kind,
@@ -855,9 +873,8 @@ class SharedWorldStateFabric:
                 updated_at_ms=now_ms,
                 ttl_ms=ttl_ms,
             )
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+
+        return self._sqlite_tx(_tx)
 
     def get_atlas(
         self,
@@ -925,10 +942,7 @@ class SharedWorldStateFabric:
         expected_dirty_hash: str,
         now_ms: int,
     ) -> AtlasLookupResult:
-        assert self._conn is not None
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        def _tx(conn: sqlite3.Connection) -> AtlasLookupResult:
             row = conn.execute(
                 """
                 SELECT key, kind, payload_json, dirty_hash, author_agent_id, generation, updated_at_ms, ttl_ms
@@ -939,7 +953,6 @@ class SharedWorldStateFabric:
             ).fetchone()
             if row is None:
                 conn.execute("UPDATE counters SET atlas_misses = atlas_misses + 1 WHERE id = 1")
-                conn.execute("COMMIT")
                 return AtlasLookupResult(ok=False, status="ATLAS_MISS", entry=None, age_ms=0)
 
             entry = AtlasEntry(*row)
@@ -947,12 +960,10 @@ class SharedWorldStateFabric:
             if age_ms > entry.ttl_ms:
                 conn.execute("DELETE FROM atlas WHERE key = ?", (key,))
                 conn.execute("UPDATE counters SET atlas_misses = atlas_misses + 1 WHERE id = 1")
-                conn.execute("COMMIT")
                 return AtlasLookupResult(ok=False, status="ATLAS_EXPIRED", entry=None, age_ms=age_ms)
 
             if expected_dirty_hash and expected_dirty_hash != entry.dirty_hash:
                 conn.execute("UPDATE counters SET atlas_misses = atlas_misses + 1 WHERE id = 1")
-                conn.execute("COMMIT")
                 return AtlasLookupResult(
                     ok=False,
                     status="DIRTY_HASH_MISMATCH",
@@ -961,11 +972,9 @@ class SharedWorldStateFabric:
                 )
 
             conn.execute("UPDATE counters SET atlas_hits = atlas_hits + 1 WHERE id = 1")
-            conn.execute("COMMIT")
             return AtlasLookupResult(ok=True, status="ATLAS_HIT", entry=entry, age_ms=age_ms)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+
+        return self._sqlite_tx(_tx)
 
     def invalidate_atlas(self, key_or_dirty_hash: str) -> int:
         with self._lock:
@@ -994,19 +1003,14 @@ class SharedWorldStateFabric:
         return len(to_delete)
 
     def _sqlite_invalidate_atlas(self, key_or_dirty_hash: str) -> int:
-        assert self._conn is not None
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        def _tx(conn: sqlite3.Connection) -> int:
             cur = conn.execute(
                 "DELETE FROM atlas WHERE key = ? OR dirty_hash = ?",
                 (key_or_dirty_hash, key_or_dirty_hash),
             )
-            conn.execute("COMMIT")
             return int(cur.rowcount or 0)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+
+        return self._sqlite_tx(_tx)
 
     def metrics(self) -> FabricMetrics:
         with self._lock:
@@ -1054,10 +1058,7 @@ class SharedWorldStateFabric:
         )
 
     def _sqlite_metrics(self) -> FabricMetrics:
-        assert self._conn is not None
-        conn = self._conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        def _tx(conn: sqlite3.Connection) -> FabricMetrics:
             active_leases = int(conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0])
             atlas_entries = int(conn.execute("SELECT COUNT(*) FROM atlas").fetchone()[0])
             generation, leases_granted, lease_conflicts, atlas_hits, atlas_misses = conn.execute(
@@ -1067,7 +1068,6 @@ class SharedWorldStateFabric:
                 WHERE id = 1
                 """
             ).fetchone()
-            conn.execute("COMMIT")
             total = atlas_hits + atlas_misses
             hit_rate = float(atlas_hits / total) if total > 0 else 0.0
             return FabricMetrics(
@@ -1083,9 +1083,8 @@ class SharedWorldStateFabric:
                 binary_sha256=self._binary_sha256,
                 fallback_reason=self._fallback_reason,
             )
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+
+        return self._sqlite_tx(_tx)
 
     def close(self) -> None:
         with self._lock:

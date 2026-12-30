@@ -375,30 +375,20 @@ def _default_http_post(
 
 
 def _append_receipt_jsonl(ops_dir: Path | str, record: Mapping[str, Any]) -> None:
-    """Append a single receipt record to ``<ops_dir>/jev_receipts.jsonl`` with fsync."""
+    """Append a hash-chained receipt record to ``<ops_dir>/jev_receipts.jsonl`` under lock."""
     try:
         target_dir = Path(ops_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         receipt_path = target_dir / RECEIPTS_FILENAME
-        line = json.dumps(
-            dict(record),
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        ) + "\n"
-        encoded = line.encode("utf-8")
-        fd = os.open(
-            str(receipt_path),
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-            0o600,
-        )
         try:
-            os.write(fd, encoded)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except (OSError, TypeError, ValueError):
+            from fractalpus.jev_receipts import append_receipt as _append_receipt
+
+            _append_receipt(record, path=receipt_path, strict_privacy=True)
+        except ImportError:
+            from fractalpus.jev_receipt_lock import append_chained_jev_receipt
+
+            append_chained_jev_receipt(receipt_path, record)
+    except (OSError, TypeError, ValueError, TimeoutError):
         return
 
 

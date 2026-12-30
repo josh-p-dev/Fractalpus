@@ -36,15 +36,15 @@ _MAX_BACKOFF_S = 0.05
 _TAIL_READ_CHUNK_BYTES = 65536
 
 _THREAD_LOCKS_GUARD = threading.Lock()
-_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
 
 
-def _get_thread_lock(lock_path: Path) -> threading.Lock:
+def _get_thread_lock(lock_path: Path) -> threading.RLock:
     key = os.path.normcase(os.path.abspath(str(lock_path)))
     with _THREAD_LOCKS_GUARD:
         lock = _THREAD_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _THREAD_LOCKS[key] = lock
         return lock
 

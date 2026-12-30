@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import struct
 import sys
@@ -25,6 +26,13 @@ DEFAULT_RECEIPT_LEDGER_PATH = Path(".ops/jev_receipts.jsonl")
 SCHEMA_VERSION = "3.0.0"
 GENESIS_PREV_SHA256 = "0" * 64
 DEFAULT_MAX_LEDGER_BYTES = 50 * 1024 * 1024
+DEFAULT_LOCK_TIMEOUT_S = 10.0
+_INITIAL_BACKOFF_S = 0.002
+_MAX_BACKOFF_S = 0.05
+_TAIL_READ_CHUNK_BYTES = 65536
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
 
 CANONICAL_FIELDS: tuple[str, ...] = (
     "schema_version",
@@ -299,15 +307,60 @@ def redact_error_summary(
     return s
 
 
+def _get_thread_lock(lock_path: Path) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(str(lock_path)))
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+def _sleep_backoff(attempt: int, deadline: float) -> None:
+    base = min(_MAX_BACKOFF_S, _INITIAL_BACKOFF_S * (1.5 ** min(attempt, 12)))
+    jitter = random.uniform(0.0, base * 0.5)
+    remaining = max(0.0, deadline - time.monotonic())
+    delay = min(remaining, base + jitter)
+    if delay > 0.0:
+        time.sleep(delay)
+
+
 @contextmanager
-def _file_lock(lock_path: Path, timeout_s: float) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+def _file_lock(lock_path: Path, timeout_s: float = DEFAULT_LOCK_TIMEOUT_S) -> Iterator[None]:
     try:
+        from fractalpus.jev_receipt_lock import jev_receipt_file_lock
+    except ImportError:
+        jev_receipt_file_lock = None
+
+    if jev_receipt_file_lock is not None:
+        with jev_receipt_file_lock(lock_path, timeout_s=timeout_s):
+            yield
+        return
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    thread_lock = _get_thread_lock(lock_path)
+    if not thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise TimeoutError(f"Timed out acquiring in-process receipt lock: {lock_path}")
+
+    fd: int | None = None
+    try:
+        open_attempt = 0
+        while True:
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out opening receipt lock file: {lock_path}")
+                _sleep_backoff(open_attempt, deadline)
+                open_attempt += 1
+
         if os.name == "nt":
             import msvcrt
 
-            deadline = time.monotonic() + max(0.0, timeout_s)
+            attempt = 0
             while True:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
@@ -318,7 +371,8 @@ def _file_lock(lock_path: Path, timeout_s: float) -> Iterator[None]:
                         raise TimeoutError(
                             f"Timed out acquiring receipt ledger lock: {lock_path}"
                         )
-                    time.sleep(0.01)
+                    _sleep_backoff(attempt, deadline)
+                    attempt += 1
             try:
                 yield
             finally:
@@ -330,17 +384,18 @@ def _file_lock(lock_path: Path, timeout_s: float) -> Iterator[None]:
         else:
             import fcntl
 
-            deadline = time.monotonic() + max(0.0, timeout_s)
+            attempt = 0
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
-                except BlockingIOError:
+                except (BlockingIOError, OSError):
                     if time.monotonic() >= deadline:
                         raise TimeoutError(
                             f"Timed out acquiring receipt ledger lock: {lock_path}"
                         )
-                    time.sleep(0.01)
+                    _sleep_backoff(attempt, deadline)
+                    attempt += 1
             try:
                 yield
             finally:
@@ -349,24 +404,65 @@ def _file_lock(lock_path: Path, timeout_s: float) -> Iterator[None]:
                 except OSError:
                     pass
     finally:
-        os.close(fd)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        thread_lock.release()
 
 
 def _read_tail_sha256(path: Path) -> str:
-    if not path.exists() or path.stat().st_size == 0:
-        return GENESIS_PREV_SHA256
-    data = path.read_bytes()
-    if not data:
-        return GENESIS_PREV_SHA256
-    lines = [ln for ln in data.splitlines() if ln.strip()]
-    if not lines:
-        return GENESIS_PREV_SHA256
     try:
-        last = json.loads(lines[-1].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        if not path.exists():
+            return GENESIS_PREV_SHA256
+        size = path.stat().st_size
+        if size <= 0:
+            return GENESIS_PREV_SHA256
+    except OSError:
         return GENESIS_PREV_SHA256
-    sha = last.get("receipt_sha256")
-    return sha if isinstance(sha, str) and sha else GENESIS_PREV_SHA256
+
+    try:
+        with path.open("rb") as fh:
+            pos = size
+            carry = b""
+            while pos > 0:
+                read_len = min(_TAIL_READ_CHUNK_BYTES, pos)
+                pos -= read_len
+                fh.seek(pos)
+                chunk = fh.read(read_len)
+                buf = chunk + carry
+                lines = buf.splitlines()
+                if pos > 0 and lines:
+                    carry = lines[0]
+                    scan_lines = lines[1:]
+                else:
+                    carry = b""
+                    scan_lines = lines
+                for raw_line in reversed(scan_lines):
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        last = json.loads(stripped.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        return GENESIS_PREV_SHA256
+                    if not isinstance(last, Mapping):
+                        return GENESIS_PREV_SHA256
+                    sha = last.get("receipt_sha256")
+                    return sha if isinstance(sha, str) and sha else GENESIS_PREV_SHA256
+            if carry.strip():
+                try:
+                    last = json.loads(carry.strip().decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return GENESIS_PREV_SHA256
+                if isinstance(last, Mapping):
+                    sha = last.get("receipt_sha256")
+                    if isinstance(sha, str) and sha:
+                        return sha
+    except OSError:
+        return GENESIS_PREV_SHA256
+    return GENESIS_PREV_SHA256
 
 
 def _write_line_atomic(path: Path, record: dict[str, Any]) -> None:
@@ -401,7 +497,7 @@ def append_receipt(
     path: Path | str = DEFAULT_RECEIPT_LEDGER_PATH,
     max_bytes: int = DEFAULT_MAX_LEDGER_BYTES,
     *,
-    lock_timeout_s: float = 2.0,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Append a canonical, hash-chained receipt record to the JSONL ledger."""
     ledger_path = Path(path)

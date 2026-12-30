@@ -1,0 +1,196 @@
+namespace smartscripts_runtime
+
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_lower_norm_slash(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if b == 92u8 {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn is_forbidden_shell_launcher(program: str) -> bool {
+    let low = ascii_lower_norm_slash(program.trim())
+    let base: str = low.clone()
+    let parts = low.split("/")
+    for p in parts {
+        if !p.is_empty() {
+            base = p.clone()
+        }
+    }
+    base == "sh"
+        || base == "bash"
+        || base == "cmd"
+        || base == "cmd.exe"
+        || base == "powershell"
+        || base == "powershell.exe"
+        || base == "pwsh"
+        || base == "pwsh.exe"
+}
+
+pub fn check_no_path_traversal(path: str) -> Result<(), str> {
+    let norm = ascii_lower_norm_slash(path.trim())
+    if norm == ".." || norm.starts_with("../") || norm.ends_with("/..") || norm.contains("/../") {
+        return .Err("rejected path traversal segment '..' in '${path}'")
+    }
+    .Ok(())
+}
+
+pub fn check_bucket_a_safe(value: str) -> Result<(), str> {
+    if value.contains("&&") {
+        return .Err("rejected shell metacharacter '&&' in '${value}'")
+    }
+    if value.contains("||") {
+        return .Err("rejected shell metacharacter '||' in '${value}'")
+    }
+    if value.contains("$(") {
+        return .Err("rejected shell metacharacter '$(' in '${value}'")
+    }
+    if value.contains(";") {
+        return .Err("rejected shell metacharacter ';' in '${value}'")
+    }
+    if value.contains("|") {
+        return .Err("rejected shell metacharacter '|' in '${value}'")
+    }
+    if value.contains("`") {
+        return .Err("rejected shell metacharacter '`' in '${value}'")
+    }
+    if value.contains(">") {
+        return .Err("rejected shell metacharacter '>' in '${value}'")
+    }
+    if value.contains("<") {
+        return .Err("rejected shell metacharacter '<' in '${value}'")
+    }
+    if value.contains("\n") {
+        return .Err("rejected newline control character in '${value}'")
+    }
+    if value.contains("\r") {
+        return .Err("rejected carriage return control character in '${value}'")
+    }
+    for i in 0..value.len() {
+        if value.byte(i) == 0u8 {
+            return .Err("rejected NUL byte in '${value}'")
+        }
+    }
+
+    let low = ascii_lower_norm_slash(value)
+    if low.contains(".env") {
+        return .Err("rejected secret path pattern '.env' in '${value}'")
+    }
+    if low.contains("id_rsa") {
+        return .Err("rejected secret path pattern 'id_rsa' in '${value}'")
+    }
+    if low.contains(".ssh/") {
+        return .Err("rejected secret path pattern '.ssh/' in '${value}'")
+    }
+    if low.contains(".aws/credentials") {
+        return .Err("rejected secret path pattern '.aws/credentials' in '${value}'")
+    }
+    let segments = low.split("/")
+    for seg in segments {
+        let s = seg.trim()
+        if s.ends_with(".pem") || s.ends_with(".key") {
+            return .Err("rejected secret key/cert pattern in '${value}'")
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_bucket_a_path(path: str) -> Result<(), str> {
+    if path.trim().is_empty() {
+        return .Err("rejected empty path")
+    }
+    let _ = check_no_path_traversal(path)?
+    check_bucket_a_safe(path)
+}
+
+priv fn short_flag_contains(arg: str, ch: u8) -> bool {
+    if arg.len() < 2 || !arg.starts_with("-") || arg.starts_with("--") {
+        return false
+    }
+    for i in 1..arg.len() {
+        if arg.byte(i) == ch {
+            return true
+        }
+    }
+    false
+}
+
+pub fn check_bucket_a_argv(argv: Vec<str>) -> Result<(), str> {
+    if argv.is_empty() {
+        return .Ok(())
+    }
+    let program = argv[0].trim()
+    if program.is_empty() {
+        return .Err("rejected empty program in argv")
+    }
+    if is_forbidden_shell_launcher(program) {
+        return .Err("rejected forbidden shell launcher '${program}'")
+    }
+    let _ = check_bucket_a_safe(program)?
+
+    for i in 1..argv.len() {
+        let arg = argv[i]
+        let _ = check_bucket_a_safe(arg)?
+        if arg == "--no-verify" {
+            return .Err("rejected destructive flag '--no-verify'")
+        }
+        if arg == "rm -rf" || arg.contains("rm -rf") {
+            return .Err("rejected destructive command 'rm -rf'")
+        }
+    }
+
+    let low_prog = ascii_lower_norm_slash(program)
+    let base: str = low_prog.clone()
+    for p in low_prog.split("/") {
+        if !p.is_empty() {
+            base = p.clone()
+        }
+    }
+    if base == "rm" || base == "rm.exe" {
+        let has_r = false
+        let has_f = false
+        for i in 1..argv.len() {
+            let a = argv[i]
+            if a == "--recursive" || short_flag_contains(a, 'r') || short_flag_contains(a, 'R') {
+                has_r = true
+            }
+            if a == "--force" || short_flag_contains(a, 'f') {
+                has_f = true
+            }
+        }
+        if has_r && has_f {
+            return .Err("rejected destructive rm -rf command")
+        }
+    }
+    .Ok(())
+}

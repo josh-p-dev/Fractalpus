@@ -1,0 +1,82 @@
+namespace smartscripts_runtime
+
+priv fn lookup_binding(
+    key: str,
+    inputs: std.SecureMap<str, str>,
+    step_outputs: std.SecureMap<str, str>,
+) -> Option<str> {
+    let k = key.trim()
+    if inputs.get_view_str(k) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if step_outputs.get_view_str(k) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if k.starts_with("steps.") && k.ends_with(".output") && k.len() > 13 {
+        let mid: view str = k[6..k.len() - 7]
+        if step_outputs.get_view_str(mid) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    if k.starts_with("inputs.") {
+        let mid: view str = k[7..]
+        if inputs.get_view_str(mid) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn bind_delimited(
+    src: str,
+    open_delim: str,
+    close_delim: str,
+    inputs: std.SecureMap<str, str>,
+    step_outputs: std.SecureMap<str, str>,
+) -> str {
+    let open_len = open_delim.len()
+    let close_len = close_delim.len()
+    let slen = src.len()
+    let out = std.bytes.Bytes.with_capacity(slen)
+
+    loop (pos: u64 = 0) {
+        if pos >= slen {
+            break
+        }
+        let open_opt: Option<u64> = (try { src.find_from(open_delim, pos)? }).ok()
+        let .Some(open_idx) = open_opt else {
+            let rest: view str = src[pos..]
+            out.push_str(rest)
+            break
+        }
+        if open_idx > pos {
+            let prefix: view str = src[pos..open_idx]
+            out.push_str(prefix)
+        }
+        let close_opt: Option<u64> = (try { src.find_from(close_delim, open_idx + open_len)? }).ok()
+        let .Some(close_idx) = close_opt else {
+            let rest: view str = src[open_idx..]
+            out.push_str(rest)
+            break
+        }
+        let key_view: view str = src[open_idx + open_len..close_idx]
+        if lookup_binding(key_view, inputs, step_outputs) is .Some(val) {
+            out.push_str(val)
+        } else {
+            let raw: view str = src[open_idx..close_idx + close_len]
+            out.push_str(raw)
+        }
+        continue(close_idx + close_len)
+    }
+
+    out.to_str() ?? src.clone()
+}
+
+pub fn bind_template(
+    tmpl: str,
+    inputs: std.SecureMap<str, str>,
+    step_outputs: std.SecureMap<str, str>,
+) -> str {
+    let after_dollar = bind_delimited(tmpl, "$${", "}", inputs, step_outputs)
+    bind_delimited(after_dollar, "{{", "}}", inputs, step_outputs)
+}

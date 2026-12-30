@@ -696,6 +696,13 @@ def _build_session_injection_with_pending(
             header_bits.append(_ss_notice)
     except Exception as exc:  # noqa: BLE001
         _record_degraded_organ("smartscripts_project_bootstrap", exc, context="session_start", ops_dir=ops_dir)
+    # Compact <250-token Dynamic Capability Compass for every L0-L3 agent (lazy, fail-open)
+    try:
+        _compass = _dispatch_capability_compass(ws_root)
+        if _compass:
+            header_bits.append(_compass)
+    except Exception as exc:  # noqa: BLE001
+        _record_degraded_organ("capability_compass", exc, context="session_start", ops_dir=ops_dir)
     header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!
@@ -1413,6 +1420,53 @@ def _dispatch_smartscripts_project_bootstrap(
         "elapsed_ms": float(result.get("elapsed_ms", 0.0) or 0.0),
     }
     return notice, detail
+
+
+def _dispatch_capability_compass(ws_root: Path, *, max_tokens: int = 240) -> str:
+    """Lazy, fail-open Dynamic Capability Compass (<250 tokens) for all L0-L3 agents.
+
+    Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
+    ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
+    """
+    render_fn: Any = None
+    try:
+        from fractalpus.capability_discovery import (
+            render_capability_compass as _imported_render,
+        )
+        render_fn = _imported_render
+    except Exception:  # noqa: BLE001
+        try:
+            mod_path = _HOOKS_DIR.parent / "fractalpus" / "capability_discovery.py"
+            if mod_path.is_file():
+                mod_name = "_fractalpus_capability_discovery_stdlib"
+                mod = sys.modules.get(mod_name)
+                if mod is None:
+                    spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+                    if spec is not None and spec.loader is not None:
+                        mod = importlib.util.module_from_spec(spec)
+                        sys.modules[mod_name] = mod
+                        spec.loader.exec_module(mod)
+                if mod is not None:
+                    render_fn = getattr(mod, "render_capability_compass", None)
+        except Exception:  # noqa: BLE001
+            return ""
+
+    if not callable(render_fn):
+        return ""
+
+    try:
+        rendered = render_fn(ws_root, max_tokens=min(max_tokens, 240))
+    except Exception:  # noqa: BLE001
+        return ""
+
+    if not isinstance(rendered, str):
+        return ""
+    s = rendered.strip()
+    if not s:
+        return ""
+    if max(len(s.split()), (len(s) + 3) // 4) >= 250:
+        return ""
+    return s
 
 
 def _lazy_optional_organ_refs() -> tuple[Any, Any]:

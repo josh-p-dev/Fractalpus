@@ -6,15 +6,17 @@ Pure Python stdlib with optional ``psutil`` enrichment (degrades gracefully when
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +51,7 @@ STALE_LOCK_STATUSES: frozenset[str] = frozenset(
         "corrupt_pid_lock",
         "pid_reused_create_time_mismatch",
         "pid_reused_cmdline_mismatch",
+        "pid_reused_repo_mismatch",
     }
 )
 
@@ -495,6 +498,164 @@ def _normalize_cmdline(raw: Any) -> str:
     return ""
 
 
+def _normalize_repo_dir(raw: Any) -> str:
+    if isinstance(raw, Path):
+        text = str(raw).strip()
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        return ""
+    if not text:
+        return ""
+    return os.path.normcase(os.path.normpath(text))
+
+
+def _extract_repo_arg_from_cmdline(cmdline: Sequence[str] | str) -> str:
+    parts: list[str]
+    if isinstance(cmdline, str):
+        try:
+            parts = shlex.split(cmdline, posix=(os.name != "nt"))
+        except ValueError:
+            parts = cmdline.split()
+        if os.name == "nt":
+            parts = [part.strip("\"'") for part in parts]
+    elif isinstance(cmdline, Sequence) and not isinstance(cmdline, (bytes, bytearray)):
+        parts = [str(part) for part in cmdline]
+    else:
+        return ""
+    for idx, part in enumerate(parts):
+        if part == "--repo" and idx + 1 < len(parts):
+            return _normalize_repo_dir(parts[idx + 1])
+        if part.startswith("--repo="):
+            return _normalize_repo_dir(part[len("--repo=") :])
+    return ""
+
+
+@contextlib.contextmanager
+def interprocess_file_lock(
+    lock_path: Path | str,
+    timeout_sec: float = 5.0,
+) -> Iterator[None]:
+    """Acquire an exclusive OS-backed interprocess lock on ``lock_path``.
+
+    Uses ``msvcrt.locking`` on Windows and ``fcntl.flock`` on POSIX. Never
+    unlinks the mutex file on exit so concurrent waiters share the same inode.
+    """
+    path = Path(lock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+
+    with path.open("a+b") as fh:
+        fd = fh.fileno()
+        locked = False
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring interprocess lock: {path}"
+                            ) from exc
+                        time.sleep(0.05)
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring interprocess lock: {path}"
+                            ) from exc
+                        time.sleep(0.05)
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+
+def verify_process_ownership(
+    pid: int,
+    lock_data: Mapping[str, Any] | None = None,
+    *,
+    expected_markers: Sequence[str] | None = None,
+    expected_repo_dir: Path | str | None = None,
+    create_time_tolerance_sec: float = DEFAULT_CREATE_TIME_TOLERANCE_SEC,
+    identity_fn: Callable[[int], ProcessIdentity | None] | None = None,
+) -> tuple[bool, str]:
+    """Verify that a live PID still matches lock metadata and repo ownership.
+
+    Returns ``(True, "verified")`` on match, or ``(False, reason)`` when
+    identity cannot be verified or contradicts lock/repo expectations.
+    """
+    id_fn = identity_fn or get_process_identity
+    live_identity = id_fn(pid)
+    if live_identity is None:
+        return (False, "ownership_unknown")
+
+    data = lock_data or {}
+
+    lock_create_time = data.get("create_time")
+    if isinstance(lock_create_time, (int, float)) and not isinstance(lock_create_time, bool):
+        if live_identity.create_time is None:
+            return (False, "ownership_unknown")
+        if (
+            abs(float(live_identity.create_time) - float(lock_create_time))
+            > float(create_time_tolerance_sec)
+        ):
+            return (False, "pid_reused_create_time_mismatch")
+
+    exp_repo = _normalize_repo_dir(expected_repo_dir) if expected_repo_dir is not None else ""
+    lock_repo = _normalize_repo_dir(data.get("repo_dir"))
+    live_repo = _extract_repo_arg_from_cmdline(live_identity.cmdline)
+    if exp_repo and lock_repo and lock_repo != exp_repo:
+        return (False, "pid_reused_repo_mismatch")
+    if exp_repo and live_repo and live_repo != exp_repo:
+        return (False, "pid_reused_repo_mismatch")
+    if lock_repo and live_repo and live_repo != lock_repo:
+        return (False, "pid_reused_repo_mismatch")
+
+    lock_cmd = _normalize_cmdline(data.get("cmdline"))
+    live_cmd = _normalize_cmdline(live_identity.cmdline)
+    if lock_cmd:
+        if not live_cmd:
+            return (False, "ownership_unknown")
+        if live_cmd != lock_cmd:
+            return (False, "pid_reused_cmdline_mismatch")
+    elif expected_markers:
+        if not live_cmd:
+            return (False, "ownership_unknown")
+        lowered = [str(m).strip().lower() for m in expected_markers if str(m).strip()]
+        if lowered and not all(m in live_cmd for m in lowered):
+            return (False, "pid_reused_cmdline_mismatch")
+
+    return (True, "verified")
+
+
 def _atomic_unlink(path: Path) -> bool:
     try:
         path.unlink(missing_ok=True)
@@ -507,6 +668,7 @@ def inspect_pid_lock(
     pid_path: Path | str,
     *,
     expected_markers: Sequence[str] | None = None,
+    expected_repo_dir: Path | str | None = None,
     create_time_tolerance_sec: float = DEFAULT_CREATE_TIME_TOLERANCE_SEC,
     pid_alive_fn: Callable[[int], bool] | None = None,
     identity_fn: Callable[[int], ProcessIdentity | None] | None = None,
@@ -622,6 +784,28 @@ def inspect_pid_lock(
                     reason="pid_reused_cmdline_mismatch",
                 )
 
+    exp_repo = _normalize_repo_dir(expected_repo_dir) if expected_repo_dir is not None else ""
+    lock_repo = _normalize_repo_dir(parsed.get("repo_dir"))
+    live_repo = (
+        _extract_repo_arg_from_cmdline(live_identity.cmdline)
+        if live_identity is not None and live_identity.cmdline
+        else ""
+    )
+    if (
+        (exp_repo and lock_repo and lock_repo != exp_repo)
+        or (exp_repo and live_repo and live_repo != exp_repo)
+        or (lock_repo and live_repo and live_repo != lock_repo)
+    ):
+        return PIDLockInspection(
+            status="pid_reused_repo_mismatch",
+            path=str(path),
+            pid=pid,
+            alive=True,
+            data=parsed,
+            live_identity=live_identity,
+            reason="pid_reused_repo_mismatch",
+        )
+
     return PIDLockInspection(
         status="active",
         path=str(path),
@@ -637,6 +821,7 @@ def reclaim_stale_lockfile(
     pid_path: Path | str,
     *,
     expected_markers: Sequence[str] | None = None,
+    expected_repo_dir: Path | str | None = None,
     create_time_tolerance_sec: float = DEFAULT_CREATE_TIME_TOLERANCE_SEC,
     pid_alive_fn: Callable[[int], bool] | None = None,
     identity_fn: Callable[[int], ProcessIdentity | None] | None = None,
@@ -649,6 +834,7 @@ def reclaim_stale_lockfile(
     inspection = inspect_pid_lock(
         path,
         expected_markers=expected_markers,
+        expected_repo_dir=expected_repo_dir,
         create_time_tolerance_sec=create_time_tolerance_sec,
         pid_alive_fn=pid_alive_fn,
         identity_fn=identity_fn,
@@ -829,9 +1015,11 @@ __all__ = [
     "build_pid_lock_payload",
     "get_process_identity",
     "inspect_pid_lock",
+    "interprocess_file_lock",
     "is_pid_alive",
     "reclaim_stale_lockfile",
     "spawn_detached_process",
     "utc_iso",
+    "verify_process_ownership",
     "win32_job_independent",
 ]

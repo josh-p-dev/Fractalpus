@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -15,9 +16,54 @@ from pathlib import Path
 from typing import Any
 
 from .formatter import format_response_markdown
-from .hygiene import HygieneFinding, scan_and_redact
+from .hygiene import HygieneFinding, sanitize_value, scan_and_redact
 from .parser import BOT_MARKER, parse_command
 from .permissions import check_permission
+
+
+class EventDeduplicator:
+    """Thread-safe in-memory deduplicator for GitHub webhook/event delivery IDs."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seen: set[str] = set()
+
+    def check_and_mark(self, event_id: str) -> bool:
+        """Return True if `event_id` was already seen; otherwise record it and return False."""
+        key = event_id.strip() if isinstance(event_id, str) else ""
+        if not key:
+            return False
+        with self._lock:
+            if key in self._seen:
+                return True
+            self._seen.add(key)
+            return False
+
+    def contains(self, event_id: str) -> bool:
+        """Return True if `event_id` has already been recorded."""
+        key = event_id.strip() if isinstance(event_id, str) else ""
+        if not key:
+            return False
+        with self._lock:
+            return key in self._seen
+
+    def clear(self) -> None:
+        """Remove all recorded event IDs."""
+        with self._lock:
+            self._seen.clear()
+
+    def size(self) -> int:
+        """Return the number of recorded event IDs."""
+        with self._lock:
+            return len(self._seen)
+
+
+_DEFAULT_DEDUPLICATOR = EventDeduplicator()
+
+
+def reset_event_deduplicator() -> None:
+    """Clear the module-level default event deduplicator."""
+    _DEFAULT_DEDUPLICATOR.clear()
 
 
 @dataclass(frozen=True)
@@ -56,29 +102,41 @@ def _make_result(
     hygiene_passed: bool,
     details: dict[str, Any],
 ) -> BotResult:
+    sanitized_details, details_findings = sanitize_value(details)
+    safe_details: dict[str, Any] = dict(sanitized_details) if isinstance(sanitized_details, dict) else {}
+    if details_findings:
+        existing_findings = list(safe_details.get("hygiene_findings") or [])
+        existing_findings.extend(_serialize_hygiene_findings(details_findings))
+        safe_details["hygiene_findings"] = existing_findings
+        if any(item.blocking for item in details_findings):
+            hygiene_passed = False
+            if status != "error":
+                status = "blocked"
+
     payload: dict[str, Any] = {
         "triggered": triggered,
         "command": command,
         "authorized": authorized,
         "status": status,
         "hygiene_passed": hygiene_passed,
-        "details": details,
+        "details": safe_details,
     }
     markdown = format_response_markdown(payload)
     md_hygiene = scan_and_redact(markdown)
     if not md_hygiene.passed:
         hygiene_passed = False
-        status = "blocked"
-        existing = list(details.get("hygiene_findings") or [])
+        if status != "error":
+            status = "blocked"
+        existing = list(safe_details.get("hygiene_findings") or [])
         existing.extend(_serialize_hygiene_findings(md_hygiene.findings))
-        details = dict(details)
-        details["hygiene_findings"] = existing
-        details["reason"] = "output_hygiene_blocked"
-        details["summary"] = "Response blocked by Bucket-A hygiene guard; sensitive content redacted."
+        safe_details = dict(safe_details)
+        safe_details["hygiene_findings"] = existing
+        safe_details["reason"] = "output_hygiene_blocked"
+        safe_details["summary"] = "Response blocked by Bucket-A hygiene guard; sensitive content redacted."
         payload.update({
             "status": status,
             "hygiene_passed": hygiene_passed,
-            "details": details,
+            "details": safe_details,
         })
         markdown = scan_and_redact(format_response_markdown(payload)).sanitized_text
     elif md_hygiene.findings:
@@ -95,7 +153,7 @@ def _make_result(
         "status": status,
         "hygiene_passed": hygiene_passed,
         "response_markdown": markdown,
-        "details": details,
+        "details": safe_details,
     }
     return BotResult(
         triggered=triggered,
@@ -105,26 +163,48 @@ def _make_result(
         hygiene_passed=hygiene_passed,
         response_markdown=markdown,
         response_json=json.dumps(response_obj, sort_keys=True),
-        details=details,
+        details=safe_details,
     )
 
 
-def load_event_context(event_path: str | Path | None = None) -> dict[str, Any]:
-    """Load and normalize a GitHub Actions event JSON payload."""
-    raw_path = str(event_path).strip() if event_path is not None else os.environ.get("GITHUB_EVENT_PATH", "").strip()
-    if not raw_path:
-        return {}
-    path = Path(raw_path)
-    if not path.is_file():
-        return {}
+def _extract_event_id_from_payload(payload: Any) -> str:
+    """Extract a delivery/event ID from a GitHub event payload dict if present."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("delivery_id", "event_id", "x_github_delivery"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    headers = payload.get("headers")
+    if isinstance(headers, dict):
+        for h_key, h_val in headers.items():
+            if (
+                isinstance(h_key, str)
+                and h_key.lower() == "x-github-delivery"
+                and isinstance(h_val, str)
+                and h_val.strip()
+            ):
+                return h_val.strip()
+    return ""
 
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
 
+def _validate_event_payload(payload: Any) -> tuple[bool, str]:
+    """Validate the structural shape of a GitHub event payload."""
+    if not isinstance(payload, dict):
+        return False, "Event payload must be a JSON object."
+    for field_name in ("comment", "issue", "pull_request", "repository", "sender"):
+        if field_name in payload and payload[field_name] is not None and not isinstance(payload[field_name], dict):
+            return False, f"Event payload field `{field_name}` must be an object or null."
+    comment = payload.get("comment")
+    if isinstance(comment, dict) and "body" in comment:
+        body = comment["body"]
+        if body is not None and not isinstance(body, str):
+            return False, "Event payload field `comment.body` must be a string or null."
+    return True, ""
+
+
+def _normalize_event_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a validated GitHub event payload dict into handler context."""
     comment = data.get("comment") if isinstance(data.get("comment"), dict) else {}
     issue = data.get("issue") if isinstance(data.get("issue"), dict) else {}
     pull_request = data.get("pull_request") if isinstance(data.get("pull_request"), dict) else {}
@@ -172,7 +252,27 @@ def load_event_context(event_path: str | Path | None = None) -> dict[str, Any]:
         "event_name": os.environ.get("GITHUB_EVENT_NAME", ""),
         "comment_id": comment.get("id"),
         "is_pull_request": bool(pull_request) or isinstance(issue.get("pull_request"), dict),
+        "event_id": _extract_event_id_from_payload(data),
     }
+
+
+def load_event_context(event_path: str | Path | None = None) -> dict[str, Any]:
+    """Load and normalize a GitHub Actions event JSON payload."""
+    raw_path = str(event_path).strip() if event_path is not None else os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    if not raw_path:
+        return {}
+    path = Path(raw_path)
+    if not path.is_file():
+        return {}
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    return _normalize_event_data(data)
 
 
 def _build_command_plan(command: str, scope: str, dry_run: bool) -> tuple[str, list[dict[str, Any]]]:
@@ -230,7 +330,8 @@ def post_pr_comment(
         url = f"{base}/repos/{repo}/issues/{pr_number}/comments"
         method = "POST"
 
-    payload = json.dumps({"body": body}).encode("utf-8")
+    safe_body = scan_and_redact(body).sanitized_text
+    payload = json.dumps({"body": safe_body}).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -248,7 +349,7 @@ def post_pr_comment(
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw) if raw else {"status_code": resp.status}
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
+        err_body = scan_and_redact(exc.read().decode("utf-8", errors="replace")).sanitized_text
         raise RuntimeError(f"GitHub API error {exc.code}: {err_body[:300]}") from exc
 
 
@@ -282,6 +383,20 @@ def write_github_output(result: BotResult, output_path: str | Path) -> None:
         fh.write("\n".join(lines) + "\n")
 
 
+def _malformed_payload_result(summary: str) -> BotResult:
+    return _make_result(
+        triggered=False,
+        command="",
+        authorized=False,
+        status="error",
+        hygiene_passed=True,
+        details={
+            "reason": "malformed_payload",
+            "summary": summary,
+        },
+    )
+
+
 def handle_event(
     *,
     comment_body: str | None = None,
@@ -299,9 +414,66 @@ def handle_event(
     mode: str = "dry-run",
     event_path: str | Path | None = None,
     is_bot: bool | None = None,
+    event_id: str | None = None,
+    event_payload: Any = None,
+    deduplicator: EventDeduplicator | None = None,
 ) -> BotResult:
     """Process a GitHub PR comment event end-to-end with hygiene and auth gates."""
-    ctx = load_event_context(event_path)
+    for field_name, value in (
+        ("comment_body", comment_body),
+        ("author", author),
+        ("author_association", author_association),
+        ("repo", repo),
+        ("command", command),
+        ("event_id", event_id),
+    ):
+        if value is not None and not isinstance(value, str):
+            return _malformed_payload_result(f"Invalid `{field_name}`: expected string or null.")
+
+    ctx: dict[str, Any] = {}
+    if event_payload is not None:
+        valid, err_msg = _validate_event_payload(event_payload)
+        if not valid:
+            return _malformed_payload_result(err_msg)
+        if event_payload == {} and comment_body is None and command is None:
+            return _malformed_payload_result("Empty event payload with no comment or command.")
+        ctx = _normalize_event_data(event_payload)
+    elif event_path is not None and str(event_path).strip():
+        path = Path(str(event_path).strip())
+        if not path.is_file():
+            return _malformed_payload_result("Event payload file is missing or unreadable.")
+        try:
+            raw_data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return _malformed_payload_result("Event payload file contains invalid JSON or could not be read.")
+        valid, err_msg = _validate_event_payload(raw_data)
+        if not valid:
+            return _malformed_payload_result(err_msg)
+        ctx = _normalize_event_data(raw_data)
+    else:
+        ctx = load_event_context(event_path)
+
+    eff_event_id = (
+        (event_id.strip() if isinstance(event_id, str) and event_id.strip() else "")
+        or _extract_event_id_from_payload(event_payload)
+        or str(ctx.get("event_id") or "").strip()
+    )
+    if eff_event_id:
+        active_dedup = deduplicator if deduplicator is not None else _DEFAULT_DEDUPLICATOR
+        if active_dedup.check_and_mark(eff_event_id):
+            return _make_result(
+                triggered=False,
+                command="",
+                authorized=False,
+                status="ignored",
+                hygiene_passed=True,
+                details={
+                    "reason": "duplicate_event",
+                    "event_id": eff_event_id,
+                    "duplicate": True,
+                    "summary": f"Ignored duplicate event `{eff_event_id}`.",
+                },
+            )
 
     eff_body = comment_body if comment_body is not None else str(ctx.get("comment_body") or "")
     eff_author = author if author is not None else str(ctx.get("author") or "")
@@ -349,7 +521,7 @@ def handle_event(
         "scope": safe_scope,
         "dry_run": eff_dry_run,
         "mode": "dry-run" if eff_dry_run else mode,
-        "working_directory": str(working_directory) if working_directory is not None else "",
+        "working_directory": scan_and_redact(str(working_directory)).sanitized_text if working_directory is not None else "",
         "reason": parsed_reason,
         "hygiene_findings": hygiene_findings,
     }

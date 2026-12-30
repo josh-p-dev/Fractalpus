@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -30,7 +31,8 @@ def test_discover_input_lease_arbiter_binary_search_dirs(
 
     rel_dir = tmp_path / "fractalpus-native" / "input_lease_arbiter" / "target" / "release"
     rel_dir.mkdir(parents=True)
-    exe = rel_dir / "input_lease_arbiter.exe"
+    exe_name = "input_lease_arbiter.exe" if os.name == "nt" else "input_lease_arbiter"
+    exe = rel_dir / exe_name
     exe.write_bytes(b"stub")
 
     found = discover_input_lease_arbiter_binary(repo_root=tmp_path)

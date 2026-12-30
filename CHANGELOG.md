@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v5.9.4] - 2026-12-30
+
+Patch release completing 100% of Epic `#4592`: core org-loop starter SmartScripts, hands-free release-train asset verification & telemetry, `<50ms` `@cos` yield fast-path, and Crucible R2 fast/wheel-safe hardening.
+
+### Added
+- **`#4594` (`#4663`):** Add `v6.5.0` core org-loop starter SmartScripts and JIT noise creation gate.
+- **`#4597` (`#4661`):** Add hands-free release-train asset verification, `<1s` no-op fast path, and `clean_micro_releases` telemetry.
+
+### Fixed
+- **`#4664`:** Add `<50ms` `@cos` yield fast-path and honest in-flight lease TTL in autopilot.
+- **`#4660`:** Crucible R2 hardening — fast `arch-map`, honest fast `wiring_coverage`, and wheel-safe `neural_routing`.
+
 ## [v5.9.3] - 2026-12-30
 
 Patch release curing downstream post-upgrade consent discovery & autopilot activation, adding native auto-worktree provisioning for `fractalpus bus launch-sniper`, and completing `schedule()` Python/Blood guard parity.

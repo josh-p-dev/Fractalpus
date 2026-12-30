@@ -6,6 +6,7 @@ with fail-closed anti-Tkinter ``WM_CLASS`` verification, Hard Privacy Rail
 output validation, Canon Law 1 shortcut blocking, SHA-256 hash-chained purity
 receipts, and honest hosted-Jev visual effect verification.
 """
+# cli-only-intentional: reason=On-demand Docker Xvfb/XTest real-studio Blender+Chromium showcase driver invoked via fractalpus CLI expiry=2027-06-30
 
 from __future__ import annotations
 

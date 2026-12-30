@@ -9,6 +9,7 @@ real FFmpeg showcase video, optionally attaches a hosted ``jev-1.16.0`` Vision
 receipt, runs ``purity_auditor.audit_capture_bundle(strict=True)``, and seals a
 tamper-evident canonical SHA-256 ``showcase_manifest.json``.
 """
+# cli-only-intentional: reason=On-demand Docker Xvfb/XTest real-studio DAW showcase driver invoked via fractalpus CLI expiry=2027-06-30
 
 from __future__ import annotations
 

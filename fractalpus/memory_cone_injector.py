@@ -18,6 +18,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 from typing import Any
@@ -77,6 +78,7 @@ __all__ = [
     "UNVERIFIED_TRUST_TIERS",
     "ConeInjectionResult",
     "ScarTrustTier",
+    "assemble_cone_block_s0",
     "build_cone_ledger_records",
     "extract_owned_globs",
     "inject_cone_memory",
@@ -85,6 +87,7 @@ __all__ = [
     "normalize_scar_trust_tier",
     "rerank_scars_with_jev",
     "resolve_cone_injection_max_chars",
+    "resolve_memory_cone_s0_binary",
 ]
 
 MAX_CONE_INJECTION_CHARS: int = 8192
@@ -260,6 +263,210 @@ _REVOCATION_REL_PATHS: tuple[Path, ...] = (
 )
 _NATIVE_OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _NATIVE_MAX_BUDGET_CHARS: int = 799
+_WIN32_NO_WINDOW: int = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+)
+_PLUGIN_ROOT: Path = Path(__file__).resolve().parent.parent
+_MEMORY_CONE_S0_BIN_ENV: str = "FRACTALPUS_MEMORY_CONE_S0_BIN"
+_MEMORY_CONE_S0_REL_CANDIDATES: tuple[str, ...] = (
+    "fractalpus-native/memory_cone_s0/target/release",
+    "fractalpus-native/memory_cone_s0/target/debug",
+    "fractalpus-native/target/release",
+    ".ops/native",
+)
+
+
+def _memory_cone_s0_filenames() -> tuple[str, ...]:
+    if os.name == "nt":
+        return ("memory_cone_s0.exe", "memory_cone_s0")
+    return ("memory_cone_s0", "memory_cone_s0.exe")
+
+
+def resolve_memory_cone_s0_binary(repo_root: str | Path | None = None) -> Path | None:
+    """Resolve the Pure-Blood S0 ``memory_cone_s0`` binary, or return ``None``."""
+    if (
+        os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower()
+        in _NATIVE_OPT_OUT_TRUTHY
+    ):
+        return None
+
+    env_override = os.environ.get(_MEMORY_CONE_S0_BIN_ENV)
+    if env_override is not None and env_override.strip():
+        candidate = Path(env_override.strip()).expanduser()
+        if candidate.is_file():
+            try:
+                return candidate.resolve()
+            except OSError:
+                return candidate
+        return None
+
+    roots: list[Path] = []
+    if repo_root is not None:
+        roots.append(Path(repo_root))
+    if _PLUGIN_ROOT not in roots:
+        roots.append(_PLUGIN_ROOT)
+
+    for root in roots:
+        for rel_dir in _MEMORY_CONE_S0_REL_CANDIDATES:
+            for filename in _memory_cone_s0_filenames():
+                candidate = root / rel_dir / filename
+                if candidate.is_file():
+                    try:
+                        return candidate.resolve()
+                    except OSError:
+                        return candidate
+
+    return None
+
+
+def _assemble_cone_block_python(
+    header: str,
+    globs: list[str],
+    items: list[str],
+    max_chars: int,
+    fallback_reason: str,
+) -> dict[str, Any]:
+    lines: list[str] = [header]
+    if globs:
+        lines.append(f"globs: {', '.join(globs)}")
+    for item in items:
+        lines.append(f"- {item}")
+    raw_block = "\n".join(lines)
+    if max_chars <= 0:
+        block = ""
+        truncated = bool(raw_block)
+    elif len(raw_block) > max_chars:
+        block = raw_block[:max_chars]
+        truncated = True
+    else:
+        block = raw_block
+        truncated = False
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "native_used": False,
+        "globs": list(globs),
+        "block": block,
+        "truncated": truncated,
+        "char_count": len(block),
+        "fallback_reason": fallback_reason,
+    }
+
+
+def assemble_cone_block_s0(
+    header: str,
+    globs: Sequence[str],
+    items: Sequence[str],
+    *,
+    max_chars: int = MAX_CONE_INJECTION_CHARS,
+    repo_root: str | Path | None = None,
+    timeout_s: float = 1.0,
+) -> dict[str, Any]:
+    """Assemble a cone block via Pure-Blood S0 ``memory_cone_s0``, falling back to Python."""
+    header_str = str(header)
+    budget = max(0, int(max_chars))
+    seen_globs: set[str] = set()
+    glob_list: list[str] = []
+    for raw_g in globs:
+        norm_g = _normalize_single_glob(str(raw_g))
+        if norm_g is not None and norm_g not in seen_globs:
+            seen_globs.add(norm_g)
+            glob_list.append(norm_g)
+    item_list = [str(i).strip() for i in items if str(i).strip()]
+
+    if (
+        os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower()
+        in _NATIVE_OPT_OUT_TRUTHY
+    ):
+        return _assemble_cone_block_python(
+            header_str, glob_list, item_list, budget, "native_blood_disabled"
+        )
+
+    bin_path = resolve_memory_cone_s0_binary(repo_root=repo_root)
+    if bin_path is None:
+        return _assemble_cone_block_python(
+            header_str, glob_list, item_list, budget, "memory_cone_s0_not_found"
+        )
+
+    cmd = [
+        str(bin_path),
+        "assemble-cone",
+        header_str,
+        str(budget),
+        ",".join(glob_list),
+        "|".join(item_list),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            shell=False,
+            check=False,
+            timeout=timeout_s,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-closed fallback to Python
+        return _assemble_cone_block_python(
+            header_str,
+            glob_list,
+            item_list,
+            budget,
+            f"native_error:{type(exc).__name__}:{exc}",
+        )
+
+    if proc.returncode != 0:
+        return _assemble_cone_block_python(
+            header_str,
+            glob_list,
+            item_list,
+            budget,
+            f"native_exit:{proc.returncode}",
+        )
+
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        return _assemble_cone_block_python(
+            header_str, glob_list, item_list, budget, "native_empty_stdout"
+        )
+
+    try:
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return _assemble_cone_block_python(
+            header_str,
+            glob_list,
+            item_list,
+            budget,
+            f"native_invalid_json:{exc.msg}",
+        )
+
+    if not isinstance(parsed, dict) or "block" not in parsed:
+        return _assemble_cone_block_python(
+            header_str, glob_list, item_list, budget, "native_invalid_payload"
+        )
+
+    block = str(parsed.get("block", ""))
+    out_globs = (
+        [str(g) for g in parsed["globs"]]
+        if isinstance(parsed.get("globs"), list)
+        else list(glob_list)
+    )
+    truncated = bool(parsed.get("truncated", False))
+    char_count = (
+        int(parsed["char_count"])
+        if isinstance(parsed.get("char_count"), int) and not isinstance(parsed.get("char_count"), bool)
+        else len(block)
+    )
+    return {
+        "ok": True,
+        "engine": "blood_s0",
+        "native_used": True,
+        "globs": out_globs,
+        "block": block,
+        "truncated": truncated,
+        "char_count": char_count,
+    }
 
 
 @dataclass(frozen=True)

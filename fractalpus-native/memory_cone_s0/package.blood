@@ -1,0 +1,6 @@
+Package {
+    name: "memory_cone_s0"
+    version: "0.1.0"
+    entry: "memory_cone_s0.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+}

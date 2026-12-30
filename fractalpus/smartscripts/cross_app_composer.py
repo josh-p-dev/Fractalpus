@@ -19,6 +19,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+from fractalpus.ghost_hands.choreographer import (
+    CanonLawViolationError,
+    validate_canon_law_1,
+)
 from fractalpus.ghost_hands.universal_apps import (
     DiscoveredApp,
     DiscoveryReceipt,
@@ -229,6 +233,28 @@ class ProofGate:
 
 
 @dataclass(frozen=True)
+class CrossAppHandoffSpec:
+    """Typed cross-app handoff artifact wired between consecutive app stages."""
+
+    handoff_id: str
+    from_step_id: str
+    to_step_id: str
+    from_app_id: str
+    to_app_id: str
+    artifact_name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "handoff_id": self.handoff_id,
+            "from_step_id": self.from_step_id,
+            "to_step_id": self.to_step_id,
+            "from_app_id": self.from_app_id,
+            "to_app_id": self.to_app_id,
+            "artifact_name": self.artifact_name,
+        }
+
+
+@dataclass(frozen=True)
 class CompositionReceipt:
     """Immutable receipt returned by cross-app SmartScript DAG composition."""
 
@@ -241,6 +267,7 @@ class CompositionReceipt:
     lanes: tuple[ExecutionLane, ...]
     tier_b_gates: tuple[TierBGate, ...]
     proof_gates: tuple[ProofGate, ...]
+    handoffs: tuple[CrossAppHandoffSpec, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -253,6 +280,7 @@ class CompositionReceipt:
             "lanes": [lane.to_dict() for lane in self.lanes],
             "tier_b_gates": [gate.to_dict() for gate in self.tier_b_gates],
             "proof_gates": [gate.to_dict() for gate in self.proof_gates],
+            "handoffs": [h.to_dict() for h in self.handoffs],
             "plan": self.plan.to_dict(),
         }
 
@@ -348,6 +376,8 @@ class CrossAppSmartScriptComposer:
         if not isinstance(goal, str) or not goal.strip():
             raise ValueError("goal must be a non-empty string")
 
+        validate_canon_law_1(goal, context="cross_app_composer.goal")
+
         active_registry = registry if registry is not None else self.discover_registry()
         selected = _match_apps_to_goal(goal, active_registry.apps)
         app_summaries = [_app_summary(app) for app in selected]
@@ -363,7 +393,9 @@ class CrossAppSmartScriptComposer:
         lanes: list[ExecutionLane] = []
         tier_b_gates: list[TierBGate] = []
         proof_gates: list[ProofGate] = []
+        handoffs: list[CrossAppHandoffSpec] = []
         per_app_proof_ids: list[str] = []
+        prev_handoff_out: str | None = None
 
         for idx, app in enumerate(selected, start=1):
             slug = _slugify(app.app_id or app.display_name)
@@ -414,6 +446,29 @@ class CrossAppSmartScriptComposer:
                 else ""
             )
             action_label = planned_action or f"execute_workflow_step:{app.app_id}"
+            validate_canon_law_1(
+                action_label,
+                context=f"cross_app_composer.step:{act_id}",
+            )
+
+            handoff_in: list[str] = [prev_handoff_out] if prev_handoff_out is not None else []
+            handoff_out: str | None = None
+            if len(selected) >= 2 and idx < len(selected):
+                next_app = selected[idx]
+                next_slug = _slugify(next_app.app_id or next_app.display_name)
+                handoff_out = f"handoff_{idx:02d}_{slug}_to_{next_slug}.json"
+                handoffs.append(
+                    CrossAppHandoffSpec(
+                        handoff_id=f"handoff_{idx:02d}_{slug}_to_{next_slug}",
+                        from_step_id=act_id,
+                        to_step_id=f"act_{idx + 1:02d}_{next_slug}",
+                        from_app_id=app.app_id,
+                        to_app_id=next_app.app_id,
+                        artifact_name=handoff_out,
+                    )
+                )
+            prev_handoff_out = handoff_out
+
             nodes.append(
                 DagNode(
                     id=act_id,
@@ -429,6 +484,13 @@ class CrossAppSmartScriptComposer:
                         "isolated_hdesk": lane.desktop_name,
                         "private_chrome_profile": lane.profile_dir,
                         "tier_b_protected": True,
+                        "execution_law": "canon_law_1_hybrid_read_hardware_write",
+                        "hardware_input_only": True,
+                        "perception_mode": "universal_readonly_uia_x11_plus_jev_vision",
+                        "vision_landmark_model": MODEL_SLUG_JEV_1_16_0,
+                        "zero_hardcoded_coordinates": True,
+                        "handoff_out": handoff_out,
+                        "handoff_in": list(handoff_in),
                         "deopt_policy": {
                             "on_selector_drift": "escalate_jev_s1",
                             "fallback_vision": True,
@@ -544,7 +606,23 @@ class CrossAppSmartScriptComposer:
             lanes=tuple(lanes),
             tier_b_gates=tuple(tier_b_gates),
             proof_gates=tuple(proof_gates),
+            handoffs=tuple(handoffs),
         )
+
+
+__all__ = [
+    "DEFAULT_S2_PLANNER_MODEL",
+    "TIER_B_BOUNDARY_KEYWORDS",
+    "CanonLawViolationError",
+    "CompositionReceipt",
+    "CrossAppHandoffSpec",
+    "CrossAppSmartScriptComposer",
+    "ExecutionLane",
+    "ProofGate",
+    "TierBGate",
+    "compose_cross_app_smartscript",
+    "validate_canon_law_1",
+]
 
 
 def compose_cross_app_smartscript(

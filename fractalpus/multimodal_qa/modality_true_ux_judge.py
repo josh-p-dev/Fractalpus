@@ -14,25 +14,33 @@ Provides:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass
 import hashlib
 import json
 import math
-from pathlib import Path
 import struct
 import threading
 import time
-from typing import Any, Literal
 import zlib
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
 
-from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.gta1_grounding_judge import (
     MonitorDpiGeometry,
     RoiNormMilli,
     roi_norm_milli_to_px_box,
     verify_redacted_regions_black,
+)
+from fractalpus.ghost_hands.multimodal_critic import (
+    DeltaCritique,
+    DirectorTakeInput,
+    DirectorTakeRecord,
+    MultiTakeDirectorCriticResult,
+    run_multitake_director_critic_loop,
 )
 from fractalpus.multimodal_qa.audio_gate import evaluate_audio_qa
 from fractalpus.multimodal_qa.types import (
@@ -42,8 +50,6 @@ from fractalpus.multimodal_qa.types import (
     validate_capture_provenance,
 )
 from fractalpus.multimodal_qa.visual_gate import inspect_png_bytes
-
-MODEL_SLUG_JEV_1_16_0: str = HOSTED_JEV_MODEL_ID
 
 HOSTED_VISION_ALLOWED_PROVENANCES: frozenset[str] = frozenset(
     {"isolated_hdesk_hwnd", "sandbox_browser_tab", "repo_static_asset"}
@@ -342,7 +348,7 @@ def encode_png_rgb(width: int, height: int, rgb: bytes) -> bytes:
     if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
         raise ValueError(f"height must be positive int, got {height!r}")
     if not isinstance(rgb, (bytes, bytearray)):
-        raise ValueError("rgb must be bytes or bytearray")
+        raise ValueError("rgb must be bytes or bytearray")  # noqa: TRY004
     expected_len = width * height * 3
     if len(rgb) != expected_len:
         raise ValueError(f"rgb length mismatch: got {len(rgb)}, expected {expected_len}")
@@ -616,7 +622,7 @@ def _hash_audio_prefix(audio_bytes: bytes | None, asset_ref: str, expected: Expe
     h.update(b"|")
     h.update(expected.action_id.encode("utf-8"))
     h.update(b"|")
-    h.update(f"{expected.expected_audio_min_duration_s:.6f}".encode("utf-8"))
+    h.update(f"{expected.expected_audio_min_duration_s:.6f}".encode())
     return h.hexdigest()
 
 
@@ -876,7 +882,7 @@ class HostedJevVisionBoundary:
                 ]
                 if not verify_redacted_regions_black(redacted_bytes, px_boxes):
                     raise ValueError("post_redaction_verification_failed")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return _make_verdict(
                     status="blocked_privacy",
                     passed=False,
@@ -974,7 +980,7 @@ class HostedJevVisionBoundary:
             self._call_count += 1
         try:
             response = self._invoke_transport_with_timeout(payload)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self._record_failure()
             return _make_verdict(
                 status="needs_reobserve",
@@ -1409,8 +1415,7 @@ class ModalityTrueUXJudge:
                 current_freeze_run = 0
             else:
                 current_freeze_run += 1
-                if current_freeze_run > longest_freeze_run:
-                    longest_freeze_run = current_freeze_run
+                longest_freeze_run = max(longest_freeze_run, current_freeze_run)
 
         # Flicker detection: sign reversals across consecutive non-trivial luminance deltas.
         nonzero_signs: list[int] = []
@@ -1435,8 +1440,7 @@ class ModalityTrueUXJudge:
             for val in cumulative_progress[1:]:
                 if val + 1e-4 < prior_peak * 0.90:
                     monotonic_regressions += 1
-                if val > prior_peak:
-                    prior_peak = val
+                prior_peak = max(prior_peak, val)
             if monotonic_regressions > 0:
                 monotonic_ok = False
 
@@ -1660,16 +1664,58 @@ class ModalityTrueUXJudge:
             )
         raise ValueError(f"unsupported modality: {expected.modality!r}")
 
+    def evaluate_multitake_loop(
+        self,
+        takes: Iterable[DirectorTakeInput | Mapping[str, Any]],
+        *,
+        expected: ExpectedVisualDelta | None = None,
+        target_quality: float = 0.85,
+        min_improvement_delta: float = 0.01,
+        plateau_patience: int = 2,
+        require_visual: bool = True,
+        require_audio: bool = False,
+        visual_weight: float = 0.6,
+        audio_weight: float = 0.4,
+        min_entropy_bits: float = 0.05,
+        reject_clipping: bool = True,
+        enforce_privacy_rail: bool = True,
+        repo_root: str | Path | None = None,
+        stop_signal: Callable[[], bool] | None = None,
+    ) -> MultiTakeDirectorCriticResult:
+        """Run the live visual & auditory multi-take director-critic loop with this UX judge."""
+        return run_multitake_director_critic_loop(
+            takes,
+            target_quality=target_quality,
+            min_improvement_delta=min_improvement_delta,
+            plateau_patience=plateau_patience,
+            require_visual=require_visual,
+            require_audio=require_audio,
+            visual_weight=visual_weight,
+            audio_weight=audio_weight,
+            min_entropy_bits=min_entropy_bits,
+            reject_clipping=reject_clipping,
+            enforce_privacy_rail=enforce_privacy_rail,
+            repo_root=repo_root,
+            ux_judge=self,
+            expected_delta=expected,
+            stop_signal=stop_signal,
+        )
+
 
 __all__ = [
     "HOSTED_VISION_ALLOWED_PROVENANCES",
     "MODEL_SLUG_JEV_1_16_0",
+    "DeltaCritique",
+    "DirectorTakeInput",
+    "DirectorTakeRecord",
     "ExpectedVisualDelta",
     "HostedJevVisionBoundary",
     "ModalityTrueUXJudge",
     "ModalityTrueUXVerdict",
+    "MultiTakeDirectorCriticResult",
     "ReplanRecommendation",
     "decode_png_rgb",
     "encode_png_rgb",
     "redact_png_regions_black",
+    "run_multitake_director_critic_loop",
 ]

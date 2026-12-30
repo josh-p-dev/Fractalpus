@@ -999,3 +999,56 @@ test "staleness: linked worktree resolves primary repo .ops/fractalpus.json budg
         assert th.red_turns == 140
     }
 }
+
+// =========================================================================
+// 19. Post-BSOD all-NUL state self-heal vs fail-closed non-NUL corruption (#4986)
+// =========================================================================
+
+test "staleness: all-NUL primary and mirror state self-heal to GREEN while non-NUL corrupt JSON stays RED" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let nul_str = "\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}\u{0000}"
+
+        assert sg_is_all_nul_bytes(nul_str)
+        assert !sg_is_all_nul_bytes("")
+        assert !sg_is_all_nul_bytes("{bad")
+        assert !sg_is_all_nul_bytes("\u{0000}x")
+
+        std.sys.Fs.make_dir_all("/ws_nul/.ops/shifts")?
+        std.sys.Fs.make_dir_all("/art_nul/scratch")?
+        let cid = "sniper_4986_nul"
+        let safe = sg_sanitize_cid(cid)
+        let primary_path = "/art_nul/scratch/.fractalpus_shift_state.json"
+        let mirror_path = "/ws_nul/.ops/shifts/$safe.staleness.json"
+
+        // Both primary and mirror are zero-filled (exact post-BSOD NTFS unwritten-extent signature).
+        std.sys.write_text(primary_path, nul_str)?
+        std.sys.write_text(mirror_path, nul_str)?
+
+        let (r_ok, e_ok) = sg_test_parse_event(
+            "{\"conversationId\":\"$cid\",\"cwd\":\"/ws_nul\",\"artifactDirectoryPath\":\"/art_nul\",\"initialNumSteps\":10,\"tool_name\":\"read_file\",\"tool_input\":{\"Path\":\"README.md\"}}",
+        )?
+        let res_ok = sg_eval_with_state(r_ok, e_ok, "L1")
+        assert res_ok.zone == "green"
+        assert (fs_read_text(primary_path) ?? "").contains("\"max_steps\":10")
+        assert (fs_read_text(mirror_path) ?? "").contains("\"max_steps\":10")
+
+        // Non-NUL corrupt mirror JSON MUST remain fail-closed as RED ("shift mirror state corrupt").
+        std.sys.write_text(mirror_path, "{bad")?
+        let (r_mcor, e_mcor) = sg_test_parse_event(
+            "{\"conversationId\":\"$cid\",\"cwd\":\"/ws_nul\",\"artifactDirectoryPath\":\"/art_nul\",\"initialNumSteps\":12,\"tool_name\":\"read_file\",\"tool_input\":{\"Path\":\"README.md\"}}",
+        )?
+        let res_mcor = sg_eval_with_state(r_mcor, e_mcor, "L1")
+        assert res_mcor.zone == "red"
+        assert res_mcor.reasons[0] == "shift mirror state corrupt"
+
+        // Restore clean mirror, corrupt primary with non-NUL JSON -> MUST fail closed as RED ("shift state corrupt").
+        std.sys.write_text(mirror_path, nul_str)?
+        std.sys.write_text(primary_path, "{bad")?
+        let (r_pcor, e_pcor) = sg_test_parse_event(
+            "{\"conversationId\":\"$cid\",\"cwd\":\"/ws_nul\",\"artifactDirectoryPath\":\"/art_nul\",\"initialNumSteps\":14,\"tool_name\":\"read_file\",\"tool_input\":{\"Path\":\"README.md\"}}",
+        )?
+        let res_pcor = sg_eval_with_state(r_pcor, e_pcor, "L1")
+        assert res_pcor.zone == "red"
+        assert res_pcor.reasons[0] == "shift state corrupt"
+    }
+}

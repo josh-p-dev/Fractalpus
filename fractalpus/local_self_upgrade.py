@@ -158,6 +158,70 @@ def _sha256_file(path: Path) -> str:
     return hasher.hexdigest().lower()
 
 
+_NUL_CANARY_TEXT_SUFFIXES: frozenset[str] = frozenset({".py", ".json", ".toml", ".md", ".blood"})
+
+
+def _copy_file_durable(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+    *,
+    follow_symlinks: bool = True,
+) -> str:
+    """Copy a file and ``fsync`` its bytes to disk before returning.
+
+    Designed as a drop-in ``copy_function`` for ``shutil.copytree`` so staged
+    plugin files, backups, and quarantines are durable on NTFS/APFS/ext4 before
+    any directory swap or rename (mitigating BSOD/power-loss zero-filled extents).
+    """
+    src_path = Path(src)
+    dst_path = Path(dst)
+    if dst_path.is_dir():
+        dst_path = dst_path / src_path.name
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    with src_path.open("rb") as in_fh, dst_path.open("wb") as out_fh:
+        shutil.copyfileobj(in_fh, out_fh, length=65536)
+        out_fh.flush()
+        os.fsync(out_fh.fileno())
+    shutil.copystat(src_path, dst_path, follow_symlinks=follow_symlinks)
+    return str(dst_path)
+
+
+def _tree_has_nul_text_files(root: Path) -> list[str]:
+    """Return sorted relative paths of critical text files containing NUL bytes.
+
+    Detects post-BSOD / power-loss NTFS unwritten extents (zero-filled files)
+    while skipping ``RUNTIME_STATE_DIRS`` (e.g. ``.ops``) and build/cache dirs.
+    """
+    corrupted: list[str] = []
+    if not root.is_dir():
+        return corrupted
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
+        if rel_dir == Path("."):
+            dirnames[:] = [
+                d for d in dirnames if d not in RUNTIME_STATE_DIRS and d not in _PLUGIN_COPY_EXCLUDES
+            ]
+        else:
+            dirnames[:] = [d for d in dirnames if d not in _PLUGIN_COPY_EXCLUDES]
+        for fname in filenames:
+            if Path(fname).suffix.lower() not in _NUL_CANARY_TEXT_SUFFIXES:
+                continue
+            fpath = Path(dirpath) / fname
+            try:
+                with fpath.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        if b"\x00" in chunk:
+                            corrupted.append(fpath.relative_to(root).as_posix())
+                            break
+            except OSError:
+                corrupted.append(fpath.relative_to(root).as_posix())
+    corrupted.sort()
+    return corrupted
+
+
 def _atomic_write_bytes(dest: Path, data: bytes, *, make_executable: bool = False) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -1497,13 +1561,19 @@ def _copy_plugin_tree(
         entry = source_root / dir_name
         if not entry.is_dir() or is_link(entry):
             continue
-        shutil.copytree(entry, staged_dir / dir_name, ignore=_ignore, symlinks=False)
+        shutil.copytree(
+            entry,
+            staged_dir / dir_name,
+            ignore=_ignore,
+            symlinks=False,
+            copy_function=_copy_file_durable,
+        )
 
     for file_name in sorted(_PLUGIN_COPY_WHITELIST_FILES):
         entry = source_root / file_name
         if not entry.is_file() or is_link(entry):
             continue
-        shutil.copy2(entry, staged_dir / file_name)
+        _copy_file_durable(entry, staged_dir / file_name)
 
     for rel_doc in _PLUGIN_COPY_CORE_DOCS:
         entry = source_root / rel_doc
@@ -1511,7 +1581,7 @@ def _copy_plugin_tree(
             continue
         dest_doc = staged_dir / rel_doc
         dest_doc.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(entry, dest_doc)
+        _copy_file_durable(entry, dest_doc)
 
     staged_hooks_json = staged_dir / "hooks.json"
     if not staged_hooks_json.is_file():
@@ -1548,7 +1618,9 @@ def _verify_plugin_slot(
     native_bin: str | Path | None = None,
     native_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Run pure-stdlib AST audit, isolated 5/5 canary (all interpreters), and native deny-parity canary."""
+    """Run NUL-byte canary, pure-stdlib AST audit, isolated 5/5 canary (all interpreters), and native deny-parity canary."""
+    nul_corrupted_files = _tree_has_nul_text_files(plugin_root)
+    nul_clean_ok = not nul_corrupted_files
     violations = audit_hooks_pure_stdlib(plugin_root / "hooks")
     def _run_iso_canary(exe: str) -> dict[str, Any]:
         res = run_hook_isolation_canary(plugin_root, python_exe=exe, isolated=True)
@@ -1576,7 +1648,9 @@ def _verify_plugin_slot(
     stripped_res = run_stripped_path_hook_canary(plugin_root)
     stripped_ok = stripped_res.get("ok") is True
     return {
-        "ok": canary_5of5_ok and native_ok and stripped_ok,
+        "ok": nul_clean_ok and canary_5of5_ok and native_ok and stripped_ok,
+        "nul_clean_ok": nul_clean_ok,
+        "nul_corrupted_files": nul_corrupted_files,
         "violations": violations,
         "canary_5of5_ok": canary_5of5_ok,
         "isolation_results": iso_results,
@@ -1857,6 +1931,7 @@ def _snapshot_dir_to_backup(live: Path, backup: Path) -> None:
             tmp_backup,
             symlinks=False,
             ignore=_ignore_top_level_runtime_dirs(live),
+            copy_function=_copy_file_durable,
         )
         if backup.exists():
             retired = state_dir / f"{live.name}.backup-{time.time_ns()}"
@@ -1906,6 +1981,7 @@ def _activate_staged_in_place_fallback(
             temp_quarantine,
             symlinks=False,
             ignore=_ignore_top_level_runtime_dirs(live),
+            copy_function=_copy_file_durable,
         )
         rollback_source = backup if (backup.is_dir() and verify(backup)) else temp_quarantine
 

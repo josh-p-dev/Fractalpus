@@ -1,0 +1,210 @@
+namespace cli_doctor_fast
+
+@derive(Eq, Show, std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+    pub secure_map_enforced: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PreflightChecks {
+    pub has_git: bool,
+    pub has_ops: bool,
+    pub has_current_md: bool,
+    pub has_mission_json: bool,
+    pub has_config: bool,
+    pub has_pyproject: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PreflightReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub package: str,
+    pub checks: PreflightChecks,
+    pub passed_count: u64,
+    pub total_count: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DoctorSummary {
+    pub ok: u64,
+    pub warn: u64,
+    pub error: u64,
+    pub confirm_required: u64,
+    pub fixed: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SummarizeReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub exit_code: u64,
+    pub summary: DoctorSummary,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn parse_u64_or_zero(s: str) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn join_path(root: str, rel: str) -> str {
+    if root.ends_with("/") || root.ends_with("\\") {
+        "$root$rel"
+    } else {
+        "$root/$rel"
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn compute_exit_code(
+    warn_count: u64,
+    error_count: u64,
+    confirm_count: u64,
+    strict: bool,
+) -> u64 {
+    if error_count > 0u64 {
+        2u64
+    } else if confirm_count > 0u64 {
+        3u64
+    } else if warn_count > 0u64 && strict {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+pub fn run_preflight(repo_root: str) -> PreflightReceipt needs { std.sys.Fs } {
+    let has_git = fs_exists(join_path(repo_root, ".git"))
+    let has_ops = fs_exists(join_path(repo_root, ".ops"))
+    let has_current_md = fs_exists(join_path(repo_root, ".ops/CURRENT.md"))
+    let has_mission_json = fs_exists(join_path(repo_root, ".ops/MISSION.json"))
+    let has_config = fs_exists(join_path(repo_root, "fractalpus.config.json"))
+    let has_pyproject = fs_exists(join_path(repo_root, "pyproject.toml"))
+
+    let passed: u64 = 0u64
+    if has_git { passed += 1u64 }
+    if has_ops { passed += 1u64 }
+    if has_current_md { passed += 1u64 }
+    if has_mission_json { passed += 1u64 }
+    if has_config { passed += 1u64 }
+    if has_pyproject { passed += 1u64 }
+
+    PreflightReceipt {
+        ok: true,
+        engine: "blood_s0",
+        package: "cli_doctor_fast",
+        checks: PreflightChecks {
+            has_git: has_git,
+            has_ops: has_ops,
+            has_current_md: has_current_md,
+            has_mission_json: has_mission_json,
+            has_config: has_config,
+            has_pyproject: has_pyproject,
+        },
+        passed_count: passed,
+        total_count: 6u64,
+    }
+}
+
+pub fn run_summarize(
+    ok_count: u64,
+    warn_count: u64,
+    error_count: u64,
+    confirm_count: u64,
+    fixed_count: u64,
+    strict: bool,
+) -> SummarizeReceipt {
+    let exit_code = compute_exit_code(warn_count, error_count, confirm_count, strict)
+    SummarizeReceipt {
+        ok: true,
+        engine: "blood_s0",
+        exit_code: exit_code,
+        summary: DoctorSummary {
+            ok: ok_count,
+            warn: warn_count,
+            error: error_count,
+            confirm_required: confirm_count,
+            fixed: fixed_count,
+        },
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0u64 {
+        write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"missing_subcommand\"}")
+        return 1u8
+    }
+
+    let cmd = args[0]
+
+    if cmd == "health" {
+        write_stdout_line(std.json.encode(HealthReceipt {
+            ok: true,
+            package: "cli_doctor_fast",
+            unsafe_used: false,
+            crypto_std_used: false,
+            secure_map_enforced: true,
+        }))
+        return 0u8
+    }
+
+    if cmd == "preflight" {
+        if args.len() < 2u64 {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"missing_repo_root\"}")
+            return 1u8
+        }
+        let receipt = run_preflight(args[1])
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    if cmd == "summarize" {
+        if args.len() < 6u64 {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"missing_summarize_args\"}")
+            return 1u8
+        }
+        let ok_count = parse_u64_or_zero(args[1])
+        let warn_count = parse_u64_or_zero(args[2])
+        let error_count = parse_u64_or_zero(args[3])
+        let confirm_count = parse_u64_or_zero(args[4])
+        let fixed_count = parse_u64_or_zero(args[5])
+        let strict = if args.len() >= 7u64 { args[6] == "1" } else { false }
+        let receipt = run_summarize(ok_count, warn_count, error_count, confirm_count, fixed_count, strict)
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"unknown_subcommand\"}")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

@@ -59,6 +59,11 @@ from fractalpus.ghost_hands.pool_scheduler import (
 from fractalpus.ghost_hands.privacy_rail import (
     validate_private_output_dir,
 )
+from fractalpus.ghost_hands.real_3seat_studio_choreographer import (
+    ThreeSeatStudioManifest,
+    run_real_3seat_studio_choreography,
+    verify_3seat_studio_manifest,
+)
 
 __all__ = [
     "EXIT_FAILURE",
@@ -74,7 +79,9 @@ __all__ = [
     "StageResult",
     "compute_showcase_concurrency",
     "run_founder_showcase",
+    "run_founder_showcase_3seat_studio",
     "sanitize_local_paths",
+    "verify_founder_showcase_3seat_manifest",
     "verify_founder_showcase_manifest",
 ]
 
@@ -701,3 +708,38 @@ def verify_founder_showcase_manifest(
         return False, EXIT_FAILURE, errors, data_dict
 
     return True, EXIT_OK, [], data_dict
+
+
+def run_founder_showcase_3seat_studio(
+    *,
+    output_dir: str | Path,
+    live: bool = False,
+    seat_runners: Mapping[str, Callable[..., Any]] | None = None,
+    fabric: Any | None = None,
+    headroom_probe: Callable[[], Mapping[str, Any]] | None = None,
+    cursor_probe: Callable[[], tuple[int, int] | None] | None = None,
+    mux_fn: Callable[..., Any] | None = None,
+    audit_fn: Callable[..., Any] | None = None,
+    repo_root: str | Path | None = None,
+    run_id: str | None = None,
+) -> tuple[ThreeSeatStudioManifest, Path]:
+    """Run the real 3-seat studio choreography through the Founder Showcase orchestrator."""
+    return run_real_3seat_studio_choreography(
+        output_dir=output_dir,
+        live=live,
+        seat_runners=seat_runners,
+        fabric=fabric,
+        headroom_probe=headroom_probe,
+        cursor_probe=cursor_probe,
+        mux_fn=mux_fn,
+        audit_fn=audit_fn,
+        repo_root=repo_root,
+        run_id=run_id,
+    )
+
+
+def verify_founder_showcase_3seat_manifest(
+    manifest_path: str | Path,
+) -> Any:
+    """Verify a serialized 3-seat studio choreography manifest."""
+    return verify_3seat_studio_manifest(manifest_path)

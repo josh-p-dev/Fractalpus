@@ -68,6 +68,8 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "intel",
         "lifecycle",
         "world_ring_shm",
+        "cli_doctor_fast",
+        "bus_status_fast",
         "sys_ffi",
         "cli",
     ]

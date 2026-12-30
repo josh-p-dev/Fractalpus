@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -523,8 +523,9 @@ def build_blender_workflow_steps(
     render_engine: str = DEFAULT_RENDER_ENGINE,
     frames: int = DEFAULT_FRAMES,
     backend: str = "xdotool_xtest",
+    scene_name: str = "battle_arena_hero",
 ) -> list[dict[str, Any]]:
-    """Build pure hardware-input steps for Blender viewport, F12 render, and Alt+S save."""
+    """Build pure hardware-input steps for multi-step Blender 3D scene composition and render."""
     eff_backend = _validate_driver_backend(backend)
     engine = str(render_engine).strip().upper()
     if engine not in VALID_RENDER_ENGINES:
@@ -535,46 +536,16 @@ def build_blender_workflow_steps(
     if frame_count < 1:
         raise ValueError(f"frames must be >= 1, got {frames!r}")
 
-    steps: list[dict[str, Any]] = [
-        {
-            "action": "mouse_move",
-            "backend": eff_backend,
-            "x": 640,
-            "y": 360,
-            "description": "Focus Blender 3D viewport",
-        },
-        {
-            "action": "mouse_drag",
-            "backend": eff_backend,
-            "from_x": 640,
-            "from_y": 360,
-            "to_x": 780,
-            "to_y": 300,
-            "button": "middle",
-            "description": "Orbit Blender 3D viewport",
-        },
-        {
-            "action": "mouse_scroll",
-            "backend": eff_backend,
-            "x": 640,
-            "y": 360,
-            "delta_y": 120,
-            "description": "Zoom Blender 3D viewport",
-        },
-        {
-            "action": "key_press",
-            "backend": eff_backend,
-            "key": "F12",
-            "description": f"Trigger Blender {engine} render ({frame_count} frame(s))",
-        },
-        {
-            "action": "key_press",
-            "backend": eff_backend,
-            "key": "Alt+s",
-            "description": "Save rendered image via Alt+S",
-        },
-    ]
-    return steps
+    from fractalpus.ghost_hands.real_blender_scene_composer import (
+        compose_blender_scene_steps,
+    )
+
+    return compose_blender_scene_steps(
+        render_engine=engine,
+        frames=frame_count,
+        backend=eff_backend,
+        scene_name=scene_name,
+    )
 
 
 def plan_real_blender_chromium_run(
@@ -612,11 +583,19 @@ def plan_real_blender_chromium_run(
     )
     gpu_available, gpu_details = _probe_gpu()
 
+    from fractalpus.ghost_hands.real_blender_scene_composer import (
+        compose_blender_scene_plan,
+    )
+
     browser_steps = build_chromium_acquisition_steps()
-    blender_steps = build_blender_workflow_steps(
+    scene_plan = compose_blender_scene_plan(
+        output_dir=validated_output_dir,
         render_engine=eff_engine,
         frames=eff_frames,
+        display=eff_display,
+        repo_root=repo_root,
     )
+    blender_steps = list(scene_plan.all_steps)
     all_steps = [*browser_steps, *blender_steps]
     enforce_canon_law_1(all_steps)
 
@@ -638,6 +617,7 @@ def plan_real_blender_chromium_run(
         "gpu": {"available": gpu_available, "details": gpu_details},
         "browser_steps": browser_steps,
         "blender_steps": blender_steps,
+        "scene_composer": scene_plan.to_dict(),
         "xdotool_commands": xdotool_commands,
     }
 
@@ -733,6 +713,7 @@ def run_real_blender_chromium_driver(
     frames: int = DEFAULT_FRAMES,
     live: bool = False,
     jev_verifier: JevVisualEffectVerifier | None = None,
+    runner: Callable[[list[str], Mapping[str, Any]], Any] | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Execute (or plan in non-live mode) the Real-Blender + Real-Chromium driver."""
@@ -769,6 +750,7 @@ def run_real_blender_chromium_driver(
     wm_classes_verified: dict[str, list[str]] | None = None
     output_artifacts: list[str] = []
     verification_level = "unit_verified"
+    executed_steps_count = 0
 
     if live:
         docker_bin = shutil.which("docker")
@@ -875,6 +857,11 @@ def run_real_blender_chromium_driver(
             )
         verification_level = "live_verified"
     else:
+        if runner is not None:
+            for step, argv in zip(all_steps, plan["xdotool_commands"], strict=True):
+                enforce_canon_law_1([step, argv])
+                runner(argv, step)
+                executed_steps_count += 1
         host_cursor_after = get_host_cursor_pos()
         desktop1_cursor_delta_px = _compute_cursor_delta_px(
             host_cursor_before, host_cursor_after
@@ -901,6 +888,8 @@ def run_real_blender_chromium_driver(
         "chain_verified": chain.verify_chain(),
         "purity_chain_verified": chain.verify_chain(),
         "purity_chain": chain.to_dict(),
+        "scene_composer": plan["scene_composer"],
+        "executed_steps_count": executed_steps_count,
         "jev_grounding_receipts": jev_grounding_receipts,
         "xdotool_commands": plan["xdotool_commands"],
     }

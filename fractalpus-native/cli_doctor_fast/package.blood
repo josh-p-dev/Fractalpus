@@ -1,0 +1,6 @@
+Package {
+    name: "cli_doctor_fast"
+    version: "0.1.0"
+    entry: "cli_doctor_fast.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+}

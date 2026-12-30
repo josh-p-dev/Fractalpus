@@ -40,6 +40,9 @@ from fractalpus.ghost_hands.input_purity_gate import (
     _scan_banned_shortcuts,
     _validate_visual_delta,
 )
+from fractalpus.ghost_hands.multimodal_critic import (
+    run_adversarial_anti_hollowing_critic,
+)
 
 GENESIS_PREV_HASH = "0" * 64
 DEFAULT_MAX_STEP_PX = 350.0
@@ -50,6 +53,7 @@ EXTENDED_VALID_HARDWARE_BACKENDS: frozenset[str] = VALID_HARDWARE_BACKENDS | fro
         "xtest",
         "x11_xtest",
         "send_input",
+        "win32_sendinput",
         "linux_uinput",
         "linux_evdev",
         "macos_cgevent",
@@ -94,6 +98,7 @@ class PurityAuditReport:
     shortcut_bypass_detected: bool
     violations: tuple[str, ...]
     reasons: tuple[str, ...]
+    multimodal_critic_verdicts: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +112,7 @@ class PurityAuditReport:
             "shortcut_bypass_detected": self.shortcut_bypass_detected,
             "violations": list(self.violations),
             "reasons": list(self.reasons),
+            "multimodal_critic_verdicts": list(self.multimodal_critic_verdicts),
         }
 
 
@@ -561,6 +567,7 @@ def audit_capture_bundle(
     total_hw_events = 0
     total_traj_points = 0
     shortcut_bypass_detected = False
+    critic_verdicts: list[dict[str, Any]] = []
 
     for idx, entry in enumerate(entries):
         shortcut_hits = _scan_all_shortcuts(entry)
@@ -597,6 +604,59 @@ def audit_capture_bundle(
             violations.append(code)
             reasons.append(msg)
 
+        before_frame: Path | None = None
+        after_frame: Path | None = None
+        pre_rel = entry.get("pre_capture_path") or entry.get("pre_frame")
+        post_rel = entry.get("post_capture_path") or entry.get("post_frame")
+        if isinstance(pre_rel, str) and pre_rel.strip() and isinstance(post_rel, str) and post_rel.strip():
+            pre_path = Path(pre_rel) if Path(pre_rel).is_absolute() else (base_dir / pre_rel)
+            post_path = Path(post_rel) if Path(post_rel).is_absolute() else (base_dir / post_rel)
+            if (
+                pre_path.is_file()
+                and post_path.is_file()
+                and pre_path.suffix.lower() == ".png"
+                and post_path.suffix.lower() == ".png"
+            ):
+                try:
+                    with pre_path.open("rb") as fh_pre, post_path.open("rb") as fh_post:
+                        is_real_png = (
+                            fh_pre.read(8) == b"\x89PNG\r\n\x1a\n"
+                            and fh_post.read(8) == b"\x89PNG\r\n\x1a\n"
+                        )
+                except OSError:
+                    is_real_png = False
+                if is_real_png:
+                    before_frame = pre_path
+                    after_frame = post_path
+
+        audio_clip: Path | None = None
+        audio_rel = entry.get("audio_clip_path") or entry.get("audio_path") or entry.get("audio_clip")
+        if isinstance(audio_rel, str) and audio_rel.strip():
+            audio_path = Path(audio_rel) if Path(audio_rel).is_absolute() else (base_dir / audio_rel)
+            if not audio_path.is_file():
+                violations.append("MISSING_AUDIO_FILE")
+                reasons.append(f"entry[{idx}] referenced audio clip not found: '{audio_path}'")
+            elif audio_path.suffix.lower() == ".wav":
+                audio_clip = audio_path
+
+        critic_verdict = run_adversarial_anti_hollowing_critic(
+            before_frame=before_frame,
+            after_frame=after_frame,
+            audio_clip=audio_clip,
+            window_meta=entry.get("window_meta") or entry.get("target_window") or entry,
+            payload=entry,
+            enforce_privacy_rail=False,
+            require_visual_mutation=False,
+            require_audio=False,
+            reject_clipping=True,
+        )
+        critic_verdicts.append(critic_verdict.to_dict())
+        if not critic_verdict.ok:
+            violations.extend(critic_verdict.defects)
+            reasons.extend(f"entry[{idx}]: {reason}" for reason in critic_verdict.reasons)
+        if critic_verdict.shortcut_bypass_detected:
+            shortcut_bypass_detected = True
+
     chain_ok, chain_issues = _validate_receipt_chain(entries)
     for code, msg in chain_issues:
         violations.append(code)
@@ -614,4 +674,5 @@ def audit_capture_bundle(
         shortcut_bypass_detected=shortcut_bypass_detected,
         violations=tuple(dict.fromkeys(violations)),
         reasons=tuple(reasons),
+        multimodal_critic_verdicts=tuple(critic_verdicts),
     )

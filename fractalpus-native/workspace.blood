@@ -36,6 +36,8 @@ Workspace {
     "intel",
     "lifecycle",
     "world_ring_shm",
+    "cli_doctor_fast",
+    "bus_status_fast",
   ],
   toolchain: "0.0.23",
 }

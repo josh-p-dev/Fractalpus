@@ -62,13 +62,15 @@ Runtime commands (forwarded to fractalpus.smartscripts.__main__):
   inspect <skill_id> [--version N] [--store-dir PATH] [--sandbox PATH] [--json]
       Inspect a SmartScript manifest and verify integrity.
   run <skill_id> [--input K=V] [--dry-run] [--auto-heal] [--json]
-      Execute a compiled SmartScript.
+      Execute a compiled SmartScript (supports scalar and JSON list/dict --input values, e.g. --input 'sub_issues=[1,2,3]').
   rollback <skill_id> --to-version <N> [--reason TEXT] [--store-dir PATH] [--sandbox PATH] [--json]
       Roll back a SmartScript to a previous version.
+  record --workflow <name> [--wal PATH] [--input K=V] [--argv-base64 <b64> | --argv-json '[...]' | --cmd "<command>"] -- <command>
+      Record a single shell command execution into the WAL (use --argv-base64 on PowerShell 5.1 for quote-safe argv).
   record-start --workflow <name> [--wal PATH] [--session-dir PATH] [--input K=V] [--json]
       Start a multi-step recording session.
-  record-step --session <id> [--session-dir PATH] [--cmd "<command>" | --argv-json '[...]'] -- <command>
-      Append and execute a shell step in an active session (use --cmd or --argv-json on PowerShell 5.1).
+  record-step --session <id> [--session-dir PATH] [--argv-base64 <b64> | --argv-json '[...]' | --cmd "<command>"] -- <command>
+      Append and execute a shell step in an active session (use --argv-base64 on PowerShell 5.1 for quote-safe argv).
   record-finish --session <id> [--session-dir PATH] [--json]
       Finish a recording session and commit to the WAL.
   compile [--workflow <name> | --motif-id <id>] [--require-live] [--json]

@@ -17,15 +17,15 @@ Provides a thread-safe, async-safe :class:`CircuitRegistry` and bound
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass, field
-from enum import Enum
 import math
 import random
 import re
 import threading
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, TypeVar
 
 _T = TypeVar("_T")
@@ -232,7 +232,7 @@ def _parse_retry_after_value(val: object) -> float | None:
             dt = parsedate_to_datetime(raw)
             if dt is not None:
                 return max(0.0, dt.timestamp() - time.time())
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
     return None
 
@@ -274,7 +274,7 @@ def _emit_resilience_decision_effect(
     """Emit fail-open DecisionContractV1 + DecisionEffectV1 telemetry via lazy import."""
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     eff_detail: dict[str, Any] = {"action": action, **(detail or {})}
     if plumbing:
@@ -318,7 +318,7 @@ def _emit_resilience_decision_effect(
             detail=eff_detail,
             ops_dir=None,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -1217,6 +1217,75 @@ class CircuitBreaker:
         return self._registry.aguard(self._name, key=key, classifier=classifier)
 
 
+def compute_backoff_delay(
+    attempt: int,
+    *,
+    base_s: float = 1.0,
+    max_s: float = 60.0,
+    jitter_ratio: float = 0.2,
+    retry_after_s: float | None = None,
+    rng: random.Random | None = None,
+) -> float:
+    """Compute exponential backoff with bounded jitter, honoring ``retry_after_s``."""
+    base = max(0.0, float(base_s))
+    cap = max(0.0, float(max_s))
+    ratio = min(1.0, max(0.0, float(jitter_ratio)))
+    if base <= 0.0 or cap <= 0.0:
+        raw = 0.0
+    else:
+        exponent = min(max(0, int(attempt) - 1), 1023)
+        try:
+            raw = min(cap, math.ldexp(base, exponent))
+        except OverflowError:
+            raw = cap
+    rand_val = rng.random() if rng is not None else random.random()
+    jitter = raw * ratio * rand_val
+    delay = max(0.0, raw + jitter)
+    if retry_after_s is not None and _is_finite_number(retry_after_s):
+        hint = float(retry_after_s)
+        if hint >= 0.0 and hint > delay:
+            delay = hint
+    return delay
+
+
+def run_with_resilience(
+    breaker: CircuitBreaker,
+    fn: Callable[[], _T],
+    *,
+    key: str | None = None,
+    max_attempts: int = 3,
+    sleep_fn: Callable[[float], None] | None = None,
+    classifier: Callable[[BaseException], ErrorClass] = classify_error,
+) -> _T:
+    """Execute ``fn`` through ``breaker`` with bounded retries and exponential backoff."""
+    attempts = max(1, int(max_attempts))
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+
+    for attempt in range(1, attempts + 1):
+        try:
+            return breaker.call(fn, key=key, classifier=classifier)
+        except CircuitOpenError as exc:
+            if exc.permanently_failed or attempt >= attempts:
+                raise
+            if exc.retry_after_s > 0.0:
+                sleeper(exc.retry_after_s)
+        except Exception as exc:
+            error_class = _invoke_classifier(classifier, exc)
+            if error_class is ErrorClass.PERMANENT or attempt >= attempts:
+                raise
+            cfg = breaker.config
+            delay = compute_backoff_delay(
+                attempt,
+                base_s=cfg.rate_limit_base_backoff_s,
+                max_s=cfg.rate_limit_max_backoff_s,
+                jitter_ratio=cfg.rate_limit_jitter_ratio,
+                retry_after_s=_extract_retry_after(exc),
+            )
+            if delay > 0.0:
+                sleeper(delay)
+    raise AssertionError("unreachable")
+
+
 __all__ = [
     "CallPermit",
     "CircuitBreaker",
@@ -1227,4 +1296,6 @@ __all__ = [
     "CircuitState",
     "ErrorClass",
     "classify_error",
+    "compute_backoff_delay",
+    "run_with_resilience",
 ]

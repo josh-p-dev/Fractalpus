@@ -7,6 +7,8 @@ cost-savings receipts into compounding scorecard telemetry, and governs
 concurrency strictly via live headroom and HTTP 429 / ``Retry-After`` signals.
 """
 
+# wiring-exempt: reason=Disjoint Phase 21 P21-2 cell invoked via s2_floor_activate_cmd; autopilot hook wiring deferred to post-merge integration expiry=2027-06-30
+
 from __future__ import annotations
 
 import hashlib

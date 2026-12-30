@@ -328,10 +328,12 @@ def test_dogfood_smoke_fails_closed_on_missing_or_failing_core_organs_and_drops_
 
 
 def test_release_workflow_runs_strict_wiring_and_dogfood_smoke_not_bare_strict() -> None:
-    text = RELEASE_YML.read_text(encoding="utf-8")
-    assert "python -B -m fractalpus.organ_activation_audit --strict-wiring --json" in text
-    assert "python -B -m fractalpus.organ_activation_audit --verify-dogfood-smoke --json" in text
-    assert re.search(r"organ_activation_audit\s+--strict(?![-\w])", text) is None
+    nightly_yml = REPO_ROOT / ".github" / "workflows" / "nightly-audits.yml"
+    nightly_text = nightly_yml.read_text(encoding="utf-8")
+    assert "python -B -m fractalpus.organ_activation_audit --strict-wiring --json" in nightly_text
+    assert "python -B -m fractalpus.organ_activation_audit --verify-dogfood-smoke --json" in nightly_text
+    assert re.search(r"organ_activation_audit\s+--strict(?![-\w])", nightly_text) is None
+    assert "organ_activation_audit" not in RELEASE_YML.read_text(encoding="utf-8")
 
 
 def test_five_state_effectiveness_and_execution_mode_fail_closed(tmp_path: Path) -> None:
@@ -340,9 +342,9 @@ def test_five_state_effectiveness_and_execution_mode_fail_closed(tmp_path: Path)
         EXECUTION_MODES,
         evaluate_decision_effect_gates,
     )
+    from fractalpus.octopus_ledger import EFFECTIVENESS_STATES as LEDGER_STATES
+    from fractalpus.octopus_ledger import EXECUTION_MODES as LEDGER_MODES
     from fractalpus.octopus_ledger import (
-        EFFECTIVENESS_STATES as LEDGER_STATES,
-        EXECUTION_MODES as LEDGER_MODES,
         emit_organ_event,
         read_ledger_events,
     )

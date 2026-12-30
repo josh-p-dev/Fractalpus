@@ -447,7 +447,7 @@ def test_clean_room_acceptance_strict_gate_fails_closed_on_skipped_or_unobserved
 
 
 def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> None:
-    """release.yml invokes clean_room_acceptance.py --strict-release-gate after build and before publish."""
+    """Heavy clean-room acceptance runs in nightly-audits.yml, outside release.yml."""
     import ast
     import re
     import textwrap
@@ -571,19 +571,21 @@ def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> N
         assert match is not None, f"Expected embedded Python heredoc in step {step.get('name')!r}"
         return ast.parse(match.group(1))
 
-    workflow_path = (
-        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "release.yml"
+    workflows_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+    release_text = (workflows_dir / "release.yml").read_text(encoding="utf-8")
+    assert "clean_room_acceptance.py" not in release_text
+    assert "cleanRoomAcceptanceGate" not in release_text
+
+    nightly_steps = _parse_job_steps(
+        (workflows_dir / "nightly-audits.yml").read_text(encoding="utf-8"),
+        "nightly-audits",
     )
-    steps = _parse_job_steps(workflow_path.read_text(encoding="utf-8"), "release")
-
-    names = [str(s.get("name", "")) for s in steps]
-    build_idx = names.index("Build sdist and wheel")
+    names = [str(s.get("name", "")) for s in nightly_steps]
+    build_idx = names.index("Build wheel for clean-room acceptance audit")
     gate_idx = names.index("Run clean-room packaged-wheel acceptance gate")
-    publish_idx = names.index("Publish GitHub Release")
+    assert build_idx < gate_idx
 
-    assert build_idx < gate_idx < publish_idx
-
-    gate_tree = _parse_embedded_python(steps[gate_idx])
+    gate_tree = _parse_embedded_python(nightly_steps[gate_idx])
     cmd_args: list[str] = []
     report_keys: set[str] = set()
     for node in ast.walk(gate_tree):
@@ -616,25 +618,3 @@ def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> N
         "--live",
     }.issubset(cmd_args)
     assert {"skipped_count", "unobserved_count"}.issubset(report_keys)
-
-    prov_idx = names.index(
-        "Generate and verify SHA256SUMS and SLSA provenance manifest"
-    )
-    prov_tree = _parse_embedded_python(steps[prov_idx])
-    receipts: dict[str, object] = {}
-    for node in ast.walk(prov_tree):
-        if (
-            isinstance(node, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "manifest" for t in node.targets)
-            and isinstance(node.value, ast.Dict)
-        ):
-            for k, v in zip(node.value.keys, node.value.values):
-                if isinstance(k, ast.Constant) and k.value == "predicate" and isinstance(v, ast.Dict):
-                    for pk, pv in zip(v.keys, v.values):
-                        if isinstance(pk, ast.Constant) and pk.value == "runDetails" and isinstance(pv, ast.Dict):
-                            for rk, rv in zip(pv.keys, pv.values):
-                                if isinstance(rk, ast.Constant) and rk.value == "verificationReceipts" and isinstance(rv, ast.Dict):
-                                    for wk, wv in zip(rv.keys, rv.values):
-                                        if isinstance(wk, ast.Constant) and isinstance(wv, ast.Constant):
-                                            receipts[str(wk.value)] = wv.value
-    assert receipts.get("cleanRoomAcceptanceGate") == "PASS"

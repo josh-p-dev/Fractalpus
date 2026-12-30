@@ -1606,6 +1606,22 @@ class LiveMissionFeed:
 
     def __init__(self, repo_root: Path | str | None = None) -> None:
         self._repo_root = _resolve_repo_root(repo_root)
+        self._ops_dir = _prefer_local_ops_dir(self._repo_root)
+        ops_str = str(self._ops_dir)
+        self._ops_dir_str = ops_str
+        self._bus_dir_str = os.path.join(ops_str, "bus")
+        self._shifts_dir_str = os.path.join(ops_str, "shifts")
+        self._bus_directory_str = os.path.join(ops_str, "bus_directory.json")
+        self._lanes_dir_str = os.path.join(ops_str, "lanes")
+        self._mega_epics_str = os.path.join(ops_str, "mega_epics_cache.json")
+        self._board_audit_str = os.path.join(ops_str, "board_audit_cache.json")
+        self._cap_ledger_str = os.path.join(ops_str, "capability_ledger.jsonl")
+        self._ss_receipts_str = os.path.join(ops_str, "smartscripts", "exec_receipts.jsonl")
+        self._lease_dir_strs = (
+            os.path.join(ops_str, "leases"),
+            os.path.join(ops_str, "ghost_hands", "leases"),
+            os.path.join(ops_str, "ghost_hands"),
+        )
         self._lock = threading.RLock()
         self._seq = 0
         self._events: list[dict[str, Any]] = []
@@ -1615,6 +1631,8 @@ class LiveMissionFeed:
         self._epics_state: dict[str, dict[str, Any]] = {}
         self._gh_seats_state: dict[str, dict[str, Any]] = {}
         self._s0_speedup_count = 0
+        self._cached_summary_key: tuple[int, int, int, int] | None = None
+        self._cached_summary_text: str = ""
 
     @property
     def latest_seq(self) -> int:
@@ -1635,31 +1653,42 @@ class LiveMissionFeed:
             }
         )
 
-    def _read_json_cached(self, path: Path, *, stat_result: os.stat_result | None = None) -> tuple[Any | None, bool]:
+    def _read_json_cached(
+        self,
+        path: Path | str,
+        *,
+        stat_result: os.stat_result | None = None,
+    ) -> tuple[Any | None, bool]:
         """Return ``(parsed_data, changed)`` using an ``(mtime_ns, size)`` cache."""
-        key = str(path)
-        try:
-            st = stat_result if stat_result is not None else path.stat()
-        except OSError:
-            self._file_cache.pop(key, None)
+        key = path if isinstance(path, str) else str(path)
+        if stat_result is None:
+            try:
+                st = os.stat(key)
+            except OSError:
+                self._file_cache.pop(key, None)
+                return None, False
+        else:
+            st = stat_result
+        size = st.st_size
+        if size > _MAX_READ_BYTES:
             return None, False
-        if st.st_size > _MAX_READ_BYTES:
-            return None, False
+        mtime_ns = st.st_mtime_ns
         cached = self._file_cache.get(key)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
             return cached[2], False
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            with open(key, encoding="utf-8") as fh:
+                data = json.load(fh)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return None, False
-        self._file_cache[key] = (st.st_mtime_ns, st.st_size, data)
+        self._file_cache[key] = (mtime_ns, size, data)
         return data, True
 
-    def _read_jsonl_incremental(self, path: Path) -> list[dict[str, Any]]:
+    def _read_jsonl_incremental(self, path: Path | str) -> list[dict[str, Any]]:
         """Read only newly appended JSONL rows using a byte-offset cursor."""
-        key = str(path)
+        key = path if isinstance(path, str) else str(path)
         try:
-            st = path.stat()
+            st = os.stat(key)
         except OSError:
             self._jsonl_cursors.pop(key, None)
             return []
@@ -1675,7 +1704,7 @@ class LiveMissionFeed:
             return []
         rows: list[dict[str, Any]] = []
         try:
-            with path.open("rb") as fh:
+            with open(key, "rb") as fh:
                 fh.seek(offset)
                 raw = fh.read(size - offset)
         except OSError:
@@ -1702,22 +1731,52 @@ class LiveMissionFeed:
                 rows.append(obj)
         return rows
 
-    def _iter_json_entries(self, directory: Path) -> list[tuple[Path, os.stat_result]]:
-        entries: list[tuple[Path, os.stat_result]] = []
+    def _iter_changed_json(
+        self,
+        directory: str,
+        *,
+        skip_suffix: str | None = None,
+    ) -> list[tuple[str, Any]]:
+        """Scan ``directory`` with zero-extra-syscall ``os.scandir`` + ``follow_symlinks=False``.
+
+        Returns ``[(stem, parsed_data), ...]`` ONLY for newly added or modified JSON files.
+        Unchanged files whose ``(st_mtime_ns, st_size)`` match ``_file_cache`` are skipped
+        without allocating ``Path`` objects or reading file contents.
+        """
+        changed_items: list[tuple[str, Any]] = []
+        file_cache = self._file_cache
         try:
             with os.scandir(directory) as it:
                 for entry in it:
-                    if not entry.name.endswith(".json"):
+                    name = entry.name
+                    if not name.endswith(".json"):
+                        continue
+                    if skip_suffix and name.endswith(skip_suffix):
                         continue
                     try:
-                        if not entry.is_file():
+                        if not entry.is_file(follow_symlinks=False):
                             continue
-                        entries.append((Path(entry.path), entry.stat()))
+                        st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    size = st.st_size
+                    if size > _MAX_READ_BYTES:
+                        continue
+                    key = entry.path
+                    mtime_ns = st.st_mtime_ns
+                    cached = file_cache.get(key)
+                    if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                        continue
+                    try:
+                        with open(key, encoding="utf-8") as fh:
+                            data = json.load(fh)
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    file_cache[key] = (mtime_ns, size, data)
+                    changed_items.append((name[:-5], data))
         except OSError:
             return []
-        return entries
+        return changed_items
 
     def _upsert_agent(self, agent_id: str, item: dict[str, Any]) -> None:
         level = _normalize_level(item.get("level") or item.get("tier"))
@@ -1739,159 +1798,130 @@ class LiveMissionFeed:
             self._agents_state[agent_id] = record
             self._emit_event("agent", record)
 
-    def _scan_agents(self, ops_dir: Path) -> None:
-        bus_dir = ops_dir / "bus"
-        if bus_dir.is_dir():
-            for path, st in self._iter_json_entries(bus_dir):
-                data, changed = self._read_json_cached(path, stat_result=st)
-                if not changed or data is None:
-                    continue
-                for idx, entry in enumerate(_extract_bus_entries(data)):
-                    aid = str(
-                        entry.get("conversation_id")
-                        or entry.get("cid")
-                        or entry.get("id")
-                        or entry.get("slot")
-                        or f"bus:{path.stem}:{idx}"
-                    ).strip()
-                    self._upsert_agent(aid, entry)
-
-        shifts_dir = ops_dir / "shifts"
-        if shifts_dir.is_dir():
-            for path, st in self._iter_json_entries(shifts_dir):
-                if path.name.endswith(".staleness.json"):
-                    continue
-                data, changed = self._read_json_cached(path, stat_result=st)
-                if not changed or not isinstance(data, dict):
-                    continue
-                status_val = str(data.get("status") or data.get("state") or "").strip().lower()
+    def _scan_agents(self) -> None:
+        for stem, data in self._iter_changed_json(self._bus_dir_str):
+            if data is None:
+                continue
+            for idx, entry in enumerate(_extract_bus_entries(data)):
                 aid = str(
-                    data.get("conversation_id")
-                    or data.get("cid")
-                    or data.get("id")
-                    or path.stem
+                    entry.get("conversation_id")
+                    or entry.get("cid")
+                    or entry.get("id")
+                    or entry.get("slot")
+                    or f"bus:{stem}:{idx}"
                 ).strip()
-                if status_val in {"archived", "retired"}:
-                    self._agents_state.pop(aid, None)
-                    continue
-                self._upsert_agent(aid, data)
+                self._upsert_agent(aid, entry)
 
-        bus_directory = ops_dir / "bus_directory.json"
-        if bus_directory.is_file():
-            data, changed = self._read_json_cached(bus_directory)
-            if changed and data is not None:
-                for idx, entry in enumerate(_extract_bus_entries(data)):
-                    aid = str(
-                        entry.get("conversation_id")
-                        or entry.get("cid")
-                        or entry.get("id")
-                        or entry.get("slot")
-                        or f"bus_dir:{idx}"
-                    ).strip()
-                    self._upsert_agent(aid, entry)
+        for stem, data in self._iter_changed_json(self._shifts_dir_str, skip_suffix=".staleness.json"):
+            if not isinstance(data, dict):
+                continue
+            status_val = str(data.get("status") or data.get("state") or "").strip().lower()
+            aid = str(
+                data.get("conversation_id")
+                or data.get("cid")
+                or data.get("id")
+                or stem
+            ).strip()
+            if status_val in {"archived", "retired"}:
+                self._agents_state.pop(aid, None)
+                continue
+            self._upsert_agent(aid, data)
 
-        lanes_dir = ops_dir / "lanes"
-        if lanes_dir.is_dir():
-            for path, st in self._iter_json_entries(lanes_dir):
-                data, changed = self._read_json_cached(path, stat_result=st)
-                if not changed or not isinstance(data, dict):
-                    continue
+        data, changed = self._read_json_cached(self._bus_directory_str)
+        if changed and data is not None:
+            for idx, entry in enumerate(_extract_bus_entries(data)):
                 aid = str(
-                    data.get("conversation_id")
-                    or data.get("cid")
-                    or data.get("id")
-                    or data.get("slot")
-                    or path.stem
+                    entry.get("conversation_id")
+                    or entry.get("cid")
+                    or entry.get("id")
+                    or entry.get("slot")
+                    or f"bus_dir:{idx}"
                 ).strip()
-                self._upsert_agent(aid, {"slot": path.stem, **data})
+                self._upsert_agent(aid, entry)
 
-    def _scan_epics(self, ops_dir: Path) -> None:
-        mega_path = ops_dir / "mega_epics_cache.json"
-        if mega_path.is_file():
-            data, changed = self._read_json_cached(mega_path)
-            if changed and data is not None:
-                items: list[dict[str, Any]] = []
-                if isinstance(data, list):
-                    items = [x for x in data if isinstance(x, dict)]
-                elif isinstance(data, dict):
-                    raw_items = data.get("epics") or data.get("mega_epics") or data.get("items")
-                    if isinstance(raw_items, list):
-                        items = [x for x in raw_items if isinstance(x, dict)]
-                    elif isinstance(raw_items, dict):
-                        items = [{"id": k, **v} for k, v in raw_items.items() if isinstance(v, dict)]
-                for idx, item in enumerate(items):
-                    eid = str(item.get("id") or item.get("number") or item.get("title") or f"epic-{idx}").strip()
-                    record = {
-                        "title": str(item.get("title") or item.get("name") or eid).strip(),
-                        "status": str(item.get("status") or item.get("state") or "active").strip(),
-                    }
-                    if self._epics_state.get(eid) != record:
-                        self._epics_state[eid] = record
-                        self._emit_event("epic", record)
+        for stem, data in self._iter_changed_json(self._lanes_dir_str):
+            if not isinstance(data, dict):
+                continue
+            aid = str(
+                data.get("conversation_id")
+                or data.get("cid")
+                or data.get("id")
+                or data.get("slot")
+                or stem
+            ).strip()
+            self._upsert_agent(aid, {"slot": stem, **data})
 
-        audit_path = ops_dir / "board_audit_cache.json"
-        if audit_path.is_file():
-            data, changed = self._read_json_cached(audit_path)
-            if changed and isinstance(data, dict):
-                stale = int(data.get("stale_in_progress") or 0)
-                starved = int(data.get("starved_mega_epics") or 0)
-                total = int(data.get("total_findings") or 0)
-                status = "needs_attention" if (stale > 0 or starved > 0) else "healthy"
+    def _scan_epics(self) -> None:
+        data, changed = self._read_json_cached(self._mega_epics_str)
+        if changed and data is not None:
+            items: list[dict[str, Any]] = []
+            if isinstance(data, list):
+                items = [x for x in data if isinstance(x, dict)]
+            elif isinstance(data, dict):
+                raw_items = data.get("epics") or data.get("mega_epics") or data.get("items")
+                if isinstance(raw_items, list):
+                    items = [x for x in raw_items if isinstance(x, dict)]
+                elif isinstance(raw_items, dict):
+                    items = [{"id": k, **v} for k, v in raw_items.items() if isinstance(v, dict)]
+            for idx, item in enumerate(items):
+                eid = str(item.get("id") or item.get("number") or item.get("title") or f"epic-{idx}").strip()
                 record = {
-                    "title": "Backlog runway",
-                    "status": status,
-                    "stale_in_progress": stale,
-                    "starved_mega_epics": starved,
-                    "total_findings": total,
+                    "title": str(item.get("title") or item.get("name") or eid).strip(),
+                    "status": str(item.get("status") or item.get("state") or "active").strip(),
                 }
-                if self._epics_state.get("__board_audit__") != record:
-                    self._epics_state["__board_audit__"] = record
+                if self._epics_state.get(eid) != record:
+                    self._epics_state[eid] = record
                     self._emit_event("epic", record)
 
-    def _scan_s0_speedups(self, ops_dir: Path) -> None:
-        cap_path = ops_dir / "capability_ledger.jsonl"
-        if cap_path.is_file():
-            for row in self._read_jsonl_incremental(cap_path):
-                state_val = str(row.get("state") or "").strip().lower()
-                if state_val == "invoked":
-                    continue
-                kind_val = str(row.get("kind") or "").strip().lower()
-                if kind_val in {"native_blood", "smartscript", "local", "zero_cost", ""}:
-                    self._s0_speedup_count += 1
-                    self._emit_event(
-                        "s0_speedup",
-                        {
-                            "name": str(row.get("capability") or row.get("name") or row.get("tool") or "local check"),
-                            "kind": kind_val or "local",
-                            "duration_ms": row.get("duration_ms") or row.get("elapsed_ms"),
-                        },
-                    )
+        data, changed = self._read_json_cached(self._board_audit_str)
+        if changed and isinstance(data, dict):
+            stale = int(data.get("stale_in_progress") or 0)
+            starved = int(data.get("starved_mega_epics") or 0)
+            total = int(data.get("total_findings") or 0)
+            status = "needs_attention" if (stale > 0 or starved > 0) else "healthy"
+            record = {
+                "title": "Backlog runway",
+                "status": status,
+                "stale_in_progress": stale,
+                "starved_mega_epics": starved,
+                "total_findings": total,
+            }
+            if self._epics_state.get("__board_audit__") != record:
+                self._epics_state["__board_audit__"] = record
+                self._emit_event("epic", record)
 
-        ss_path = ops_dir / "smartscripts" / "exec_receipts.jsonl"
-        if ss_path.is_file():
-            for row in self._read_jsonl_incremental(ss_path):
+    def _scan_s0_speedups(self) -> None:
+        for row in self._read_jsonl_incremental(self._cap_ledger_str):
+            state_val = str(row.get("state") or "").strip().lower()
+            if state_val == "invoked":
+                continue
+            kind_val = str(row.get("kind") or "").strip().lower()
+            if kind_val in {"native_blood", "smartscript", "local", "zero_cost", ""}:
                 self._s0_speedup_count += 1
                 self._emit_event(
                     "s0_speedup",
                     {
-                        "name": str(row.get("pack") or row.get("script") or row.get("name") or "smartscript"),
-                        "kind": "smartscript",
+                        "name": str(row.get("capability") or row.get("name") or row.get("tool") or "local check"),
+                        "kind": kind_val or "local",
                         "duration_ms": row.get("duration_ms") or row.get("elapsed_ms"),
                     },
                 )
 
-    def _scan_ghost_hands(self, ops_dir: Path) -> None:
-        lease_dirs = (
-            ops_dir / "leases",
-            ops_dir / "ghost_hands" / "leases",
-            ops_dir / "ghost_hands",
-        )
-        for ldir in lease_dirs:
-            if not ldir.is_dir():
-                continue
-            for path, st in self._iter_json_entries(ldir):
-                data, changed = self._read_json_cached(path, stat_result=st)
-                if not changed or not isinstance(data, dict):
+        for row in self._read_jsonl_incremental(self._ss_receipts_str):
+            self._s0_speedup_count += 1
+            self._emit_event(
+                "s0_speedup",
+                {
+                    "name": str(row.get("pack") or row.get("script") or row.get("name") or "smartscript"),
+                    "kind": "smartscript",
+                    "duration_ms": row.get("duration_ms") or row.get("elapsed_ms"),
+                },
+            )
+
+    def _scan_ghost_hands(self) -> None:
+        for ldir in self._lease_dir_strs:
+            for stem, data in self._iter_changed_json(ldir):
+                if not isinstance(data, dict):
                     continue
                 entries = (
                     [item for item in data["leases"] if isinstance(item, dict)]
@@ -1903,7 +1933,7 @@ class LiveMissionFeed:
                         entry.get("lease_id")
                         or entry.get("id")
                         or (
-                            path.stem
+                            stem
                             if any(
                                 k in entry
                                 for k in ("hdesk_name", "tab_group_id", "surface", "watch_url", "tier_b_paused")
@@ -1937,21 +1967,31 @@ class LiveMissionFeed:
         t0 = time.perf_counter()
         since = max(0, int(since_seq))
         with self._lock:
-            ops_dir = _prefer_local_ops_dir(self._repo_root)
-            if ops_dir.is_dir():
-                self._scan_agents(ops_dir)
-                self._scan_epics(ops_dir)
-                self._scan_s0_speedups(ops_dir)
-                self._scan_ghost_hands(ops_dir)
+            self._scan_agents()
+            self._scan_epics()
+            self._scan_s0_speedups()
+            self._scan_ghost_hands()
 
+            n_agents = len(self._agents_state)
+            n_epics = len(self._epics_state)
+            n_s0 = self._s0_speedup_count
+            n_gh = len(self._gh_seats_state)
             counts = {
-                "agents": len(self._agents_state),
-                "epics": len(self._epics_state),
-                "s0_speedups": self._s0_speedup_count,
-                "ghost_hands_seats": len(self._gh_seats_state),
+                "agents": n_agents,
+                "epics": n_epics,
+                "s0_speedups": n_s0,
+                "ghost_hands_seats": n_gh,
             }
-            events = [ev for ev in self._events if ev["seq"] > since]
-            summary = format_plain_english_event("summary", counts)
+            if since >= self._seq:
+                events: list[dict[str, Any]] = []
+            elif since == 0:
+                events = list(self._events)
+            else:
+                events = self._events[since:]
+            summary_key = (n_agents, n_epics, n_s0, n_gh)
+            if self._cached_summary_key != summary_key:
+                self._cached_summary_text = format_plain_english_event("summary", counts)
+                self._cached_summary_key = summary_key
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             return {
                 "schema_version": LIVE_FEED_SCHEMA_VERSION,
@@ -1961,7 +2001,7 @@ class LiveMissionFeed:
                 "elapsed_ms": elapsed_ms,
                 "counts": counts,
                 "events": events,
-                "summary": summary,
+                "summary": self._cached_summary_text,
             }
 
 

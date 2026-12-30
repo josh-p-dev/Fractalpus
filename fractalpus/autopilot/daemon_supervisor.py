@@ -143,7 +143,7 @@ SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
     {"local_self_upgrade", "release_train", "doctrine_capture"}
 )
 ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
-    {"local_self_upgrade", "orphan_reaper", "doctrine_capture"}
+    {"local_self_upgrade", "orphan_reaper", "doctrine_capture", "proprioception"}
 )
 DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()
@@ -1477,6 +1477,15 @@ class AutopilotDaemonSupervisor:
                 "subsystem": name,
             }
             state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
+            if name == "release_train" and not context.get("force"):
+                from fractalpus.autopilot.subsystems.release_train import (
+                    load_release_train_config,
+                )
+
+                rt_cfg = load_release_train_config(self.repo_dir)
+                if not rt_cfg.get("_config_error") and not rt_cfg.get("enabled"):
+                    res = run_fn(self.repo_dir, context)
+                    return res if isinstance(res, dict) else {"status": "ok", "result": res}
             if (
                 name in SUBPROCESS_ISOLATED_SUBSYSTEMS
                 and not dry_run

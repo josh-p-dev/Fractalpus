@@ -97,6 +97,22 @@ def _evaluate_policy_state(
     }
 
 
+def _resolve_default_branch(
+    repo_root: Path,
+    policy: ReleaseTrainPolicy,
+    branch: str | None,
+) -> str:
+    """Resolve target ref, preferring ``<remote>/<branch>`` (e.g. ``origin/main``) when present."""
+    if branch:
+        return branch
+    candidate = policy.branch
+    if policy.remote and "/" not in candidate:
+        remote_ref = f"{policy.remote}/{candidate}"
+        if get_head_sha(repo_root, branch=remote_ref):
+            return remote_ref
+    return candidate
+
+
 def get_status(
     repo_root: Path,
     *,
@@ -107,7 +123,7 @@ def get_status(
     """Return current release train status without creating tags or receipts."""
     root = Path(repo_root).resolve()
     active_policy = policy if policy is not None else load_policy(root)
-    target_branch = branch or active_policy.branch
+    target_branch = _resolve_default_branch(root, active_policy, branch)
     state = _evaluate_policy_state(
         root,
         policy=active_policy,
@@ -139,7 +155,7 @@ def generate_changelog(
     """Build structured and Markdown changelog for unreleased commits."""
     root = Path(repo_root).resolve()
     active_policy = policy if policy is not None else load_policy(root)
-    target_branch = branch or active_policy.branch
+    target_branch = _resolve_default_branch(root, active_policy, branch)
     state = _evaluate_policy_state(root, policy=active_policy, branch=target_branch)
     resolved_repo = (
         github_repo.strip()
@@ -170,7 +186,7 @@ def plan_release(
     """Evaluate release readiness without mutating git tags."""
     root = Path(repo_root).resolve()
     active_policy = policy if policy is not None else load_policy(root)
-    target_branch = branch or active_policy.branch
+    target_branch = _resolve_default_branch(root, active_policy, branch)
     state = _evaluate_policy_state(
         root,
         policy=active_policy,

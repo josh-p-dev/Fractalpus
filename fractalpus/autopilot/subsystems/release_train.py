@@ -849,6 +849,58 @@ def run_release_train_tick(
             "error": err_msg,
         }
 
+    # Fast-return in <5ms BEFORE lock acquisition or any git/gh/subprocess work
+    # whenever release_train is disabled and not forced.
+    if not config["enabled"] and not force:
+        prev_state = _read_json_dict(state_path)
+        disabled_receipt: dict[str, Any] = {
+            "schema_version": "1.0",
+            "ok": True,
+            "updated_utc": _utc_iso(now_ts),
+            "enabled": False,
+            "dry_run": dry_run,
+            "action_taken": "none",
+            "trigger_reason": None,
+            "skip_reason": "disabled",
+            "status": "skipped",
+            "error": None,
+        }
+        for keep_key in (
+            "last_released_version",
+            "last_released_sha",
+            "last_cut_epoch",
+            "publication_state",
+            "pending_version",
+            "pending_sha",
+        ):
+            if prev_state.get(keep_key) is not None:
+                disabled_receipt[keep_key] = prev_state[keep_key]
+        prev_has_stale = any(
+            k in prev_state
+            for k in (
+                "last_tag",
+                "next_version",
+                "next_tag",
+                "target_sha",
+                "unreleased_commits",
+                "user_facing_commits",
+                "ci_status",
+                "ci_conclusion",
+                "head_sha",
+                "plan",
+            )
+        )
+        if (
+            prev_state.get("enabled") is not False
+            or prev_state.get("skip_reason") != "disabled"
+            or prev_state.get("status") != "skipped"
+            or prev_has_stale
+        ):
+            _atomic_write_text(
+                state_path, json.dumps(disabled_receipt, indent=2, sort_keys=True) + "\n"
+            )
+        return disabled_receipt
+
     owner_token = _acquire_lock(lock_path, now_ts)
     if owner_token is None:
         return {
@@ -865,24 +917,6 @@ def run_release_train_tick(
 
     try:
         prev_state = _read_json_dict(state_path)
-        if not config["enabled"] and not force:
-            disabled_receipt: dict[str, Any] = {
-                **prev_state,
-                "schema_version": "1.0",
-                "ok": True,
-                "updated_utc": _utc_iso(now_ts),
-                "enabled": False,
-                "dry_run": dry_run,
-                "action_taken": "none",
-                "trigger_reason": None,
-                "skip_reason": "disabled",
-                "status": "skipped",
-                "error": None,
-            }
-            _atomic_write_text(
-                state_path, json.dumps(disabled_receipt, indent=2, sort_keys=True) + "\n"
-            )
-            return disabled_receipt
 
         ref_name, target_sha, ref_err = _resolve_immutable_ref(root, base_ref)
         if ref_err is not None or target_sha is None:

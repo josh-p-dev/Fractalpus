@@ -340,6 +340,32 @@ def read_autonomic_hydration_digest(ws_root: Path, *, budget_ms: float = 20.0) -
     return f"[AUTONOMIC-HYDRATION {elapsed_ms:.1f}ms] " + " | ".join(parts)
 
 
+def build_boot_dashboard_strip(
+    ws_root: Path,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    """Pure-stdlib, <10ms 5-line plain-English health strip for SessionStart."""
+    try:
+        mod_path = _HOOKS_DIR.parent / "fractalpus" / "onboarding_cells" / "boot_dashboard.py"
+        if not mod_path.is_file():
+            return ""
+        mod = sys.modules.get("_fractalpus_boot_dashboard_stdlib")
+        if mod is None:
+            spec = importlib.util.spec_from_file_location("_fractalpus_boot_dashboard_stdlib", str(mod_path))
+            if spec is None or spec.loader is None:
+                return ""
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_fractalpus_boot_dashboard_stdlib"] = mod
+            spec.loader.exec_module(mod)
+        render_fn = getattr(mod, "render_boot_dashboard", None)
+        if callable(render_fn):
+            return str(render_fn(ws_root, cfg=cfg) or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
 def _read_cached_vitals_banner(ws_root: Path) -> str:
     """Read a cached org-vitals banner strictly from `.ops/` JSON (<2ms, pure stdlib)."""
     ops_dir = Path(ws_root) / ".ops"
@@ -727,6 +753,10 @@ def _build_session_injection_with_pending(
         hydration_digest = read_autonomic_hydration_digest(ws_root, budget_ms=20.0)
         if hydration_digest:
             header_bits.append(hydration_digest)
+
+        boot_strip = build_boot_dashboard_strip(ws_root, cfg=cfg)
+        if boot_strip:
+            header_bits.append(boot_strip)
     elif caller_level == "L2":
         header_bits.append(
             "Topology Mandate (L2): L0 -> L1 -> L2 -> Mode A L3 -> /swarm. Delegate via fractalpus bus launch-one --level L3; zero native /swarm at L2."

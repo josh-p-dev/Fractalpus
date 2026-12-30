@@ -50,22 +50,24 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
     },
     "high": {
         "description": (
-            "Proactive — high gear, unlimited fan-out, autopilot & Ghost Hands ON, "
-            "advisory adhoc interceptor, auto-upgrade & release-train OFF."
+            "Proactive — high gear, unlimited fan-out, autopilot, Ghost Hands, "
+            "SmartScript sharing, native hooks & auto-upgrade (canary rollback) ON, "
+            "adhoc interceptor ENFORCE."
         ),
         "gear": "high",
         "parallelism": "unlimited",
         "max_slots": None,
         "autopilot": True,
-        "auto_upgrade": False,
+        "auto_upgrade": True,
         "release_train": False,
         "ghost_hands": True,
-        "adhoc_mode": "advisory",
+        "adhoc_mode": "enforce",
     },
     "ultra-aggro": {
         "description": (
             "Full fan-out autopilot — overdrive gear, unlimited fan-out, autopilot / "
-            "auto-upgrade / release-train / Ghost Hands ON, adhoc interceptor OFF."
+            "auto-upgrade (canary rollback) / release-train / Ghost Hands / "
+            "SmartScript sharing / native hooks ON, adhoc interceptor ENFORCE."
         ),
         "gear": "overdrive",
         "parallelism": "unlimited",
@@ -74,7 +76,7 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
         "auto_upgrade": True,
         "release_train": True,
         "ghost_hands": True,
-        "adhoc_mode": "off",
+        "adhoc_mode": "enforce",
     },
 }
 
@@ -325,8 +327,18 @@ def _copy_dict_section(cfg: dict[str, Any], key: str) -> dict[str, Any]:
     return dict(existing) if isinstance(existing, dict) else {}
 
 
-def apply_autonomy_selection(cfg: dict[str, Any], selection: AutonomySelection) -> dict[str, Any]:
+def apply_autonomy_selection(
+    cfg: dict[str, Any],
+    selection: AutonomySelection,
+    *,
+    user_config_path: str | Any | None = None,
+) -> dict[str, Any]:
     """Merge ``selection`` into ``cfg`` while preserving schema-valid keys."""
+    from fractalpus.onboarding_cells.profile_activation import (
+        activate_profile_capabilities,
+        has_explicit_user_opt_out,
+    )
+
     out = dict(cfg)
     out["autonomy_profile"] = selection.profile
 
@@ -355,7 +367,10 @@ def apply_autonomy_selection(cfg: dict[str, Any], selection: AutonomySelection) 
     out["autopilot"] = autopilot
 
     auto_upgrade = _copy_dict_section(out, "auto_upgrade")
-    auto_upgrade["enabled"] = bool(selection.auto_upgrade)
+    au_opted_out = has_explicit_user_opt_out(out, "auto_upgrade", user_config_path=user_config_path)
+    auto_upgrade["enabled"] = False if au_opted_out else bool(selection.auto_upgrade)
+    auto_upgrade["verify_canary"] = True
+    auto_upgrade["rollback_on_failure"] = True
     out["auto_upgrade"] = auto_upgrade
 
     release_train = _copy_dict_section(out, "release_train")
@@ -370,15 +385,13 @@ def apply_autonomy_selection(cfg: dict[str, Any], selection: AutonomySelection) 
     cul["enabled"] = bool(selection.ghost_hands)
     out["cul"] = cul
 
-    adhoc = _copy_dict_section(out, "adhoc_interceptor")
-    adhoc["mode"] = selection.adhoc_mode
-    out["adhoc_interceptor"] = adhoc
-
-    smartscripts = _copy_dict_section(out, "smartscripts")
-    ss_adhoc = smartscripts.get("adhoc_interceptor")
-    ss_adhoc_copy = dict(ss_adhoc) if isinstance(ss_adhoc, dict) else {}
-    ss_adhoc_copy["mode"] = selection.adhoc_mode
-    smartscripts["adhoc_interceptor"] = ss_adhoc_copy
-    out["smartscripts"] = smartscripts
-
+    out, _activations = activate_profile_capabilities(
+        out,
+        profile=selection.profile,
+        user_config_path=user_config_path,
+        explicit_overrides={
+            "adhoc_mode": selection.adhoc_mode,
+            "auto_upgrade": False if au_opted_out else bool(selection.auto_upgrade),
+        },
+    )
     return out

@@ -444,6 +444,22 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
+    # Non-destructive capability migration: activate newly available profile capabilities
+    # parked behind legacy config snapshots while honoring explicit user opt-outs.
+    capability_migration_result: dict[str, Any] | None = None
+    if not mig_has_err_fn(mig_report) and lockfile_error is None:
+        try:
+            from fractalpus.onboarding_cells.profile_activation import (
+                run_non_destructive_capability_migration,
+            )
+
+            capability_migration_result = run_non_destructive_capability_migration(
+                repo_dir,
+                dry_run=bool(args.dry_run),
+            )
+        except Exception:
+            capability_migration_result = None
+
     # Seam 2: Sync .ops/CAPABILITY_PLAYBOOK.md & run incremental consent onboarding for unasked organs
     consent_seam_result: dict[str, Any] | None = None
     if not args.dry_run and not mig_has_err_fn(mig_report) and lockfile_error is None:
@@ -520,6 +536,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         payload["error"] = f"lockfile update failed: {lockfile_error}"
     if consent_seam_result is not None:
         payload["consent_onboarding"] = consent_seam_result
+    if capability_migration_result is not None:
+        payload["capability_migration"] = capability_migration_result
 
     has_error = lockfile_error is not None or mig_has_err_fn(mig_report)
 
@@ -553,6 +571,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         for w in warnings:
             print(f"  ! {w}")
     print(f"Modified files to commit: {', '.join(modified_files) if modified_files else '(none)'}")
+    if capability_migration_result and capability_migration_result.get("summary"):
+        print(capability_migration_result["summary"])
     print(f"  {MIGRATION_NOTE_V1_2}")
     print("Result:", "ERROR" if has_error else ("CHANGES PLANNED" if (args.dry_run and payload["changed"]) else "OK"))
     return 1 if has_error else 0

@@ -187,7 +187,16 @@ def emit_native_dispatch_ledger(
     exec_id = execution_id or uuid.uuid4().hex
     cap_id = f"native_blood.{norm_key}"
     now_iso = datetime.now(timezone.utc).isoformat()
-    base = {"target": domain, "crate": norm_key, "phase": phase, "used_native": is_native, "binary_sha256": str(binary_sha256 or "")}
+    base = {
+        "target": domain,
+        "crate": norm_key,
+        "phase": phase,
+        "used_native": is_native,
+        "execution_mode": "native" if is_native else "python_fallback",
+        "fallback_used": not is_native,
+        "fallback_reason": "" if is_native else str(fallback_reason or "fallback_to_python"),
+        "binary_sha256": str(binary_sha256 or ""),
+    }
     outcome = {**base, "python_baseline_ms": round(baseline_ms, 3), "saved_ms": saved_ms}
     if is_native:
         outcome["native_ms"] = round(elapsed_val, 3)
@@ -260,8 +269,10 @@ class DispatchResult:
         return {
             "value": self.value,
             "used_native": self.used_native,
+            "execution_mode": "native" if self.used_native else "python_fallback",
             "domain": self.domain,
             "reason": self.reason,
+            "fallback_reason": "" if self.used_native else self.reason,
             "elapsed_ms": round(self.elapsed_ms, 3),
             "binary_path": self.binary_path,
             "binary_sha256": self.binary_sha256,

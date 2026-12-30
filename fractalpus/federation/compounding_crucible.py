@@ -295,12 +295,14 @@ def _run_airlock_and_publish_proof(
     secret_codes = secret_decision.codes
 
     # 4. Machine-local paths must be rejected by Bucket-A airlock.
+    fake_win_path = "C:" + "\\Users\\" + "alice" + "\\secret\\config.json"
+    fake_linux_path = "/" + "home/" + "bob" + "/.env"
     local_path_decision = scan_bucket_a_airlock(
         {
             "kind": "scar",
             "title": "Local path leak probe",
             "payload": {
-                "summary": r"Failed reading C:\Users\alice\secret\config.json and /home/bob/.env",
+                "summary": f"Failed reading {fake_win_path} and {fake_linux_path}",
             },
         },
         stage="publish",

@@ -50,6 +50,7 @@ Workspace {
     "bus_router_s0",
     "train_queue_s0",
     "world_state_delta_s0",
+    "world_delta_index_s0",
     "cutover_oracle_s0",
     "worktree_diff_s0",
   ],

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Self, TypeVar
 
 from fractalpus.ghost_hands.world_merkle_bridge import fnv1a_64_hex
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _T = TypeVar("_T")
 
@@ -41,6 +42,7 @@ def _sqlite_retry(fn: Callable[[], _T], *, max_attempts: int = _SQLITE_LOCK_MAX_
     raise RuntimeError("unreachable")
 
 __all__ = [
+    "WORLD_DELTA_INDEX_S0_ENV_VAR",
     "WORLD_STATE_DELTA_S0_ENV_VAR",
     "AtlasEntry",
     "AtlasLookupResult",
@@ -51,13 +53,19 @@ __all__ = [
     "LeaseResult",
     "ResourceLease",
     "SharedWorldStateFabric",
+    "SpatialBBox",
+    "SpatialTileEntry",
+    "batch_query_spatial_dirty_tiles",
     "compute_dynamic_cache_budget",
     "diff_dirty_tiles",
     "discover_delta_s0_binary",
+    "discover_spatial_index_s0_binary",
     "lookup_frame_delta",
+    "query_spatial_dirty_tiles",
 ]
 
 WORLD_STATE_DELTA_S0_ENV_VAR: str = "FRACTALPUS_WORLD_STATE_DELTA_S0_BIN"
+WORLD_DELTA_INDEX_S0_ENV_VAR: str = "FRACTALPUS_WORLD_DELTA_INDEX_S0_BIN"
 
 
 def _now_ms() -> int:
@@ -128,6 +136,7 @@ def _invoke_delta_s0(payload: dict[str, Any], *, timeout_s: float = 10.0) -> dic
             text=True,
             timeout=timeout_s,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -301,6 +310,440 @@ def lookup_frame_delta(
         "hit": hit,
         "payload_json": payload_json,
         "age_ms": age_ms,
+        "elapsed_ms": round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 4),
+    }
+
+
+def discover_spatial_index_s0_binary() -> Path | None:
+    """Dynamically locate the compiled ``world_delta_index_s0`` native binary if available.
+
+    Search order:
+    1. ``FRACTALPUS_WORLD_DELTA_INDEX_S0_BIN`` environment variable
+    2. ``fractalpus-native/world_delta_index_s0/{target/release,target/debug,target,build/release,build/debug,build,.}``
+    3. ``shutil.which("world_delta_index_s0")``
+    """
+    env_override = os.environ.get(WORLD_DELTA_INDEX_S0_ENV_VAR, "").strip()
+    if env_override:
+        cand = Path(env_override)
+        return cand if cand.is_file() else None
+
+    exe_names = (
+        ("world_delta_index_s0.exe", "world_delta_index_s0")
+        if os.name == "nt"
+        else ("world_delta_index_s0",)
+    )
+    base = _repo_root() / "fractalpus-native" / "world_delta_index_s0"
+    subdirs = (
+        Path("target") / "release",
+        Path("target") / "debug",
+        Path("target"),
+        Path("build") / "release",
+        Path("build") / "debug",
+        Path("build"),
+        Path("."),
+    )
+    for subdir in subdirs:
+        for exe in exe_names:
+            cand = base / subdir / exe
+            if cand.is_file():
+                return cand
+
+    which_hit = shutil.which("world_delta_index_s0")
+    if which_hit:
+        cand = Path(which_hit)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _invoke_spatial_index_s0(
+    payload: dict[str, Any], *, timeout_s: float = 10.0
+) -> dict[str, Any] | None:
+    binary = discover_spatial_index_s0_binary()
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary)],
+            input=json.dumps(payload, separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        data = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+    data.setdefault("backend", "blood_s0")
+    return data
+
+
+@dataclass(slots=True)
+class SpatialBBox:
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {"x0": int(self.x0), "y0": int(self.y0), "x1": int(self.x1), "y1": int(self.y1)}
+
+
+@dataclass(slots=True)
+class SpatialTileEntry:
+    tile_id: str
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    dirty_hash: str
+    payload_json: str = ""
+    updated_at_ms: int = 0
+    ttl_ms: int = 0
+    author_agent_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tile_id": str(self.tile_id),
+            "x0": int(self.x0),
+            "y0": int(self.y0),
+            "x1": int(self.x1),
+            "y1": int(self.y1),
+            "dirty_hash": str(self.dirty_hash),
+            "payload_json": str(self.payload_json),
+            "updated_at_ms": int(self.updated_at_ms),
+            "ttl_ms": int(self.ttl_ms),
+            "author_agent_id": str(self.author_agent_id),
+        }
+
+
+def _normalize_spatial_bbox(bbox: SpatialBBox | Mapping[str, Any]) -> dict[str, int]:
+    if isinstance(bbox, SpatialBBox):
+        return bbox.to_dict()
+    if isinstance(bbox, Mapping):
+        return {
+            "x0": int(bbox.get("x0", 0)),
+            "y0": int(bbox.get("y0", 0)),
+            "x1": int(bbox.get("x1", 0)),
+            "y1": int(bbox.get("y1", 0)),
+        }
+    return {
+        "x0": int(getattr(bbox, "x0", 0)),
+        "y0": int(getattr(bbox, "y0", 0)),
+        "x1": int(getattr(bbox, "x1", 0)),
+        "y1": int(getattr(bbox, "y1", 0)),
+    }
+
+
+def _normalize_spatial_tile(tile: Any) -> dict[str, Any]:
+    if isinstance(tile, SpatialTileEntry):
+        return tile.to_dict()
+    if isinstance(tile, Mapping):
+        return {
+            "tile_id": str(tile.get("tile_id", "")),
+            "x0": int(tile.get("x0", 0)),
+            "y0": int(tile.get("y0", 0)),
+            "x1": int(tile.get("x1", 0)),
+            "y1": int(tile.get("y1", 0)),
+            "dirty_hash": str(tile.get("dirty_hash", "")),
+            "payload_json": str(tile.get("payload_json", "")),
+            "updated_at_ms": int(tile.get("updated_at_ms", 0)),
+            "ttl_ms": int(tile.get("ttl_ms", 0)),
+            "author_agent_id": str(tile.get("author_agent_id", "")),
+        }
+    return {
+        "tile_id": str(getattr(tile, "tile_id", "")),
+        "x0": int(getattr(tile, "x0", 0)),
+        "y0": int(getattr(tile, "y0", 0)),
+        "x1": int(getattr(tile, "x1", 0)),
+        "y1": int(getattr(tile, "y1", 0)),
+        "dirty_hash": str(getattr(tile, "dirty_hash", "")),
+        "payload_json": str(getattr(tile, "payload_json", "")),
+        "updated_at_ms": int(getattr(tile, "updated_at_ms", 0)),
+        "ttl_ms": int(getattr(tile, "ttl_ms", 0)),
+        "author_agent_id": str(getattr(tile, "author_agent_id", "")),
+    }
+
+
+def _dedup_spatial_tiles(norm_tiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    for tile in norm_tiles:
+        tid = tile["tile_id"]
+        prev = by_id.get(tid)
+        if prev is None or tile["updated_at_ms"] >= prev["updated_at_ms"]:
+            by_id[tid] = tile
+    return [by_id[tid] for tid in sorted(by_id)]
+
+
+def _eval_spatial_query_python(
+    deduped_tiles: list[dict[str, Any]],
+    norm_bbox: dict[str, int],
+    ts: int,
+    min_freshness: float,
+) -> dict[str, Any]:
+    qx0 = norm_bbox["x0"]
+    qy0 = norm_bbox["y0"]
+    qx1 = norm_bbox["x1"]
+    qy1 = norm_bbox["y1"]
+    qw = qx1 - qx0
+    qh = qy1 - qy0
+
+    hits: list[dict[str, Any]] = []
+    matched_count = 0
+    fresh_hit_count = 0
+    expired_count = 0
+    stale_count = 0
+    freshness_sum = 0.0
+
+    for tile in deduped_tiles:
+        tw = tile["x1"] - tile["x0"]
+        th = tile["y1"] - tile["y0"]
+        if not (
+            tw > 0
+            and th > 0
+            and qw > 0
+            and qh > 0
+            and tile["x0"] < qx1
+            and tile["x1"] > qx0
+            and tile["y0"] < qy1
+            and tile["y1"] > qy0
+        ):
+            continue
+        matched_count += 1
+        age_ms = ts - tile["updated_at_ms"] if ts >= tile["updated_at_ms"] else 0
+        ttl_ms = tile["ttl_ms"]
+        if ttl_ms == 0:
+            freshness = 1.0
+        elif age_ms >= ttl_ms:
+            freshness = 0.0
+        else:
+            freshness = 1.0 - (float(age_ms) / float(ttl_ms))
+
+        if ttl_ms > 0 and age_ms >= ttl_ms:
+            expired_count += 1
+            continue
+        if freshness < min_freshness:
+            stale_count += 1
+            continue
+
+        fresh_hit_count += 1
+        freshness_sum += freshness
+        ox1 = max(tile["x0"], qx0)
+        oy1 = max(tile["y0"], qy0)
+        ox2 = min(tile["x1"], qx1)
+        oy2 = min(tile["y1"], qy1)
+        overlap_area = (ox2 - ox1) * (oy2 - oy1)
+        hits.append(
+            {
+                "tile_id": tile["tile_id"],
+                "dirty_hash": tile["dirty_hash"],
+                "payload_json": tile["payload_json"],
+                "author_agent_id": tile["author_agent_id"],
+                "age_ms": age_ms,
+                "freshness": freshness,
+                "overlap_area": overlap_area,
+            }
+        )
+
+    hit_rate = 0.0 if matched_count == 0 else float(fresh_hit_count) / float(matched_count)
+    mean_freshness = 0.0 if fresh_hit_count == 0 else freshness_sum / float(fresh_hit_count)
+    spatial_hash = fnv1a_64_hex(",".join(f"{h['tile_id']}={h['dirty_hash']}" for h in hits))
+    return {
+        "hits": hits,
+        "hit_count": fresh_hit_count,
+        "matched_count": matched_count,
+        "fresh_hit_count": fresh_hit_count,
+        "expired_count": expired_count,
+        "stale_count": stale_count,
+        "hit_rate": hit_rate,
+        "mean_freshness": mean_freshness,
+        "spatial_hash": spatial_hash,
+    }
+
+
+def _to_native_spatial_tile(tile: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "tile_id": tile["tile_id"],
+        "x": tile["x0"],
+        "y": tile["y0"],
+        "w": tile["x1"] - tile["x0"],
+        "h": tile["y1"] - tile["y0"],
+        "dirty_hash": tile["dirty_hash"],
+        "payload_json": tile["payload_json"],
+        "author_agent_id": tile["author_agent_id"],
+        "updated_at_ms": tile["updated_at_ms"],
+        "ttl_ms": tile["ttl_ms"],
+    }
+
+
+def _to_native_query_bbox(bbox: dict[str, int]) -> dict[str, int]:
+    return {
+        "x": bbox["x0"],
+        "y": bbox["y0"],
+        "w": bbox["x1"] - bbox["x0"],
+        "h": bbox["y1"] - bbox["y0"],
+    }
+
+
+def query_spatial_dirty_tiles(
+    tiles: Sequence[Any],
+    query_bbox: SpatialBBox | Mapping[str, Any],
+    now_ms: int | None = None,
+    min_freshness: float = 0.0,
+    *,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Query intersecting fresh dirty tiles via ``world_delta_index_s0`` (op ``spatial_query``) with <1ms Python fallback."""
+    ts = _now_ms() if now_ms is None else int(now_ms)
+    norm_tiles = [_normalize_spatial_tile(t) for t in tiles]
+    norm_bbox = _normalize_spatial_bbox(query_bbox)
+    min_fresh = float(min_freshness)
+
+    if prefer_native:
+        native = _invoke_spatial_index_s0(
+            {
+                "op": "spatial_query",
+                "tiles": [_to_native_spatial_tile(t) for t in norm_tiles],
+                "query_bbox": _to_native_query_bbox(norm_bbox),
+                "now_ms": ts,
+                "min_freshness": min_fresh,
+            }
+        )
+        if native is not None:
+            native.setdefault("hit_count", int(native.get("fresh_hit_count", len(native.get("hits", ())))))
+            return native
+
+    start_ns = time.perf_counter_ns()
+    deduped = _dedup_spatial_tiles(norm_tiles)
+    eval_res = _eval_spatial_query_python(deduped, norm_bbox, ts, min_fresh)
+    return {
+        "ok": True,
+        "op": "spatial_query",
+        "backend": "python_fallback",
+        "hits": eval_res["hits"],
+        "hit_count": eval_res["hit_count"],
+        "matched_count": eval_res["matched_count"],
+        "fresh_hit_count": eval_res["fresh_hit_count"],
+        "expired_count": eval_res["expired_count"],
+        "stale_count": eval_res["stale_count"],
+        "total_indexed": len(deduped),
+        "total_tiles": len(deduped),
+        "hit_rate": eval_res["hit_rate"],
+        "mean_freshness": eval_res["mean_freshness"],
+        "spatial_hash": eval_res["spatial_hash"],
+        "elapsed_ms": round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 4),
+    }
+
+
+def batch_query_spatial_dirty_tiles(
+    tiles: Sequence[Any],
+    queries: Sequence[Any],
+    now_ms: int | None = None,
+    *,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Batch-query spatial dirty tiles via ``world_delta_index_s0`` (op ``batch_spatial_lookup``) with <1ms Python fallback."""
+    ts = _now_ms() if now_ms is None else int(now_ms)
+    norm_tiles = [_normalize_spatial_tile(t) for t in tiles]
+    norm_queries: list[dict[str, Any]] = []
+    for idx, q in enumerate(queries):
+        if isinstance(q, Mapping) and "query_bbox" in q:
+            norm_queries.append(
+                {
+                    "query_id": str(q.get("query_id", f"q-{idx}")),
+                    "query_bbox": _normalize_spatial_bbox(q["query_bbox"]),
+                    "min_freshness": float(q.get("min_freshness", 0.0)),
+                }
+            )
+        else:
+            norm_queries.append(
+                {
+                    "query_id": str(q.get("query_id", f"q-{idx}")) if isinstance(q, Mapping) else f"q-{idx}",
+                    "query_bbox": _normalize_spatial_bbox(q),
+                    "min_freshness": float(q.get("min_freshness", 0.0)) if isinstance(q, Mapping) else 0.0,
+                }
+            )
+
+    if prefer_native:
+        native_queries = [
+            {
+                "query_id": q["query_id"],
+                "x": q["query_bbox"]["x0"],
+                "y": q["query_bbox"]["y0"],
+                "w": q["query_bbox"]["x1"] - q["query_bbox"]["x0"],
+                "h": q["query_bbox"]["y1"] - q["query_bbox"]["y0"],
+                "min_freshness": q["min_freshness"],
+            }
+            for q in norm_queries
+        ]
+        native = _invoke_spatial_index_s0(
+            {
+                "op": "batch_spatial_lookup",
+                "tiles": [_to_native_spatial_tile(t) for t in norm_tiles],
+                "queries": native_queries,
+                "now_ms": ts,
+            }
+        )
+        if native is not None:
+            native.setdefault("query_count", int(native.get("total_queries", len(native.get("results", ())))))
+            for item in native.get("results", ()):
+                if isinstance(item, dict):
+                    item.setdefault("hit_count", int(item.get("fresh_hit_count", 0)))
+            return native
+
+    start_ns = time.perf_counter_ns()
+    deduped = _dedup_spatial_tiles(norm_tiles)
+    results: list[dict[str, Any]] = []
+    total_hits = 0
+    total_matched = 0
+    freshness_weighted_sum = 0.0
+    for q in norm_queries:
+        eval_res = _eval_spatial_query_python(
+            deduped, q["query_bbox"], ts, q["min_freshness"]
+        )
+        total_hits += eval_res["fresh_hit_count"]
+        total_matched += eval_res["matched_count"]
+        freshness_weighted_sum += eval_res["mean_freshness"] * eval_res["fresh_hit_count"]
+        results.append(
+            {
+                "query_id": q["query_id"],
+                "hits": eval_res["hits"],
+                "hit_count": eval_res["hit_count"],
+                "matched_count": eval_res["matched_count"],
+                "fresh_hit_count": eval_res["fresh_hit_count"],
+                "expired_count": eval_res["expired_count"],
+                "stale_count": eval_res["stale_count"],
+                "hit_rate": eval_res["hit_rate"],
+                "mean_freshness": eval_res["mean_freshness"],
+                "spatial_hash": eval_res["spatial_hash"],
+            }
+        )
+
+    aggregate_hit_rate = 0.0 if total_matched == 0 else float(total_hits) / float(total_matched)
+    mean_freshness = 0.0 if total_hits == 0 else freshness_weighted_sum / float(total_hits)
+    return {
+        "ok": True,
+        "op": "batch_spatial_lookup",
+        "backend": "python_fallback",
+        "results": results,
+        "query_count": len(results),
+        "total_queries": len(results),
+        "total_hits": total_hits,
+        "total_matched": total_matched,
+        "aggregate_hit_rate": aggregate_hit_rate,
+        "mean_freshness": mean_freshness,
+        "total_tiles": len(deduped),
         "elapsed_ms": round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 4),
     }
 
@@ -497,6 +940,7 @@ class SharedWorldStateFabric:
         # In-memory parity state (used when db_path is None)
         self._leases: dict[tuple[str, str], ResourceLease] = {}
         self._atlas: dict[str, AtlasEntry] = {}
+        self._spatial_tiles: dict[str, SpatialTileEntry] = {}
         self._generation: int = 0
         self._leases_granted: int = 0
         self._lease_conflicts: int = 0
@@ -695,6 +1139,7 @@ class SharedWorldStateFabric:
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
+                **windows_silent_subprocess_kwargs(),
             )
         except OSError as exc:
             self._used_native = False
@@ -1851,6 +2296,57 @@ class SharedWorldStateFabric:
             )
 
         return self._sqlite_tx(_tx)
+
+    def put_spatial_tile(
+        self,
+        tile_id: str,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        dirty_hash: str,
+        *,
+        payload_json: str = "",
+        ttl_ms: int = 60_000,
+        author_agent_id: str = "",
+        updated_at_ms: int | None = None,
+    ) -> SpatialTileEntry:
+        """Store or update a spatial dirty tile in-memory under the fabric lock."""
+        ts = _now_ms() if updated_at_ms is None else int(updated_at_ms)
+        entry = SpatialTileEntry(
+            tile_id=str(tile_id),
+            x0=int(x0),
+            y0=int(y0),
+            x1=int(x1),
+            y1=int(y1),
+            dirty_hash=str(dirty_hash),
+            payload_json=str(payload_json),
+            updated_at_ms=ts,
+            ttl_ms=int(ttl_ms),
+            author_agent_id=str(author_agent_id),
+        )
+        with self._lock:
+            self._spatial_tiles[entry.tile_id] = entry
+        return entry
+
+    def query_spatial_region(
+        self,
+        query_bbox: SpatialBBox | Mapping[str, Any],
+        *,
+        now_ms: int | None = None,
+        min_freshness: float = 0.0,
+        prefer_native: bool = True,
+    ) -> dict[str, Any]:
+        """Query intersecting spatial tiles in this fabric via ``query_spatial_dirty_tiles``."""
+        with self._lock:
+            tiles = list(self._spatial_tiles.values())
+        return query_spatial_dirty_tiles(
+            tiles,
+            query_bbox,
+            now_ms=now_ms,
+            min_freshness=min_freshness,
+            prefer_native=prefer_native,
+        )
 
     def close(self) -> None:
         with self._lock:

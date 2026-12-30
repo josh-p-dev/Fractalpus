@@ -23,13 +23,17 @@ _LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class HostTelemetry:
-    """Snapshot of host memory and CPU availability."""
+    """Snapshot of host memory, CPU, and optional GPU/VRAM/thermal availability."""
 
     free_ram_mb: float
     total_ram_mb: float
     cpu_percent: float
     timestamp: float
     source: str
+    free_vram_mb: float | None = None
+    total_vram_mb: float | None = None
+    gpu_temp_c: float | None = None
+    cuda_available: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -38,6 +42,10 @@ class HostTelemetry:
             "cpu_percent": self.cpu_percent,
             "timestamp": self.timestamp,
             "source": self.source,
+            "free_vram_mb": self.free_vram_mb,
+            "total_vram_mb": self.total_vram_mb,
+            "gpu_temp_c": self.gpu_temp_c,
+            "cuda_available": self.cuda_available,
         }
 
 
@@ -235,6 +243,8 @@ class AimdConcurrencyGovernor:
         backoff_factor: float = 0.5,
         min_free_ram_mb: float = 1024.0,
         max_cpu_percent: float = 85.0,
+        min_free_vram_mb: float | None = None,
+        max_gpu_temp_c: float | None = None,
         telemetry_probe: Callable[[], HostTelemetry] | None = None,
         clock: Callable[[], float] | None = None,
         history_limit: int = 200,
@@ -245,6 +255,10 @@ class AimdConcurrencyGovernor:
             raise ValueError("additive_step must be >= 1")
         if not (0.0 < backoff_factor < 1.0):
             raise ValueError("backoff_factor must be strictly between 0 and 1")
+        if min_free_vram_mb is not None and min_free_vram_mb < 0.0:
+            raise ValueError("min_free_vram_mb must be >= 0")
+        if max_gpu_temp_c is not None and max_gpu_temp_c <= 0.0:
+            raise ValueError("max_gpu_temp_c must be > 0")
         if history_limit < 1:
             raise ValueError("history_limit must be >= 1")
 
@@ -254,6 +268,12 @@ class AimdConcurrencyGovernor:
         self._backoff_factor: float = float(backoff_factor)
         self._min_free_ram_mb: float = float(min_free_ram_mb)
         self._max_cpu_percent: float = float(max_cpu_percent)
+        self._min_free_vram_mb: float | None = (
+            float(min_free_vram_mb) if min_free_vram_mb is not None else None
+        )
+        self._max_gpu_temp_c: float | None = (
+            float(max_gpu_temp_c) if max_gpu_temp_c is not None else None
+        )
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._telemetry_probe: Callable[[], HostTelemetry] = (
             telemetry_probe
@@ -292,17 +312,30 @@ class AimdConcurrencyGovernor:
             sources.append("ram_pressure")
         if telemetry.cpu_percent > self._max_cpu_percent:
             sources.append("cpu_pressure")
+        if (
+            self._min_free_vram_mb is not None
+            and telemetry.cuda_available
+            and telemetry.free_vram_mb is not None
+            and telemetry.free_vram_mb < self._min_free_vram_mb
+        ):
+            sources.append("vram_pressure")
+        if (
+            self._max_gpu_temp_c is not None
+            and telemetry.gpu_temp_c is not None
+            and telemetry.gpu_temp_c >= self._max_gpu_temp_c
+        ):
+            sources.append("gpu_thermal_pressure")
         return tuple(sources)
 
     def _record_decision(self, decision: AimdDecision) -> AimdDecision:
         self._history.append(decision)
         return decision
 
-    def evaluate(self) -> AimdDecision:
-        """Sample host telemetry and apply AIMD scaling rules."""
-        telemetry = self._safe_probe()
+    def evaluate(self, telemetry: HostTelemetry | None = None) -> AimdDecision:
+        """Sample host telemetry (or use explicit snapshot) and apply AIMD scaling rules."""
+        snap = telemetry if telemetry is not None else self._safe_probe()
         now = float(self._clock())
-        pressure = self._pressure_sources(telemetry)
+        pressure = self._pressure_sources(snap)
 
         with self._lock:
             prev = self._current_concurrency
@@ -322,7 +355,7 @@ class AimdConcurrencyGovernor:
                     reason=f"resource_pressure:{','.join(pressure)}",
                     pressure_sources=pressure,
                     retry_after_seconds=remaining,
-                    telemetry=telemetry,
+                    telemetry=snap,
                 )
                 return self._record_decision(decision)
 
@@ -336,7 +369,7 @@ class AimdConcurrencyGovernor:
                     reason="http_429_cooldown_active",
                     pressure_sources=("http_429_cooldown",),
                     retry_after_seconds=remaining,
-                    telemetry=telemetry,
+                    telemetry=snap,
                 )
                 return self._record_decision(decision)
 
@@ -350,7 +383,7 @@ class AimdConcurrencyGovernor:
                 reason="healthy_headroom",
                 pressure_sources=(),
                 retry_after_seconds=None,
-                telemetry=telemetry,
+                telemetry=snap,
             )
             return self._record_decision(decision)
 
@@ -359,9 +392,10 @@ class AimdConcurrencyGovernor:
         retry_after_seconds: float = 5.0,
         *,
         reason: str = "http_429",
+        telemetry: HostTelemetry | None = None,
     ) -> AimdDecision:
         """Apply immediate multiplicative backoff and start a Retry-After cooldown."""
-        telemetry = self._safe_probe()
+        snap = telemetry if telemetry is not None else self._safe_probe()
         now = float(self._clock())
         retry_after = max(0.0, float(retry_after_seconds))
 
@@ -378,7 +412,7 @@ class AimdConcurrencyGovernor:
                 reason=reason,
                 pressure_sources=("http_429",),
                 retry_after_seconds=retry_after,
-                telemetry=telemetry,
+                telemetry=snap,
             )
             return self._record_decision(decision)
 
@@ -401,8 +435,17 @@ class AimdConcurrencyGovernor:
                 "backoff_factor": self._backoff_factor,
                 "min_free_ram_mb": self._min_free_ram_mb,
                 "max_cpu_percent": self._max_cpu_percent,
+                "min_free_vram_mb": self._min_free_vram_mb,
+                "max_gpu_temp_c": self._max_gpu_temp_c,
                 "cooldown_until": self._cooldown_until,
                 "in_cooldown": now < self._cooldown_until,
                 "history_limit": self._history_limit,
                 "recent_decisions": [d.to_dict() for d in self._history],
             }
+
+
+def create_seat_autoscaler_loop(**kwargs: Any) -> Any:
+    """Create a closed-loop AIMD elastic seat autoscaler bound to this governor module."""
+    from fractalpus.ghost_hands.seat_autoscaler import AimdSeatAutoscalerLoop
+
+    return AimdSeatAutoscalerLoop(**kwargs)

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.16.0] - 2026-12-30
+
+Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering live real-seam S0 + S1 + S2 + SmartScripts activation across all hooks and control-plane seams (Epic `#5143`), real-container Docker creative studio and Canon Law 1 vision-motor grounding (Phase 29 4/4 `#5119`), Founder-grade showcase and fleet compounding (Phase 28 4/4 `#5091`), and Windows load-resilient hook canary and self-upgrade diagnostics (`#5158` / `#5156`).
+
+### Added & Fixed — Real-Seam S0 + S1 + S2 + SmartScripts Live Activation (Epic `#5143`: `#5153`, `#5154`, `#5155`, `#5159`)
+- **`#5153`:** Eliminated empty native `{}` hook short-circuit and wired live S0 Blood, Hosted `jev-1.16.0` S1, OpenRouter DeepSeek `:floor` S2, and SmartScript dispatch across `PreInvocation`, `PreToolUse`, and `PostToolUse`.
+- **`#5154`:** Wired `tick_organ_wiring`, S2 `:floor` activator, SmartScripts, and `precut_hard_gate` into all 5 live control-plane seams.
+- **`#5155`:** Closed the CLI-only shelfware loophole in `check_organ_wiring.py`.
+- **`#5159` / `#5157`:** Updated `SmartScriptStore.list_skills()` to read live `.ops/smartscripts/<skill>/health.json` receipts.
+
+### Added & Fixed — Real-Container Creative Studio & Vision-Motor Grounding (Phase 29 4/4 `#5119`: `#5148`, `#5139`, `#5152`, `#5150`)
+- **`#5148`:** Fixed `JevVisualEffectVerifier` `jev-1.16.0` vision image payload and added `gh-jev-vision-probe` CLI.
+- **`#5139`:** Shipped real isolated Docker creative studio images and anti-Tkinter health gate.
+- **`#5152`:** Added Real-Blender and Real-Chromium Canon Law 1 XTest/uinput hardware-input driver.
+- **`#5150`:** Added Real-DAW orchestral Canon Law 1 XTest/uinput driver and showcase pack.
+
+### Added — Founder-Grade Showcase & Fleet Compounding (Phase 28 4/4 `#5091`: `#5149`)
+- **`#5149`:** Shipped Founder-grade live creative and engineering showcase orchestrator, completing Phase 28 alongside fleet upgrade convergence (`#5137`), cross-project SmartScript v2 `$0`-hit transfer (`#5141`), and showcase airlock gate (`#5142`).
+
+### Fixed — Windows Load-Resilient Hook Canary & Self-Upgrade Diagnostics (`#5158` / `#5156`)
+- Raised stripped-PATH hook canary timeout floor to `min_timeout=20.0s` for heavy Windows multi-agent load and surfaced `stripped_path_canary_ok` and `nul_clean_ok` in `local_self_upgrade.py` rollback diagnostics.
+
 ## [5.15.0] - 2026-12-30
 
 Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering BSOD crash-safe atomic storage and post-BSOD self-heal, bulletproof downstream auto-upgrade and Autopilot Hub restoration (Epic `#5082`), Pure-Blood S0 hot-path engines (Phase 19 3/4), packaging purity and pre-cut release gates, real-container Docker creative studio (Phase 24 4/4 + live probe fix `#5115`), live compounding and federation (Phase 25 4/4 + Phase 26 4/4), and 200/250-seat multi-seat scale crucibles.

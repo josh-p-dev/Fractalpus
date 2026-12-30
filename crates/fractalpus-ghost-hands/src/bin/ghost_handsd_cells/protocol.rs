@@ -167,6 +167,7 @@ impl DaemonState {
                         let ch = match outcome.channel {
                             ActionChannelKind::PostMessageW => "post_message_w",
                             ActionChannelKind::UiaInvokePattern => "uia_invoke_pattern",
+                            ActionChannelKind::SendInputLease => "send_input_lease",
                         };
                         Self::json_ok(
                             &id,
@@ -198,6 +199,7 @@ impl DaemonState {
                                 let ch = match outcome.channel {
                                     ActionChannelKind::PostMessageW => "post_message_w",
                                     ActionChannelKind::UiaInvokePattern => "uia_invoke_pattern",
+                            ActionChannelKind::SendInputLease => "send_input_lease",
                                 };
                                 Self::json_ok(
                                     &id,
@@ -240,6 +242,7 @@ impl DaemonState {
                                 let ch = match outcome.channel {
                                     ActionChannelKind::PostMessageW => "post_message_w",
                                     ActionChannelKind::UiaInvokePattern => "uia_invoke_pattern",
+                            ActionChannelKind::SendInputLease => "send_input_lease",
                                 };
                                 Self::json_ok(
                                     &id,
@@ -480,6 +483,10 @@ impl DaemonState {
                 Ok(val) => Self::json_ok(&id, val),
                 Err(err) => Self::json_err(&id, &err),
             },
+            "input_batch" => match self.input_batch_inner(params) {
+                Ok(val) => Self::json_ok(&id, val),
+                Err(err) => Self::json_err(&id, &err),
+            },
             "tier_contract_info" => {
                 let engine = self.tier_contract.lock().unwrap_or_else(|p| p.into_inner());
                 Self::json_ok(&id, engine.contract_info())
@@ -591,17 +598,40 @@ impl DaemonState {
                             return Self::json_err(&id, "invalid_hwnd");
                         }
                         use fractalpus_ghost_hands::platform::WinDxgiDuplicationSource;
-                        let mut source = match WinDxgiDuplicationSource::new_for_hwnd(
-                            format!("hwnd:{_hwnd}"),
-                            _hwnd as isize,
-                            1,
-                        ) {
-                            Ok(s) => s,
-                            Err(_) => return Self::json_err(&id, "invalid_hwnd"),
-                        };
-                        let pf = match source.capture_pixels() {
+                        let mut dxgi = self.dxgi_sources.lock().unwrap_or_else(|p| p.into_inner());
+                        if !dxgi.contains_key(&_hwnd) {
+                            let source = match WinDxgiDuplicationSource::new_for_hwnd(
+                                format!("hwnd:{_hwnd}"),
+                                _hwnd as isize,
+                                1,
+                            ) {
+                                Ok(s) => s,
+                                Err(_) => return Self::json_err(&id, "invalid_hwnd"),
+                            };
+                            dxgi.insert(_hwnd, super::state::SendDxgiSource(source));
+                        }
+                        let capture_res = dxgi.get_mut(&_hwnd).unwrap().0.capture_pixels();
+                        let pf = match capture_res {
                             Ok(pf) => pf,
-                            Err(e) => return Self::json_err(&id, &format!("capture_failed:{e}")),
+                            Err(_) => {
+                                dxgi.remove(&_hwnd);
+                                let mut source = match WinDxgiDuplicationSource::new_for_hwnd(
+                                    format!("hwnd:{_hwnd}"),
+                                    _hwnd as isize,
+                                    1,
+                                ) {
+                                    Ok(s) => s,
+                                    Err(_) => return Self::json_err(&id, "invalid_hwnd"),
+                                };
+                                let retry = source.capture_pixels();
+                                dxgi.insert(_hwnd, super::state::SendDxgiSource(source));
+                                match retry {
+                                    Ok(pf) => pf,
+                                    Err(e) => {
+                                        return Self::json_err(&id, &format!("capture_failed:{e}"))
+                                    }
+                                }
+                            }
                         };
                         let mut rgba = pf.bgra_pixels;
                         for chunk in rgba.chunks_exact_mut(4) {
@@ -760,6 +790,7 @@ impl DaemonState {
                                 let ch = match outcome.channel {
                                     ActionChannelKind::PostMessageW => "post_message_w",
                                     ActionChannelKind::UiaInvokePattern => "uia_invoke_pattern",
+                            ActionChannelKind::SendInputLease => "send_input_lease",
                                 };
                                 let fallback = u8::from(outcome.fallback_used);
                                 (
@@ -793,6 +824,9 @@ impl DaemonState {
                                             ActionChannelKind::PostMessageW => "post_message_w",
                                             ActionChannelKind::UiaInvokePattern => {
                                                 "uia_invoke_pattern"
+                                            }
+                                            ActionChannelKind::SendInputLease => {
+                                                "send_input_lease"
                                             }
                                         };
                                         let fallback = u8::from(outcome.fallback_used);
@@ -831,6 +865,9 @@ impl DaemonState {
                                             ActionChannelKind::PostMessageW => "post_message_w",
                                             ActionChannelKind::UiaInvokePattern => {
                                                 "uia_invoke_pattern"
+                                            }
+                                            ActionChannelKind::SendInputLease => {
+                                                "send_input_lease"
                                             }
                                         };
                                         let fallback = u8::from(outcome.fallback_used);

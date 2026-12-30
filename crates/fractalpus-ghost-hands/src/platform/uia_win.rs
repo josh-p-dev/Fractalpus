@@ -7,9 +7,11 @@
 
 #![cfg(all(windows, feature = "windows_live"))]
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::core::{BSTR, HRESULT, VARIANT};
@@ -40,23 +42,103 @@ extern "system" {
 
 pub const UIA_PROBE_TIMEOUT_MS: u64 = 1_500;
 
-/// Run a UIA operation on a detached worker thread with a bounded timeout so a
-/// hung COM call never blocks the caller indefinitely.
+type UiaJob = Box<dyn FnOnce() + Send + 'static>;
+
+static UIA_WORKER: OnceLock<Mutex<Option<(u64, mpsc::Sender<UiaJob>)>>> = OnceLock::new();
+static UIA_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static PERSISTENT_UIA: RefCell<Option<WinUiaBackend>> = const { RefCell::new(None) };
+}
+
+fn spawn_uia_worker() -> (u64, mpsc::Sender<UiaJob>) {
+    let gen = UIA_WORKER_GEN.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel::<UiaJob>();
+    let worker_fn = move || {
+        let _com = ComGuard::init().ok();
+        while let Ok(job) = rx.recv() {
+            job();
+        }
+        PERSISTENT_UIA.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+    };
+    let _ = std::thread::Builder::new()
+        .name("ghost-hands-uia-worker".to_string())
+        .spawn(worker_fn);
+    (gen, tx)
+}
+
+fn uia_worker_sender() -> (u64, mpsc::Sender<UiaJob>) {
+    let cell = UIA_WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((gen, ref tx)) = *guard {
+        return (gen, tx.clone());
+    }
+    let worker = spawn_uia_worker();
+    *guard = Some((worker.0, worker.1.clone()));
+    worker
+}
+
+fn replace_uia_worker(failed_gen: u64) {
+    let cell = UIA_WORKER.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+    let should_replace = match *guard {
+        Some((gen, _)) => gen == failed_gen,
+        None => true,
+    };
+    if should_replace {
+        *guard = Some(spawn_uia_worker());
+    }
+}
+
+/// Run a closure against a thread-local persistent [`WinUiaBackend`] instance,
+/// initializing COM and `IUIAutomation` at most once per worker thread.
+pub fn with_persistent_uia<T, F>(f: F) -> Result<T, PlatformError>
+where
+    F: FnOnce(&WinUiaBackend) -> Result<T, PlatformError>,
+{
+    PERSISTENT_UIA.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow.is_none() {
+            *borrow = Some(WinUiaBackend::new()?);
+        }
+        let backend = borrow
+            .as_ref()
+            .ok_or(PlatformError::BackendUnavailable("uia_com_unavailable"))?;
+        f(backend)
+    })
+}
+
+/// Run a UIA operation on a persistent COM/UIA worker thread with a bounded
+/// timeout so a hung COM call never blocks the caller indefinitely. On timeout
+/// or worker disconnect, the worker is replaced so subsequent calls never wedge.
 pub fn run_uia_op_bounded<T, F>(timeout_ms: u64, op: F) -> Result<T, PlatformError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, PlatformError> + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(op());
+    let (res_tx, res_rx) = mpsc::channel();
+    let job: UiaJob = Box::new(move || {
+        let _ = res_tx.send(op());
     });
-    match rx.recv_timeout(Duration::from_millis(timeout_ms.max(1))) {
+    let (gen, tx) = uia_worker_sender();
+    if let Err(mpsc::SendError(job)) = tx.send(job) {
+        replace_uia_worker(gen);
+        let (retry_gen, retry_tx) = uia_worker_sender();
+        if retry_tx.send(job).is_err() {
+            replace_uia_worker(retry_gen);
+            return Err(PlatformError::BackendUnavailable("uia_worker_disconnected"));
+        }
+    }
+    match res_rx.recv_timeout(Duration::from_millis(timeout_ms.max(1))) {
         Ok(res) => res,
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            replace_uia_worker(gen);
             Err(PlatformError::BackendUnavailable("uia_timeout"))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            replace_uia_worker(gen);
             Err(PlatformError::BackendUnavailable("uia_worker_disconnected"))
         }
     }
@@ -505,7 +587,10 @@ mod tests {
     #[test]
     fn bounded_op_returns_timeout_when_worker_sleeps_past_deadline() {
         let res: Result<(), PlatformError> = run_uia_op_bounded(20, || {
-            std::thread::sleep(Duration::from_millis(200));
+            let lock = std::sync::Mutex::new(false);
+            let cvar = std::sync::Condvar::new();
+            let guard = lock.lock().unwrap();
+            let _ = cvar.wait_timeout(guard, Duration::from_millis(200));
             Ok(())
         });
         assert_eq!(res, Err(PlatformError::BackendUnavailable("uia_timeout")));

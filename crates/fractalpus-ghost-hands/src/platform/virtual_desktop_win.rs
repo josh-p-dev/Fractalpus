@@ -1,8 +1,9 @@
 #![cfg(all(windows, feature = "windows_live"))]
 
+use std::collections::HashMap;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -560,9 +561,112 @@ impl WinDesktopHandle {
     }
 }
 
+type DesktopTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct DesktopWorker {
+    sender: mpsc::Sender<DesktopTask>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+fn desktop_worker_pool() -> &'static Mutex<HashMap<isize, DesktopWorker>> {
+    static POOL: OnceLock<Mutex<HashMap<isize, DesktopWorker>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_or_spawn_desktop_worker(hdesk: HDESK) -> Result<mpsc::Sender<DesktopTask>, PlatformError> {
+    let key = hdesk.0 as isize;
+    if let Some(existing) = desktop_worker_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        return Ok(existing.sender.clone());
+    }
+
+    let (task_tx, task_rx) = mpsc::channel::<DesktopTask>();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), PlatformError>>(1);
+    let hdesk_raw = key;
+
+    let join = std::thread::Builder::new()
+        .name(format!("ghost-hands-hdesk-{hdesk_raw:#x}"))
+        .spawn(move || {
+            let handle = HDESK(hdesk_raw as *mut c_void);
+            if unsafe { SetThreadDesktop(handle) }.is_err() {
+                let _ = ready_tx.send(Err(PlatformError::BackendUnavailable(
+                    "set_thread_desktop_failed",
+                )));
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+
+            while let Ok(task) = task_rx.recv() {
+                task();
+            }
+        })
+        .map_err(|_| PlatformError::BackendUnavailable("desktop_worker_spawn_failed"))?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            drop(task_tx);
+            let _ = join.join();
+            return Err(err);
+        }
+        Err(_) => {
+            drop(task_tx);
+            let _ = join.join();
+            return Err(PlatformError::BackendUnavailable(
+                "desktop_worker_thread_panicked",
+            ));
+        }
+    }
+
+    let sender = task_tx.clone();
+    let mut pool = desktop_worker_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = pool.get(&key) {
+        let existing_sender = existing.sender.clone();
+        drop(pool);
+        drop(task_tx);
+        drop(sender);
+        let _ = join.join();
+        return Ok(existing_sender);
+    }
+    pool.insert(
+        key,
+        DesktopWorker {
+            sender: task_tx,
+            join: Some(join),
+        },
+    );
+    Ok(sender)
+}
+
+/// Releases and joins the persistent worker thread associated with `hdesk`.
+///
+/// Called before `CloseDesktop(hdesk)` so the worker thread detaches and exits cleanly.
+pub fn release_desktop_worker(hdesk: HDESK) {
+    if hdesk.is_invalid() {
+        return;
+    }
+    let key = hdesk.0 as isize;
+    let worker = desktop_worker_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    if let Some(mut worker) = worker {
+        drop(worker.sender);
+        if let Some(join) = worker.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 impl Drop for WinDesktopHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            release_desktop_worker(self.0);
             let _ = unsafe { CloseDesktop(self.0) };
         }
     }
@@ -879,28 +983,43 @@ impl WinVirtualDesktop {
         })
     }
 
-    /// Executes `f` on a fresh scoped OS thread attached to this isolated desktop.
+    /// Executes `f` on the persistent OS worker thread attached to this isolated desktop.
     ///
-    /// Using a clean worker thread avoids `ERROR_BUSY` from `SetThreadDesktop` on threads
-    /// that already own windows or hooks.
+    /// Using a persistent per-`HDESK` worker avoids both `ERROR_BUSY` from `SetThreadDesktop`
+    /// on threads that already own windows/hooks and per-call thread spawn churn.
     pub fn run_on_desktop<F, T>(&self, f: F) -> Result<T, PlatformError>
     where
         F: FnOnce() -> Result<T, PlatformError> + Send,
         T: Send,
     {
         self.ensure_lease_active()?;
-        std::thread::scope(|scope| {
-            let handle = scope.spawn(|| {
-                let _guard = self.attach_current_thread()?;
-                f()
-            });
-            match handle.join() {
-                Ok(res) => res,
-                Err(_) => Err(PlatformError::BackendUnavailable(
+        let hdesk = self.handle.as_raw();
+        let sender = get_or_spawn_desktop_worker(hdesk)?;
+
+        let (res_tx, res_rx) = mpsc::sync_channel::<Result<T, PlatformError>>(1);
+        let task: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+            let _ = res_tx.send(f());
+        });
+        // SAFETY: `run_on_desktop` blocks synchronously on `res_rx.recv()` below,
+        // so `task` completes and is dropped before this stack frame returns.
+        let static_task: DesktopTask = unsafe { std::mem::transmute(task) };
+
+        if sender.send(static_task).is_err() {
+            release_desktop_worker(hdesk);
+            return Err(PlatformError::BackendUnavailable(
+                "desktop_worker_thread_panicked",
+            ));
+        }
+
+        match res_rx.recv() {
+            Ok(res) => res,
+            Err(_) => {
+                release_desktop_worker(hdesk);
+                Err(PlatformError::BackendUnavailable(
                     "desktop_worker_thread_panicked",
-                )),
+                ))
             }
-        })
+        }
     }
 
     /// Enumerates all top-level windows belonging to this isolated `HDESK`.
@@ -959,6 +1078,7 @@ impl WinVirtualDesktop {
         let start = Instant::now();
         let deadline = Duration::from_millis(timeout_ms);
         let fallback_after = Duration::from_millis(300);
+        let wake_pair = (Mutex::new(false), Condvar::new());
 
         loop {
             let windows = self.enum_windows()?;
@@ -994,7 +1114,10 @@ impl WinVirtualDesktop {
             }
 
             let remaining = deadline.saturating_sub(elapsed);
-            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            let wait_dur = remaining.min(Duration::from_millis(50));
+            let (lock, cvar) = &wake_pair;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cvar.wait_timeout(guard, wait_dur);
         }
     }
 

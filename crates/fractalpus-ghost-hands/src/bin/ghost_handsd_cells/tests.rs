@@ -892,3 +892,171 @@ fn png_writer_and_capture_path_containment() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn shm_ring_buffer_and_input_batch_binary_round_trip() {
+    use super::shm_ipc::{
+        decode_input_batch, encode_input_batch, InputBatchRecord, ShmRingBuffer,
+        INPUT_BATCH_MAGIC, INPUT_BATCH_VERSION,
+    };
+
+    let records = vec![
+        InputBatchRecord::Move {
+            hwnd: 0x101,
+            x: 10,
+            y: 20,
+        },
+        InputBatchRecord::PostMessage {
+            hwnd: 0x202,
+            msg: WM_CHAR,
+            wparam: 65,
+            lparam: 0,
+        },
+    ];
+    let mut encoded = Vec::new();
+    encode_input_batch(&records, &mut encoded).expect("encode_input_batch");
+    assert!(encoded.len() >= 8);
+    assert_eq!(&encoded[..4], INPUT_BATCH_MAGIC);
+    let mut decoded = Vec::new();
+    decode_input_batch(&encoded, &mut decoded).expect("decode_input_batch");
+    assert_eq!(decoded.len(), records.len());
+    assert_eq!(INPUT_BATCH_VERSION, 1);
+
+    let name = format!("fractalpus_shm_test_{}", std::process::id());
+    let writer = ShmRingBuffer::create(&name, 256).expect("create ring");
+    let reader = ShmRingBuffer::open(&name, 256).expect("open ring");
+    assert!(writer.capacity() >= 256);
+
+    // Exercise wraparound with multiple writes & reads.
+    for i in 0..8u8 {
+        let payload = [i; 48];
+        writer.try_write(&payload).expect("try_write");
+        let mut out = Vec::new();
+        assert!(reader.try_read(&mut out).expect("try_read"));
+        assert_eq!(out.len(), 48);
+        assert_eq!(out.as_slice(), &payload);
+    }
+}
+
+#[test]
+fn input_batch_rpc_valid_kill_switch_and_fail_closed() {
+    let state = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+
+    let ok_batch = call_json_state(
+        &state,
+        json!({
+            "v": 1,
+            "id": "ib1",
+            "op": "input_batch",
+            "params": {
+                "actions": [
+                    {"hwnd": 42, "action": "left_click", "x": 1, "y": 2},
+                    {"hwnd": 42, "action": "type_unicode", "text": "ok"}
+                ]
+            }
+        }),
+    );
+    assert_eq!(ok_batch["ok"], true, "got: {ok_batch}");
+
+    // Fail-closed on Tier-B / anti-bot action
+    let tier_b = call_json_state(
+        &state,
+        json!({
+            "v": 1,
+            "id": "ib_tb",
+            "op": "input_batch",
+            "params": {
+                "actions": [
+                    {"hwnd": 42, "action": "left_click", "x": 1, "y": 2, "tier": "tier_b"}
+                ]
+            }
+        }),
+    );
+    assert_eq!(tier_b["ok"], false, "got: {tier_b}");
+
+    // Fail-closed under kill switch
+    let ks_state = DaemonState::new_dry_run(DEFAULT_TILE_SIZE);
+    ks_state.router_backend.kill_switch.engage();
+    let blocked = call_json_state(
+        &ks_state,
+        json!({
+            "v": 1,
+            "id": "ib2",
+            "op": "input_batch",
+            "params": {
+                "actions": [{"hwnd": 42, "action": "left_click", "x": 1, "y": 2}]
+            }
+        }),
+    );
+    assert_eq!(blocked["ok"], false, "got: {blocked}");
+    assert_eq!(blocked["error"], "kill_switch_engaged");
+}
+
+#[test]
+fn version_json_schema_parity_fields() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let bin_dir = exe.parent().and_then(|p| p.parent()).expect("target dir");
+    let daemon = bin_dir.join(if cfg!(windows) {
+        "ghost-handsd.exe"
+    } else {
+        "ghost-handsd"
+    });
+    if !daemon.exists() {
+        return;
+    }
+    let out = std::process::Command::new(&daemon)
+        .args(["--version", "--json"])
+        .output()
+        .expect("run --version --json");
+    assert!(out.status.success());
+    let val: Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(val["binary"], "ghost-handsd");
+    assert_eq!(val["rpc_version"], 1);
+    assert_eq!(val["ipc_version"], 1);
+    assert_eq!(val["pipe_overlapped"], true);
+    assert_eq!(val["shm_ring"], true);
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+#[test]
+fn overlapped_named_pipe_concurrent_round_trip() {
+    use std::fs::OpenOptions;
+    use std::thread;
+    use std::time::Duration;
+
+    let pipe_name = format!(r"\\.\pipe\ghost-handsd-test-{}", std::process::id());
+    let (_state, handle) = super::server::spawn_pipe_server(&pipe_name, true).expect("spawn pipe");
+
+    let mut handles = Vec::new();
+    for cid in 0..2 {
+        let pname = pipe_name.clone();
+        handles.push(thread::spawn(move || {
+            let mut file = None;
+            for _ in 0..50 {
+                match OpenOptions::new().read(true).write(true).open(&pname) {
+                    Ok(f) => {
+                        file = Some(f);
+                        break;
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            let mut w = file.expect("open pipe");
+            let mut r = BufReader::new(w.try_clone().expect("clone pipe"));
+            writeln!(w, "PING").expect("write ping");
+            w.flush().expect("flush ping");
+            let mut line = String::new();
+            r.read_line(&mut line).expect("read pong");
+            assert_eq!(line.trim(), "PONG", "client {cid}");
+        }));
+    }
+    for h in handles {
+        h.join().expect("client join");
+    }
+
+    if let Ok(mut w) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
+        let _ = w.write_all(b"SHUTDOWN\n");
+        let _ = w.flush();
+    }
+    let _ = handle.join();
+}

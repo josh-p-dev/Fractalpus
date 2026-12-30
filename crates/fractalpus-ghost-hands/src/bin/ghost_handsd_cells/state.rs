@@ -340,6 +340,14 @@ impl LockedWorldState {
     }
 }
 
+#[cfg(all(windows, feature = "windows_live"))]
+pub(super) struct SendDxgiSource(
+    pub(super) fractalpus_ghost_hands::platform::WinDxgiDuplicationSource,
+);
+
+#[cfg(all(windows, feature = "windows_live"))]
+unsafe impl Send for SendDxgiSource {}
+
 /// Shared resident state served by `ghost-handsd`.
 ///
 /// All world-state reads and writes are unified onto `locked_ws` so `STATUS`,
@@ -357,6 +365,12 @@ pub struct DaemonState {
     pub(super) managed_desktops: Mutex<HashMap<String, ManagedDesktopEntry>>,
     #[cfg(all(windows, feature = "windows_live"))]
     pub(super) live_captures: Mutex<HashMap<u64, LiveCaptureEntry>>,
+    #[cfg(all(windows, feature = "windows_live"))]
+    pub(super) dxgi_sources: Mutex<HashMap<u64, SendDxgiSource>>,
+    #[cfg(all(windows, feature = "windows_live"))]
+    pub(super) copilot_controllers: Mutex<
+        HashMap<u64, fractalpus_ghost_hands::platform::virtual_desktop_win::ForegroundCopilotController>,
+    >,
     #[cfg(not(all(windows, feature = "windows_live")))]
     _tile_indexes: Mutex<HashMap<u64, DirtyTileIndex>>,
     pub(super) tier_contract: Mutex<fractalpus_ghost_hands::tier_contract::TierContractEngine>,
@@ -372,6 +386,13 @@ impl Drop for DaemonState {
         {
             let mut captures = self.live_captures.lock().unwrap_or_else(|p| p.into_inner());
             captures.clear();
+            let mut dxgi = self.dxgi_sources.lock().unwrap_or_else(|p| p.into_inner());
+            dxgi.clear();
+            let mut copilot = self
+                .copilot_controllers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            copilot.clear();
         }
         let _ = self.cleanup_managed_desktops();
     }
@@ -426,6 +447,10 @@ impl DaemonState {
             managed_desktops: Mutex::new(HashMap::new()),
             #[cfg(all(windows, feature = "windows_live"))]
             live_captures: Mutex::new(HashMap::new()),
+            #[cfg(all(windows, feature = "windows_live"))]
+            dxgi_sources: Mutex::new(HashMap::new()),
+            #[cfg(all(windows, feature = "windows_live"))]
+            copilot_controllers: Mutex::new(HashMap::new()),
             #[cfg(not(all(windows, feature = "windows_live")))]
             _tile_indexes: Mutex::new(HashMap::new()),
             tier_contract: Mutex::new(fractalpus_ghost_hands::tier_contract::TierContractEngine::new()),

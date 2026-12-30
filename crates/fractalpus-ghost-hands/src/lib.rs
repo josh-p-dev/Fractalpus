@@ -1,6 +1,6 @@
-//! Bounded, single-writer desktop scheduling experiment. No OS input backend.
-//! The caller provides a locally observed generation and permission for each
-//! target. This example is a proposal scorer, not a transaction with another app.
+//! Ghost Hands native Rust S0 scheduling, action-channel routing, fail-closed
+//! Tier-A / Tier-B contract enforcement, and OS platform engine.
+//! Callers provide a locally observed generation and permission for each target.
 
 extern crate self as fractalpus_ghost_hands;
 

@@ -1,5 +1,10 @@
 use std::collections::VecDeque;
 
+/// Magic `dwExtraInfo` tag stamped onto Ghost Hands `SendInput` events so
+/// low-level input hooks can deterministically distinguish agent-injected input
+/// from physical human hardware input with zero false triggers.
+pub const GHOST_HANDS_AGENT_EXTRA_INFO: usize = 0x4748_0001;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TakeoverCertainty {
     Confirmed,

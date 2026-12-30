@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_YVIRTUALSCREEN,
 };
 
-use crate::platform::human_interrupt::HumanInterruptSource;
+use crate::platform::human_interrupt::{HumanInterruptSource, GHOST_HANDS_AGENT_EXTRA_INFO};
 use crate::platform::input_boundary::{
     encode_utf16_units, interpolate_drag_points, InputBoundary, InputCommand, ModifierState,
     MouseButton, UniversalInputAction,
@@ -206,7 +206,7 @@ fn mouse_input(dx: i32, dy: i32, mouse_data: u32, dw_flags: MOUSE_EVENT_FLAGS) -
                 mouseData: mouse_data,
                 dwFlags: dw_flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: GHOST_HANDS_AGENT_EXTRA_INFO,
             },
         },
     }
@@ -221,7 +221,7 @@ fn key_input(vk: u16, scan: u16, dw_flags: KEYBD_EVENT_FLAGS) -> INPUT {
                 wScan: scan,
                 dwFlags: dw_flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: GHOST_HANDS_AGENT_EXTRA_INFO,
             },
         },
     }
@@ -454,6 +454,192 @@ impl WinSendInputAdapter {
             ));
         }
         self.dispatch_action_inner(action, actual_incarnation, None, true)
+    }
+
+    /// Build a single contiguous `Vec<INPUT>` for a batch of actions and dispatch
+    /// them through a single Win32 `SendInput` syscall.
+    ///
+    /// Kill-switch and human preemption checks run before any input is dispatched.
+    /// Returns the total number of `INPUT` structs submitted.
+    pub fn execute_batch(
+        &mut self,
+        lease: &WinInputLease,
+        actions: &[WinInputAction],
+    ) -> Result<usize, PlatformError> {
+        self.check_kill_and_preempt(true)?;
+
+        if !self.lease.armed || !lease.armed {
+            return Err(PlatformError::PermissionDenied("input_adapter_disarmed"));
+        }
+        if lease.surface_id != self.lease.surface_id || lease.hwnd != self.lease.hwnd {
+            return Err(PlatformError::UnknownSurface(lease.surface_id.clone()));
+        }
+        if self.lease.expected_incarnation != lease.expected_incarnation {
+            return Err(PlatformError::RecycledHandle {
+                expected: self.lease.expected_incarnation,
+                actual: lease.expected_incarnation,
+            });
+        }
+        let hwnd = HWND(lease.hwnd as _);
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            return Err(PlatformError::UnknownSurface(lease.surface_id.clone()));
+        }
+        if actions.is_empty() {
+            return Ok(0);
+        }
+
+        let mut inputs = Vec::with_capacity(actions.len() * 3);
+        for action in actions {
+            match action {
+                WinInputAction::Move { client_x, client_y } => {
+                    let (nx, ny) = resolve_normalized_point(hwnd, *client_x, *client_y, false)?;
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                }
+                WinInputAction::LeftClick { client_x, client_y } => {
+                    let (nx, ny) = resolve_normalized_point(hwnd, *client_x, *client_y, false)?;
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTDOWN));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTUP));
+                }
+                WinInputAction::RightClick { client_x, client_y } => {
+                    let (nx, ny) = resolve_normalized_point(hwnd, *client_x, *client_y, false)?;
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_RIGHTDOWN));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_RIGHTUP));
+                }
+                WinInputAction::MiddleClick { client_x, client_y } => {
+                    let (nx, ny) = resolve_normalized_point(hwnd, *client_x, *client_y, false)?;
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MIDDLEDOWN));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MIDDLEUP));
+                }
+                WinInputAction::DoubleClick { client_x, client_y } => {
+                    let (nx, ny) = resolve_normalized_point(hwnd, *client_x, *client_y, false)?;
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTDOWN));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTUP));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTDOWN));
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_LEFTUP));
+                }
+                WinInputAction::Drag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    steps,
+                } => {
+                    let start_norm = resolve_normalized_point(hwnd, *from_x, *from_y, false)?;
+                    let _end_norm = resolve_normalized_point(hwnd, *to_x, *to_y, false)?;
+                    let points = interpolate_drag_points(*from_x, *from_y, *to_x, *to_y, *steps);
+                    inputs.push(mouse_input(start_norm.0, start_norm.1, 0, ABS_VIRTUAL_MOVE));
+                    inputs.push(mouse_input(
+                        start_norm.0,
+                        start_norm.1,
+                        0,
+                        ABS_VIRTUAL_LEFTDOWN,
+                    ));
+                    let mut last_norm = start_norm;
+                    for &(px, py) in points.iter().skip(1) {
+                        let next_norm = resolve_normalized_point(hwnd, px, py, false)?;
+                        inputs.push(mouse_input(next_norm.0, next_norm.1, 0, ABS_VIRTUAL_MOVE));
+                        last_norm = next_norm;
+                    }
+                    inputs.push(mouse_input(
+                        last_norm.0,
+                        last_norm.1,
+                        0,
+                        ABS_VIRTUAL_LEFTUP,
+                    ));
+                }
+                WinInputAction::WheelScroll {
+                    client_x,
+                    client_y,
+                    delta_x,
+                    delta_y,
+                } => {
+                    let (nx, ny) = resolve_normalized_point(hwnd, *client_x, *client_y, false)?;
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                    if *delta_y != 0 {
+                        inputs.push(mouse_input(nx, ny, *delta_y as u32, MOUSEEVENTF_WHEEL));
+                    }
+                    if *delta_x != 0 {
+                        inputs.push(mouse_input(nx, ny, *delta_x as u32, MOUSEEVENTF_HWHEEL));
+                    }
+                }
+                WinInputAction::KeyPress { vk } => {
+                    if *vk == 0 {
+                        return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                    }
+                    inputs.push(key_input(*vk, 0, Default::default()));
+                    inputs.push(key_input(*vk, 0, KEYEVENTF_KEYUP));
+                }
+                WinInputAction::KeyDown { vk } => {
+                    if *vk == 0 {
+                        return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                    }
+                    inputs.push(key_input(*vk, 0, Default::default()));
+                }
+                WinInputAction::KeyUp { vk } => {
+                    if *vk == 0 {
+                        return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                    }
+                    inputs.push(key_input(*vk, 0, KEYEVENTF_KEYUP));
+                }
+                WinInputAction::MouseDown {
+                    button,
+                    client_x,
+                    client_y,
+                } => {
+                    let (nx, ny) = resolve_normalized_point(hwnd, *client_x, *client_y, false)?;
+                    let button_flag = match button {
+                        MouseButton::Left => ABS_VIRTUAL_LEFTDOWN,
+                        MouseButton::Right => ABS_VIRTUAL_RIGHTDOWN,
+                        MouseButton::Middle => ABS_VIRTUAL_MIDDLEDOWN,
+                    };
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                    inputs.push(mouse_input(nx, ny, 0, button_flag));
+                }
+                WinInputAction::MouseUp {
+                    button,
+                    client_x,
+                    client_y,
+                } => {
+                    let (nx, ny) = resolve_normalized_point(hwnd, *client_x, *client_y, false)?;
+                    let button_flag = match button {
+                        MouseButton::Left => ABS_VIRTUAL_LEFTUP,
+                        MouseButton::Right => ABS_VIRTUAL_RIGHTUP,
+                        MouseButton::Middle => ABS_VIRTUAL_MIDDLEUP,
+                    };
+                    inputs.push(mouse_input(nx, ny, 0, ABS_VIRTUAL_MOVE));
+                    inputs.push(mouse_input(nx, ny, 0, button_flag));
+                }
+                WinInputAction::KeyChord { modifiers, vk } => {
+                    if *vk == 0 {
+                        return Err(PlatformError::PermissionDenied("invalid_virtual_key"));
+                    }
+                    let dedup_mods = dedup_chord_modifiers(modifiers, *vk);
+                    for &m in &dedup_mods {
+                        inputs.push(key_input(m, 0, Default::default()));
+                    }
+                    inputs.push(key_input(*vk, 0, Default::default()));
+                    inputs.push(key_input(*vk, 0, KEYEVENTF_KEYUP));
+                    for &m in dedup_mods.iter().rev() {
+                        inputs.push(key_input(m, 0, KEYEVENTF_KEYUP));
+                    }
+                }
+                WinInputAction::TypeUnicode { text } => {
+                    for unit in encode_utf16_units(text) {
+                        inputs.push(key_input(0, unit, KEYEVENTF_UNICODE));
+                        inputs.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                    }
+                }
+            }
+        }
+
+        let count = inputs.len();
+        send_inputs(&inputs)?;
+        self.interrupt_source.record_agent_input_tick();
+        Ok(count)
     }
 
     fn dispatch_action_inner(
@@ -798,5 +984,18 @@ mod tests {
         assert_eq!(normalize_virtual_screen_coord(0, 0, 0), 0);
         assert_eq!(normalize_virtual_screen_coord(10, 0, 1), 65535);
         assert_eq!(normalize_virtual_screen_coord(-5, 0, -10), 0);
+    }
+
+    #[test]
+    fn stamps_agent_extra_info_on_mouse_and_key_inputs() {
+        use super::{key_input, mouse_input, ABS_VIRTUAL_MOVE, KEYEVENTF_KEYUP};
+        use crate::platform::human_interrupt::GHOST_HANDS_AGENT_EXTRA_INFO;
+
+        let mi = mouse_input(100, 200, 0, ABS_VIRTUAL_MOVE);
+        let ki = key_input(0x41, 0, KEYEVENTF_KEYUP);
+        unsafe {
+            assert_eq!(mi.Anonymous.mi.dwExtraInfo, GHOST_HANDS_AGENT_EXTRA_INFO);
+            assert_eq!(ki.Anonymous.ki.dwExtraInfo, GHOST_HANDS_AGENT_EXTRA_INFO);
+        }
     }
 }

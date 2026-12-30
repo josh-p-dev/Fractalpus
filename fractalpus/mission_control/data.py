@@ -8,6 +8,7 @@ Never hangs when optional external binaries (e.g., ``gh``) or sibling modules
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -17,7 +18,22 @@ from urllib.parse import urlparse
 
 SCHEMA_VERSION = "cockpit.snapshot.v1"
 _MAX_READ_BYTES = 1024 * 1024  # 1 MiB safety bound per state file
-_DEFAULT_SUBPROCESS_TIMEOUT_S = 3.0
+_DEFAULT_SUBPROCESS_TIMEOUT_S = 12.0
+
+
+def _resolve_gh_timeout_s(timeout_s: float | None = None) -> float:
+    """Resolve ``gh`` subprocess timeout from parameter, env var, or default."""
+    if timeout_s is not None:
+        return float(timeout_s)
+    raw = os.environ.get("FRACTALPUS_MC_GH_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = 0.0
+        if parsed > 0:
+            return parsed
+    return _DEFAULT_SUBPROCESS_TIMEOUT_S
 
 
 def _utc_now_iso() -> str:
@@ -73,11 +89,13 @@ def _read_jsonl_safe(path: Path, *, max_lines: int = 500) -> list[dict[str, Any]
 
 
 def _prefer_local_ops_dir(repo_root: Path) -> Path:
-    """Prefer ``repo_root / '.ops'`` when present, else resolve via config_loader."""
+    """Prefer ``repo_root / '.ops'`` when present; only inherit via config_loader for git repos."""
     local_ops = repo_root / ".ops"
     if local_ops.is_dir():
         return local_ops
-    return _resolve_ops_dir(repo_root)
+    if (repo_root / ".git").exists():
+        return _resolve_ops_dir(repo_root)
+    return local_ops
 
 
 def _validate_loopback_watch_url(raw_url: Any) -> tuple[str, bool]:
@@ -110,11 +128,173 @@ def _normalize_level(raw: Any) -> str:
     return "L3"
 
 
+def _resolve_runtime_paths(repo_root: Path, ops_dir: Path) -> tuple[list[Path], list[Path]]:
+    """Return deduplicated ``(shifts_dirs, bus_directory_paths)`` for a repo.
+
+    Avoids leaking global user config paths into isolated ``tmp_path`` repos that
+    have no local ``.ops/`` config and no explicit runtime env vars set.
+    """
+    raw_shifts_candidates: list[Path] = []
+    raw_bus_dir_files: list[Path] = []
+
+    env_shifts = os.environ.get("FRACTALPUS_SHIFTS_DIR", "").strip()
+    env_runtime = os.environ.get("FRACTALPUS_OPS_RUNTIME_DIR", "").strip()
+    if env_shifts:
+        raw_shifts_candidates.append(Path(env_shifts))
+    if env_runtime:
+        rt = Path(env_runtime)
+        raw_shifts_candidates.append(rt / "shifts")
+        raw_bus_dir_files.append(rt / "bus_directory.json")
+
+    local_cfg_exists = (
+        (repo_root / ".ops" / "fractalpus.json").is_file()
+        or (repo_root / ".ops" / "fractalpus.local.json").is_file()
+        or (repo_root / ".ops" / "ORG_CONFIG.json").is_file()
+        or (ops_dir / "fractalpus.json").is_file()
+        or (ops_dir / "fractalpus.local.json").is_file()
+        or (ops_dir / "ORG_CONFIG.json").is_file()
+    )
+    if local_cfg_exists:
+        try:
+            from fractalpus.config_loader import resolve_paths
+
+            paths_cfg = resolve_paths(repo_root)
+            cfg_shifts = str(paths_cfg.get("shifts_dir") or "").strip()
+            cfg_runtime = str(paths_cfg.get("ops_runtime_dir") or "").strip()
+            if cfg_shifts:
+                raw_shifts_candidates.append(Path(cfg_shifts))
+            if cfg_runtime:
+                rt = Path(cfg_runtime)
+                raw_shifts_candidates.append(rt / "shifts")
+                raw_bus_dir_files.append(rt / "bus_directory.json")
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+            pass
+
+    raw_shifts_candidates.append(ops_dir / "shifts")
+    raw_shifts_candidates.append(repo_root / ".ops" / "shifts")
+    raw_bus_dir_files.append(ops_dir / "bus_directory.json")
+    raw_bus_dir_files.append(repo_root / ".ops" / "bus_directory.json")
+
+    shifts_dirs: list[Path] = []
+    seen_shifts: set[str] = set()
+    for cand in raw_shifts_candidates:
+        try:
+            key = str(cand.resolve()).lower()
+        except OSError:
+            key = str(cand).lower()
+        if key in seen_shifts:
+            continue
+        seen_shifts.add(key)
+        if cand.is_dir():
+            shifts_dirs.append(cand)
+            raw_bus_dir_files.append(cand.parent / "bus_directory.json")
+
+    bus_dir_files: list[Path] = []
+    seen_bus: set[str] = set()
+    for cand in raw_bus_dir_files:
+        try:
+            key = str(cand.resolve()).lower()
+        except OSError:
+            key = str(cand).lower()
+        if key in seen_bus:
+            continue
+        seen_bus.add(key)
+        if cand.is_file():
+            bus_dir_files.append(cand)
+
+    return shifts_dirs, bus_dir_files
+
+
+def _parse_astra_status_and_verdict(data: dict[str, Any], *, is_done_file: bool = False) -> tuple[str, str]:
+    """Derive honest ``(status, verdict)`` from real Astra/sniper receipt schemas.
+
+    Supports:
+    - ``astra_runs/*.meta.json`` (``PortableAstraReceipt``: ``exit_code``, ``error``, ``skipped``)
+    - ``sniper_*_DONE.json`` (``issue_status``, ``ci_status``, ``verification``, ``already_committed_and_pushed``)
+    - Generic records with explicit ``status``/``state`` and ``verdict``/``result``
+    """
+    status = str(data.get("status") or data.get("state") or "").strip()
+    exit_code_raw = data.get("exit_code")
+    exit_code = exit_code_raw if isinstance(exit_code_raw, int) and not isinstance(exit_code_raw, bool) else None
+    has_error = bool(data.get("error"))
+    skipped = bool(data.get("skipped"))
+
+    if not status:
+        if skipped:
+            status = "skipped"
+        elif has_error:
+            status = "failed"
+        elif exit_code == 0:
+            status = "completed"
+        elif exit_code is not None:
+            status = "failed"
+        elif is_done_file or bool(data.get("already_committed_and_pushed")):
+            status = "completed"
+        elif data.get("issue_status"):
+            status = str(data["issue_status"]).strip().removeprefix("status:")
+        else:
+            status = "unknown"
+
+    verdict = str(data.get("verdict") or data.get("result") or "").strip()
+    if not verdict:
+        ci_status = str(data.get("ci_status") or "").strip().lower()
+        if ci_status in {"pass", "passed", "success", "green"}:
+            verdict = "PASS"
+        elif ci_status in {"fail", "failed", "failure", "error", "red"}:
+            verdict = "FAIL"
+        elif ci_status in {"pending", "running", "in_progress", "queued"}:
+            verdict = "PENDING"
+        elif isinstance(data.get("verification"), dict) and data["verification"]:
+            checks = [v for v in data["verification"].values() if isinstance(v, dict)]
+            if checks:
+                if any(
+                    (isinstance(c.get("exit_code"), int) and not isinstance(c.get("exit_code"), bool) and c["exit_code"] != 0)
+                    or c.get("ok") is False
+                    for c in checks
+                ):
+                    verdict = "FAIL"
+                elif all(
+                    (isinstance(c.get("exit_code"), int) and not isinstance(c.get("exit_code"), bool) and c["exit_code"] == 0)
+                    or c.get("ok") is True
+                    for c in checks
+                ):
+                    verdict = "PASS"
+        if not verdict:
+            if skipped:
+                verdict = "SKIPPED"
+            elif has_error or (exit_code is not None and exit_code != 0):
+                verdict = "FAIL"
+            elif exit_code == 0:
+                verdict = "PASS"
+
+    return status, verdict
+
+
+def _extract_bus_entries(data: Any) -> list[dict[str, Any]]:
+    entries: list[Any] = []
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        for key in ("agents", "conversations", "entries", "lanes", "nodes", "members"):
+            val = data.get(key)
+            if isinstance(val, list):
+                entries.extend(val)
+            elif isinstance(val, dict):
+                for k, v in val.items():
+                    if isinstance(v, dict):
+                        merged = {"id": k, **v}
+                        entries.append(merged)
+        if not entries and any(k in data for k in ("conversation_id", "cid", "level", "role")):
+            entries.append(data)
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
 def collect_swarm_status(repo_root: Path | str | None = None) -> dict[str, Any]:
-    """Collect live ``L0 -> L1 -> L2 -> L3`` fleet hierarchy from ``.ops/``."""
+    """Collect live ``L0 -> L1 -> L2 -> L3`` fleet hierarchy from ``.ops/`` and shifts."""
     root = _resolve_repo_root(repo_root)
-    ops_dir = _resolve_ops_dir(root)
+    ops_dir = _prefer_local_ops_dir(root)
     bus_dir = ops_dir / "bus"
+    shifts_dirs, bus_dir_files = _resolve_runtime_paths(root, ops_dir)
 
     hierarchy: dict[str, list[dict[str, Any]]] = {
         "L0": [],
@@ -124,6 +304,7 @@ def collect_swarm_status(repo_root: Path | str | None = None) -> dict[str, Any]:
     }
     sources: list[str] = []
     seen_ids: set[str] = set()
+    archived_ids: set[str] = set()
 
     def _add_node(item: dict[str, Any], source_label: str) -> None:
         cid = str(
@@ -133,7 +314,7 @@ def collect_swarm_status(repo_root: Path | str | None = None) -> dict[str, Any]:
             or item.get("slot")
             or ""
         ).strip()
-        if cid and cid in seen_ids:
+        if cid and (cid in seen_ids or cid in archived_ids):
             return
         if cid:
             seen_ids.add(cid)
@@ -145,7 +326,12 @@ def collect_swarm_status(repo_root: Path | str | None = None) -> dict[str, Any]:
                 "role": str(item.get("role") or item.get("slot") or "agent"),
                 "title": str(item.get("title") or item.get("name") or item.get("slot") or ""),
                 "status": str(item.get("status") or item.get("state") or "unknown"),
-                "parent_id": str(item.get("parent_id") or item.get("parent_cid") or ""),
+                "parent_id": str(
+                    item.get("parent_id")
+                    or item.get("parent_cid")
+                    or item.get("parent_conversation_id")
+                    or ""
+                ),
                 "branch": str(item.get("branch") or ""),
                 "source": source_label,
             }
@@ -157,24 +343,48 @@ def collect_swarm_status(repo_root: Path | str | None = None) -> dict[str, Any]:
         if data is None:
             continue
         sources.append(f".ops/bus/{rel_name}")
-        entries: list[Any] = []
-        if isinstance(data, list):
-            entries = data
-        elif isinstance(data, dict):
-            for key in ("agents", "conversations", "entries", "lanes", "nodes", "members"):
-                val = data.get(key)
-                if isinstance(val, list):
-                    entries.extend(val)
-                elif isinstance(val, dict):
-                    for k, v in val.items():
-                        if isinstance(v, dict):
-                            merged = {"id": k, **v}
-                            entries.append(merged)
-            if not entries and any(k in data for k in ("conversation_id", "level", "role")):
-                entries.append(data)
-        for entry in entries:
-            if isinstance(entry, dict):
-                _add_node(entry, f".ops/bus/{rel_name}")
+        for entry in _extract_bus_entries(data):
+            _add_node(entry, f".ops/bus/{rel_name}")
+
+    # Ingest shift cards BEFORE bus_directory.json so richer active card metadata
+    # wins and archived/retired cards suppress stale bus_directory entries.
+    for sdir in shifts_dirs:
+        try:
+            card_files = sorted(
+                (
+                    p
+                    for p in sdir.glob("*.json")
+                    if p.is_file() and not p.name.endswith(".staleness.json")
+                ),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for card_file in card_files:
+            data = _read_json_safe(card_file)
+            if not isinstance(data, dict):
+                continue
+            status_val = str(data.get("status") or data.get("state") or "").strip().lower()
+            if status_val in {"archived", "retired"}:
+                arch_cid = str(
+                    data.get("conversation_id") or data.get("cid") or data.get("id") or ""
+                ).strip()
+                if arch_cid:
+                    archived_ids.add(arch_cid)
+                continue
+            label = f".ops/shifts/{card_file.name}" if sdir == ops_dir / "shifts" else str(card_file)
+            sources.append(label)
+            _add_node(data, label)
+
+    for bdir_file in bus_dir_files:
+        data = _read_json_safe(bdir_file)
+        if data is None:
+            continue
+        label = ".ops/bus_directory.json" if bdir_file.parent == ops_dir else str(bdir_file)
+        sources.append(label)
+        for entry in _extract_bus_entries(data):
+            _add_node(entry, label)
 
     lanes_dir = ops_dir / "lanes"
     if lanes_dir.is_dir():
@@ -186,7 +396,7 @@ def collect_swarm_status(repo_root: Path | str | None = None) -> dict[str, Any]:
                 _add_node({"slot": lane_file.stem, **data}, f".ops/lanes/{lane_file.name}")
 
     total_agents = sum(len(nodes) for nodes in hierarchy.values())
-    observed = bool(sources) or bus_dir.is_dir() or lanes_dir.is_dir()
+    observed = bool(sources) or bus_dir.is_dir() or lanes_dir.is_dir() or bool(shifts_dirs)
     counts = {level: len(nodes) for level, nodes in hierarchy.items()}
     return {
         "observed": observed,
@@ -232,10 +442,11 @@ def collect_cost_status(repo_root: Path | str | None = None) -> dict[str, Any]:
 def collect_prs_and_ci(
     repo_root: Path | str | None = None,
     *,
-    timeout_s: float = _DEFAULT_SUBPROCESS_TIMEOUT_S,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
-    """Collect open PRs and CI check rollup via ``gh`` with strict timeout."""
+    """Collect open PRs and CI check rollup via ``gh`` with configurable timeout."""
     root = _resolve_repo_root(repo_root)
+    eff_timeout_s = _resolve_gh_timeout_s(timeout_s)
     gh_bin = shutil.which("gh")
     if not gh_bin:
         return {
@@ -259,13 +470,13 @@ def collect_prs_and_ci(
             cwd=str(root),
             capture_output=True,
             text=True,
-            timeout=timeout_s,
+            timeout=eff_timeout_s,
             check=False,
         )
     except subprocess.TimeoutExpired:
         return {
             "observed": False,
-            "reason": f"gh pr list timed out after {timeout_s:.1f}s",
+            "reason": f"gh pr list timed out after {eff_timeout_s:.1f}s",
             "prs": [],
             "count": 0,
         }
@@ -557,22 +768,30 @@ def collect_substrates_status(repo_root: Path | str | None = None) -> dict[str, 
     seen_snipers: set[str] = set()
     astra_observed = False
 
-    def _add_sniper(data: dict[str, Any], source_label: str, fallback_id: str) -> None:
+    def _add_sniper(
+        data: dict[str, Any],
+        source_label: str,
+        fallback_id: str,
+        *,
+        is_done_file: bool = False,
+    ) -> None:
         sid = str(
             data.get("sniper_id")
             or data.get("id")
             or data.get("slot")
             or data.get("run_id")
+            or data.get("session_id")
             or fallback_id
         ).strip()
         if not sid or sid in seen_snipers:
             return
         seen_snipers.add(sid)
+        status, verdict = _parse_astra_status_and_verdict(data, is_done_file=is_done_file)
         snipers.append(
             {
                 "id": sid,
-                "status": str(data.get("status") or data.get("state") or "unknown"),
-                "verdict": str(data.get("verdict") or data.get("result") or ""),
+                "status": status,
+                "verdict": verdict,
                 "model": str(data.get("model") or data.get("model_id") or ""),
                 "source": source_label,
             }
@@ -593,12 +812,13 @@ def collect_substrates_status(repo_root: Path | str | None = None) -> dict[str, 
             continue
         for fpath in files:
             payload = _read_json_safe(fpath)
+            stem_id = fpath.stem.removesuffix(".meta")
             if isinstance(payload, dict):
-                _add_sniper(payload, f".ops/{rel_dir}/{fpath.name}", fpath.stem)
+                _add_sniper(payload, f".ops/{rel_dir}/{fpath.name}", stem_id)
             elif isinstance(payload, list):
                 for idx, item in enumerate(payload):
                     if isinstance(item, dict):
-                        _add_sniper(item, f".ops/{rel_dir}/{fpath.name}", f"{fpath.stem}-{idx}")
+                        _add_sniper(item, f".ops/{rel_dir}/{fpath.name}", f"{stem_id}-{idx}")
 
     try:
         done_files = sorted(
@@ -612,7 +832,12 @@ def collect_substrates_status(repo_root: Path | str | None = None) -> dict[str, 
         astra_observed = True
         payload = _read_json_safe(fpath)
         if isinstance(payload, dict):
-            _add_sniper(payload, f".ops/{fpath.name}", fpath.stem.removesuffix("_DONE"))
+            _add_sniper(
+                payload,
+                f".ops/{fpath.name}",
+                fpath.stem.removesuffix("_DONE"),
+                is_done_file=True,
+            )
 
     active_states = {"active", "running", "in_progress", "pending", "dispatched", "queued"}
     active_count = sum(1 for s in snipers if str(s.get("status") or "").lower() in active_states)

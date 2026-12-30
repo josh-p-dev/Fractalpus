@@ -1399,6 +1399,12 @@ def run_jev_triage_reflex(
         jev_called = True
         report_receipts_path = str(effective_receipts)
         _jev_adapter, _jev_receipts = _load_jev_modules()
+        from .jev_receipt_lock import (
+            ensure_locked_receipt_writer as _ensure_locked_receipt_writer,
+        )
+
+        _ensure_locked_receipt_writer(_jev_receipts)
+        _ensure_locked_receipt_writer(getattr(_jev_adapter, "_receipts_mod", None))
 
         questions = [
             {

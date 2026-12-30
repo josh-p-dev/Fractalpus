@@ -4,15 +4,19 @@ Scans ``~/.claude/projects/<encoded-repo-slug>/*.jsonl`` (or custom roots
 passed for testing), strictly verifies ``cwd``/workspace ownership against
 ``repo_root``, and extracts ONLY direct human user turns (excluding tool
 results and assistant turns).
+
+Uses an incremental ``(mtime_ns, size)`` index cache and parallel cache-miss
+parsing via ``ThreadPoolExecutor`` for fast rescans on large developer machines.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import json
 import os
-from pathlib import Path
 import re
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from fractalpus.intent_archaeology.harvesters import (
@@ -24,6 +28,14 @@ from fractalpus.intent_archaeology.harvesters import (
     make_prompt_id,
     normalize_timestamp_utc,
     path_belongs_to_repo,
+)
+from fractalpus.intent_archaeology.harvesters._index_cache import (
+    CachedFileEntry,
+    HarvesterProgressReporter,
+    canonical_file_key,
+    load_index_cache,
+    resolve_cache_path,
+    save_index_cache,
 )
 
 _LOCAL_CMD_NOISE_RE = re.compile(
@@ -130,35 +142,19 @@ def _dir_slug_matches_repo(jsonl_path: Path, repo_root: Path) -> bool:
     return parent_slug == canon
 
 
-def harvest_claude_code(
-    repo_root: str | Path,
+def _parse_claude_jsonl_file(
+    jsonl_path: Path,
+    resolved_root: Path,
     *,
-    roots: Sequence[Path] | None = None,
-) -> HarvesterScanResult:
-    """Harvest repo-scoped human prompts from Claude Code project session JSONLs."""
-    resolved_root = Path(repo_root).resolve()
-    scan_roots = [Path(r).expanduser() for r in (roots if roots is not None else default_claude_roots())]
-
-    prompts: list[HarvestedPromptV1] = []
-    files_scanned = 0
-    matching_sessions = 0
-    skipped_other_repo_sessions = 0
-
-    for root_dir in scan_roots:
-        if not root_dir.is_dir():
-            continue
-        for jsonl_path in sorted(root_dir.rglob("*.jsonl")):
-            if not jsonl_path.is_file():
-                continue
-            files_scanned += 1
-            try:
-                mtime = jsonl_path.stat().st_mtime
-                lines = jsonl_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-            except OSError:
-                continue
-
-            records: list[dict[str, Any]] = []
-            for line in lines:
+    mtime_ns: int,
+    size: int,
+    mtime: float,
+) -> CachedFileEntry | None:
+    """Stream-parse one Claude Code JSONL transcript file."""
+    records: list[dict[str, Any]] = []
+    try:
+        with jsonl_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
                 stripped = line.strip()
                 if not stripped:
                     continue
@@ -168,55 +164,199 @@ def harvest_claude_code(
                     continue
                 if isinstance(obj, dict):
                     records.append(obj)
+    except OSError:
+        return None
 
-            cwds = _session_cwds(records)
-            # Require authoritative absolute cwd/projectPath metadata (reject ambiguous slug-only sessions
-            # and sessions belonging to foreign workspaces).
-            if not cwds or not any(path_belongs_to_repo(c, resolved_root) for c in cwds):
-                skipped_other_repo_sessions += 1
+    cwds = _session_cwds(records)
+    # Require authoritative absolute cwd/projectPath metadata (reject ambiguous slug-only sessions
+    # and sessions belonging to foreign workspaces).
+    if not cwds or not any(path_belongs_to_repo(c, resolved_root) for c in cwds):
+        return CachedFileEntry(
+            mtime_ns=mtime_ns,
+            size=size,
+            matched=False,
+            matching_sessions=0,
+            skipped_sessions=1,
+            prompts=(),
+        )
+
+    session_id = str(
+        next(
+            (r.get("sessionId") or r.get("session_id") for r in records if r.get("sessionId") or r.get("session_id")),
+            "",
+        )
+        or jsonl_path.stem
+    )
+
+    session_has_foreign_cwd = any(not path_belongs_to_repo(c, resolved_root) for c in cwds)
+    found: list[HarvestedPromptV1] = []
+    for rec in records:
+        rec_cwds = _session_cwds([rec])
+        if rec_cwds:
+            if any(not path_belongs_to_repo(c, resolved_root) for c in rec_cwds):
                 continue
-
-            matching_sessions += 1
-            session_id = str(
-                next((r.get("sessionId") or r.get("session_id") for r in records if r.get("sessionId") or r.get("session_id")), "")
-                or jsonl_path.stem
+        elif session_has_foreign_cwd:
+            # In a mixed-workspace session, skip turns lacking explicit target cwd.
+            continue
+        text = _extract_claude_user_text(rec)
+        if not text or is_automated_or_boilerplate_prompt(text):
+            continue
+        ts = normalize_timestamp_utc(
+            rec.get("timestamp") or rec.get("timestamp_utc") or rec.get("createdAt"),
+            fallback_mtime=mtime,
+        )
+        pid = make_prompt_id("claude_code", session_id, ts, text)
+        found.append(
+            HarvestedPromptV1(
+                prompt_id=pid,
+                source_harness="claude_code",
+                session_id=session_id,
+                timestamp_utc=ts,
+                text=text,
+                char_len=len(text),
+                redactions_applied=0,
+                repo_root=resolved_root.as_posix(),
+                source_file=jsonl_path.as_posix(),
             )
+        )
 
-            session_has_foreign_cwd = any(not path_belongs_to_repo(c, resolved_root) for c in cwds)
-            for rec in records:
-                rec_cwds = _session_cwds([rec])
-                if rec_cwds:
-                    if any(not path_belongs_to_repo(c, resolved_root) for c in rec_cwds):
-                        continue
-                elif session_has_foreign_cwd:
-                    # In a mixed-workspace session, skip turns lacking explicit target cwd.
-                    continue
-                text = _extract_claude_user_text(rec)
-                if not text or is_automated_or_boilerplate_prompt(text):
-                    continue
-                ts = normalize_timestamp_utc(
-                    rec.get("timestamp") or rec.get("timestamp_utc") or rec.get("createdAt"),
-                    fallback_mtime=mtime,
+    return CachedFileEntry(
+        mtime_ns=mtime_ns,
+        size=size,
+        matched=True,
+        matching_sessions=1,
+        skipped_sessions=0,
+        prompts=tuple(found),
+    )
+
+
+def harvest_claude_code(
+    repo_root: str | Path,
+    *,
+    roots: Sequence[Path] | None = None,
+    use_cache: bool = True,
+    cache_path: Path | None = None,
+) -> HarvesterScanResult:
+    """Harvest repo-scoped human prompts from Claude Code project session JSONLs."""
+    resolved_root = Path(repo_root).resolve()
+    scan_roots = [Path(r).expanduser() for r in (roots if roots is not None else default_claude_roots())]
+
+    effective_cache_path = resolve_cache_path(
+        resolved_root,
+        "claude_code",
+        use_cache=use_cache,
+        cache_path=cache_path,
+        custom_roots=roots,
+    )
+    cache_entries = load_index_cache(
+        effective_cache_path,
+        harness="claude_code",
+        resolved_repo_root=resolved_root,
+    )
+
+    # Collect all candidate JSONL files in deterministic sorted order first.
+    candidates: list[tuple[Path, str, int, int, float]] = []
+    for root_dir in scan_roots:
+        if not root_dir.is_dir():
+            continue
+        for jsonl_path in sorted(root_dir.rglob("*.jsonl")):
+            if not jsonl_path.is_file():
+                continue
+            try:
+                st = jsonl_path.stat()
+            except OSError:
+                continue
+            candidates.append((jsonl_path, canonical_file_key(jsonl_path), st.st_mtime_ns, st.st_size, st.st_mtime))
+
+    # Partition into cache hits vs cache misses.
+    results_by_index: list[CachedFileEntry | None] = [None] * len(candidates)
+    misses: list[tuple[int, Path, str, int, int, float]] = []
+    live_keys: set[str] = set()
+    progress = HarvesterProgressReporter("claude_code", len(candidates))
+
+    for idx, (jsonl_path, fkey, mtime_ns, size, mtime) in enumerate(candidates):
+        live_keys.add(fkey)
+        cached = cache_entries.get(fkey)
+        if cached is not None and cached.mtime_ns == mtime_ns and cached.size == size:
+            results_by_index[idx] = cached
+            progress.record(is_hit=True, matched=cached.matched)
+        else:
+            misses.append((idx, jsonl_path, fkey, mtime_ns, size, mtime))
+
+    # Parse cache misses concurrently (default OS thread count; zero invented caps).
+    cache_dirty = False
+    if len(misses) == 1:
+        idx, jsonl_path, fkey, mtime_ns, size, mtime = misses[0]
+        entry = _parse_claude_jsonl_file(
+            jsonl_path,
+            resolved_root,
+            mtime_ns=mtime_ns,
+            size=size,
+            mtime=mtime,
+        )
+        results_by_index[idx] = entry
+        if entry is not None:
+            cache_entries[fkey] = entry
+            cache_dirty = True
+            progress.record(is_hit=False, matched=entry.matched)
+        else:
+            progress.record(is_hit=False, matched=False)
+    elif len(misses) > 1:
+        with ThreadPoolExecutor() as executor:
+            futures = [
+                (
+                    idx,
+                    fkey,
+                    executor.submit(
+                        _parse_claude_jsonl_file,
+                        jsonl_path,
+                        resolved_root,
+                        mtime_ns=mtime_ns,
+                        size=size,
+                        mtime=mtime,
+                    ),
                 )
-                pid = make_prompt_id("claude_code", session_id, ts, text)
-                prompts.append(
-                    HarvestedPromptV1(
-                        prompt_id=pid,
-                        source_harness="claude_code",
-                        session_id=session_id,
-                        timestamp_utc=ts,
-                        text=text,
-                        char_len=len(text),
-                        redactions_applied=0,
-                        repo_root=resolved_root.as_posix(),
-                        source_file=jsonl_path.as_posix(),
-                    )
-                )
+                for idx, jsonl_path, fkey, mtime_ns, size, mtime in misses
+            ]
+            for idx, fkey, fut in futures:
+                entry = fut.result()
+                results_by_index[idx] = entry
+                if entry is not None:
+                    cache_entries[fkey] = entry
+                    cache_dirty = True
+                    progress.record(is_hit=False, matched=entry.matched)
+                else:
+                    progress.record(is_hit=False, matched=False)
+
+    progress.finish()
+
+    # Save updated cache if any miss occurred or stale entries need pruning.
+    has_stale = any(k not in live_keys and not Path(k).is_file() for k in cache_entries)
+    if effective_cache_path is not None and (cache_dirty or has_stale):
+        save_index_cache(
+            effective_cache_path,
+            cache_entries,
+            harness="claude_code",
+            resolved_repo_root=resolved_root,
+            live_keys=live_keys,
+        )
+
+    # Assemble deterministic output in sorted file order.
+    prompts: list[HarvestedPromptV1] = []
+    matching_sessions = 0
+    skipped_other_repo_sessions = 0
+    for entry in results_by_index:
+        if entry is None:
+            continue
+        matching_sessions += entry.matching_sessions
+        skipped_other_repo_sessions += entry.skipped_sessions
+        if entry.prompts:
+            prompts.extend(entry.prompts)
 
     return HarvesterScanResult(
         harness="claude_code",
         prompts=tuple(prompts),
-        files_scanned=files_scanned,
+        files_scanned=len(candidates),
         matching_sessions=matching_sessions,
         skipped_other_repo_sessions=skipped_other_repo_sessions,
         roots_scanned=tuple(r.as_posix() for r in scan_roots),

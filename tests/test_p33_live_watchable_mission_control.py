@@ -74,7 +74,7 @@ def test_watch_server_accepts_loopback_hosts(host: str, tmp_path: Path) -> None:
     assert server.host == host
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10", "example.com"])
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "198.51.100.10", "example.com"])
 def test_watch_server_rejects_non_loopback_hosts(host: str, tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         WatchServer(host=host, port=0, repo_root=tmp_path)
@@ -111,7 +111,7 @@ def test_validate_no_external_upload_allows_loopback_and_blocks_external() -> No
 
     for forbidden in (
         "https://evil.example.com/upload",
-        "http://10.0.0.5:9000/relay",
+        "http://203.0.113.5:9000/relay",
         "http://0.0.0.0:8080/push",
     ):
         with pytest.raises(LocalPrivacyAirlockError):

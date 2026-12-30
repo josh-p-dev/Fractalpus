@@ -9,10 +9,14 @@ import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import threading
 import time
+
+_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 PLUGIN_STATE_DIR_NAME = ".fractalpus-plugin-state"
 RUNTIME_STATE_DIRS: frozenset[str] = frozenset({".ops"})
@@ -271,12 +275,237 @@ def is_shadow_plugin_entry(entry: Path) -> tuple[bool, str]:
     return False, ""
 
 
-def evict_shadow_plugin_dirs(plugins_dir: Path) -> list[dict[str, str]]:
+def _normalize_dir_prefix(path: Path) -> str:
+    """Return a comparable directory prefix string with a trailing separator."""
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    norm = resolved.replace("\\", "/").rstrip("/")
+    if os.name == "nt":
+        norm = norm.lower()
+    return norm + "/"
+
+
+def _path_is_inside_dir(raw_path: str, dir_prefix: str) -> bool:
+    """Return True if ``raw_path`` refers to ``dir_prefix`` itself or a path inside it."""
+    if not raw_path:
+        return False
+    norm = raw_path.replace("\\", "/")
+    if os.name == "nt":
+        norm = norm.lower()
+    base = dir_prefix[:-1]
+    return norm == base or norm.startswith(dir_prefix) or (dir_prefix in norm) or (base + "/" in norm)
+
+
+def _is_python_or_mcp_process(name: str, cmdline: str) -> bool:
+    lower_name = name.lower()
+    lower_cmd = cmdline.lower()
+    return (
+        "python" in lower_name
+        or "fractalpus" in lower_name
+        or "mcp" in lower_cmd
+        or "python" in lower_cmd
+        or "fractalpus" in lower_cmd
+    )
+
+
+def _default_list_processes_for_shadow() -> list[dict[str, object]]:
+    """Enumerate running processes with PID, name, and command line (best-effort)."""
+    procs: list[dict[str, object]] = []
+    if os.name == "nt":
+        ps_cmd = [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            (
+                "Get-CimInstance Win32_Process | "
+                "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"
+            ),
+        ]
+        try:
+            proc = subprocess.run(
+                ps_cmd,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                shell=False,
+                creationflags=_NO_WINDOW_FLAGS,
+                check=False,
+            )
+            raw = (proc.stdout or "").strip()
+            if proc.returncode == 0 and raw:
+                parsed = json.loads(raw)
+                items = parsed if isinstance(parsed, list) else [parsed]
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    pid = item.get("ProcessId")
+                    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                        procs.append(
+                            {
+                                "pid": pid,
+                                "name": str(item.get("Name") or ""),
+                                "cmdline": str(item.get("CommandLine") or ""),
+                            }
+                        )
+        except (OSError, json.JSONDecodeError, ValueError, subprocess.TimeoutExpired):
+            return []
+        return procs
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,comm=,args="],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            shell=False,
+            creationflags=_NO_WINDOW_FLAGS,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines():
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                procs.append({"pid": pid, "name": parts[1], "cmdline": parts[2]})
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return procs
+
+
+def _default_kill_exact_pid(pid: int) -> bool:
+    """Terminate an exact numeric PID (never wildcards or process names)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if pid in (os.getpid(), os.getppid()):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except OSError:
+        if os.name == "nt":
+            try:
+                proc = subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/F"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    shell=False,
+                    creationflags=_NO_WINDOW_FLAGS,
+                    check=False,
+                )
+                return proc.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        return False
+
+
+def _find_shadow_mcp_pids(
+    shadow_dir: Path,
+    *,
+    process_lister: Callable[[], list[dict[str, object]]] | None = None,
+) -> list[int]:
+    """Return exact numeric PIDs of stale Python/MCP processes bound to ``shadow_dir``."""
+    dir_prefix = _normalize_dir_prefix(shadow_dir)
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    lister = process_lister if process_lister is not None else _default_list_processes_for_shadow
+    matched: set[int] = set()
+    for entry in lister() or []:
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("pid")
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            continue
+        if pid in (self_pid, parent_pid):
+            continue
+        name = str(entry.get("name") or "")
+        cmdline = str(entry.get("cmdline") or "")
+        cwd = str(entry.get("cwd") or "")
+        if not _is_python_or_mcp_process(name, cmdline):
+            continue
+        if _path_is_inside_dir(cmdline, dir_prefix) or _path_is_inside_dir(cwd, dir_prefix):
+            matched.add(pid)
+    return sorted(matched)
+
+
+def _recycle_shadow_mcp_processes(
+    shadow_dir: Path,
+    *,
+    process_lister: Callable[[], list[dict[str, object]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+) -> list[int]:
+    """Terminate exact numeric PIDs of stale Python/MCP processes inside ``shadow_dir``."""
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    killer = process_killer if process_killer is not None else _default_kill_exact_pid
+    recycled: list[int] = []
+    for pid in _find_shadow_mcp_pids(shadow_dir, process_lister=process_lister):
+        if pid in (self_pid, parent_pid):
+            continue
+        try:
+            if killer(pid):
+                recycled.append(pid)
+        except OSError:
+            continue
+    return recycled
+
+
+def _move_shadow_entry_out(
+    entry: Path,
+    dest: Path,
+    *,
+    process_lister: Callable[[], list[dict[str, object]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+) -> list[int]:
+    """Move a shadow entry out of ``plugins_dir``, recycling shadow MCP PIDs on lock error."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    def _try_move() -> None:
+        try:
+            os.replace(entry, dest)
+        except OSError:
+            try:
+                entry.rename(dest)
+            except OSError:
+                shutil.move(str(entry), str(dest))
+
+    try:
+        _try_move()
+        return []
+    except OSError:
+        if not entry.is_dir() or is_link(entry):
+            raise
+        recycled = _recycle_shadow_mcp_processes(
+            entry,
+            process_lister=process_lister,
+            process_killer=process_killer,
+        )
+        if recycled and os.name == "nt" and process_killer is None:
+            time.sleep(0.15)
+        _try_move()
+        return recycled
+
+
+def evict_shadow_plugin_dirs(
+    plugins_dir: Path,
+    *,
+    process_lister: Callable[[], list[dict[str, object]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+) -> list[dict[str, str]]:
     """Move any shadow/staging/duplicate-fractalpus entries out of ``plugins_dir`` into quarantine.
 
     Leaves ``plugins_dir / 'fractalpus'``, its resolved link target (if any), and unrelated
     plugins untouched. Migrates a legacy ``.fractalpus.prev_known_good`` into the canonical
-    backup slot if no backup exists there yet.
+    backup slot if no backup exists there yet. If moving a shadow directory fails due to a
+    file lock (e.g. Windows ``WinError 32``), recycles only exact numeric PIDs of stale
+    Python/MCP processes bound to that shadow directory and retries.
     """
     if not plugins_dir.is_dir():
         return []
@@ -309,22 +538,21 @@ def evict_shadow_plugin_dirs(plugins_dir: Path) -> list[dict[str, str]]:
         if entry.name.lower() == ".fractalpus.prev_known_good" and entry.is_dir() and not is_link(entry):
             canon_backup = backup_path(live)
             if not canon_backup.exists() and not is_link(canon_backup):
-                canon_backup.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.replace(entry, canon_backup)
-                except OSError:
-                    try:
-                        entry.rename(canon_backup)
-                    except OSError:
-                        shutil.move(str(entry), str(canon_backup))
-                evicted.append(
-                    {
-                        "name": entry.name,
-                        "source": str(entry),
-                        "destination": str(canon_backup),
-                        "reason": "migrated legacy prev_known_good out of plugins_dir",
-                    }
+                recycled = _move_shadow_entry_out(
+                    entry,
+                    canon_backup,
+                    process_lister=process_lister,
+                    process_killer=process_killer,
                 )
+                record = {
+                    "name": entry.name,
+                    "source": str(entry),
+                    "destination": str(canon_backup),
+                    "reason": "migrated legacy prev_known_good out of plugins_dir",
+                }
+                if recycled:
+                    record["recycled_pids"] = ",".join(str(p) for p in recycled)
+                evicted.append(record)
                 continue
         quarantine_dir.mkdir(parents=True, exist_ok=True)
         dest = quarantine_dir / entry.name
@@ -335,21 +563,21 @@ def evict_shadow_plugin_dirs(plugins_dir: Path) -> list[dict[str, str]]:
             while dest.exists() or is_link(dest):
                 dest = quarantine_dir / f"{entry.name}.{stamp}.{counter}"
                 counter += 1
-        try:
-            os.replace(entry, dest)
-        except OSError:
-            try:
-                entry.rename(dest)
-            except OSError:
-                shutil.move(str(entry), str(dest))
-        evicted.append(
-            {
-                "name": entry.name,
-                "source": str(entry),
-                "destination": str(dest),
-                "reason": reason,
-            }
+        recycled = _move_shadow_entry_out(
+            entry,
+            dest,
+            process_lister=process_lister,
+            process_killer=process_killer,
         )
+        record = {
+            "name": entry.name,
+            "source": str(entry),
+            "destination": str(dest),
+            "reason": reason,
+        }
+        if recycled:
+            record["recycled_pids"] = ",".join(str(p) for p in recycled)
+        evicted.append(record)
     return evicted
 
 

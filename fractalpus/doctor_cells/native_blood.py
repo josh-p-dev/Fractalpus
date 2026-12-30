@@ -144,11 +144,11 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
     clean_env = dict(os.environ)
     clean_env["PYTHONPATH"] = ""
 
-    def _probe_secondary(idx: int, interp_path: str) -> None:
+    def _probe_isolated(interp_path: str) -> dict[str, Any]:
         outcome: dict[str, Any] = {}
         try:
             probe = subprocess.run(
-                [interp_path, "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
+                [interp_path, "-I", "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
                 cwd=tempfile.gettempdir(),
                 env=clean_env,
                 capture_output=True,
@@ -165,24 +165,19 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
                 outcome["error"] = (probe.stderr or probe.stdout or "import_failed").strip()[:160]
         except (OSError, subprocess.TimeoutExpired) as exc:
             outcome["error"] = f"{type(exc).__name__}"
-        secondary_results[idx] = outcome
+        return outcome
+
+    def _probe_secondary(idx: int, interp_path: str) -> None:
+        secondary_results[idx] = _probe_isolated(interp_path)
 
     for canon, abs_path in deduped:
         entry: dict[str, Any] = {"interpreter": abs_path, "version": None, "ok": False}
         idx = len(entries)
         entries.append(entry)
         if canon == self_canon:
-            try:
-                import fractalpus as _fp
-
-                ver = str(getattr(_fp, "__version__", "") or "").strip()
-                if ver:
-                    entry["version"] = ver
-                    entry["ok"] = True
-                else:
-                    entry["error"] = "import_failed"
-            except Exception as exc:  # noqa: BLE001
-                entry["error"] = f"{type(exc).__name__}"
+            # Always probe the primary interpreter isolated (-I -B) from tempdir
+            # so running doctor from a repo CWD never masks stale site-packages.
+            entry.update(_probe_isolated(abs_path))
         else:
             cached_sec = py_cache.get(canon) if use_disk_cache else None
             exe_sig: list[int] | None = None

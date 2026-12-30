@@ -500,6 +500,42 @@ def generate_multiseat_telemetry(
     }
 
 
+def generate_multi_repo_hub_telemetry(
+    repo_root: Path | str,
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+    prefer_native: bool = True,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a live multi-repo hub telemetry receipt via ``aggregate_hub_state_s0``."""
+    from fractalpus.autopilot.multi_repo_hub import aggregate_hub_state_s0
+
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+    agg = aggregate_hub_state_s0(
+        state_path=state_path,
+        hub_dir=hub_dir,
+        repo_root=root,
+        prefer_native=prefer_native,
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "ok": bool(agg.get("ok", True)),
+        "hud_status": str(agg.get("hud_status") or "healthy"),
+        "enrolled_repos_count": int(agg.get("enrolled_repos_count") or 0),
+        "active_repos_count": int(agg.get("active_repos_count") or 0),
+        "degraded_repos_count": int(agg.get("degraded_repos_count") or 0),
+        "total_tick_count": int(agg.get("total_tick_count") or 0),
+        "total_error_count": int(agg.get("total_error_count") or 0),
+        "used_native": bool(agg.get("used_native", False)),
+        "backend": str(agg.get("backend") or "python_fallback"),
+        "zero_gil": bool(agg.get("zero_gil", False)),
+        "elapsed_ms": float(agg.get("elapsed_ms", 0.0)),
+    }
+
+
 def verify_zero_unavailable_cells(hud_payload: Mapping[str, Any]) -> dict[str, Any]:
     """Verify that 0 cells in ``organism-hud --json`` report ``status == 'unavailable'``."""
     unavailable: list[str] = []
@@ -564,6 +600,10 @@ def refresh_live_hud_receipts(
         nvidia_smi_runner=nvidia_smi_runner,
         now_utc=now,
     )
+    hub_telemetry_receipt = generate_multi_repo_hub_telemetry(
+        root,
+        now_utc=now,
+    )
 
     organ_path = atomic_write_json(ops_dir / "organ_activation_audit.json", organ_receipt)
     orphan_path = atomic_write_json(ops_dir / "orphan_sweep_audit.json", orphan_receipt)
@@ -571,6 +611,10 @@ def refresh_live_hud_receipts(
     multiseat_path = atomic_write_json(
         ops_dir / "win_multiseat_research_receipt.json",
         multiseat_receipt,
+    )
+    hub_telemetry_path = atomic_write_json(
+        ops_dir / "multi_repo_hub_telemetry.json",
+        hub_telemetry_receipt,
     )
 
     if ensure_ledgers:
@@ -591,8 +635,10 @@ def refresh_live_hud_receipts(
             "orphan_sweep_audit": str(orphan_path),
             "depot_parity": str(depot_path),
             "multiseat": str(multiseat_path),
+            "multi_repo_hub_telemetry": str(hub_telemetry_path),
             "live_hud_snapshot": str(snapshot_path),
         },
+        "multi_repo_hub_telemetry": hub_telemetry_receipt,
         "snapshot": snapshot_dict,
     }
 

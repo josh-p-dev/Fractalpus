@@ -14,6 +14,8 @@ import threading
 import time
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, threading.RLock] = {}
 _THREAD_LOCK_DEPTH = threading.local()
@@ -293,6 +295,7 @@ def _default_worktree_cleanup(worktree_path: str) -> dict[str, Any]:
         capture_output=True,
         text=True,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     return {
         "worktree_path": str(worktree_path),
@@ -308,6 +311,7 @@ def _default_issue_close(issue_number: int, cid: str) -> dict[str, Any]:
         capture_output=True,
         text=True,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     return {
         "issue_number": int(issue_number),

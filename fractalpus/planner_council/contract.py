@@ -5,17 +5,17 @@ Designed to be loaded directly under ``python -I -S -B`` by hooks and bus gates
 for deterministic fail-closed verification in <5ms with zero live LLM calls.
 """
 
-from contextlib import contextmanager
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "PlanContractV1"
@@ -248,10 +248,8 @@ def _glob_can_overlap_prefix(norm_glob: str, protected_prefix: str) -> bool:
     if not lit:
         # Leading wildcard (e.g. '**' or '*/bus/**') can match protected prefixes.
         return True
-    if pref.startswith(lit):
-        # Umbrella glob like 'fractalpus/**' whose literal prefix covers 'fractalpus/bus/'.
-        return True
-    return False
+    # Umbrella glob like 'fractalpus/**' whose literal prefix covers 'fractalpus/bus/'.
+    return pref.startswith(lit)
 
 
 def _glob_covered_by(planned_glob: str, owned_globs: Sequence[str]) -> bool:
@@ -544,9 +542,11 @@ class PlanContractV1:
     approval_receipt: dict[str, Any]
     expiry: str
     schema_version: str = SCHEMA_VERSION
+    prior_art_citations: tuple[str, ...] = ()
+    graveyard_citations: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "work_id": self.work_id,
             "repo": self.repo,
@@ -561,6 +561,11 @@ class PlanContractV1:
             "approval_receipt": dict(self.approval_receipt),
             "expiry": self.expiry,
         }
+        if self.prior_art_citations:
+            payload["prior_art_citations"] = list(self.prior_art_citations)
+        if self.graveyard_citations:
+            payload["graveyard_citations"] = list(self.graveyard_citations)
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=True) + "\n"
@@ -575,6 +580,18 @@ class PlanContractV1:
         errors = validate_plan_contract_dict(data)
         if errors:
             raise ValueError(f"Invalid PlanContractV1: {', '.join(errors)}")
+        raw_prior_art = data.get("prior_art_citations")
+        prior_art = (
+            tuple(str(x).strip() for x in raw_prior_art if str(x).strip())
+            if isinstance(raw_prior_art, (list, tuple))
+            else ()
+        )
+        raw_graveyard = data.get("graveyard_citations")
+        graveyard = (
+            tuple(str(x).strip() for x in raw_graveyard if str(x).strip())
+            if isinstance(raw_graveyard, (list, tuple))
+            else ()
+        )
         return cls(
             schema_version=str(data["schema_version"]),
             work_id=str(data["work_id"]).strip(),
@@ -593,13 +610,15 @@ class PlanContractV1:
             },
             approval_receipt=dict(data["approval_receipt"]),
             expiry=str(data["expiry"]).strip(),
+            prior_art_citations=prior_art,
+            graveyard_citations=graveyard,
         )
 
     @classmethod
     def load(cls, path: str | Path) -> "PlanContractV1":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):
-            raise ValueError("PlanContractV1 JSON root must be an object")
+            raise ValueError("PlanContractV1 JSON root must be an object")  # noqa: TRY004
         return cls.from_dict(raw)
 
 
@@ -620,6 +639,8 @@ def seal_plan_contract(
     expiry: str,
     cross_family_sha256: str | None = None,
     sealed_utc: str | None = None,
+    prior_art_citations: Sequence[str] = (),
+    graveyard_citations: Sequence[str] = (),
 ) -> PlanContractV1:
     """Build, cryptographically seal, and fail-closed validate a PlanContractV1."""
     norm_work_id = str(work_id).strip()
@@ -662,6 +683,12 @@ def seal_plan_contract(
         },
         "expiry": str(expiry).strip(),
     }
+    cleaned_prior_art = [str(x).strip() for x in prior_art_citations if str(x).strip()]
+    if cleaned_prior_art:
+        draft["prior_art_citations"] = cleaned_prior_art
+    cleaned_graveyard = [str(x).strip() for x in graveyard_citations if str(x).strip()]
+    if cleaned_graveyard:
+        draft["graveyard_citations"] = cleaned_graveyard
     draft["approval_receipt"]["contract_sha256"] = compute_contract_sha256(draft)
     return PlanContractV1.from_dict(draft)
 
@@ -956,29 +983,501 @@ def record_and_check_scope_touch(
         )
 
 
+_PLACEHOLDER_CITATIONS: frozenset[str] = frozenset(
+    {
+        "tbd",
+        "todo",
+        "fixme",
+        "tba",
+        "placeholder",
+        "n/a",
+        "none",
+        "null",
+        "xxx",
+        "...",
+    }
+)
+_ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>]+>$")
+
+
+def _has_wildcard(pattern: str) -> bool:
+    return any(ch in pattern for ch in "*?[")
+
+
+def _literal_suffix(segment: str) -> str:
+    out: list[str] = []
+    for ch in reversed(segment):
+        if ch in "*?[]":
+            break
+        out.append(ch)
+    return "".join(reversed(out))
+
+
+def _segments_can_overlap(seg_a: str, seg_b: str) -> bool:
+    if seg_a == seg_b:
+        return True
+    wild_a = _has_wildcard(seg_a)
+    wild_b = _has_wildcard(seg_b)
+    if not wild_a and not wild_b:
+        return False
+    if not wild_a and wild_b:
+        return bool(_glob_to_regex(seg_b).match(seg_a))
+    if wild_a and not wild_b:
+        return bool(_glob_to_regex(seg_a).match(seg_b))
+    pref_a = _literal_prefix(seg_a)
+    pref_b = _literal_prefix(seg_b)
+    if pref_a and pref_b and not (pref_a.startswith(pref_b) or pref_b.startswith(pref_a)):
+        return False
+    suf_a = _literal_suffix(seg_a)
+    suf_b = _literal_suffix(seg_b)
+    return not (suf_a and suf_b and not (suf_a.endswith(suf_b) or suf_b.endswith(suf_a)))
+
+
+@dataclass(frozen=True)
+class OwnershipConflict:
+    """Pairwise file-ownership overlap conflict between two lanes."""
+
+    lane_a: str
+    lane_b: str
+    pattern_a: str
+    pattern_b: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lane_a": self.lane_a,
+            "lane_b": self.lane_b,
+            "pattern_a": self.pattern_a,
+            "pattern_b": self.pattern_b,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class DisjointOwnershipProof:
+    """Deterministic proof that lane glob sets are pairwise disjoint."""
+
+    ok: bool
+    conflicts: tuple[OwnershipConflict, ...]
+    lane_count: int
+    normalized_lanes: dict[str, tuple[str, ...]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "conflicts": [c.to_dict() for c in self.conflicts],
+            "lane_count": self.lane_count,
+            "normalized_lanes": {k: list(v) for k, v in self.normalized_lanes.items()},
+        }
+
+
+def globs_can_overlap(glob_a: str, glob_b: str) -> tuple[bool, str]:
+    """Conservative overlap check between two repo-relative glob patterns."""
+    norm_a = normalize_repo_path(glob_a)
+    norm_b = normalize_repo_path(glob_b)
+    if norm_a == norm_b:
+        return (True, "exact_match")
+
+    wild_a = _has_wildcard(norm_a)
+    wild_b = _has_wildcard(norm_b)
+    if not wild_a and not wild_b:
+        return (False, "disjoint")
+    if not wild_a and wild_b:
+        return (True, "glob_matches_literal") if matches_any_glob(norm_a, [norm_b]) else (False, "disjoint")
+    if wild_a and not wild_b:
+        return (True, "glob_matches_literal") if matches_any_glob(norm_b, [norm_a]) else (False, "disjoint")
+
+    if norm_a == "**" or norm_b == "**":
+        return (True, "wildcard_overlap")
+    if norm_a.endswith("/**") and norm_b.startswith(norm_a[:-2]):
+        return (True, "prefix_subsumption")
+    if norm_b.endswith("/**") and norm_a.startswith(norm_b[:-2]):
+        return (True, "prefix_subsumption")
+
+    parts_a = norm_a.split("/")
+    parts_b = norm_b.split("/")
+    has_dd_a = any("**" in part for part in parts_a)
+    has_dd_b = any("**" in part for part in parts_b)
+
+    if not has_dd_a and not has_dd_b:
+        if len(parts_a) != len(parts_b):
+            return (False, "disjoint")
+        for seg_a, seg_b in zip(parts_a, parts_b):
+            if not _segments_can_overlap(seg_a, seg_b):
+                return (False, "disjoint")
+        return (True, "wildcard_overlap")
+
+    first_dd_a = next((i for i, p in enumerate(parts_a) if "**" in p), len(parts_a))
+    first_dd_b = next((i for i, p in enumerate(parts_b) if "**" in p), len(parts_b))
+    for seg_a, seg_b in zip(parts_a[:first_dd_a], parts_b[:first_dd_b]):
+        if not _segments_can_overlap(seg_a, seg_b):
+            return (False, "disjoint")
+
+    last_dd_a = len(parts_a) - 1 - next(
+        (i for i, p in enumerate(reversed(parts_a)) if "**" in p),
+        len(parts_a),
+    )
+    last_dd_b = len(parts_b) - 1 - next(
+        (i for i, p in enumerate(reversed(parts_b)) if "**" in p),
+        len(parts_b),
+    )
+    tail_a = parts_a[last_dd_a + 1 :] if has_dd_a else parts_a
+    tail_b = parts_b[last_dd_b + 1 :] if has_dd_b else parts_b
+    for seg_a, seg_b in zip(reversed(tail_a), reversed(tail_b)):
+        if not _segments_can_overlap(seg_a, seg_b):
+            return (False, "disjoint")
+
+    return (True, "wildcard_overlap")
+
+
+def prove_disjoint_ownership(lane_globs: Mapping[str, Sequence[str]]) -> DisjointOwnershipProof:
+    """Prove that all lanes own pairwise disjoint glob sets."""
+    sorted_lanes = sorted(str(lane).strip() for lane in lane_globs)
+    normalized_lanes: dict[str, tuple[str, ...]] = {}
+    for raw_lane in sorted(lane_globs, key=lambda item: str(item).strip()):
+        lane_key = str(raw_lane).strip()
+        globs = lane_globs[raw_lane]
+        normalized_lanes[lane_key] = tuple(sorted({normalize_repo_path(g) for g in globs}))
+
+    conflicts: list[OwnershipConflict] = []
+    lane_names = list(normalized_lanes.keys())
+    for idx_a in range(len(lane_names)):
+        lane_a = lane_names[idx_a]
+        pats_a = normalized_lanes[lane_a]
+        for idx_b in range(idx_a + 1, len(lane_names)):
+            lane_b = lane_names[idx_b]
+            pats_b = normalized_lanes[lane_b]
+            for pat_a in pats_a:
+                for pat_b in pats_b:
+                    overlaps, reason = globs_can_overlap(pat_a, pat_b)
+                    if overlaps:
+                        conflicts.append(
+                            OwnershipConflict(
+                                lane_a=lane_a,
+                                lane_b=lane_b,
+                                pattern_a=pat_a,
+                                pattern_b=pat_b,
+                                reason=reason,
+                            )
+                        )
+
+    _ = sorted_lanes
+    return DisjointOwnershipProof(
+        ok=len(conflicts) == 0,
+        conflicts=tuple(conflicts),
+        lane_count=len(normalized_lanes),
+        normalized_lanes=normalized_lanes,
+    )
+
+
+def _is_placeholder_citation(value: Any) -> bool:
+    if not isinstance(value, str):
+        return True
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    low = cleaned.lower()
+    if low in _PLACEHOLDER_CITATIONS:
+        return True
+    return bool(_ANGLE_PLACEHOLDER_RE.match(cleaned))
+
+
+def validate_recall_citations(
+    prior_art_citations: Sequence[str] | None,
+    graveyard_citations: Sequence[str] | None,
+    *,
+    require_citations: bool = True,
+) -> tuple[str, ...]:
+    """Validate prior-art and graveyard recall citations, rejecting placeholders."""
+    errors: list[str] = []
+
+    def _check(field_name: str, items: Sequence[str] | None) -> None:
+        if items is None or len(items) == 0:
+            if require_citations:
+                errors.append(f"missing_{field_name}")
+            return
+        for idx, item in enumerate(items):
+            if _is_placeholder_citation(item):
+                errors.append(f"placeholder_{field_name}[{idx}]")
+
+    _check("prior_art_citations", prior_art_citations)
+    _check("graveyard_citations", graveyard_citations)
+    return tuple(errors)
+
+
+@dataclass(frozen=True)
+class DualCheckArbitrationVerdict:
+    """Deterministic verdict from Dual-Check Skeptic arbitration."""
+
+    verdict: str
+    ok: bool
+    a1_status: str
+    a2_verdict: str
+    cross_family_verdict: str | None
+    ownership_proof: DisjointOwnershipProof | None
+    prior_art_citations: tuple[str, ...]
+    graveyard_citations: tuple[str, ...]
+    reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "ok": self.ok,
+            "a1_status": self.a1_status,
+            "a2_verdict": self.a2_verdict,
+            "cross_family_verdict": self.cross_family_verdict,
+            "ownership_proof": (
+                self.ownership_proof.to_dict() if self.ownership_proof is not None else None
+            ),
+            "prior_art_citations": list(self.prior_art_citations),
+            "graveyard_citations": list(self.graveyard_citations),
+            "reasons": list(self.reasons),
+        }
+
+
+def arbitrate_dual_check(
+    *,
+    a1_proposal: Mapping[str, Any] | None,
+    a2_critique: Mapping[str, Any] | None,
+    cross_family_report: Mapping[str, Any] | None = None,
+    requires_cross_family: bool = False,
+    lane_globs: Mapping[str, Sequence[str]] | None = None,
+    prior_art_citations: Sequence[str] | None = None,
+    graveyard_citations: Sequence[str] | None = None,
+    require_citations: bool = False,
+) -> DualCheckArbitrationVerdict:
+    """Fail-closed Dual-Check Skeptic arbitration over A1, A2, cross-family, ownership, and citations."""
+    reasons: list[str] = []
+
+    if not isinstance(a1_proposal, Mapping):
+        a1_status = "MISSING"
+        reasons.append("missing_a1_proposal")
+    else:
+        raw_status = str(a1_proposal.get("status", "PROPOSED") or "PROPOSED").strip().upper()
+        a1_status = raw_status
+        if a1_status in {"REJECTED", "FAILED", "ERROR", "BLOCKED"}:
+            reasons.append(f"a1_not_ready:{a1_status}")
+
+    if not isinstance(a2_critique, Mapping):
+        a2_verdict = "MISSING"
+        reasons.append("missing_a2_critique")
+    else:
+        a2_verdict = str(a2_critique.get("verdict", "") or "").strip().upper() or "MISSING"
+        if a2_verdict not in {"SEALED", "APPROVE", "APPROVED", "PASS", "PASSED"}:
+            reasons.append(f"a2_verdict_not_sealed:{a2_verdict}")
+        blocking = a2_critique.get("blocking_issues")
+        if isinstance(blocking, (list, tuple)) and any(str(x).strip() for x in blocking):
+            reasons.append("a2_blocking_issues")
+
+    cf_verdict: str | None = None
+    if cross_family_report is not None:
+        if not isinstance(cross_family_report, Mapping):
+            cf_verdict = "INVALID"
+            reasons.append("invalid_cross_family_report")
+        else:
+            cf_verdict = (
+                str(cross_family_report.get("verdict", "") or "").strip().upper() or "MISSING"
+            )
+            if cf_verdict not in {"SEALED", "APPROVE", "APPROVED", "PASS", "PASSED", "OK"}:
+                reasons.append(f"cross_family_not_approved:{cf_verdict}")
+    elif requires_cross_family:
+        cf_verdict = "MISSING"
+        reasons.append("missing_cross_family_report")
+
+    ownership_proof: DisjointOwnershipProof | None = None
+    if lane_globs is not None:
+        ownership_proof = prove_disjoint_ownership(lane_globs)
+        if not ownership_proof.ok:
+            reasons.append("ownership_conflict")
+
+    eff_prior_art = prior_art_citations
+    if eff_prior_art is None and isinstance(a1_proposal, Mapping):
+        raw_pa = a1_proposal.get("prior_art_citations")
+        if isinstance(raw_pa, (list, tuple)):
+            eff_prior_art = [str(x) for x in raw_pa]
+
+    eff_graveyard = graveyard_citations
+    if eff_graveyard is None and isinstance(a1_proposal, Mapping):
+        raw_gy = a1_proposal.get("graveyard_citations")
+        if isinstance(raw_gy, (list, tuple)):
+            eff_graveyard = [str(x) for x in raw_gy]
+
+    citation_errors = validate_recall_citations(
+        eff_prior_art,
+        eff_graveyard,
+        require_citations=require_citations,
+    )
+    reasons.extend(citation_errors)
+
+    norm_prior_art = tuple(
+        str(x).strip() for x in (eff_prior_art or ()) if isinstance(x, str) and x.strip()
+    )
+    norm_graveyard = tuple(
+        str(x).strip() for x in (eff_graveyard or ()) if isinstance(x, str) and x.strip()
+    )
+
+    ok = len(reasons) == 0
+    verdict = "SEALED" if ok else "REJECTED"
+    return DualCheckArbitrationVerdict(
+        verdict=verdict,
+        ok=ok,
+        a1_status=a1_status,
+        a2_verdict=a2_verdict,
+        cross_family_verdict=cf_verdict,
+        ownership_proof=ownership_proof,
+        prior_art_citations=norm_prior_art,
+        graveyard_citations=norm_graveyard,
+        reasons=tuple(reasons),
+    )
+
+
+def render_frozen_plan_md(
+    contract: PlanContractV1,
+    *,
+    ownership_proof: DisjointOwnershipProof | None = None,
+    arbitration: DualCheckArbitrationVerdict | None = None,
+    prior_art_citations: Sequence[str] | None = None,
+    graveyard_citations: Sequence[str] | None = None,
+) -> str:
+    """Render a deterministic frozen plan.md from a sealed PlanContractV1."""
+    contract_sha = str(contract.approval_receipt.get("contract_sha256", "")).strip()
+    eff_prior_art = (
+        tuple(str(x).strip() for x in prior_art_citations if str(x).strip())
+        if prior_art_citations is not None
+        else contract.prior_art_citations
+    )
+    eff_graveyard = (
+        tuple(str(x).strip() for x in graveyard_citations if str(x).strip())
+        if graveyard_citations is not None
+        else contract.graveyard_citations
+    )
+
+    lines: list[str] = [
+        f"# Frozen Plan: {contract.work_id}",
+        "",
+        f"- **work_id**: `{contract.work_id}`",
+        f"- **repo**: `{contract.repo}`",
+        f"- **base_sha**: `{contract.base_sha}`",
+        f"- **scope_digest**: `{contract.scope_digest}`",
+        f"- **contract_sha256**: `{contract_sha}`",
+        f"- **expiry**: `{contract.expiry}`",
+        "",
+        "## Intent",
+        "",
+        contract.intent,
+        "",
+        "## Disjoint File-Ownership Proof",
+        "",
+    ]
+    if ownership_proof is not None:
+        lines.append(
+            f"- **status**: `{'OK' if ownership_proof.ok else 'CONFLICT'}` "
+            f"(lanes={ownership_proof.lane_count}, conflicts={len(ownership_proof.conflicts)})"
+        )
+        for lane_name, globs in ownership_proof.normalized_lanes.items():
+            lines.append(f"- **{lane_name}**: {', '.join(f'`{g}`' for g in globs)}")
+        for conflict in ownership_proof.conflicts:
+            lines.append(
+                f"- **conflict**: `{conflict.lane_a}` (`{conflict.pattern_a}`) vs "
+                f"`{conflict.lane_b}` (`{conflict.pattern_b}`) [{conflict.reason}]"
+            )
+    else:
+        lines.append("- **status**: `SINGLE_CONTRACT_SCOPE`")
+        for g in contract.owned_globs:
+            lines.append(f"- `{g}`")
+
+    lines.extend(["", "## Prior-Art & Graveyard Recall Citations", ""])
+    lines.append("### Prior Art")
+    if eff_prior_art:
+        for item in eff_prior_art:
+            lines.append(f"- {item}")
+    else:
+        lines.append("- *(none recorded)*")
+    lines.append("")
+    lines.append("### Graveyard Recall")
+    if eff_graveyard:
+        for item in eff_graveyard:
+            lines.append(f"- {item}")
+    else:
+        lines.append("- *(none recorded)*")
+
+    lines.extend(["", "## Alternatives Rejected", ""])
+    for item in contract.alternatives_rejected:
+        lines.append(f"- {item}")
+
+    lines.extend(["", "## Invariants", ""])
+    for item in contract.invariants:
+        lines.append(f"- {item}")
+
+    lines.extend(["", "## Verification Commands", ""])
+    for cmd in contract.verification:
+        lines.append(f"- `{cmd}`")
+
+    cwp = contract.consumer_wiring_proof
+    lines.extend(["", "## Consumer Wiring Proof", ""])
+    lines.append(
+        "- **producer_paths**: "
+        + ", ".join(f"`{p}`" for p in cwp.get("producer_paths", ()))
+    )
+    lines.append(
+        "- **runtime_callers**: "
+        + ", ".join(f"`{c}`" for c in cwp.get("runtime_callers", ()))
+    )
+    lines.append(f"- **autonomic_trigger**: `{cwp.get('autonomic_trigger', '')}`")
+
+    lines.extend(["", "## Dual-Check Skeptic Arbitration Verdict", ""])
+    if arbitration is not None:
+        lines.append(f"- **verdict**: `{arbitration.verdict}` (ok=`{arbitration.ok}`)")
+        lines.append(f"- **a1_status**: `{arbitration.a1_status}`")
+        lines.append(f"- **a2_verdict**: `{arbitration.a2_verdict}`")
+        if arbitration.cross_family_verdict is not None:
+            lines.append(f"- **cross_family_verdict**: `{arbitration.cross_family_verdict}`")
+        if arbitration.reasons:
+            lines.append("- **reasons**: " + ", ".join(f"`{r}`" for r in arbitration.reasons))
+    else:
+        a2_v = str(contract.approval_receipt.get("a2_skeptic_verdict", "")).strip()
+        verifier = str(contract.approval_receipt.get("independent_verifier", "")).strip()
+        lines.append(f"- **verdict**: `{a2_v}`")
+        lines.append(f"- **independent_verifier**: `{verifier}`")
+
+    return "\n".join(lines) + "\n"
+
+
+compile_frozen_plan_markdown = render_frozen_plan_md
+
+
 __all__ = [
     "ARCHITECTURAL_PATHS",
     "ARCHITECTURAL_PREFIXES",
     "CORE_REDTEAM_PREFIXES",
-    "ContractVerificationResult",
     "DEFAULT_CONTRACTS_REL_DIR",
     "FAST_PATH_MAX_CUMULATIVE_FILES",
-    "PlanContractV1",
     "REQUIRED_CONTRACT_FIELDS",
     "SCHEMA_VERSION",
+    "ContractVerificationResult",
+    "DisjointOwnershipProof",
+    "DualCheckArbitrationVerdict",
+    "OwnershipConflict",
+    "PlanContractV1",
     "ScopeTouchResult",
+    "arbitrate_dual_check",
+    "compile_frozen_plan_markdown",
     "compute_contract_sha256",
     "compute_scope_digest",
     "default_contract_path",
     "default_scope_state_path",
+    "globs_can_overlap",
     "is_new_package_or_organ",
     "matches_any_glob",
     "normalize_repo_path",
     "parse_utc_iso8601",
+    "prove_disjoint_ownership",
     "record_and_check_scope_touch",
+    "render_frozen_plan_md",
     "requires_cross_family_redteam",
     "requires_plan_contract",
     "seal_plan_contract",
     "validate_plan_contract_dict",
+    "validate_recall_citations",
     "verify_plan_contract",
 ]

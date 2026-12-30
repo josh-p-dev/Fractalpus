@@ -30,6 +30,12 @@ SUBPROCESS_FUNCS = frozenset({"run", "Popen", "check_output", "check_call", "cal
 FLAG_NAMES = frozenset({"CREATE_NO_WINDOW", "WIN32_CREATE_NO_WINDOW"})
 CREATE_NO_WINDOW_VALUE = 0x08000000
 ALLOW_RE = re.compile(r"#\s*windows-no-window:\s*allow\s*\(\s*[^)\s][^)]*\)")
+STRICT_RUNTIME_ROOTS: tuple[str, ...] = (
+    "fractalpus/bus",
+    "fractalpus/autopilot",
+    "fractalpus/upgrade_cells",
+    "fractalpus/release_train",
+)
 
 
 def _expr_references_no_window(node: ast.AST | None, flag_vars: set[str]) -> bool:
@@ -219,6 +225,10 @@ def _files_from_paths(raw_paths: list[str]) -> list[Path]:
     files: list[Path] = []
     for raw in raw_paths:
         target = Path(raw)
+        if not target.exists() and not target.is_absolute():
+            candidate = REPO_ROOT / raw
+            if candidate.exists():
+                target = candidate
         if target.is_file() and target.suffix == ".py":
             files.append(target)
         elif target.is_dir():
@@ -242,6 +252,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AST gate for Windows no-window subprocess calls.")
     parser.add_argument("--diff-base", help="Git ref to diff against (e.g. origin/main).")
     parser.add_argument("--paths", nargs="*", help="Python files or directories to scan.")
+    parser.add_argument(
+        "--strict-roots",
+        action="store_true",
+        help="Scan all STRICT_RUNTIME_ROOTS packages.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -250,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
         target_files.extend(_files_from_diff_base(args.diff_base))
     if args.paths:
         target_files.extend(_files_from_paths(args.paths))
+    if args.strict_roots or (not args.diff_base and not args.paths):
+        target_files.extend(_files_from_paths(list(STRICT_RUNTIME_ROOTS)))
 
     target_files = _dedupe_paths(target_files)
     violations: list[dict[str, Any]] = []

@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=CI and CLI pre-merge anti-mock-tautology quality gate expiry=2027-06-30
 """Anti-Cement & Anti-Mock-Tautology (TDD_THEATER) Behavioral PR Gate.
 
 Pure Python 3.10+ stdlib AST scanner detecting:
@@ -19,6 +20,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
 
@@ -59,6 +62,71 @@ _CAP_NAME_RE = re.compile(
 _CLAMP_FUNC_RE = re.compile(r"^clamp_[a-z0-9_]*(?:concurrency|workers)$")
 
 
+_REMEDIATION_HINTS: dict[str, str] = {
+    "TDD_THEATER_SELF_CALL_ASSERT": (
+        "Invoke the real unmocked entrypoint or module function and assert on its "
+        "observable output or state transition instead of calling a mock alias directly."
+    ),
+    "TDD_THEATER_MOCK_RETURN_ASSERT": (
+        "Exercise real production logic with authentic inputs and assert behavioral "
+        "invariants instead of asserting a mock's own configured return_value."
+    ),
+    "TDD_THEATER_MISSING_LIVE_ENTRYPOINT": (
+        "Add at least one call to a real unmocked production entrypoint (CLI, function, "
+        "or class method) and assert its real behavioral output."
+    ),
+    "CEMENT_PIN_EXACT_COUNT": (
+        "Replace exact count equality (== N) on dynamic inventories with behavioral "
+        "membership or lower-bound checks (e.g., 'expected in items' or 'len(items) >= 1')."
+    ),
+    "CEMENT_PIN_ALL_EXACT": (
+        "Replace exact '==' on __all__ with subset/membership checks "
+        "(e.g., {'symbol'}.issubset(set(mod.__all__)))."
+    ),
+    "CEMENT_PIN_KEYS_EXACT": (
+        "Replace exact '==' on .keys() with subset/membership checks "
+        "(e.g., {'required_key'}.issubset(result.keys()))."
+    ),
+    "CEMENT_PIN_PYTHON_VERSION": (
+        "Avoid pinning a specific Python version string in tests; assert behavioral "
+        "compatibility or runtime feature support instead."
+    ),
+    "CEMENT_PIN_CI_WORKFLOW": (
+        "Avoid pinning CI workflow filenames in tests; verify the underlying script "
+        "or CLI contract directly."
+    ),
+    "CEMENT_PIN_SEMVER": (
+        "Avoid pinning an exact semver string; validate semver format or monotonicity "
+        "instead of equality against a hardcoded version."
+    ),
+    "INVENTED_CAP_CONSTANT": (
+        "Remove the hardcoded concurrency/worker/tab cap constant and govern "
+        "parallelism dynamically via system resources or backpressure."
+    ),
+    "INVENTED_CAP_CLAMP_FUNC": (
+        "Remove the artificial clamping helper and allow unbounded disjoint parallelism "
+        "bounded only by coupling and real resource limits."
+    ),
+    "INVENTED_CAP_CLAMP": (
+        "Remove min(..., CAP) clamping and let runtime backpressure govern concurrency."
+    ),
+    "PARSE_ERROR": (
+        "Fix the Python syntax error so the AST quality gate can parse the file."
+    ),
+}
+
+
+def remediation_hint_for_rule(rule_id: str, symbol: str = "") -> str:
+    """Return an actionable remediation hint for a given gate rule_id."""
+    hint = _REMEDIATION_HINTS.get(
+        rule_id,
+        "Replace brittle mocks or static pins with real behavioral assertions.",
+    )
+    if symbol and symbol not in hint:
+        return f"{hint} (Target: {symbol})"
+    return hint
+
+
 @dataclass(frozen=True)
 class Finding:
     rule_id: str
@@ -70,6 +138,15 @@ class Finding:
     symbol: str
     message: str
     snippet: str
+    remediation_hint: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.remediation_hint:
+            object.__setattr__(
+                self,
+                "remediation_hint",
+                remediation_hint_for_rule(self.rule_id, self.symbol),
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +159,7 @@ class Finding:
             "symbol": self.symbol,
             "message": self.message,
             "snippet": self.snippet,
+            "remediation_hint": self.remediation_hint,
         }
 
 
@@ -169,6 +247,7 @@ def _git_changed_files(repo_root: Path, base_ref: str) -> list[str]:
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
@@ -522,6 +601,58 @@ def _analyze_tdd_theater(
                             f"Test '{node.name}' asserts variable '{expr_side.id}' (from mocked '{pt}') equals its own mocked literal ({pv!r}).",
                         )
 
+        # Detect stub-only tests that configure mocks/patches but never call a live entrypoint
+        if (patched_targets or mock_aliases) and not any(
+            f.line >= getattr(node, "lineno", 0)
+            and f.line <= getattr(node, "end_lineno", getattr(node, "lineno", 0))
+            for f in findings
+        ):
+            has_live_call = False
+            _mock_helpers = {
+                "patch",
+                "unittest.mock.patch",
+                "mock.patch",
+                "patch.object",
+                "unittest.mock.patch.object",
+                "mock.patch.object",
+                "Mock",
+                "MagicMock",
+                "unittest.mock.Mock",
+                "unittest.mock.MagicMock",
+                "mock.Mock",
+                "mock.MagicMock",
+                "monkeypatch.setattr",
+                "mp.setattr",
+                "len",
+                "set",
+                "list",
+                "dict",
+                "tuple",
+                "str",
+                "int",
+                "bool",
+                "isinstance",
+            }
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                cname = _dotted_name(sub.func)
+                if not cname or cname in _mock_helpers:
+                    continue
+                if cname in mock_aliases or cname.split(".")[0] in mock_aliases:
+                    continue
+                if any(_target_matches_call(pt, cname) for pt in patched_targets):
+                    continue
+                has_live_call = True
+                break
+            if not has_live_call:
+                add(
+                    "TDD_THEATER_MISSING_LIVE_ENTRYPOINT",
+                    node,
+                    node.name,
+                    f"Test '{node.name}' configures mocks/patches without invoking any real unmocked entrypoint.",
+                )
+
     return findings
 
 
@@ -572,6 +703,25 @@ def _is_all_expr(node: ast.AST) -> str | None:
             return "__all__"
         if isinstance(inner, ast.Attribute) and inner.attr == "__all__":
             return _dotted_name(inner) or "__all__"
+    return None
+
+
+def _is_keys_expr(node: ast.AST) -> str | None:
+    target = node
+    if (
+        isinstance(target, ast.Call)
+        and isinstance(target.func, ast.Name)
+        and target.func.id in {"set", "frozenset", "list", "tuple", "sorted"}
+        and len(target.args) == 1
+    ):
+        target = target.args[0]
+    if (
+        isinstance(target, ast.Call)
+        and isinstance(target.func, ast.Attribute)
+        and target.func.attr == "keys"
+        and not target.args
+    ):
+        return _dotted_name(target.func) or "keys()"
     return None
 
 
@@ -631,6 +781,25 @@ def _analyze_cement_pin(
                         col=col,
                         symbol=all_sym,
                         message=f"Exact equality pin on '{all_sym}'.",
+                        snippet=snippet,
+                    )
+                )
+                break
+
+        # 2b. d.keys() == {...} / set(d.keys()) == {...} / sorted(d.keys()) == [...]
+        for expr_side, lit_side in ((left, right), (right, left)):
+            keys_sym = _is_keys_expr(expr_side)
+            if keys_sym and isinstance(lit_side, (ast.List, ast.Set, ast.Tuple)):
+                findings.append(
+                    Finding(
+                        rule_id="CEMENT_PIN_KEYS_EXACT",
+                        category="CEMENT_PIN",
+                        severity="error",
+                        file=file_display,
+                        line=lineno,
+                        col=col,
+                        symbol=keys_sym,
+                        message=f"Exact equality pin on registry keys '{keys_sym}'.",
                         snippet=snippet,
                     )
                 )
@@ -891,6 +1060,8 @@ def format_text_report(report: GateReport) -> str:
         )
         if f.snippet:
             out.append(f"    {f.snippet}")
+        if f.remediation_hint:
+            out.append(f"    Hint: {f.remediation_hint}")
     return "\n".join(out)
 
 

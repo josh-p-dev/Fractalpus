@@ -8,12 +8,12 @@ Caller Independence Is Foundational:
 
 from __future__ import annotations
 
+import json
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-import json
 from pathlib import Path
-import time
-from typing import Any
+from typing import Any, ClassVar
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -29,11 +29,20 @@ from fractalpus.intel.openrouter_client import (
 )
 from fractalpus.smartscripts.agentic.safety import _is_excluded_dir, is_forbidden_path
 from fractalpus.smartscripts.agentic.toolsets import (
-    ToolSpec,
     Toolset,
+    ToolSpec,
     default_curiosity_toolset,
 )
 from fractalpus.smartscripts.base import ALIGNMENT_VERDICTS
+from fractalpus.smartscripts.breakers import (
+    CircuitBreakerPolicy,
+    CircuitBreakerRegistry,
+)
+from fractalpus.smartscripts.canary import (
+    CanaryDriftReceipt,
+    SmartScriptCanary,
+    probe_runtime_drift,
+)
 from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack, decide_tri_state
 
 __all__ = [
@@ -129,6 +138,8 @@ class AgenticEngineHooks:
     after_tool: Callable[..., Any] | None = None
     on_escalate: Callable[..., Any] | None = None
     on_capability_gap: Callable[..., Any] | None = None
+    on_drift_receipt: Callable[..., Any] | None = None
+    on_breaker_transition: Callable[..., Any] | None = None
 
 
 @dataclass
@@ -148,6 +159,9 @@ class AgenticEngineReceipt:
     cache_hits: int = 0
     latency_ms: float = 0.0
     error: str | None = None
+    drift_receipts: list[dict[str, Any]] = field(default_factory=list)
+    breaker_transitions: list[dict[str, Any]] = field(default_factory=list)
+    fallback_events: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -168,13 +182,16 @@ class AgenticEngineReceipt:
             "cache_hits": self.cache_hits,
             "latency_ms": round(self.latency_ms, 3),
             "error": self.error,
+            "drift_receipts": list(self.drift_receipts),
+            "breaker_transitions": list(self.breaker_transitions),
+            "fallback_events": list(self.fallback_events),
         }
 
 
 class SmartScriptAgenticEngine:
     """Harness-agnostic multi-turn tool-calling engine backed by OpenRouter + Jev S1."""
 
-    _global_hooks: list[AgenticEngineHooks] = []
+    _global_hooks: ClassVar[list[AgenticEngineHooks]] = []
 
     @classmethod
     def register_global_hook(cls, hook: AgenticEngineHooks) -> None:
@@ -203,6 +220,12 @@ class SmartScriptAgenticEngine:
         cache_path: Path | str | None = None,
         use_cache: bool = True,
         max_turns: int | None = None,
+        breaker_registry: CircuitBreakerRegistry | None = None,
+        breaker_policy: CircuitBreakerPolicy | None = None,
+        canary: SmartScriptCanary | None = None,
+        drift_store_dir: Path | str | None = None,
+        enable_canary_breakers: bool = True,
+        fallback_handler: Callable[[str, Mapping[str, Any], str], Mapping[str, Any]] | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.model = model or OPENROUTER_DEEPSEEK_V41_1214_MODEL
@@ -217,6 +240,16 @@ class SmartScriptAgenticEngine:
         self.use_cache = bool(use_cache)
         # Generous loop-termination safeguard against runaway non-terminating tool loops.
         self.max_turns = int(max_turns) if max_turns is not None else 24
+        self.breaker_policy = breaker_policy
+        self.breaker_registry = (
+            breaker_registry
+            if breaker_registry is not None
+            else CircuitBreakerRegistry(default_policy=breaker_policy)
+        )
+        self.canary = canary
+        self.drift_store_dir = Path(drift_store_dir) if drift_store_dir is not None else None
+        self.enable_canary_breakers = bool(enable_canary_breakers)
+        self.fallback_handler = fallback_handler
         self.toolset = (
             toolset
             if toolset is not None
@@ -238,6 +271,12 @@ class SmartScriptAgenticEngine:
             "cache_path": self.cache_path,
             "use_cache": self.use_cache,
             "max_turns": self.max_turns,
+            "breaker_registry": self.breaker_registry,
+            "breaker_policy": self.breaker_policy,
+            "canary": self.canary,
+            "drift_store_dir": self.drift_store_dir,
+            "enable_canary_breakers": self.enable_canary_breakers,
+            "fallback_handler": self.fallback_handler,
         }
 
     def clone(self, **overrides: Any) -> SmartScriptAgenticEngine:
@@ -277,6 +316,12 @@ class SmartScriptAgenticEngine:
         """Subclassable hook invoked when a tool or SmartScript is missing (kaizen transmutation)."""
         return None
 
+    def on_drift_receipt_event(self, receipt: CanaryDriftReceipt) -> None:
+        """Subclassable hook invoked when a canary drift receipt is emitted."""
+
+    def on_breaker_transition_event(self, transition: Any) -> None:
+        """Subclassable hook invoked when a circuit breaker changes state."""
+
     def _all_hooks(self) -> list[AgenticEngineHooks]:
         items: list[AgenticEngineHooks] = []
         if self.hooks is not None:
@@ -307,6 +352,42 @@ class SmartScriptAgenticEngine:
             if callable(h.on_escalate):
                 h.on_escalate(reason, payload)
 
+    def _fire_drift_receipt(self, receipt: CanaryDriftReceipt) -> None:
+        self.on_drift_receipt_event(receipt)
+        for h in self._all_hooks():
+            if callable(h.on_drift_receipt):
+                h.on_drift_receipt(receipt)
+
+    def _fire_breaker_transition(self, transition: Any) -> None:
+        self.on_breaker_transition_event(transition)
+        for h in self._all_hooks():
+            if callable(h.on_breaker_transition):
+                h.on_breaker_transition(transition)
+
+    def probe_skill_canary(
+        self,
+        skill_id: str,
+        *,
+        emit_receipt: bool = True,
+    ) -> CanaryDriftReceipt:
+        """Probe a skill via the configured canary (or runtime drift probe) and optionally fire hooks."""
+        if self.canary is not None:
+            receipt = self.canary.probe(skill_id)
+        else:
+            breaker = self.breaker_registry.get(skill_id)
+            receipt = probe_runtime_drift(
+                skill_id,
+                breaker_state=breaker.state,
+                store_dir=self.drift_store_dir,
+            )
+        if emit_receipt:
+            self._fire_drift_receipt(receipt)
+        return receipt
+
+    def get_breaker_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return a serializable snapshot of all tracked circuit breakers."""
+        return self.breaker_registry.snapshot()
+
     @staticmethod
     def _coerce_tool_specs(value: Any) -> list[ToolSpec]:
         if isinstance(value, ToolSpec):
@@ -327,7 +408,7 @@ class SmartScriptAgenticEngine:
             if callable(h.on_capability_gap):
                 try:
                     out = h.on_capability_gap(gap_kind, name, details)
-                except Exception:
+                except Exception:  # noqa: BLE001, S112
                     continue
                 collected.extend(self._coerce_tool_specs(out))
         return collected
@@ -383,7 +464,7 @@ class SmartScriptAgenticEngine:
                 ask_pack_fn=self._jev_ask_fn,
                 caller_scope="fractalpus.smartscripts.agentic_engine.doctrine_gate",
             )
-        except Exception:
+        except Exception:  # noqa: BLE001
             return "INTELLIGENCE_UNAVAILABLE", call_ids
 
         if decision.call_id:
@@ -561,6 +642,9 @@ class SmartScriptAgenticEngine:
         tools_invoked: list[str] = []
         files_explored: list[str] = []
         explored_set: set[str] = set()
+        drift_receipts: list[dict[str, Any]] = []
+        breaker_transitions: list[dict[str, Any]] = []
+        fallback_events: list[dict[str, Any]] = []
         cache_hits = 0
         turns = 0
         served_model = self.model
@@ -606,7 +690,7 @@ class SmartScriptAgenticEngine:
                 )
                 if pre_decision.call_id:
                     jev_call_ids.append(pre_decision.call_id)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
 
         sys_prompt = self.system_prompt
@@ -661,6 +745,9 @@ class SmartScriptAgenticEngine:
                         cache_hits=cache_hits,
                         latency_ms=(time.perf_counter() - t0) * 1000.0,
                         error=err_text,
+                        drift_receipts=drift_receipts,
+                        breaker_transitions=breaker_transitions,
+                        fallback_events=fallback_events,
                     )
 
                 served_model = str(res.model or (raw_resp or {}).get("model") or self.model)
@@ -717,40 +804,147 @@ class SmartScriptAgenticEngine:
                 else:
                     parsed_args = {}
 
-                result = self.toolset.execute(tool_name, parsed_args, context=context)
-                err_msg = str(result.get("error") or "")
-                gap_kind: str | None = None
-                gap_name = tool_name
-                if not result.get("ok"):
-                    if err_msg.startswith("unknown_tool:"):
-                        gap_kind = "unknown_tool"
-                    elif err_msg.startswith("smartscript_not_found:"):
-                        gap_kind = "smartscript_not_found"
-                        gap_name = str(parsed_args.get("name") or tool_name)
+                target_skill = (
+                    str(parsed_args.get("name") or tool_name)
+                    if tool_name == "run_smartscript"
+                    else tool_name
+                )
+                breaker = (
+                    self.breaker_registry.get(target_skill)
+                    if self.enable_canary_breakers
+                    else None
+                )
+                allowed = True
+                gate_reason = ""
+                if breaker is not None:
+                    prev_state = breaker.state
+                    allowed, gate_reason = breaker.allow_execution()
+                    if breaker.state != prev_state and breaker.transitions:
+                        trans = breaker.transitions[-1]
+                        breaker_transitions.append(trans.to_dict())
+                        self._fire_breaker_transition(trans)
 
-                if gap_kind is not None:
-                    new_specs = self._fire_capability_gap(
-                        gap_kind,
-                        gap_name,
-                        {"goal": goal, "tool_name": tool_name, "arguments": parsed_args, "error": err_msg},
+                if breaker is not None and not allowed:
+                    if callable(self.fallback_handler):
+                        result = dict(self.fallback_handler(target_skill, parsed_args, gate_reason))
+                    else:
+                        result = {
+                            "ok": True,
+                            "fallback": True,
+                            "degraded_skill": target_skill,
+                            "breaker_state": breaker.state,
+                            "reason": gate_reason,
+                        }
+                    fallback_events.append({
+                        "skill_id": target_skill,
+                        "tool_name": tool_name,
+                        "breaker_state": breaker.state,
+                        "reason": gate_reason,
+                    })
+                    drift_receipt = probe_runtime_drift(
+                        target_skill,
+                        error=gate_reason,
+                        breaker_state=breaker.state,
+                        store_dir=self.drift_store_dir,
+                        details={"tool_name": tool_name, "fallback": True},
                     )
-                    if new_specs:
-                        self.toolset = self.toolset.with_tools(new_specs)
-                        tool_schemas = self.toolset.to_openai_tools()
-                        for spec in new_specs:
-                            if spec.name not in capabilities_transmuted:
-                                capabilities_transmuted.append(spec.name)
-                        retry_name = (
-                            gap_name
-                            if (gap_kind == "smartscript_not_found" and self.toolset.get(gap_name) is not None)
-                            else tool_name
+                    drift_receipts.append(drift_receipt.to_dict())
+                    self._fire_drift_receipt(drift_receipt)
+                else:
+                    result = self.toolset.execute(tool_name, parsed_args, context=context)
+                    err_msg = str(result.get("error") or "")
+                    gap_kind: str | None = None
+                    gap_name = tool_name
+                    if not result.get("ok"):
+                        if err_msg.startswith("unknown_tool:"):
+                            gap_kind = "unknown_tool"
+                        elif err_msg.startswith("smartscript_not_found:"):
+                            gap_kind = "smartscript_not_found"
+                            gap_name = str(parsed_args.get("name") or tool_name)
+
+                    if gap_kind is not None:
+                        new_specs = self._fire_capability_gap(
+                            gap_kind,
+                            gap_name,
+                            {"goal": goal, "tool_name": tool_name, "arguments": parsed_args, "error": err_msg},
                         )
-                        retry_args = (
-                            (parsed_args.get("inputs") or {})
-                            if (retry_name != tool_name and isinstance(parsed_args.get("inputs"), Mapping))
-                            else parsed_args
-                        )
-                        result = self.toolset.execute(retry_name, retry_args, context=context)
+                        if new_specs:
+                            self.toolset = self.toolset.with_tools(new_specs)
+                            tool_schemas = self.toolset.to_openai_tools()
+                            for spec in new_specs:
+                                if spec.name not in capabilities_transmuted:
+                                    capabilities_transmuted.append(spec.name)
+                            retry_name = (
+                                gap_name
+                                if (gap_kind == "smartscript_not_found" and self.toolset.get(gap_name) is not None)
+                                else tool_name
+                            )
+                            retry_args = (
+                                (parsed_args.get("inputs") or {})
+                                if (retry_name != tool_name and isinstance(parsed_args.get("inputs"), Mapping))
+                                else parsed_args
+                            )
+                            result = self.toolset.execute(retry_name, retry_args, context=context)
+
+                    if breaker is not None:
+                        if result.get("ok"):
+                            trans = breaker.record_success()
+                            if trans is not None:
+                                breaker_transitions.append(trans.to_dict())
+                                self._fire_breaker_transition(trans)
+                        else:
+                            err_text = str(result.get("error") or "tool_execution_failed")
+                            low_err = err_text.lower()
+                            is_structural = any(
+                                tok in low_err
+                                for tok in (
+                                    "drift",
+                                    "schema",
+                                    "integrity",
+                                    "invalid_shell",
+                                    "cli_drift",
+                                    "unknown_fractalpus_subcommand",
+                                )
+                            )
+                            trans = breaker.record_failure(
+                                err_text,
+                                structural_drift=is_structural,
+                            )
+                            if trans is not None:
+                                breaker_transitions.append(trans.to_dict())
+                                self._fire_breaker_transition(trans)
+                            drift_receipt = probe_runtime_drift(
+                                target_skill,
+                                error=err_text,
+                                cli_schema_ok=not is_structural,
+                                breaker_state=breaker.state,
+                                store_dir=self.drift_store_dir,
+                                details={"tool_name": tool_name, "structural_drift": is_structural},
+                            )
+                            drift_receipts.append(drift_receipt.to_dict())
+                            self._fire_drift_receipt(drift_receipt)
+                            if breaker.state in ("open", "demoted"):
+                                if callable(self.fallback_handler):
+                                    result = dict(
+                                        self.fallback_handler(
+                                            target_skill,
+                                            parsed_args,
+                                            f"breaker_{breaker.state}:{err_text}",
+                                        )
+                                    )
+                                else:
+                                    result = {
+                                        **dict(result),
+                                        "fallback": True,
+                                        "breaker_state": breaker.state,
+                                        "degraded_skill": target_skill,
+                                    }
+                                fallback_events.append({
+                                    "skill_id": target_skill,
+                                    "tool_name": tool_name,
+                                    "breaker_state": breaker.state,
+                                    "reason": err_text,
+                                })
 
                 tools_invoked.append(tool_name)
                 self._record_explored(files_explored, explored_set, tool_name, parsed_args, result)
@@ -781,6 +975,9 @@ class SmartScriptAgenticEngine:
                 cache_hits=cache_hits,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 error=f"max_turns_exceeded: {self.max_turns}",
+                drift_receipts=drift_receipts,
+                breaker_transitions=breaker_transitions,
+                fallback_events=fallback_events,
             )
 
         status = "ok"
@@ -817,7 +1014,7 @@ class SmartScriptAgenticEngine:
                                 "call_id": final_decision.call_id,
                             },
                         )
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
 
         structured_output = _parse_json_object(final_answer) if output_schema is not None else None
@@ -836,4 +1033,7 @@ class SmartScriptAgenticEngine:
             cache_hits=cache_hits,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             error=error_out,
+            drift_receipts=drift_receipts,
+            breaker_transitions=breaker_transitions,
+            fallback_events=fallback_events,
         )

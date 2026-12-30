@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 _DB_FILENAME = "machine_leases.sqlite3"
 _BUSY_TIMEOUT_MS = 15_000
 _SQLITE_TIMEOUT_SECONDS = 15.0
@@ -205,6 +207,7 @@ def _sample_darwin_memory_mb() -> tuple[float, float]:
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2.0,
+            **windows_silent_subprocess_kwargs(),
         ).strip()
         total_mb = float(int(out)) / (1024.0 * 1024.0)
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -216,6 +219,7 @@ def _sample_darwin_memory_mb() -> tuple[float, float]:
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2.0,
+            **windows_silent_subprocess_kwargs(),
         )
         page_size = 4096.0
         ps_match = re.search(r"page size of (\d+) bytes", vm_out)

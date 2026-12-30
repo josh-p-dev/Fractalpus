@@ -1,0 +1,6 @@
+Package {
+    name: "world_state_delta_s0"
+    version: "0.1.0"
+    entry: "world_state_delta_s0.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

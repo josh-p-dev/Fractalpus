@@ -1167,8 +1167,6 @@ def verify_staged_wheel_canary(
         "import fractalpus, fractalpus._paths; "
         "print(getattr(fractalpus, '__version__', ''))"
     )
-    kwargs = windows_silent_subprocess_kwargs()
-
     def _run_probe(stage_dir: Path) -> dict[str, Any]:
         try:
             proc = subprocess.run(
@@ -1178,7 +1176,7 @@ def verify_staged_wheel_canary(
                 timeout=timeout,
                 shell=False,
                 check=False,
-                **kwargs,
+                **windows_silent_subprocess_kwargs(),
             )
         except Exception as exc:  # noqa: BLE001
             return {

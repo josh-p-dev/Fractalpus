@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 CLASS_HEALTHY = "healthy"
 CLASS_CORRUPTED_SHIFT_STATE = "corrupted_shift_state"
 CLASS_ZOMBIE_SWARM_L3 = "zombie_swarm_l3"
@@ -366,6 +368,7 @@ def scan_worktrees_batch(
             text=True,
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return snapshots
@@ -390,6 +393,7 @@ def scan_worktrees_batch(
                     text=True,
                     timeout=timeout,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 if st.returncode == 0:
                     dirty = bool(st.stdout.strip())
@@ -402,6 +406,7 @@ def scan_worktrees_batch(
                     text=True,
                     timeout=timeout,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 if rev.returncode == 0 and rev.stdout.strip().isdigit():
                     unpushed = int(rev.stdout.strip())
@@ -793,7 +798,13 @@ def execute_resurrection_plan(
             errors.append(f"failed to quarantine {src}: {exc}")
 
     runner = command_runner or (
-        lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False)
+        lambda cmd: subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
     )
     max_workers = max(1, int(plan.dispatch_budget.get("parallel_workers", 1)))
 

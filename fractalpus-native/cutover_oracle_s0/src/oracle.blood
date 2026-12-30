@@ -1,0 +1,524 @@
+namespace cutover_oracle_s0
+
+@derive(std.Json)
+pub struct BreakerState {
+    pub target: Option<str>
+    pub state: str
+    pub failure_count: u64
+    pub last_failure_epoch: Option<f64>
+    pub last_failure_reason: Option<str>
+    pub opened_at_epoch: Option<f64>
+    pub last_success_epoch: Option<f64>
+    pub immediate_open: bool
+    pub probe_in_flight: bool
+}
+
+@derive(std.Json)
+pub struct BreakerEvalRequest {
+    pub action: str
+    pub target: str
+    pub now_epoch: f64
+    pub failure_threshold: u64
+    pub cooldown_seconds: f64
+    pub state: BreakerState
+    pub reason: Option<str>
+    pub immediate_open: Option<bool>
+    pub error_category: Option<str>
+}
+
+@derive(std.Json)
+pub struct BreakerEvalResponse {
+    pub ok: bool
+    pub engine: str
+    pub allowed: bool
+    pub changed: bool
+    pub transition_action: str
+    pub fatal: bool
+    pub ignored_reason: Option<str>
+    pub state: BreakerState
+    pub receipt_sha256: str
+}
+
+@derive(std.Json)
+pub struct ParityPair {
+    pub vector_id: str
+    pub baseline_exit_code: i64
+    pub baseline_verdict: str
+    pub baseline_ok: bool
+    pub candidate_exit_code: i64
+    pub candidate_verdict: str
+    pub candidate_ok: bool
+}
+
+@derive(std.Json)
+pub struct ParityEvalRequest {
+    pub target: str
+    pub min_parity_rate: f64
+    pub max_mismatch_count: u64
+    pub pairs: Vec<ParityPair>
+}
+
+@derive(std.Json)
+pub struct ParityEvalResponse {
+    pub ok: bool
+    pub engine: str
+    pub target: str
+    pub total: u64
+    pub passed: u64
+    pub mismatches: u64
+    pub parity_rate: f64
+    pub exact_match: bool
+    pub fallback_triggered: bool
+    pub tripwire_reason: str
+    pub mismatched_vector_ids: Vec<str>
+    pub receipt_sha256: str
+}
+
+priv fn default_breaker_state(target: str) -> BreakerState {
+    BreakerState {
+        target: .Some(target.clone()),
+        state: "CLOSED",
+        failure_count: 0u64,
+        last_failure_epoch: .None,
+        last_failure_reason: .None,
+        opened_at_epoch: .None,
+        last_success_epoch: .None,
+        immediate_open: false,
+        probe_in_flight: false,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        continue(i + 1u64)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_non_fatal_category(cat_opt: Option<str>) -> Option<str> {
+    if cat_opt is .Some(raw) {
+        let lower = ascii_lower(raw.trim())
+        if lower == "validation" || lower == "gate_rejected" || lower == "user_cancelled" || lower == "policy_denied" {
+            return .Some(lower)
+        }
+    }
+    .None
+}
+
+priv fn is_transient_lock_reason(reason_opt: Option<str>) -> bool {
+    if reason_opt is .Some(raw) {
+        let lower = ascii_lower(raw)
+        if std.text.contains(lower, "breaker_lock_timeout")
+            || std.text.contains(lower, "lock_timeout")
+            || std.text.contains(lower, "lock_contention")
+            || std.text.contains(lower, "transient_lock")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_breaker_response(
+    ok: bool,
+    allowed: bool,
+    changed: bool,
+    transition_action: str,
+    fatal: bool,
+    ignored_reason: Option<str>,
+    st: BreakerState,
+    target: str,
+    action: str,
+) -> BreakerEvalResponse {
+    let norm_st = BreakerState {
+        target: .Some(target.clone()),
+        state: st.state.clone(),
+        failure_count: st.failure_count,
+        last_failure_epoch: st.last_failure_epoch,
+        last_failure_reason: .Some(st.last_failure_reason.clone() ?? ""),
+        opened_at_epoch: st.opened_at_epoch,
+        last_success_epoch: st.last_success_epoch,
+        immediate_open: st.immediate_open,
+        probe_in_flight: st.probe_in_flight,
+    }
+    let st_json = std.json.encode(norm_st)
+    let ig_str = match ignored_reason {
+        .Some(v) => v,
+        .None => "",
+    }
+    let canonical = "breaker_eval|blood_s0|$target|$action|$ok|$allowed|$changed|$transition_action|$fatal|$ig_str|$st_json"
+    let digest = sha256_str(canonical)
+    BreakerEvalResponse {
+        ok,
+        engine: "blood_s0",
+        allowed,
+        changed,
+        transition_action: transition_action.clone(),
+        fatal,
+        ignored_reason: ignored_reason.clone(),
+        state: norm_st,
+        receipt_sha256: digest,
+    }
+}
+
+pub fn breaker_eval_json(raw_json: str) -> str {
+    let req = std.json.decode<BreakerEvalRequest>(raw_json) catch {
+        std.json.Bad { .. } => {
+            let resp = build_breaker_response(
+                false,
+                false,
+                false,
+                "invalid_json",
+                false,
+                .Some("invalid_json"),
+                default_breaker_state(""),
+                "",
+                "",
+            )
+            return std.json.encode(resp)
+        }
+    }
+
+    let action = req.action
+    let target = req.target
+    let now_epoch = req.now_epoch
+    let failure_threshold = req.failure_threshold
+    let cooldown_seconds = req.cooldown_seconds
+    let st = req.state
+    let imm_flag = req.immediate_open ?? false
+
+    if action == "allow_native" {
+        if st.state == "OPEN" {
+            let can_probe = match st.opened_at_epoch {
+                .Some(opened_at) => (now_epoch - opened_at) >= cooldown_seconds && !st.probe_in_flight,
+                .None => false,
+            }
+            if can_probe {
+                let next_st = BreakerState {
+                    target: .Some(target.clone()),
+                    state: "HALF_OPEN",
+                    failure_count: st.failure_count,
+                    last_failure_epoch: st.last_failure_epoch,
+                    last_failure_reason: st.last_failure_reason,
+                    opened_at_epoch: st.opened_at_epoch,
+                    last_success_epoch: st.last_success_epoch,
+                    immediate_open: st.immediate_open,
+                    probe_in_flight: true,
+                }
+                let resp = build_breaker_response(
+                    true,
+                    true,
+                    true,
+                    "open_to_half_open",
+                    false,
+                    .None,
+                    next_st,
+                    target,
+                    action,
+                )
+                return std.json.encode(resp)
+            } else {
+                let resp = build_breaker_response(
+                    true,
+                    false,
+                    false,
+                    "deny_open",
+                    false,
+                    .None,
+                    st,
+                    target,
+                    action,
+                )
+                return std.json.encode(resp)
+            }
+        } else if st.state == "HALF_OPEN" {
+            if !st.probe_in_flight {
+                let next_st = BreakerState {
+                    target: .Some(target.clone()),
+                    state: "HALF_OPEN",
+                    failure_count: st.failure_count,
+                    last_failure_epoch: st.last_failure_epoch,
+                    last_failure_reason: st.last_failure_reason,
+                    opened_at_epoch: st.opened_at_epoch,
+                    last_success_epoch: st.last_success_epoch,
+                    immediate_open: st.immediate_open,
+                    probe_in_flight: true,
+                }
+                let resp = build_breaker_response(
+                    true,
+                    true,
+                    true,
+                    "half_open_probe_acquired",
+                    false,
+                    .None,
+                    next_st,
+                    target,
+                    action,
+                )
+                return std.json.encode(resp)
+            } else {
+                let resp = build_breaker_response(
+                    true,
+                    false,
+                    false,
+                    "deny_half_open_probe_in_flight",
+                    false,
+                    .None,
+                    st,
+                    target,
+                    action,
+                )
+                return std.json.encode(resp)
+            }
+        } else {
+            let resp = build_breaker_response(
+                true,
+                true,
+                false,
+                "allow_closed",
+                false,
+                .None,
+                st,
+                target,
+                action,
+            )
+            return std.json.encode(resp)
+        }
+    } else if action == "record_success" {
+        let next_st = BreakerState {
+            target: .Some(target.clone()),
+            state: "CLOSED",
+            failure_count: 0u64,
+            last_failure_epoch: st.last_failure_epoch,
+            last_failure_reason: st.last_failure_reason,
+            opened_at_epoch: .None,
+            last_success_epoch: .Some(now_epoch),
+            immediate_open: false,
+            probe_in_flight: false,
+        }
+        let resp = build_breaker_response(
+            true,
+            true,
+            true,
+            "record_success",
+            false,
+            .None,
+            next_st,
+            target,
+            action,
+        )
+        return std.json.encode(resp)
+    } else if action == "record_failure" || action == "trip_open" {
+        let eff_immediate = imm_flag || action == "trip_open"
+        if is_non_fatal_category(req.error_category) is .Some(cat) {
+            let allowed_now = st.state != "OPEN"
+            let resp = build_breaker_response(
+                true,
+                allowed_now,
+                false,
+                "non_fatal_failure_ignored",
+                false,
+                .Some(cat),
+                st,
+                target,
+                action,
+            )
+            return std.json.encode(resp)
+        }
+        if !eff_immediate && is_transient_lock_reason(req.reason) {
+            let allowed_now = st.state != "OPEN"
+            let resp = build_breaker_response(
+                true,
+                allowed_now,
+                false,
+                "transient_lock_contention",
+                false,
+                .Some("transient_lock_contention"),
+                st,
+                target,
+                action,
+            )
+            return std.json.encode(resp)
+        }
+
+        let prev_state = st.state.clone()
+        let new_count = st.failure_count + 1u64
+        let should_open = eff_immediate || prev_state == "HALF_OPEN" || new_count >= failure_threshold
+        if should_open {
+            let next_st = BreakerState {
+                target: .Some(target.clone()),
+                state: "OPEN",
+                failure_count: new_count,
+                last_failure_epoch: .Some(now_epoch),
+                last_failure_reason: req.reason,
+                opened_at_epoch: .Some(now_epoch),
+                last_success_epoch: st.last_success_epoch,
+                immediate_open: eff_immediate,
+                probe_in_flight: false,
+            }
+            let t_action = if eff_immediate {
+                "trip_open"
+            } else if prev_state == "HALF_OPEN" {
+                "half_open_to_open"
+            } else {
+                "closed_to_open"
+            }
+            let resp = build_breaker_response(
+                true,
+                false,
+                true,
+                t_action,
+                true,
+                .None,
+                next_st,
+                target,
+                action,
+            )
+            return std.json.encode(resp)
+        } else {
+            let next_st = BreakerState {
+                target: .Some(target.clone()),
+                state: prev_state,
+                failure_count: new_count,
+                last_failure_epoch: .Some(now_epoch),
+                last_failure_reason: req.reason,
+                opened_at_epoch: st.opened_at_epoch,
+                last_success_epoch: st.last_success_epoch,
+                immediate_open: st.immediate_open,
+                probe_in_flight: st.probe_in_flight,
+            }
+            let resp = build_breaker_response(
+                true,
+                true,
+                true,
+                "failure_recorded",
+                true,
+                .None,
+                next_st,
+                target,
+                action,
+            )
+            return std.json.encode(resp)
+        }
+    } else if action == "reset" {
+        let next_st = default_breaker_state(target)
+        let resp = build_breaker_response(
+            true,
+            true,
+            true,
+            "reset",
+            false,
+            .None,
+            next_st,
+            target,
+            action,
+        )
+        return std.json.encode(resp)
+    } else {
+        let resp = build_breaker_response(
+            false,
+            false,
+            false,
+            "unknown_action",
+            false,
+            .Some("unknown_action"),
+            st,
+            target,
+            action,
+        )
+        return std.json.encode(resp)
+    }
+}
+
+pub fn parity_eval_json(raw_json: str) -> str {
+    let req = std.json.decode<ParityEvalRequest>(raw_json) catch {
+        std.json.Bad { .. } => {
+            let digest = sha256_str("parity_eval|blood_s0|invalid_json")
+            let resp = ParityEvalResponse {
+                ok: false,
+                engine: "blood_s0",
+                target: "",
+                total: 0u64,
+                passed: 0u64,
+                mismatches: 0u64,
+                parity_rate: 0.0,
+                exact_match: false,
+                fallback_triggered: true,
+                tripwire_reason: "invalid_json",
+                mismatched_vector_ids: [],
+                receipt_sha256: digest,
+            }
+            return std.json.encode(resp)
+        }
+    }
+
+    let total = req.pairs.len()
+    let passed: u64 = 0u64
+    let mismatches: u64 = 0u64
+    let mismatched_ids: Vec<str> = []
+
+    loop (i: u64 = 0u64) {
+        if i >= total {
+            break
+        }
+        let p = req.pairs[i]
+        let is_match = p.baseline_exit_code == p.candidate_exit_code
+            && p.baseline_verdict == p.candidate_verdict
+            && p.baseline_ok == p.candidate_ok
+        if is_match {
+            passed = passed + 1u64
+        } else {
+            mismatches = mismatches + 1u64
+            mismatched_ids.push(p.vector_id.clone())
+        }
+        continue(i + 1u64)
+    }
+
+    let parity_rate = if total == 0u64 {
+        0.0
+    } else {
+        passed.to_f64() / total.to_f64()
+    }
+    let exact_match = total > 0u64 && mismatches == 0u64
+    let fallback_triggered = total == 0u64 || mismatches > req.max_mismatch_count || parity_rate < req.min_parity_rate
+    let tripwire_reason: str = if total == 0u64 {
+        "empty_parity_vectors"
+    } else if mismatches > req.max_mismatch_count {
+        "max_mismatch_count_exceeded"
+    } else if parity_rate < req.min_parity_rate {
+        "parity_rate_below_threshold"
+    } else {
+        "parity_ok"
+    }
+    let ok = true
+    let ids_json = std.json.encode(mismatched_ids)
+    let canonical = "parity_eval|blood_s0|${req.target}|$total|$passed|$mismatches|$exact_match|$fallback_triggered|$tripwire_reason|$ids_json"
+    let digest = sha256_str(canonical)
+
+    let resp = ParityEvalResponse {
+        ok,
+        engine: "blood_s0",
+        target: req.target,
+        total,
+        passed,
+        mismatches,
+        parity_rate,
+        exact_match,
+        fallback_triggered,
+        tripwire_reason,
+        mismatched_vector_ids: mismatched_ids,
+        receipt_sha256: digest,
+    }
+    std.json.encode(resp)
+}

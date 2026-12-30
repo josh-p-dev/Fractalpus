@@ -23,6 +23,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -48,11 +49,13 @@ from fractalpus.ghost_hands.real_3seat_studio_choreographer import (
     SEAT_BROWSER,
     SHARED_GROUNDING_KEY,
     STUDIO_SEATS,
+    _select_before_after_frames,
     run_real_3seat_studio_choreography,
     verify_3seat_studio_manifest,
 )
 from fractalpus.ghost_hands.real_blender_chromium_driver import (
     AntiTkinterViolationError,
+    _capture_browser_container_frame,
     _discover_downloaded_files,
     build_blender_camera_and_lighting_steps,
     build_blender_splash_dismiss_steps,
@@ -539,4 +542,146 @@ def test_blender_splash_dismiss_steps_are_pure_and_wired_first() -> None:
     assert workflow_steps[0].get("key") == "Escape"
     assert workflow_steps[1].get("key") == "Return"
     assert workflow_steps[2].get("key") == "Escape"
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 37 2-bug cure regressions (Fixes A, B, C)
+# ---------------------------------------------------------------------------
+
+
+def test_fix_a_preserves_default_camera_and_light_and_removes_bogus_lattice() -> None:
+    cam_steps = build_blender_camera_and_lighting_steps(backend="xdotool_xtest")
+    # No bogus Shift+a -> l (Lattice) step
+    for idx in range(len(cam_steps) - 1):
+        if cam_steps[idx].get("key") == "Shift+a":
+            assert cam_steps[idx + 1].get("text") != "l"
+
+    workflow_steps = build_blender_workflow_steps(
+        frames=16,
+        render_engine="EEVEE",
+        backend="xdotool_xtest",
+    )
+    # No 'a' (Select All) immediately before 'x -> Return'
+    for idx in range(len(workflow_steps) - 2):
+        assert not (
+            workflow_steps[idx].get("action") == "key_press"
+            and str(workflow_steps[idx].get("key") or "").lower() == "a"
+            and workflow_steps[idx + 1].get("action") == "key_press"
+            and str(workflow_steps[idx + 1].get("key") or "").lower() == "x"
+            and workflow_steps[idx + 2].get("action") == "key_press"
+            and workflow_steps[idx + 2].get("key") == "Return"
+        )
+
+
+def test_fix_b_orbit_loop_uses_hardware_keys_not_mousedown_2() -> None:
+    driver_src = (
+        Path(__file__).resolve().parents[1]
+        / "fractalpus"
+        / "ghost_hands"
+        / "real_blender_chromium_driver.py"
+    ).read_text(encoding="utf-8")
+    loop_marker = "for frame_idx in range(1, 17):"
+    assert loop_marker in driver_src
+    loop_block = driver_src.split(loop_marker, 1)[1].split("finally:", 1)[0]
+    assert "KP_6" in loop_block
+    assert "Right" in loop_block
+    assert '"button": "middle"' not in loop_block
+    assert "mousedown 2" not in loop_block
+
+
+def test_fix_c_lmms_setup_dialog_dismissed_after_before_png_and_before_xtest() -> None:
+    daw_src = (
+        Path(__file__).resolve().parents[1]
+        / "fractalpus"
+        / "ghost_hands"
+        / "real_daw_showcase_driver.py"
+    ).read_text(encoding="utf-8")
+    assert "Setup LMMS" in daw_src
+    assert "xdotool mousemove --sync 718 577 click 1" in daw_src
+    assert "sleep 2" in daw_src
+    assert "xdotool key Return" in daw_src
+    script_marker = "container_script = ("
+    assert script_marker in daw_src
+    script_block = daw_src.split(script_marker, 1)[1].split("validate_real_daw_command", 1)[0]
+    before_idx = script_block.index("{daw_name}_before.png")
+    dismiss_idx = script_block.index("{lmms_dismiss_dialog_cmd}")
+    xtest_idx = script_block.index("xtest_actions.sh")
+    assert before_idx < dismiss_idx < xtest_idx
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 37 live-green-lock regressions (frame selection & browser capture)
+# ---------------------------------------------------------------------------
+
+
+def test_select_before_after_frames_prefers_distinct_before_and_after(
+    tmp_path: Path,
+) -> None:
+    anim_frame = tmp_path / "anim_frame_0001.png"
+    blender_before = tmp_path / "blender_before.png"
+    blender_after = tmp_path / "blender_after.png"
+    blender_final = tmp_path / "blender_final.png"
+
+    identical_bytes = b"identical-final-and-anim-bytes"
+    anim_frame.write_bytes(identical_bytes)
+    blender_final.write_bytes(identical_bytes)
+    blender_before.write_bytes(b"blender-before-unique-bytes")
+    blender_after.write_bytes(b"blender-after-unique-bytes")
+
+    before, after, before_sha, after_sha = _select_before_after_frames(
+        [anim_frame, blender_after, blender_before, blender_final]
+    )
+
+    assert before == blender_before
+    assert after == blender_after
+    assert before_sha != after_sha
+
+
+def test_select_before_after_frames_prefers_largest_distinct_anim_frame_without_after(
+    tmp_path: Path,
+) -> None:
+    blender_before = tmp_path / "blender_before.png"
+    anim_same = tmp_path / "anim_frame_0001.png"
+    anim_small = tmp_path / "anim_frame_0002.png"
+    anim_large = tmp_path / "anim_frame_0003.png"
+
+    blender_before.write_bytes(b"before-frame-bytes")
+    anim_same.write_bytes(b"before-frame-bytes")
+    anim_small.write_bytes(b"small-diff")
+    anim_large.write_bytes(b"much-larger-distinct-anim-frame-bytes")
+
+    before, after, before_sha, after_sha = _select_before_after_frames(
+        [anim_same, anim_small, anim_large, blender_before]
+    )
+
+    assert before == blender_before
+    assert after == anim_large
+    assert before_sha != after_sha
+
+
+def test_capture_browser_container_frame_fallback_order_and_graceful_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_cmds: list[list[str]] = []
+
+    def _failing_subprocess(cmd: list[str], *, timeout_s: float = 30.0) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=127, stdout="", stderr="command not found")
+
+    monkeypatch.setattr(
+        "fractalpus.ghost_hands.real_blender_chromium_driver._run_subprocess_checked",
+        _failing_subprocess,
+    )
+
+    result = _capture_browser_container_frame("docker", "browser-seat-1", 99, "browser_before.png")
+
+    assert result["status"] == "capture_skipped"
+    assert result["frame"] == "browser_before.png"
+    assert len(recorded_cmds) == 3
+
+    joined = [" ".join(cmd) for cmd in recorded_cmds]
+    assert "import -window root" in joined[0]
+    assert "scrot" in joined[1]
+    assert "ffmpeg -y -f x11grab" in joined[2]
+
 

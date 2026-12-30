@@ -11,16 +11,16 @@ Pure Python 3.10+ stdlib module with zero external dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from ._storage import _get_path_lock, _storage_file_lock
@@ -40,6 +40,7 @@ def _cross_process_path_lock(path: Path) -> Iterator[None]:
 DEFAULT_PLACEBO_ARM_ID: str = "+++++__+++++|a_2|placebo"
 DEFAULT_BAI_RHO: float = 30.0
 DEFAULT_BAI_ALPHA: float = 0.05
+DEFAULT_RETIREMENT_TTL_DAYS: int = 14
 
 _LAUNDERED_KEY_PAIRS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -53,6 +54,18 @@ _LAUNDERED_KEY_PAIRS: frozenset[tuple[str, str]] = frozenset(
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _add_days_iso(ts_utc: str, days: int) -> str:
+    raw = str(ts_utc or "").strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return (dt + timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
@@ -303,6 +316,280 @@ class BAIEliminationReceiptV1:
             previous_status=str(data.get("previous_status", "ACTIVE")),
             new_status=str(data.get("new_status", "ELIMINATED")),
             schema_version=str(data.get("schema_version", "bai_elimination_receipt_v1")),
+        )
+
+
+@dataclass(frozen=True)
+class BAIRetirementReceiptV1:
+    """Tamper-evident retirement receipt with TTL expiry for an eliminated arm."""
+
+    arm_id: str
+    reason: str
+    expiry_utc: str
+    ttl_days: int
+    leader_arm_id: str
+    arm_mean: float
+    arm_n: int
+    arm_width: float
+    leader_mean: float
+    leader_n: int
+    leader_width: float
+    separation_margin: float
+    alpha: float
+    delta_prime: float
+    sigma: float
+    rho: float
+    beaten_by_placebo: bool
+    placebo_arm_id: str | None
+    recorded_utc: str
+    receipt_sha256: str
+    schema_version: str = "bai_retirement_receipt_v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "arm_id": self.arm_id,
+            "reason": self.reason,
+            "expiry_utc": self.expiry_utc,
+            "ttl_days": int(self.ttl_days),
+            "leader_arm_id": self.leader_arm_id,
+            "arm_mean": round(self.arm_mean, 6),
+            "arm_n": int(self.arm_n),
+            "arm_width": round(self.arm_width, 6),
+            "leader_mean": round(self.leader_mean, 6),
+            "leader_n": int(self.leader_n),
+            "leader_width": round(self.leader_width, 6),
+            "separation_margin": round(self.separation_margin, 6),
+            "alpha": round(self.alpha, 6),
+            "delta_prime": round(self.delta_prime, 6),
+            "sigma": round(self.sigma, 6),
+            "rho": round(self.rho, 6),
+            "beaten_by_placebo": bool(self.beaten_by_placebo),
+            "placebo_arm_id": self.placebo_arm_id,
+            "recorded_utc": self.recorded_utc,
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        arm_id: str,
+        reason: str,
+        leader_arm_id: str,
+        arm_mean: float,
+        arm_n: int,
+        arm_width: float,
+        leader_mean: float,
+        leader_n: int,
+        leader_width: float,
+        separation_margin: float,
+        alpha: float,
+        delta_prime: float,
+        sigma: float,
+        rho: float,
+        beaten_by_placebo: bool = False,
+        placebo_arm_id: str | None = None,
+        ttl_days: int = DEFAULT_RETIREMENT_TTL_DAYS,
+        now_utc: str | None = None,
+        expiry_utc: str | None = None,
+    ) -> BAIRetirementReceiptV1:
+        recorded = str(now_utc).strip() if now_utc else _utc_now_iso()
+        ttl = int(ttl_days)
+        expiry = str(expiry_utc).strip() if expiry_utc else _add_days_iso(recorded, ttl)
+        body = {
+            "schema_version": "bai_retirement_receipt_v1",
+            "arm_id": str(arm_id),
+            "reason": str(reason),
+            "expiry_utc": expiry,
+            "ttl_days": ttl,
+            "leader_arm_id": str(leader_arm_id),
+            "arm_mean": round(float(arm_mean), 6),
+            "arm_n": int(arm_n),
+            "arm_width": round(float(arm_width), 6),
+            "leader_mean": round(float(leader_mean), 6),
+            "leader_n": int(leader_n),
+            "leader_width": round(float(leader_width), 6),
+            "separation_margin": round(float(separation_margin), 6),
+            "alpha": round(float(alpha), 6),
+            "delta_prime": round(float(delta_prime), 6),
+            "sigma": round(float(sigma), 6),
+            "rho": round(float(rho), 6),
+            "beaten_by_placebo": bool(beaten_by_placebo),
+            "placebo_arm_id": placebo_arm_id,
+            "recorded_utc": recorded,
+        }
+        digest = _canonical_sha256(body)
+        return cls(
+            arm_id=str(arm_id),
+            reason=str(reason),
+            expiry_utc=expiry,
+            ttl_days=ttl,
+            leader_arm_id=str(leader_arm_id),
+            arm_mean=float(arm_mean),
+            arm_n=int(arm_n),
+            arm_width=float(arm_width),
+            leader_mean=float(leader_mean),
+            leader_n=int(leader_n),
+            leader_width=float(leader_width),
+            separation_margin=float(separation_margin),
+            alpha=float(alpha),
+            delta_prime=float(delta_prime),
+            sigma=float(sigma),
+            rho=float(rho),
+            beaten_by_placebo=bool(beaten_by_placebo),
+            placebo_arm_id=placebo_arm_id,
+            recorded_utc=recorded,
+            receipt_sha256=digest,
+        )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BAIRetirementReceiptV1:
+        return cls(
+            arm_id=str(data["arm_id"]),
+            reason=str(data["reason"]),
+            expiry_utc=str(data["expiry_utc"]),
+            ttl_days=int(data.get("ttl_days", DEFAULT_RETIREMENT_TTL_DAYS)),
+            leader_arm_id=str(data["leader_arm_id"]),
+            arm_mean=float(data["arm_mean"]),
+            arm_n=int(data["arm_n"]),
+            arm_width=float(data["arm_width"]),
+            leader_mean=float(data["leader_mean"]),
+            leader_n=int(data["leader_n"]),
+            leader_width=float(data["leader_width"]),
+            separation_margin=float(data["separation_margin"]),
+            alpha=float(data["alpha"]),
+            delta_prime=float(data["delta_prime"]),
+            sigma=float(data["sigma"]),
+            rho=float(data["rho"]),
+            beaten_by_placebo=bool(data.get("beaten_by_placebo", False)),
+            placebo_arm_id=(
+                str(data["placebo_arm_id"]) if data.get("placebo_arm_id") is not None else None
+            ),
+            recorded_utc=str(data.get("recorded_utc", "")),
+            receipt_sha256=str(data.get("receipt_sha256", "")),
+            schema_version=str(data.get("schema_version", "bai_retirement_receipt_v1")),
+        )
+
+
+@dataclass(frozen=True)
+class BAIPromotionVerdictV1:
+    """Tamper-evident verdict for promoting an anytime-valid BAI racing winner."""
+
+    winner_arm_id: str | None
+    verified: bool
+    reason: str
+    winner_mean: float | None
+    winner_n: int
+    winner_width: float | None
+    runner_up_arm_id: str | None
+    runner_up_mean: float | None
+    runner_up_n: int
+    runner_up_width: float | None
+    separation_margin: float | None
+    active_arms: tuple[str, ...]
+    eliminated_arms: tuple[str, ...]
+    alpha: float
+    delta_prime: float
+    ts_utc: str
+    receipt_sha256: str
+    schema_version: str = "bai_promotion_verdict_v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "winner_arm_id": self.winner_arm_id,
+            "verified": bool(self.verified),
+            "reason": self.reason,
+            "winner_mean": round(self.winner_mean, 6) if self.winner_mean is not None else None,
+            "winner_n": int(self.winner_n),
+            "winner_width": round(self.winner_width, 6) if self.winner_width is not None else None,
+            "runner_up_arm_id": self.runner_up_arm_id,
+            "runner_up_mean": (
+                round(self.runner_up_mean, 6) if self.runner_up_mean is not None else None
+            ),
+            "runner_up_n": int(self.runner_up_n),
+            "runner_up_width": (
+                round(self.runner_up_width, 6) if self.runner_up_width is not None else None
+            ),
+            "separation_margin": (
+                round(self.separation_margin, 6) if self.separation_margin is not None else None
+            ),
+            "active_arms": list(self.active_arms),
+            "eliminated_arms": list(self.eliminated_arms),
+            "alpha": round(self.alpha, 6),
+            "delta_prime": round(self.delta_prime, 6),
+            "ts_utc": self.ts_utc,
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        winner_arm_id: str | None,
+        verified: bool,
+        reason: str,
+        winner_mean: float | None,
+        winner_n: int,
+        winner_width: float | None,
+        runner_up_arm_id: str | None,
+        runner_up_mean: float | None,
+        runner_up_n: int,
+        runner_up_width: float | None,
+        separation_margin: float | None,
+        active_arms: Sequence[str],
+        eliminated_arms: Sequence[str],
+        alpha: float,
+        delta_prime: float,
+        now_utc: str | None = None,
+    ) -> BAIPromotionVerdictV1:
+        ts = str(now_utc).strip() if now_utc else _utc_now_iso()
+        active_t = tuple(str(a) for a in active_arms)
+        eliminated_t = tuple(str(a) for a in eliminated_arms)
+        w_mean = float(winner_mean) if winner_mean is not None else None
+        w_width = float(winner_width) if winner_width is not None else None
+        ru_mean = float(runner_up_mean) if runner_up_mean is not None else None
+        ru_width = float(runner_up_width) if runner_up_width is not None else None
+        sep = float(separation_margin) if separation_margin is not None else None
+        body = {
+            "schema_version": "bai_promotion_verdict_v1",
+            "winner_arm_id": winner_arm_id,
+            "verified": bool(verified),
+            "reason": str(reason),
+            "winner_mean": round(w_mean, 6) if w_mean is not None else None,
+            "winner_n": int(winner_n),
+            "winner_width": round(w_width, 6) if w_width is not None else None,
+            "runner_up_arm_id": runner_up_arm_id,
+            "runner_up_mean": round(ru_mean, 6) if ru_mean is not None else None,
+            "runner_up_n": int(runner_up_n),
+            "runner_up_width": round(ru_width, 6) if ru_width is not None else None,
+            "separation_margin": round(sep, 6) if sep is not None else None,
+            "active_arms": list(active_t),
+            "eliminated_arms": list(eliminated_t),
+            "alpha": round(float(alpha), 6),
+            "delta_prime": round(float(delta_prime), 6),
+            "ts_utc": ts,
+        }
+        digest = _canonical_sha256(body)
+        return cls(
+            winner_arm_id=winner_arm_id,
+            verified=bool(verified),
+            reason=str(reason),
+            winner_mean=w_mean,
+            winner_n=int(winner_n),
+            winner_width=w_width,
+            runner_up_arm_id=runner_up_arm_id,
+            runner_up_mean=ru_mean,
+            runner_up_n=int(runner_up_n),
+            runner_up_width=ru_width,
+            separation_margin=sep,
+            active_arms=active_t,
+            eliminated_arms=eliminated_t,
+            alpha=float(alpha),
+            delta_prime=float(delta_prime),
+            ts_utc=ts,
+            receipt_sha256=digest,
         )
 
 
@@ -720,6 +1007,162 @@ class NormalMixtureBAIRacer:
             "stopped": self._winner is not None,
         }
 
+    def verify_winner_promotion(
+        self,
+        *,
+        min_observations: int = 1,
+        now_utc: str | None = None,
+    ) -> BAIPromotionVerdictV1:
+        """Verify whether the current winner satisfies anytime-valid promotion criteria."""
+        min_obs = max(1, int(min_observations))
+        active = self.active_arms
+        eliminated = self.eliminated_arms
+        winner_id = self._winner
+
+        if winner_id is None or winner_id not in self._arms:
+            return BAIPromotionVerdictV1.create(
+                winner_arm_id=None,
+                verified=False,
+                reason="no_statistically_verified_winner",
+                winner_mean=None,
+                winner_n=0,
+                winner_width=None,
+                runner_up_arm_id=None,
+                runner_up_mean=None,
+                runner_up_n=0,
+                runner_up_width=None,
+                separation_margin=None,
+                active_arms=active,
+                eliminated_arms=eliminated,
+                alpha=self.alpha,
+                delta_prime=self.delta_prime,
+                now_utc=now_utc,
+            )
+
+        winner_st = self._arms[winner_id]
+        winner_width = self.width_for(winner_st.n) if winner_st.n >= 1 else None
+        winner_mean = winner_st.mean if winner_st.n >= 1 else None
+
+        other_observed = [
+            self._arms[aid]
+            for aid in self._arm_order
+            if aid != winner_id and self._arms[aid].n >= 1
+        ]
+        runner_up = (
+            max(
+                other_observed,
+                key=lambda s: (s.mean, s.n, -self._arm_order.index(s.arm_id)),
+            )
+            if other_observed
+            else None
+        )
+        runner_up_width = self.width_for(runner_up.n) if runner_up is not None else None
+
+        separation_margin: float | None = None
+        if (
+            winner_st.n >= 1
+            and winner_width is not None
+            and runner_up is not None
+            and runner_up_width is not None
+        ):
+            if winner_st.n == runner_up.n:
+                separation_margin = (winner_st.mean - runner_up.mean) - winner_width
+            else:
+                separation_margin = (winner_st.mean - winner_width) - (
+                    runner_up.mean + runner_up_width
+                )
+
+        verified = True
+        reason = "anytime_valid_bai_verified"
+
+        if winner_st.status != "ACTIVE":
+            verified = False
+            reason = "winner_not_active"
+        elif self.placebo_arm_id is not None and winner_id == self.placebo_arm_id:
+            verified = False
+            reason = "winner_is_placebo"
+        elif winner_st.n < min_obs:
+            verified = False
+            reason = "insufficient_observations"
+        elif len(self._arms) >= 2:
+            for aid in self._arm_order:
+                if aid == winner_id:
+                    continue
+                other = self._arms[aid]
+                if other.status == "ELIMINATED":
+                    continue
+                within_eps = (
+                    self.epsilon > 0.0
+                    and other.n >= 1
+                    and (winner_st.mean - other.mean) + self.width_for(other.n) <= self.epsilon
+                )
+                if not within_eps:
+                    verified = False
+                    reason = "uneliminated_competitors_remain"
+                    break
+
+        return BAIPromotionVerdictV1.create(
+            winner_arm_id=winner_id,
+            verified=verified,
+            reason=reason,
+            winner_mean=winner_mean,
+            winner_n=winner_st.n,
+            winner_width=winner_width,
+            runner_up_arm_id=runner_up.arm_id if runner_up is not None else None,
+            runner_up_mean=runner_up.mean if runner_up is not None else None,
+            runner_up_n=runner_up.n if runner_up is not None else 0,
+            runner_up_width=runner_up_width,
+            separation_margin=separation_margin,
+            active_arms=active,
+            eliminated_arms=eliminated,
+            alpha=self.alpha,
+            delta_prime=self.delta_prime,
+            now_utc=now_utc,
+        )
+
+    def build_retirement_receipts(
+        self,
+        *,
+        ttl_days: int = DEFAULT_RETIREMENT_TTL_DAYS,
+        now_utc: str | None = None,
+    ) -> list[BAIRetirementReceiptV1]:
+        """Build tamper-evident retirement receipts with TTL expiry for all eliminated arms."""
+        out: list[BAIRetirementReceiptV1] = []
+        for r in self._receipts:
+            reason = (
+                "bai_beaten_by_placebo"
+                if r.beaten_by_placebo
+                else "bai_anytime_valid_dominated"
+            )
+            recorded = str(now_utc).strip() if now_utc else (r.ts_utc or _utc_now_iso())
+            if r.leader_n == r.arm_n:
+                sep = (r.leader_mean - r.arm_mean) - r.leader_width
+            else:
+                sep = (r.leader_mean - r.leader_width) - (r.arm_mean + r.arm_width)
+            out.append(
+                BAIRetirementReceiptV1.create(
+                    arm_id=r.arm_id,
+                    reason=reason,
+                    leader_arm_id=r.leader_arm_id,
+                    arm_mean=r.arm_mean,
+                    arm_n=r.arm_n,
+                    arm_width=r.arm_width,
+                    leader_mean=r.leader_mean,
+                    leader_n=r.leader_n,
+                    leader_width=r.leader_width,
+                    separation_margin=sep,
+                    alpha=self.alpha,
+                    delta_prime=self.delta_prime,
+                    sigma=self.sigma,
+                    rho=self.rho,
+                    beaten_by_placebo=r.beaten_by_placebo,
+                    placebo_arm_id=r.placebo_arm_id,
+                    ttl_days=ttl_days,
+                    now_utc=recorded,
+                )
+            )
+        return out
+
     def to_dict(self) -> dict[str, Any]:
         recorded_ids = sorted(getattr(self, "_recorded_observation_ids", ()))
         return {
@@ -800,7 +1243,9 @@ class NormalMixtureBAIRacer:
     def _load_unlocked(cls, target: Path) -> NormalMixtureBAIRacer:
         raw = json.loads(target.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, Mapping):
-            raise ValueError(f"Expected JSON object in {target}, got {type(raw).__name__}")
+            raise ValueError(  # noqa: TRY004
+                f"Expected JSON object in {target}, got {type(raw).__name__}"
+            )
         return cls.from_dict(raw)
 
     def save(self, path: str | Path) -> Path:
@@ -842,6 +1287,88 @@ class NormalMixtureBAIRacer:
             return racer, result
 
 
+def race_specialist_variants(
+    variant_scores: Mapping[str, Sequence[float]],
+    *,
+    sigma: float | None = None,
+    rho: float = DEFAULT_BAI_RHO,
+    alpha: float = DEFAULT_BAI_ALPHA,
+    epsilon: float = 0.0,
+    min_observations: int = 1,
+    ttl_days: int = DEFAULT_RETIREMENT_TTL_DAYS,
+    now_utc: str | None = None,
+    placebo_arm_id: str | None = None,
+    enforce_placebo: bool = False,
+    negative_ledger_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run anytime-valid BAI racing across specialist variants with round-robin early stopping."""
+    if not variant_scores:
+        raise ValueError("variant_scores must contain at least one variant")
+
+    if sigma is None:
+        calibrated = calibrate_sigma_from_pilot(variant_scores)
+        effective_sigma = (
+            float(calibrated) if (math.isfinite(calibrated) and calibrated > 0.0) else 0.5
+        )
+    else:
+        effective_sigma = float(sigma)
+
+    racer = NormalMixtureBAIRacer(
+        list(variant_scores.keys()),
+        sigma=effective_sigma,
+        rho=rho,
+        alpha=alpha,
+        epsilon=epsilon,
+        placebo_arm_id=placebo_arm_id,
+        enforce_placebo=enforce_placebo,
+        negative_ledger_path=negative_ledger_path,
+    )
+
+    score_lists: dict[str, list[float]] = {
+        str(k): [float(v) for v in seq] for k, seq in variant_scores.items()
+    }
+    max_len = max((len(seq) for seq in score_lists.values()), default=0)
+    evaluations_used = 0
+
+    for idx in range(max_len):
+        if racer.winner is not None:
+            break
+        for aid in racer._arm_order:
+            if racer.winner is not None:
+                break
+            if racer._arms[aid].status != "ACTIVE":
+                continue
+            seq = score_lists.get(aid)
+            if seq is None or idx >= len(seq):
+                continue
+            racer.record(aid, seq[idx])
+            evaluations_used += 1
+
+    verdict = racer.verify_winner_promotion(
+        min_observations=min_observations,
+        now_utc=now_utc,
+    )
+    receipts = racer.build_retirement_receipts(
+        ttl_days=ttl_days,
+        now_utc=now_utc,
+    )
+
+    return {
+        "winner_arm_id": verdict.winner_arm_id if verdict.verified else None,
+        "verified": verdict.verified,
+        "promotion_verdict": verdict.to_dict(),
+        "retirement_receipts": [r.to_dict() for r in receipts],
+        "active_arms": list(racer.active_arms),
+        "eliminated_arms": list(racer.eliminated_arms),
+        "arm_stats": {aid: racer.arm_stats(aid) for aid in racer._arm_order},
+        "stopped": racer.winner is not None,
+        "evaluations_used": evaluations_used,
+        "sigma": racer.sigma,
+        "alpha": racer.alpha,
+        "rho": racer.rho,
+    }
+
+
 def run_persona_oracle_probe(**kwargs: Any) -> dict[str, Any]:
     """Delegate to the live 4-arm divergent synthesis & anti-sycophancy oracle."""
     from .live_persona_oracle import run_persona_oracle_probe as _run_oracle
@@ -860,17 +1387,21 @@ def run_table2_persona_sensitivity_pilot(**kwargs: Any) -> dict[str, Any]:
 
 
 __all__ = [
-    "BAIEliminationReceiptV1",
     "DEFAULT_BAI_ALPHA",
     "DEFAULT_BAI_RHO",
     "DEFAULT_NEGATIVE_LEDGER_REL",
     "DEFAULT_PLACEBO_ARM_ID",
+    "DEFAULT_RETIREMENT_TTL_DAYS",
+    "BAIEliminationReceiptV1",
+    "BAIPromotionVerdictV1",
+    "BAIRetirementReceiptV1",
     "NormalMixtureBAIRacer",
     "calibrate_sigma_from_pilot",
     "ensure_placebo_arm",
     "format_bai_arm_key",
     "normal_mixture_cs_width",
     "parse_bai_arm_key",
+    "race_specialist_variants",
     "run_persona_oracle_probe",
     "run_table2_persona_sensitivity_pilot",
     "validate_bai_context_key",

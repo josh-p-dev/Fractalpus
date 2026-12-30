@@ -9,15 +9,15 @@ Jev-1.16.0 refinement.
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 import fnmatch
 import hashlib
 import os
-from pathlib import Path
 import posixpath
 import re
 import textwrap
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -33,7 +33,10 @@ from fractalpus.effective_work import (
     PROVENANCE_LIVE,
     PROVENANCE_SYNTHETIC,
 )
-from fractalpus.octopus_ledger.emitter import normalize_provenance, record_organ_activation
+from fractalpus.octopus_ledger.emitter import (
+    normalize_provenance,
+    record_organ_activation,
+)
 from fractalpus.quorum_policy import BallotOutcome, QuorumBallot, QuorumResult
 
 
@@ -215,7 +218,7 @@ def parse_unified_diff(diff_text: str) -> list[DiffFileChunk]:
             _flush()
             parts = line.split()
             raw_path = parts[3] if len(parts) >= 4 else ""
-            current_file = raw_path[2:] if raw_path.startswith("b/") else raw_path
+            current_file = raw_path.removeprefix("b/")
             added = []
             removed = []
             raw_lines = [line]
@@ -225,7 +228,7 @@ def parse_unified_diff(diff_text: str) -> list[DiffFileChunk]:
         if line.startswith("+++ "):
             path_part = line[4:].strip()
             if path_part != "/dev/null":
-                normalized = path_part[2:] if path_part.startswith("b/") else path_part
+                normalized = path_part.removeprefix("b/")
                 if current_file is None:
                     current_file = normalized
                 else:
@@ -258,7 +261,7 @@ def parse_unified_diff(diff_text: str) -> list[DiffFileChunk]:
 
     if not chunks and diff_text.strip():
         fallback_added = tuple(
-            (idx + 1, ln[1:] if ln.startswith("+") else ln)
+            (idx + 1, ln.removeprefix("+"))
             for idx, ln in enumerate(diff_text.splitlines())
             if ln.strip()
         )
@@ -1118,9 +1121,7 @@ def verify_packaging_compat(
                 stripped = text.strip()
                 if stripped.startswith("try:"):
                     in_try_block = True
-                elif stripped.startswith("except"):
-                    in_try_block = False
-                elif not text.startswith((" ", "\t")) and stripped:
+                elif stripped.startswith("except") or not text.startswith((" ", "\t")) and stripped:
                     in_try_block = False
 
                 if _SYS_PATH_HACK_RE.search(text):
@@ -1618,3 +1619,188 @@ def benchmark_diff_corpus(
         token_cost_ratio=token_ratio,
         per_case_results=tuple(per_case),
     )
+
+
+# ---------------------------------------------------------------------------
+# Composable Multi-Candidate Behavioral Verification & Winner Selection
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CandidateVerificationResult:
+    """Verification outcome for a single candidate patch or code snippet."""
+
+    candidate_id: str
+    score: float
+    report: BoNMAVReport
+    approved: bool
+    hard_vetoed: bool
+    vetoed_by: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "candidate_id": self.candidate_id,
+            "score": float(self.score),
+            "report": self.report.to_dict(),
+            "approved": self.approved,
+            "hard_vetoed": self.hard_vetoed,
+            "vetoed_by": list(self.vetoed_by),
+        }
+
+
+@dataclass(frozen=True)
+class MultiCandidateSelection:
+    """Aggregated multi-candidate verification and deterministic winner selection."""
+
+    winner_id: str | None
+    winner_report: BoNMAVReport | None
+    winner_score: float
+    candidates: tuple[CandidateVerificationResult, ...]
+    rejected_ids: tuple[str, ...]
+    vetoed_ids: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "winner_id": self.winner_id,
+            "winner_report": self.winner_report.to_dict() if self.winner_report is not None else None,
+            "winner_score": float(self.winner_score),
+            "candidates": [c.to_dict() for c in self.candidates],
+            "rejected_ids": list(self.rejected_ids),
+            "vetoed_ids": list(self.vetoed_ids),
+        }
+
+
+def _code_to_synthetic_diff(code: str, file_path: str = "candidate.py") -> str:
+    """Wrap raw Python code as a unified diff when no patch_diff is provided."""
+    lines = code.splitlines()
+    if not lines:
+        return ""
+    norm_path = file_path.strip() or "candidate.py"
+    header = [
+        f"diff --git a/{norm_path} b/{norm_path}",
+        "--- /dev/null",
+        f"+++ b/{norm_path}",
+        f"@@ -0,0 +1,{len(lines)} @@",
+    ]
+    return "\n".join([*header, *(f"+{line}" for line in lines)]) + "\n"
+
+
+class BoNMAVVerifier:
+    """Composable BoN-MAV verifier for diffs and multi-candidate selection."""
+
+    _DEFAULT_CANDIDATE_ASPECTS: tuple[str, ...] = (
+        "behavioral_invariants",
+        "privacy_security_rails",
+    )
+
+    def __init__(
+        self,
+        *,
+        aspects: Sequence[str] | None = None,
+        use_jev: bool = False,
+        best_of_n: int = 1,
+        provenance: str = PROVENANCE_LIVE,
+        repo_root: Path | str | None = None,
+        use_native_quality_gates: bool | None = None,
+    ) -> None:
+        self.aspects: tuple[str, ...] | None = tuple(aspects) if aspects is not None else None
+        self.use_jev = use_jev
+        self.best_of_n = best_of_n
+        self.provenance = provenance
+        self.repo_root = repo_root
+        self.use_native_quality_gates = use_native_quality_gates
+
+    def verify_diff(
+        self,
+        diff_text: str,
+        *,
+        aspects: Sequence[str] | None = None,
+        use_jev: bool | None = None,
+        best_of_n: int | None = None,
+        provenance: str | None = None,
+    ) -> BoNMAVReport:
+        """Verify a unified diff using configured defaults with per-call overrides."""
+        return verify_diff(
+            diff_text,
+            aspects=self.aspects if aspects is None else aspects,
+            use_jev=self.use_jev if use_jev is None else use_jev,
+            best_of_n=self.best_of_n if best_of_n is None else best_of_n,
+            repo_root=self.repo_root,
+            use_native_quality_gates=self.use_native_quality_gates,
+            provenance=self.provenance if provenance is None else provenance,
+        )
+
+    def verify_candidate(
+        self,
+        candidate_id: str,
+        *,
+        code: str = "",
+        patch_diff: str = "",
+        score: float = 0.0,
+        file_path: str = "candidate.py",
+    ) -> CandidateVerificationResult:
+        """Verify a single candidate via its unified diff or synthesized code diff."""
+        diff_text = (
+            patch_diff
+            if patch_diff.strip()
+            else _code_to_synthetic_diff(code, file_path=file_path)
+        )
+        candidate_aspects = (
+            self.aspects if self.aspects is not None else self._DEFAULT_CANDIDATE_ASPECTS
+        )
+        report = self.verify_diff(diff_text, aspects=candidate_aspects)
+        return CandidateVerificationResult(
+            candidate_id=candidate_id,
+            score=float(score),
+            report=report,
+            approved=report.approved,
+            hard_vetoed=bool(report.vetoed_by),
+            vetoed_by=report.vetoed_by,
+        )
+
+    def select_verified_winner(
+        self,
+        candidates: Sequence[Mapping[str, Any]],
+    ) -> MultiCandidateSelection:
+        """Verify all candidates and select the highest-scoring approved non-vetoed winner."""
+        results: list[CandidateVerificationResult] = []
+        for cand in candidates:
+            cid = str(cand["candidate_id"])
+            code = str(cand.get("code", "") or "")
+            patch_diff = str(cand.get("patch_diff", "") or "")
+            score = float(cand.get("score", 0.0))
+            file_path = str(cand.get("file_path", "candidate.py") or "candidate.py")
+            results.append(
+                self.verify_candidate(
+                    cid,
+                    code=code,
+                    patch_diff=patch_diff,
+                    score=score,
+                    file_path=file_path,
+                )
+            )
+
+        rejected_ids = tuple(r.candidate_id for r in results if not r.approved)
+        vetoed_ids = tuple(r.candidate_id for r in results if r.hard_vetoed)
+        eligible = [r for r in results if r.approved and not r.hard_vetoed]
+        eligible.sort(key=lambda c: (-c.score, c.candidate_id))
+
+        if eligible:
+            winner = eligible[0]
+            return MultiCandidateSelection(
+                winner_id=winner.candidate_id,
+                winner_report=winner.report,
+                winner_score=winner.score,
+                candidates=tuple(results),
+                rejected_ids=rejected_ids,
+                vetoed_ids=vetoed_ids,
+            )
+
+        return MultiCandidateSelection(
+            winner_id=None,
+            winner_report=None,
+            winner_score=0.0,
+            candidates=tuple(results),
+            rejected_ids=rejected_ids,
+            vetoed_ids=vetoed_ids,
+        )

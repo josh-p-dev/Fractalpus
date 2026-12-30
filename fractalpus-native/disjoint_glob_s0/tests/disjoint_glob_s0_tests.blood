@@ -1,0 +1,113 @@
+namespace disjoint_glob_s0
+
+test "disjoint exact paths and 250 lanes" {
+    provide { std.sys.Host } {
+        let lanes: Vec<LaneInput> = Vec.with_capacity(250)
+        for i in 0..250 {
+            lanes.push(LaneInput {
+                slot: "lane-$i"
+                files: .Some(["src/mod_$i/file_$i.py"])
+                owned_globs: .None
+                dependencies: .None
+            })
+        }
+        let resp = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: lanes
+            active_locks: .None
+        })
+        assert(resp.ok)
+        assert(resp.lane_count == 250)
+        assert(resp.disjoint_verified)
+        assert(resp.overlap_count == 0)
+        assert(resp.lock_conflicts.len() == 0)
+        assert(resp.merge_conflict_count == 0)
+    }
+}
+
+test "exact path, dir prefix, glob, duplicate slot, and lock conflicts" {
+    provide { std.sys.Host } {
+        let lanes: Vec<LaneInput> = [
+            LaneInput {
+                slot: "worker-a"
+                files: .Some(["src/core/app.py", "src/utils/"])
+                owned_globs: .Some(["tests/**/*.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "worker-b"
+                files: .Some(["./src/core/app.py", "src/utils/helper.py", "tests/unit/test_a.py"])
+                owned_globs: .Some(["docs/*.md"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "worker-a"
+                files: .Some(["README.md"])
+                owned_globs: .None
+                dependencies: .None
+            }
+        ]
+        let locks: Vec<ActiveLockInput> = [
+            ActiveLockInput { path: "src/core/app.py", owner: "worker-z" }
+            ActiveLockInput { path: "docs/guide.md", owner: "worker-z" }
+            ActiveLockInput { path: "src/core/app.py", owner: "worker-a" }
+        ]
+        let resp = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: lanes
+            active_locks: .Some(locks)
+        })
+        assert(resp.ok)
+        assert(resp.lane_count == 3)
+        assert(!resp.disjoint_verified)
+        assert(resp.overlap_count >= 4)
+        assert(resp.lock_conflicts.len() >= 2)
+        assert(resp.merge_conflict_count >= 4)
+    }
+}
+
+test "glob vs glob overlap and non-overlap" {
+    provide { std.sys.Host } {
+        let disjoint_lanes: Vec<LaneInput> = [
+            LaneInput {
+                slot: "a"
+                files: .None
+                owned_globs: .Some(["src/alpha/*.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "b"
+                files: .None
+                owned_globs: .Some(["src/beta/*.py"])
+                dependencies: .None
+            }
+        ]
+        let r1 = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: disjoint_lanes
+            active_locks: .None
+        })
+        assert(r1.ok && r1.disjoint_verified && r1.overlap_count == 0)
+
+        let overlapping_lanes: Vec<LaneInput> = [
+            LaneInput {
+                slot: "a"
+                files: .None
+                owned_globs: .Some(["src/**/test_?.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "b"
+                files: .None
+                owned_globs: .Some(["src/sub/test_1.py"])
+                dependencies: .None
+            }
+        ]
+        let r2 = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: overlapping_lanes
+            active_locks: .None
+        })
+        assert(r2.ok && !r2.disjoint_verified && r2.overlap_count == 1)
+    }
+}

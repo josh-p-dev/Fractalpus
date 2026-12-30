@@ -15,12 +15,12 @@ Ensures:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
-from pathlib import Path
 import re
 import subprocess
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fractalpus.intel.openrouter_client import redact_egress_text
@@ -218,6 +218,51 @@ def scrub_secrets_and_paths(text: str) -> tuple[str, int]:
     return cleaned, redactions
 
 
+def scrub_payload_secrets_and_paths(payload: Any) -> tuple[Any, int]:
+    """Recursively scrub secrets and local home paths across nested payloads.
+
+    Handles ``str``, ``Mapping`` (both keys and values), ``list``, ``tuple``,
+    and ``set`` while preserving container types (``dict``, ``list``, ``tuple``,
+    ``set``). Returns ``(scrubbed_payload, total_redactions)``.
+    """
+    if isinstance(payload, str):
+        return scrub_secrets_and_paths(payload)
+    if isinstance(payload, Mapping):
+        total = 0
+        out_dict: dict[Any, Any] = {}
+        for k, v in payload.items():
+            sk, kr = scrub_payload_secrets_and_paths(k)
+            sv, vr = scrub_payload_secrets_and_paths(v)
+            total += kr + vr
+            out_dict[sk] = sv
+        return out_dict, total
+    if isinstance(payload, list):
+        total = 0
+        out_list: list[Any] = []
+        for item in payload:
+            si, ir = scrub_payload_secrets_and_paths(item)
+            total += ir
+            out_list.append(si)
+        return out_list, total
+    if isinstance(payload, tuple):
+        total = 0
+        out_items: list[Any] = []
+        for item in payload:
+            si, ir = scrub_payload_secrets_and_paths(item)
+            total += ir
+            out_items.append(si)
+        return tuple(out_items), total
+    if isinstance(payload, set):
+        total = 0
+        out_set: set[Any] = set()
+        for item in payload:
+            si, ir = scrub_payload_secrets_and_paths(item)
+            total += ir
+            out_set.add(si)
+        return out_set, total
+    return payload, 0
+
+
 def _run_git(repo_root: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo_root), *args],
@@ -281,6 +326,10 @@ def _resolve_git_exclude_file(repo_root: Path) -> tuple[bool, Path | None]:
 def resolve_airgap_dir(repo_root: str | Path) -> Path:
     """Resolve ``<repo_root>/.ops/intent_archaeology`` and verify containment."""
     root = Path(repo_root).resolve()
+    if (root / ".ops").is_symlink() or (root / AIRGAP_REL_DIR).is_symlink():
+        raise AirgapViolationError(
+            f"Airgap storage path must not traverse or be a symlink under {root}"
+        )
     target = (root / AIRGAP_REL_DIR).resolve()
     if not target.is_relative_to(root):
         raise AirgapViolationError(
@@ -303,6 +352,10 @@ def ensure_airgap_exclude(
 
     Raises :class:`AirgapViolationError` if either check fails in a git repository.
     """
+    if "/" in probe_filename or "\\" in probe_filename or ".." in probe_filename:
+        raise AirgapViolationError(
+            f"Invalid probe_filename {probe_filename!r}: must not contain '/', '\\', or '..'."
+        )
     root = Path(repo_root).resolve()
     storage_dir = resolve_airgap_dir(root)
     is_git, exclude_path = _resolve_git_exclude_file(root)
@@ -593,6 +646,7 @@ __all__ = [
     "assert_public_plan_airgap",
     "ensure_airgap_exclude",
     "resolve_airgap_dir",
+    "scrub_payload_secrets_and_paths",
     "scrub_secrets_and_paths",
     "verify_public_plan_airgap",
 ]

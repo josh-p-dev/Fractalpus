@@ -17,14 +17,14 @@ Implements:
 
 from __future__ import annotations
 
+import json
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-import json
 from pathlib import Path
 from typing import Any
-import uuid
 
 from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
@@ -46,7 +46,9 @@ from fractalpus.intent_archaeology.airgap import (
 from fractalpus.intent_archaeology.harvesters import HarvestedPromptV1
 
 try:
-    from fractalpus.squads.personality_chemistry import MAKINO_SAKAI_A2_SYNTHESIZER_PROFILE
+    from fractalpus.squads.personality_chemistry import (
+        MAKINO_SAKAI_A2_SYNTHESIZER_PROFILE,
+    )
 except Exception:  # noqa: BLE001
     MAKINO_SAKAI_A2_SYNTHESIZER_PROFILE = None
 
@@ -289,7 +291,7 @@ def load_prompts_corpus(repo_root: str | Path) -> list[HarvestedPromptV1]:
                     f"Malformed JSONL record in {corpus_path} at line {line_no}: {exc}"
                 ) from exc
             if not isinstance(obj, Mapping):
-                raise ValueError(
+                raise ValueError(  # noqa: TRY004
                     f"Non-object JSONL record in {corpus_path} at line {line_no}"
                 )
             prompts.append(HarvestedPromptV1.from_dict(obj))
@@ -344,6 +346,98 @@ def chunk_prompts_lossless(
     return chunks, receipt
 
 
+def _scrub_nested(value: Any) -> Any:
+    """Recursively scrub secrets and local home paths using ``scrub_secrets_and_paths``."""
+    if isinstance(value, str):
+        return scrub_secrets_and_paths(value)[0]
+    if isinstance(value, Mapping):
+        return {
+            (_scrub_nested(k) if isinstance(k, str) else k): _scrub_nested(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_nested(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_nested(item) for item in value)
+    if isinstance(value, set):
+        return {_scrub_nested(item) for item in value}
+    return value
+
+
+def summarize_repo_goal_drift(
+    requirements: Sequence[RecoveredRequirementV1],
+    *,
+    receipt_verification: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deterministically summarize repo-goal vs live-code drift across requirements."""
+    verdict_counts: dict[str, int] = {state.value: 0 for state in VerdictState}
+    for req in requirements:
+        verdict_counts[req.verdict.value] = verdict_counts.get(req.verdict.value, 0) + 1
+
+    realized_count = verdict_counts[VerdictState.REALIZED_LIVE.value]
+    dropped_count = verdict_counts[VerdictState.DROPPED.value]
+    hollowed_out_count = verdict_counts[VerdictState.HOLLOWED_OUT.value]
+    repeated_friction_count = verdict_counts[VerdictState.REPEATED_FRICTION.value]
+    actionable_reqs = [req for req in requirements if req.verdict in ACTIONABLE_VERDICTS]
+    actionable_count = len(actionable_reqs)
+
+    friction_reqs = sorted(
+        (
+            req
+            for req in requirements
+            if req.repeat_count > 1 or req.verdict == VerdictState.REPEATED_FRICTION
+        ),
+        key=lambda r: (-r.repeat_count, r.priority, r.req_id),
+    )
+    top_repeated_friction = [
+        {
+            "req_id": req.req_id,
+            "title": req.title,
+            "repeat_count": int(req.repeat_count),
+            "verdict": req.verdict.value,
+            "priority": req.priority,
+            "receipt_refs": [r.format_ref() for r in req.receipts],
+        }
+        for req in friction_reqs
+    ]
+
+    unfulfilled_sorted = sorted(
+        actionable_reqs,
+        key=lambda r: (r.priority, r.verdict.value, r.req_id),
+    )
+    unfulfilled_goals = [
+        {
+            "req_id": req.req_id,
+            "title": req.title,
+            "verdict": req.verdict.value,
+            "priority": req.priority,
+            "receipt_refs": [r.format_ref() for r in req.receipts],
+            "target_files": list(req.target_files),
+        }
+        for req in unfulfilled_sorted
+    ]
+
+    receipt_integrity_ok = (
+        bool(receipt_verification.get("all_receipts_verified"))
+        if receipt_verification is not None
+        else True
+    )
+
+    return {
+        "total_requirements": len(requirements),
+        "actionable_count": actionable_count,
+        "realized_count": realized_count,
+        "dropped_count": dropped_count,
+        "hollowed_out_count": hollowed_out_count,
+        "repeated_friction_count": repeated_friction_count,
+        "verdict_counts": verdict_counts,
+        "has_unfulfilled_goals": actionable_count > 0,
+        "top_repeated_friction": top_repeated_friction,
+        "unfulfilled_goals": unfulfilled_goals,
+        "receipt_integrity_ok": receipt_integrity_ok,
+    }
+
+
 def verify_audit_receipts(
     repo_root: str | Path,
     requirements: Sequence[RecoveredRequirementV1],
@@ -392,17 +486,32 @@ def verify_audit_receipts(
                     "reason": "receipt_file_not_found",
                 })
                 continue
-            if receipt.line_start is not None:
+            if receipt.line_start is not None or receipt.line_end is not None:
                 try:
                     line_count = len(target.read_text(encoding="utf-8", errors="replace").splitlines())
                 except OSError:
                     line_count = 0
-                if receipt.line_start < 1 or receipt.line_start > max(1, line_count):
+                max_line = max(1, line_count)
+                if receipt.line_start is not None and (receipt.line_start < 1 or receipt.line_start > max_line):
                     all_ok = False
                     unverified_items.append({
                         "req_id": req.req_id,
                         "file_path": rel,
                         "line_start": receipt.line_start,
+                        "line_count": line_count,
+                        "reason": "receipt_line_out_of_bounds",
+                    })
+                if receipt.line_end is not None and (
+                    receipt.line_end < 1
+                    or receipt.line_end > max_line
+                    or (receipt.line_start is not None and receipt.line_end < receipt.line_start)
+                ):
+                    all_ok = False
+                    unverified_items.append({
+                        "req_id": req.req_id,
+                        "file_path": rel,
+                        "line_start": receipt.line_start,
+                        "line_end": receipt.line_end,
                         "line_count": line_count,
                         "reason": "receipt_line_out_of_bounds",
                     })
@@ -450,8 +559,8 @@ def build_dyad_manifest(
         "",
         f"- **Target Repo:** `{root.as_posix()}`",
         f"- **Corpus Path (Local Airgapped):** `{corpus_path.as_posix()}`",
-        f"- **Coverage Mandate:** Read **100%** of `{coverage.total_records}` records "
-        f"(`{coverage.total_chars}` chars, `truncated_bytes == 0`). **ZERO skimming, ZERO sampling, ZERO `[:3500]` truncation.**",
+        (f"- **Coverage Mandate:** Read **100%** of `{coverage.total_records}` records "
+        f"(`{coverage.total_chars}` chars, `truncated_bytes == 0`). **ZERO skimming, ZERO sampling, ZERO `[:3500]` truncation.**"),
         f"- **Output JSON:** `{a1_out.as_posix()}`",
         "",
         "## Mission",
@@ -463,9 +572,9 @@ def build_dyad_manifest(
         "6. Output clean first-principles engineering requirements (NEVER copy raw private rants or secrets into public-safe summaries).",
         "",
         "## Output Schema (`a1_archaeology_extract.json`)",
-        "Emit JSON with `coverage` (`records_read == total_records`, `truncated_bytes == 0`), `requirements[]` "
+        ("Emit JSON with `coverage` (`records_read == total_records`, `truncated_bytes == 0`), `requirements[]` "
         "(`req_id`, `title`, `summary`, `repeat_count`, `prompt_ids`, `target_files`, `rejected_paths`, `hollowing_risks`, `priority`), "
-        "and `rejected_paths_global[]`.",
+        "and `rejected_paths_global[]`."),
         "",
     ])
 
@@ -485,8 +594,8 @@ def build_dyad_manifest(
         "   - `DROPPED`: Requested/committed in prompt history but missing from the live codebase.",
         "   - `REPEATED_FRICTION`: Recurring failure/correction pattern requiring a permanent deterministic gate or graduated `smartscript.v2` portal.",
         "3. Attach concrete `receipts[]` (`file_path`, `line_start`, `line_end`, `receipt_type`, `summary`) for every `REALIZED_LIVE` and `HOLLOWED_OUT` verdict.",
-        "4. Recommend concrete Fractalpus organs per gap (`architect.wave_compile`, `auto-composer.smartscript_v2`, "
-        f"`{HOSTED_JEV_MODEL_ID}`, `openrouter.floor`, `epistemic.tablets`, `ghost_hands`, `deliverable_qa_gate`).",
+        ("4. Recommend concrete Fractalpus organs per gap (`architect.wave_compile`, `auto-composer.smartscript_v2`, "
+        f"`{HOSTED_JEV_MODEL_ID}`, `openrouter.floor`, `epistemic.tablets`, `ghost_hands`, `deliverable_qa_gate`)."),
         "5. Ensure all titles/summaries are clean first-principles engineering prose (Bucket-A airgap: zero verbatim user quotes, zero secrets, zero local home paths).",
         "",
     ])
@@ -653,7 +762,6 @@ def run_s2_floor_audit(
     chunk_results: list[tuple[int, dict[str, Any]]] = []
     s2_receipts: list[dict[str, Any]] = []
     records_completed = 0
-    chunks_completed = 0
     for idx, chunk in enumerate(chunks, start=1):
         serialized = json.dumps(
             [
@@ -692,7 +800,7 @@ def run_s2_floor_audit(
             partial_coverage = CoverageReceiptV1(
                 total_records=coverage.total_records,
                 records_read=records_completed,
-                chunks_processed=chunks_completed,
+                chunks_processed=idx - 1,
                 total_chars=coverage.total_chars,
                 truncated_bytes=0,
                 per_harness_counts=coverage.per_harness_counts,
@@ -707,7 +815,6 @@ def run_s2_floor_audit(
                 "rejected_paths": [],
                 "s2_receipts": s2_receipts,
             }
-        chunks_completed += 1
         records_completed += len(chunk)
         chunk_results.append((idx, dict(parsed)))
 
@@ -738,6 +845,12 @@ def run_s2_floor_audit(
             merged_reqs.append(req)
 
     receipt_audit = verify_audit_receipts(root, merged_reqs)
+    scrubbed_reqs = _scrub_nested([r.to_dict() for r in merged_reqs])
+    scrubbed_rejected = _scrub_nested(rejected_global)
+    drift_summary = summarize_repo_goal_drift(
+        [RecoveredRequirementV1.from_dict(r) for r in scrubbed_reqs],
+        receipt_verification=receipt_audit,
+    )
     return {
         "ok": True,
         "mode_executed": "s2_floor",
@@ -745,9 +858,10 @@ def run_s2_floor_audit(
         "model": OPENROUTER_FLOOR_MODEL,
         "provider": dict(OPENROUTER_FLOOR_PROVIDER),
         "coverage": coverage.to_dict(),
-        "requirements": [r.to_dict() for r in merged_reqs],
-        "rejected_paths": rejected_global,
+        "requirements": scrubbed_reqs,
+        "rejected_paths": scrubbed_rejected,
         "receipt_verification": receipt_audit,
+        "drift_summary": drift_summary,
         "s2_receipts": s2_receipts,
     }
 
@@ -926,13 +1040,7 @@ def run_audit_pipeline(
         }
     else:
         s2_out = run_s2_floor_audit(root, prompts, client=client)
-        if s2_out.get("ok"):
-            payload = {
-                **s2_out,
-                "airgap_lock": lock_receipt.to_dict(),
-                "dyad_manifest_path": dyad_manifest_path,
-            }
-        elif mode_norm == "s2":
+        if s2_out.get("ok") or mode_norm == "s2":
             payload = {
                 **s2_out,
                 "airgap_lock": lock_receipt.to_dict(),
@@ -953,6 +1061,20 @@ def run_audit_pipeline(
                 "rejected_paths": [],
             }
 
+    payload["requirements"] = _scrub_nested(payload.get("requirements") or [])
+    payload["rejected_paths"] = _scrub_nested(payload.get("rejected_paths") or [])
+    if "drift_summary" not in payload:
+        drift_reqs = [
+            RecoveredRequirementV1.from_dict(r)
+            for r in payload["requirements"]
+            if isinstance(r, Mapping)
+        ]
+        rv = payload.get("receipt_verification")
+        payload["drift_summary"] = summarize_repo_goal_drift(
+            drift_reqs,
+            receipt_verification=rv if isinstance(rv, Mapping) else None,
+        )
+
     audit_out_path = airgap_dir / AUDIT_REPORT_JSON_FILENAME
     report_md_path = airgap_dir / INTENT_GAP_REPORT_FILENAME
     payload["audit_json_path"] = _atomic_write_json(audit_out_path, payload)
@@ -964,12 +1086,12 @@ def run_audit_pipeline(
 __all__ = [
     "ACTIONABLE_VERDICTS",
     "AUDIT_REPORT_JSON_FILENAME",
-    "CoverageReceiptV1",
     "DYAD_MANIFEST_FILENAME",
-    "EvidenceReceiptV1",
     "INTENT_GAP_REPORT_FILENAME",
     "OPENROUTER_FLOOR_MODEL",
     "OPENROUTER_FLOOR_PROVIDER",
+    "CoverageReceiptV1",
+    "EvidenceReceiptV1",
     "RecoveredRequirementV1",
     "VerdictState",
     "build_dyad_manifest",
@@ -978,6 +1100,7 @@ __all__ = [
     "render_intent_gap_report",
     "run_audit_pipeline",
     "run_s2_floor_audit",
+    "summarize_repo_goal_drift",
     "verify_audit_receipts",
     "write_prompts_corpus",
 ]

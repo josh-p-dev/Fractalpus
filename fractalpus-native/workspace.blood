@@ -35,6 +35,7 @@ Workspace {
     "intel",
     "lifecycle",
     "world_ring_shm",
+    "dirty_tile_s0",
   ],
   toolchain: "0.0.23",
 }

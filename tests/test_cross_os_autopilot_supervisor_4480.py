@@ -62,13 +62,25 @@ def _kill_pid_exact(pid: int, timeout: float = 5.0) -> None:
         except OSError:
             return
         term_deadline = time.monotonic() + min(1.5, timeout)
-        while time.monotonic() < term_deadline and is_pid_alive(pid):
+        while time.monotonic() < term_deadline:
+            try:
+                waited, _ = os.waitpid(pid, os.WNOHANG)
+                if waited == pid:
+                    return
+            except ChildProcessError:
+                pass
+            if not is_pid_alive(pid):
+                return
             time.sleep(0.05)
         if is_pid_alive(pid):
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
     exit_deadline = time.monotonic() + timeout
     while time.monotonic() < exit_deadline and is_pid_alive(pid):
         time.sleep(0.05)

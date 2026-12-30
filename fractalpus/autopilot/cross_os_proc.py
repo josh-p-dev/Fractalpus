@@ -378,13 +378,25 @@ def _is_pid_alive_os_fallback(pid: int) -> bool:
             return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(
+                encoding="utf-8", errors="ignore"
+            )
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 1 :].split()
+                if fields and fields[0] in {"Z", "X", "x"}:
+                    return False
+        except OSError:
+            pass
+    return True
 
 
 def get_process_identity(pid: int) -> ProcessIdentity | None:

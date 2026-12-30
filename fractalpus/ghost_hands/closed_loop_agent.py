@@ -20,6 +20,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from fractalpus.ghost_hands.app_crucible import (
+    CrucibleReport,
+    SurfaceDescriptor,
+    UniversalAppCrucible,
+)
 from fractalpus.ghost_hands.delta_verifier import (
     DeltaVerificationResult,
     DeltaVerifier,
@@ -790,3 +795,79 @@ class ClosedLoopAgent:
             if res.paused or not res.success:
                 break
         return results
+
+    def run_crucible_self_check(
+        self,
+        *,
+        surfaces: Sequence[SurfaceDescriptor] = (),
+        repo_root: str | None = None,
+        output_dir: str | None = None,
+        require_native: bool = True,
+        menu_intent: str | None = None,
+        text_payload: str = "crucible-delta-probe",
+        cli_resolver: Callable[[], Any] | None = None,
+        display_probe: Callable[[], tuple[bool, str | None]] | None = None,
+        focus_probe: Any | None = None,
+        cursor_probe: Callable[[], tuple[int, int]] | None = None,
+    ) -> CrucibleReport:
+        """Run the Universal Desktop App Live Crucible through this agent's organs."""
+
+        def _dispatch(
+            action_kind: str,
+            surface: SurfaceDescriptor,
+            payload: dict[str, Any],
+        ) -> dict[str, Any]:
+            spec = InputActionSpec(
+                intent=str(payload.get("intent") or action_kind),
+                action_type=action_kind,
+                text=str(payload["text"]) if "text" in payload else None,
+                metadata=dict(payload),
+            )
+            target = dict(payload)
+            target.setdefault("surface_id", surface.surface_id)
+            if self.actuator is not None:
+                res = self.actuator(spec, target)
+                out = dict(res) if isinstance(res, Mapping) else {"ok": bool(res)}
+                out.setdefault("dispatched", bool(out.get("ok", True)))
+                return out
+            res = _default_win32_actuate(spec, target)
+            res.setdefault("dispatched", bool(res.get("ok", False)))
+            return res
+
+        def _observe(surface: SurfaceDescriptor) -> SurfaceDescriptor:
+            if self.observer is None:
+                return surface
+            obs = self.observer()
+            return SurfaceDescriptor(
+                surface_id=surface.surface_id,
+                hwnd=obs.hwnd if obs.hwnd is not None else surface.hwnd,
+                window_title=obs.window_title or surface.window_title,
+                window_origin_px=obs.window_origin_px,
+                viewport_size_px=surface.viewport_size_px,
+                dpi_scale=obs.dpi_scale,
+                desktop_name=surface.desktop_name,
+                menu_snapshot=obs.menu_snapshot or surface.menu_snapshot,
+                uia_snapshot=dict(obs.uia_snapshot) if obs.uia_snapshot else dict(surface.uia_snapshot),
+                uia_elements=obs.uia_elements or surface.uia_elements,
+                frame_png=obs.frame_png if obs.frame_png is not None else surface.frame_png,
+                metadata=dict(surface.metadata),
+            )
+
+        crucible = UniversalAppCrucible(
+            repo_root=repo_root,
+            output_dir=output_dir,
+            menu_discovery=self.menu_discovery,
+            delta_verifier=self.delta_verifier,
+            focus_probe=focus_probe,
+            cursor_probe=cursor_probe,
+            cli_resolver=cli_resolver,
+            display_probe=display_probe,
+            action_dispatcher=_dispatch,
+            surface_observer=_observe,
+        )
+        return crucible.run(
+            surfaces=surfaces,
+            require_native=require_native,
+            menu_intent=menu_intent,
+            text_payload=text_payload,
+        )

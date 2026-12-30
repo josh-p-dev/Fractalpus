@@ -40,6 +40,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.app_crucible import run_universal_app_crucible
 from fractalpus.ghost_hands.cdp_channel import find_chromium_executable
 from fractalpus.ghost_hands.dogfood_loopback_server import DogfoodLoopbackServer
 
@@ -1310,15 +1311,44 @@ def run_prove_live(
     output_dir: str | os.PathLike[str] | None = None,
     timeout_sec: float = 60.0,
     repo_root: str | os.PathLike[str] | None = None,
+    *,
+    crucible: bool = False,
+    crucible_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute both live Ghost Hands proofs and append an outcome receipt.
+    """Execute live Ghost Hands proofs (or the Universal App Crucible) and append a receipt.
 
-    Returns a structured receipt dictionary with ``verification_status`` set to
-    ``"LIVE_VERIFIED"`` only when both the native desktop proof and the real
-    browser proof pass with zero focus theft and zero cursor theft.
+    When ``crucible=True``, invokes :func:`run_universal_app_crucible` and
+    returns its structured JSON receipt (failing closed if native CLI or
+    display server is unavailable). Otherwise runs both the native desktop
+    proof and real browser proof, returning ``verification_status="LIVE_VERIFIED"``
+    only when both pass with zero focus theft and zero cursor theft.
     """
     started = time.monotonic()
     root = _resolve_repo_root(repo_root)
+
+    if crucible:
+        kwargs = dict(crucible_kwargs or {})
+        receipt = run_universal_app_crucible(
+            repo_root=root,
+            output_dir=output_dir,
+            **kwargs,
+        )
+        outcome_record = {
+            "command": "prove-live --crucible",
+            "backend": "ghost_hands_app_crucible",
+            "task_success": bool(receipt.get("ok")),
+            "verification_status": str(receipt.get("verification_status", "FAILED")),
+            "action_latency_ms": float(receipt.get("duration_ms", 0.0)),
+            "focus_stolen": bool(receipt.get("focus_stolen", False)),
+            "cursor_stolen": bool(receipt.get("cursor_stolen", False)),
+            "cursor_displacement_px": receipt.get("cursor_displacement_px", 0),
+            "timestamp_utc": str(receipt.get("timestamp_utc") or _utc_now_iso()),
+        }
+        outcomes_path = _append_outcome_log(root, outcome_record)
+        receipt["crucible"] = True
+        receipt["outcomes_log"] = _repo_rel(outcomes_path, root)
+        return receipt
+
     captures_dir = _resolve_output_dir(root, output_dir)
     per_proof_timeout = max(5.0, float(timeout_sec) / 2.0)
 
@@ -1363,10 +1393,71 @@ def run_prove_live(
     }
 
 
+prove_live = run_prove_live
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for ``python -m fractalpus.ghost_hands.prove_live``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="prove-live",
+        description="Run live Ghost Hands verification proofs or the Universal App Crucible.",
+    )
+    parser.add_argument(
+        "--crucible",
+        action="store_true",
+        help="Run the Universal Desktop App Live Crucible instead of legacy proofs.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON receipt.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional capture directory inside .ops/captures/.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Per-proof timeout in seconds (default: 60.0).",
+    )
+    parser.add_argument(
+        "--repo",
+        default=".",
+        help="Repository root path (default: '.').",
+    )
+    args = parser.parse_args(argv)
+    receipt = run_prove_live(
+        output_dir=args.output_dir,
+        timeout_sec=args.timeout,
+        repo_root=args.repo,
+        crucible=bool(args.crucible),
+    )
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        print(f"verification_status: {receipt.get('verification_status', 'FAILED')}")
+        print(f"ok: {receipt.get('ok', False)}")
+        if receipt.get("reason"):
+            print(f"reason: {receipt['reason']}")
+    return 0 if receipt.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
 __all__ = [
     "get_cursor_pos",
     "get_foreground_hwnd",
+    "main",
+    "prove_live",
     "run_browser_proof",
     "run_native_desktop_proof",
     "run_prove_live",
+    "run_universal_app_crucible",
 ]

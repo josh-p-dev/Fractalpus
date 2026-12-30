@@ -34,6 +34,7 @@ from fractalpus.smartscripts import recorder
 from fractalpus.smartscripts.dag import resolve_adaptive_concurrency
 
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+WINDOWS_PROMPT_STDIN_FILE_THRESHOLD_BYTES = 8192
 _VERDICT_MODES = {"challenger", "audit", "review"}
 _RECEIPT_LOCK = threading.Lock()
 
@@ -646,6 +647,28 @@ def _record_audit(
             result["astra_receipt"] = json.loads(path.read_text(encoding="utf-8"))
 
 
+def _prepare_codex_prompt_transport(
+    argv: Sequence[str],
+    prompt: str,
+    *,
+    staging_dir: Path,
+    is_windows: bool | None = None,
+) -> tuple[list[str], bytes, Path | None]:
+    """Keep codex argv compact and stage large prompts to a UTF-8 stdin file."""
+    prompt_bytes = prompt.encode("utf-8")
+    safe_argv = [str(arg) for arg in argv if str(arg) != prompt]
+    if "-" not in safe_argv:
+        safe_argv.append("-")
+    use_windows = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if (use_windows or len(prompt_bytes) > WINDOWS_PROMPT_STDIN_FILE_THRESHOLD_BYTES) and (
+        len(prompt_bytes) > WINDOWS_PROMPT_STDIN_FILE_THRESHOLD_BYTES
+    ):
+        prompt_file_path = Path(staging_dir) / "prompt_stdin.txt"
+        prompt_file_path.write_bytes(prompt_bytes)
+        return safe_argv, prompt_bytes, prompt_file_path
+    return safe_argv, prompt_bytes, None
+
+
 def _run_one(
     m: AstraMissionSpec, portable: ModuleType, exe: Path, ledger: Path, wave_id: str,
     *, issue_pr_receipt: bool = False, live_jev: bool | str = "auto",
@@ -674,7 +697,8 @@ def _run_one(
     data = b""
     # A stale report can never satisfy this invocation, even on a zero exit.
     with tempfile.TemporaryDirectory(dir=output.parent) as staging:
-        report = Path(staging) / "report.md"
+        staging_dir = Path(staging)
+        report = staging_dir / "report.md"
         argv = portable.build_codex_argv(
             codex_exe=exe, mode=m.mode, cwd=m.cwd, model=m.model, effort=effort,
             output_path=report, images=[], strict_config=False, ephemeral=False,
@@ -682,26 +706,46 @@ def _run_one(
             review_base=None, review_commit=None, review_uncommitted=False,
             review_title=None, has_prompt=True,
         )
-        with subprocess.Popen(
-            argv, cwd=m.cwd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE, start_new_session=os.name != "nt",
-            creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | _WIN32_NO_WINDOW
-                           if os.name == "nt" else 0),
-        ) as proc:
-            try:
-                parent = _emit(ledger, "invoked", execution_id, result.copy())
-                _, stderr = proc.communicate(m.prompt.encode("utf-8"), timeout=m.timeout_s)
-                result["exit_code"] = proc.returncode
-                if proc.returncode:
-                    limited = bool(re.search(rb"\b429\b|too many requests|rate limit", stderr, re.I))
-                    result["error"] = "rate_limited" if limited else "codex_failed"
-            except subprocess.TimeoutExpired:
-                result.update(exit_code=124, error="timeout", timed_out=True)
-            finally:
-                if proc.poll() is None:
-                    portable._kill_process_tree(proc)
+        safe_argv, prompt_bytes, prompt_file_path = _prepare_codex_prompt_transport(
+            argv, m.prompt, staging_dir=staging_dir,
+        )
+        prompt_fh = None
+        try:
+            if prompt_file_path is not None:
+                prompt_fh = prompt_file_path.open("rb")
+                result["prompt_transport"] = "stdin_file"
+                stdin_arg: Any = prompt_fh
+            else:
+                result["prompt_transport"] = "stdin_pipe"
+                stdin_arg = subprocess.PIPE
+            with subprocess.Popen(
+                safe_argv, cwd=m.cwd, stdin=stdin_arg, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, start_new_session=os.name != "nt",
+                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | _WIN32_NO_WINDOW
+                               if os.name == "nt" else 0),
+            ) as proc:
+                try:
+                    parent = _emit(ledger, "invoked", execution_id, result.copy())
+                    if prompt_fh is not None:
+                        _, stderr = proc.communicate(timeout=m.timeout_s)
+                    else:
+                        _, stderr = proc.communicate(prompt_bytes, timeout=m.timeout_s)
+                    result["exit_code"] = proc.returncode
+                    if proc.returncode:
+                        limited = bool(re.search(rb"\b429\b|too many requests|rate limit", stderr, re.I))
+                        result["error"] = "rate_limited" if limited else "codex_failed"
+                except subprocess.TimeoutExpired:
+                    result.update(exit_code=124, error="timeout", timed_out=True)
+                finally:
                     if proc.poll() is None:
-                        proc.kill()
+                        portable._kill_process_tree(proc)
+                        if proc.poll() is None:
+                            proc.kill()
+        finally:
+            if prompt_fh is not None:
+                prompt_fh.close()
+            if prompt_file_path is not None:
+                prompt_file_path.unlink(missing_ok=True)
 
         try:
             data = report.read_bytes() if report.is_file() else b""

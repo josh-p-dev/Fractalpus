@@ -10,6 +10,9 @@ import sys
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.bus.launch_cells.worktree_and_gh import (
+    validate_sniper_files_for_root,
+)
 
 
 def prepare_launch_one_context(
@@ -184,7 +187,21 @@ def prepare_launch_one_context(
         ) from exc
 
     if is_sniper:
-        sniper_files = ob.validate_sniper_scope(list(getattr(args, "sniper_file", None) or []))
+        if isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path"):
+            sniper_scope_root = pathlib.Path(sniper_worktree["worktree_path"])
+        else:
+            sniper_scope_root = resolved_cwd or pathlib.Path.cwd()
+        sniper_files = ob.validate_sniper_scope(
+            list(getattr(args, "sniper_file", None) or []),
+            cwd=sniper_scope_root,
+        )
+        try:
+            sniper_files = validate_sniper_files_for_root(sniper_files, sniper_scope_root)
+        except ValueError as exc:
+            raise ob.BusUserError(
+                str(exc),
+                hint="Use existing repo-relative file paths under the active sniper repo/worktree root.",
+            ) from exc
         for sf in sniper_files:
             if sf.lower() not in {g.lower() for g in owned_globs}:
                 owned_globs.append(sf)

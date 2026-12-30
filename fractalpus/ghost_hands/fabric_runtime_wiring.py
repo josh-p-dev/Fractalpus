@@ -23,7 +23,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Self
 
@@ -422,6 +422,11 @@ class GhostHandsFabricRuntime:
         self._ring = DirtyTileRingAdapter(force_fallback=self._force_fallback)
 
         self._seats: dict[str, dict[str, Any]] = {}
+        self._delta_version: int = 0
+        self._delta_log: list[dict[str, Any]] = []
+        self._delta_subscribers: dict[str, Callable[[dict[str, Any]], None]] = {}
+        self._seat_faults: dict[str, dict[str, Any]] = {}
+        self._total_faults: int = 0
         self._total_cycles: int = 0
         self._total_hits: int = 0
         self._total_misses: int = 0
@@ -630,6 +635,171 @@ class GhostHandsFabricRuntime:
                 "elapsed_ms": _elapsed_ms(start_ns),
             }
 
+    def publish_world_delta(
+        self,
+        seat_id: str,
+        tiles: Any = (),
+        *,
+        agent_id: str = "",
+        uia_hash: str = "",
+        vision_hash: str = "",
+        semantic_state: Mapping[str, Any] | None = None,
+        lease_token: str | None = None,
+    ) -> dict[str, Any]:
+        norm_tiles = _normalize_tiles_payload(tiles)
+        self.push_dirty_tiles(
+            seat_id,
+            tiles,
+            uia_hash=uia_hash,
+            vision_hash=vision_hash,
+            lease_token=lease_token,
+        )
+        merkle_res = self.commit_merkle_delta(
+            seat_id,
+            tiles,
+            uia_hash=uia_hash,
+            vision_hash=vision_hash,
+        )
+        with self._lock:
+            self._delta_version += 1
+            delta: dict[str, Any] = {
+                "version": self._delta_version,
+                "seat_id": str(seat_id),
+                "agent_id": str(agent_id),
+                "tiles": norm_tiles,
+                "uia_hash": str(uia_hash),
+                "vision_hash": str(vision_hash),
+                "semantic_state": dict(semantic_state) if semantic_state is not None else {},
+                "merkle_root": merkle_res["root_hash"],
+                "seat_hash": merkle_res["seat_hash"],
+                "proof_verified": merkle_res["proof_verified"],
+                "timestamp_ms": _now_ms(),
+                "backend": merkle_res["backend"],
+            }
+            self._delta_log.append(delta)
+            subscribers = list(self._delta_subscribers.values())
+
+        for callback in subscribers:
+            try:
+                callback(dict(delta))
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+        return {"ok": bool(merkle_res.get("ok")), **delta}
+
+    def subscribe_world_deltas(
+        self,
+        subscriber_id: str,
+        callback: Callable[[dict[str, Any]], None],
+    ) -> str:
+        sid = str(subscriber_id)
+        with self._lock:
+            self._delta_subscribers[sid] = callback
+        return sid
+
+    def unsubscribe_world_deltas(self, subscriber_id: str) -> bool:
+        with self._lock:
+            return self._delta_subscribers.pop(str(subscriber_id), None) is not None
+
+    def query_world_deltas(
+        self,
+        *,
+        since_version: int = 0,
+        exclude_seat_id: str | None = None,
+        seat_id: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        exclude_sid = str(exclude_seat_id) if exclude_seat_id is not None else None
+        target_sid = str(seat_id) if seat_id is not None else None
+        with self._lock:
+            matched: list[dict[str, Any]] = []
+            for entry in self._delta_log:
+                if entry["version"] <= since_version:
+                    continue
+                if exclude_sid is not None and entry["seat_id"] == exclude_sid:
+                    continue
+                if target_sid is not None and entry["seat_id"] != target_sid:
+                    continue
+                matched.append(dict(entry))
+            if limit is not None:
+                matched = matched[: max(0, int(limit))]
+            return {
+                "ok": True,
+                "current_version": self._delta_version,
+                "merkle_root": self._current_merkle_root_locked(),
+                "count": len(matched),
+                "deltas": matched,
+            }
+
+    def world_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "ok": True,
+                "version": self._delta_version,
+                "merkle_root": self._current_merkle_root_locked(),
+                "seat_count": len(self._seats),
+                "seats": {k: dict(v) for k, v in self._seats.items()},
+            }
+
+    def reclaim_agent_leases(self, agent_id: str) -> dict[str, Any]:
+        aid = str(agent_id)
+        leases_res = self._lease_client.list_leases()
+        released: list[str] = []
+        for lease in leases_res.get("leases", []):
+            if not isinstance(lease, Mapping):
+                continue
+            if str(lease.get("agent_id", "")) != aid:
+                continue
+            lease_token = str(lease.get("lease_token", ""))
+            if not lease_token:
+                continue
+            rel_res = self.release_seat(lease_token, aid)
+            if rel_res.get("ok"):
+                released.append(lease_token)
+        return {
+            "ok": True,
+            "agent_id": aid,
+            "released_count": len(released),
+            "released_tokens": released,
+        }
+
+    def record_seat_fault(
+        self,
+        seat_id: str,
+        agent_id: str,
+        error: str,
+        *,
+        reclaim_leases: bool = True,
+    ) -> dict[str, Any]:
+        sid = str(seat_id)
+        aid = str(agent_id)
+        reclaimed = self.reclaim_agent_leases(aid) if reclaim_leases else None
+        with self._lock:
+            self._total_faults += 1
+            prev = self._seat_faults.get(sid)
+            fault_count = (int(prev["fault_count"]) + 1) if prev is not None else 1
+            entry: dict[str, Any] = {
+                "fault_count": fault_count,
+                "last_agent_id": aid,
+                "last_error": str(error),
+                "last_fault_ms": _now_ms(),
+            }
+            self._seat_faults[sid] = entry
+        return {
+            "ok": True,
+            "seat_id": sid,
+            "agent_id": aid,
+            "fault_count": entry["fault_count"],
+            "reclaimed": reclaimed,
+        }
+
+    def seat_fault_summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "total_faults": self._total_faults,
+                "seats": {k: dict(v) for k, v in self._seat_faults.items()},
+            }
+
     def run_perception_cycle(
         self,
         agent_id: str,
@@ -754,6 +924,8 @@ class GhostHandsFabricRuntime:
                 "total_cycles": self._total_cycles,
                 "total_hits": self._total_hits,
                 "total_misses": self._total_misses,
+                "world_version": self._delta_version,
+                "total_faults": self._total_faults,
                 "receipt_path": str(self._receipt_path) if self._receipt_path is not None else None,
             }
 

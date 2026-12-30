@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.fabric_runtime_wiring import GhostHandsFabricRuntime
 from fractalpus.ghost_hands.input_purity_gate import (
     INPUT_PURITY_EXIT_CODE,
     VALID_HARDWARE_BACKENDS,
@@ -52,9 +53,12 @@ __all__ = [
     "PurityReceiptLink",
     "ResourceHeadroom",
     "SeatExecutionResult",
+    "SeatFaultRecord",
+    "SeatRecoveryPolicy",
     "SeatSpec",
     "WorkflowDAG",
     "WorkflowNode",
+    "create_unified_orchestrator",
     "default_multiseat_workflow",
     "probe_resource_headroom",
     "validate_seat_isolation",
@@ -191,6 +195,9 @@ class SeatSpec:
     resource_kind: str = "seat"
     lease_ttl_ms: int = 30_000
     metadata: dict[str, Any] = field(default_factory=dict)
+    app_target: str = ""
+    hwnd: str = ""
+    profile_dir: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,6 +210,9 @@ class SeatSpec:
             "resource_kind": self.resource_kind,
             "lease_ttl_ms": self.lease_ttl_ms,
             "metadata": dict(self.metadata),
+            "app_target": self.app_target,
+            "hwnd": self.hwnd,
+            "profile_dir": self.profile_dir,
         }
 
     @classmethod
@@ -217,6 +227,9 @@ class SeatSpec:
             resource_kind=str(data.get("resource_kind", "seat")),
             lease_ttl_ms=int(data.get("lease_ttl_ms", 30_000)),
             metadata=dict(data.get("metadata", {})),
+            app_target=str(data.get("app_target", "")),
+            hwnd=str(data.get("hwnd", "")),
+            profile_dir=str(data.get("profile_dir", "")),
         )
 
 
@@ -638,6 +651,42 @@ class SeatExecutionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SeatFaultRecord:
+    """Audit record for a seat execution fault and recovery/isolation outcome."""
+
+    node_id: str
+    seat_id: str
+    attempt: int
+    error: str
+    leases_reclaimed: int
+    recovered: bool
+    reassigned_seat_id: str | None
+    timestamp_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "seat_id": self.seat_id,
+            "attempt": self.attempt,
+            "error": self.error,
+            "leases_reclaimed": self.leases_reclaimed,
+            "recovered": self.recovered,
+            "reassigned_seat_id": self.reassigned_seat_id,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SeatRecoveryPolicy:
+    """Policy governing retry and fault isolation for transient seat errors."""
+
+    max_retries: int = 1
+    isolate_on_failure: bool = True
+    retry_backoff_ms: float = 0.0
+    fail_fast_on_purity: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class OrchestrationResult:
     """Aggregate result of a multi-seat DAG orchestration run."""
 
@@ -650,6 +699,10 @@ class OrchestrationResult:
     fabric_metrics: FabricMetrics
     desktop_1_interference_total: int
     receipt_path: str | None = None
+    fault_records: tuple[SeatFaultRecord, ...] = ()
+    faulted_nodes: tuple[str, ...] = ()
+    world_merkle_root: str = ""
+    world_delta_version: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -660,6 +713,10 @@ class OrchestrationResult:
             "node_results": {k: v.to_dict() for k, v in self.node_results.items()},
             "desktop_1_interference_total": self.desktop_1_interference_total,
             "receipt_path": self.receipt_path,
+            "fault_records": [r.to_dict() for r in self.fault_records],
+            "faulted_nodes": list(self.faulted_nodes),
+            "world_merkle_root": self.world_merkle_root,
+            "world_delta_version": self.world_delta_version,
             "receipt_chain": self.receipt_chain.to_dict(),
             "fabric_metrics": {
                 "active_leases": self.fabric_metrics.active_leases,
@@ -785,6 +842,9 @@ class MultiSeatWorkflowOrchestrator:
         headroom_provider: Callable[[int], int] | None = None,
         receipt_dir: Path = DEFAULT_RECEIPT_DIR,
         capture_dir: Path = DEFAULT_CAPTURE_DIR,
+        fabric_runtime: GhostHandsFabricRuntime | None = None,
+        recovery_policy: SeatRecoveryPolicy | None = None,
+        fallback_seat_provider: Callable[[WorkflowNode, int], SeatSpec | None] | None = None,
     ) -> None:
         self._owns_fabric = fabric is None
         self.fabric = fabric if fabric is not None else SharedWorldStateFabric(prefer_native=False)
@@ -795,6 +855,9 @@ class MultiSeatWorkflowOrchestrator:
         self._headroom_provider = headroom_provider
         self.receipt_dir = Path(receipt_dir)
         self.capture_dir = Path(capture_dir)
+        self.fabric_runtime = fabric_runtime
+        self.recovery_policy = recovery_policy
+        self._fallback_seat_provider = fallback_seat_provider
 
     def _compute_parallelism(self, pending_count: int) -> int:
         if self._headroom_provider is not None:
@@ -836,13 +899,44 @@ class MultiSeatWorkflowOrchestrator:
             )
 
         lease_token = lease_res.lease.lease_token
+        runtime_lease_token: str | None = None
         started = time.monotonic()
         try:
+            if self.fabric_runtime is not None:
+                target_hwnd = node.seat.hwnd or node.seat.app_target
+                rt_lease = self.fabric_runtime.acquire_seat(
+                    agent_id=node.node_id,
+                    seat_id=node.seat.seat_id,
+                    hwnd=target_hwnd,
+                    profile_dir=node.seat.profile_dir,
+                    ttl_ms=node.seat.lease_ttl_ms,
+                )
+                if not rt_lease.get("ok") or rt_lease.get("status") == "LEASE_CONFLICT":
+                    raise RuntimeError(
+                        f"Fabric lease conflict for node '{node.node_id}' on "
+                        f"seat '{node.seat.seat_id}' / hwnd '{target_hwnd}'"
+                    )
+                lease_info = rt_lease.get("lease") or {}
+                runtime_lease_token = str(lease_info.get("lease_token", "")) or None
+
             consumed: dict[str, Any] = {}
             for key in node.atlas_consume_keys:
                 lookup = self.fabric.get_atlas(key)
                 if lookup.ok and lookup.entry is not None:
                     consumed[key] = json.loads(lookup.entry.payload_json)
+
+            if self.fabric_runtime is not None:
+                delta_res = self.fabric_runtime.query_world_deltas(
+                    exclude_seat_id=node.seat.seat_id,
+                )
+                if isinstance(delta_res, Mapping):
+                    consumed["__world_deltas__"] = delta_res.get("deltas", [])
+                    consumed["__world_merkle_root__"] = str(
+                        delta_res.get("merkle_root", delta_res.get("root_hash", ""))
+                    )
+                else:
+                    consumed["__world_deltas__"] = []
+                    consumed["__world_merkle_root__"] = ""
 
             raw_receipt = dict(self._seat_executor(node, self.fabric, consumed))
             interference = int(raw_receipt.get("desktop_1_interference", 0))
@@ -860,6 +954,23 @@ class MultiSeatWorkflowOrchestrator:
                 verdict=verdict,
                 desktop_1_interference=interference,
             )
+
+            if self.fabric_runtime is not None:
+                self.fabric_runtime.publish_world_delta(
+                    seat_id=node.seat.seat_id,
+                    tiles=raw_receipt.get("dirty_tiles")
+                    or [{"tile_id": f"{node.node_id}:post", "hash": link.receipt_sha256[:16]}],
+                    agent_id=node.node_id,
+                    uia_hash=str(raw_receipt.get("pre_capture_sha256", ""))[:16],
+                    vision_hash=str(raw_receipt.get("post_capture_sha256", ""))[:16],
+                    semantic_state={
+                        "node_id": node.node_id,
+                        "role": node.seat.role,
+                        "receipt_sha256": link.receipt_sha256,
+                        "atlas_key": node.atlas_publish_key,
+                    },
+                    lease_token=runtime_lease_token,
+                )
 
             published_key = node.atlas_publish_key
             if published_key:
@@ -892,7 +1003,18 @@ class MultiSeatWorkflowOrchestrator:
                 atlas_published_key=published_key,
                 verdict=verdict,
             )
+        except Exception as exc:
+            if self.fabric_runtime is not None:
+                self.fabric_runtime.record_seat_fault(
+                    node.seat.seat_id,
+                    node.node_id,
+                    str(exc),
+                    reclaim_leases=True,
+                )
+            raise
         finally:
+            if self.fabric_runtime is not None and runtime_lease_token:
+                self.fabric_runtime.release_seat(runtime_lease_token, node.node_id)
             self.fabric.release_lease(
                 resource_kind=node.seat.resource_kind,
                 resource_id=resource_id,
@@ -913,6 +1035,7 @@ class MultiSeatWorkflowOrchestrator:
             validate_seat_isolation(node.seat)
 
         nodes_by_id = dag.node_map()
+        active_nodes: dict[str, WorkflowNode] = dict(nodes_by_id)
         remaining_deps: dict[str, set[str]] = {
             n.node_id: set(n.depends_on) for n in dag.nodes
         }
@@ -926,6 +1049,9 @@ class MultiSeatWorkflowOrchestrator:
         )
         results: dict[str, SeatExecutionResult] = {}
         execution_order: list[str] = []
+        attempts: dict[str, int] = {n.node_id: 0 for n in dag.nodes}
+        fault_records: list[SeatFaultRecord] = []
+        faulted_nodes: list[str] = []
 
         pool_size = self._compute_parallelism(len(dag.nodes))
         in_flight: dict[concurrent.futures.Future[SeatExecutionResult], str] = {}
@@ -937,7 +1063,8 @@ class MultiSeatWorkflowOrchestrator:
             while ready or in_flight:
                 while ready:
                     nid = ready.popleft()
-                    fut = executor.submit(self._execute_node, nodes_by_id[nid])
+                    attempts[nid] += 1
+                    fut = executor.submit(self._execute_node, active_nodes[nid])
                     in_flight[fut] = nid
 
                 done, _ = concurrent.futures.wait(
@@ -946,7 +1073,72 @@ class MultiSeatWorkflowOrchestrator:
                 )
                 for fut in done:
                     nid = in_flight.pop(fut)
-                    res = fut.result()  # Re-raises InputPurityViolation / DesktopIsolationError
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        if (
+                            isinstance(exc, (InputPurityViolation, DesktopIsolationError))
+                            or self.recovery_policy is None
+                        ):
+                            raise
+
+                        leases_reclaimed = 0
+                        if self.fabric_runtime is not None:
+                            reclaim_res = self.fabric_runtime.reclaim_agent_leases(nid)
+                            if isinstance(reclaim_res, Mapping):
+                                leases_reclaimed = int(reclaim_res.get("reclaimed_count", 0))
+
+                        cur_node = active_nodes[nid]
+                        if attempts[nid] <= self.recovery_policy.max_retries:
+                            if self.recovery_policy.retry_backoff_ms > 0:
+                                time.sleep(self.recovery_policy.retry_backoff_ms / 1000.0)
+                            reassigned_seat_id: str | None = None
+                            if self._fallback_seat_provider is not None:
+                                fallback_seat = self._fallback_seat_provider(cur_node, attempts[nid])
+                                if fallback_seat is not None:
+                                    validate_seat_isolation(fallback_seat)
+                                    active_nodes[nid] = WorkflowNode(
+                                        node_id=cur_node.node_id,
+                                        seat=fallback_seat,
+                                        depends_on=cur_node.depends_on,
+                                        action_summary=cur_node.action_summary,
+                                        atlas_publish_key=cur_node.atlas_publish_key,
+                                        atlas_consume_keys=cur_node.atlas_consume_keys,
+                                        lease_resource_id=cur_node.lease_resource_id,
+                                        payload=dict(cur_node.payload),
+                                    )
+                                    reassigned_seat_id = fallback_seat.seat_id
+                            fault_records.append(
+                                SeatFaultRecord(
+                                    node_id=nid,
+                                    seat_id=cur_node.seat.seat_id,
+                                    attempt=attempts[nid],
+                                    error=str(exc),
+                                    leases_reclaimed=leases_reclaimed,
+                                    recovered=True,
+                                    reassigned_seat_id=reassigned_seat_id,
+                                    timestamp_utc=_utc_now_iso(),
+                                )
+                            )
+                            ready.append(nid)
+                        elif self.recovery_policy.isolate_on_failure:
+                            fault_records.append(
+                                SeatFaultRecord(
+                                    node_id=nid,
+                                    seat_id=cur_node.seat.seat_id,
+                                    attempt=attempts[nid],
+                                    error=str(exc),
+                                    leases_reclaimed=leases_reclaimed,
+                                    recovered=False,
+                                    reassigned_seat_id=None,
+                                    timestamp_utc=_utc_now_iso(),
+                                )
+                            )
+                            faulted_nodes.append(nid)
+                        else:
+                            raise
+                        continue
+
                     results[nid] = res
                     execution_order.append(nid)
                     for child_id in dependents[nid]:
@@ -966,9 +1158,17 @@ class MultiSeatWorkflowOrchestrator:
             target = Path(receipt_out)
             written_path = str(self.receipt_chain.write_json(target))
 
+        world_merkle_root = ""
+        world_delta_version = 0
+        if self.fabric_runtime is not None:
+            snap = self.fabric_runtime.world_snapshot()
+            if isinstance(snap, Mapping):
+                world_merkle_root = str(snap.get("merkle_root", snap.get("root_hash", "")))
+                world_delta_version = int(snap.get("version", snap.get("delta_version", 0)))
+
         return OrchestrationResult(
             workflow_id=dag.workflow_id,
-            ok=True,
+            ok=len(faulted_nodes) == 0,
             dry_run=dry_run,
             node_results=results,
             execution_order=tuple(execution_order),
@@ -976,4 +1176,31 @@ class MultiSeatWorkflowOrchestrator:
             fabric_metrics=self.fabric.metrics(),
             desktop_1_interference_total=total_interference,
             receipt_path=written_path,
+            fault_records=tuple(fault_records),
+            faulted_nodes=tuple(faulted_nodes),
+            world_merkle_root=world_merkle_root,
+            world_delta_version=world_delta_version,
         )
+
+
+def create_unified_orchestrator(
+    *,
+    force_fallback: bool = False,
+    recovery_policy: SeatRecoveryPolicy | None = None,
+    seat_executor: SeatExecutorFn | None = None,
+    headroom_provider: Callable[[int], int] | None = None,
+    receipt_path: Path | str | None = None,
+    fallback_seat_provider: Callable[[WorkflowNode, int], SeatSpec | None] | None = None,
+) -> MultiSeatWorkflowOrchestrator:
+    """Create a unified ``MultiSeatWorkflowOrchestrator`` wired to ``GhostHandsFabricRuntime``."""
+    runtime = GhostHandsFabricRuntime(
+        force_fallback=force_fallback,
+        receipt_path=receipt_path,
+    )
+    return MultiSeatWorkflowOrchestrator(
+        fabric_runtime=runtime,
+        recovery_policy=recovery_policy if recovery_policy is not None else SeatRecoveryPolicy(),
+        seat_executor=seat_executor,
+        headroom_provider=headroom_provider,
+        fallback_seat_provider=fallback_seat_provider,
+    )

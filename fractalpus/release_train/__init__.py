@@ -39,7 +39,12 @@ from .git_history import (
 )
 from .parity import ParityResult, run_parity_check
 from .policy import ReleaseTrainPolicy, load_policy
-from .receipts import load_latest_receipt, write_receipt
+from .receipts import (
+    load_latest_receipt,
+    record_clean_micro_release,
+    write_latest_notification,
+    write_receipt,
+)
 from .runner import (
     REASON_BELOW_MIN_COMMITS,
     REASON_CI_NOT_GREEN,
@@ -52,6 +57,7 @@ from .runner import (
     get_status,
     plan_release,
     run_release,
+    verify_published_release_assets,
 )
 
 __all__ = [
@@ -82,9 +88,12 @@ __all__ = [
     "load_policy",
     "parse_conventional_commit",
     "plan_release",
+    "record_clean_micro_release",
     "render_markdown_changelog",
     "resolve_github_repo",
     "run_parity_check",
     "run_release",
+    "verify_published_release_assets",
+    "write_latest_notification",
     "write_receipt",
 ]

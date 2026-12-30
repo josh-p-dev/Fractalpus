@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
+import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,11 @@ from .git_history import (
 )
 from .parity_hook import run_pre_tag_parity_gate
 from .policy import ReleaseTrainPolicy, load_policy
-from .receipts import write_receipt
+from .receipts import (
+    record_clean_micro_release,
+    write_latest_notification,
+    write_receipt,
+)
 
 REASON_READY = "ready"
 REASON_BELOW_MIN_COMMITS = "below_min_commits"
@@ -194,16 +200,60 @@ def plan_release(
         now=now,
     )
 
+    if not active_policy.enabled:
+        return {
+            "ready": False,
+            "ok": False,
+            "decision": "blocked",
+            "reason": REASON_DISABLED,
+            "no_op": False,
+            "repo_root": state["repo_root"],
+            "branch": state["branch"],
+            "head_sha": state["head_sha"],
+            "latest_tag": state["latest_tag"],
+            "latest_version": state["latest_version"],
+            "next_tag": state["next_tag"],
+            "bump_kind": state["bump_kind"],
+            "unreleased_commits": state["unreleased_commit_count"],
+            "unreleased_commit_count": state["unreleased_commit_count"],
+            "cooldown_remaining_seconds": state["cooldown_remaining_seconds"],
+            "ci_status": None,
+            "parity": None,
+            "changelog": None,
+            "changelog_markdown": "",
+            "policy": active_policy.to_dict(),
+        }
+
+    # Fast <1s idempotent no-op path: HEAD already matches latest release tag.
+    # Skip slow network CI checks and parity sweeps completely.
+    if state["unreleased_commit_count"] == 0:
+        return {
+            "ready": False,
+            "ok": True,
+            "decision": "no_op",
+            "reason": REASON_NO_UNRELEASED_COMMITS,
+            "no_op": True,
+            "repo_root": state["repo_root"],
+            "branch": state["branch"],
+            "head_sha": state["head_sha"],
+            "latest_tag": state["latest_tag"],
+            "latest_version": state["latest_version"],
+            "next_tag": state["next_tag"],
+            "bump_kind": state["bump_kind"],
+            "unreleased_commits": 0,
+            "unreleased_commit_count": 0,
+            "cooldown_remaining_seconds": state["cooldown_remaining_seconds"],
+            "ci_status": None,
+            "parity": None,
+            "changelog": None,
+            "changelog_markdown": "",
+            "policy": active_policy.to_dict(),
+        }
+
     reason = REASON_READY
     ready = True
 
-    if not active_policy.enabled:
-        ready = False
-        reason = REASON_DISABLED
-    elif state["unreleased_commit_count"] == 0:
-        ready = False
-        reason = REASON_NO_UNRELEASED_COMMITS
-    elif state["unreleased_commit_count"] < active_policy.min_commits:
+    if state["unreleased_commit_count"] < active_policy.min_commits:
         ready = False
         reason = REASON_BELOW_MIN_COMMITS
     elif state["cooldown_remaining_seconds"] > 0:
@@ -251,6 +301,7 @@ def plan_release(
         "ok": ready,
         "decision": "ready" if ready else "blocked",
         "reason": reason,
+        "no_op": False,
         "repo_root": state["repo_root"],
         "branch": state["branch"],
         "head_sha": state["head_sha"],
@@ -258,6 +309,7 @@ def plan_release(
         "latest_version": state["latest_version"],
         "next_tag": state["next_tag"],
         "bump_kind": state["bump_kind"],
+        "unreleased_commits": state["unreleased_commit_count"],
         "unreleased_commit_count": state["unreleased_commit_count"],
         "cooldown_remaining_seconds": state["cooldown_remaining_seconds"],
         "ci_status": ci_status.to_dict() if ci_status is not None else None,
@@ -266,6 +318,118 @@ def plan_release(
         "changelog_markdown": render_markdown_changelog(structured_changelog),
         "policy": active_policy.to_dict(),
     }
+
+
+def verify_published_release_assets(
+    tag: str,
+    *,
+    repo_root: Path | None = None,
+    github_repo: str = "",
+    assets: Sequence[dict[str, Any] | str] | None = None,
+    required_extensions: Sequence[str] = (".whl",),
+    sha256_manifest_name: str = "SHA256SUMS",
+    write_notification: bool = True,
+    timeout_seconds: float = 15.0,
+) -> dict[str, Any]:
+    """Verify published GitHub Release assets and `SHA256SUMS` manifest (fail-closed)."""
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    resolved_assets: list[dict[str, Any]] = []
+    error_msg = ""
+
+    if assets is not None:
+        for entry in assets:
+            if isinstance(entry, str):
+                resolved_assets.append({"name": entry, "size": 1})
+            elif isinstance(entry, dict):
+                resolved_assets.append(entry)
+    else:
+        cmd = ["gh", "release", "view", tag, "--json", "assets"]
+        target_repo = github_repo.strip()
+        if not target_repo and repo_root is not None:
+            target_repo = resolve_github_repo(Path(repo_root).resolve())
+        if target_repo:
+            cmd.extend(["--repo", target_repo])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if proc.returncode != 0:
+                error_msg = (proc.stderr or proc.stdout or f"gh exited {proc.returncode}").strip()
+            else:
+                parsed = json.loads(proc.stdout or "{}")
+                raw_assets = parsed.get("assets", []) if isinstance(parsed, dict) else []
+                if isinstance(raw_assets, list):
+                    resolved_assets = [a for a in raw_assets if isinstance(a, dict)]
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError) as exc:
+            error_msg = str(exc)
+
+    asset_names: list[str] = []
+    valid_assets: list[dict[str, Any]] = []
+    sha256_manifest_present = False
+    sha256_manifest_size = 0
+
+    for item in resolved_assets:
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        raw_size = item.get("size")
+        size_ok = True
+        size_val = 1
+        if raw_size is not None:
+            try:
+                size_val = int(raw_size)
+                size_ok = size_val > 0
+            except (TypeError, ValueError):
+                size_ok = False
+                size_val = 0
+        asset_names.append(name)
+        if size_ok:
+            valid_assets.append(item)
+            if name == sha256_manifest_name:
+                sha256_manifest_present = True
+                sha256_manifest_size = size_val
+
+    missing_requirements: list[str] = []
+    if not sha256_manifest_present:
+        missing_requirements.append(sha256_manifest_name)
+
+    valid_names = [str(a.get("name") or "") for a in valid_assets]
+    for ext in required_extensions:
+        if not any(n.endswith(ext) for n in valid_names):
+            missing_requirements.append(f"*{ext}")
+
+    verified_assets_count = len(valid_assets)
+    ok = (
+        not error_msg
+        and sha256_manifest_present
+        and not missing_requirements
+        and verified_assets_count > 0
+    )
+
+    receipt: dict[str, Any] = {
+        "ok": ok,
+        "tag": tag,
+        "verified_assets_count": verified_assets_count,
+        "sha256_manifest_present": sha256_manifest_present,
+        "sha256_manifest_size": sha256_manifest_size,
+        "assets": asset_names,
+        "missing_requirements": missing_requirements,
+        "error": error_msg,
+        "auto_upgrade_ready": ok,
+        "timestamp": now_iso,
+    }
+
+    if write_notification and repo_root is not None:
+        notif_path = write_latest_notification(Path(repo_root).resolve(), receipt)
+        receipt["notification_path"] = str(notif_path)
+
+    return receipt
 
 
 def run_release(
@@ -278,6 +442,8 @@ def run_release(
     now: datetime.datetime | None = None,
     run_parity: bool = True,
     push_tag: bool = False,
+    verify_assets: bool | None = None,
+    published_assets: Sequence[dict[str, Any] | str] | None = None,
 ) -> dict[str, Any]:
     """Plan and optionally execute a micro-release train tag, writing a receipt."""
     root = Path(repo_root).resolve()
@@ -294,6 +460,8 @@ def run_release(
     tag_created = False
     tag_pushed = False
     tag_error = ""
+    asset_verification: dict[str, Any] | None = None
+    release_state: dict[str, Any] | None = None
 
     if execute and plan["ready"] and plan["next_tag"]:
         tag_name = str(plan["next_tag"])
@@ -321,6 +489,29 @@ def run_release(
                     tag_pushed = True
                 else:
                     tag_error = (push_proc.stderr or push_proc.stdout).strip()
+
+            should_verify = (
+                verify_assets
+                if verify_assets is not None
+                else bool(tag_pushed or published_assets is not None)
+            )
+            verified_ok = True
+            if should_verify:
+                asset_verification = verify_published_release_assets(
+                    tag_name,
+                    repo_root=root,
+                    github_repo=active_policy.github_repo,
+                    assets=published_assets,
+                )
+                verified_ok = bool(asset_verification.get("ok"))
+
+            if not tag_error and verified_ok:
+                release_state = record_clean_micro_release(
+                    root,
+                    tag=tag_name,
+                    rolled_back=False,
+                    verified=verified_ok,
+                )
         else:
             tag_error = (proc.stderr or proc.stdout).strip()
 
@@ -332,6 +523,8 @@ def run_release(
         "tag_created": tag_created,
         "tag_pushed": tag_pushed,
         "tag_error": tag_error,
+        "asset_verification": asset_verification,
+        "release_train_state": release_state,
         "timestamp": (
             now if now is not None else datetime.datetime.now(datetime.timezone.utc)
         ).isoformat(),

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 import difflib
 import json
-from pathlib import Path
 import re
 import threading
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fractalpus.reopen_radar.models import TriggerCondition
@@ -676,8 +676,7 @@ def _read_jsonl_tail_records(path: Path, max_bytes: int = _TAIL_BYTES) -> list[d
             return records
         chunk = chunk[newline_idx + 1 :]
     text = chunk.decode("utf-8", errors="replace")
-    if text.startswith("\ufeff"):
-        text = text[1:]
+    text = text.removeprefix("\ufeff")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -905,13 +904,19 @@ def _collect_canonical_live_signals(
     if smartscripts_count > 0 or (ops_dir / "smartscripts").is_dir():
         metrics.setdefault("active_smartscripts_count", smartscripts_count)
 
-    for rel_release in (".ops/release_train_state.json", ".ops/releases.jsonl"):
+    for rel_release in (
+        ".ops/release_train_state.json",
+        ".ops/release_train_subsystem_state.json",
+        ".ops/releases.jsonl",
+    ):
         rel_path = repo_root / rel_release
         if not rel_path.is_file():
             continue
         if rel_path.suffix == ".json":
             data = _read_json(rel_path)
-            if data and isinstance(data.get("clean_micro_releases"), int):
+            if data and isinstance(data.get("clean_micro_releases"), int) and not isinstance(
+                data.get("clean_micro_releases"), bool
+            ):
                 metrics.setdefault("clean_micro_releases", data["clean_micro_releases"])
                 sources.append(rel_release)
         elif rel_path.suffix == ".jsonl":
@@ -919,6 +924,60 @@ def _collect_canonical_live_signals(
             clean_count = sum(1 for r in recs if not r.get("rolled_back"))
             metrics.setdefault("clean_micro_releases", clean_count)
             sources.append(rel_release)
+
+    if "clean_micro_releases" not in metrics:
+        rt_dir = ops_dir / "release_train"
+        if rt_dir.is_dir():
+            executed_clean = 0
+            for entry in sorted(rt_dir.glob("release_train_*.json")):
+                rec = _read_json(entry)
+                if rec and rec.get("executed") is True and not rec.get("rolled_back"):
+                    executed_clean += 1
+            if executed_clean > 0:
+                metrics["clean_micro_releases"] = executed_clean
+                sources.append(".ops/release_train")
+
+    if "clean_micro_releases" not in metrics and (repo_root / ".git").exists():
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "tag", "-l", "v*"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                tags = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+                if tags:
+                    metrics["clean_micro_releases"] = len(tags)
+                    sources.append("git:tags:v*")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if "blood_podcast_cli_us" not in metrics:
+        bench_candidates = [
+            ops_dir / "blood_podcast_cli_bench.json",
+            ops_dir / "benchmarks" / "blood_podcast_cli.json",
+            ops_dir / "rsi" / "blood_podcast_cli_bench.json",
+        ]
+        for bench_path in bench_candidates:
+            if not bench_path.is_file():
+                continue
+            bdata = _read_json(bench_path)
+            if not bdata:
+                continue
+            for key in ("blood_podcast_cli_us", "blood_podcast_latency_us", "podcast_cli_us", "median_us", "p50_us"):
+                val = bdata.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    metrics["blood_podcast_cli_us"] = float(val)
+                    sources.append(str(bench_path.relative_to(repo_root)).replace("\\", "/"))
+                    break
+            if "blood_podcast_cli_us" in metrics:
+                break
 
     board_cache = ops_dir / "board_state.json"
     if board_cache.is_file():

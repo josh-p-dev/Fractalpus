@@ -190,7 +190,7 @@ def test_policy_gating_min_commits_cooldown_and_no_unreleased(tmp_path: Path) ->
         ci_provider=_green_ci,
         run_parity=False,
     )
-    assert result_empty["decision"] == "blocked"
+    assert result_empty["decision"] == "no_op"
     assert result_empty["reason"] == REASON_NO_UNRELEASED_COMMITS
 
     # Add 1 commit -> blocked by min_commits=3

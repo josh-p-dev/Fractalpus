@@ -31,6 +31,7 @@ def _make_pr(
     checks: list[dict[str, Any]] | None = None,
     files: list[str] | None = None,
     head_ref: str | None = None,
+    head_sha: str | None = None,
     created_at: str = "2026-12-25T10:00:00Z",
     body: str = "",
 ) -> dict[str, Any]:
@@ -44,6 +45,7 @@ def _make_pr(
         if checks is not None
         else [{"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"}],
         "headRefName": head_ref or f"feat/pr-{number}",
+        "headRefOid": f"{number:040x}" if head_sha is None else head_sha,
         "files": [{"path": p} for p in (files or [f"src/mod_{number}.py"])],
         "createdAt": created_at,
         "body": body,
@@ -171,6 +173,10 @@ def test_merge_train_daemon_executes_merge_cleanup_issue_close_and_receipts(tmp_
         commands_seen.append(cmd_list)
         if cmd_list[:3] == ["gh", "pr", "list"]:
             return _ok(json.dumps(prs))
+        if cmd_list[:3] == ["gh", "pr", "view"]:
+            target_num = int(cmd_list[3])
+            matched = next((p for p in prs if int(p["number"]) == target_num), prs[0])
+            return _ok(json.dumps(matched))
         if cmd_list[:3] == ["git", "worktree", "list"]:
             return _ok(f"worktree {wt_to_remove}\nHEAD abc\nbranch refs/heads/feat/alpha\n")
         if cmd_list[:3] == ["gh", "issue", "view"]:
@@ -188,7 +194,16 @@ def test_merge_train_daemon_executes_merge_cleanup_issue_close_and_receipts(tmp_
     assert res.escalations[0]["pr_number"] == 102
     assert res.escalations[0]["reason"] == "merge_conflict"
 
-    assert ["gh", "pr", "merge", "101", "--squash", "--delete-branch"] in commands_seen
+    assert [
+        "gh",
+        "pr",
+        "merge",
+        "101",
+        "--squash",
+        "--delete-branch",
+        "--match-head-commit",
+        f"{101:040x}",
+    ] in commands_seen
     assert ["git", "pull", "--ff-only", "origin", "main"] in commands_seen
     assert ["git", "worktree", "remove", str(wt_to_remove)] in commands_seen
     assert ["gh", "issue", "close", "2122"] in commands_seen
@@ -302,16 +317,20 @@ def test_pr_eval_worktree_teardown_retries_transient_lock_and_prunes_fallback(
     # Case 1: Transient Windows lock fails twice then succeeds on 3rd attempt (no prune needed)
     calls_retry: list[list[str]] = []
     rm_attempts = 0
+    last_wt_retry = ""
 
     def runner_transient(
         cmd: Sequence[str], *, cwd: Path | str | None = None, timeout: float = 60.0
     ) -> subprocess.CompletedProcess[str]:
-        nonlocal rm_attempts
+        nonlocal rm_attempts, last_wt_retry
         cmd_list = list(cmd)
         calls_retry.append(cmd_list)
         if cmd_list[:3] == ["git", "worktree", "add"]:
-            Path(cmd_list[4]).mkdir(parents=True, exist_ok=True)
+            last_wt_retry = cmd_list[4]
+            Path(last_wt_retry).mkdir(parents=True, exist_ok=True)
             return _ok()
+        if cmd_list[:3] == ["git", "worktree", "list"]:
+            return _ok(f"worktree {last_wt_retry}\nHEAD abc1234\ndetached\n")
         if cmd_list[:3] == ["git", "worktree", "remove"]:
             rm_attempts += 1
             if rm_attempts < 3:
@@ -327,17 +346,22 @@ def test_pr_eval_worktree_teardown_retries_transient_lock_and_prunes_fallback(
     assert rm_attempts == 3
     assert not any(c[:3] == ["git", "worktree", "prune"] for c in calls_retry)
 
-    # Case 2: All 3 remove attempts fail -> falls back to rmtree + git worktree prune
+    # Case 2: All 3 remove attempts fail on a registered worktree -> fail closed (no rmtree, no prune)
     calls_fallback: list[list[str]] = []
+    last_wt_fail = ""
 
     def runner_persistent_fail(
         cmd: Sequence[str], *, cwd: Path | str | None = None, timeout: float = 60.0
     ) -> subprocess.CompletedProcess[str]:
+        nonlocal last_wt_fail
         cmd_list = list(cmd)
         calls_fallback.append(cmd_list)
         if cmd_list[:3] == ["git", "worktree", "add"]:
-            Path(cmd_list[4]).mkdir(parents=True, exist_ok=True)
+            last_wt_fail = cmd_list[4]
+            Path(last_wt_fail).mkdir(parents=True, exist_ok=True)
             return _ok()
+        if cmd_list[:3] == ["git", "worktree", "list"]:
+            return _ok(f"worktree {last_wt_fail}\nHEAD abc1234\ndetached\n")
         if cmd_list[:3] == ["git", "worktree", "remove"]:
             return subprocess.CompletedProcess(
                 args=cmd_list, returncode=1, stdout="", stderr="Device or resource busy"
@@ -351,7 +375,8 @@ def test_pr_eval_worktree_teardown_retries_transient_lock_and_prunes_fallback(
     remove_cmds = [c for c in calls_fallback if c[:3] == ["git", "worktree", "remove"]]
     prune_cmds = [c for c in calls_fallback if c[:3] == ["git", "worktree", "prune"]]
     assert len(remove_cmds) == 3
-    assert len(prune_cmds) == 1
+    assert len(prune_cmds) == 0
+    assert Path(last_wt_fail).exists()
 
 
 def test_reap_stale_pr_eval_worktrees_cleans_closed_and_expired_without_touching_active_or_main(

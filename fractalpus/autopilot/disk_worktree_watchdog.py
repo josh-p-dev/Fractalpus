@@ -12,10 +12,13 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -23,24 +26,166 @@ DEFAULT_MIN_AGE_SECONDS: float = 1800.0
 _RETIRED_SHIFT_STATUSES: frozenset[str] = frozenset(
     {"retired", "archived", "completed", "closed", "done"}
 )
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_LOCK_STATE = threading.local()
 
 
 def _normalize_path(path: str | Path) -> str:
     return os.path.normcase(os.path.realpath(str(path)))
 
 
+def _get_thread_lock(key: str) -> threading.RLock:
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def worktree_claim_lock(
+    repo_root: str | Path,
+    *,
+    timeout_seconds: float = 10.0,
+) -> Iterator[None]:
+    """Acquire a re-entrant in-process + interprocess lock for worktree claim/removal."""
+    root = Path(repo_root).resolve()
+    lock_path = root / ".ops" / "locks" / "worktree_watchdog.lock"
+    key = _normalize_path(lock_path)
+    rlock = _get_thread_lock(key)
+
+    with rlock:
+        depths: dict[str, int] | None = getattr(_THREAD_LOCK_STATE, "depths", None)
+        if depths is None:
+            depths = {}
+            _THREAD_LOCK_STATE.depths = depths
+        current_depth = depths.get(key, 0)
+        if current_depth > 0:
+            depths[key] = current_depth + 1
+            try:
+                yield
+            finally:
+                depths[key] = current_depth
+            return
+
+        fh = None
+        locked_os = False
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(lock_path, "a+b")
+        except OSError:
+            fh = None
+
+        if fh is not None:
+            deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+            try:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"0")
+                    fh.flush()
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    while True:
+                        try:
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            locked_os = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out acquiring worktree claim lock: {lock_path}"
+                                )
+                            time.sleep(0.02)
+                else:
+                    import fcntl
+
+                    while True:
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            locked_os = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out acquiring worktree claim lock: {lock_path}"
+                                )
+                            time.sleep(0.02)
+            except BaseException:
+                if locked_os:
+                    try:
+                        fh.seek(0)
+                        if os.name == "nt":
+                            import msvcrt
+
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                fh.close()
+                raise
+
+        depths[key] = 1
+        try:
+            yield
+        finally:
+            depths.pop(key, None)
+            if fh is not None:
+                if locked_os:
+                    try:
+                        fh.seek(0)
+                        if os.name == "nt":
+                            import msvcrt
+
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
 def collect_active_shift_worktree_info(
     repo_root: str | Path,
     shifts_dir: str | Path | None = None,
+    *,
+    raise_on_error: bool = False,
 ) -> tuple[set[str], set[str]]:
     """Collect normalized worktree paths and branch names from non-retired shift cards."""
     root = Path(repo_root).resolve()
     candidate_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    def _add_candidate_dir(path: Path) -> None:
+        norm = _normalize_path(path)
+        if norm not in seen_dirs:
+            seen_dirs.add(norm)
+            candidate_dirs.append(path)
+
     if shifts_dir is not None:
-        candidate_dirs.append(Path(shifts_dir).expanduser())
-    default_shifts = root / ".ops" / "shifts"
-    if default_shifts not in candidate_dirs:
-        candidate_dirs.append(default_shifts)
+        _add_candidate_dir(Path(shifts_dir).expanduser())
+    else:
+        try:
+            from fractalpus.autopilot.heartbeat_supervisor import (
+                resolve_default_shifts_dir,
+            )
+
+            _add_candidate_dir(Path(resolve_default_shifts_dir(root)))
+        except Exception:
+            if raise_on_error:
+                raise
+    _add_candidate_dir(root / ".ops" / "shifts")
 
     active_paths: set[str] = set()
     active_branches: set[str] = set()
@@ -54,15 +199,26 @@ def collect_active_shift_worktree_info(
             for entry in sdir.iterdir():
                 if entry.name == "archive":
                     continue
-                if entry.is_file() and entry.suffix == ".json":
+                if entry.name == "active" and entry.is_dir():
+                    try:
+                        for active_entry in entry.iterdir():
+                            if active_entry.is_file() and active_entry.suffix == ".json":
+                                card_files.append(active_entry)
+                    except OSError:
+                        if raise_on_error:
+                            raise
+                        continue
+                elif entry.is_file() and entry.suffix == ".json":
                     card_files.append(entry)
-                elif entry.is_dir():
+                elif entry.is_dir() and entry.name not in {"archive", "active"}:
                     for card_name in ("card.json", "pcp_card.json"):
                         card_json = entry / card_name
                         if card_json.is_file():
                             card_files.append(card_json)
                             break
         except OSError:
+            if raise_on_error:
+                raise
             continue
 
         for card_path in card_files:
@@ -71,6 +227,8 @@ def collect_active_shift_worktree_info(
             except (OSError, ValueError, TypeError):
                 continue
             if not isinstance(data, dict):
+                continue
+            if data.get("retired") is True or data.get("active") is False:
                 continue
             status = str(data.get("status") or "active").strip().lower()
             if status in _RETIRED_SHIFT_STATUSES:
@@ -86,8 +244,7 @@ def collect_active_shift_worktree_info(
             branch = data.get("branch")
             if isinstance(branch, str) and branch.strip():
                 b = branch.strip()
-                if b.startswith("refs/heads/"):
-                    b = b[len("refs/heads/") :]
+                b = b.removeprefix("refs/heads/")
                 active_branches.add(b)
 
     return active_paths, active_branches
@@ -279,8 +436,7 @@ class DiskWorktreeWatchdog:
                 current["head"] = line[len("HEAD ") :].strip()
             elif line.startswith("branch "):
                 ref = line[len("branch ") :].strip()
-                if ref.startswith("refs/heads/"):
-                    ref = ref[len("refs/heads/") :]
+                ref = ref.removeprefix("refs/heads/")
                 current["branch"] = ref
             elif line == "detached":
                 current["branch"] = ""
@@ -289,10 +445,17 @@ class DiskWorktreeWatchdog:
         if current:
             raw_entries.append(current)
 
-        shift_active_paths, shift_active_branches = collect_active_shift_worktree_info(
-            self.repo_root,
-            shifts_dir=self.shifts_dir,
-        )
+        ownership_error = False
+        try:
+            shift_active_paths, shift_active_branches = collect_active_shift_worktree_info(
+                self.repo_root,
+                shifts_dir=self.shifts_dir,
+                raise_on_error=True,
+            )
+        except Exception:
+            ownership_error = True
+            shift_active_paths = set()
+            shift_active_branches = set()
         all_active_paths = self.active_worktree_paths | shift_active_paths
         base_head = self._resolve_ref(base_ref)
         now_ts = time.time()
@@ -315,6 +478,8 @@ class DiskWorktreeWatchdog:
             protected_reason: str | None = None
             if is_main:
                 protected_reason = "main_worktree"
+            elif ownership_error:
+                protected_reason = "ownership_discovery_failed"
             elif is_locked:
                 protected_reason = "locked_worktree"
             elif branch and branch in self.protected_branches:
@@ -381,12 +546,45 @@ class DiskWorktreeWatchdog:
         pruned_metadata = False
         if not dry_run:
             for wt_path in stale_candidates:
-                proc = self._run_git(["worktree", "remove", wt_path])
-                if proc.returncode == 0:
-                    removed.append(wt_path)
-                else:
-                    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                    errors.append(f"remove failed for {wt_path}: {detail}")
+                norm_wt = _normalize_path(wt_path)
+                try:
+                    with worktree_claim_lock(self.repo_root):
+                        try:
+                            collect_active_shift_worktree_info(
+                                self.repo_root,
+                                shifts_dir=self.shifts_dir,
+                                raise_on_error=True,
+                            )
+                        except Exception as exc:
+                            errors.append(
+                                f"ownership discovery failed before removing {wt_path}: {exc}"
+                            )
+                            skipped_protected[wt_path] = "ownership_discovery_failed"
+                            continue
+
+                        fresh_records = self.list_worktrees(base_ref=base_ref)
+                        fresh_rec = next(
+                            (r for r in fresh_records if _normalize_path(r.path) == norm_wt),
+                            None,
+                        )
+                        if fresh_rec is None:
+                            skipped_protected[wt_path] = "worktree_disappeared"
+                            continue
+                        if fresh_rec.protected_reason is not None:
+                            skipped_protected[wt_path] = fresh_rec.protected_reason
+                            continue
+
+                        proc = self._run_git(["worktree", "remove", wt_path])
+                        if proc.returncode == 0:
+                            removed.append(wt_path)
+                        else:
+                            detail = (
+                                proc.stderr or proc.stdout or f"exit {proc.returncode}"
+                            ).strip()
+                            errors.append(f"remove failed for {wt_path}: {detail}")
+                except (TimeoutError, OSError) as exc:
+                    errors.append(f"claim lock failed for {wt_path}: {exc}")
+                    skipped_protected[wt_path] = "claim_lock_unavailable"
 
             if has_missing or removed:
                 prune_proc = self._run_git(["worktree", "prune"])
@@ -418,4 +616,5 @@ __all__ = [
     "WatchdogSweepReceipt",
     "WorktreeRecord",
     "collect_active_shift_worktree_info",
+    "worktree_claim_lock",
 ]

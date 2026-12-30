@@ -392,6 +392,37 @@ def has_verified_local_and_peer_review_receipt(
     return (local_ok and peer_ok and not peer_blocked), details
 
 
+def _resolve_candidate_shift_dirs(
+    repo_dir: Path | str,
+    shifts_dir: Path | str | None = None,
+) -> list[Path]:
+    """Return deduplicated candidate shift dirs including the external default shifts dir."""
+    root = Path(repo_dir).resolve()
+    raw_dirs: list[Path] = []
+    if shifts_dir is not None:
+        raw_dirs.append(Path(shifts_dir).expanduser())
+    else:
+        try:
+            from fractalpus.autopilot.heartbeat_supervisor import resolve_default_shifts_dir
+
+            resolved = resolve_default_shifts_dir(root)
+            if resolved is not None:
+                raw_dirs.append(Path(resolved).expanduser())
+        except Exception:
+            pass
+    raw_dirs.append(root / ".ops" / "shifts")
+
+    seen: set[str] = set()
+    result: list[Path] = []
+    for candidate in raw_dirs:
+        norm = os.path.normcase(os.path.realpath(str(candidate)))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        result.append(candidate)
+    return result
+
+
 def detect_active_cos_agent(
     repo_dir: Path | str,
     *,
@@ -403,12 +434,7 @@ def detect_active_cos_agent(
     Returns metadata for the first active CoS agent found, or ``None``.
     """
     root = Path(repo_dir).resolve()
-    candidate_shift_dirs: list[Path] = []
-    if shifts_dir is not None:
-        candidate_shift_dirs.append(Path(shifts_dir).expanduser())
-    default_shifts = root / ".ops" / "shifts"
-    if default_shifts not in candidate_shift_dirs:
-        candidate_shift_dirs.append(default_shifts)
+    candidate_shift_dirs = _resolve_candidate_shift_dirs(root, shifts_dir=shifts_dir)
 
     # Index shift card status by conversation_id so retired cards override stale directory entries.
     card_status_by_cid: dict[str, str] = {}
@@ -424,6 +450,10 @@ def detect_active_cos_agent(
                     continue
                 if entry.is_file() and entry.suffix.lower() == ".json":
                     card_files.append(entry)
+                elif entry.name == "active" and entry.is_dir():
+                    for active_entry in sorted(entry.iterdir()):
+                        if active_entry.is_file() and active_entry.suffix.lower() == ".json":
+                            card_files.append(active_entry)
                 elif entry.is_dir():
                     for fname in ("card.json", "pcp_card.json"):
                         cf = entry / fname
@@ -1258,6 +1288,20 @@ def evaluate_pr_eligibility(
             title=title,
             body=body,
             head_sha=head_sha,
+        )
+
+    if not head_sha:
+        return PREligibilityResult(
+            pr_number=pr_number,
+            head_ref=head_ref,
+            eligible=False,
+            reason="missing_head_sha",
+            escalate=False,
+            files=files,
+            created_at=created_at,
+            title=title,
+            body=body,
+            head_sha="",
         )
 
     violations = tuple(check_immutable_safety_rails(files, checks, forbidden_patterns))
@@ -2312,7 +2356,15 @@ class MergeTrainDaemonV2:
         self.dry_run = dry_run
         self.interval_seconds = float(interval_seconds)
         self.force_merge_train = bool(force_merge_train)
-        self.shifts_dir = Path(shifts_dir).expanduser() if shifts_dir is not None else None
+        if shifts_dir is not None:
+            self.shifts_dir: Path | None = Path(shifts_dir).expanduser()
+        else:
+            try:
+                from fractalpus.autopilot.heartbeat_supervisor import resolve_default_shifts_dir
+
+                self.shifts_dir = Path(resolve_default_shifts_dir(self.repo_dir)).expanduser()
+            except Exception:
+                self.shifts_dir = self.repo_dir / ".ops" / "shifts"
         self.audit_log_path = audit_log_path or (self.repo_dir / ".ops" / "autopilot" / "merge_train_v2.jsonl")
         self.escalations_log_path = escalations_log_path or (
             self.repo_dir / ".ops" / "autopilot" / "escalations.jsonl"
@@ -2402,13 +2454,14 @@ class MergeTrainDaemonV2:
         except Exception:
             return None
 
+    _PR_JSON_FIELDS = (
+        "number,title,isDraft,mergeable,mergeStateStatus,"
+        "statusCheckRollup,headRefName,headRefOid,files,createdAt,body,reviews,comments"
+    )
+
     def _poll_open_prs(self) -> list[dict[str, Any]]:
-        fields = (
-            "number,title,isDraft,mergeable,mergeStateStatus,"
-            "statusCheckRollup,headRefName,headRefOid,files,createdAt,body,reviews,comments"
-        )
         proc = self.runner(
-            ["gh", "pr", "list", "--state", "open", "--json", fields],
+            ["gh", "pr", "list", "--state", "open", "--json", self._PR_JSON_FIELDS],
             cwd=self.repo_dir,
         )
         if proc.returncode != 0:
@@ -2417,6 +2470,27 @@ class MergeTrainDaemonV2:
         data = json.loads(raw)
         if not isinstance(data, list):
             raise RuntimeError("gh pr list returned non-list JSON")
+        return data
+
+    def _refresh_pr_for_merge(self, pr_number: int) -> dict[str, Any]:
+        """Re-fetch live PR metadata immediately before dispatching ``gh pr merge``."""
+        proc = self.runner(
+            ["gh", "pr", "view", str(pr_number), "--json", self._PR_JSON_FIELDS],
+            cwd=self.repo_dir,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"gh pr view #{pr_number} failed ({proc.returncode}): {proc.stderr.strip()}"
+            )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            raise RuntimeError(f"gh pr view #{pr_number} returned empty output")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"gh pr view #{pr_number} returned invalid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"gh pr view #{pr_number} returned non-object JSON")
         return data
 
     def _resolve_main_ref_and_sha(self) -> tuple[str, str]:
@@ -2519,7 +2593,9 @@ class MergeTrainDaemonV2:
 
     def _probe_pr_merge_tree(self, base_ref: str, pr_ev: PREligibilityResult) -> tuple[bool, str, bool]:
         """Run <150ms indexless git merge-tree probe; returns ``(ok, reason, cacheable)``."""
-        if not pr_ev.head_sha or not (self.repo_dir / ".git").exists():
+        if not pr_ev.head_sha:
+            return False, "missing_head_sha", False
+        if not (self.repo_dir / ".git").exists():
             return True, "", False
         if not self._ensure_pr_head_present(pr_ev):
             return False, f"pr_head_commit_unavailable:{pr_ev.head_sha}", False
@@ -2533,6 +2609,30 @@ class MergeTrainDaemonV2:
         if not probe.get("ok") and probe.get("mode") == "write-tree":
             return False, f"indexless_merge_tree_failed:{str(probe.get('output') or '')[:200]}", False
         return True, "", False
+
+    @staticmethod
+    def _parse_worktree_porcelain(stdout: str) -> list[tuple[Path, bool]]:
+        """Parse ``git worktree list --porcelain`` into ``(resolved_path, is_locked)`` tuples."""
+        records: list[tuple[Path, bool]] = []
+        cur_path: Path | None = None
+        cur_locked = False
+        for raw_line in (stdout or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                if cur_path is not None:
+                    records.append((cur_path, cur_locked))
+                cur_path = None
+                cur_locked = False
+            elif line.startswith("worktree "):
+                if cur_path is not None:
+                    records.append((cur_path, cur_locked))
+                cur_path = Path(line[len("worktree ") :].strip()).resolve()
+                cur_locked = False
+            elif cur_path is not None and (line == "locked" or line.startswith("locked ")):
+                cur_locked = True
+        if cur_path is not None:
+            records.append((cur_path, cur_locked))
+        return records
 
     def _remove_pr_eval_worktree(
         self,
@@ -2555,7 +2655,30 @@ class MergeTrainDaemonV2:
             if _normalize_path(wt_dir) in active_paths:
                 return False
         except Exception:
-            pass
+            _normalize_path = lambda p: os.path.normcase(os.path.realpath(str(p)))  # noqa: E731
+
+        # Fail closed if we cannot inspect git worktree registration/lock metadata.
+        try:
+            list_proc = self.runner(
+                ["git", "worktree", "list", "--porcelain"],
+                cwd=self.repo_dir,
+                timeout=15.0,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+        if list_proc.returncode != 0:
+            return False
+
+        norm_target = _normalize_path(wt_dir)
+        is_registered = False
+        is_locked = False
+        for rec_path, rec_locked in self._parse_worktree_porcelain(list_proc.stdout or ""):
+            if _normalize_path(rec_path) == norm_target:
+                is_registered = True
+                is_locked = rec_locked
+                break
+        if is_locked:
+            return False
 
         attempts = max(1, int(max_attempts))
         eff_timeout = max(15.0, float(timeout))
@@ -2574,9 +2697,14 @@ class MergeTrainDaemonV2:
                 pass
             if attempt < attempts and retry_delay_s > 0:
                 time.sleep(min(2.0, retry_delay_s * (2 ** (attempt - 1))))
-        if wt_dir.exists():
+
+        # Never fall back to shutil.rmtree on a git-registered worktree.
+        if not is_registered and not is_locked and wt_dir.exists():
             shutil.rmtree(wt_dir, ignore_errors=True)
-        if not removed or wt_dir.exists():
+            if not wt_dir.exists():
+                removed = True
+
+        if not removed and not is_registered and not wt_dir.exists():
             try:
                 self.runner(["git", "worktree", "prune"], cwd=self.repo_dir, timeout=eff_timeout)
             except (subprocess.TimeoutExpired, OSError):
@@ -2596,24 +2724,21 @@ class MergeTrainDaemonV2:
         if not wt_parent.exists():
             return []
 
-        candidates: dict[Path, bool] = {}
+        candidates: dict[Path, tuple[bool, bool]] = {}
         list_proc = self.runner(["git", "worktree", "list", "--porcelain"], cwd=self.repo_dir, timeout=15.0)
         if list_proc.returncode == 0:
-            for raw_line in (list_proc.stdout or "").splitlines():
-                if not raw_line.startswith("worktree "):
-                    continue
-                wt_path = Path(raw_line[len("worktree ") :].strip()).resolve()
+            for wt_path, is_locked in self._parse_worktree_porcelain(list_proc.stdout or ""):
                 try:
                     wt_path.relative_to(wt_parent)
                 except ValueError:
                     continue
                 if wt_path != wt_parent:
-                    candidates[wt_path] = True
+                    candidates[wt_path] = (True, is_locked)
 
         for child in wt_parent.iterdir():
             resolved_child = child.resolve()
             if resolved_child.is_dir():
-                candidates.setdefault(resolved_child, False)
+                candidates.setdefault(resolved_child, (False, False))
 
         if not candidates:
             return []
@@ -2621,7 +2746,9 @@ class MergeTrainDaemonV2:
         now = time.time()
         reaped: list[str] = []
         pruned_needed = False
-        for wt_path, is_registered in candidates.items():
+        for wt_path, (is_registered, is_locked) in candidates.items():
+            if is_locked:
+                continue
             match = re.match(r"^pr-(\d+)-", wt_path.name)
             pr_num = int(match.group(1)) if match else None
             is_closed_pr = (
@@ -2643,9 +2770,9 @@ class MergeTrainDaemonV2:
                 pruned_needed = True
                 reaped.append(str(wt_path))
                 continue
-            self._remove_pr_eval_worktree(wt_path)
-            pruned_needed = True
-            reaped.append(str(wt_path))
+            if self._remove_pr_eval_worktree(wt_path):
+                pruned_needed = True
+                reaped.append(str(wt_path))
 
         if pruned_needed:
             self.runner(["git", "worktree", "prune"], cwd=self.repo_dir, timeout=15.0)
@@ -2658,7 +2785,9 @@ class MergeTrainDaemonV2:
         eval_fn: Callable[[Path], Any],
     ) -> Any:
         """Evaluate PR verification against an ephemeral detached worktree at ``headRefOid``."""
-        if not pr_ev.head_sha or not (self.repo_dir / ".git").exists():
+        if not pr_ev.head_sha:
+            raise ValueError("missing_head_sha")
+        if not (self.repo_dir / ".git").exists():
             return eval_fn(self.repo_dir)
         wt_parent = self.repo_dir / ".ops" / "autopilot" / "pr_eval_worktrees"
         wt_parent.mkdir(parents=True, exist_ok=True)
@@ -2697,24 +2826,29 @@ class MergeTrainDaemonV2:
                 collect_active_shift_worktree_info,
             )
 
-            active_paths, _active_branches = collect_active_shift_worktree_info(
+            active_paths, active_branches = collect_active_shift_worktree_info(
                 self.repo_dir, shifts_dir=self.shifts_dir
             )
         except Exception:
-            active_paths = set()
-            _normalize_path = lambda p: os.path.normcase(os.path.realpath(str(p)))  # noqa: E731
+            # Fail closed: never remove worktrees when active shift ownership cannot be verified.
+            return []
+
+        norm_branch = branch_name.strip()
+        if norm_branch.startswith("refs/heads/"):
+            norm_branch = norm_branch[len("refs/heads/") :]
+        norm_active_branches = {
+            b[len("refs/heads/") :] if b.startswith("refs/heads/") else b
+            for b in active_branches
+        }
+        if norm_branch in norm_active_branches:
+            return []
 
         # Identify locked worktrees from porcelain output so we never touch locked shift worktrees.
-        locked_paths: set[str] = set()
-        cur_wt: str | None = None
-        for raw_line in (proc.stdout or "").splitlines():
-            line = raw_line.strip()
-            if not line:
-                cur_wt = None
-            elif line.startswith("worktree "):
-                cur_wt = line[len("worktree ") :].strip()
-            elif cur_wt and (line == "locked" or line.startswith("locked ")):
-                locked_paths.add(_normalize_path(cur_wt))
+        locked_paths: set[str] = {
+            _normalize_path(rec_path)
+            for rec_path, rec_locked in self._parse_worktree_porcelain(proc.stdout or "")
+            if rec_locked
+        }
 
         removed: list[str] = []
         attempts = max(1, int(max_attempts))
@@ -3178,9 +3312,111 @@ class MergeTrainDaemonV2:
                 result.planned_prs.append(pr_ev.pr_number)
                 continue
 
-            merge_cmd = ["gh", "pr", "merge", str(pr_ev.pr_number), "--squash", "--delete-branch"]
-            if pr_ev.head_sha:
-                merge_cmd.extend(["--match-head-commit", pr_ev.head_sha])
+            try:
+                fresh_pr = self._refresh_pr_for_merge(pr_ev.pr_number)
+            except Exception as exc:
+                err_msg = f"pre-merge refresh for PR #{pr_ev.pr_number} failed: {exc}"
+                result.errors.append(err_msg)
+                result.skipped_prs.append(
+                    {
+                        "pr_number": pr_ev.pr_number,
+                        "head_ref": pr_ev.head_ref,
+                        "reason": "pre_merge_refresh_failed",
+                    }
+                )
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "reason": "pre_merge_refresh_failed",
+                    "detail": err_msg,
+                    "dry_run": False,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+                continue
+
+            fresh_ev = evaluate_pr_eligibility(
+                fresh_pr,
+                forbidden_patterns=forbidden_patterns,
+                repo_dir=self.repo_dir,
+            )
+            if not fresh_ev.eligible:
+                skip_reason = f"pre_merge_recheck_failed:{fresh_ev.reason}"
+                result.skipped_prs.append(
+                    {
+                        "pr_number": pr_ev.pr_number,
+                        "head_ref": pr_ev.head_ref,
+                        "reason": skip_reason,
+                    }
+                )
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "reason": skip_reason,
+                    "detail": fresh_ev.reason,
+                    "dry_run": False,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+                continue
+
+            if not fresh_ev.head_sha:
+                result.skipped_prs.append(
+                    {
+                        "pr_number": pr_ev.pr_number,
+                        "head_ref": pr_ev.head_ref,
+                        "reason": "missing_head_sha",
+                    }
+                )
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "reason": "missing_head_sha",
+                    "detail": "pre-merge refresh returned empty head_sha",
+                    "dry_run": False,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+                continue
+
+            if fresh_ev.head_sha != pr_ev.head_sha:
+                result.skipped_prs.append(
+                    {
+                        "pr_number": pr_ev.pr_number,
+                        "head_ref": pr_ev.head_ref,
+                        "reason": "head_changed_since_poll",
+                    }
+                )
+                alert = {
+                    "event": "merge_train_escalation",
+                    "timestamp": ts,
+                    "pr_number": pr_ev.pr_number,
+                    "head_ref": pr_ev.head_ref,
+                    "reason": "head_changed_since_poll",
+                    "detail": f"expected={pr_ev.head_sha} actual={fresh_ev.head_sha}",
+                    "dry_run": False,
+                }
+                result.escalations.append(alert)
+                _append_jsonl(self.escalations_log_path, alert)
+                continue
+
+            verified_head_sha = fresh_ev.head_sha
+            merge_cmd = [
+                "gh",
+                "pr",
+                "merge",
+                str(pr_ev.pr_number),
+                "--squash",
+                "--delete-branch",
+                "--match-head-commit",
+                verified_head_sha,
+            ]
             merge_proc = self.runner(merge_cmd, cwd=self.repo_dir)
             if merge_proc.returncode != 0:
                 err_msg = f"gh pr merge #{pr_ev.pr_number} failed: {merge_proc.stderr.strip()}"

@@ -7,7 +7,10 @@ import datetime as _dt
 import importlib
 import json
 import os
+import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,33 @@ from fractalpus.commands.cli_cells._upgrade_helpers import (
     _run_doctor_subprocess,
     _sync_repo_lockfile,
 )
+from fractalpus.upgrade_cells.canary_rollback import (
+    apply_upgrade_with_canary_rollback,
+    verify_artifact_sha256,
+)
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _cleanup_wheel_tmp(wheel_tmp_dir: Any) -> None:
+    if wheel_tmp_dir is None:
+        return
+    cleanup_fn = getattr(wheel_tmp_dir, "cleanup", None)
+    if callable(cleanup_fn):
+        try:
+            cleanup_fn()
+        except OSError:
+            pass
+
+
+def _write_tx_state(tx_state_path: Path, state: dict[str, Any]) -> None:
+    try:
+        tx_state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = tx_state_path.with_suffix(f".tmp.{os.getpid()}")
+        tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        os.replace(str(tmp_path), str(tx_state_path))
+    except OSError:
+        pass
 
 
 def _emit_gh_upgrade_error(
@@ -53,8 +83,10 @@ def _emit_gh_upgrade_error(
     stderr_msg: str | None = None,
     extra: dict[str, Any] | None = None,
     hint: str = "",
+    doctor: dict[str, Any] | None = None,
 ) -> int:
     payload: dict[str, Any] = {
+        "ok": False,
         "repo_dir": str(repo_dir), "from_github": True, "auto_upgrade": auto_upgrade,
         "dry_run": dry_run, "status": "error", "changed": False, "repo": repo_slug,
         "ref": ref, "commit_sha": commit_sha,
@@ -63,7 +95,8 @@ def _emit_gh_upgrade_error(
         payload.update(extra)
     payload.update({
         "lockfile_path": str(lock_path), "lockfile_written": False, "pip": pip_info,
-        "doctor": {"ok": False, "skipped": True, "checks": []}, "error": error_msg,
+        "doctor": doctor if doctor is not None else {"ok": False, "skipped": True, "checks": []},
+        "error": error_msg,
     })
     if hint:
         payload["hint"] = hint
@@ -216,8 +249,33 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
     ref = str(getattr(args, "ref", "main") or "main").strip() or "main"
     dry_run = bool(args.dry_run)
     auto_upgrade = bool(getattr(args, "auto_upgrade", False))
+    allow_unverified_source = bool(getattr(args, "allow_unverified_source", False))
     all_repos = bool(getattr(args, "all_repos", False))
     lock_path = repo_dir / ".ops" / "fractalpus.lock.json"
+
+    if auto_upgrade and allow_unverified_source:
+        return _emit_gh_upgrade_error(
+            args,
+            repo_dir=repo_dir,
+            auto_upgrade=auto_upgrade,
+            dry_run=dry_run,
+            repo_slug=repo_slug,
+            ref=ref,
+            commit_sha=None,
+            lock_path=lock_path,
+            pip_info={"ok": False, "skipped": True, "detail": "unverified source forbidden in auto-upgrade"},
+            error_msg="unverified_source_forbidden_in_auto_upgrade",
+            extra={
+                "wheel_sha256": "",
+                "verified_wheel_path": "",
+                "wheel_sha256_verified": False,
+                "canary_ok": False,
+                "canary_score": "",
+                "canary_checks": [],
+                "rolled_back": False,
+                "rollback_ok": False,
+            },
+        )
 
     resolved = resolve_ref_fn(repo_slug, ref)
     if not resolved.get("ok"):
@@ -234,6 +292,16 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             pip_info={"ok": False, "skipped": True, "detail": "ref resolution failed"},
             error_msg=err_msg,
             stderr_msg=f"error: failed to resolve {repo_slug}@{ref}: {err_msg}",
+            extra={
+                "wheel_sha256": "",
+                "verified_wheel_path": "",
+                "wheel_sha256_verified": False,
+                "canary_ok": False,
+                "canary_score": "",
+                "canary_checks": [],
+                "rolled_back": False,
+                "rollback_ok": False,
+            },
         )
 
     commit_sha = str(resolved["commit_sha"])
@@ -246,8 +314,26 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
     prev_sha = str(prev_lock.get("commit_sha") or "").strip() or None
     prev_ref = str(prev_lock.get("ref") or "").strip() or None
     previous_version = get_ver_fn()
-    wheel_res = resolve_wheel_fn(repo_slug, ref, dry_run=dry_run)
+    try:
+        wheel_res = resolve_wheel_fn(
+            repo_slug,
+            ref,
+            dry_run=dry_run,
+            allow_unverified_source=allow_unverified_source,
+        )
+    except TypeError:
+        wheel_res = resolve_wheel_fn(repo_slug, ref, dry_run=dry_run)
+
+    wheel_tmp_dir = wheel_res.get("temp_dir")
+    package_spec = str(wheel_res.get("package_spec") or "")
+    wheel_sha256_verified = bool(wheel_res.get("wheel_sha256_verified", False))
+    install_source = str(wheel_res.get("install_source") or "git+https")
+    wheel_sha256 = str(wheel_res.get("wheel_sha256") or "").strip().lower()
+    verified_wheel_path = str(wheel_res.get("verified_wheel_path") or "").strip()
+    require_hashes_file = str(wheel_res.get("require_hashes_file") or "").strip()
+
     if not wheel_res.get("ok"):
+        _cleanup_wheel_tmp(wheel_tmp_dir)
         err_msg = str(wheel_res.get("error") or f"wheel verification failed for {repo_slug}@{ref}")
         return _emit_gh_upgrade_error(
             args,
@@ -264,15 +350,63 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                 "previous_commit_sha": prev_sha,
                 "previous_version": previous_version,
                 "installed_version": previous_version,
-                "package_spec": wheel_res.get("package_spec", ""),
+                "package_spec": package_spec,
+                "wheel_sha256": wheel_sha256,
+                "verified_wheel_path": verified_wheel_path,
                 "wheel_sha256_verified": False,
-                "install_source": "release_wheel",
+                "install_source": install_source or "release_wheel",
+                "canary_ok": False,
+                "canary_score": "",
+                "canary_checks": [],
+                "rolled_back": False,
+                "rollback_ok": False,
             },
         )
-    package_spec = str(wheel_res["package_spec"])
-    wheel_sha256_verified = bool(wheel_res.get("wheel_sha256_verified", False))
-    install_source = str(wheel_res.get("install_source") or "git+https")
-    wheel_tmp_dir = wheel_res.get("temp_dir")
+
+    # Pre-mutation fail-closed gate: disallow unverified sources unless explicitly opted in.
+    if not allow_unverified_source:
+        gate_error = ""
+        if wheel_res.get("ok") is not True:
+            gate_error = "unverified_wheel_resolution_failed"
+        elif install_source != "release_wheel":
+            gate_error = f"unverified_install_source_forbidden:{install_source}"
+        elif not dry_run:
+            if wheel_sha256_verified is not True:
+                gate_error = "wheel_sha256_not_verified"
+            elif not _SHA256_HEX_RE.match(wheel_sha256):
+                gate_error = "wheel_sha256_invalid_or_missing"
+            elif not verified_wheel_path or not Path(verified_wheel_path).is_file():
+                gate_error = "verified_wheel_path_missing"
+        if gate_error:
+            _cleanup_wheel_tmp(wheel_tmp_dir)
+            return _emit_gh_upgrade_error(
+                args,
+                repo_dir=repo_dir,
+                auto_upgrade=auto_upgrade,
+                dry_run=dry_run,
+                repo_slug=repo_slug,
+                ref=ref,
+                commit_sha=commit_sha,
+                lock_path=lock_path,
+                pip_info={"ok": False, "skipped": True, "detail": gate_error},
+                error_msg=gate_error,
+                extra={
+                    "previous_commit_sha": prev_sha,
+                    "previous_version": previous_version,
+                    "installed_version": previous_version,
+                    "package_spec": package_spec,
+                    "wheel_sha256": wheel_sha256,
+                    "verified_wheel_path": verified_wheel_path,
+                    "wheel_sha256_verified": wheel_sha256_verified,
+                    "install_source": install_source,
+                    "canary_ok": False,
+                    "canary_score": "",
+                    "canary_checks": [],
+                    "rolled_back": False,
+                    "rollback_ok": False,
+                },
+            )
+
     force_flag = bool(getattr(args, "force", False))
     changed = (not lock_path.is_file()) or (prev_sha != commit_sha) or (prev_ref != ref)
     need_force_reinstall = bool(changed or force_flag)
@@ -282,11 +416,14 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         "previous_version": previous_version,
         "installed_version": previous_version,
         "package_spec": package_spec,
+        "wheel_sha256": wheel_sha256,
+        "verified_wheel_path": verified_wheel_path,
         "wheel_sha256_verified": wheel_sha256_verified,
         "install_source": install_source,
     }
 
     if dry_run:
+        _cleanup_wheel_tmp(wheel_tmp_dir)
         plugin_root = find_root_fn().resolve()
         effective_mode = resolve_mode_fn(args.mode, plugin_root=plugin_root, from_github=True, existing_mode=existing_mode)
         plugin_report = refresh_fn(plugin_root=plugin_root, plugins_dir=plugins_dir, mode=effective_mode, dry_run=True)
@@ -327,9 +464,71 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
     acquire_upgrade_lock = _upgrade_lock.acquire_upgrade_lock
     cleanup_pip_debris = _upgrade_lock.cleanup_pip_debris
 
-    try:
-        with acquire_upgrade_lock():
-            cleanup_pip_debris()
+    tx_state_path = repo_dir / ".ops" / "auto_upgrade_tx.json"
+    prior_lock_bytes: bytes | None = None
+    if lock_path.is_file():
+        try:
+            prior_lock_bytes = lock_path.read_bytes()
+        except OSError:
+            prior_lock_bytes = None
+    lock_restored = False
+
+    def _restore_lockfile() -> None:
+        nonlocal lock_restored
+        if lock_restored:
+            return
+        lock_restored = True
+        try:
+            if prior_lock_bytes is None:
+                lock_path.unlink(missing_ok=True)
+            else:
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_lock = lock_path.with_suffix(f".rollback.{os.getpid()}")
+                tmp_lock.write_bytes(prior_lock_bytes)
+                os.replace(str(tmp_lock), str(lock_path))
+        except OSError:
+            pass
+
+    state: dict[str, Any] = {
+        "pip_ok": False,
+        "pip_skipped": True,
+        "pip_detail": "",
+        "win_hint": "",
+        "commit_sha": commit_sha,
+        "changed": changed,
+        "installed_version": previous_version,
+        "plugin_root": find_root_fn().resolve(),
+        "plugin_report": None,
+        "mig_report": None,
+        "lockfile_written": False,
+        "all_repos_rc": None,
+        "doctor_result": {"ok": False, "checks": []},
+    }
+
+    target_live_dir = plugins_dir / "fractalpus"
+    synthetic_live_dir: Path | None = None
+    tx_res: dict[str, Any] = {}
+
+    def _apply_fn() -> dict[str, Any]:
+        # TOCTOU integrity check immediately before pip install.
+        if not allow_unverified_source:
+            toctou = verify_artifact_sha256(verified_wheel_path, wheel_sha256)
+            if not toctou.get("ok"):
+                err = f"wheel_toctou_integrity_failed: {toctou.get('error', 'sha256_mismatch')}"
+                state["pip_detail"] = err
+                return {"ok": False, "error": err}
+
+        state["pip_skipped"] = False
+        pip_kwargs: dict[str, Any] = {}
+        if need_force_reinstall:
+            pip_kwargs["force_reinstall"] = True
+        if wheel_sha256:
+            pip_kwargs["expected_sha256"] = wheel_sha256
+        if require_hashes_file:
+            pip_kwargs["require_hashes_file"] = require_hashes_file
+        try:
+            pip_ok, pip_detail = pip_install_fn(package_spec, **pip_kwargs)
+        except TypeError:
             if need_force_reinstall:
                 try:
                     pip_ok, pip_detail = pip_install_fn(package_spec, force_reinstall=True)
@@ -337,110 +536,360 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                     pip_ok, pip_detail = pip_install_fn(package_spec)
             else:
                 pip_ok, pip_detail = pip_install_fn(package_spec)
+
+        state["pip_ok"] = bool(pip_ok)
+        state["pip_detail"] = pip_detail
+        if not pip_ok:
+            win_hint = win_hint_fn(pip_detail)
+            state["win_hint"] = win_hint
+            err_msg = f"pip install failed: {pip_detail}" + (f"\n{win_hint}" if win_hint else "")
+            return {"ok": False, "error": err_msg}
+
+        if install_source == "git+https":
+            resolved_pip_sha = extract_sha_fn(pip_detail)
+            if resolved_pip_sha and resolved_pip_sha != state["commit_sha"]:
+                state["commit_sha"] = resolved_pip_sha
+                state["changed"] = (
+                    (not lock_path.is_file())
+                    or (prev_sha != resolved_pip_sha)
+                    or (prev_ref != ref)
+                )
+
+        importlib.invalidate_caches()
+        plugin_root = find_root_fn().resolve()
+        state["plugin_root"] = plugin_root
+        effective_mode = resolve_mode_fn(
+            args.mode, plugin_root=plugin_root, from_github=True, existing_mode=existing_mode
+        )
+        plugin_report = refresh_fn(
+            plugin_root=plugin_root, plugins_dir=plugins_dir, mode=effective_mode, dry_run=False
+        )
+        state["plugin_report"] = plugin_report
+        installed_version = get_ver_fn(plugin_root)
+        state["installed_version"] = installed_version
+        common_extra["installed_version"] = installed_version
+
+        if plugin_report.get("status") == "error":
+            return {"ok": False, "error": f"plugin refresh failed: {plugin_report.get('reason', '')}"}
+
+        migrations_mod = load_mig_fn()
+        now_iso = (
+            _dt.datetime.now(_dt.timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        base_lock_fields: dict[str, Any] = {
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": state["commit_sha"],
+            "previous_version": previous_version,
+            "installed_version": installed_version,
+            "package_spec": package_spec,
+            "updated_utc": now_iso,
+        }
+        if wheel_sha256:
+            base_lock_fields["wheel_sha256"] = wheel_sha256
+
+        if all_repos:
+            rc = _run_gh_all_repos_upgrade(
+                args,
+                migrations_mod=migrations_mod,
+                plugin_root=plugin_root,
+                plugins_dir=plugins_dir,
+                plugin_report=plugin_report,
+                base_lock_fields=base_lock_fields,
+                repo_slug=repo_slug,
+                ref=ref,
+                commit_sha=state["commit_sha"],
+                previous_version=previous_version,
+                installed_version=installed_version,
+                package_spec=package_spec,
+                wheel_sha256_verified=wheel_sha256_verified,
+                install_source=install_source,
+                auto_upgrade=auto_upgrade,
+            )
+            state["all_repos_rc"] = rc
+            if rc != 0:
+                return {"ok": False, "error": "all_repos_upgrade_failed"}
+            return {"ok": True}
+
+        mig_report: dict[str, Any] | None = None
+        if migrations_mod is not None and callable(getattr(migrations_mod, "run_repo_upgrade", None)):
+            mig_report = migrations_mod.run_repo_upgrade(
+                repo_dir=repo_dir,
+                plugin_root=plugin_root,
+                dry_run=False,
+                migrate_legacy=bool(args.migrate_legacy),
+                plugins_dir=plugins_dir,
+            )
+        state["mig_report"] = mig_report
+        if mig_has_err_fn(mig_report):
+            return {"ok": False, "error": "repo migration failed; lockfile was not written"}
+
+        _lock_path, lockfile_written = sync_lock_fn(
+            repo_dir, plugin_root, extra_fields=base_lock_fields
+        )
+        state["lockfile_written"] = lockfile_written
+        return {"ok": True}
+
+    def _canary_fn() -> dict[str, Any]:
+        doctor_result = run_doctor_fn(repo_dir=repo_dir, plugins_dir=plugins_dir)
+        state["doctor_result"] = doctor_result
+        doctor_ok = bool(doctor_result.get("ok"))
+        doctor_checks = list(doctor_result.get("checks") or [])
+
+        probes: dict[str, dict[str, Any]] = {
+            "doctor": {
+                "ok": doctor_ok,
+                "error": "" if doctor_ok else "doctor_failed",
+                "checks": doctor_checks,
+            }
+        }
+        try:
+            ver_ok = bool(get_ver_fn(state["plugin_root"]))
+            probes["cli_version"] = {"ok": ver_ok, "error": "" if ver_ok else "empty_version"}
+        except Exception as exc:  # noqa: BLE001
+            probes["cli_version"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        for probe_name, mod_name in (
+            ("mcp_handshake", "fractalpus.mcp_server"),
+            ("hook_dry_run", "fractalpus"),
+            ("bus_status", "fractalpus.bus"),
+        ):
+            try:
+                importlib.import_module(mod_name)
+                probes[probe_name] = {"ok": True, "error": ""}
+            except Exception as exc:  # noqa: BLE001
+                probes[probe_name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        failed_probes = [name for name, res in probes.items() if not res.get("ok")]
+        passed = len(probes) - len(failed_probes)
+        all_ok = len(failed_probes) == 0
+        return {
+            "ok": all_ok,
+            "canary_ok": all_ok,
+            "passed_count": passed,
+            "total_count": 5,
+            "score": f"{passed}/5",
+            "probes": probes,
+            "checks": doctor_checks,
+            "failed_probes": failed_probes,
+        }
+
+    try:
+        with acquire_upgrade_lock():
+            cleanup_pip_debris()
+            if target_live_dir.is_dir() and not target_live_dir.is_symlink():
+                live_dir = target_live_dir
+            else:
+                ops_dir = repo_dir / ".ops"
+                try:
+                    ops_dir.mkdir(parents=True, exist_ok=True)
+                    synthetic_live_dir = Path(tempfile.mkdtemp(prefix="tx-live-", dir=str(ops_dir)))
+                except OSError:
+                    plugins_dir.mkdir(parents=True, exist_ok=True)
+                    synthetic_live_dir = Path(tempfile.mkdtemp(prefix="tx-live-", dir=str(plugins_dir)))
+                live_dir = synthetic_live_dir
+
+            _write_tx_state(
+                tx_state_path,
+                {
+                    "status": "pending",
+                    "repo": repo_slug,
+                    "ref": ref,
+                    "commit_sha": commit_sha,
+                    "previous_version": previous_version,
+                    "wheel_sha256": wheel_sha256,
+                    "verified_wheel_path": verified_wheel_path,
+                    "live_dir": str(live_dir),
+                },
+            )
+
+            tx_kwargs: dict[str, Any] = {
+                "live_dir": live_dir,
+                "apply_fn": _apply_fn,
+                "canary_fn": _canary_fn,
+                "prior_version": previous_version,
+                "target_version": str(ref),
+                "rollback_on_failure": True,
+            }
+            try:
+                tx_res = apply_upgrade_with_canary_rollback(**tx_kwargs, on_rollback=_restore_lockfile)
+            except TypeError:
+                tx_res = apply_upgrade_with_canary_rollback(**tx_kwargs)
+
+            tx_ok = bool(tx_res.get("ok"))
+            if not tx_ok and tx_res.get("rolled_back") and not lock_restored:
+                _restore_lockfile()
+
+            if tx_ok:
+                tx_final_status = "committed"
+            elif tx_res.get("rolled_back") and tx_res.get("rollback_ok"):
+                tx_final_status = "rolled_back"
+            else:
+                tx_final_status = "rollback_failed"
+
+            _write_tx_state(
+                tx_state_path,
+                {
+                    "status": tx_final_status,
+                    "repo": repo_slug,
+                    "ref": ref,
+                    "commit_sha": state["commit_sha"],
+                    "previous_version": previous_version,
+                    "installed_version": state["installed_version"],
+                    "wheel_sha256": wheel_sha256,
+                    "verified_wheel_path": verified_wheel_path,
+                    "canary_ok": bool(tx_res.get("canary_ok")),
+                    "canary_score": str(tx_res.get("canary_score") or ""),
+                    "rolled_back": bool(tx_res.get("rolled_back")),
+                    "rollback_ok": bool(tx_res.get("rollback_ok")),
+                    "error": str(tx_res.get("error") or ""),
+                },
+            )
     except UpgradeLockError as exc:
-        if wheel_tmp_dir is not None:
-            wheel_tmp_dir.cleanup()
         return _emit_gh_upgrade_error(
-            args, repo_dir=repo_dir, auto_upgrade=auto_upgrade, dry_run=False,
-            repo_slug=repo_slug, ref=ref, commit_sha=commit_sha, lock_path=lock_path,
+            args,
+            repo_dir=repo_dir,
+            auto_upgrade=auto_upgrade,
+            dry_run=False,
+            repo_slug=repo_slug,
+            ref=ref,
+            commit_sha=commit_sha,
+            lock_path=lock_path,
             pip_info={"ok": False, "skipped": True, "detail": str(exc)},
-            error_msg=str(exc), extra=common_extra,
+            error_msg=str(exc),
+            extra={
+                **common_extra,
+                "canary_ok": False,
+                "canary_score": "",
+                "canary_checks": [],
+                "rolled_back": False,
+                "rollback_ok": False,
+            },
         )
     finally:
-        if wheel_tmp_dir is not None:
-            wheel_tmp_dir.cleanup()
+        if synthetic_live_dir is not None and synthetic_live_dir.exists():
+            shutil.rmtree(synthetic_live_dir, ignore_errors=True)
+        _cleanup_wheel_tmp(wheel_tmp_dir)
 
-    if not pip_ok:
-        win_hint = win_hint_fn(pip_detail)
-        err_msg = f"pip install failed: {pip_detail}" + (f"\n{win_hint}" if win_hint else "")
-        return _emit_gh_upgrade_error(
-            args, repo_dir=repo_dir, auto_upgrade=auto_upgrade, dry_run=False,
-            repo_slug=repo_slug, ref=ref, commit_sha=commit_sha, lock_path=lock_path,
-            pip_info={"ok": False, "skipped": False, "force_reinstall": need_force_reinstall, "detail": pip_detail},
-            error_msg=err_msg, stderr_msg=f"error: pip install failed for {package_spec}: {pip_detail}",
-            extra=common_extra, hint=win_hint,
-        )
-
-    if install_source == "git+https":
-        resolved_pip_sha = extract_sha_fn(pip_detail)
-        if resolved_pip_sha and resolved_pip_sha != commit_sha:
-            commit_sha = resolved_pip_sha
-            changed = (not lock_path.is_file()) or (prev_sha != commit_sha) or (prev_ref != ref)
-
-    importlib.invalidate_caches()
-    plugin_root = find_root_fn().resolve()
-    effective_mode = resolve_mode_fn(args.mode, plugin_root=plugin_root, from_github=True, existing_mode=existing_mode)
-    plugin_report = refresh_fn(plugin_root=plugin_root, plugins_dir=plugins_dir, mode=effective_mode, dry_run=False)
-    installed_version = get_ver_fn(plugin_root)
-    pip_ok_info = {"ok": True, "skipped": False, "force_reinstall": need_force_reinstall, "detail": pip_detail}
-    common_extra["installed_version"] = installed_version
-    if plugin_report.get("status") == "error":
-        return _emit_gh_upgrade_error(
-            args, repo_dir=repo_dir, auto_upgrade=auto_upgrade, dry_run=False,
-            repo_slug=repo_slug, ref=ref, commit_sha=commit_sha, lock_path=lock_path,
-            pip_info=pip_ok_info, error_msg=f"plugin refresh failed: {plugin_report.get('reason', '')}",
-            extra={**common_extra, "plugin_refresh": plugin_report},
-        )
-
-    migrations_mod = load_mig_fn()
-    now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    base_lock_fields: dict[str, Any] = {
-        "repo": repo_slug, "ref": ref, "commit_sha": commit_sha,
-        "previous_version": previous_version, "installed_version": installed_version,
-        "package_spec": package_spec, "updated_utc": now_iso,
-    }
-    if all_repos:
-        return _run_gh_all_repos_upgrade(
-            args, migrations_mod=migrations_mod, plugin_root=plugin_root, plugins_dir=plugins_dir,
-            plugin_report=plugin_report, base_lock_fields=base_lock_fields, repo_slug=repo_slug,
-            ref=ref, commit_sha=commit_sha, previous_version=previous_version,
-            installed_version=installed_version, package_spec=package_spec,
-            wheel_sha256_verified=wheel_sha256_verified, install_source=install_source,
-            auto_upgrade=auto_upgrade,
-        )
-
-    mig_report: dict[str, Any] | None = None
-    if migrations_mod is not None and callable(getattr(migrations_mod, "run_repo_upgrade", None)):
-        mig_report = migrations_mod.run_repo_upgrade(
-            repo_dir=repo_dir, plugin_root=plugin_root, dry_run=False,
-            migrate_legacy=bool(args.migrate_legacy), plugins_dir=plugins_dir,
-        )
-    if mig_has_err_fn(mig_report):
-        return _emit_gh_upgrade_error(
-            args, repo_dir=repo_dir, auto_upgrade=auto_upgrade, dry_run=False,
-            repo_slug=repo_slug, ref=ref, commit_sha=commit_sha, lock_path=lock_path,
-            pip_info=pip_ok_info, error_msg="repo migration failed; lockfile was not written",
-            extra={**common_extra, "plugin_refresh": plugin_report, "migrations": mig_report,
-                   "changed": bool(mig_report.get("changed")) if isinstance(mig_report, dict) else False},
-        )
-
-    _lock_path, lockfile_written = sync_lock_fn(repo_dir, plugin_root, extra_fields=base_lock_fields)
-    modified_files = collect_mod_fn(mig_report, lockfile_written=lockfile_written)
-    doctor_result = run_doctor_fn(repo_dir=repo_dir, plugins_dir=plugins_dir)
+    tx_ok = bool(tx_res.get("ok"))
+    canary_ok = bool(tx_res.get("canary_ok"))
+    canary_score = str(tx_res.get("canary_score") or "")
+    rolled_back = bool(tx_res.get("rolled_back"))
+    rollback_ok = bool(tx_res.get("rollback_ok"))
+    backup_preserved_path = str(tx_res.get("backup_preserved_path") or "")
+    doctor_result = state["doctor_result"] if isinstance(state["doctor_result"], dict) else {}
+    doctor_checks = list(doctor_result.get("checks") or [])
     doctor_ok = bool(doctor_result.get("ok"))
-    any_changed = bool(changed or plugin_report.get("changed") or (mig_report and mig_report.get("changed")))
+    probes_map = tx_res.get("probes") if isinstance(tx_res.get("probes"), dict) else {}
+    canary_checks = [
+        {"name": name, "ok": bool(res.get("ok")), "error": str(res.get("error") or "")}
+        for name, res in probes_map.items()
+        if isinstance(res, dict)
+    ]
+
+    pip_info: dict[str, Any] = {
+        "ok": bool(state["pip_ok"]),
+        "skipped": bool(state["pip_skipped"]),
+        "force_reinstall": need_force_reinstall,
+        "detail": state["pip_detail"],
+    }
+    common_extra["installed_version"] = state["installed_version"]
+    tx_meta: dict[str, Any] = {
+        "canary_ok": canary_ok,
+        "canary_score": canary_score,
+        "canary_checks": canary_checks,
+        "rolled_back": rolled_back,
+        "rollback_ok": rollback_ok,
+    }
+    if backup_preserved_path:
+        tx_meta["backup_preserved_path"] = backup_preserved_path
+
+    # Avoid double-printing JSON if _run_gh_all_repos_upgrade already emitted stdout.
+    if state["all_repos_rc"] is not None:
+        return 0 if (state["all_repos_rc"] == 0 and tx_ok) else 1
+
+    if not tx_ok:
+        err_msg = str(tx_res.get("error") or "upgrade failed")
+        extra_err: dict[str, Any] = {**common_extra, **tx_meta}
+        if state["plugin_report"] is not None:
+            extra_err["plugin_refresh"] = state["plugin_report"]
+        if state["mig_report"] is not None:
+            extra_err["migrations"] = state["mig_report"]
+            extra_err["changed"] = (
+                bool(state["mig_report"].get("changed"))
+                if isinstance(state["mig_report"], dict)
+                else False
+            )
+        stderr_msg = (
+            f"error: pip install failed for {package_spec}: {state['pip_detail']}"
+            if (not state["pip_ok"] and not state["pip_skipped"])
+            else f"error: {err_msg}"
+        )
+        return _emit_gh_upgrade_error(
+            args,
+            repo_dir=repo_dir,
+            auto_upgrade=auto_upgrade,
+            dry_run=False,
+            repo_slug=repo_slug,
+            ref=ref,
+            commit_sha=state["commit_sha"],
+            lock_path=lock_path,
+            pip_info=pip_info,
+            error_msg=err_msg,
+            stderr_msg=stderr_msg,
+            extra=extra_err,
+            hint=state["win_hint"],
+            doctor={"ok": doctor_ok, "skipped": False, "checks": doctor_checks},
+        )
+
+    plugin_report = state["plugin_report"] or {}
+    mig_report = state["mig_report"]
+    lockfile_written = bool(state["lockfile_written"])
+    modified_files = collect_mod_fn(mig_report, lockfile_written=lockfile_written)
+    any_changed = bool(
+        state["changed"]
+        or plugin_report.get("changed")
+        or (mig_report and mig_report.get("changed"))
+    )
     payload_live: dict[str, Any] = {
-        "repo_dir": str(repo_dir), "from_github": True, "auto_upgrade": auto_upgrade, "dry_run": False,
-        "status": "upgraded" if any_changed else "up_to_date", "changed": any_changed,
-        "repo": repo_slug, "ref": ref, "commit_sha": commit_sha, **common_extra,
-        "lockfile_path": str(lock_path), "lockfile_written": lockfile_written,
-        "modified_files": modified_files, "pip": pip_ok_info, "plugin_refresh": plugin_report,
-        "migrations": mig_report, "migration_note": MIGRATION_NOTE_V1_2,
-        "doctor": {"ok": doctor_ok, "skipped": False, "checks": doctor_result.get("checks", [])},
+        "ok": True,
+        "repo_dir": str(repo_dir),
+        "from_github": True,
+        "auto_upgrade": auto_upgrade,
+        "dry_run": False,
+        "status": "upgraded" if any_changed else "up_to_date",
+        "changed": any_changed,
+        "repo": repo_slug,
+        "ref": ref,
+        "commit_sha": state["commit_sha"],
+        **common_extra,
+        **tx_meta,
+        "lockfile_path": str(lock_path),
+        "lockfile_written": lockfile_written,
+        "modified_files": modified_files,
+        "pip": pip_info,
+        "plugin_refresh": plugin_report,
+        "migrations": mig_report,
+        "migration_note": MIGRATION_NOTE_V1_2,
+        "doctor": {"ok": doctor_ok, "skipped": False, "checks": doctor_checks},
     }
     if args.json:
         print(json.dumps(payload_live, indent=2))
     else:
         print("Fractalpus Upgrade --from-github:")
         print(f"  status   : {payload_live['status']}")
-        print(f"  repo     : {repo_slug}@{ref} -> {commit_sha}")
-        print(f"  version  : {previous_version} -> {installed_version}")
-        print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
+        print(f"  repo     : {repo_slug}@{ref} -> {state['commit_sha']}")
+        print(f"  version  : {previous_version} -> {state['installed_version']}")
+        print(f"  plugin   : [{plugin_report.get('status', '')}] {plugin_report.get('reason', '')}")
         print(f"  lockfile : {'wrote' if lockfile_written else 'up_to_date'} {lock_path}")
         print(f"  doctor   : {'OK' if doctor_ok else 'FAIL'}")
+        print(f"  canary   : {'OK' if canary_ok else 'FAIL'} ({canary_score})")
         print(f"Modified files to commit: {', '.join(modified_files) if modified_files else '(none)'}")
         print(f"  {MIGRATION_NOTE_V1_2}")
-    return 0 if doctor_ok else 1
+    return 0 if (tx_ok and doctor_ok) else 1
 
 
 def register_parser(subparsers: Any, skip_cmds: set[str] | None = None) -> None:

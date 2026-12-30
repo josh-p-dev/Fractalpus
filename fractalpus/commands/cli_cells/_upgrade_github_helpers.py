@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,10 @@ from fractalpus.commands.cli_cells._shared import (
     _cli_attr,
     _is_windows,
     find_plugin_root,
+)
+from fractalpus.upgrade_cells.canary_rollback import (
+    parse_sha256sums,
+    verify_artifact_sha256,
 )
 
 _DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
@@ -162,17 +168,65 @@ def _extract_resolved_commit_sha(pip_detail: str) -> str | None:
     return matches[-1].lower()
 
 
+class _LockedTempDir:
+    """Temporary directory wrapper that restores write bits before cleanup on Windows."""
+
+    def __init__(self, prefix: str = "fractalpus-whl-") -> None:
+        self.name: str = tempfile.mkdtemp(prefix=prefix)
+
+    def cleanup(self) -> None:
+        if not self.name or not os.path.exists(self.name):
+            return
+        for root, dirs, files in os.walk(self.name, topdown=False):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    os.chmod(fpath, 0o666)
+                except OSError:
+                    pass
+            for dname in dirs:
+                dpath = os.path.join(root, dname)
+                try:
+                    os.chmod(dpath, 0o777)
+                except OSError:
+                    pass
+        try:
+            os.chmod(self.name, 0o777)
+        except OSError:
+            pass
+        shutil.rmtree(self.name, ignore_errors=True)
+
+    def __enter__(self) -> _LockedTempDir:  # noqa: PYI034
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.cleanup()
+
+
 def _pip_install_from_github(
     package_spec: str,
     *,
     force_reinstall: bool = False,
+    expected_sha256: str = "",
+    require_hashes_file: str | Path | None = None,
 ) -> tuple[bool, str]:
-    """Install/upgrade Fractalpus from a GitHub VCS spec using the active Python interpreter."""
+    """Install/upgrade Fractalpus from a GitHub VCS spec or verified wheel using the active Python."""
     subproc = _cli_attr("subprocess", subprocess)
+    if expected_sha256 and package_spec and Path(package_spec).is_file():
+        check = verify_artifact_sha256(package_spec, expected_sha256)
+        if not check.get("ok"):
+            return False, f"wheel_toctou_integrity_failed: {check['error']}"
+
     cmd = [sys.executable, "-m", "pip", "install", "--upgrade"]
+    use_hashes_file = require_hashes_file is not None and Path(require_hashes_file).is_file()
     if force_reinstall:
-        cmd.extend(["--force-reinstall", "--no-deps"])
-    cmd.append(package_spec)
+        cmd.append("--force-reinstall")
+        if not use_hashes_file:
+            cmd.append("--no-deps")
+    if use_hashes_file:
+        cmd.extend(["--require-hashes", "--no-deps", "-r", str(require_hashes_file)])
+    else:
+        cmd.append(package_spec)
     try:
         proc = subproc.run(
             cmd,
@@ -192,14 +246,13 @@ def _resolve_verified_release_wheel_spec(
     *,
     dry_run: bool = False,
     timeout: int = 15,
+    allow_unverified_source: bool = False,
 ) -> dict[str, Any]:
-    """Resolve a GitHub release tag to a SHA256-verified wheel spec, or fall back to git+https."""
+    """Resolve a GitHub release tag to a SHA256-verified wheel spec (fail-closed by default)."""
     import urllib.error
     import urllib.parse
     import urllib.request
 
-    hashlib_mod = _cli_attr("hashlib", hashlib)
-    hmac_mod = _cli_attr("hmac", hmac)
     urllib_mod = _cli_attr("urllib", None)
     url_req = getattr(urllib_mod, "request", urllib.request)
     url_parse = getattr(urllib_mod, "parse", urllib.parse)
@@ -208,12 +261,38 @@ def _resolve_verified_release_wheel_spec(
     fallback: dict[str, Any] = {
         "ok": True,
         "package_spec": f"fractalpus @ git+https://github.com/{repo_slug}.git@{ref}",
+        "verified_wheel_path": "",
+        "wheel_sha256": "",
         "wheel_sha256_verified": False,
+        "require_hashes_file": "",
         "install_source": "git+https",
+        "unverified_source_allowed": True,
         "temp_dir": None,
     }
+
+    def _fail(
+        error: str,
+        *,
+        sha256_mismatch: bool = False,
+        package_spec: str = "",
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "ok": False,
+            "package_spec": package_spec,
+            "verified_wheel_path": "",
+            "wheel_sha256": "",
+            "wheel_sha256_verified": False,
+            "require_hashes_file": "",
+            "install_source": "release_wheel",
+            "temp_dir": None,
+            "error": error,
+        }
+        if sha256_mismatch:
+            result["sha256_mismatch"] = True
+        return result
+
     if not ref or ref in {"main", "master"} or _SHA_HEX_RE.match(ref):
-        return fallback
+        return fallback if allow_unverified_source else _fail("sha256_verification_failed:unverified_git_ref")
 
     api_url = (
         f"https://api.github.com/repos/{repo_slug}/releases/tags/"
@@ -230,13 +309,13 @@ def _resolve_verified_release_wheel_spec(
         with url_req.urlopen(req, timeout=timeout) as resp:
             release_data = json.loads(resp.read().decode("utf-8"))
     except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError):
-        return fallback
+        return fallback if allow_unverified_source else _fail("sha256_verification_failed:release_metadata_unavailable")
 
     if not isinstance(release_data, dict):
-        return fallback
+        return fallback if allow_unverified_source else _fail("sha256_verification_failed:release_metadata_unavailable")
     assets = release_data.get("assets")
     if not isinstance(assets, list):
-        return fallback
+        return fallback if allow_unverified_source else _fail("sha256_verification_failed:release_metadata_unavailable")
 
     wheel_name = ""
     wheel_url = ""
@@ -254,65 +333,95 @@ def _resolve_verified_release_wheel_spec(
         elif not sums_url and name == "SHA256SUMS.txt":
             sums_url = url
 
-    if not wheel_url or not sums_url:
-        return fallback
+    if not wheel_url:
+        return fallback if allow_unverified_source else _fail("sha256_verification_failed:wheel_asset_missing")
+    if not sums_url:
+        return fallback if allow_unverified_source else _fail("checksum_manifest_missing")
 
     try:
         sums_req = url_req.Request(sums_url, headers={"User-Agent": "fractalpus-cli"})
         with url_req.urlopen(sums_req, timeout=timeout) as resp:
             sums_text = resp.read().decode("utf-8")
-    except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError):
-        return fallback
+    except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError) as exc:
+        return fallback if allow_unverified_source else _fail(f"checksum_manifest_download_failed:{exc}")
 
-    expected = ""
-    for line in sums_text.splitlines():
-        parts = line.strip().split()
-        if len(parts) < 2:
-            continue
-        digest, fname = parts[0], parts[1].lstrip("*")
-        if fname == wheel_name and _SHA256_HEX_RE.match(digest):
-            expected = digest.lower()
-            break
+    if not any(line.strip() and not line.strip().startswith("#") for line in sums_text.splitlines()):
+        return fallback if allow_unverified_source else _fail("checksum_manifest_empty")
 
-    if not expected:
-        return fallback
+    parsed_sums = parse_sha256sums(sums_text)
+    expected = parsed_sums.get(wheel_name, "").lower()
+    if not expected or not _SHA256_HEX_RE.match(expected):
+        return fallback if allow_unverified_source else _fail(f"checksum_entry_missing_or_malformed:{wheel_name}")
 
     if dry_run:
         return {
             "ok": True,
             "package_spec": wheel_url,
+            "verified_wheel_path": "",
+            "wheel_sha256": expected,
             "wheel_sha256_verified": False,
+            "require_hashes_file": "",
             "install_source": "release_wheel",
             "temp_dir": None,
         }
 
-    tmp_dir = tempfile.TemporaryDirectory(prefix="fractalpus-whl-")
+    tmp_dir = _LockedTempDir(prefix="fractalpus-whl-")
     try:
-        whl_req = url_req.Request(wheel_url, headers={"User-Agent": "fractalpus-cli"})
-        with url_req.urlopen(whl_req, timeout=timeout) as resp:
-            wheel_bytes = resp.read()
-    except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError):
-        tmp_dir.cleanup()
-        return fallback
+        try:
+            whl_req = url_req.Request(wheel_url, headers={"User-Agent": "fractalpus-cli"})
+            with url_req.urlopen(whl_req, timeout=timeout) as resp:
+                wheel_bytes = resp.read()
+        except (url_err.URLError, url_err.HTTPError, TimeoutError, OSError, ValueError) as exc:
+            tmp_dir.cleanup()
+            return fallback if allow_unverified_source else _fail(
+                f"wheel_download_failed:{exc}",
+                package_spec=wheel_url,
+            )
 
-    actual = hashlib_mod.sha256(wheel_bytes).hexdigest().lower()
-    if not hmac_mod.compare_digest(actual, expected):
-        tmp_dir.cleanup()
-        return {
-            "ok": False,
-            "package_spec": wheel_url,
-            "wheel_sha256_verified": False,
-            "install_source": "release_wheel",
-            "temp_dir": None,
-            "error": f"SHA256 mismatch for {wheel_name}: expected {expected}, got {actual}",
-        }
+        excl_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        whl_path = Path(tmp_dir.name) / wheel_name
+        whl_fd = os.open(str(whl_path), excl_flags, 0o600)
+        with os.fdopen(whl_fd, "wb") as fh:
+            fh.write(wheel_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(whl_path, 0o444)
+        except OSError:
+            pass
 
-    whl_path = Path(tmp_dir.name) / wheel_name
-    whl_path.write_bytes(wheel_bytes)
+        check = verify_artifact_sha256(whl_path, expected)
+        if not check.get("ok"):
+            tmp_dir.cleanup()
+            return _fail(
+                f"checksum_mismatch:{wheel_name}",
+                sha256_mismatch=True,
+                package_spec=wheel_url,
+            )
+        actual = str(check["actual"]).lower()
+
+        req_path = Path(tmp_dir.name) / "requirements-verified.txt"
+        req_line = f"fractalpus @ {whl_path.resolve().as_uri()} --hash=sha256:{actual}\n"
+        req_fd = os.open(str(req_path), excl_flags, 0o600)
+        with os.fdopen(req_fd, "wb") as fh:
+            fh.write(req_line.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(req_path, 0o444)
+        except OSError:
+            pass
+    except BaseException:
+        tmp_dir.cleanup()
+        raise
+
     return {
         "ok": True,
         "package_spec": str(whl_path),
+        "verified_wheel_path": str(whl_path),
+        "wheel_sha256": actual,
         "wheel_sha256_verified": True,
+        "require_hashes_file": str(req_path),
         "install_source": "release_wheel",
         "temp_dir": tmp_dir,
     }

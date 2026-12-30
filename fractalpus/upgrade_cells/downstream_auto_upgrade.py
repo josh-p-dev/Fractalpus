@@ -622,7 +622,12 @@ def _default_upgrade_runner(
             "changed": False,
             "installed_version": "",
             "canary_ok": None,
+            "canary_checks": [],
             "rolled_back": False,
+            "rollback_ok": False,
+            "backup_preserved_path": "",
+            "wheel_sha256": "",
+            "verified_wheel_path": "",
             "wheel_sha256_verified": False,
             "error": f"{type(exc).__name__}: {exc}",
         }
@@ -642,7 +647,12 @@ def _default_upgrade_runner(
             "changed": False,
             "installed_version": "",
             "canary_ok": None,
+            "canary_checks": [],
             "rolled_back": False,
+            "rollback_ok": False,
+            "backup_preserved_path": "",
+            "wheel_sha256": "",
+            "verified_wheel_path": "",
             "wheel_sha256_verified": False,
             "error": (proc.stderr or "missing_upgrade_receipt").strip()[:500],
         }
@@ -650,7 +660,13 @@ def _default_upgrade_runner(
     changed = parsed.get("changed") is True
     raw_canary = parsed.get("canary_ok")
     canary_ok: bool | None = raw_canary if isinstance(raw_canary, bool) else None
+    raw_checks = parsed.get("canary_checks")
+    canary_checks: list[Any] = list(raw_checks or []) if isinstance(raw_checks, list) else []
     rolled_back = parsed.get("rolled_back") is True
+    rollback_ok = parsed.get("rollback_ok") is True
+    backup_preserved_path = str(parsed.get("backup_preserved_path") or "")
+    wheel_sha256 = str(parsed.get("wheel_sha256") or "")
+    verified_wheel_path = str(parsed.get("verified_wheel_path") or "")
     wheel_verified = parsed.get("wheel_sha256_verified") is True
     actual_ver = str(
         parsed.get("installed_version")
@@ -667,7 +683,12 @@ def _default_upgrade_runner(
         "changed": changed,
         "installed_version": actual_ver,
         "canary_ok": canary_ok,
+        "canary_checks": canary_checks,
         "rolled_back": rolled_back,
+        "rollback_ok": rollback_ok,
+        "backup_preserved_path": backup_preserved_path,
+        "wheel_sha256": wheel_sha256,
+        "verified_wheel_path": verified_wheel_path,
         "wheel_sha256_verified": wheel_verified,
         "error": err,
         "raw": parsed,
@@ -1024,7 +1045,15 @@ def run_downstream_auto_upgrade(
             up_res = runner(target_ref)
         raw_canary = up_res.get("canary_ok")
         receipt["canary_ok"] = raw_canary if isinstance(raw_canary, bool) else None
+        raw_checks = up_res.get("canary_checks")
+        receipt["canary_checks"] = list(raw_checks or []) if isinstance(raw_checks, list) else []
         receipt["rolled_back"] = up_res.get("rolled_back") is True
+        receipt["rollback_ok"] = up_res.get("rollback_ok") is True
+        backup_preserved_path = str(up_res.get("backup_preserved_path") or "")
+        if backup_preserved_path:
+            receipt["backup_preserved_path"] = backup_preserved_path
+        receipt["wheel_sha256"] = str(up_res.get("wheel_sha256") or "")
+        receipt["verified_wheel_path"] = str(up_res.get("verified_wheel_path") or "")
         actual_installed = str(up_res.get("installed_version") or "").strip().lstrip("vV")
         installer_wheel_ok = up_res.get("wheel_sha256_verified") is True
         installer_changed = up_res.get("changed") is True

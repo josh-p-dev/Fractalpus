@@ -71,6 +71,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "cli_doctor_fast",
         "bus_status_fast",
         "dirty_tile_s0",
+        "input_lease_arbiter",
         "sys_ffi",
         "cli",
     ]
@@ -147,7 +148,11 @@ priv fn capabilities_json() -> str needs {} {
             "doctor",
             "vitals",
             "world-ring-shm",
+<<<<<<< HEAD
             "dirty-tile-s0",
+=======
+            "input-lease-arbiter",
+>>>>>>> f98205c0 (feat(p35-1): Pure-Blood S0 input_lease_arbiter + multi-seat runtime seam (#5187))
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),

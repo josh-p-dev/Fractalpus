@@ -1,0 +1,675 @@
+/// Native CLI entrypoint for `world_ring_shm`.
+/// Zero `std.Unsafe`, zero unaudited crypto, HashDoS-safe `std.SecureMap` on untrusted JSON.
+namespace world_ring_shm
+
+priv const VERSION_STR: str = "fractalpus-world-ring-shm 0.1.0 (blood 0.0.23)"
+
+priv fn usage_str() -> str {
+    "usage: world_ring_shm <command> [args]\ncommands:\n  hash-tile <seat_id> <x> <y> <w> <h> <delta_digest>\n  layout <available_ram_bytes> [ram_budget_fraction_bps]\n  verify-epoch <capacity> <e1,e2,...>\n  push [<seat_id> <x> <y> <w> <h> <delta_digest> [payload_bytes] [timestamp_us] [perception_only] [capacity]] (or JSON on stdin)\n  read [<slot_index> [capacity]] (or JSON on stdin)\n  bench [seats] [ops_per_seat]\n  self-test\n  stdin (dispatch JSON op on stdin)\n  version | --version | -V | --help | -h"
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    match try std.sys.Stdio.write_out(out.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+priv fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
+        let n = match n_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed => .None,
+        std.Overflow => .None,
+    }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed => .None,
+        std.Overflow => .None,
+    }
+}
+
+priv fn parse_bool_str(s: str) -> Option<bool> {
+    let t = s.trim()
+    if t == "true" || t == "1" { return .Some(true) }
+    if t == "false" || t == "0" { return .Some(false) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// JSON extractors over HashDoS-safe std.SecureMap
+// ---------------------------------------------------------------------------
+
+priv fn map_get_str(m: view std.SecureMap<str, std.json.Value>, key: str) -> Option<str> {
+    match m.get_view_str(key) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn map_get_bool(m: view std.SecureMap<str, std.json.Value>, key: str) -> Option<bool> {
+    match m.get_view_str(key) {
+        .Some(.Bool { value }) => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn map_get_u64(m: view std.SecureMap<str, std.json.Value>, key: str) -> Option<u64> {
+    match m.get_view_str(key) {
+        .Some(.Number { value }) => parse_u64_opt(value.text),
+        _ => .None,
+    }
+}
+
+priv fn map_get_i64(m: view std.SecureMap<str, std.json.Value>, key: str) -> Option<i64> {
+    match m.get_view_str(key) {
+        .Some(.Number { value }) => parse_i64_opt(value.text),
+        _ => .None,
+    }
+}
+
+priv fn map_get_u64_list(m: view std.SecureMap<str, std.json.Value>, key: str) -> Option<Vec<u64>> {
+    match m.get_view_str(key) {
+        .Some(.List { items }) => {
+            let out: Vec<u64> = Vec.with_capacity(items.len())
+            for item in items.view_of() {
+                match item {
+                    .Number { value } => {
+                        let .Some(v) = parse_u64_opt(value.text) else { return .None }
+                        out.push(v)
+                    },
+                    _ => return .None,
+                }
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON formatters
+// ---------------------------------------------------------------------------
+
+priv fn format_layout_json(l: world_ring_shm.ring_shm.ShmLayout) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true")
+    out.push_str(",\"magic\":")
+    out.push_str(std.json.encode(l.magic))
+    out.push_str(",\"version\":${l.version}")
+    out.push_str(",\"header_bytes\":${l.header_bytes}")
+    out.push_str(",\"slot_stride_bytes\":${l.slot_stride_bytes}")
+    out.push_str(",\"perception_only\":")
+    out.push_str(if l.perception_only { "true" } else { "false" })
+    out.push_str(",\"available_ram_bytes\":${l.available_ram_bytes}")
+    out.push_str(",\"ram_budget_fraction_bps\":${l.ram_budget_fraction_bps}")
+    out.push_str(",\"budget_bytes\":${l.budget_bytes}")
+    out.push_str(",\"capacity\":${l.capacity}")
+    out.push_str(",\"total_bytes\":${l.total_bytes}")
+    out.push_str(",\"backend\":\"blood_native\"}")
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+priv fn format_epoch_verify_json(r: world_ring_shm.ring_shm.EpochVerifyResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"ok\":")
+    out.push_str(if r.ok { "true" } else { "false" })
+    out.push_str(",\"monotonic\":")
+    out.push_str(if r.monotonic { "true" } else { "false" })
+    out.push_str(",\"out_of_order_index\":${r.out_of_order_index}")
+    out.push_str(",\"wrap_overwrite\":")
+    out.push_str(if r.wrap_overwrite { "true" } else { "false" })
+    out.push_str(",\"span\":${r.span}")
+    out.push_str(",\"count\":${r.count}")
+    out.push_str(",\"capacity\":${r.capacity}")
+    out.push_str(",\"backend\":\"blood_native\"}")
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+priv fn format_push_result_json(r: world_ring_shm.ring_shm.PushResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":")
+    out.push_str(if r.ok { "true" } else { "false" })
+    if !r.error.is_empty() {
+        out.push_str(",\"error\":")
+        out.push_str(std.json.encode(r.error))
+    }
+    out.push_str(",\"slot_index\":${r.slot_index}")
+    out.push_str(",\"epoch\":${r.epoch}")
+    out.push_str(",\"offset_bytes\":${r.offset_bytes}")
+    out.push_str(",\"dirty_hash\":")
+    out.push_str(std.json.encode(r.dirty_hash))
+    out.push_str(",\"head_seq\":${r.head_seq}")
+    out.push_str(",\"tail_seq\":${r.tail_seq}")
+    out.push_str(",\"wrapped\":")
+    out.push_str(if r.wrapped { "true" } else { "false" })
+    out.push_str(",\"backend\":\"blood_native\"}")
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+priv fn format_slot_json(s: world_ring_shm.ring_shm.RingSlot) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"slot_index\":${s.slot_index}")
+    out.push_str(",\"epoch\":${s.epoch}")
+    out.push_str(",\"seat_id\":")
+    out.push_str(std.json.encode(s.seat_id))
+    out.push_str(",\"tile_x\":${s.tile_x}")
+    out.push_str(",\"tile_y\":${s.tile_y}")
+    out.push_str(",\"tile_w\":${s.tile_w}")
+    out.push_str(",\"tile_h\":${s.tile_h}")
+    out.push_str(",\"dirty_hash\":")
+    out.push_str(std.json.encode(s.dirty_hash))
+    out.push_str(",\"payload_bytes\":${s.payload_bytes}")
+    out.push_str(",\"timestamp_us\":${s.timestamp_us}")
+    out.push_str(",\"perception_only\":")
+    out.push_str(if s.perception_only { "true" } else { "false" })
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+// ---------------------------------------------------------------------------
+// Subcommands
+// ---------------------------------------------------------------------------
+
+priv fn cmd_hash_tile(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 7u64 {
+        write_err("usage: hash-tile <seat_id> <x> <y> <w> <h> <delta_digest>")
+        return 2u8
+    }
+    let seat_id = args[1u64]
+    let .Some(tx) = parse_i64_opt(args[2u64]) else {
+        write_err("hash-tile: invalid tile_x")
+        return 2u8
+    }
+    let .Some(ty) = parse_i64_opt(args[3u64]) else {
+        write_err("hash-tile: invalid tile_y")
+        return 2u8
+    }
+    let .Some(tw) = parse_u64_opt(args[4u64]) else {
+        write_err("hash-tile: invalid tile_w")
+        return 2u8
+    }
+    let .Some(th) = parse_u64_opt(args[5u64]) else {
+        write_err("hash-tile: invalid tile_h")
+        return 2u8
+    }
+    let delta_digest = args[6u64]
+    let h = world_ring_shm.ring_shm.dirty_tile_hash(seat_id, tx, ty, tw, th, delta_digest)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"ok\":true,\"dirty_hash\":")
+    out.push_str(std.json.encode(h))
+    out.push_str(",\"backend\":\"blood_native\"}")
+    write_line(std.bytes.Bytes.into_str(move out) ?? "{}")
+    0u8
+}
+
+priv fn cmd_layout(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 2u64 {
+        write_err("usage: layout <available_ram_bytes> [ram_budget_fraction_bps]")
+        return 2u8
+    }
+    let .Some(ram) = parse_u64_opt(args[1u64]) else {
+        write_err("layout: invalid available_ram_bytes")
+        return 2u8
+    }
+    let bps = if args.len() >= 3u64 {
+        let .Some(v) = parse_u64_opt(args[2u64]) else {
+            write_err("layout: invalid ram_budget_fraction_bps")
+            return 2u8
+        }
+        v
+    } else {
+        world_ring_shm.ring_shm.DEFAULT_RAM_BUDGET_FRACTION_BPS
+    }
+    let layout = world_ring_shm.ring_shm.compute_layout(ram, bps)
+    write_line(format_layout_json(layout))
+    0u8
+}
+
+priv fn parse_csv_u64(raw: str) -> Option<Vec<u64>> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Some([])
+    }
+    let parts = trimmed.split(",")
+    let out: Vec<u64> = Vec.with_capacity(parts.len())
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() {
+            continue
+        }
+        let .Some(v) = parse_u64_opt(p) else { return .None }
+        out.push(v)
+    }
+    .Some(move out)
+}
+
+priv fn cmd_verify_epoch(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 3u64 {
+        write_err("usage: verify-epoch <capacity> <e1,e2,...>")
+        return 2u8
+    }
+    let .Some(cap) = parse_u64_opt(args[1u64]) else {
+        write_err("verify-epoch: invalid capacity")
+        return 2u8
+    }
+    let .Some(epochs) = parse_csv_u64(args[2u64]) else {
+        write_err("verify-epoch: invalid epochs list")
+        return 2u8
+    }
+    let r = world_ring_shm.ring_shm.verify_epoch_order(epochs.view_of(), cap)
+    write_line(format_epoch_verify_json(r))
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_bench(seats: u64, ops_per_seat: u64) -> str needs { std.sys.Clock } {
+    let total_ops = seats * ops_per_seat
+    let cap = if total_ops < world_ring_shm.ring_shm.MIN_RING_SLOTS {
+        world_ring_shm.ring_shm.MIN_RING_SLOTS
+    } else {
+        total_ops
+    }
+    let ring = world_ring_shm.ring_shm.ring_new(cap)
+    let t0 = std.sys.Clock.now()
+    let ok_all: bool = true
+    for s in 0u64..seats {
+        let seat_id = "seat-${s}"
+        for o in 0u64..ops_per_seat {
+            let res = world_ring_shm.ring_shm.ring_push(
+                mut ring,
+                seat_id,
+                (o * 16u64).to_i64(),
+                (s * 16u64).to_i64(),
+                64u64,
+                64u64,
+                "d-${s}-${o}",
+                128u64,
+                o,
+                true,
+            )
+            if !res.ok {
+                ok_all = false
+            }
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    let elapsed_us = elapsed_ns.to_f64() / 1000.0
+    let us_per_op = if total_ops > 0u64 {
+        elapsed_us / total_ops.to_f64()
+    } else {
+        0.0
+    }
+    let sub_ms_per_op = us_per_op < 1000.0
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":")
+    out.push_str(if ok_all { "true" } else { "false" })
+    out.push_str(",\"seats\":${seats}")
+    out.push_str(",\"ops\":${total_ops}")
+    out.push_str(",\"capacity\":${ring.capacity}")
+    out.push_str(",\"elapsed_us\":")
+    out.push_str(std.json.encode(elapsed_us))
+    out.push_str(",\"us_per_op\":")
+    out.push_str(std.json.encode(us_per_op))
+    out.push_str(",\"sub_ms_per_op\":")
+    out.push_str(if sub_ms_per_op { "true" } else { "false" })
+    out.push_str(",\"backend\":\"blood_native\"}")
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let seats: u64 = 200u64
+    let ops_per_seat: u64 = 10u64
+    if args.len() >= 2u64 {
+        let .Some(s) = parse_u64_opt(args[1u64]) else {
+            write_err("bench: invalid seats")
+            return 2u8
+        }
+        seats = s
+    }
+    if args.len() >= 3u64 {
+        let .Some(o) = parse_u64_opt(args[2u64]) else {
+            write_err("bench: invalid ops_per_seat")
+            return 2u8
+        }
+        ops_per_seat = o
+    }
+    write_line(run_bench(seats, ops_per_seat))
+    0u8
+}
+
+priv fn run_self_test() -> bool {
+    // 1. FNV-1a canonical vectors
+    if world_ring_shm.ring_shm.fnv1a_64_hex("") != "cbf29ce484222325" {
+        return false
+    }
+    if world_ring_shm.ring_shm.fnv1a_64_hex("foobar") != "85944171f73967e8" {
+        return false
+    }
+    // 2. Dynamic layout
+    let layout = world_ring_shm.ring_shm.compute_layout(1024u64, 50u64)
+    if layout.capacity != 16u64 || layout.header_bytes != 64u64 || layout.slot_stride_bytes != 128u64 {
+        return false
+    }
+    // 3. Canon Law 1 rejection
+    let ring = world_ring_shm.ring_shm.ring_new(4u64)
+    let bad = world_ring_shm.ring_shm.ring_push(mut ring, "s0", 0i64, 0i64, 32u64, 32u64, "d0", 64u64, 1u64, false)
+    if bad.ok || bad.error != "canon_law_1_perception_only_violation" {
+        return false
+    }
+    // 4. Ring push + wrap
+    for i in 0u64..5u64 {
+        let r = world_ring_shm.ring_shm.ring_push(mut ring, "s0", i.to_i64(), 0i64, 32u64, 32u64, "d", 64u64, i, true)
+        if !r.ok {
+            return false
+        }
+    }
+    if ring.head_seq != 5u64 || ring.tail_seq != 1u64 || ring.epoch != 5u64 {
+        return false
+    }
+    // 5. Epoch verification
+    let ok_ep: Vec<u64> = [1u64, 2u64, 3u64]
+    let v1 = world_ring_shm.ring_shm.verify_epoch_order(ok_ep.view_of(), 16u64)
+    if !v1.ok {
+        return false
+    }
+    let bad_ep: Vec<u64> = [1u64, 5u64, 4u64]
+    let v2 = world_ring_shm.ring_shm.verify_epoch_order(bad_ep.view_of(), 16u64)
+    if v2.ok || v2.out_of_order_index != 2i64 {
+        return false
+    }
+    true
+}
+
+priv fn cmd_self_test() -> u8 needs { std.sys.Stdio } {
+    if run_self_test() {
+        write_line("{\"ok\":true,\"backend\":\"blood_native\"}")
+        0u8
+    } else {
+        write_line("{\"ok\":false,\"backend\":\"blood_native\"}")
+        1u8
+    }
+}
+
+priv fn dispatch_json_request(raw: str) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let root: std.SecureMap<str, std.json.Value> = try {
+        std.json.decode_secure_map<std.json.Value>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            write_err("invalid JSON input")
+            return 2u8
+        },
+        std.sys.IoError { .. } => {
+            write_err("random source error")
+            return 1u8
+        },
+    }
+    let m: view std.SecureMap<str, std.json.Value> = root
+    let .Some(op) = map_get_str(m, "op") else {
+        write_err("missing 'op' field in JSON input")
+        return 2u8
+    }
+    if op == "hash_tile" || op == "hash-tile" {
+        let seat_id = map_get_str(m, "seat_id") ?? ""
+        let tx = map_get_i64(m, "tile_x") ?? 0i64
+        let ty = map_get_i64(m, "tile_y") ?? 0i64
+        let tw = map_get_u64(m, "tile_w") ?? 0u64
+        let th = map_get_u64(m, "tile_h") ?? 0u64
+        let delta = map_get_str(m, "delta_digest") ?? ""
+        let h = world_ring_shm.ring_shm.dirty_tile_hash(seat_id, tx, ty, tw, th, delta)
+        let out = std.bytes.Bytes.with_capacity(128u64)
+        out.push_str("{\"ok\":true,\"dirty_hash\":")
+        out.push_str(std.json.encode(h))
+        out.push_str(",\"backend\":\"blood_native\"}")
+        write_line(std.bytes.Bytes.into_str(move out) ?? "{}")
+        0u8
+    } else if op == "layout" {
+        let ram = map_get_u64(m, "available_ram_bytes") ?? 0u64
+        let bps = map_get_u64(m, "ram_budget_fraction_bps")
+            ?? world_ring_shm.ring_shm.DEFAULT_RAM_BUDGET_FRACTION_BPS
+        let layout = world_ring_shm.ring_shm.compute_layout(ram, bps)
+        write_line(format_layout_json(layout))
+        0u8
+    } else if op == "verify_epoch" || op == "verify-epoch" {
+        let cap = map_get_u64(m, "capacity") ?? 0u64
+        let .Some(epochs) = map_get_u64_list(m, "epochs") else {
+            write_err("verify_epoch: missing or invalid 'epochs' array")
+            return 2u8
+        }
+        let r = world_ring_shm.ring_shm.verify_epoch_order(epochs.view_of(), cap)
+        write_line(format_epoch_verify_json(r))
+        if r.ok { 0u8 } else { 1u8 }
+    } else if op == "push" {
+        let cap = map_get_u64(m, "capacity") ?? world_ring_shm.ring_shm.MIN_RING_SLOTS
+        let seat_id = map_get_str(m, "seat_id") ?? "seat-0"
+        let tx = map_get_i64(m, "tile_x") ?? 0i64
+        let ty = map_get_i64(m, "tile_y") ?? 0i64
+        let tw = map_get_u64(m, "tile_w") ?? 0u64
+        let th = map_get_u64(m, "tile_h") ?? 0u64
+        let delta = map_get_str(m, "delta_digest") ?? ""
+        let payload_bytes = map_get_u64(m, "payload_bytes") ?? 0u64
+        let timestamp_us = map_get_u64(m, "timestamp_us") ?? 0u64
+        let perception_only = map_get_bool(m, "perception_only") ?? true
+        let ring = world_ring_shm.ring_shm.ring_new(cap)
+        let r = world_ring_shm.ring_shm.ring_push(
+            mut ring,
+            seat_id,
+            tx,
+            ty,
+            tw,
+            th,
+            delta,
+            payload_bytes,
+            timestamp_us,
+            perception_only,
+        )
+        write_line(format_push_result_json(r))
+        if r.ok { 0u8 } else { 1u8 }
+    } else if op == "read" {
+        let cap = map_get_u64(m, "capacity") ?? world_ring_shm.ring_shm.MIN_RING_SLOTS
+        let slot_index = map_get_u64(m, "slot_index") ?? 0u64
+        let ring = world_ring_shm.ring_shm.ring_new(cap)
+        let slot_opt = world_ring_shm.ring_shm.ring_read_slot(ring, slot_index)
+        let offset = world_ring_shm.ring_shm.slot_offset_bytes(slot_index, ring.capacity)
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"ok\":true,\"slot_index\":${slot_index % ring.capacity},\"offset_bytes\":${offset},\"slot\":")
+        match slot_opt {
+            .Some(s) => out.push_str(format_slot_json(s)),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\"backend\":\"blood_native\"}")
+        write_line(std.bytes.Bytes.into_str(move out) ?? "{}")
+        0u8
+    } else if op == "bench" {
+        let seats = map_get_u64(m, "seats") ?? 200u64
+        let ops_per_seat = map_get_u64(m, "ops_per_seat") ?? 10u64
+        write_line(run_bench(seats, ops_per_seat))
+        0u8
+    } else if op == "self_test" || op == "self-test" {
+        cmd_self_test()
+    } else {
+        write_err("unknown op: ${op}")
+        2u8
+    }
+}
+
+priv fn cmd_push(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.len() == 1u64 {
+        let raw = read_all_stdin().trim()
+        if raw.is_empty() {
+            write_err("push: provide args or JSON on stdin")
+            return 2u8
+        }
+        return dispatch_json_request(raw)
+    }
+    if args.len() < 7u64 {
+        write_err("usage: push <seat_id> <x> <y> <w> <h> <delta_digest> [payload_bytes] [timestamp_us] [perception_only] [capacity]")
+        return 2u8
+    }
+    let seat_id = args[1u64]
+    let .Some(tx) = parse_i64_opt(args[2u64]) else {
+        write_err("push: invalid tile_x")
+        return 2u8
+    }
+    let .Some(ty) = parse_i64_opt(args[3u64]) else {
+        write_err("push: invalid tile_y")
+        return 2u8
+    }
+    let .Some(tw) = parse_u64_opt(args[4u64]) else {
+        write_err("push: invalid tile_w")
+        return 2u8
+    }
+    let .Some(th) = parse_u64_opt(args[5u64]) else {
+        write_err("push: invalid tile_h")
+        return 2u8
+    }
+    let delta_digest = args[6u64]
+    let payload_bytes = if args.len() >= 8u64 {
+        parse_u64_opt(args[7u64]) ?? 0u64
+    } else {
+        0u64
+    }
+    let timestamp_us = if args.len() >= 9u64 {
+        parse_u64_opt(args[8u64]) ?? 0u64
+    } else {
+        0u64
+    }
+    let perception_only = if args.len() >= 10u64 {
+        parse_bool_str(args[9u64]) ?? true
+    } else {
+        true
+    }
+    let cap = if args.len() >= 11u64 {
+        parse_u64_opt(args[10u64]) ?? world_ring_shm.ring_shm.MIN_RING_SLOTS
+    } else {
+        world_ring_shm.ring_shm.MIN_RING_SLOTS
+    }
+    let ring = world_ring_shm.ring_shm.ring_new(cap)
+    let r = world_ring_shm.ring_shm.ring_push(
+        mut ring,
+        seat_id,
+        tx,
+        ty,
+        tw,
+        th,
+        delta_digest,
+        payload_bytes,
+        timestamp_us,
+        perception_only,
+    )
+    write_line(format_push_result_json(r))
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_read(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.len() == 1u64 {
+        let raw = read_all_stdin().trim()
+        if raw.is_empty() {
+            write_err("read: provide args or JSON on stdin")
+            return 2u8
+        }
+        return dispatch_json_request(raw)
+    }
+    let .Some(slot_index) = parse_u64_opt(args[1u64]) else {
+        write_err("read: invalid slot_index")
+        return 2u8
+    }
+    let cap = if args.len() >= 3u64 {
+        parse_u64_opt(args[2u64]) ?? world_ring_shm.ring_shm.MIN_RING_SLOTS
+    } else {
+        world_ring_shm.ring_shm.MIN_RING_SLOTS
+    }
+    let ring = world_ring_shm.ring_shm.ring_new(cap)
+    let slot_opt = world_ring_shm.ring_shm.ring_read_slot(ring, slot_index)
+    let offset = world_ring_shm.ring_shm.slot_offset_bytes(slot_index, ring.capacity)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true,\"slot_index\":${slot_index % ring.capacity},\"offset_bytes\":${offset},\"slot\":")
+    match slot_opt {
+        .Some(s) => out.push_str(format_slot_json(s)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"backend\":\"blood_native\"}")
+    write_line(std.bytes.Bytes.into_str(move out) ?? "{}")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() {
+        let raw = read_all_stdin().trim()
+        if raw.is_empty() {
+            write_err(usage_str())
+            return 2u8
+        }
+        return dispatch_json_request(raw)
+    }
+    let cmd = args[0u64]
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        write_line(VERSION_STR)
+        0u8
+    } else if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        write_line(usage_str())
+        0u8
+    } else if cmd == "hash-tile" {
+        cmd_hash_tile(args)
+    } else if cmd == "layout" {
+        cmd_layout(args)
+    } else if cmd == "verify-epoch" {
+        cmd_verify_epoch(args)
+    } else if cmd == "push" {
+        cmd_push(args)
+    } else if cmd == "read" {
+        cmd_read(args)
+    } else if cmd == "bench" {
+        cmd_bench(args)
+    } else if cmd == "self-test" {
+        cmd_self_test()
+    } else if cmd == "stdin" || cmd == "--stdin" {
+        let raw = read_all_stdin().trim()
+        if raw.is_empty() {
+            write_err("stdin: empty input")
+            return 2u8
+        }
+        dispatch_json_request(raw)
+    } else {
+        write_err("unknown command: ${cmd}")
+        2u8
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}

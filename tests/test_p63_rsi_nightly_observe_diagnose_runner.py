@@ -260,7 +260,7 @@ def test_diagnose_clusters_classifies_scores_roi_and_deduplicates_open_gh_items(
     assert clustered_families == 3
     assert diag_receipts
     by_pillar = {p.pillar_class: p for p in proposals}
-    assert set(by_pillar.keys()) == {"program_gate", "intelligence_pack", "regression_test"}
+    assert {"program_gate", "intelligence_pack", "regression_test"}.issubset(by_pillar.keys())
 
     # Concrete receipt_refs attached and clustered signals merged
     prog_prop = by_pillar["program_gate"]

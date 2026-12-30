@@ -26,6 +26,11 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
+from fractalpus.hardware.cross_repo_headroom_broker import (
+    CrossRepoHeadroomBroker,
+    HeadroomArbitration,
+)
+
 DEFAULT_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 5.0, 15.0)
 MAX_JITTER_RATIO: float = 0.5
 
@@ -202,6 +207,8 @@ class AdaptiveScheduler:
         cpu_clock: Callable[[], float] = time.process_time,
         rss_sampler: Callable[[], float | None] = get_process_rss_mb,
         rng: random.Random | None = None,
+        headroom_broker: CrossRepoHeadroomBroker | None = None,
+        repo_id: str | None = None,
     ) -> None:
         base = config or AdaptiveSchedulerConfig()
         self.config = AdaptiveSchedulerConfig(
@@ -232,6 +239,9 @@ class AdaptiveScheduler:
         self._cpu_clock = cpu_clock
         self._rss_sampler = rss_sampler
         self._rng = rng if rng is not None else random.Random()
+        self._headroom_broker = headroom_broker
+        self._repo_id = repo_id or str(Path.cwd())
+        self._last_headroom: HeadroomArbitration | None = None
 
         self._lock = threading.Lock()
         self._wake_event = threading.Event()
@@ -317,6 +327,15 @@ class AdaptiveScheduler:
             rss_ratio = self._rss_mb / limit_mb
             factor = max(factor, rss_ratio)
 
+        if self._headroom_broker is not None:
+            arb = self._headroom_broker.arbitrate(
+                self._repo_id,
+                process_rss_mb=self._rss_mb,
+                process_cpu_pct=self._cpu_pct,
+            )
+            self._last_headroom = arb
+            factor = max(factor, arb.pacing_multiplier)
+
         if factor > 1.0:
             self._throttle_factor = min(factor, self.config.max_throttle_factor)
             self._throttled = True
@@ -331,12 +350,22 @@ class AdaptiveScheduler:
         with self._lock:
             cpu_pct, rss_mb, throttled, throttle_factor = self._sample_resources_locked()
             base_interval = self._compute_base_interval_locked()
+            last_headroom = self._last_headroom
             return {
                 "cpu_pct": round(cpu_pct, 4),
                 "rss_mb": rss_mb,
                 "throttled": throttled,
                 "throttle_factor": round(throttle_factor, 4),
                 "effective_interval": round(base_interval * throttle_factor, 6),
+                "cross_repo_pressure_level": (
+                    last_headroom.pressure_level if last_headroom is not None else None
+                ),
+                "cross_repo_active_tenants": (
+                    last_headroom.active_tenants if last_headroom is not None else None
+                ),
+                "cross_repo_pacing_multiplier": (
+                    last_headroom.pacing_multiplier if last_headroom is not None else None
+                ),
             }
 
     def record_activity(self) -> float:
@@ -590,6 +619,7 @@ class AdaptiveScheduler:
         with self._lock:
             base_interval = self._compute_base_interval_locked()
             effective = base_interval * self._throttle_factor
+            last_headroom = self._last_headroom
             return {
                 "current_interval": round(base_interval, 6),
                 "effective_interval": round(effective, 6),
@@ -606,4 +636,13 @@ class AdaptiveScheduler:
                 "rss_soft_limit_mb": self.config.rss_soft_limit_mb,
                 "max_throttle_factor": self.config.max_throttle_factor,
                 "watch_paths": tuple(str(p) for p in self._watch_paths),
+                "cross_repo_pressure_level": (
+                    last_headroom.pressure_level if last_headroom is not None else None
+                ),
+                "cross_repo_active_tenants": (
+                    last_headroom.active_tenants if last_headroom is not None else None
+                ),
+                "cross_repo_pacing_multiplier": (
+                    last_headroom.pacing_multiplier if last_headroom is not None else None
+                ),
             }

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from fractalpus.ghost_hands.handoff_queue import HandoffQueue
 from fractalpus.ghost_hands.mosaic_pip_v2 import (
+    AimdBackpressureController,
     InvalidTransitionError,
     InvalidWallTypeError,
     MosaicPipControlCenter,
@@ -39,8 +40,7 @@ from fractalpus.ghost_hands.mosaic_pip_v2 import (
 
 FOCUS_STATUS_TEXT = "Focus Protected: Desktop 1 Untouched"
 DEFAULT_TAKE_CONTROL_REASON = "missing_login_or_mfa"
-MIN_FPS = 2.0
-MAX_FPS = 10.0
+MIN_FPS = 0.5
 
 _ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _EXACT_STATUS_VALUES = frozenset({"AUTONOMOUS", "VERIFIED", "ABORTED"})
@@ -101,10 +101,6 @@ def _status_to_mosaic_state(status: str) -> str:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _clamp_fps(value: float) -> float:
-    return max(MIN_FPS, min(MAX_FPS, float(value)))
 
 
 def validate_loopback_host(host: str) -> str:
@@ -653,13 +649,23 @@ class WatchServer:
         self.host = validate_loopback_host(host)
         self.port = int(port)
         self.repo_root = Path(repo_root)
-        self.target_fps = _clamp_fps(target_fps)
+        initial_fps = max(MIN_FPS, float(target_fps))
+        self.aimd = AimdBackpressureController(
+            initial_fps=initial_fps,
+            min_fps=MIN_FPS,
+            max_fps=None,
+            auto_telemetry=True,
+        )
         self.token = token if token else secrets.token_urlsafe(32)
         self.handoff_queue = handoff_queue if handoff_queue is not None else HandoffQueue(
             repo_root=self.repo_root
         )
         self.notifier = notifier
-        self.mosaic = MosaicPipControlCenter(notifier=notifier)
+        self.mosaic = MosaicPipControlCenter(
+            notifier=notifier,
+            aimd=self.aimd,
+            repo_root=self.repo_root,
+        )
         self.kill_switch_path = self.repo_root / ".ops" / "ghost_hands_kill_switch"
 
         self._lock = threading.RLock()
@@ -688,6 +694,15 @@ class WatchServer:
                 status=_format_paused_status(wall_reason),
                 step_narration=narration,
             )
+
+    @property
+    def target_fps(self) -> float:
+        return self.aimd.current_target_fps()
+
+    @target_fps.setter
+    def target_fps(self, value: float) -> None:
+        with self.aimd._lock:
+            self.aimd.current_fps = max(self.aimd.min_fps, float(value))
 
     @property
     def server_port(self) -> int:
@@ -1003,6 +1018,7 @@ class WatchServer:
     def get_status_payload(self) -> dict[str, Any]:
         pending_handoffs = self.handoff_queue.list_handoffs(status="pending")
         mosaic_snap = self.mosaic.get_state_snapshot()
+        aimd_snap = mosaic_snap["aimd"]
         with self._lock:
             surfaces = {
                 sid: state.to_public_dict() for sid, state in self._surfaces.items()
@@ -1012,7 +1028,11 @@ class WatchServer:
             "ok": True,
             "focus_status": FOCUS_STATUS_TEXT,
             "kill_switch_engaged": kill_engaged,
-            "target_fps": self.target_fps,
+            "target_fps": aimd_snap["current_fps"],
+            "max_fps": aimd_snap["max_fps"],
+            "pacing_mode": aimd_snap["pacing_mode"],
+            "aimd": aimd_snap,
+            "live_capture": mosaic_snap.get("live_capture"),
             "surfaces": surfaces,
             "pending_handoffs_count": len(pending_handoffs),
             "mosaic_tile_count": mosaic_snap["tile_count"],
@@ -1200,7 +1220,7 @@ class WatchServer:
                     self._stream_v2_tile_mjpeg(tile_id, query)
                     return
 
-                if path == "/api/status":
+                if path in {"/api/status", "/health"}:
                     self._send_json(HTTPStatus.OK, watch_server.get_status_payload())
                     return
 
@@ -1234,10 +1254,13 @@ class WatchServer:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
             def _stream_mjpeg(self, surface_id: str, query: dict[str, list[str]]) -> None:
-                fps = watch_server.target_fps
+                explicit_fps: float | None = None
                 if "fps" in query:
                     try:
-                        fps = _clamp_fps(float(query["fps"][0]))
+                        parsed_fps = float(query["fps"][0])
+                        if parsed_fps <= 0:
+                            raise ValueError("fps must be > 0")
+                        explicit_fps = max(MIN_FPS, parsed_fps)
                     except ValueError:
                         self._send_json(
                             HTTPStatus.BAD_REQUEST,
@@ -1263,10 +1286,10 @@ class WatchServer:
                 self.send_header("Connection", "close")
                 self.end_headers()
 
-                interval = 1.0 / fps
                 sent = 0
                 try:
                     while True:
+                        t0 = time.monotonic()
                         frame_bytes, content_type, _ = watch_server._get_frame_snapshot(surface_id)
                         header = (
                             f"--frame\r\n"
@@ -1277,12 +1300,22 @@ class WatchServer:
                         self.wfile.write(frame_bytes)
                         self.wfile.write(b"\r\n")
                         self.wfile.flush()
+                        elapsed_ms = (time.monotonic() - t0) * 1000.0
+                        aimd_state = watch_server.aimd.record_delivery(
+                            latency_ms=elapsed_ms,
+                            sample_telemetry=True,
+                        )
                         sent += 1
                         if max_frames is not None and sent >= max_frames:
                             break
                         if not watch_server.is_running:
                             break
-                        time.sleep(interval)
+                        fps = (
+                            explicit_fps
+                            if explicit_fps is not None
+                            else max(MIN_FPS, float(aimd_state["current_fps"]))
+                        )
+                        time.sleep(1.0 / fps)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
 
@@ -1374,7 +1407,8 @@ class WatchServer:
                         self.wfile.flush()
                         elapsed_ms = (time.monotonic() - t0) * 1000.0
                         aimd_state = watch_server.mosaic.aimd.record_delivery(
-                            latency_ms=elapsed_ms
+                            latency_ms=elapsed_ms,
+                            sample_telemetry=True,
                         )
                         sent += 1
                         if max_frames is not None and sent >= max_frames:

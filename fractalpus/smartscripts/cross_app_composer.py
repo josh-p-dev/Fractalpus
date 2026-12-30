@@ -1,0 +1,568 @@
+"""Data-driven cross-app SmartScript DAG composer (Issue #4764).
+
+Dynamically composes ``smartscript.v2`` Hybrid DAGs across whatever desktop
+applications are present in a ``DiscoveryReceipt`` — with zero hardcoded app
+names, zero invented concurrency/token/USD caps, strictly disjoint execution
+lanes, mandatory Tier-B human confirmation gates, and hosted ``jev-1.16.0``
+visual/audio proof gates.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from fractalpus.ghost_hands.universal_apps import (
+    DiscoveredApp,
+    DiscoveryReceipt,
+    discover_universal_apps,
+)
+from fractalpus.smartscripts.dag import (
+    PLAN_SCHEMA_VERSION,
+    DagNode,
+    DagPlan,
+    canonical_hash,
+    compile_dag,
+)
+from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
+DEFAULT_S2_PLANNER_MODEL: str = "deepseek/deepseek-v4.1-flash-1214:floor"
+
+TIER_B_BOUNDARY_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "captcha",
+        "login",
+        "sign in",
+        "signin",
+        "mfa",
+        "2fa",
+        "otp",
+        "payment",
+        "checkout",
+        "billing",
+        "credit card",
+        "purchase",
+        "wire transfer",
+        "oauth consent",
+    }
+)
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+_VALID_GH_CHANNELS: frozenset[str] = frozenset(
+    {"native_api", "post_message", "uia", "send_input"}
+)
+
+
+def _slugify(value: str) -> str:
+    tokens = _TOKEN_RE.findall(value.lower())
+    return "_".join(tokens) if tokens else "app"
+
+
+def _tokenize(text: str) -> set[str]:
+    return {tok for tok in _TOKEN_RE.findall(text.lower()) if len(tok) >= 2}
+
+
+def _detect_tier_b_triggers(goal: str) -> tuple[str, ...]:
+    lowered = " ".join(goal.lower().split())
+    matched = [kw for kw in sorted(TIER_B_BOUNDARY_KEYWORDS) if kw in lowered]
+    return tuple(matched)
+
+
+def _select_bridge(app: DiscoveredApp) -> str:
+    channels = [str(ch).strip().lower() for ch in app.channels if str(ch).strip()]
+    for preferred in ("python_api", "osc", "ipc", "cli_scripting", "cdp", "uia"):
+        if preferred in channels:
+            return preferred
+    return channels[0] if channels else "uia"
+
+
+def _select_gh_channel(app: DiscoveredApp, bridge: str) -> str:
+    if bridge in _VALID_GH_CHANNELS:
+        return bridge
+    lower_channels = {str(ch).strip().lower() for ch in app.channels}
+    for candidate in ("native_api", "post_message", "uia", "send_input"):
+        if candidate in lower_channels:
+            return candidate
+    if any(ch in lower_channels for ch in ("python_api", "osc", "ipc", "cli_scripting")):
+        return "native_api"
+    return "uia"
+
+
+def _infer_proof_modalities(app: DiscoveredApp) -> tuple[str, ...]:
+    domain = app.domain.lower()
+    channels = {str(ch).strip().lower() for ch in app.channels}
+    modalities: list[str] = ["image"]
+    if "audio" in domain or "osc" in channels:
+        modalities.append("audio")
+    return tuple(modalities)
+
+
+def _match_apps_to_goal(
+    goal: str,
+    apps: Sequence[DiscoveredApp],
+) -> list[DiscoveredApp]:
+    if not apps:
+        return []
+    goal_tokens = _tokenize(goal)
+    if not goal_tokens:
+        return list(apps)
+    matched: list[DiscoveredApp] = []
+    for app in apps:
+        app_text = " ".join(
+            [
+                app.display_name,
+                app.app_id,
+                app.domain,
+                " ".join(app.channels),
+            ]
+        )
+        app_tokens = _tokenize(app_text)
+        if goal_tokens & app_tokens:
+            matched.append(app)
+    return matched if matched else list(apps)
+
+
+def _build_lane(app: DiscoveredApp, index: int, bridge: str) -> ExecutionLane:
+    slug = _slugify(app.app_id or app.display_name)
+    lower_channels = {str(ch).strip().lower() for ch in app.channels}
+    is_browser = "cdp" in lower_channels or "browser" in app.domain.lower()
+    lane_id = f"lane_{index:02d}_{slug}"
+    desktop_name = f"Fractalpus_GH_{index:02d}_{slug}"
+    if is_browser:
+        return ExecutionLane(
+            lane_id=lane_id,
+            lane_kind="private_chrome",
+            desktop_name=desktop_name,
+            profile_dir=f".ops/ghost_hands/profiles/{lane_id}",
+            app_id=app.app_id,
+            bridge=bridge,
+        )
+    return ExecutionLane(
+        lane_id=lane_id,
+        lane_kind="isolated_hdesk",
+        desktop_name=desktop_name,
+        profile_dir=None,
+        app_id=app.app_id,
+        bridge=bridge,
+    )
+
+
+def _app_summary(app: DiscoveredApp) -> dict[str, Any]:
+    return {
+        "app_id": app.app_id,
+        "display_name": app.display_name,
+        "domain": app.domain,
+        "channels": list(app.channels),
+        "bridge": _select_bridge(app),
+    }
+
+
+@dataclass(frozen=True)
+class ExecutionLane:
+    """Strictly disjoint execution lane assigned to a single discovered app."""
+
+    lane_id: str
+    lane_kind: str
+    desktop_name: str | None
+    profile_dir: str | None
+    app_id: str
+    bridge: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lane_id": self.lane_id,
+            "lane_kind": self.lane_kind,
+            "desktop_name": self.desktop_name,
+            "profile_dir": self.profile_dir,
+            "app_id": self.app_id,
+            "bridge": self.bridge,
+        }
+
+
+@dataclass(frozen=True)
+class TierBGate:
+    """Mandatory human-confirmation gate for Tier-B boundary triggers."""
+
+    gate_id: str
+    reason: str
+    matched_triggers: tuple[str, ...]
+    requires_human_confirmation: bool = True
+    bypass_allowed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gate_id": self.gate_id,
+            "reason": self.reason,
+            "matched_triggers": list(self.matched_triggers),
+            "requires_human_confirmation": self.requires_human_confirmation,
+            "bypass_allowed": self.bypass_allowed,
+        }
+
+
+@dataclass(frozen=True)
+class ProofGate:
+    """Hosted ``jev-1.16.0`` visual/audio proof gate attached to an action or plan."""
+
+    node_id: str
+    target_step_id: str
+    modalities: tuple[str, ...]
+    model_slug: str
+    wire_type: str
+    reject_bare_ok_json: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "target_step_id": self.target_step_id,
+            "modalities": list(self.modalities),
+            "model_slug": self.model_slug,
+            "wire_type": self.wire_type,
+            "reject_bare_ok_json": self.reject_bare_ok_json,
+        }
+
+
+@dataclass(frozen=True)
+class CompositionReceipt:
+    """Immutable receipt returned by cross-app SmartScript DAG composition."""
+
+    plan: DagPlan
+    dag_sha256: str
+    planner_mode: str
+    planner_model: str
+    jev_model_slug: str
+    selected_apps: tuple[str, ...]
+    lanes: tuple[ExecutionLane, ...]
+    tier_b_gates: tuple[TierBGate, ...]
+    proof_gates: tuple[ProofGate, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": PLAN_SCHEMA_VERSION,
+            "dag_sha256": self.dag_sha256,
+            "planner_mode": self.planner_mode,
+            "planner_model": self.planner_model,
+            "jev_model_slug": self.jev_model_slug,
+            "selected_apps": list(self.selected_apps),
+            "lanes": [lane.to_dict() for lane in self.lanes],
+            "tier_b_gates": [gate.to_dict() for gate in self.tier_b_gates],
+            "proof_gates": [gate.to_dict() for gate in self.proof_gates],
+            "plan": self.plan.to_dict(),
+        }
+
+
+class CrossAppSmartScriptComposer:
+    """Compose ``smartscript.v2`` cross-app DAGs from live app discovery."""
+
+    def __init__(
+        self,
+        registry: DiscoveryReceipt | None = None,
+        *,
+        planner_model: str = DEFAULT_S2_PLANNER_MODEL,
+        openrouter_api_key: str | None = None,
+        s2_planner_fn: Callable[[str, list[dict[str, Any]]], dict[str, Any]] | None = None,
+    ) -> None:
+        self._registry = registry
+        self.planner_model = planner_model
+        self._openrouter_api_key = openrouter_api_key
+        self._s2_planner_fn = s2_planner_fn
+
+    def discover_registry(self) -> DiscoveryReceipt:
+        """Discover installed apps via ``discover_universal_apps`` if not cached."""
+        if self._registry is None:
+            self._registry = discover_universal_apps()
+        return self._registry
+
+    def _plan_with_s2(
+        self,
+        goal: str,
+        app_summaries: list[dict[str, Any]],
+        *,
+        allow_live_s2: bool,
+    ) -> tuple[str, dict[str, Any]]:
+        if self._s2_planner_fn is not None:
+            result = self._s2_planner_fn(goal, app_summaries)
+            if isinstance(result, Mapping):
+                return "injected_s2_planner", dict(result)
+            return "injected_s2_planner", {}
+
+        api_key = self._openrouter_api_key or os.environ.get("OPENROUTER_API_KEY", "").strip()
+        if allow_live_s2 and api_key:
+            payload = {
+                "model": self.planner_model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Return a JSON object describing high-level cross-app workflow "
+                            "actions keyed by app_id. Do not hardcode app names not listed."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {"goal": goal, "apps": app_summaries},
+                            ensure_ascii=True,
+                        ),
+                    },
+                ],
+                "response_format": {"type": "json_object"},
+            }
+            req = urllib.request.Request(
+                _OPENROUTER_URL,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                content = body["choices"][0]["message"]["content"]
+                parsed = json.loads(content) if isinstance(content, str) else {}
+                if isinstance(parsed, Mapping):
+                    return "live_openrouter_s2", dict(parsed)
+                return "live_openrouter_s2", {}
+            except (urllib.error.URLError, KeyError, ValueError, OSError):
+                return "deterministic_offline_fallback", {}
+
+        return "deterministic_offline_fallback", {}
+
+    def compose(
+        self,
+        goal: str,
+        *,
+        registry: DiscoveryReceipt | None = None,
+        plan_id: str | None = None,
+        allow_live_s2: bool = False,
+    ) -> CompositionReceipt:
+        """Compose and compile a validated ``smartscript.v2`` cross-app DAG."""
+        if not isinstance(goal, str) or not goal.strip():
+            raise ValueError("goal must be a non-empty string")
+
+        active_registry = registry if registry is not None else self.discover_registry()
+        selected = _match_apps_to_goal(goal, active_registry.apps)
+        app_summaries = [_app_summary(app) for app in selected]
+        planner_mode, s2_plan = self._plan_with_s2(
+            goal,
+            app_summaries,
+            allow_live_s2=allow_live_s2,
+        )
+        s2_actions = s2_plan.get("actions", {}) if isinstance(s2_plan, Mapping) else {}
+        tier_b_triggers = _detect_tier_b_triggers(goal)
+
+        nodes: list[DagNode] = []
+        lanes: list[ExecutionLane] = []
+        tier_b_gates: list[TierBGate] = []
+        proof_gates: list[ProofGate] = []
+        per_app_proof_ids: list[str] = []
+
+        for idx, app in enumerate(selected, start=1):
+            slug = _slugify(app.app_id or app.display_name)
+            bridge = _select_bridge(app)
+            gh_channel = _select_gh_channel(app, bridge)
+            lane = _build_lane(app, idx, bridge)
+            lanes.append(lane)
+
+            act_deps: list[str] = []
+            if tier_b_triggers:
+                gate_id = f"tier_b_gate_{idx:02d}_{slug}"
+                reason = (
+                    f"Tier-B boundary triggered for {app.display_name} "
+                    f"({', '.join(tier_b_triggers)})"
+                )
+                tier_b_gates.append(
+                    TierBGate(
+                        gate_id=gate_id,
+                        reason=reason,
+                        matched_triggers=tier_b_triggers,
+                        requires_human_confirmation=True,
+                        bypass_allowed=False,
+                    )
+                )
+                nodes.append(
+                    DagNode(
+                        id=gate_id,
+                        kind="det",
+                        spec={
+                            "callable": "ghost_hands.tier_b_pause",
+                            "effect_class": "human_gate",
+                            "idempotent": False,
+                            "tier_b_pause": True,
+                            "requires_human_confirmation": True,
+                            "bypass_allowed": False,
+                            "matched_triggers": list(tier_b_triggers),
+                            "app_id": app.app_id,
+                            "lane_id": lane.lane_id,
+                        },
+                    )
+                )
+                act_deps.append(gate_id)
+
+            act_id = f"act_{idx:02d}_{slug}"
+            planned_action = (
+                str(s2_actions.get(app.app_id, "")).strip()
+                if isinstance(s2_actions, Mapping)
+                else ""
+            )
+            action_label = planned_action or f"execute_workflow_step:{app.app_id}"
+            nodes.append(
+                DagNode(
+                    id=act_id,
+                    kind="ghost_hands_act",
+                    depends_on=tuple(act_deps),
+                    spec={
+                        "action": action_label,
+                        "channel": gh_channel,
+                        "app_id": app.app_id,
+                        "bridge": bridge,
+                        "lane_id": lane.lane_id,
+                        "lane_kind": lane.lane_kind,
+                        "isolated_hdesk": lane.desktop_name,
+                        "private_chrome_profile": lane.profile_dir,
+                        "tier_b_protected": True,
+                        "deopt_policy": {
+                            "on_selector_drift": "escalate_jev_s1",
+                            "fallback_vision": True,
+                            "emit_deopt_bailout": True,
+                        },
+                    },
+                )
+            )
+
+            proof_id = f"proof_{idx:02d}_{slug}"
+            modalities = _infer_proof_modalities(app)
+            proof_gates.append(
+                ProofGate(
+                    node_id=proof_id,
+                    target_step_id=act_id,
+                    modalities=modalities,
+                    model_slug=MODEL_SLUG_JEV_1_16_0,
+                    wire_type="noul",
+                    reject_bare_ok_json=True,
+                )
+            )
+            nodes.append(
+                DagNode(
+                    id=proof_id,
+                    kind="jev_s1",
+                    depends_on=(act_id,),
+                    spec={
+                        "wire_type": "noul",
+                        "model": MODEL_SLUG_JEV_1_16_0,
+                        "target_step_id": act_id,
+                        "proof_modalities": list(modalities),
+                        "reject_bare_ok_json": True,
+                        "require_media_evidence": True,
+                        "question": (
+                            f"Verify observable {'+'.join(modalities)} completion proof "
+                            f"for {app.display_name} step '{act_id}'."
+                        ),
+                    },
+                )
+            )
+            per_app_proof_ids.append(proof_id)
+
+        parallel_id = "parallel_cross_app_lanes"
+        nodes.append(
+            DagNode(
+                id=parallel_id,
+                kind="parallel",
+                depends_on=tuple(per_app_proof_ids),
+                spec={
+                    "max_concurrency": None,
+                    "lane_ids": [lane.lane_id for lane in lanes],
+                },
+            )
+        )
+
+        final_proof_id = "final_cross_app_proof"
+        final_modalities: tuple[str, ...] = tuple(
+            dict.fromkeys(mod for gate in proof_gates for mod in gate.modalities)
+        ) or ("image",)
+        proof_gates.append(
+            ProofGate(
+                node_id=final_proof_id,
+                target_step_id=parallel_id,
+                modalities=final_modalities,
+                model_slug=MODEL_SLUG_JEV_1_16_0,
+                wire_type="noul",
+                reject_bare_ok_json=True,
+            )
+        )
+        nodes.append(
+            DagNode(
+                id=final_proof_id,
+                kind="jev_s1",
+                depends_on=tuple(per_app_proof_ids) + (parallel_id,),
+                spec={
+                    "wire_type": "noul",
+                    "model": MODEL_SLUG_JEV_1_16_0,
+                    "target_step_id": parallel_id,
+                    "proof_modalities": list(final_modalities),
+                    "reject_bare_ok_json": True,
+                    "require_media_evidence": True,
+                    "question": (
+                        "Verify end-to-end cross-app completion proof across all "
+                        "executed lanes for the composed goal."
+                    ),
+                },
+            )
+        )
+
+        resolved_plan_id = plan_id or f"cross_app_{canonical_hash({'goal': goal, 'apps': [a.app_id for a in selected]})[:12]}"
+        compiled = compile_dag(
+            plan_id=resolved_plan_id,
+            nodes=nodes,
+            metadata={
+                "goal": goal,
+                "planner_mode": planner_mode,
+                "planner_model": self.planner_model,
+                "jev_model_slug": MODEL_SLUG_JEV_1_16_0,
+                "selected_apps": [app.app_id for app in selected],
+                "tier_b_triggers": list(tier_b_triggers),
+            },
+        )
+        round_tripped = DagPlan.from_dict(compiled.to_dict())
+        dag_sha256 = round_tripped.canonical_hash()
+
+        return CompositionReceipt(
+            plan=round_tripped,
+            dag_sha256=dag_sha256,
+            planner_mode=planner_mode,
+            planner_model=self.planner_model,
+            jev_model_slug=MODEL_SLUG_JEV_1_16_0,
+            selected_apps=tuple(app.app_id for app in selected),
+            lanes=tuple(lanes),
+            tier_b_gates=tuple(tier_b_gates),
+            proof_gates=tuple(proof_gates),
+        )
+
+
+def compose_cross_app_smartscript(
+    goal: str,
+    *,
+    registry: DiscoveryReceipt | None = None,
+    plan_id: str | None = None,
+    allow_live_s2: bool = False,
+    s2_planner_fn: Callable[[str, list[dict[str, Any]]], dict[str, Any]] | None = None,
+) -> CompositionReceipt:
+    """Convenience wrapper to compose a cross-app SmartScript DAG."""
+    composer = CrossAppSmartScriptComposer(
+        registry=registry,
+        s2_planner_fn=s2_planner_fn,
+    )
+    return composer.compose(
+        goal,
+        registry=registry,
+        plan_id=plan_id,
+        allow_live_s2=allow_live_s2,
+    )

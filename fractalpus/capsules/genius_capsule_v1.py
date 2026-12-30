@@ -13,19 +13,24 @@ zero external dependencies, zero network calls.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import copy
-from dataclasses import dataclass, replace
-from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from fractalpus.capsules.airlock import (
+    CapsuleAirlockError,
+    audit_capsule_airlock,
+    redact_capsule_payload,
+)
 from fractalpus.federation_consent.consent_store import (
     CONSENT_STATES,
     ConsentRecord,
@@ -142,7 +147,7 @@ def compute_merkle_root(section_hashes: Mapping[str, str]) -> str:
         digest = section_hashes[key]
         if not isinstance(digest, str) or not _HEX64_RE.match(digest):
             raise CapsuleValidationError(f"Invalid SHA-256 hex digest for section {key!r}")
-        leaf = hashlib.sha256(f"leaf:{key}:{digest}".encode("utf-8")).digest()
+        leaf = hashlib.sha256(f"leaf:{key}:{digest}".encode()).digest()
         level.append(leaf)
     while len(level) > 1:
         if len(level) % 2 == 1:
@@ -228,11 +233,14 @@ def _validate_verifier_spec(verifier_spec: Any) -> None:
     expected_exit = verifier_spec.get("expected_exit_code", 0)
     if isinstance(expected_exit, bool) or not isinstance(expected_exit, int):
         raise CapsuleValidationError("verifier_spec.expected_exit_code must be an integer")
-    if "expected_sha256" in verifier_spec and verifier_spec["expected_sha256"] is not None:
-        if not _is_valid_sha256_spec(verifier_spec["expected_sha256"]):
-            raise CapsuleValidationError(
-                "verifier_spec.expected_sha256 must be lowercase 64-char hex or 'sha256:<64-hex>'"
-            )
+    if (
+        "expected_sha256" in verifier_spec
+        and verifier_spec["expected_sha256"] is not None
+        and not _is_valid_sha256_spec(verifier_spec["expected_sha256"])
+    ):
+        raise CapsuleValidationError(
+            "verifier_spec.expected_sha256 must be lowercase 64-char hex or 'sha256:<64-hex>'"
+        )
     if "artifact_hashes" in verifier_spec and verifier_spec["artifact_hashes"] is not None:
         hashes = verifier_spec["artifact_hashes"]
         if not isinstance(hashes, Mapping):
@@ -626,14 +634,38 @@ def pack_genius_capsule(
             forbidden_patterns=forbidden_patterns,
             fail_closed=False,
         )
-        redactions_count = len(initial_report.violations)
+        redactions_count += len(initial_report.violations)
         raw_bundle = scrubbed_bundle
+
+    airlock_report = audit_capsule_airlock(raw_bundle, extra_patterns=forbidden_patterns)
+    if not airlock_report.clean:
+        if fail_on_unsanitized or not scrub:
+            codes = sorted({f.code for f in airlock_report.findings})
+            raise CapsuleHygieneError(
+                f"Capsule failed airlock audit ({airlock_report.findings_count} findings: {codes})"
+            )
+        try:
+            redacted_bundle, _ = redact_capsule_payload(
+                raw_bundle,
+                extra_patterns=forbidden_patterns,
+            )
+        except CapsuleAirlockError as exc:
+            raise CapsuleHygieneError(str(exc)) from exc
+        redactions_count += airlock_report.findings_count
+        raw_bundle = redacted_bundle
 
     final_report = scan_tablet_hygiene(raw_bundle, forbidden_patterns=forbidden_patterns)
     if not final_report.clean:
         codes = sorted({v.code for v in final_report.violations})
         raise CapsuleHygieneError(
             f"Capsule remained unsanitized after scrubbing ({len(final_report.violations)} violations: {codes})"
+        )
+
+    final_airlock_report = audit_capsule_airlock(raw_bundle, extra_patterns=forbidden_patterns)
+    if not final_airlock_report.clean:
+        codes = sorted({f.code for f in final_airlock_report.findings})
+        raise CapsuleHygieneError(
+            f"Capsule remained unsanitized after airlock redaction ({final_airlock_report.findings_count} findings: {codes})"
         )
 
     # Re-validate all 4 sections after scrubbing (e.g. redaction tokens could change byte size).
@@ -658,6 +690,7 @@ def pack_genius_capsule(
         "clean": True,
         "redactions_count": redactions_count,
         "attestation_sha256": final_report.digest_sha256,
+        "airlock_audit_sha256": final_airlock_report.digest_sha256,
     }
 
     ts = created_utc if created_utc is not None else _utc_now_iso()
@@ -775,7 +808,7 @@ def verify_capsule(
     except CapsuleValidationError as exc:
         reasons.append(str(exc))
 
-    # 5. Hygiene scan
+    # 5. Hygiene & airlock scan
     hygiene_target = {
         "title": cap.title,
         "domain_pack": cap.domain_pack,
@@ -786,14 +819,23 @@ def verify_capsule(
         "verifier_spec": cap.verifier_spec,
     }
     hygiene_report = scan_tablet_hygiene(hygiene_target, forbidden_patterns=forbidden_patterns)
-    hygiene_clean = hygiene_report.clean
-    if not hygiene_clean:
+    airlock_report = audit_capsule_airlock(hygiene_target, extra_patterns=forbidden_patterns)
+    hygiene_clean = hygiene_report.clean and airlock_report.clean
+    if not hygiene_report.clean:
         violations.extend(v.to_dict() for v in hygiene_report.violations)
         reasons.append(f"Hygiene scan failed with {len(hygiene_report.violations)} violation(s)")
+    if not airlock_report.clean:
+        violations.extend(f.to_dict() for f in airlock_report.findings)
+        reasons.append(f"Airlock audit failed with {airlock_report.findings_count} finding(s)")
     if cap.hygiene_attestation.get("clean") is not True:
         reasons.append("hygiene_attestation.clean must be True")
     if cap.hygiene_attestation.get("attestation_sha256") != hygiene_report.digest_sha256:
         reasons.append("hygiene_attestation.attestation_sha256 mismatch")
+    if (
+        "airlock_audit_sha256" in cap.hygiene_attestation
+        and cap.hygiene_attestation.get("airlock_audit_sha256") != airlock_report.digest_sha256
+    ):
+        reasons.append("hygiene_attestation.airlock_audit_sha256 mismatch")
 
     # 6. Section hashes & Merkle root
     if set(cap.section_hashes.keys()) != set(SECTION_NAMES):

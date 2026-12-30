@@ -16,10 +16,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from fractalpus.humanizer.anti_slop_prose_gate import (
-    enforce_anti_slop_gate,
-    gate_podcast_turn,
-)
 from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime
 from fractalpus.quality.deliverable_qa_gate import (
     compute_source_sha256,
@@ -792,6 +788,19 @@ def build_chapter_and_transcript_receipts(
     return chapter_receipt, transcript_receipt
 
 
+def _get_anti_slop_prose_gate() -> tuple[
+    Callable[..., dict[str, Any]],
+    Callable[..., dict[str, Any]],
+]:
+    """Lazily import anti-slop prose gate helpers to break podcast <-> humanizer cycles."""
+    from fractalpus.humanizer.anti_slop_prose_gate import (
+        enforce_anti_slop_gate,
+        gate_podcast_turn,
+    )
+
+    return enforce_anti_slop_gate, gate_podcast_turn
+
+
 def compile_cues(
     markdown_text: str,
     *,
@@ -808,7 +817,9 @@ def compile_cues(
     voice_list = [v.strip() for v in voices if v and v.strip()] or ["af_heart", "am_michael"]
     effective_markdown = markdown_text or ""
     anti_slop_gate_receipt: dict[str, Any] | None = None
+    gate_podcast_turn: Callable[..., dict[str, Any]] | None = None
     if apply_anti_slop_gate:
+        enforce_anti_slop_gate, gate_podcast_turn = _get_anti_slop_prose_gate()
         gate_res = enforce_anti_slop_gate(
             effective_markdown,
             auto_repair=auto_repair_slop,
@@ -882,7 +893,7 @@ def compile_cues(
             speaker = "Narrator"
             turn_style, spoken = _extract_turn_style(line)
 
-        if apply_anti_slop_gate:
+        if apply_anti_slop_gate and gate_podcast_turn is not None:
             turn_res = gate_podcast_turn(
                 speaker,
                 spoken,

@@ -1,0 +1,478 @@
+@derive(Copy, std.Json)
+pub struct Telemetry {
+    pub total_ram_mb: u64
+    pub available_ram_mb: u64
+    pub cpu_load_pct: u64
+    pub ram_reserve_floor_mb: u64
+    pub max_cpu_load_pct: u64
+}
+
+@derive(std.Json)
+pub struct RepoInput {
+    pub repo_id: str
+    pub repo_path: str
+    pub shifts_dir: str
+    pub requested_leases: u64
+    pub estimated_ram_per_lease_mb: u64
+    pub priority: u64
+}
+
+@derive(std.Json)
+pub struct HubTickInput {
+    pub schema_version: str
+    pub now_epoch_sec: u64
+    pub nudge_sec: u64
+    pub rescue_sec: u64
+    pub telemetry: Telemetry
+    pub repos: Vec<RepoInput>
+}
+
+@derive(std.Json)
+pub struct RepoOutput {
+    pub repo_id: str
+    pub repo_path: str
+    pub status: str
+    pub error: str
+    pub scanned_cards: u64
+    pub active_shifts: u64
+    pub protected_shifts: u64
+    pub nudged_count: u64
+    pub rescue_count: u64
+    pub corrupt_cards: u64
+    pub requested_leases: u64
+    pub admitted_leases: u64
+    pub deferred_leases: u64
+    pub lease_reason: str
+}
+
+@derive(std.Json)
+pub struct HubTickOutput {
+    pub ok: bool
+    pub schema_version: str
+    pub backend: str
+    pub total_repos: u64
+    pub healthy_repos: u64
+    pub faulted_repos: u64
+    pub total_requested_leases: u64
+    pub total_admitted_leases: u64
+    pub total_deferred_leases: u64
+    pub remaining_usable_ram_mb: u64
+    pub native_elapsed_ms: u64
+    pub repos: Vec<RepoOutput>
+}
+
+@derive(std.Json)
+pub struct LeaseRequest {
+    pub repo_id: str
+    pub requested_leases: u64
+    pub estimated_ram_per_lease_mb: u64
+    pub priority: u64
+}
+
+@derive(std.Json)
+pub struct LeaseEvalInput {
+    pub schema_version: str
+    pub telemetry: Telemetry
+    pub requests: Vec<LeaseRequest>
+}
+
+@derive(std.Json)
+pub struct LeaseDecision {
+    pub repo_id: str
+    pub requested_leases: u64
+    pub admitted_leases: u64
+    pub deferred_leases: u64
+    pub lease_reason: str
+}
+
+@derive(std.Json)
+pub struct LeaseEvalOutput {
+    pub ok: bool
+    pub schema_version: str
+    pub backend: str
+    pub total_requested_leases: u64
+    pub total_admitted_leases: u64
+    pub total_deferred_leases: u64
+    pub remaining_usable_ram_mb: u64
+    pub native_elapsed_ms: u64
+    pub decisions: Vec<LeaseDecision>
+}
+
+@derive(std.Json)
+pub struct ShiftCard {
+    pub status: str
+    pub last_heartbeat_epoch_sec: u64
+}
+
+@derive(std.Json)
+pub struct SelfTestOutput {
+    pub ok: bool
+    pub schema_version: str
+    pub backend: str
+    pub engine: str
+}
+
+pub struct AdmissionOutcome {
+    pub admitted: u64
+    pub deferred: u64
+    pub remaining_ram_mb: u64
+    pub reason: str
+}
+
+pub fn initial_usable_ram_mb(t: Telemetry) -> u64 {
+    if (t.available_ram_mb > t.ram_reserve_floor_mb) {
+        t.available_ram_mb - t.ram_reserve_floor_mb
+    } else {
+        0
+    }
+}
+
+pub fn is_protected_status(status: str) -> bool {
+    status == "waiting_for_children"
+        || status == "standing_by"
+        || status == "done"
+        || status == "retired"
+        || status == "archived"
+        || status == "completed"
+        || status == "closed"
+}
+
+pub fn evaluate_admission(
+    remaining_usable_ram_mb: u64,
+    cpu_load_pct: u64,
+    max_cpu_load_pct: u64,
+    requested_leases: u64,
+    estimated_ram_per_lease_mb: u64
+) -> AdmissionOutcome {
+    if (cpu_load_pct >= max_cpu_load_pct) {
+        return AdmissionOutcome {
+            admitted: 0
+            deferred: requested_leases
+            remaining_ram_mb: remaining_usable_ram_mb
+            reason: "cpu_pressure"
+        }
+    }
+    if (requested_leases == 0) {
+        return AdmissionOutcome {
+            admitted: 0
+            deferred: 0
+            remaining_ram_mb: remaining_usable_ram_mb
+            reason: "none_requested"
+        }
+    }
+    let per_lease: u64 = if (estimated_ram_per_lease_mb == 0) { 1 } else { estimated_ram_per_lease_mb }
+    let max_by_ram: u64 = remaining_usable_ram_mb / per_lease
+    let admitted: u64 = if (requested_leases < max_by_ram) { requested_leases } else { max_by_ram }
+    let deferred: u64 = requested_leases - admitted
+    let next_ram: u64 = remaining_usable_ram_mb - (admitted * per_lease)
+    let reason: str = if (admitted == requested_leases) {
+        "admitted"
+    } else if (admitted > 0) {
+        "partial_ram_pressure"
+    } else {
+        "ram_pressure"
+    }
+    AdmissionOutcome {
+        admitted: admitted
+        deferred: deferred
+        remaining_ram_mb: next_ram
+        reason: reason
+    }
+}
+
+@derive(Copy)
+pub struct ScanStats {
+    pub scanned_cards: u64
+    pub active_shifts: u64
+    pub protected_shifts: u64
+    pub nudged_count: u64
+    pub rescue_count: u64
+    pub corrupt_cards: u64
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn scan_shift_file(
+    path: str,
+    now_epoch_sec: u64,
+    nudge_sec: u64,
+    rescue_sec: u64,
+    mut stats: ScanStats
+) needs { std.sys.Fs } {
+    stats.scanned_cards += 1
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            stats.corrupt_cards += 1
+            return
+        }
+        std.Malformed { .. } => {
+            stats.corrupt_cards += 1
+            return
+        }
+    }
+    let card = try { std.json.decode<ShiftCard>(text)? } catch {
+        std.json.Bad { .. } => {
+            stats.corrupt_cards += 1
+            return
+        }
+    }
+    if (is_protected_status(card.status)) {
+        stats.protected_shifts += 1
+        return
+    }
+    stats.active_shifts += 1
+    let age: u64 = if (now_epoch_sec > card.last_heartbeat_epoch_sec) {
+        now_epoch_sec - card.last_heartbeat_epoch_sec
+    } else {
+        0
+    }
+    if (age >= rescue_sec && rescue_sec > 0) {
+        stats.rescue_count += 1
+    } else if (age >= nudge_sec && nudge_sec > 0) {
+        stats.nudged_count += 1
+    }
+}
+
+priv fn scan_dir_cards(
+    dir: str,
+    now_epoch_sec: u64,
+    nudge_sec: u64,
+    rescue_sec: u64,
+    mut stats: ScanStats
+) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => { return }
+    }
+    for entry in entries {
+        if (entry.name == "archive") {
+            continue
+        }
+        if (entry.name.ends_with(".json")) {
+            let full = std.path.join(dir, entry.name)
+            scan_shift_file(full, now_epoch_sec, nudge_sec, rescue_sec, mut stats)
+        }
+    }
+}
+
+pub fn run_hub_tick(input: HubTickInput) -> HubTickOutput needs { std.sys.Fs } {
+    let remaining_ram: u64 = initial_usable_ram_mb(input.telemetry)
+    let healthy_repos: u64 = 0
+    let faulted_repos: u64 = 0
+    let total_requested: u64 = 0
+    let total_admitted: u64 = 0
+    let total_deferred: u64 = 0
+    let out_repos: Vec<RepoOutput> = []
+
+    for repo in input.repos {
+        total_requested += repo.requested_leases
+        if (!path_exists(repo.repo_path)) {
+            faulted_repos += 1
+            out_repos.push(RepoOutput {
+                repo_id: repo.repo_id.clone()
+                repo_path: repo.repo_path.clone()
+                status: "error"
+                error: "repo_path_missing"
+                scanned_cards: 0
+                active_shifts: 0
+                protected_shifts: 0
+                nudged_count: 0
+                rescue_count: 0
+                corrupt_cards: 0
+                requested_leases: repo.requested_leases
+                admitted_leases: 0
+                deferred_leases: repo.requested_leases
+                lease_reason: "repo_faulted"
+            })
+            total_deferred += repo.requested_leases
+            continue
+        }
+
+        healthy_repos += 1
+        let stats = ScanStats {
+            scanned_cards: 0
+            active_shifts: 0
+            protected_shifts: 0
+            nudged_count: 0
+            rescue_count: 0
+            corrupt_cards: 0
+        }
+        if (!repo.shifts_dir.is_empty() && path_exists(repo.shifts_dir)) {
+            scan_dir_cards(repo.shifts_dir, input.now_epoch_sec, input.nudge_sec, input.rescue_sec, mut stats)
+            let active_dir = std.path.join(repo.shifts_dir, "active")
+            if (path_exists(active_dir)) {
+                scan_dir_cards(active_dir, input.now_epoch_sec, input.nudge_sec, input.rescue_sec, mut stats)
+            }
+        }
+
+        let adm = evaluate_admission(
+            remaining_ram,
+            input.telemetry.cpu_load_pct,
+            input.telemetry.max_cpu_load_pct,
+            repo.requested_leases,
+            repo.estimated_ram_per_lease_mb
+        )
+        remaining_ram = adm.remaining_ram_mb
+        total_admitted += adm.admitted
+        total_deferred += adm.deferred
+
+        out_repos.push(RepoOutput {
+            repo_id: repo.repo_id.clone()
+            repo_path: repo.repo_path.clone()
+            status: "ok"
+            error: ""
+            scanned_cards: stats.scanned_cards
+            active_shifts: stats.active_shifts
+            protected_shifts: stats.protected_shifts
+            nudged_count: stats.nudged_count
+            rescue_count: stats.rescue_count
+            corrupt_cards: stats.corrupt_cards
+            requested_leases: repo.requested_leases
+            admitted_leases: adm.admitted
+            deferred_leases: adm.deferred
+            lease_reason: adm.reason
+        })
+    }
+
+    HubTickOutput {
+        ok: true
+        schema_version: "1.0"
+        backend: "native_blood_s0"
+        total_repos: input.repos.len()
+        healthy_repos: healthy_repos
+        faulted_repos: faulted_repos
+        total_requested_leases: total_requested
+        total_admitted_leases: total_admitted
+        total_deferred_leases: total_deferred
+        remaining_usable_ram_mb: remaining_ram
+        native_elapsed_ms: 0
+        repos: out_repos
+    }
+}
+
+pub fn run_lease_eval(input: LeaseEvalInput) -> LeaseEvalOutput {
+    let remaining_ram: u64 = initial_usable_ram_mb(input.telemetry)
+    let total_requested: u64 = 0
+    let total_admitted: u64 = 0
+    let total_deferred: u64 = 0
+    let decisions: Vec<LeaseDecision> = []
+
+    for req in input.requests {
+        total_requested += req.requested_leases
+        let adm = evaluate_admission(
+            remaining_ram,
+            input.telemetry.cpu_load_pct,
+            input.telemetry.max_cpu_load_pct,
+            req.requested_leases,
+            req.estimated_ram_per_lease_mb
+        )
+        remaining_ram = adm.remaining_ram_mb
+        total_admitted += adm.admitted
+        total_deferred += adm.deferred
+        decisions.push(LeaseDecision {
+            repo_id: req.repo_id.clone()
+            requested_leases: req.requested_leases
+            admitted_leases: adm.admitted
+            deferred_leases: adm.deferred
+            lease_reason: adm.reason
+        })
+    }
+
+    LeaseEvalOutput {
+        ok: true
+        schema_version: "1.0"
+        backend: "native_blood_s0"
+        total_requested_leases: total_requested
+        total_admitted_leases: total_admitted
+        total_deferred_leases: total_deferred
+        remaining_usable_ram_mb: remaining_ram
+        native_elapsed_ms: 0
+        decisions: decisions
+    }
+}
+
+priv fn read_stdin_str() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    loop (total: u64 = 0) {
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if (n == 0) {
+            break
+        }
+        continue(total + n)
+    }
+    buf.to_str()?
+}
+
+priv fn write_json_line(s: str) -> u8 needs { std.sys.Stdio } {
+    let out = s.clone()
+    out.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(out)) catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() == 0) {
+            std.sys.Stdio.eprintln("usage: autopilot_hub <self-test|hub-tick|lease-eval>")
+            return 2
+        }
+        let cmd = args[0]
+        if (cmd == "self-test") {
+            let out = SelfTestOutput {
+                ok: true
+                schema_version: "1.0"
+                backend: "native_blood_s0"
+                engine: "autopilot_hub"
+            }
+            return write_json_line(std.json.encode(out))
+        }
+        if (cmd == "hub-tick") {
+            let raw = try { read_stdin_str()? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("failed to read stdin")
+                    return 1
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("invalid utf8 on stdin")
+                    return 1
+                }
+            }
+            let input = try { std.json.decode<HubTickInput>(raw)? } catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("invalid hub-tick json")
+                    return 1
+                }
+            }
+            let out = run_hub_tick(input)
+            return write_json_line(std.json.encode(out))
+        }
+        if (cmd == "lease-eval") {
+            let raw = try { read_stdin_str()? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("failed to read stdin")
+                    return 1
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("invalid utf8 on stdin")
+                    return 1
+                }
+            }
+            let input = try { std.json.decode<LeaseEvalInput>(raw)? } catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("invalid lease-eval json")
+                    return 1
+                }
+            }
+            let out = run_lease_eval(input)
+            return write_json_line(std.json.encode(out))
+        }
+        std.sys.Stdio.eprintln("unknown subcommand: $cmd")
+        2
+    }
+}

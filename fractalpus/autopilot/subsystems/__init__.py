@@ -19,11 +19,12 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import math
-from pathlib import Path
 import sys
-from typing import Any, Mapping
 import uuid
 import warnings
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 SUBSYSTEM_SPEC_REQUIRED_KEYS: tuple[str, ...] = ("name", "cadence_sec", "timeout_sec", "run")
 
@@ -52,7 +53,7 @@ def validate_subsystem_spec(
 
     cadence_raw = raw["cadence_sec"]
     if isinstance(cadence_raw, bool) or not isinstance(cadence_raw, (int, float)):
-        raise ValueError(f"SUBSYSTEM_SPEC['cadence_sec'] in {source} must be a number")
+        raise ValueError(f"SUBSYSTEM_SPEC['cadence_sec'] in {source} must be a number")  # noqa: TRY004
     cadence_sec = float(cadence_raw)
     if not math.isfinite(cadence_sec) or cadence_sec < 0.0:
         raise ValueError(
@@ -61,7 +62,7 @@ def validate_subsystem_spec(
 
     timeout_raw = raw["timeout_sec"]
     if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)):
-        raise ValueError(f"SUBSYSTEM_SPEC['timeout_sec'] in {source} must be a number")
+        raise ValueError(f"SUBSYSTEM_SPEC['timeout_sec'] in {source} must be a number")  # noqa: TRY004
     timeout_sec = float(timeout_raw)
     if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
         raise ValueError(
@@ -70,7 +71,7 @@ def validate_subsystem_spec(
 
     run_fn = raw["run"]
     if not callable(run_fn):
-        raise ValueError(f"SUBSYSTEM_SPEC['run'] in {source} must be callable")
+        raise ValueError(f"SUBSYSTEM_SPEC['run'] in {source} must be callable")  # noqa: TRY004
 
     return {
         "name": name_norm,
@@ -157,6 +158,8 @@ def discover_autopilot_subsystems(
 
     return discovered
 
+
+from . import smartscript_crystallizer as smartscript_crystallizer
 
 __all__ = [
     "SUBSYSTEM_SPEC_REQUIRED_KEYS",

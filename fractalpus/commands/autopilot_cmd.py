@@ -158,6 +158,10 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
         AutopilotDaemonSupervisor,
         resolve_preset_subsystems,
     )
+    from fractalpus.autopilot.multi_repo_hub import (
+        enroll_repo,
+        start_hub_daemon,
+    )
 
     repo_dir = _resolve_repo(args.repo)
     raw_subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
@@ -174,8 +178,33 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
     force_merge_train = bool(getattr(args, "force_merge_train", False))
     run_foreground = bool(getattr(args, "foreground", False))
     run_background = bool(getattr(args, "background", False)) or not run_foreground
+    isolated = bool(getattr(args, "isolated", False))
 
-    if run_background:
+    if run_background and not isolated:
+        # Gracefully stop any legacy standalone per-repo daemon so ZERO duplicate PIDs remain.
+        legacy_stop = AutopilotDaemonSupervisor(repo_dir=repo_dir).stop(timeout=3.0)
+        entry = enroll_repo(
+            repo_dir=repo_dir,
+            interval=float(args.interval),
+            dry_run=bool(args.dry_run),
+            subsystems=subsystems,
+            preset=preset,
+            shifts_dir=shifts_dir,
+            force_merge_train=force_merge_train,
+        )
+        hub_result = start_hub_daemon(poll_interval=min(0.25, max(0.05, float(args.interval))))
+        result = {
+            **hub_result,
+            "repo_dir": str(repo_dir),
+            "enrolled": True,
+            "isolated": False,
+            "legacy_stopped": bool(legacy_stop.get("was_running")),
+            "legacy_stopped_pid": legacy_stop.get("stopped_pid"),
+            "enrollment": entry,
+            **({"preset": preset} if preset else {}),
+            **({"active_subsystems": list(subsystems)} if subsystems is not None else {}),
+        }
+    elif run_background:
         result = _start_detached_background(
             repo_dir=repo_dir,
             interval=float(args.interval),
@@ -186,6 +215,8 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
             force_merge_train=force_merge_train,
             preset=preset,
         )
+        result["isolated"] = True
+        result["hub_mode"] = False
     else:
         try:
             supervisor = AutopilotDaemonSupervisor(
@@ -218,32 +249,59 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
     else:
         print(
             f"[autopilot start] status={result.get('status')} pid={result.get('pid')} "
-            f"already_running={result.get('already_running', False)}"
+            f"hub_mode={result.get('hub_mode', False)} already_running={result.get('already_running', False)}"
         )
     return 0 if result.get("ok", True) else 1
 
 
 def cmd_autopilot_stop(args: argparse.Namespace) -> int:
     from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
+    from fractalpus.autopilot.multi_repo_hub import stop_hub, unenroll_repo
 
     repo_dir = _resolve_repo(args.repo)
+    timeout = float(args.timeout)
+    force_stop_hub = bool(getattr(args, "stop_hub", False) or getattr(args, "all", False))
+
+    unenroll_res = unenroll_repo(repo_dir)
+    hub_stop_res: dict[str, object] | None = None
+    if force_stop_hub or int(unenroll_res.get("remaining_count") or 0) == 0:
+        hub_stop_res = stop_hub(timeout=timeout)
+
     supervisor = AutopilotDaemonSupervisor(repo_dir=repo_dir)
-    result = supervisor.stop(timeout=float(args.timeout))
+    legacy_result = supervisor.stop(timeout=timeout)
+    was_running = bool(legacy_result.get("was_running")) or bool(
+        hub_stop_res and hub_stop_res.get("was_running")
+    )
+    stopped_pid = legacy_result.get("stopped_pid") or (
+        hub_stop_res.get("stopped_pid") if hub_stop_res else None
+    )
+    result: dict[str, object] = {
+        **legacy_result,
+        "was_running": was_running,
+        "stopped_pid": stopped_pid,
+        "unenrolled": bool(unenroll_res.get("removed")),
+        "remaining_enrolled_repos": int(unenroll_res.get("remaining_count") or 0),
+        "hub_stopped": bool(hub_stop_res and hub_stop_res.get("was_running")),
+        "hub_stop": hub_stop_res,
+    }
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         print(
             f"[autopilot stop] status={result.get('status')} "
-            f"stopped_pid={result.get('stopped_pid')} was_running={result.get('was_running')}"
+            f"stopped_pid={result.get('stopped_pid')} was_running={result.get('was_running')} "
+            f"remaining_repos={result.get('remaining_enrolled_repos')}"
         )
     return 0 if result.get("ok", True) else 1
 
 
 def cmd_autopilot_status(args: argparse.Namespace) -> int:
     from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
+    from fractalpus.autopilot.multi_repo_hub import inspect_hub_status
 
     repo_dir = _resolve_repo(args.repo)
     shifts_dir = getattr(args, "shifts_dir", None)
+    all_repos = bool(getattr(args, "all_repos", False))
     supervisor = AutopilotDaemonSupervisor(repo_dir=repo_dir, shifts_dir=shifts_dir)
     raw_result = supervisor.status()
     result = inspect_honest_autopilot_status(
@@ -252,15 +310,43 @@ def cmd_autopilot_status(args: argparse.Namespace) -> int:
         pid_path=supervisor.pid_path,
         status_path=supervisor.status_path,
     )
+    hub_info = inspect_hub_status(repo_dir)
+    result["hub_mode"] = bool(hub_info.get("hub_alive") and hub_info.get("repo_enrolled"))
+    result["hub_pid"] = hub_info.get("hub_pid")
+    result["hub_alive"] = bool(hub_info.get("hub_alive"))
+    result["hub_rss_mb"] = hub_info.get("hub_rss_mb")
+    result["enrolled_repos_count"] = int(hub_info.get("enrolled_repos_count") or 0)
+    if all_repos:
+        result["enrolled_repos"] = hub_info.get("enrolled_repos") or []
+    if result["hub_mode"] and not result.get("alive"):
+        result["alive"] = True
+        result["pid"] = hub_info.get("hub_pid")
+        if str(result.get("status") or "") in {"stopped", "dead", ""}:
+            result["status"] = "running"
+
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         print(
             f"[autopilot status] status={result.get('status')} pid={result.get('pid')} "
-            f"alive={result.get('alive')} ticks={result.get('tick_count')} "
-            f"tick_latency_ms={result.get('tick_latency_ms')}"
+            f"alive={result.get('alive')} hub_mode={result.get('hub_mode')} "
+            f"enrolled_repos={result.get('enrolled_repos_count')} "
+            f"ticks={result.get('tick_count')} tick_latency_ms={result.get('tick_latency_ms')}"
         )
     return 0
+
+
+def cmd_autopilot_hub_run(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.multi_repo_hub import MultiRepoAutopilotHub
+
+    hub = MultiRepoAutopilotHub(
+        state_path=getattr(args, "hub_state", None),
+        poll_interval=float(getattr(args, "interval", 0.25)),
+    )
+    result = hub.run_forever(max_cycles=getattr(args, "max_cycles", None))
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    return 0 if result.get("ok", True) else 1
 
 
 def cmd_autopilot_tick(args: argparse.Namespace) -> int:
@@ -441,15 +527,29 @@ def register_parser(
         default=None,
         help="Override shifts directory path for heartbeat/orphan subsystems.",
     )
+    p_start.add_argument(
+        "--isolated",
+        action="store_true",
+        default=False,
+        help="Run a standalone single-repo daemon instead of enrolling in the shared multi-repo hub.",
+    )
     p_start.set_defaults(autopilot_func=cmd_autopilot_start)
 
     p_stop = auto_sub.add_parser(
         "stop",
-        help="Gracefully stop a running AutopilotDaemonSupervisor.",
+        help="Gracefully stop a running AutopilotDaemonSupervisor (or unenroll from shared hub).",
     )
     p_stop.add_argument("--repo", "--repo-root", dest="repo", default=None, help="Target repository directory.")
     p_stop.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
     p_stop.add_argument("--timeout", type=float, default=5.0, help="Graceful stop wait timeout in seconds.")
+    p_stop.add_argument(
+        "--stop-hub",
+        "--all",
+        dest="stop_hub",
+        action="store_true",
+        default=False,
+        help="Shut down the shared multi-repo hub immediately even if other repos remain enrolled.",
+    )
     p_stop.set_defaults(autopilot_func=cmd_autopilot_stop)
 
     p_status = auto_sub.add_parser(
@@ -459,11 +559,27 @@ def register_parser(
     p_status.add_argument("--repo", "--repo-root", dest="repo", default=None, help="Target repository directory.")
     p_status.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
     p_status.add_argument(
+        "--all-repos",
+        action="store_true",
+        default=False,
+        help="Include full list of repositories enrolled in the shared multi-repo hub.",
+    )
+    p_status.add_argument(
         "--shifts-dir",
         default=None,
         help="Override shifts directory path for heartbeat/orphan subsystems.",
     )
     p_status.set_defaults(autopilot_func=cmd_autopilot_status)
+
+    p_hub = auto_sub.add_parser(
+        "hub-run",
+        help=argparse.SUPPRESS,
+    )
+    p_hub.add_argument("--hub-state", default=None, help="Override hub state JSON path.")
+    p_hub.add_argument("--interval", type=float, default=0.25, help="Hub poll interval in seconds.")
+    p_hub.add_argument("--max-cycles", type=int, default=None, help="Optional maximum hub loop cycles.")
+    p_hub.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
+    p_hub.set_defaults(autopilot_func=cmd_autopilot_hub_run)
 
     p_tick = auto_sub.add_parser(
         "tick",

@@ -1,0 +1,141 @@
+namespace smartscripts_runtime
+
+test "dag: topo sort preserves deterministic input order" {
+    let steps: Vec<StepSpec> = [
+        StepSpec { id: "a", kind: "pure_transform", depends_on: ["b"], template: "", argv: [], path: "" },
+        StepSpec { id: "b", kind: "pure_transform", depends_on: [], template: "", argv: [], path: "" },
+        StepSpec { id: "c", kind: "pure_transform", depends_on: [], template: "", argv: [], path: "" },
+    ]
+    provide { std.sys.Random.Fixed } {
+        let order = topo_sort_steps(steps)
+        assert(order is .Ok(o) && o.len() == 3 && o[0] == 1 && o[1] == 0 && o[2] == 2)
+    }
+}
+
+test "dag: rejects cycle" {
+    let steps: Vec<StepSpec> = [
+        StepSpec { id: "a", kind: "pure_transform", depends_on: ["b"], template: "", argv: [], path: "" },
+        StepSpec { id: "b", kind: "pure_transform", depends_on: ["a"], template: "", argv: [], path: "" },
+    ]
+    provide { std.sys.Random.Fixed } {
+        let res = topo_sort_steps(steps)
+        assert(res is .Err(e) && e.code == "CYCLE_DETECTED")
+    }
+}
+
+test "dag: rejects missing dependency" {
+    let steps: Vec<StepSpec> = [
+        StepSpec { id: "a", kind: "pure_transform", depends_on: ["ghost"], template: "", argv: [], path: "" },
+    ]
+    provide { std.sys.Random.Fixed } {
+        let res = topo_sort_steps(steps)
+        assert(res is .Err(e) && e.code == "MISSING_DEPENDENCY")
+    }
+}
+
+test "dag: rejects duplicate step id" {
+    let steps: Vec<StepSpec> = [
+        StepSpec { id: "dup", kind: "pure_transform", depends_on: [], template: "", argv: [], path: "" },
+        StepSpec { id: "dup", kind: "pure_transform", depends_on: [], template: "", argv: [], path: "" },
+    ]
+    provide { std.sys.Random.Fixed } {
+        let res = topo_sort_steps(steps)
+        assert(res is .Err(e) && e.code == "DUPLICATE_STEP_ID")
+    }
+}
+
+test "schema: rejects unknown key" {
+    let schema: Vec<InputParam> = [
+        InputParam { name: "target", param_type: "str", required: true, default_val: "", allowed_values: [] },
+    ]
+    provide { std.sys.Random.Fixed } {
+        let raw = std.SecureMap.new<str, str>() catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        raw.insert("target", "world")
+        raw.insert("extra", "nope")
+        let res = validate_and_coerce_inputs(schema, raw)
+        assert(res is .Err(_))
+    }
+}
+
+test "schema: validates types and defaults" {
+    let schema: Vec<InputParam> = [
+        InputParam { name: "count", param_type: "int", required: false, default_val: "42", allowed_values: [] },
+        InputParam { name: "flag", param_type: "bool", required: true, default_val: "", allowed_values: [] },
+        InputParam { name: "mode", param_type: "str", required: true, default_val: "", allowed_values: ["fast", "safe"] },
+    ]
+    provide { std.sys.Random.Fixed } {
+        let raw = std.SecureMap.new<str, str>() catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        raw.insert("flag", "yes")
+        raw.insert("mode", "fast")
+        let res = validate_and_coerce_inputs(schema, raw)
+        assert(res is .Ok(m) && m.len() == 3)
+        if res is .Ok(m) {
+            assert(m.get_view_str("count") is .Some("42"))
+            assert(m.get_view_str("flag") is .Some("true"))
+            assert(m.get_view_str("mode") is .Some("fast"))
+        }
+    }
+}
+
+test "bind: dollar mustache and step output substitution" {
+    provide { std.sys.Random.Fixed } {
+        let inputs = std.SecureMap.new<str, str>() catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        inputs.insert("target", "world")
+        let outputs = std.SecureMap.new<str, str>() catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        outputs.insert("s1", "hi")
+        let bound = bind_template("$${steps.s1.output} {{target}} $${target} {{steps.s1.output}}", inputs, outputs)
+        assert(bound == "hi world world hi")
+    }
+}
+
+test "safety: blocks shell injection secret paths and launchers" {
+    assert(check_bucket_a_safe("echo hi && rm -rf /") is .Err(_))
+    assert(check_bucket_a_safe("$(whoami)") is .Err(_))
+    assert(check_bucket_a_safe("foo;bar") is .Err(_))
+    assert(check_bucket_a_path("../etc/passwd") is .Err(_))
+    assert(check_bucket_a_safe("cat .env") is .Err(_))
+    assert(check_bucket_a_safe("~/.ssh/id_rsa") is .Err(_))
+    assert(check_bucket_a_argv(["bash", "-c", "echo hi"]) is .Err(_))
+    assert(check_bucket_a_argv(["git", "commit", "--no-verify"]) is .Err(_))
+    assert(check_bucket_a_argv(["rm", "-rf", "/tmp/x"]) is .Err(_))
+    assert(check_bucket_a_safe("hello world") is .Ok(()))
+}
+
+test "runtime: execute_request_json end to end" {
+    let req = "{\"schema_version\":\"smartscript.v2\",\"workflow_id\":\"wf1\",\"dry_run\":true,\"input_schema\":[{\"name\":\"target\",\"param_type\":\"str\",\"required\":true,\"default\":\"\",\"allowed_values\":[]}],\"inputs\":{\"target\":\"world\"},\"steps\":[{\"id\":\"step_a\",\"kind\":\"pure_transform\",\"depends_on\":[],\"template\":\"hello $${target}\",\"argv\":[],\"path\":\"\"},{\"id\":\"step_b\",\"kind\":\"pure_transform\",\"depends_on\":[\"step_a\"],\"template\":\"{{steps.step_a.output}}!\",\"argv\":[],\"path\":\"\"}]}"
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let res = execute_request_json(req)
+        assert(res is .Ok(_))
+        if res is .Ok(r) {
+            assert(r.ok)
+            assert(r.backend == "native_blood_s0")
+            assert(r.execution_order.len() == 2)
+            assert(r.execution_order[0] == "step_a")
+            assert(r.execution_order[1] == "step_b")
+            assert(r.steps[0].output == "hello world")
+            assert(r.steps[1].output == "hello world!")
+        }
+    }
+}
+
+test "runtime: non-string defaults in input_schema" {
+    let req = "{\"schema_version\":\"smartscript.v2\",\"workflow_id\":\"wf_def\",\"dry_run\":true,\"input_schema\":[{\"name\":\"n\",\"param_type\":\"int\",\"required\":false,\"default\":3,\"allowed_values\":[]},{\"name\":\"f\",\"param_type\":\"float\",\"required\":false,\"default\":1.5,\"allowed_values\":[]},{\"name\":\"b\",\"param_type\":\"bool\",\"required\":false,\"default\":true,\"allowed_values\":[]},{\"name\":\"j\",\"param_type\":\"json\",\"required\":false,\"default\":{\"ok\":true},\"allowed_values\":[]},{\"name\":\"l\",\"param_type\":\"list\",\"required\":false,\"default\":[\"a\",\"b\"],\"allowed_values\":[]}],\"inputs\":{},\"steps\":[{\"id\":\"s1\",\"kind\":\"pure_transform\",\"depends_on\":[],\"template\":\"$${n},$${f},$${b}\",\"argv\":[],\"path\":\"\"}]}"
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let res = execute_request_json(req)
+        assert(res is .Ok(_))
+        if res is .Ok(r) {
+            assert(r.ok)
+            assert(r.steps[0].output == "3,1.5,true")
+            assert(r.coerced_inputs.get_view_str("j") is .Some("{\"ok\":true}"))
+            assert(r.coerced_inputs.get_view_str("l") is .Some("[\"a\",\"b\"]"))
+        }
+    }
+}

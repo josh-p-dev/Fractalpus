@@ -1,0 +1,6 @@
+Package {
+    name: "smartscripts_runtime"
+    version: "0.1.0"
+    entry: "smartscripts_runtime.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+}

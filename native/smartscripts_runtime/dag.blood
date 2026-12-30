@@ -1,0 +1,86 @@
+namespace smartscripts_runtime
+
+@derive(Eq, Show)
+pub struct StepSpec {
+    pub id: str,
+    pub kind: str,
+    pub depends_on: Vec<str>,
+    pub template: str,
+    pub argv: Vec<str>,
+    pub path: str,
+}
+
+@derive(Eq, Show)
+pub struct DagError {
+    pub code: str,
+    pub message: str,
+}
+
+/// Deterministic Kahn's algorithm topological sort.
+/// Preserves input step order among ready nodes.
+pub fn topo_sort_steps(steps: Vec<StepSpec>) -> Result<Vec<u64>, DagError> needs { std.sys.Random } {
+    let n = steps.len()
+    let id_to_idx = std.SecureMap.new<str, u64>() catch {
+        std.sys.IoError { .. } => return .Err(DagError { code: "INTERNAL_ERROR", message: "failed to initialize SecureMap RNG" }),
+    }
+
+    // Check duplicate step IDs
+    for i in 0..n {
+        let sid = steps[i].id
+        if sid.is_empty() {
+            return .Err(DagError { code: "INVALID_STEP", message: "step at index ${i} has empty id" })
+        }
+        if id_to_idx.contains(sid) {
+            return .Err(DagError { code: "DUPLICATE_STEP_ID", message: "duplicate step id '${sid}'" })
+        }
+        id_to_idx.insert(sid.clone(), i)
+    }
+
+    // Build in-degree and adjacency lists
+    let indeg: Vec<u64> = Vec.filled(n, 0u64)
+    let dependents: Vec<Vec<u64>> = []
+    for _i in 0..n {
+        dependents.push([])
+    }
+
+    for i in 0..n {
+        let deps = steps[i].depends_on
+        for dep in deps {
+            let dep_idx_opt = id_to_idx.get_view_str(dep)
+            let .Some(dep_idx) = dep_idx_opt else {
+                return .Err(DagError { code: "MISSING_DEPENDENCY", message: "step '${steps[i].id}' depends on missing step '${dep}'" })
+            }
+            indeg[i] = indeg[i] + 1u64
+            dependents[dep_idx].push(i)
+        }
+    }
+
+    // Deterministic Kahn's: at each step pick the smallest input index with indeg == 0 and not yet emitted
+    let emitted: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = Vec.with_capacity(n)
+
+    loop (count: u64 = 0) {
+        if count >= n {
+            break
+        }
+        let picked: Option<u64> = .None
+        for i in 0..n {
+            if !emitted[i] && indeg[i] == 0u64 {
+                picked = .Some(i)
+                break
+            }
+        }
+        let .Some(u) = picked else {
+            return .Err(DagError { code: "CYCLE_DETECTED", message: "cycle detected in workflow DAG" })
+        }
+        emitted[u] = true
+        order.push(u)
+        let children = dependents[u]
+        for v in children {
+            indeg[v] = indeg[v] - 1u64
+        }
+        continue(count + 1)
+    }
+
+    .Ok(order)
+}

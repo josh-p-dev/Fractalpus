@@ -1,0 +1,204 @@
+namespace smartscripts_runtime
+
+@derive(Eq, Show)
+pub struct InputParam {
+    pub name: str,
+    pub param_type: str,
+    pub required: bool,
+    pub default_val: str,
+    pub allowed_values: Vec<str>,
+}
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_allowed(raw: str, coerced: str, allowed: Vec<str>) -> bool {
+    if allowed.is_empty() {
+        return true
+    }
+    for a in allowed {
+        if a == raw || a == coerced {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_non_finite_float(trimmed: str) -> bool {
+    let low = ascii_lower(trimmed)
+    low == "nan"
+        || low == "+nan"
+        || low == "-nan"
+        || low == "inf"
+        || low == "+inf"
+        || low == "-inf"
+        || low == "infinity"
+        || low == "+infinity"
+        || low == "-infinity"
+}
+
+priv fn json_scalar_to_str(v: std.json.Value, param_name: str) -> Result<str, str> {
+    if v.as_str_view() is .Some(sv) {
+        return .Ok(sv.to_owned())
+    }
+    if v.as_bool() is .Some(b) {
+        return .Ok(if b { "true" } else { "false" })
+    }
+    if v.as_i64() is .Some(n) {
+        return .Ok("${n}")
+    }
+    if v.as_u64() is .Some(u) {
+        return .Ok("${u}")
+    }
+    if v.as_f64() is .Some(f) {
+        return .Ok("${f}")
+    }
+    .Err("param '${param_name}' list elements must be scalar values")
+}
+
+priv fn coerce_one(raw: str, param: InputParam) -> Result<str, str> {
+    let ptype = ascii_lower(param.param_type.trim())
+    let coerced: str = if ptype == "str" || ptype == "string" {
+        if contains_nul(raw) {
+            return .Err("param '${param.name}' contains embedded NUL byte")
+        }
+        raw.clone()
+    } else if ptype == "int" || ptype == "i64" || ptype == "integer" {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            return .Err("param '${param.name}' expected int, got empty string")
+        }
+        let parsed = std.num.parse_i64(trimmed) catch {
+            std.Malformed { .. } => return .Err("param '${param.name}' expected int, got '${raw}'"),
+            std.Overflow { .. } => return .Err("param '${param.name}' int overflow: '${raw}'"),
+        }
+        "${parsed}"
+    } else if ptype == "float" || ptype == "f64" || ptype == "number" {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || is_non_finite_float(trimmed) {
+            return .Err("param '${param.name}' expected finite float, got '${raw}'")
+        }
+        let parsed = std.num.parse_f64(trimmed) catch {
+            std.Malformed { .. } => return .Err("param '${param.name}' expected float, got '${raw}'"),
+        }
+        if parsed != parsed {
+            return .Err("param '${param.name}' expected finite float, got '${raw}'")
+        }
+        "${parsed}"
+    } else if ptype == "bool" || ptype == "boolean" {
+        let low = ascii_lower(raw.trim())
+        if low == "true" || low == "1" || low == "yes" {
+            "true"
+        } else if low == "false" || low == "0" || low == "no" {
+            "false"
+        } else {
+            return .Err("param '${param.name}' expected bool, got '${raw}'")
+        }
+    } else if ptype == "path" || ptype == "filepath" || ptype == "file_path" {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || contains_nul(trimmed) {
+            return .Err("param '${param.name}' expected valid path, got '${raw}'")
+        }
+        let _ = check_bucket_a_path(trimmed)?
+        trimmed.clone()
+    } else if ptype == "json" || ptype == "json_object" || ptype == "object" {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            return .Err("param '${param.name}' expected json, got empty string")
+        }
+        let parsed = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => return .Err("param '${param.name}' expected valid json, got '${raw}'"),
+        }
+        parsed.encode()
+    } else if ptype == "list" || ptype == "array" {
+        let trimmed = raw.trim()
+        let items: Vec<str> = []
+        if !trimmed.is_empty() {
+            if trimmed.starts_with("{") {
+                return .Err("param '${param.name}' expected list, got JSON object")
+            }
+            if trimmed.starts_with("[") {
+                let parsed = std.json.Value.parse(trimmed) catch {
+                    std.json.Bad { .. } => return .Err("param '${param.name}' expected valid JSON array, got '${raw}'"),
+                }
+                if !parsed.is_array() {
+                    return .Err("param '${param.name}' expected list, got '${raw}'")
+                }
+                let n = parsed.len()
+                for i in 0..n {
+                    if parsed.at_view(i) is .Some(elem) {
+                        let item_str = json_scalar_to_str(elem, param.name)?
+                        items.push(move item_str)
+                    }
+                }
+            } else {
+                for p in trimmed.split(",") {
+                    let c = p.trim()
+                    if !c.is_empty() {
+                        items.push(move c)
+                    }
+                }
+            }
+        }
+        if !param.allowed_values.is_empty() {
+            for item in items {
+                if !is_allowed(item, item, param.allowed_values) {
+                    return .Err("param '${param.name}' element '${item}' not in allowed_values")
+                }
+            }
+        }
+        return .Ok(std.json.encode(items))
+    } else {
+        return .Err("param '${param.name}' has unsupported type '${param.param_type}'")
+    }
+
+    if !is_allowed(raw, coerced, param.allowed_values) {
+        return .Err("param '${param.name}' value '${raw}' not in allowed_values")
+    }
+    .Ok(coerced)
+}
+
+pub fn validate_and_coerce_inputs(
+    schema: Vec<InputParam>,
+    raw_inputs: std.SecureMap<str, str>,
+) -> Result<std.SecureMap<str, str>, str> needs { std.sys.Random } {
+    let known = std.SecureMap.new<str, bool>() catch {
+        std.sys.IoError { .. } => return .Err("failed to initialize SecureMap RNG"),
+    }
+    let out = std.SecureMap.new<str, str>() catch {
+        std.sys.IoError { .. } => return .Err("failed to initialize SecureMap RNG"),
+    }
+
+    for p in schema {
+        known.insert(p.name.clone(), true)
+    }
+
+    // Unknown-key rejection
+    let raw_keys = raw_inputs.keys()
+    for k in raw_keys {
+        if !known.contains(k) {
+            return .Err("unknown input key '${k}'")
+        }
+    }
+
+    for p in schema {
+        if raw_inputs.get_view_str(p.name) is .Some(v) {
+            let v_owned = v.to_owned()
+            let coerced = coerce_one(v_owned, p)?
+            out.insert(p.name.clone(), move coerced)
+        } else if !p.default_val.is_empty() {
+            let coerced = coerce_one(p.default_val, p)?
+            out.insert(p.name.clone(), move coerced)
+        } else if p.required {
+            return .Err("missing required input '${p.name}'")
+        }
+    }
+
+    .Ok(out)
+}

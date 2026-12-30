@@ -1,0 +1,456 @@
+namespace smartscripts_runtime
+
+@derive(Eq, Show)
+pub struct StepReceipt {
+    pub id: str,
+    pub kind: str,
+    pub ok: bool,
+    pub exit_code: i64,
+    pub output: str,
+    pub bound_argv: Vec<str>,
+    pub error: str,
+}
+
+pub struct ExecutionReceipt {
+    pub schema_version: str,
+    pub ok: bool,
+    pub backend: str,
+    pub workflow_id: str,
+    pub dry_run: bool,
+    pub error: str,
+    pub error_code: str,
+    pub execution_order: Vec<str>,
+    pub coerced_inputs: std.SecureMap<str, str>,
+    pub steps: Vec<StepReceipt>,
+    pub elapsed_us: u64,
+    pub native_elapsed_ms: f64,
+}
+
+priv fn json_value_to_str(v: std.json.Value) -> str {
+    if v.as_str_view() is .Some(sv) {
+        return sv.to_owned()
+    }
+    if v.as_bool() is .Some(b) {
+        return if b { "true" } else { "false" }
+    }
+    if v.as_i64() is .Some(n) {
+        return "${n}"
+    }
+    if v.as_u64() is .Some(u) {
+        return "${u}"
+    }
+    if v.as_f64() is .Some(f) {
+        return "${f}"
+    }
+    v.encode()
+}
+
+priv fn encode_str_vec(xs: Vec<str>) -> str {
+    let out = "["
+    let n = xs.len()
+    for i in 0..n {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(std.json.encode(xs[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn encode_secure_map(m: std.SecureMap<str, str>) -> str {
+    let out = "{"
+    let keys = m.keys()
+    let first = true
+    for k in keys {
+        if m.get_view_str(k) is .Some(v) {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(std.json.encode(k))
+            out.push(":")
+            out.push(std.json.encode(v))
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn encode_step_receipt(sr: StepReceipt) -> str {
+    let id_j = std.json.encode(sr.id)
+    let kind_j = std.json.encode(sr.kind)
+    let ok_j = if sr.ok { "true" } else { "false" }
+    let out_j = std.json.encode(sr.output)
+    let argv_j = encode_str_vec(sr.bound_argv)
+    let err_j = std.json.encode(sr.error)
+    "{\"id\":${id_j},\"kind\":${kind_j},\"ok\":${ok_j},\"exit_code\":${sr.exit_code},\"output\":${out_j},\"bound_argv\":${argv_j},\"error\":${err_j}}"
+}
+
+pub fn encode_receipt_json(r: ExecutionReceipt) -> str {
+    let sv_j = std.json.encode(r.schema_version)
+    let ok_j = if r.ok { "true" } else { "false" }
+    let backend_j = std.json.encode(r.backend)
+    let wf_j = std.json.encode(r.workflow_id)
+    let dry_j = if r.dry_run { "true" } else { "false" }
+    let err_j = std.json.encode(r.error)
+    let code_j = std.json.encode(r.error_code)
+    let order_j = encode_str_vec(r.execution_order)
+    let inputs_j = encode_secure_map(r.coerced_inputs)
+    let steps_j = "["
+    for i in 0..r.steps.len() {
+        if i > 0u64 {
+            steps_j.push(",")
+        }
+        steps_j.push(encode_step_receipt(r.steps[i]))
+    }
+    steps_j.push("]")
+    "{\"schema_version\":${sv_j},\"ok\":${ok_j},\"backend\":${backend_j},\"workflow_id\":${wf_j},\"dry_run\":${dry_j},\"error\":${err_j},\"error_code\":${code_j},\"execution_order\":${order_j},\"coerced_inputs\":${inputs_j},\"steps\":${steps_j},\"elapsed_us\":${r.elapsed_us},\"native_elapsed_ms\":${r.native_elapsed_ms}}"
+}
+
+priv fn make_error_receipt(
+    workflow_id: str,
+    dry_run: bool,
+    error_code: str,
+    error_msg: str,
+    elapsed_us: u64,
+    move empty_map: std.SecureMap<str, str>,
+) -> ExecutionReceipt {
+    let ms = elapsed_us.to_f64() / 1000.0
+    ExecutionReceipt {
+        schema_version: "smartscript.v2",
+        ok: false,
+        backend: "native_blood_s0",
+        workflow_id: workflow_id.clone(),
+        dry_run: dry_run,
+        error: error_msg.clone(),
+        error_code: error_code.clone(),
+        execution_order: [],
+        coerced_inputs: empty_map,
+        steps: [],
+        elapsed_us: elapsed_us,
+        native_elapsed_ms: ms,
+    }
+}
+
+priv fn field_str(obj: std.json.Value, key: str, default_val: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str_view() is .Some(sv) {
+            return sv.to_owned()
+        }
+    }
+    default_val.clone()
+}
+
+priv fn field_bool(obj: std.json.Value, key: str, default_val: bool) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    default_val
+}
+
+priv fn field_str_vec(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj.get_view(key) is .Some(arr) {
+        if arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(elem) {
+                    out.push(json_value_to_str(elem))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn elapsed_since_us(t0_ns: u64, t1_ns: u64) -> u64 {
+    let diff = if t1_ns >= t0_ns { t1_ns - t0_ns } else { 0u64 }
+    diff / 1000u64
+}
+
+pub fn execute_request_json(raw_json: str) -> Result<ExecutionReceipt, str> needs { std.sys.Random } {
+    let t0 = std.perf.now_ns()
+    let empty_inputs = std.SecureMap.new<str, str>() catch {
+        std.sys.IoError { .. } => return .Err("failed to initialize SecureMap RNG"),
+    }
+
+    let doc = std.json.Value.parse(raw_json) catch {
+        std.json.Bad { .. } => {
+            let t1 = std.perf.now_ns()
+            return .Ok(make_error_receipt("", true, "INVALID_JSON", "failed to parse request JSON", elapsed_since_us(t0, t1), empty_inputs))
+        },
+    }
+
+    if !doc.is_object() {
+        let t1 = std.perf.now_ns()
+        return .Ok(make_error_receipt("", true, "INVALID_JSON", "request root must be a JSON object", elapsed_since_us(t0, t1), empty_inputs))
+    }
+
+    let workflow_id = field_str(doc, "workflow_id", "")
+    let dry_run = field_bool(doc, "dry_run", true)
+
+    // Parse input_schema
+    let schema: Vec<InputParam> = []
+    if doc.get_view("input_schema") is .Some(schema_arr) {
+        if schema_arr.is_array() {
+            for i in 0..schema_arr.len() {
+                if schema_arr.at_view(i) is .Some(p_obj) {
+                    let pname = field_str(p_obj, "name", "")
+                    let ptype = field_str(p_obj, "param_type", "str")
+                    let req = field_bool(p_obj, "required", false)
+                    let def_v = if p_obj.get_view("default") is .Some(dv) {
+                        if dv.is_null() { "" } else { json_value_to_str(dv) }
+                    } else {
+                        ""
+                    }
+                    let allowed = field_str_vec(p_obj, "allowed_values")
+                    schema.push(InputParam {
+                        name: pname,
+                        param_type: ptype,
+                        required: req,
+                        default_val: def_v,
+                        allowed_values: allowed,
+                    })
+                }
+            }
+        }
+    }
+
+    // Parse raw inputs into SecureMap
+    let raw_inputs = std.SecureMap.new<str, str>() catch {
+        std.sys.IoError { .. } => {
+            let t1 = std.perf.now_ns()
+            return .Ok(make_error_receipt(workflow_id, dry_run, "INTERNAL_ERROR", "failed to initialize SecureMap RNG", elapsed_since_us(t0, t1), empty_inputs))
+        },
+    }
+    if doc.get_view("inputs") is .Some(in_obj) {
+        if in_obj.is_object() {
+            if in_obj is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    raw_inputs.insert(keys[i].clone(), json_value_to_str(values[i]))
+                }
+            }
+        }
+    }
+
+    let coerced_inputs = match validate_and_coerce_inputs(schema, raw_inputs) {
+        .Ok(m) => m,
+        .Err(msg) => {
+            let t1 = std.perf.now_ns()
+            return .Ok(make_error_receipt(workflow_id, dry_run, "INVALID_INPUT", msg, elapsed_since_us(t0, t1), empty_inputs))
+        },
+    }
+
+    // Parse steps
+    let steps: Vec<StepSpec> = []
+    if doc.get_view("steps") is .Some(steps_arr) {
+        if steps_arr.is_array() {
+            for i in 0..steps_arr.len() {
+                if steps_arr.at_view(i) is .Some(s_obj) {
+                    let sid = field_str(s_obj, "id", "")
+                    let kind = field_str(s_obj, "kind", "pure_transform")
+                    let deps = field_str_vec(s_obj, "depends_on")
+                    let tmpl = field_str(s_obj, "template", "")
+                    let argv = field_str_vec(s_obj, "argv")
+                    let path = field_str(s_obj, "path", "")
+                    steps.push(StepSpec {
+                        id: sid,
+                        kind: kind,
+                        depends_on: deps,
+                        template: tmpl,
+                        argv: argv,
+                        path: path,
+                    })
+                }
+            }
+        }
+    }
+
+    let order_indices = match topo_sort_steps(steps) {
+        .Ok(o) => o,
+        .Err(de) => {
+            let t1 = std.perf.now_ns()
+            return .Ok(make_error_receipt(workflow_id, dry_run, de.code, de.message, elapsed_since_us(t0, t1), coerced_inputs))
+        },
+    }
+
+    let step_outputs = std.SecureMap.new<str, str>() catch {
+        std.sys.IoError { .. } => {
+            let t1 = std.perf.now_ns()
+            return .Ok(make_error_receipt(workflow_id, dry_run, "INTERNAL_ERROR", "failed to initialize SecureMap RNG", elapsed_since_us(t0, t1), coerced_inputs))
+        },
+    }
+
+    let exec_order: Vec<str> = []
+    let receipts: Vec<StepReceipt> = []
+
+    for idx in order_indices {
+        let step = steps[idx]
+        exec_order.push(step.id.clone())
+
+        let bound_tmpl = bind_template(step.template, coerced_inputs, step_outputs)
+        let bound_path = bind_template(step.path, coerced_inputs, step_outputs)
+        let bound_argv: Vec<str> = []
+        for a in step.argv {
+            bound_argv.push(bind_template(a, coerced_inputs, step_outputs))
+        }
+
+        // Fail-closed Bucket-A safety checks on bound values
+        if !bound_tmpl.is_empty() {
+            if check_bucket_a_safe(bound_tmpl) is .Err(msg) {
+                let t1 = std.perf.now_ns()
+                let ms = elapsed_since_us(t0, t1).to_f64() / 1000.0
+                receipts.push(StepReceipt {
+                    id: step.id.clone(),
+                    kind: step.kind.clone(),
+                    ok: false,
+                    exit_code: 1,
+                    output: "",
+                    bound_argv: bound_argv,
+                    error: msg.clone(),
+                })
+                return .Ok(ExecutionReceipt {
+                    schema_version: "smartscript.v2",
+                    ok: false,
+                    backend: "native_blood_s0",
+                    workflow_id: workflow_id,
+                    dry_run: dry_run,
+                    error: msg,
+                    error_code: "BUCKET_A_BLOCKED",
+                    execution_order: exec_order,
+                    coerced_inputs: coerced_inputs,
+                    steps: receipts,
+                    elapsed_us: elapsed_since_us(t0, t1),
+                    native_elapsed_ms: ms,
+                })
+            }
+        }
+        if !bound_path.is_empty() {
+            if check_bucket_a_path(bound_path) is .Err(msg) {
+                let t1 = std.perf.now_ns()
+                let ms = elapsed_since_us(t0, t1).to_f64() / 1000.0
+                receipts.push(StepReceipt {
+                    id: step.id.clone(),
+                    kind: step.kind.clone(),
+                    ok: false,
+                    exit_code: 1,
+                    output: "",
+                    bound_argv: bound_argv,
+                    error: msg.clone(),
+                })
+                return .Ok(ExecutionReceipt {
+                    schema_version: "smartscript.v2",
+                    ok: false,
+                    backend: "native_blood_s0",
+                    workflow_id: workflow_id,
+                    dry_run: dry_run,
+                    error: msg,
+                    error_code: "BUCKET_A_BLOCKED",
+                    execution_order: exec_order,
+                    coerced_inputs: coerced_inputs,
+                    steps: receipts,
+                    elapsed_us: elapsed_since_us(t0, t1),
+                    native_elapsed_ms: ms,
+                })
+            }
+        }
+        if !bound_argv.is_empty() {
+            if check_bucket_a_argv(bound_argv) is .Err(msg) {
+                let t1 = std.perf.now_ns()
+                let ms = elapsed_since_us(t0, t1).to_f64() / 1000.0
+                receipts.push(StepReceipt {
+                    id: step.id.clone(),
+                    kind: step.kind.clone(),
+                    ok: false,
+                    exit_code: 1,
+                    output: "",
+                    bound_argv: bound_argv,
+                    error: msg.clone(),
+                })
+                return .Ok(ExecutionReceipt {
+                    schema_version: "smartscript.v2",
+                    ok: false,
+                    backend: "native_blood_s0",
+                    workflow_id: workflow_id,
+                    dry_run: dry_run,
+                    error: msg,
+                    error_code: "BUCKET_A_BLOCKED",
+                    execution_order: exec_order,
+                    coerced_inputs: coerced_inputs,
+                    steps: receipts,
+                    elapsed_us: elapsed_since_us(t0, t1),
+                    native_elapsed_ms: ms,
+                })
+            }
+        }
+
+        let output_str = bound_tmpl.clone()
+        step_outputs.insert(step.id.clone(), output_str.clone())
+        receipts.push(StepReceipt {
+            id: step.id.clone(),
+            kind: step.kind.clone(),
+            ok: true,
+            exit_code: 0,
+            output: output_str,
+            bound_argv: bound_argv,
+            error: "",
+        })
+    }
+
+    let t1 = std.perf.now_ns()
+    let us = elapsed_since_us(t0, t1)
+    let ms = us.to_f64() / 1000.0
+
+    .Ok(ExecutionReceipt {
+        schema_version: "smartscript.v2",
+        ok: true,
+        backend: "native_blood_s0",
+        workflow_id: workflow_id,
+        dry_run: dry_run,
+        error: "",
+        error_code: "",
+        execution_order: exec_order,
+        coerced_inputs: coerced_inputs,
+        steps: receipts,
+        elapsed_us: us,
+        native_elapsed_ms: ms,
+    })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_bytes = try {
+            std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error_code\":\"IO_ERROR\",\"error\":\"failed to read stdin\"}")
+                return 1
+            },
+        }
+        let raw_str = try {
+            raw_bytes.to_str()?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error_code\":\"INVALID_UTF8\",\"error\":\"stdin is not valid utf-8\"}")
+                return 1
+            },
+        }
+        let receipt = match execute_request_json(raw_str) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("{\"ok\":false,\"error_code\":\"INTERNAL_ERROR\",\"error\":${std.json.encode(msg)}}")
+                return 1
+            },
+        }
+        let line = encode_receipt_json(receipt)
+        let out = "${line}\n"
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        if receipt.ok { 0 } else { 1 }
+    }
+}

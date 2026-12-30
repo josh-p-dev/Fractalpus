@@ -1,19 +1,27 @@
-"""Fractalpus autonomous self-repair engine (``fractalpus doctor --fix``)."""
+"""Crash-safe transactional storage and NUL-byte corruption repair utilities."""
 
-from __future__ import annotations
-
-from fractalpus.doctor_repair.engine import run_self_repair
-from fractalpus.doctor_repair.models import (
-    FaultFinding,
-    RepairAction,
-    RepairReceipt,
-    SafetySkip,
+from fractalpus.doctor_repair.atomic_durability import (
+    SHADOW_SUFFIX,
+    atomic_write_durable,
+    checkpoint_sqlite_wal,
+    configure_sqlite_durable,
+    flush_dir_durable,
+    flush_file_durable,
+    get_shadow_path,
+    is_nul_corrupted,
+    repair_nul_corruptions,
+    scan_nul_corruptions,
 )
 
 __all__ = [
-    "FaultFinding",
-    "RepairAction",
-    "RepairReceipt",
-    "SafetySkip",
-    "run_self_repair",
+    "SHADOW_SUFFIX",
+    "atomic_write_durable",
+    "checkpoint_sqlite_wal",
+    "configure_sqlite_durable",
+    "flush_dir_durable",
+    "flush_file_durable",
+    "get_shadow_path",
+    "is_nul_corrupted",
+    "repair_nul_corruptions",
+    "scan_nul_corruptions",
 ]

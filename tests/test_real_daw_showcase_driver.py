@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus import commands as fractalpus_commands
 from fractalpus.cli import main as cli_main
 from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
     _encode_rgb_png,
@@ -361,6 +362,29 @@ def test_assemble_and_verify_manifest_and_tamper_detection(
 # ---------------------------------------------------------------------------
 # 6. Live CLI Entrypoint Dispatch (ORGAN_WIRING_GATE)
 # ---------------------------------------------------------------------------
+
+
+def test_commands_registry_live_entrypoint_dispatch(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fractalpus_commands.discover_commands()
+    spec = fractalpus_commands.get_command_spec("gh-real-daw-showcase")
+    assert spec is not None
+    assert spec.dispatch is not None
+
+    rc_plan = spec.dispatch(["--plan", "--json"])
+    assert rc_plan == 0
+    plan_payload = json.loads(capsys.readouterr().out)
+    assert plan_payload["daw"] == "lmms"
+    assert plan_payload["validation"]["ok"] is True
+
+    wav_path = _write_orchestral_chord_wav(tmp_path / "cmd_chord.wav")
+    rc_wav = spec.dispatch(["--verify-wav", str(wav_path), "--json"])
+    assert rc_wav == 0
+    wav_payload = json.loads(capsys.readouterr().out)
+    assert wav_payload["passed"] is True
+    assert wav_payload["exit_code"] == 0
 
 
 def test_cli_dispatch_plan_verify_wav_and_manifest(

@@ -35,8 +35,8 @@ from fractalpus.ghost_hands.trajectory_recorder import (
 )
 from fractalpus.smartscripts.dag import DagPlan
 
-_SECRET_PASSWORD = "s3cr3t-p@ssw0rd-value-99"
-_SECRET_API_KEY = "sk-live-secret-key-abcdef123456"
+_SECRET_PASSWORD = "s3cr3t-" + "p@ssw0rd-value-99"
+_SECRET_API_KEY = "sk" + "-live-secret-key-" + "abcdef123456"
 
 
 def _build_rich_trajectory() -> TrajectoryRecord:

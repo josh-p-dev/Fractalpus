@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus import commands as fractalpus_commands
 from fractalpus.commands.gh_purity_audit_cmd import (
     COMMAND_SPEC,
     cmd_gh_purity_audit,
@@ -285,3 +286,40 @@ def test_cli_register_parser_and_cmd_exit_codes(
     assert data["ok"] is False
     assert data["exit_code"] == 3
     assert "INVALID_HARDWARE_BACKEND" in data["violations"]
+
+
+def test_live_commands_discovery_and_dispatch_gh_purity_audit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    discovered = fractalpus_commands.discover_commands()
+    assert "gh-purity-audit" in discovered
+    assert discovered["gh-purity-audit"].name == "gh-purity-audit"
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    registered = fractalpus_commands.register_all_commands(subparsers)
+    assert "gh-purity-audit" in registered
+
+    # Pure bundle via live command registry -> exit 0
+    pure_dir = tmp_path / "live_pure"
+    _write_json_bundle(pure_dir, [_make_pure_entry(pure_dir)])
+    args_ok = parser.parse_args(["gh-purity-audit", "--path", str(pure_dir), "--json"])
+    rc_ok = args_ok.func(args_ok)
+    out_ok = capsys.readouterr()
+    assert rc_ok == 0
+    data_ok = json.loads(out_ok.out)
+    assert data_ok["ok"] is True
+    assert data_ok["exit_code"] == 0
+    assert data_ok["entries_audited"] == 1
+
+    # Impure bundle via live command registry -> exit 3
+    bad_dir = tmp_path / "live_bad"
+    _write_json_bundle(bad_dir, [_make_pure_entry(bad_dir, backend="mock")])
+    args_bad = parser.parse_args(["gh-purity-audit", "--path", str(bad_dir), "--json"])
+    rc_bad = args_bad.func(args_bad)
+    out_bad = capsys.readouterr()
+    assert rc_bad == INPUT_PURITY_EXIT_CODE == 3
+    data_bad = json.loads(out_bad.out)
+    assert data_bad["ok"] is False
+    assert data_bad["exit_code"] == 3
+    assert "INVALID_HARDWARE_BACKEND" in data_bad["violations"]

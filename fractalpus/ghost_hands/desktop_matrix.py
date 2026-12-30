@@ -806,23 +806,113 @@ class DesktopActionReceipt:
         )
 
 
+_CLI_CANDIDATE_FILENAMES: tuple[str, ...] = (
+    "ghost-hands-cli.exe",
+    "ghost-hands-cli",
+    "cul_cli.exe",
+    "cul_cli",
+)
+_DAEMON_CANDIDATE_FILENAMES: tuple[str, ...] = (
+    "ghost-handsd.exe",
+    "ghost-handsd",
+    "culd.exe",
+    "culd",
+)
+_BINARY_WINDOWS_LIVE_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def clear_binary_probe_cache() -> None:
+    """Clear the cached ``windows_live`` binary capability probe results."""
+    _BINARY_WINDOWS_LIVE_CACHE.clear()
+
+
 def _binary_env_var_names(name: str) -> tuple[str, ...]:
-    if name in {"ghost-hands-cli", "cul_cli"}:
+    base = name[:-4] if name.lower().endswith(".exe") else name
+    if base in {"ghost-hands-cli", "cul_cli"}:
         return (
             "FRACTALPUS_GHOST_HANDS_CLI_PATH",
             "FRACTALPUS_GHOST_HANDS_BIN",
             "FRACTALPUS_CUL_CLI_PATH",
             "FRACTALPUS_CUL_BIN",
         )
-    if name in {"ghost-handsd", "culd"}:
+    if base in {"ghost-handsd", "culd"}:
         return ("FRACTALPUS_GHOST_HANDSD_PATH", "FRACTALPUS_CULD_PATH")
-    return (f"FRACTALPUS_{name.upper()}_PATH",)
+    return (f"FRACTALPUS_{base.upper()}_PATH",)
 
 
 def _candidate_filenames(name: str) -> tuple[str, ...]:
+    base = name[:-4] if name.lower().endswith(".exe") else name
+    if base in {"cul_cli", "ghost-hands-cli"}:
+        return _CLI_CANDIDATE_FILENAMES
+    if base in {"culd", "ghost-handsd"}:
+        return _DAEMON_CANDIDATE_FILENAMES
     if name.lower().endswith(".exe"):
         return (name,)
     return (name, f"{name}.exe")
+
+
+def _probe_binary_windows_live(path: Path, *, timeout: float = 5.0) -> bool:
+    """Probe whether a CUL CLI or daemon binary reports ``windows_live == True``."""
+    target = Path(path)
+    if not target.is_file():
+        return False
+
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+
+    try:
+        stat_result = target.stat()
+    except OSError:
+        return False
+
+    cache_key = (str(resolved), stat_result.st_mtime_ns, stat_result.st_size)
+    cached = _BINARY_WINDOWS_LIVE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    stem_lower = target.stem.lower()
+    if stem_lower in {"ghost-handsd", "culd"}:
+        result = False
+        for sibling_name in _CLI_CANDIDATE_FILENAMES:
+            sibling = target.parent / sibling_name
+            if sibling.is_file():
+                result = _probe_binary_windows_live(sibling, timeout=timeout)
+                break
+        _BINARY_WINDOWS_LIVE_CACHE[cache_key] = result
+        return result
+
+    result = False
+    try:
+        proc = subprocess.run(
+            [str(target), "desktop-matrix", "capabilities", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **_subprocess_creation_kwargs(),
+        )
+        if proc.returncode == 0:
+            data = json.loads(proc.stdout)
+            result = isinstance(data, Mapping) and (data.get("windows_live") is True)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError, TypeError):
+        result = False
+
+    _BINARY_WINDOWS_LIVE_CACHE[cache_key] = result
+    return result
+
+
+def _cargo_target_roots(root: Path) -> list[Path]:
+    target_roots: list[Path] = []
+    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target_dir:
+        target_roots.append(Path(cargo_target_dir))
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        target_roots.append(Path(local_app_data) / "fractalpus-cargo-target")
+    target_roots.append(root / "crates" / "fractalpus-cul" / "target")
+    return target_roots
 
 
 def _select_cargo_candidate(
@@ -832,14 +922,7 @@ def _select_cargo_candidate(
     *,
     prefer_freshest: bool,
 ) -> Path | None:
-    target_roots: list[Path] = []
-    cargo_target_dir = os.environ.get("CARGO_TARGET_DIR")
-    if cargo_target_dir:
-        target_roots.append(Path(cargo_target_dir))
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        target_roots.append(Path(local_app_data) / "fractalpus-cargo-target")
-    target_roots.append(root / "crates" / "fractalpus-cul" / "target")
+    target_roots = _cargo_target_roots(root)
 
     seen: set[Path] = set()
     existing: list[tuple[int, int, Path]] = []
@@ -876,8 +959,9 @@ def find_cul_binary(
     name: str = "cul_cli",
     *,
     explicit_path: str | Path | None = None,
-    repo_root: Path | None = None,
+    repo_root: str | Path | None = None,
     prefer_freshest: bool = True,
+    prefer_windows_live: bool = True,
 ) -> Path | None:
     """Locate a compiled ``cul_cli`` or ``culd`` binary across standard paths."""
     _require_non_empty_str(name, "name")
@@ -889,37 +973,109 @@ def find_cul_binary(
         if candidate.is_file():
             return candidate
 
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    filenames = _candidate_filenames(name)
+    target_roots = _cargo_target_roots(root)
+    local_app_data = os.environ.get("LOCALAPPDATA")
+
+    seen: set[Path] = set()
+    candidates: list[tuple[int, int, int, Path]] = []
+    order = 0
+
+    def _add_candidate(candidate: Path, priority: int) -> None:
+        nonlocal order
+        if not candidate.is_file():
+            return
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        try:
+            mtime_ns = candidate.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        candidates.append((priority, mtime_ns, order, candidate))
+        order += 1
+
+    # Priority 0: explicit environment variable overrides
     for env_var in _binary_env_var_names(name):
         env_val = os.environ.get(env_var)
         if env_val:
-            env_candidate = Path(env_val)
-            if env_candidate.is_file():
-                return env_candidate
+            _add_candidate(Path(env_val), 0)
 
-    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
-    filenames = _candidate_filenames(name)
-    for profile in ("release", "debug"):
-        selected = _select_cargo_candidate(
-            profile,
-            filenames,
-            root,
-            prefer_freshest=prefer_freshest,
-        )
-        if selected is not None:
-            return selected
+    # Priority 1: cargo release targets and %LOCALAPPDATA%\fractalpus\bin
+    for target_root in target_roots:
+        profile_dir = target_root / "release"
+        for filename in filenames:
+            _add_candidate(profile_dir / filename, 1)
 
-    local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
-        exe_name = name if name.lower().endswith(".exe") else f"{name}.exe"
-        install_candidate = Path(local_app_data) / "fractalpus" / "bin" / exe_name
-        if install_candidate.is_file():
-            return install_candidate
+        install_dir = Path(local_app_data) / "fractalpus" / "bin"
+        for filename in filenames:
+            _add_candidate(install_dir / filename, 1)
 
+    # Priority 2: cargo debug targets
+    for target_root in target_roots:
+        profile_dir = target_root / "debug"
+        for filename in filenames:
+            _add_candidate(profile_dir / filename, 2)
+
+    # Priority 3: PATH lookup
     for filename in filenames:
         found = shutil.which(filename)
         if found:
-            return Path(found)
-    return None
+            _add_candidate(Path(found), 3)
+
+    if not candidates:
+        return None
+
+    probe_live = sys.platform == "win32" and prefer_windows_live
+    scored: list[tuple[int, int, int, int, Path]] = []
+    for priority, mtime_ns, cand_order, candidate in candidates:
+        is_live = _probe_binary_windows_live(candidate) if probe_live else False
+        live_rank = 0 if is_live else 1
+        freshness_rank = -mtime_ns if (prefer_freshest and priority in {1, 2}) else 0
+        scored.append((live_rank, priority, freshness_rank, cand_order, candidate))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return scored[0][4]
+
+
+def discover_cul_cli(
+    *,
+    explicit_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    prefer_freshest: bool = True,
+    prefer_windows_live: bool = True,
+) -> Path | None:
+    """Discover the best available ``ghost-hands-cli`` / ``cul_cli`` binary."""
+    return find_cul_binary(
+        "cul_cli",
+        explicit_path=explicit_path,
+        repo_root=repo_root,
+        prefer_freshest=prefer_freshest,
+        prefer_windows_live=prefer_windows_live,
+    )
+
+
+def discover_culd(
+    *,
+    explicit_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    prefer_freshest: bool = True,
+    prefer_windows_live: bool = True,
+) -> Path | None:
+    """Discover the best available ``ghost-handsd`` / ``culd`` daemon binary."""
+    return find_cul_binary(
+        "culd",
+        explicit_path=explicit_path,
+        repo_root=repo_root,
+        prefer_freshest=prefer_freshest,
+        prefer_windows_live=prefer_windows_live,
+    )
 
 
 def compute_binary_sha256(path: str | Path) -> str:
@@ -2461,7 +2617,10 @@ __all__ = [
     "BinaryVerificationReceipt",
     "compute_binary_sha256",
     "verify_cul_binary",
+    "clear_binary_probe_cache",
     "find_cul_binary",
+    "discover_cul_cli",
+    "discover_culd",
     "detect_desktop_capabilities",
     "DesktopMatrix",
 ]

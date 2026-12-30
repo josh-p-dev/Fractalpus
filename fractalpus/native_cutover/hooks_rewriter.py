@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
 import sys
 import tempfile
 from typing import Any, Mapping
@@ -45,7 +46,9 @@ _PYTHON_FALLBACK_MARKERS_LOWER: frozenset[str] = frozenset(
     name.lower() for name in _PYTHON_FALLBACK_MARKERS
 )
 
-_OWNED_NATIVE_BASENAMES: frozenset[str] = frozenset({"fractalpus-hooks", "fractalpus-native"})
+_OWNED_NATIVE_BASENAMES: frozenset[str] = frozenset(
+    {"fractalpus-hooks", "fractalpus-native", "fractalpus-nativew"}
+)
 _NON_BINARY_SUFFIXES: tuple[str, ...] = (".json", ".txt", ".md", ".sha256", ".sig")
 _OWNED_SHIM_SCRIPT_RE = re.compile(r"(?:^|[/\\])native_hook_shim\.py$", re.IGNORECASE)
 _CMD_TOKEN_RE = re.compile(r'"([^"]*)"|\'([^\']*)\'|(\S+)')
@@ -197,9 +200,14 @@ def _quote_if_whitespace(token: str) -> str:
 
 def _is_unified_native_exe_name(token: str) -> bool:
     name = _path_basename_lower(token)
-    if name in ("fractalpus-native", "fractalpus-native.exe"):
+    if name in (
+        "fractalpus-native",
+        "fractalpus-native.exe",
+        "fractalpus-nativew",
+        "fractalpus-nativew.exe",
+    ):
         return True
-    if name.startswith("fractalpus-native-"):
+    if name.startswith(("fractalpus-native-", "fractalpus-nativew-")):
         if name.endswith(_NON_BINARY_SUFFIXES):
             return False
         if "manifest" in name or "sha256sums" in name:
@@ -219,10 +227,79 @@ def _is_legacy_hooks_exe_name(token: str) -> bool:
     return False
 
 
-def format_native_hook_command(native_hooks_exe: Path | str, subcommand: str) -> str:
+def resolve_windowless_hook_exe(
+    exe: Path | str,
+    *,
+    platform: str | None = None,
+) -> str:
+    """Resolve a hook executable to its windowless Windows sibling when present.
+
+    On POSIX (``(platform or sys.platform) != "win32"``), returns ``str(exe)``
+    unchanged. On Windows, prefers ``fractalpus-nativew.exe`` over
+    ``fractalpus-native(.exe)`` and ``pythonw.exe`` over ``python(.exe)`` /
+    ``python3(.exe)`` only when the windowless sibling exists on disk (or on
+    ``PATH`` for bare names).
+    """
+    raw = str(exe)
+    eff_platform = platform if platform is not None else sys.platform
+    if eff_platform != "win32":
+        return raw
+
+    try:
+        from fractalpus import subprocess_utils  # type: ignore[attr-defined]
+
+        resolver = getattr(subprocess_utils, "resolve_windowless_executable", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(raw, platform=eff_platform)
+            except TypeError:
+                resolved = resolver(raw)
+            if isinstance(resolved, (str, Path)) and str(resolved):
+                return str(resolved)
+    except ImportError:
+        pass
+
+    base = _path_basename_lower(raw)
+    has_dir = ("/" in raw) or ("\\" in raw)
+
+    if base in ("fractalpus-native", "fractalpus-native.exe"):
+        if has_dir:
+            sibling = Path(raw).with_name("fractalpus-nativew.exe")
+            if sibling.is_file():
+                return str(sibling)
+        else:
+            found = shutil.which("fractalpus-nativew")
+            if found:
+                return str(found)
+        return raw
+
+    if base in ("python.exe", "python3.exe", "python", "python3"):
+        if has_dir:
+            sibling = Path(raw).with_name("pythonw.exe")
+            if sibling.is_file():
+                return str(sibling)
+        else:
+            found = shutil.which("pythonw")
+            if found:
+                return str(found)
+        return raw
+
+    return raw
+
+
+def format_native_hook_command(
+    native_hooks_exe: Path | str,
+    subcommand: str,
+    *,
+    prefer_windowless: bool = True,
+    platform: str | None = None,
+) -> str:
     """Format a direct native hook executable command string."""
     raw_exe = str(native_hooks_exe) if isinstance(native_hooks_exe, Path) else native_hooks_exe
     exe = _validate_shell_safe(raw_exe, label="native_hooks_exe")
+    if prefer_windowless:
+        resolved = resolve_windowless_hook_exe(exe, platform=platform)
+        exe = _validate_shell_safe(resolved, label="native_hooks_exe")
     cmd = _validate_subcommand(subcommand)
     if _is_unified_native_exe_name(exe):
         return f"{_quote_if_whitespace(exe)} hooks {cmd}"
@@ -324,7 +401,12 @@ def _is_absolute_any_platform(path_str: str) -> bool:
     )
 
 
-def resolve_absolute_python_exe(python_exe: str | None = None) -> str:
+def resolve_absolute_python_exe(
+    python_exe: str | None = None,
+    *,
+    prefer_windowless: bool = False,
+    platform: str | None = None,
+) -> str:
     """Resolve ``python_exe`` (or ``sys.executable``) to a shell-safe absolute path."""
     if python_exe is None or not str(python_exe).strip():
         raw = str(sys.executable)
@@ -335,6 +417,9 @@ def resolve_absolute_python_exe(python_exe: str | None = None) -> str:
     candidate = _validate_shell_safe(raw, label="python_exe")
     if not _is_absolute_any_platform(candidate):
         candidate = _validate_shell_safe(os.path.abspath(candidate), label="python_exe")
+    if prefer_windowless:
+        resolved = resolve_windowless_hook_exe(candidate, platform=platform)
+        candidate = _validate_shell_safe(resolved, label="python_exe")
     return candidate
 
 

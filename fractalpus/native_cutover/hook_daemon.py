@@ -52,6 +52,7 @@ VALID_EXEC_MODES: tuple[str, ...] = (
     "native_subprocess",
 )
 NATIVE_BINARY_CANDIDATES: tuple[str, ...] = (
+    "fractalpus-nativew.exe",
     "fractalpus-native.exe",
     "fractalpus-native",
     "fractalpus-hooks.exe",
@@ -69,9 +70,53 @@ _HEADER_STRUCT = struct.Struct("!I")
 
 _WIN_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 _WIN_DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) if os.name == "nt" else 0
+_WIN_CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010) if os.name == "nt" else 0
 _WIN_CREATE_NEW_PROCESS_GROUP = (
     getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200) if os.name == "nt" else 0
 )
+
+
+def _silent_subprocess_kwargs(creationflags: int = 0) -> dict[str, Any]:
+    """Return subprocess kwargs that suppress console windows on Windows."""
+    try:
+        from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+        return windows_silent_subprocess_kwargs(creationflags)
+    except ImportError:
+        pass
+    if os.name == "nt":
+        flags = (
+            int(creationflags) & ~(_WIN_DETACHED_PROCESS | _WIN_CREATE_NEW_CONSOLE)
+        ) | _WIN_CREATE_NO_WINDOW
+        kwargs: dict[str, Any] = {"creationflags": flags}
+        if hasattr(subprocess, "STARTUPINFO"):
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+            si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+            kwargs["startupinfo"] = si
+        return kwargs
+    return {"creationflags": int(creationflags)} if creationflags else {}
+
+
+def _resolve_daemon_python_exe(python_exe: str | None = None) -> str:
+    """Resolve a windowless Python executable for the background hook daemon."""
+    target = str(python_exe) if python_exe else sys.executable
+    try:
+        from fractalpus import subprocess_utils
+    except ImportError:
+        subprocess_utils = None
+    resolver = getattr(subprocess_utils, "resolve_windowless_executable", None)
+    if callable(resolver):
+        resolved = resolver(target)
+        if resolved:
+            return str(resolved)
+    if os.name == "nt" and target:
+        exe_path = Path(target)
+        if exe_path.name.lower() != "pythonw.exe":
+            pythonw = exe_path.with_name("pythonw.exe")
+            if pythonw.is_file():
+                return str(pythonw)
+    return target
 
 # Pure-stdlib Bucket-A deny rules (mirrors hooks/guard_universal_safety.py &
 # hooks/guards/octopus_quality_reflex_guard.py so fast_eval never skips core safety).
@@ -640,7 +685,6 @@ def _run_native_subprocess(bin_path: Path, phase: str, raw_stdin_bytes: bytes) -
         if bin_path.name.lower().startswith("fractalpus-native")
         else [str(bin_path), phase]
     )
-    creationflags = _WIN_CREATE_NO_WINDOW if os.name == "nt" else 0
     t0 = time.perf_counter()
     proc = subprocess.run(
         argv,
@@ -648,7 +692,7 @@ def _run_native_subprocess(bin_path: Path, phase: str, raw_stdin_bytes: bytes) -
         capture_output=True,
         check=False,
         timeout=10.0,
-        creationflags=creationflags,
+        **_silent_subprocess_kwargs(),
     )
     native_ms = (time.perf_counter() - t0) * 1000.0
     stdout_text = proc.stdout.decode("utf-8", errors="replace")
@@ -950,7 +994,7 @@ def start(
 
     self_path = Path(__file__).resolve()
     cmd = [
-        sys.executable,
+        _resolve_daemon_python_exe(),
         "-B",
         *(
             [str(self_path)]
@@ -984,9 +1028,7 @@ def start(
         "cwd": str(resolved_root),
     }
     if os.name == "nt":
-        popen_kwargs["creationflags"] = (
-            _WIN_CREATE_NO_WINDOW | _WIN_DETACHED_PROCESS | _WIN_CREATE_NEW_PROCESS_GROUP
-        )
+        popen_kwargs.update(_silent_subprocess_kwargs(_WIN_CREATE_NEW_PROCESS_GROUP))
     else:
         popen_kwargs["start_new_session"] = True
 

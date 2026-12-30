@@ -5,10 +5,24 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ImportError:
+    from .client import DEFAULT_MODEL as MODEL_SLUG_JEV_1_16_0
+
+try:
+    from fractalpus.budget.ledger import URL_HTTPS_API_TYPESAFE_AI_V1_SYSTEMONE
+except ImportError:
+    from fractalpus.budget.ledger import (
+        HOSTED_JEV_ENDPOINT as URL_HTTPS_API_TYPESAFE_AI_V1_SYSTEMONE,
+    )
 
 _BINARY_TRUE = frozenset({"yes", "true", "1", "y", "positive", "pass", "approve", "ok"})
 _BINARY_FALSE = frozenset({"no", "false", "0", "n", "negative", "fail", "reject"})
+_LOCAL_EXECUTION_MARKERS: tuple[str, ...] = ("local", "offline", "mock")
 
 
 def _to_binary_label(raw: Any) -> int:
@@ -35,12 +49,30 @@ def _is_binary_label(raw: Any) -> bool:
     return bool(isinstance(raw, str) and raw.strip().lower() in _BINARY_TRUE | _BINARY_FALSE)
 
 
-def _clamp_prob(p: float, eps: float = 0.0) -> float:
-    val = float(p)
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite number, got {value!r}")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
     if not math.isfinite(val):
-        raise ValueError(f"Probability must be finite, got {p!r}")
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return val
+
+
+def _validate_eps(eps: float) -> float:
+    eps_f = _require_finite_float(eps, "eps")
+    if not (0.0 < eps_f < 0.5):
+        raise ValueError(f"eps must be strictly in (0, 0.5), got {eps!r}")
+    return eps_f
+
+
+def _clamp_prob(p: float, eps: float = 0.0) -> float:
+    val = _require_finite_float(p, "Probability")
     if eps > 0.0:
-        return min(1.0 - eps, max(eps, val))
+        eps_f = _validate_eps(eps)
+        return min(1.0 - eps_f, max(eps_f, val))
     return min(1.0, max(0.0, val))
 
 
@@ -161,8 +193,8 @@ def expected_calibration_error(
         raise ValueError(f"Length mismatch: {len(probs)} probs vs {len(labels)} labels")
     if not probs:
         raise ValueError("expected_calibration_error requires at least one sample")
-    if n_bins < 1:
-        raise ValueError(f"n_bins must be >= 1, got {n_bins}")
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
+        raise ValueError(f"n_bins must be an integer >= 1, got {n_bins!r}")
 
     bin_counts = [0] * n_bins
     bin_prob_sums = [0.0] * n_bins
@@ -197,12 +229,11 @@ def log_loss(
         raise ValueError(f"Length mismatch: {len(probs)} probs vs {len(labels)} labels")
     if not probs:
         raise ValueError("log_loss requires at least one sample")
-    if not (0.0 < eps < 0.5):
-        raise ValueError(f"eps must be strictly in (0, 0.5), got {eps}")
+    eps_f = _validate_eps(eps)
 
     total = 0.0
     for p, y in zip(probs, labels):
-        pf = _clamp_prob(p, eps=eps)
+        pf = _clamp_prob(p, eps=eps_f)
         yf = float(_to_binary_label(y))
         total += -(yf * math.log(pf) + (1.0 - yf) * math.log(1.0 - pf))
     return total / len(probs)
@@ -304,6 +335,210 @@ def item_brier_loss(result: Any, case: Mapping[str, Any]) -> float:
     return min(1.0, max(0.0, sq_sum / 2.0))
 
 
+def item_log_loss(
+    result: Any,
+    case: Mapping[str, Any],
+    eps: float = 1e-12,
+    normalized: bool = False,
+) -> float:
+    """Compute per-item cross-entropy log loss.
+
+    If ``normalized=True``, divides by ``-math.log(eps)`` and clamps strictly to ``[0.0, 1.0]``.
+    """
+    eps_f = _validate_eps(eps)
+    gold = _extract_gold(case)
+    probs = result.probabilities
+    if not isinstance(probs, Mapping) or not probs:
+        raise ValueError("Probabilities mapping must not be empty")
+
+    if _use_binary_mode([result], [case]):
+        p = _clamp_prob(_extract_binary_prob(probs), eps=eps_f)
+        y = float(_to_binary_label(gold))
+        loss = -(y * math.log(p) + (1.0 - y) * math.log(1.0 - p))
+    else:
+        p_gold = _clamp_prob(probs.get(str(gold), 0.0), eps=eps_f)
+        loss = -math.log(p_gold)
+
+    if normalized:
+        scale = -math.log(eps_f)
+        return min(1.0, max(0.0, loss / scale))
+    return loss
+
+
+def temperature_scale_probabilities(
+    probs: Mapping[str, float],
+    temperature: float,
+) -> dict[str, float]:
+    """Apply temperature scaling to a probability mapping via log-space softmax."""
+    if not isinstance(probs, Mapping) or not probs:
+        raise ValueError("probs mapping must not be empty")
+    temp = _require_finite_float(temperature, "temperature")
+    if temp <= 0.0:
+        raise ValueError(f"temperature must be strictly positive, got {temperature!r}")
+
+    keys = [str(k) for k in probs]
+    scaled = [math.log(_clamp_prob(v, eps=1e-12)) / temp for v in probs.values()]
+    max_scaled = max(scaled)
+    exps = [math.exp(s - max_scaled) for s in scaled]
+    denom = sum(exps)
+    if not math.isfinite(denom) or denom <= 0.0:
+        raise ValueError(f"temperature scaling produced invalid normalizer: {denom!r}")
+    return {k: e / denom for k, e in zip(keys, exps)}
+
+
+def fit_temperature_scaling(
+    results: Sequence[Any],
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    min_temp: float = 0.05,
+    max_temp: float = 10.0,
+    grid_steps: int = 40,
+) -> float:
+    """Fit optimal scalar temperature minimizing mean ``item_log_loss``."""
+    if len(results) != len(cases):
+        raise ValueError(f"Length mismatch: {len(results)} results vs {len(cases)} cases")
+    if not results:
+        raise ValueError("fit_temperature_scaling requires at least one sample")
+    lo_bound = _require_finite_float(min_temp, "min_temp")
+    hi_bound = _require_finite_float(max_temp, "max_temp")
+    if not (0.0 < lo_bound < hi_bound):
+        raise ValueError(
+            f"Require 0 < min_temp < max_temp, got min_temp={min_temp!r}, max_temp={max_temp!r}"
+        )
+    if isinstance(grid_steps, bool) or not isinstance(grid_steps, int) or grid_steps < 2:
+        raise ValueError(f"grid_steps must be an integer >= 2, got {grid_steps!r}")
+
+    n = len(results)
+
+    def _objective(temp: float) -> float:
+        total = 0.0
+        for r, c in zip(results, cases):
+            scaled_probs = temperature_scale_probabilities(r.probabilities, temp)
+            proxy = SimpleNamespace(
+                probabilities=scaled_probs,
+                decision=getattr(r, "decision", None),
+            )
+            total += item_log_loss(proxy, c)
+        return total / n
+
+    log_min = math.log(lo_bound)
+    log_max = math.log(hi_bound)
+    grid_logs = [log_min + (log_max - log_min) * i / (grid_steps - 1) for i in range(grid_steps)]
+    grid_losses = [_objective(math.exp(lg)) for lg in grid_logs]
+
+    best_idx = min(range(grid_steps), key=lambda i: grid_losses[i])
+    best_log = grid_logs[best_idx]
+    best_loss = grid_losses[best_idx]
+
+    # Local golden-section refinement in log-temperature space around grid minimum.
+    a = grid_logs[max(0, best_idx - 1)]
+    b = grid_logs[min(grid_steps - 1, best_idx + 1)]
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    c_pt = b - phi * (b - a)
+    d_pt = a + phi * (b - a)
+    fc = _objective(math.exp(c_pt))
+    fd = _objective(math.exp(d_pt))
+
+    for _ in range(32):
+        if abs(b - a) < 1e-9:
+            break
+        if fc < fd:
+            b = d_pt
+            d_pt = c_pt
+            fd = fc
+            c_pt = b - phi * (b - a)
+            fc = _objective(math.exp(c_pt))
+        else:
+            a = c_pt
+            c_pt = d_pt
+            fc = fd
+            d_pt = a + phi * (b - a)
+            fd = _objective(math.exp(d_pt))
+
+    mid = 0.5 * (a + b)
+    f_mid = _objective(math.exp(mid))
+    for cand_log, cand_loss in ((c_pt, fc), (d_pt, fd), (mid, f_mid)):
+        if cand_loss < best_loss:
+            best_log = cand_log
+            best_loss = cand_loss
+
+    optimal_temp = math.exp(best_log)
+    if not math.isfinite(optimal_temp) or optimal_temp <= 0.0:
+        raise ValueError(f"Fitted temperature is not finite and positive: {optimal_temp!r}")
+    return optimal_temp
+
+
+def validate_hosted_jev_receipt(
+    receipt: Any,
+    *,
+    require_live_hosted: bool = True,
+) -> dict[str, Any]:
+    """Validate a hosted Jev API receipt against model, endpoint, and honesty invariants."""
+    if isinstance(receipt, Mapping):
+        data = receipt
+    elif callable(getattr(receipt, "to_dict", None)):
+        converted = receipt.to_dict()
+        if not isinstance(converted, Mapping):
+            raise TypeError("receipt.to_dict() must return a mapping")
+        data = converted
+    else:
+        raise TypeError("receipt must be a mapping or provide a callable to_dict()")
+
+    raw_model = data.get("model")
+    raw_endpoint = data.get("endpoint")
+    model = "" if raw_model is None else str(raw_model)
+    endpoint = "" if raw_endpoint is None else str(raw_endpoint)
+    live_hosted = bool(data.get("live_hosted", False))
+
+    reasons: list[str] = []
+    if model != MODEL_SLUG_JEV_1_16_0:
+        reasons.append(f"model mismatch: expected {MODEL_SLUG_JEV_1_16_0!r}, got {model!r}")
+    if (require_live_hosted or live_hosted) and endpoint not in (
+        URL_HTTPS_API_TYPESAFE_AI_V1_SYSTEMONE,
+        "/v1/systemone",
+    ):
+        reasons.append(
+            "endpoint mismatch: expected "
+            f"{URL_HTTPS_API_TYPESAFE_AI_V1_SYSTEMONE!r} or '/v1/systemone', got {endpoint!r}"
+        )
+    if require_live_hosted and not live_hosted:
+        reasons.append("live_hosted must be True when require_live_hosted=True")
+
+    if live_hosted:
+        for field in ("provider", "harness"):
+            raw_val = data.get(field)
+            norm_val = "" if raw_val is None else str(raw_val).strip().lower()
+            if any(marker in norm_val for marker in _LOCAL_EXECUTION_MARKERS):
+                reasons.append(
+                    f"fabricated local-only Jev claim: {field}={raw_val!r} while live_hosted=True"
+                )
+        if data.get("zero_cost") is True:
+            reasons.append(
+                "fabricated unbilled hosted-API claim: zero_cost=True while live_hosted=True"
+            )
+        if "cost_usd" in data and data["cost_usd"] is not None:
+            raw_cost = data["cost_usd"]
+            try:
+                cost = _require_finite_float(raw_cost, "cost_usd")
+            except ValueError as exc:
+                reasons.append(str(exc))
+            else:
+                if cost == 0.0:
+                    reasons.append(
+                        "fabricated non-positive cost_usd claim: cost_usd==0.0 while live_hosted=True"
+                    )
+                elif cost < 0.0:
+                    reasons.append(f"invalid negative cost_usd: {cost!r}")
+
+    return {
+        "ok": len(reasons) == 0,
+        "reasons": reasons,
+        "model": model,
+        "endpoint": endpoint,
+        "live_hosted": live_hosted,
+    }
+
+
 def check_calibration_non_regression(
     baseline: CalibrationSummary,
     candidate: CalibrationSummary,
@@ -313,6 +548,16 @@ def check_calibration_non_regression(
     log_loss_tol: float = 0.0,
 ) -> dict[str, Any]:
     """Check that candidate calibration does not regress beyond tolerances."""
+    brier_tol_f = _require_finite_float(brier_tol, "brier_tol")
+    ece_tol_f = _require_finite_float(ece_tol, "ece_tol")
+    log_loss_tol_f = _require_finite_float(log_loss_tol, "log_loss_tol")
+
+    for name, summary in (("baseline", baseline), ("candidate", candidate)):
+        _require_finite_float(summary.brier, f"{name}.brier")
+        _require_finite_float(summary.ece, f"{name}.ece")
+        _require_finite_float(summary.log_loss, f"{name}.log_loss")
+        _require_finite_float(summary.accuracy, f"{name}.accuracy")
+
     deltas = {
         "brier": float(candidate.brier - baseline.brier),
         "ece": float(candidate.ece - baseline.ece),
@@ -320,17 +565,17 @@ def check_calibration_non_regression(
         "accuracy": float(candidate.accuracy - baseline.accuracy),
     }
     reasons: list[str] = []
-    if deltas["brier"] > brier_tol:
+    if deltas["brier"] > brier_tol_f:
         reasons.append(
-            f"brier regression: delta={deltas['brier']:.6f} > tol={brier_tol:.6f}"
+            f"brier regression: delta={deltas['brier']:.6f} > tol={brier_tol_f:.6f}"
         )
-    if deltas["ece"] > ece_tol:
+    if deltas["ece"] > ece_tol_f:
         reasons.append(
-            f"ece regression: delta={deltas['ece']:.6f} > tol={ece_tol:.6f}"
+            f"ece regression: delta={deltas['ece']:.6f} > tol={ece_tol_f:.6f}"
         )
-    if deltas["log_loss"] > log_loss_tol:
+    if deltas["log_loss"] > log_loss_tol_f:
         reasons.append(
-            f"log_loss regression: delta={deltas['log_loss']:.6f} > tol={log_loss_tol:.6f}"
+            f"log_loss regression: delta={deltas['log_loss']:.6f} > tol={log_loss_tol_f:.6f}"
         )
     return {
         "ok": len(reasons) == 0,
@@ -345,7 +590,11 @@ __all__ = [
     "check_calibration_non_regression",
     "compute_calibration_summary",
     "expected_calibration_error",
+    "fit_temperature_scaling",
     "item_brier_loss",
+    "item_log_loss",
     "log_loss",
     "multiclass_brier_score",
+    "temperature_scale_probabilities",
+    "validate_hosted_jev_receipt",
 ]

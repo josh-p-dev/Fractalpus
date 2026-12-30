@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,10 +43,16 @@ class EValueReport:
     stop_reason: str | None
     history: list[EValueStep] = field(default_factory=list)
 
+    @property
+    def anytime_p_value(self) -> float:
+        """Anytime-valid p-value upper bound via Ville's inequality."""
+        return min(1.0, 1.0 / max(self.max_e_value, 1e-12))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "e_value": float(self.e_value),
             "max_e_value": float(self.max_e_value),
+            "anytime_p_value": float(self.anytime_p_value),
             "n_steps": int(self.n_steps),
             "threshold": float(self.threshold),
             "promoted": bool(self.promoted),
@@ -65,10 +72,10 @@ class SequentialEProcess:
     """
 
     def __init__(self, *, threshold: float = 20.0, lambda_max: float = 0.5) -> None:
-        if threshold <= 0.0:
-            raise ValueError(f"threshold must be > 0, got {threshold}")
-        if not (0.0 < lambda_max < 1.0):
-            raise ValueError(f"lambda_max must be strictly in (0, 1), got {lambda_max}")
+        if not math.isfinite(threshold) or threshold <= 0.0:
+            raise ValueError(f"threshold must be finite and > 0, got {threshold}")
+        if not math.isfinite(lambda_max) or not (0.0 < lambda_max < 1.0):
+            raise ValueError(f"lambda_max must be finite and strictly in (0, 1), got {lambda_max}")
         self.threshold = float(threshold)
         self.lambda_max = float(lambda_max)
         self.reset()
@@ -89,6 +96,11 @@ class SequentialEProcess:
         return self._running_max
 
     @property
+    def anytime_p_value(self) -> float:
+        """Anytime-valid p-value upper bound via Ville's inequality."""
+        return min(1.0, 1.0 / max(self._running_max, 1e-12))
+
+    @property
     def n_steps(self) -> int:
         return len(self._history)
 
@@ -106,7 +118,10 @@ class SequentialEProcess:
 
     def update(self, diff: float) -> EValueStep:
         """Observe one paired difference d_t = loss_base_t - loss_cand_t and advance E_t."""
-        clamped = min(1.0, max(-1.0, float(diff)))
+        val = float(diff)
+        if not math.isfinite(val):
+            raise ValueError(f"diff must be finite, got {diff!r}")
+        clamped = min(1.0, max(-1.0, val))
         lambda_t = self._predictable_lambda()
         factor = 1.0 + lambda_t * clamped
         factor = max(factor, 0.0)
@@ -186,9 +201,60 @@ def run_paired_evalue_test(
     return proc.report(stopped_early=stopped_early, stop_reason=stop_reason)
 
 
+def run_calibration_evalue_gate(
+    baseline_results: Sequence[Any],
+    candidate_results: Sequence[Any],
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    metric: str = "brier",
+    threshold: float = 20.0,
+    lambda_max: float = 0.5,
+    min_steps: int = 5,
+    futility_threshold: float = 0.05,
+    early_stop: bool = True,
+    eps: float = 1e-12,
+) -> EValueReport:
+    """Run an anytime-valid sequential e-value gate on paired calibration losses."""
+    if not (len(baseline_results) == len(candidate_results) == len(cases)):
+        raise ValueError(
+            f"Length mismatch: {len(baseline_results)} baseline, "
+            f"{len(candidate_results)} candidate, {len(cases)} cases"
+        )
+    if not cases:
+        raise ValueError("run_calibration_evalue_gate requires at least one case")
+
+    from .calibration import item_brier_loss, item_log_loss
+
+    if metric == "brier":
+        baseline_losses = [item_brier_loss(r, c) for r, c in zip(baseline_results, cases)]
+        candidate_losses = [item_brier_loss(r, c) for r, c in zip(candidate_results, cases)]
+    elif metric == "log_loss":
+        baseline_losses = [
+            item_log_loss(r, c, eps=eps, normalized=True)
+            for r, c in zip(baseline_results, cases)
+        ]
+        candidate_losses = [
+            item_log_loss(r, c, eps=eps, normalized=True)
+            for r, c in zip(candidate_results, cases)
+        ]
+    else:
+        raise ValueError(f"Unsupported calibration metric: {metric!r}")
+
+    return run_paired_evalue_test(
+        baseline_losses,
+        candidate_losses,
+        threshold=threshold,
+        lambda_max=lambda_max,
+        min_steps=min_steps,
+        futility_threshold=futility_threshold,
+        early_stop=early_stop,
+    )
+
+
 __all__ = [
     "EValueReport",
     "EValueStep",
     "SequentialEProcess",
+    "run_calibration_evalue_gate",
     "run_paired_evalue_test",
 ]

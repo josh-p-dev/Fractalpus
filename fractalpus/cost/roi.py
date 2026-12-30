@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 from collections.abc import Mapping
 from typing import Any
+
+from fractalpus.budget.ledger import _find_budget_ledger_s0_binary
 
 ROI_SCHEMA_VERSION = "cascade_roi.v1"
 
@@ -83,10 +87,199 @@ def _copy_assumptions(
     return merged
 
 
+def _compute_cascade_roi_s0(
+    *,
+    observed_flag: bool,
+    tiers: Mapping[str, Any],
+    tier_keys: list[str],
+    resolved_assumptions: dict[str, dict[str, float]],
+) -> dict[str, Any] | None:
+    binary = _find_budget_ledger_s0_binary()
+    if binary is None:
+        return None
+
+    flat_tiers: list[dict[str, Any]] = []
+    for tier_key in tier_keys:
+        tier = _as_mapping(tiers.get(tier_key))
+        latency = _as_mapping(tier.get("latency_ms"))
+        tier_assumption = resolved_assumptions.get(tier_key, {})
+        flat_tiers.append(
+            {
+                "tier_key": tier_key,
+                "calls": max(0, _as_int(tier.get("calls"))),
+                "realized_spend_usd": max(0.0, _as_float(tier.get("realized_spend_usd"))),
+                "cache_savings_usd": max(0.0, _as_float(tier.get("cache_savings_usd"))),
+                "input_tokens": max(0, _as_int(tier.get("input_tokens"))),
+                "output_tokens": max(0, _as_int(tier.get("output_tokens"))),
+                "cached_tokens": max(0, _as_int(tier.get("cached_tokens"))),
+                "latency_total_ms": max(0.0, _as_float(latency.get("total"))),
+                "latency_count": max(0, _as_int(latency.get("count"))),
+                "observed": bool(tier.get("observed", False)),
+                "cost_metered": bool(tier.get("cost_metered", False)),
+                "baseline_usd_per_call": _as_float(tier_assumption.get("baseline_usd_per_call")),
+                "baseline_tokens_per_call": _as_float(
+                    tier_assumption.get("baseline_tokens_per_call")
+                ),
+                "baseline_latency_ms_per_call": _as_float(
+                    tier_assumption.get("baseline_latency_ms_per_call")
+                ),
+            }
+        )
+
+    payload = {"observed": observed_flag, "tiers": flat_tiers}
+    try:
+        from fractalpus.autopilot.cross_os_proc import (
+            windows_silent_subprocess_kwargs,
+        )
+
+        proc = subprocess.run(
+            [str(binary), "roi"],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=10.0,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        parsed = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        return None
+
+    if not isinstance(parsed, Mapping) or parsed.get("ok") is not True:
+        return None
+
+    is_observed = bool(parsed.get("observed", False))
+    measured_raw = _as_mapping(parsed.get("measured"))
+    baseline_raw = _as_mapping(parsed.get("counterfactual_baseline"))
+    delta_raw = _as_mapping(parsed.get("delta"))
+
+    tier_calls_raw = _as_mapping(measured_raw.get("tier_calls") or parsed.get("tier_calls"))
+    tier_spend_raw = _as_mapping(measured_raw.get("tier_spend_usd") or parsed.get("tier_spend_usd"))
+    if tier_calls_raw:
+        tier_calls = {k: _as_int(tier_calls_raw.get(k)) for k in tier_keys}
+    elif is_observed:
+        tier_calls = {str(t["tier_key"]): _as_int(t["calls"]) for t in flat_tiers}
+    else:
+        tier_calls = {k: 0 for k in tier_keys}
+    if tier_spend_raw:
+        tier_spend_usd = {k: round(_as_float(tier_spend_raw.get(k)), 6) for k in tier_keys}
+    elif is_observed:
+        tier_spend_usd = {
+            str(t["tier_key"]): round(_as_float(t["realized_spend_usd"]), 6)
+            for t in flat_tiers
+        }
+    else:
+        tier_spend_usd = {k: 0.0 for k in tier_keys}
+    unmetered = list(measured_raw.get("unmetered_tiers") or parsed.get("unmetered_tiers") or [])
+
+    return {
+        "schema_version": ROI_SCHEMA_VERSION,
+        "engine": str(parsed.get("engine") or "blood_s0"),
+        "observed": is_observed,
+        "measured": {
+            "total_calls": _as_int(
+                measured_raw.get("total_calls", parsed.get("total_calls"))
+            ),
+            "realized_spend_usd": round(
+                _as_float(
+                    measured_raw.get("realized_spend_usd", parsed.get("realized_spend_usd"))
+                ),
+                6,
+            ),
+            "cache_savings_usd": round(
+                _as_float(
+                    measured_raw.get("cache_savings_usd", parsed.get("cache_savings_usd"))
+                ),
+                6,
+            ),
+            "input_tokens": _as_int(
+                measured_raw.get("input_tokens", parsed.get("input_tokens"))
+            ),
+            "output_tokens": _as_int(
+                measured_raw.get("output_tokens", parsed.get("output_tokens"))
+            ),
+            "cached_tokens": _as_int(
+                measured_raw.get("cached_tokens", parsed.get("cached_tokens"))
+            ),
+            "total_latency_ms": round(
+                _as_float(
+                    measured_raw.get("total_latency_ms", parsed.get("total_latency_ms"))
+                ),
+                3,
+            ),
+            "avg_latency_ms": round(
+                _as_float(
+                    measured_raw.get("avg_latency_ms", parsed.get("avg_latency_ms"))
+                ),
+                3,
+            ),
+            "tier_calls": tier_calls,
+            "tier_spend_usd": tier_spend_usd,
+            "unmetered_tiers": unmetered,
+        },
+        "counterfactual_baseline": {
+            "description": (
+                "Derived counterfactual assuming each offloaded tier call ran on the "
+                "S2b-only baseline using explicit per-call assumptions."
+            ),
+            "provenance": "derived_counterfactual",
+            "assumptions": resolved_assumptions,
+            "baseline_usd": round(
+                _as_float(baseline_raw.get("baseline_usd", parsed.get("baseline_usd"))),
+                6,
+            ),
+            "baseline_tokens_est": _as_int(
+                baseline_raw.get("baseline_tokens_est", parsed.get("baseline_tokens_est"))
+            ),
+            "baseline_latency_ms_est": round(
+                _as_float(
+                    baseline_raw.get(
+                        "baseline_latency_ms_est", parsed.get("baseline_latency_ms_est")
+                    )
+                ),
+                3,
+            ),
+        },
+        "delta": {
+            "provenance": "derived_counterfactual",
+            "usd_saved": round(
+                _as_float(delta_raw.get("usd_saved", parsed.get("usd_saved"))),
+                6,
+            ),
+            "savings_pct": round(
+                _as_float(delta_raw.get("savings_pct", parsed.get("savings_pct"))),
+                2,
+            ),
+            "tokens_saved_est": _as_int(
+                delta_raw.get("tokens_saved_est", parsed.get("tokens_saved_est"))
+            ),
+            "latency_ms_saved_est": round(
+                _as_float(
+                    delta_raw.get(
+                        "latency_ms_saved_est", parsed.get("latency_ms_saved_est")
+                    )
+                ),
+                3,
+            ),
+            "cascade_cost_multiplier": round(
+                _as_float(
+                    delta_raw.get(
+                        "cascade_cost_multiplier", parsed.get("cascade_cost_multiplier")
+                    )
+                ),
+                2,
+            ),
+        },
+    }
+
+
 def compute_cascade_roi(
     cascade_telemetry: Mapping[str, Any],
     *,
     assumptions: Mapping[str, Mapping[str, float]] | None = None,
+    force_python: bool = False,
 ) -> dict[str, Any]:
     """Compute measured cascade totals against a derived S2b-only counterfactual baseline."""
     tiers = _as_mapping(cascade_telemetry.get("tiers"))
@@ -96,6 +289,16 @@ def compute_cascade_roi(
     for key in tiers:
         if key not in tier_keys:
             tier_keys.append(str(key))
+
+    if not force_python:
+        s0_result = _compute_cascade_roi_s0(
+            observed_flag=bool(cascade_telemetry.get("observed", False)),
+            tiers=tiers,
+            tier_keys=tier_keys,
+            resolved_assumptions=resolved_assumptions,
+        )
+        if s0_result is not None:
+            return s0_result
 
     tier_calls: dict[str, int] = {}
     tier_spend_usd: dict[str, float] = {}
@@ -138,6 +341,7 @@ def compute_cascade_roi(
     if not observed:
         return {
             "schema_version": ROI_SCHEMA_VERSION,
+            "engine": "python_fallback",
             "observed": False,
             "measured": {
                 "total_calls": 0,
@@ -206,6 +410,7 @@ def compute_cascade_roi(
 
     return {
         "schema_version": ROI_SCHEMA_VERSION,
+        "engine": "python_fallback",
         "observed": True,
         "measured": {
             "total_calls": total_calls,

@@ -146,18 +146,18 @@ priv fn ge_prompt_looks_like_polling(prompt: str) -> bool {
     false
 }
 
-priv fn ge_has_nonzero_duration(v: std.json.Value) -> bool {
+priv fn ge_has_duration_arg(v: std.json.Value) -> bool {
     if v.is_null() {
         return false
     }
-    if v.as_u64() is .Some(n) {
-        return n > 0
+    if v.as_bool() is .Some(_) {
+        return false
     }
     if v.as_str_view() is .Some(sv) {
         let s = ge_trim(sv.to_owned())
-        return !s.is_empty() && s != "0"
+        return !s.is_empty()
     }
-    false
+    true
 }
 
 priv fn ge_check_schedule_guard(
@@ -170,19 +170,17 @@ priv fn ge_check_schedule_guard(
         return allow_decision()
     }
     let lvl = topo_normalize_level(level)
-    if lvl != "L0" && lvl != "L1" && lvl != "L2" {
-        return allow_decision()
-    }
+    let lvl_label: str = if lvl.is_empty() { "UNKNOWN" } else { lvl }
     let args_opt = ge_find_args_object(root)
     let .Some(args) = args_opt else {
         return deny_decision(
             "schedule_polling_blocked",
-            "[SCHEDULE-GUARD] Blocked schedule call at $lvl (missing args). Use event-driven send_message + BB-5 autopilot push notifications instead of blind polling timers.",
+            "[SCHEDULE-GUARD] Blocked schedule call at $lvl_label (missing args). Use event-driven send_message + BB-5 autopilot push notifications instead of blind polling timers.",
         )
     }
     let has_dur = false
     if ge_val_get_key_ci(args, "DurationSeconds", "duration_seconds") is .Some(dv) {
-        if ge_has_nonzero_duration(dv) {
+        if ge_has_duration_arg(dv) {
             has_dur = true
         }
     }
@@ -190,12 +188,14 @@ priv fn ge_check_schedule_guard(
     if ge_val_get_key_ci(args, "TimerCondition", "timer_condition") is .Some(tv) {
         if tv.as_str_view() is .Some(sv) {
             timer_cond = ge_trim(sv.to_owned())
+        } else if !tv.is_null() {
+            timer_cond = "non_null"
         }
     }
-    if has_dur || (!timer_cond.is_empty() && has_dur) {
+    if has_dur || !timer_cond.is_empty() {
         return deny_decision(
             "schedule_polling_blocked",
-            "[SCHEDULE-GUARD] Blind DurationSeconds polling timers are hard-blocked at $lvl. Rely on event-driven send_message + BB-5 autopilot push notifications.",
+            "[SCHEDULE-GUARD] Blind DurationSeconds/TimerCondition polling timers are hard-blocked at $lvl_label. Rely on event-driven send_message + BB-5 autopilot push notifications.",
         )
     }
     let cron_expr = ""
@@ -222,12 +222,12 @@ priv fn ge_check_schedule_guard(
         }
         return deny_decision(
             "schedule_cron_blocked",
-            "[SCHEDULE-GUARD] Non-daemon or polling cron schedule blocked at $lvl. Use event-driven send_message + BB-5 autopilot push notifications.",
+            "[SCHEDULE-GUARD] Non-daemon or polling cron schedule blocked at $lvl_label. Use event-driven send_message + BB-5 autopilot push notifications.",
         )
     }
     deny_decision(
         "schedule_polling_blocked",
-        "[SCHEDULE-GUARD] schedule timer without daemon non-polling CronExpression blocked at $lvl. Use event-driven send_message + BB-5 autopilot push notifications.",
+        "[SCHEDULE-GUARD] schedule timer without daemon non-polling CronExpression blocked at $lvl_label. Use event-driven send_message + BB-5 autopilot push notifications.",
     )
 }
 

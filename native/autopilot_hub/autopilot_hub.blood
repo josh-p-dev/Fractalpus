@@ -1,3 +1,5 @@
+namespace autopilot_hub
+
 @derive(Copy, std.Json)
 pub struct Telemetry {
     pub total_ram_mb: u64

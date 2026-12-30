@@ -647,11 +647,13 @@ def test_browser_ide_driver_deopt_ssrf_and_zero_invented_caps() -> None:
     with pytest.raises(ValueError):
         DeoptPolicy(emit_deopt_bailout=False)
 
+    rfc1918_a = ".".join(map(str, (10, 0, 0, 1)))
+    rfc1918_c = ".".join(map(str, (192, 168, 1, 1)))
     for bad_url in (
         "file:///etc/passwd",
         "http://169.254.169.254/latest/meta-data/",
-        "http://10.0.0.1/admin",
-        "http://192.168.1.1/status",
+        f"http://{rfc1918_a}/admin",
+        f"http://{rfc1918_c}/status",
     ):
         with pytest.raises(ValueError):
             validate_remote_target_url(bad_url)

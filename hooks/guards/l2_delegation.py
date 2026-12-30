@@ -472,8 +472,90 @@ def _is_spillover_worktree_for_repo(candidate: Path, repo_root: Path) -> bool:
     return False
 
 
-def _find_spillover_worktree_root_for_path(resolved: Path, ws_root: Path) -> Path | None:
-    """Return the spillover worktree root containing ``resolved`` when linked to ``ws_root``."""
+def _resolve_primary_repo_root(ws_root: Path) -> Path:
+    """Resolve the primary repository root for ``ws_root`` (linked worktree or repo subdir)."""
+    git_root = _find_git_root(ws_root)
+    if git_root is not None:
+        primary = _resolve_validated_worktree_primary_repo(git_root)
+        if primary is not None:
+            return primary
+        if (git_root / ".git").is_dir():
+            return git_root
+    try:
+        return ws_root.resolve(strict=False)
+    except (OSError, ValueError):
+        return ws_root
+
+
+def _is_broad_worktree_path(resolved: Path, ws_root: Path | None) -> bool:
+    """Return True if ``resolved`` is filesystem root, home, temp dir, or encloses ``ws_root``."""
+    import tempfile
+
+    if resolved.parent == resolved:
+        return True
+    try:
+        home_resolved = Path.home().resolve(strict=False)
+        if _norm_path_key(resolved) == _norm_path_key(home_resolved):
+            return True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    try:
+        tmp_resolved = Path(tempfile.gettempdir()).resolve(strict=False)
+        if _norm_path_key(resolved) == _norm_path_key(tmp_resolved):
+            return True
+    except (OSError, ValueError):
+        pass
+    return bool(ws_root is not None and _path_is_within(ws_root, resolved))
+
+
+def _resolve_configured_worktree_root(ws_root: Path | None) -> Path | None:
+    """Resolve configured ``paths.worktree_root`` fail-closed (reject broad/enclosing roots)."""
+    if ws_root is None:
+        return None
+    try:
+        paths = _get_config_loader().resolve_paths(cwd=str(ws_root))
+    except Exception:
+        return None
+    if not isinstance(paths, dict):
+        return None
+    raw = paths.get("worktree_root")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    resolved = _resolve_target_path(raw.strip(), ws_root)
+    if resolved is None or _is_broad_worktree_path(resolved, ws_root):
+        return None
+    return resolved
+
+
+def _resolve_registered_sniper_worktree(
+    payload: dict[str, Any] | None,
+    ws_root: Path | None,
+) -> Path | None:
+    """Resolve registered sniper ``worktree_path`` / ``worktreePath`` fail-closed."""
+    card = _resolve_shift_card_dict(payload, ws_root) if isinstance(payload, dict) else None
+    sources: list[dict[str, Any]] = []
+    if isinstance(card, dict):
+        sources.append(card)
+    if isinstance(payload, dict):
+        sources.append(payload)
+    for src in sources:
+        for key in ("worktree_path", "worktreePath"):
+            raw = src.get(key)
+            if isinstance(raw, str) and raw.strip():
+                resolved = _resolve_target_path(raw.strip(), ws_root)
+                if resolved is None or _is_broad_worktree_path(resolved, ws_root):
+                    continue
+                return resolved
+    return None
+
+
+def _find_spillover_worktree_root_for_path(
+    resolved: Path,
+    ws_root: Path,
+    *,
+    payload: dict[str, Any] | None = None,
+) -> Path | None:
+    """Return the spillover or linked worktree root containing ``resolved`` when tied to ``ws_root``."""
     try:
         canon_ws = ws_root.resolve(strict=False)
         canon_path = resolved.resolve(strict=False)
@@ -481,29 +563,53 @@ def _find_spillover_worktree_root_for_path(resolved: Path, ws_root: Path) -> Pat
         return None
     if _path_is_within(canon_path, canon_ws):
         return canon_ws
-    # If ws_root itself is already a spillover worktree, keep target edits confined to it.
-    if _resolve_validated_worktree_primary_repo(canon_ws) is not None:
-        return None
-    ws_parent = canon_ws.parent
-    expected_container = os.path.normcase(f"{canon_ws.name}-worktrees")
-    if (
-        ws_parent != canon_ws
+    primary_repo = _resolve_primary_repo_root(canon_ws)
+    configured_wt_root = _resolve_configured_worktree_root(canon_ws)
+    registered_wt = _resolve_registered_sniper_worktree(payload, canon_ws)
+
+    primary_parent = primary_repo.parent
+    expected_container = os.path.normcase(f"{primary_repo.name}-worktrees")
+    ws_is_linked = _resolve_validated_worktree_primary_repo(canon_ws) is not None
+    ws_is_spillover = ws_is_linked or (
+        canon_ws.parent != canon_ws
         and os.path.normcase(canon_ws.parent.name) == expected_container
-    ):
-        return None
+        and _norm_path_key(canon_ws.parent.parent) == _norm_path_key(primary_parent)
+    )
+
     for anc in canon_path.parents:
         if anc == anc.parent:
             break
+        # 1. Real .git marker: verify it is a genuine linked worktree of primary_repo.
         if (anc / ".git").exists() or (anc / ".git").is_symlink():
-            if _is_spillover_worktree_for_repo(anc, canon_ws):
+            linked_primary = _resolve_validated_worktree_primary_repo(anc)
+            if (
+                linked_primary is not None
+                and _norm_path_key(linked_primary) == _norm_path_key(primary_repo)
+            ):
                 return anc
+            # Fail-closed: never allow a foreign git repo or spoofed .git file.
             break
+        # 2. Legacy sibling <primary_repo.name>-worktrees/<wt_name> (non-git spillover only).
         if (
-            anc.parent != anc
+            not ws_is_spillover
+            and anc.parent != anc
             and os.path.normcase(anc.parent.name) == expected_container
-            and _norm_path_key(anc.parent.parent) == _norm_path_key(ws_parent)
+            and _norm_path_key(anc.parent.parent) == _norm_path_key(primary_parent)
             and anc.name not in ("", ".", "..")
         ):
+            return anc
+        # 3. Configured paths.worktree_root/<wt_name>: require explicit registration when non-git.
+        if (
+            configured_wt_root is not None
+            and anc.parent != anc
+            and _norm_path_key(anc.parent) == _norm_path_key(configured_wt_root)
+            and anc.name not in ("", ".", "..")
+        ):
+            if registered_wt is not None and _norm_path_key(anc) == _norm_path_key(registered_wt):
+                return anc
+            continue
+        # 4. Explicitly registered sniper worktree_path (no foreign .git marker above it).
+        if registered_wt is not None and _norm_path_key(anc) == _norm_path_key(registered_wt):
             return anc
     return None
 
@@ -524,10 +630,36 @@ def _resolve_active_sniper_worktree_root(
         if isinstance(raw_cwd, str) and raw_cwd.strip():
             cwd_path = _resolve_target_path(raw_cwd, canon_ws)
             if cwd_path is not None and not _path_is_within(cwd_path, canon_ws):
-                wt_root = _find_spillover_worktree_root_for_path(cwd_path, canon_ws)
+                wt_root = _find_spillover_worktree_root_for_path(cwd_path, canon_ws, payload=payload)
                 if wt_root is not None:
                     return wt_root
     return canon_ws
+
+
+def _sniper_edit_tracking_key(
+    raw_target: str,
+    ws_root: Path | None,
+    payload: dict[str, Any] | None = None,
+) -> str:
+    """Return a canonical, case-normalized key for sniper ``edited_files`` deduplication."""
+    cleaned = _strip_extended_length_prefix(raw_target).strip()
+    if not cleaned:
+        return ""
+    if ws_root is not None:
+        active_root = _resolve_active_sniper_worktree_root(ws_root, payload) or ws_root
+        target_path = _resolve_target_path(cleaned, active_root)
+        if target_path is not None:
+            wt_root = (
+                active_root
+                if _path_is_within(target_path, active_root)
+                else _find_spillover_worktree_root_for_path(target_path, ws_root, payload=payload)
+            )
+            if wt_root is not None:
+                rel = _normalize_rel_path_within(str(target_path), wt_root)
+                if rel is not None:
+                    return rel
+            return os.path.normcase(os.path.normpath(str(target_path))).replace("\\", "/")
+    return os.path.normcase(os.path.normpath(cleaned)).replace("\\", "/")
 
 
 def _normalize_rel_path_within(raw_path: str, root: Path) -> str | None:
@@ -670,7 +802,7 @@ def _is_target_in_declared_sniper_files(
     if _path_is_within(target_path, active_root):
         target_root = active_root
     else:
-        wt_root = _find_spillover_worktree_root_for_path(target_path, ws_root)
+        wt_root = _find_spillover_worktree_root_for_path(target_path, ws_root, payload=payload)
         if wt_root is not None:
             target_root = wt_root
     if target_root is None:
@@ -778,10 +910,15 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                             )
 
                     def _track_l1_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
-                        edited_files = list(st.get("edited_files") or [])
-                        for norm_target in l1_product_targets:
-                            if norm_target not in edited_files:
-                                edited_files.append(norm_target)
+                        edited_files = [
+                            _sniper_edit_tracking_key(str(f), ws_root, payload)
+                            for f in (st.get("edited_files") or [])
+                            if f
+                        ]
+                        for raw_t, norm_target in l1_product_target_pairs:
+                            key = _sniper_edit_tracking_key(raw_t, ws_root, payload) or norm_target
+                            if key not in edited_files:
+                                edited_files.append(key)
                         if len(edited_files) > sniper_max_files:
                             return False, (
                                 f"HARD BLOCK: Sniper L1 edit cap exceeded ({len(edited_files)} > {sniper_max_files} files). "
@@ -833,13 +970,17 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                             f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
                             harness,
                         )
-                l2_product_targets = [norm for _, norm in l2_product_target_pairs]
 
                 def _track_l2_forbid_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
-                    edited_files = list(st.get("edited_files") or [])
-                    for norm_target in l2_product_targets:
-                        if norm_target not in edited_files:
-                            edited_files.append(norm_target)
+                    edited_files = [
+                        _sniper_edit_tracking_key(str(f), ws_root, payload)
+                        for f in (st.get("edited_files") or [])
+                        if f
+                    ]
+                    for raw_t, norm_target in l2_product_target_pairs:
+                        key = _sniper_edit_tracking_key(raw_t, ws_root, payload) or norm_target
+                        if key not in edited_files:
+                            edited_files.append(key)
                     if len(edited_files) > sniper_max_files:
                         return False, (
                             f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > {sniper_max_files} files). "
@@ -872,18 +1013,43 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                     target, ws_root, allowed_dirs, level=level
                 ):
                     continue
-                cands = _candidate_paths(target, ws_root)
-                norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
-                if norm_target:
-                    product_targets.append(norm_target)
+                if _strip_extended_length_prefix(target).strip():
+                    product_targets.append(target)
+
+            def _is_critical_gov_target(raw_t: str) -> bool:
+                if _is_critical_governance_path(raw_t, ws_root):
+                    return True
+                if ws_root is not None:
+                    active_root = _resolve_active_sniper_worktree_root(ws_root, payload) or ws_root
+                    target_path = _resolve_target_path(raw_t, active_root)
+                    if target_path is not None:
+                        wt_root = (
+                            active_root
+                            if _path_is_within(target_path, active_root)
+                            else _find_spillover_worktree_root_for_path(
+                                target_path, ws_root, payload=payload
+                            )
+                        )
+                        if wt_root is not None and _is_critical_governance_path(
+                            str(target_path), wt_root
+                        ):
+                            return True
+                return False
+
             if (
                 allowed_sniper_globs
                 and product_targets
                 and len(product_targets) <= sniper_max_files
                 and all(
-                    _matches_any_glob(nt, allowed_sniper_globs, ws_root)
-                    and not _is_critical_governance_path(nt, ws_root)
-                    for nt in product_targets
+                    _is_target_in_declared_sniper_files(
+                        raw_target,
+                        allowed_sniper_globs,
+                        ws_root,
+                        payload=payload,
+                        allow_globs=True,
+                    )
+                    and not _is_critical_gov_target(raw_target)
+                    for raw_target in product_targets
                 )
             ):
                 return _allow_response(harness)
@@ -1010,12 +1176,17 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                     effective_cap = sniper_max_files
 
                     def _track_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
-                        edited_files = list(st.get("edited_files") or [])
+                        edited_files = [
+                            _sniper_edit_tracking_key(str(f), ws_root, payload)
+                            for f in (st.get("edited_files") or [])
+                            if f
+                        ]
                         concern_buckets = list(st.get("concern_buckets") or [])
-                        for norm_target in sniper_product_targets:
-                            if norm_target not in edited_files:
-                                edited_files.append(norm_target)
-                            bucket = _classify_concern_bucket(norm_target)
+                        for raw_t, norm_target in sniper_product_pairs:
+                            key = _sniper_edit_tracking_key(raw_t, ws_root, payload) or norm_target
+                            if key not in edited_files:
+                                edited_files.append(key)
+                            bucket = _classify_concern_bucket(key)
                             if bucket and bucket not in concern_buckets:
                                 concern_buckets.append(bucket)
                         if len(edited_files) > effective_cap:

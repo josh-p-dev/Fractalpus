@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fractalpus.smartscripts import stack_packs
+from fractalpus.smartscripts import real_computer_pack_library, stack_packs
 from fractalpus.smartscripts.compiler import refresh_capability_index
 from fractalpus.smartscripts.fleet_ops import materialize_fleet_scripts
 from fractalpus.smartscripts.ledger_bridge import record_seed_lifecycle_events
@@ -37,6 +37,7 @@ def seed_default_smartscripts(
     store_dir: Path | str | None = None,
     overwrite: bool = False,
     include_stack_packs: bool = True,
+    include_real_computer_packs: bool = True,
     record_ledger: bool = True,
 ) -> dict[str, Any]:
     """Seed universal Fleet SmartScripts and detected stack packs into *store_dir*."""
@@ -70,7 +71,22 @@ def seed_default_smartscripts(
                 combined.extend(str(v) for v in values)
             stack_seeded = _dedupe_preserve_order(combined)
 
-    all_seeded = _dedupe_preserve_order([*universal_seeded, *stack_seeded])
+    real_computer_seeded: list[str] = []
+    if include_real_computer_packs:
+        rc_summary = real_computer_pack_library.materialize_real_computer_packs(
+            resolved_store,
+            overwrite=overwrite,
+        )
+        if isinstance(rc_summary, dict):
+            rc_combined: list[str] = []
+            for key in ("materialized", "refreshed"):
+                values = rc_summary.get(key) or ()
+                rc_combined.extend(str(v) for v in values)
+            real_computer_seeded = _dedupe_preserve_order(rc_combined)
+
+    all_seeded = _dedupe_preserve_order(
+        [*universal_seeded, *stack_seeded, *real_computer_seeded]
+    )
 
     index_path = refresh_capability_index(resolved_store)
 
@@ -90,6 +106,7 @@ def seed_default_smartscripts(
         "universal_seeded": universal_seeded,
         "detected_stacks": detected_stacks,
         "stack_seeded": stack_seeded,
+        "real_computer_seeded": real_computer_seeded,
         "all_seeded": all_seeded,
         "total_seeded": len(all_seeded),
         "capability_index_path": str(index_path),

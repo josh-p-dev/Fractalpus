@@ -21,7 +21,12 @@ from .card_state import (
     _query_live_conv_state,
     resolve_default_shifts_dir,
 )
-from .governor import DynamicResourceGovernor, _has_active_worktree_subprocess
+from .governor import (
+    DynamicResourceGovernor,
+    _has_active_worktree_subprocess,
+    _resolve_windowless_executable,
+    compute_repo_activity_fingerprint,  # noqa: F401
+)
 from .rescue import _RescueMixin
 from .rotation import _RotationMixin
 from .sweep import _SweepMixin
@@ -59,6 +64,7 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
     green_pr_backlog_age_sec: float = 300.0
     zombie_archive_age_sec: float = 300.0
     failover_l0_cids: list[str] | tuple[str, ...] | None = None
+    idle_backoff_ceiling_sec: float = 300.0
 
     def __post_init__(self) -> None:
         resolve_shifts = _f("resolve_default_shifts_dir", resolve_default_shifts_dir)
@@ -93,6 +99,8 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
                 (lambda _cid: "") if custom_runner else live_chk
             )
         self._card_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
+        self._idle_streak: int = 0
+        self._last_idle_fingerprint: tuple[tuple[str, int, int], ...] | None = None
 
     def _live_state(self, cid: str) -> str:
         try:
@@ -106,8 +114,11 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
 
         sub = _f("subprocess", subprocess)
         silent_kwargs = _f("windows_silent_subprocess_kwargs", windows_silent_subprocess_kwargs)
+        resolved_cmd = list(cmd)
+        if resolved_cmd:
+            resolved_cmd[0] = _resolve_windowless_executable(resolved_cmd[0])
         return sub.run(
-            cmd,
+            resolved_cmd,
             **silent_kwargs(),
             cwd=str(self.repo_root),
             capture_output=True,
@@ -438,6 +449,9 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
     def run_once(self) -> dict[str, Any]:
         """Run base heartbeat sweep followed by the stuck-swarm / CoS-failover detector sweep."""
         result = super().run_once()
+        if result.get("idle") and self.pr_backlog_checker is None:
+            result.setdefault("stuck_swarm_events", [])
+            return result
         base_actions = result.get("actions", [])
         protected_cids = {
             str(a.get("cid"))
@@ -538,9 +552,10 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
         results: list[dict[str, Any]] = []
         iteration = 0
         while max_iterations is None or iteration < max_iterations:
-            results.append(self.run_once())
+            res = self.run_once()
+            results.append(res)
             iteration += 1
             if max_iterations is not None and iteration >= max_iterations:
                 break
-            t.sleep(max(1, int(self.interval)))
+            t.sleep(float(res.get("next_sleep_sec", max(1, int(self.interval)))))
         return results

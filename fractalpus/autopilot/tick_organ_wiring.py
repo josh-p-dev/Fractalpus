@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ci.autonomous_ci_healer import run_ci_self_heal_tick
 from fractalpus.routing.s2_floor_arbitrage import (
     AdaptiveConcurrencyGovernor,
     HeadroomSnapshot,
@@ -36,6 +37,9 @@ from fractalpus.smartscripts.deopt_auto_healer import (
     ShadowChecker,
     auto_heal_degraded_smartscripts,
     detect_degraded_smartscripts,
+)
+from fractalpus.smartscripts.fleet_pack_healer import (
+    run_autopilot_smartscript_heal_tick,
 )
 from fractalpus.vitals.live_hud_receipt_generator import (
     atomic_write_json,
@@ -179,6 +183,9 @@ class AutopilotTickOrganWiring:
         executor: Callable[..., Any] | None = None,
         live: bool = False,
         now_utc: datetime | None = None,
+        ci_pending_failures: Sequence[Mapping[str, Any]] | None = None,
+        ci_command_runner: Callable[..., Any] | None = None,
+        ci_shadow_verifier: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Run all 3 wired organ phases, persist receipts atomically, and return the receipt."""
         now = _utc_now(now_utc)
@@ -217,9 +224,20 @@ class AutopilotTickOrganWiring:
                 dry_run=dry_run,
                 shadow_checker=shadow_checker,
             )
+            fleet_heal_summary = run_autopilot_smartscript_heal_tick(
+                self.repo_root,
+                worktrees=[self.worktree],
+                store_dir=store_dir,
+                dry_run=dry_run,
+            )
         else:
             detected_skills = []
             outcomes = []
+            fleet_heal_summary = {
+                "ok": True,
+                "skipped_fast_path": True,
+                "crystallized_ci_skills": [],
+            }
         heal_latency_ms = round((time.perf_counter() - p2_start) * 1000.0, 3)
         healed_count = sum(1 for o in outcomes if o.healed)
         promoted_count = sum(1 for o in outcomes if o.promoted)
@@ -233,6 +251,7 @@ class AutopilotTickOrganWiring:
             "rejected_count": rejected_count,
             "dry_run": bool(dry_run),
             "outcomes": [o.to_dict() for o in outcomes],
+            "fleet_heal": fleet_heal_summary,
             "latency_ms": heal_latency_ms,
         }
 
@@ -287,6 +306,35 @@ class AutopilotTickOrganWiring:
             "latency_ms": s2_latency_ms,
         }
 
+        # Phase 4: Autonomous CI self-heal & SmartScript crystallization (fail-open)
+        p4_start = time.perf_counter()
+        try:
+            ci_raw = run_ci_self_heal_tick(
+                self.repo_root,
+                store_dir=self.smartscript_store_dir,
+                pending_failures=ci_pending_failures,
+                activator=activator,
+                executor=executor,
+                command_runner=ci_command_runner,
+                shadow_verifier=ci_shadow_verifier,
+                live=is_live,
+                dry_run=dry_run,
+            )
+            if hasattr(ci_raw, "to_dict"):
+                ci_phase: dict[str, Any] = dict(ci_raw.to_dict())
+            elif isinstance(ci_raw, Mapping):
+                ci_phase = dict(ci_raw)
+            else:
+                ci_phase = {"result": ci_raw}
+        except Exception as exc:  # noqa: BLE001 — fail-open organ phase
+            ci_phase = {
+                "ok": False,
+                "error": str(exc),
+                "processed_count": 0,
+                "crystallized_count": 0,
+            }
+        ci_phase["latency_ms"] = round((time.perf_counter() - p4_start) * 1000.0, 3)
+
         total_latency_ms = round((time.perf_counter() - tick_start) * 1000.0, 3)
         receipt: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
@@ -301,10 +349,12 @@ class AutopilotTickOrganWiring:
             "hud_refresh": hud_phase,
             "smartscript_auto_heal": heal_phase,
             "s2_floor_arbitrage": s2_phase,
+            "ci_self_heal_crystallization": ci_phase,
             "phases": {
                 "hud_refresh": hud_phase,
                 "smartscript_auto_heal": heal_phase,
                 "s2_floor_arbitrage": s2_phase,
+                "ci_self_heal_crystallization": ci_phase,
             },
         }
 
@@ -321,6 +371,8 @@ class AutopilotTickOrganWiring:
             "smartscript_healed_count": healed_count,
             "s2_dispatch_count": len(dispatches),
             "recommended_concurrency": recommended_concurrency,
+            "ci_self_heal_processed_count": int(ci_phase.get("processed_count", 0) or 0),
+            "ci_self_heal_crystallized_count": int(ci_phase.get("crystallized_count", 0) or 0),
         }
         _append_history_line(self.history_path, history_summary)
         return receipt

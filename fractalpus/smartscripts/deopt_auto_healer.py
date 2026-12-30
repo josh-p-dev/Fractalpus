@@ -1,0 +1,737 @@
+"""SmartScript Degradation Auto-Healer & Post-Commit Deopt Analyzer.
+
+Diagnoses degraded SmartScripts (including ``POST_COMMIT_DEOPT`` caused by
+untracked ``DONE.json`` or ephemeral ``.ops`` artifacts in git worktrees, and
+stale ``.git/index.lock`` preconditions), synthesizes safe idempotent
+precondition repairs, shadow-verifies the repaired preconditions, and only
+promotes back to ``active``/``healthy`` ``$0`` status when shadow verification
+passes cleanly.
+
+Refuses unsafe/unknown causes and tracked-file mutations fail-closed.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.smartscripts._primitives import _utc_now_iso
+from fractalpus.smartscripts.healer import _health_lock, _read_state_file
+from fractalpus.smartscripts.recorder import atomic_append_jsonl
+from fractalpus.smartscripts.runtime_cells.store import _atomic_write_json
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+__all__ = [
+    "CAUSE_DIRTY_DONE_JSON",
+    "CAUSE_MISSING_PRECONDITION",
+    "CAUSE_STALE_WORKTREE_LOCK",
+    "CAUSE_UNKNOWN_UNSAFE",
+    "CAUSE_UNTRACKED_WORKTREE_ARTIFACT",
+    "SAFE_REPAIR_CAUSES",
+    "AutoHealOutcome",
+    "DeoptDiagnosis",
+    "RepairPlan",
+    "apply_repair_plan",
+    "auto_heal_degraded_smartscripts",
+    "auto_heal_smartscript",
+    "detect_degraded_smartscripts",
+    "diagnose_deopt",
+    "promote_smartscript_active",
+    "shadow_verify_preconditions",
+    "synthesize_repair_plan",
+]
+
+CAUSE_DIRTY_DONE_JSON = "dirty_done_json"
+CAUSE_UNTRACKED_WORKTREE_ARTIFACT = "untracked_worktree_artifact"
+CAUSE_STALE_WORKTREE_LOCK = "stale_worktree_lock"
+CAUSE_MISSING_PRECONDITION = "missing_precondition"
+CAUSE_UNKNOWN_UNSAFE = "unknown_unsafe"
+
+SAFE_REPAIR_CAUSES: frozenset[str] = frozenset(
+    {
+        CAUSE_DIRTY_DONE_JSON,
+        CAUSE_UNTRACKED_WORKTREE_ARTIFACT,
+        CAUSE_STALE_WORKTREE_LOCK,
+    }
+)
+
+_EPHEMERAL_DIR_PREFIXES: tuple[str, ...] = (".ops/",)
+_EPHEMERAL_FILENAMES: frozenset[str] = frozenset({"DONE.json"})
+
+ShadowChecker = Callable[[str, Path], tuple[bool, dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class DeoptDiagnosis:
+    """Structured root-cause diagnosis for a degraded SmartScript."""
+
+    skill_id: str
+    cause_class: str
+    deopt_code: str
+    reason: str
+    artifacts: tuple[str, ...] = ()
+    safe_to_repair: bool = False
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": self.skill_id,
+            "cause_class": self.cause_class,
+            "deopt_code": self.deopt_code,
+            "reason": self.reason,
+            "artifacts": list(self.artifacts),
+            "safe_to_repair": self.safe_to_repair,
+            "evidence": dict(self.evidence),
+        }
+
+
+@dataclass(frozen=True)
+class RepairPlan:
+    """Safe, idempotent precondition repair plan (or fail-closed refusal)."""
+
+    skill_id: str
+    cause_class: str
+    actions: tuple[dict[str, Any], ...] = ()
+    target_paths: tuple[str, ...] = ()
+    refused: bool = False
+    refusal_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": self.skill_id,
+            "cause_class": self.cause_class,
+            "actions": [dict(a) for a in self.actions],
+            "target_paths": list(self.target_paths),
+            "refused": self.refused,
+            "refusal_reason": self.refusal_reason,
+        }
+
+
+@dataclass(frozen=True)
+class AutoHealOutcome:
+    """End-to-end outcome of diagnosing, repairing, verifying, and promoting a skill."""
+
+    skill_id: str
+    healed: bool
+    promoted: bool
+    status: str
+    diagnosis: DeoptDiagnosis
+    repair_plan: RepairPlan | None = None
+    shadow_verified: bool = False
+    shadow_details: dict[str, Any] = field(default_factory=dict)
+    receipt_path: str | None = None
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": self.skill_id,
+            "healed": self.healed,
+            "promoted": self.promoted,
+            "status": self.status,
+            "diagnosis": self.diagnosis.to_dict(),
+            "repair_plan": self.repair_plan.to_dict() if self.repair_plan else None,
+            "shadow_verified": self.shadow_verified,
+            "shadow_details": dict(self.shadow_details),
+            "receipt_path": self.receipt_path,
+            "error": self.error,
+        }
+
+
+def _run_git(worktree: Path, args: list[str]) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            check=False,
+            cwd=str(worktree),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            shell=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+def _git_status_porcelain(worktree: Path) -> tuple[bool, list[str], str]:
+    rc, stdout, stderr = _run_git(worktree, ["status", "--porcelain=v1", "-uall"])
+    if rc != 0:
+        return False, [], stderr.strip() or f"git status failed (rc={rc})"
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    return True, lines, ""
+
+
+def _is_tracked_file(worktree: Path, rel_path: str) -> bool:
+    rc, _stdout, _stderr = _run_git(worktree, ["ls-files", "--error-unmatch", "--", rel_path])
+    return rc == 0
+
+
+def _classify_ephemeral_artifact(rel_path: str) -> str | None:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    basename = norm.rsplit("/", 1)[-1]
+    if basename in _EPHEMERAL_FILENAMES:
+        return CAUSE_DIRTY_DONE_JSON
+    if any(norm.startswith(prefix) for prefix in _EPHEMERAL_DIR_PREFIXES):
+        return CAUSE_UNTRACKED_WORKTREE_ARTIFACT
+    return None
+
+
+def _is_skill_degraded(health: Mapping[str, Any], active: Mapping[str, Any]) -> bool:
+    for record in (health, active):
+        state = str(record.get("health_state") or record.get("skill_status") or record.get("status") or "").strip().lower()
+        if state in ("degraded", "post_commit_deopt"):
+            return True
+        if record.get("degraded") is True:
+            return True
+        if str(record.get("deopt_code") or record.get("last_deopt_code") or "").strip().upper() == "POST_COMMIT_DEOPT":
+            return True
+    return False
+
+
+def _is_skill_vetoed(health: Mapping[str, Any], active: Mapping[str, Any]) -> bool:
+    for record in (health, active):
+        state = str(record.get("health_state") or record.get("skill_status") or record.get("status") or "").strip().lower()
+        if state in ("retired", "quarantined"):
+            return True
+        if record.get("retired") or record.get("quarantined"):
+            return True
+    return False
+
+
+def _read_recent_deopt_events(
+    skill_dir: Path,
+    skill_id: str,
+    repo_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    candidates: list[Path] = [skill_dir / "exec_receipts.jsonl"]
+    if repo_root is not None:
+        candidates.append(repo_root / ".ops" / "rsi" / "events.jsonl")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw in lines[-50:]:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+            if payload.get("skill_id") == skill_id or obj.get("skill_id") == skill_id:
+                events.append(obj)
+    return events
+
+
+def detect_degraded_smartscripts(store_dir: Path) -> list[str]:
+    """Return sorted skill IDs in ``store_dir`` currently marked degraded or deopted."""
+    if not store_dir.is_dir():
+        return []
+    degraded: list[str] = []
+    for entry in sorted(store_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        try:
+            health = _read_state_file(entry / "health.json")
+            active = _read_state_file(entry / "active.json")
+        except (OSError, ValueError):
+            continue
+        if _is_skill_vetoed(health, active):
+            continue
+        if _is_skill_degraded(health, active):
+            degraded.append(entry.name)
+    return degraded
+
+
+def _find_stale_index_lock(worktree: Path) -> Path | None:
+    dot_git = worktree / ".git"
+    if dot_git.is_dir():
+        lock = dot_git / "index.lock"
+        return lock if lock.is_file() else None
+    if dot_git.is_file():
+        try:
+            content = dot_git.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in content.splitlines():
+            if line.strip().lower().startswith("gitdir:"):
+                raw = line.split(":", 1)[1].strip()
+                gitdir = Path(raw)
+                if not gitdir.is_absolute():
+                    gitdir = (worktree / gitdir).resolve()
+                lock = gitdir / "index.lock"
+                return lock if lock.is_file() else None
+    return None
+
+
+def diagnose_deopt(
+    skill_id: str,
+    *,
+    store_dir: Path,
+    worktree: Path | None = None,
+    repo_root: Path | None = None,
+) -> DeoptDiagnosis:
+    """Inspect store state, deopt telemetry, and git worktree to classify root cause."""
+    skill_dir = store_dir / skill_id
+    try:
+        health = _read_state_file(skill_dir / "health.json")
+        active = _read_state_file(skill_dir / "active.json")
+    except (OSError, ValueError) as exc:
+        return DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_UNKNOWN_UNSAFE,
+            deopt_code="UNREADABLE_STATE",
+            reason=f"Could not read state files: {exc}",
+            safe_to_repair=False,
+        )
+
+    deopt_code = str(
+        health.get("deopt_code")
+        or health.get("last_deopt_code")
+        or active.get("deopt_code")
+        or active.get("last_deopt_code")
+        or ""
+    ).strip()
+    events = _read_recent_deopt_events(skill_dir, skill_id, repo_root=repo_root)
+    if not deopt_code:
+        for ev in reversed(events):
+            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
+            code = str(payload.get("deopt_code") or "").strip()
+            if code:
+                deopt_code = code
+                break
+
+    evidence: dict[str, Any] = {
+        "health_state": health.get("health_state") or active.get("health_state") or "",
+        "last_error": str(health.get("last_error") or health.get("error_message") or "")[:300],
+        "event_count": len(events),
+    }
+
+    if worktree is None or not worktree.is_dir():
+        return DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_MISSING_PRECONDITION,
+            deopt_code=deopt_code or "MISSING_WORKTREE",
+            reason="No valid worktree directory provided for diagnosis.",
+            safe_to_repair=False,
+            evidence=evidence,
+        )
+
+    stale_lock = _find_stale_index_lock(worktree)
+    ok, status_lines, git_err = _git_status_porcelain(worktree)
+    if not ok:
+        evidence["git_error"] = git_err
+        if stale_lock is not None:
+            return DeoptDiagnosis(
+                skill_id=skill_id,
+                cause_class=CAUSE_STALE_WORKTREE_LOCK,
+                deopt_code=deopt_code or "STALE_INDEX_LOCK",
+                reason=f"Stale git index lock detected: {stale_lock}",
+                artifacts=(str(stale_lock),),
+                safe_to_repair=True,
+                evidence=evidence,
+            )
+        return DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_UNKNOWN_UNSAFE,
+            deopt_code=deopt_code or "GIT_STATUS_FAILED",
+            reason=f"Unable to inspect git worktree status: {git_err}",
+            safe_to_repair=False,
+            evidence=evidence,
+        )
+
+    ephemeral_done: list[str] = []
+    ephemeral_other: list[str] = []
+    unsafe_dirty: list[str] = []
+
+    for line in status_lines:
+        code = line[:2]
+        rel_path = line[3:].strip()
+        if code == "??":
+            kind = _classify_ephemeral_artifact(rel_path)
+            if kind == CAUSE_DIRTY_DONE_JSON:
+                ephemeral_done.append(rel_path)
+            elif kind == CAUSE_UNTRACKED_WORKTREE_ARTIFACT:
+                ephemeral_other.append(rel_path)
+            else:
+                unsafe_dirty.append(line)
+        else:
+            unsafe_dirty.append(line)
+
+    evidence["porcelain_lines"] = status_lines
+    evidence["unsafe_dirty"] = unsafe_dirty
+
+    if unsafe_dirty:
+        return DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_UNKNOWN_UNSAFE,
+            deopt_code=deopt_code or "DIRTY_TRACKED_OR_UNKNOWN",
+            reason="Worktree contains tracked modifications or non-ephemeral untracked files; refusing automatic repair.",
+            artifacts=tuple(unsafe_dirty),
+            safe_to_repair=False,
+            evidence=evidence,
+        )
+
+    if ephemeral_done:
+        return DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_DIRTY_DONE_JSON,
+            deopt_code=deopt_code or "POST_COMMIT_DEOPT",
+            reason="Untracked DONE.json artifact caused dirty-worktree deopt.",
+            artifacts=tuple(ephemeral_done + ephemeral_other),
+            safe_to_repair=True,
+            evidence=evidence,
+        )
+
+    if ephemeral_other:
+        return DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_UNTRACKED_WORKTREE_ARTIFACT,
+            deopt_code=deopt_code or "POST_COMMIT_DEOPT",
+            reason="Untracked ephemeral .ops artifact caused dirty-worktree deopt.",
+            artifacts=tuple(ephemeral_other),
+            safe_to_repair=True,
+            evidence=evidence,
+        )
+
+    if stale_lock is not None:
+        return DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_STALE_WORKTREE_LOCK,
+            deopt_code=deopt_code or "STALE_INDEX_LOCK",
+            reason=f"Stale git index lock detected: {stale_lock}",
+            artifacts=(str(stale_lock),),
+            safe_to_repair=True,
+            evidence=evidence,
+        )
+
+    return DeoptDiagnosis(
+        skill_id=skill_id,
+        cause_class=CAUSE_UNKNOWN_UNSAFE,
+        deopt_code=deopt_code or "UNKNOWN_DEOPT",
+        reason="No known safe precondition defect detected in worktree.",
+        safe_to_repair=False,
+        evidence=evidence,
+    )
+
+
+def synthesize_repair_plan(
+    diagnosis: DeoptDiagnosis,
+    *,
+    worktree: Path | None = None,
+) -> RepairPlan:
+    """Synthesize a safe, idempotent repair plan or refuse fail-closed."""
+    if not diagnosis.safe_to_repair or diagnosis.cause_class not in SAFE_REPAIR_CAUSES:
+        return RepairPlan(
+            skill_id=diagnosis.skill_id,
+            cause_class=diagnosis.cause_class,
+            refused=True,
+            refusal_reason=f"Cause '{diagnosis.cause_class}' is not eligible for automatic repair: {diagnosis.reason}",
+        )
+
+    actions: list[dict[str, Any]] = []
+    targets: list[str] = []
+
+    if diagnosis.cause_class == CAUSE_STALE_WORKTREE_LOCK:
+        for artifact in diagnosis.artifacts:
+            actions.append({"action": "remove_stale_lock", "target": artifact})
+            targets.append(artifact)
+    else:
+        for rel_path in diagnosis.artifacts:
+            if worktree is not None and _is_tracked_file(worktree, rel_path):
+                return RepairPlan(
+                    skill_id=diagnosis.skill_id,
+                    cause_class=diagnosis.cause_class,
+                    refused=True,
+                    refusal_reason=f"Refusing to remove git-tracked file: {rel_path}",
+                )
+            actions.append({"action": "remove_untracked_ephemeral", "target": rel_path})
+            targets.append(rel_path)
+
+    return RepairPlan(
+        skill_id=diagnosis.skill_id,
+        cause_class=diagnosis.cause_class,
+        actions=tuple(actions),
+        target_paths=tuple(targets),
+        refused=False,
+    )
+
+
+def apply_repair_plan(plan: RepairPlan, *, worktree: Path) -> tuple[bool, list[str], str]:
+    """Execute a safe ``RepairPlan`` against ``worktree``. Never touches tracked files."""
+    if plan.refused:
+        return False, [], plan.refusal_reason or "Repair plan was refused."
+
+    applied: list[str] = []
+    for act in plan.actions:
+        kind = str(act.get("action") or "")
+        target = str(act.get("target") or "")
+        if not target:
+            continue
+        if kind == "remove_stale_lock":
+            lock_path = Path(target)
+            if not lock_path.is_absolute():
+                lock_path = worktree / lock_path
+            if lock_path.exists():
+                try:
+                    lock_path.unlink()
+                    applied.append(str(lock_path))
+                except OSError as exc:
+                    return False, applied, f"Failed to remove stale lock {lock_path}: {exc}"
+        elif kind == "remove_untracked_ephemeral":
+            if _is_tracked_file(worktree, target):
+                return False, applied, f"Aborting: target became git-tracked: {target}"
+            path = (worktree / target).resolve()
+            try:
+                path.relative_to(worktree.resolve())
+            except ValueError:
+                return False, applied, f"Aborting: target escapes worktree: {target}"
+            if path.is_file() or path.is_symlink():
+                try:
+                    path.unlink()
+                    applied.append(target)
+                except OSError as exc:
+                    return False, applied, f"Failed to remove ephemeral file {target}: {exc}"
+        else:
+            return False, applied, f"Unsupported repair action: {kind}"
+    return True, applied, ""
+
+
+def shadow_verify_preconditions(
+    skill_id: str,
+    *,
+    worktree: Path,
+    shadow_checker: ShadowChecker | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Verify repaired preconditions in shadow mode before promoting to active."""
+    if shadow_checker is not None:
+        try:
+            ok, details = shadow_checker(skill_id, worktree)
+            return bool(ok), dict(details or {})
+        except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            return False, {"error": f"shadow_checker raised: {exc}"}
+
+    if _find_stale_index_lock(worktree) is not None:
+        return False, {"error": "stale index.lock still present after repair"}
+
+    ok, status_lines, git_err = _git_status_porcelain(worktree)
+    if not ok:
+        return False, {"error": f"git status failed during shadow verify: {git_err}"}
+
+    remaining_ephemeral = [
+        line for line in status_lines
+        if line[:2] == "??" and _classify_ephemeral_artifact(line[3:].strip()) is not None
+    ]
+    if remaining_ephemeral:
+        return False, {
+            "error": "ephemeral artifacts remain after repair",
+            "remaining": remaining_ephemeral,
+        }
+    return True, {"clean_worktree": len(status_lines) == 0, "remaining_lines": status_lines}
+
+
+def promote_smartscript_active(
+    store_dir: Path,
+    skill_id: str,
+    *,
+    diagnosis: DeoptDiagnosis,
+    shadow_details: dict[str, Any],
+) -> Path:
+    """Restore ``health.json`` and ``active.json`` to active/healthy ``$0`` status."""
+    skill_dir = store_dir / skill_id
+    now = _utc_now_iso()
+    with _health_lock(skill_dir):
+        health = _read_state_file(skill_dir / "health.json")
+        active = _read_state_file(skill_dir / "active.json")
+
+        health.update(
+            {
+                "skill_id": skill_id,
+                "health_state": "healthy",
+                "skill_status": "active",
+                "degraded": False,
+                "consecutive_failures": 0,
+                "deopt_code": "",
+                "last_deopt_code": "",
+                "last_healed_utc": now,
+                "healed_by": "deopt_auto_healer",
+                "heal_cause_class": diagnosis.cause_class,
+                "cost_tokens": 0,
+            }
+        )
+        _atomic_write_json(skill_dir / "health.json", health)
+
+        active.update(
+            {
+                "skill_id": skill_id,
+                "health_state": "healthy",
+                "skill_status": "active",
+                "status": "active",
+                "degraded": False,
+                "deopt_code": "",
+                "last_healed_utc": now,
+                "cost_tokens": 0,
+            }
+        )
+        _atomic_write_json(skill_dir / "active.json", active)
+
+        receipt_path = skill_dir / "exec_receipts.jsonl"
+        atomic_append_jsonl(
+            receipt_path,
+            {
+                "schema_version": "1.0",
+                "event": "smartscript.auto_healed",
+                "skill_id": skill_id,
+                "ts_utc": now,
+                "cause_class": diagnosis.cause_class,
+                "deopt_code": diagnosis.deopt_code,
+                "artifacts_repaired": list(diagnosis.artifacts),
+                "shadow_details": dict(shadow_details),
+                "cost_tokens": 0,
+            },
+        )
+    return receipt_path
+
+
+def auto_heal_smartscript(
+    skill_id: str,
+    *,
+    store_dir: Path,
+    worktree: Path | None = None,
+    repo_root: Path | None = None,
+    dry_run: bool = False,
+    shadow_checker: ShadowChecker | None = None,
+) -> AutoHealOutcome:
+    """Run diagnose -> plan -> repair -> shadow-verify -> fail-closed promote."""
+    skill_dir = store_dir / skill_id
+    if not skill_dir.is_dir():
+        diag = DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_MISSING_PRECONDITION,
+            deopt_code="NOT_FOUND",
+            reason=f"Skill directory not found: {skill_dir}",
+            safe_to_repair=False,
+        )
+        return AutoHealOutcome(
+            skill_id=skill_id,
+            healed=False,
+            promoted=False,
+            status="not_found",
+            diagnosis=diag,
+            error=diag.reason,
+        )
+
+    diagnosis = diagnose_deopt(
+        skill_id,
+        store_dir=store_dir,
+        worktree=worktree,
+        repo_root=repo_root,
+    )
+    plan = synthesize_repair_plan(diagnosis, worktree=worktree)
+    if plan.refused:
+        return AutoHealOutcome(
+            skill_id=skill_id,
+            healed=False,
+            promoted=False,
+            status="rejected_unsafe",
+            diagnosis=diagnosis,
+            repair_plan=plan,
+            error=plan.refusal_reason,
+        )
+
+    if dry_run:
+        return AutoHealOutcome(
+            skill_id=skill_id,
+            healed=False,
+            promoted=False,
+            status="dry_run",
+            diagnosis=diagnosis,
+            repair_plan=plan,
+        )
+
+    assert worktree is not None
+    ok_apply, _applied, apply_err = apply_repair_plan(plan, worktree=worktree)
+    if not ok_apply:
+        return AutoHealOutcome(
+            skill_id=skill_id,
+            healed=False,
+            promoted=False,
+            status="rejected_unsafe",
+            diagnosis=diagnosis,
+            repair_plan=plan,
+            error=apply_err,
+        )
+
+    shadow_ok, shadow_details = shadow_verify_preconditions(
+        skill_id,
+        worktree=worktree,
+        shadow_checker=shadow_checker,
+    )
+    if not shadow_ok:
+        return AutoHealOutcome(
+            skill_id=skill_id,
+            healed=False,
+            promoted=False,
+            status="rejected_shadow_failed",
+            diagnosis=diagnosis,
+            repair_plan=plan,
+            shadow_verified=False,
+            shadow_details=shadow_details,
+            error=str(shadow_details.get("error") or "Shadow verification failed."),
+        )
+
+    receipt_path = promote_smartscript_active(
+        store_dir,
+        skill_id,
+        diagnosis=diagnosis,
+        shadow_details=shadow_details,
+    )
+    return AutoHealOutcome(
+        skill_id=skill_id,
+        healed=True,
+        promoted=True,
+        status="healed",
+        diagnosis=diagnosis,
+        repair_plan=plan,
+        shadow_verified=True,
+        shadow_details=shadow_details,
+        receipt_path=str(receipt_path),
+    )
+
+
+def auto_heal_degraded_smartscripts(
+    *,
+    store_dir: Path,
+    worktree: Path | None = None,
+    repo_root: Path | None = None,
+    skill_id: str | None = None,
+    dry_run: bool = False,
+    shadow_checker: ShadowChecker | None = None,
+) -> list[AutoHealOutcome]:
+    """Heal a specific SmartScript or scan and heal all degraded SmartScripts."""
+    targets = [skill_id] if skill_id else detect_degraded_smartscripts(store_dir)
+    return [
+        auto_heal_smartscript(
+            sid,
+            store_dir=store_dir,
+            worktree=worktree,
+            repo_root=repo_root,
+            dry_run=dry_run,
+            shadow_checker=shadow_checker,
+        )
+        for sid in targets
+    ]

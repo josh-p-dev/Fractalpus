@@ -42,7 +42,7 @@ def test_loopback_only_enforcement(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="non-loopback"):
         WatchServer(host="0.0.0.0", port=0, repo_root=tmp_path)
     with pytest.raises(ValueError, match="non-loopback"):
-        WatchServer(host="192.168.1.42", port=0, repo_root=tmp_path)
+        WatchServer(host="203.0.113.42", port=0, repo_root=tmp_path)
 
 
 def test_unlimited_tiles_and_aimd_backpressure(tmp_path: Path) -> None:

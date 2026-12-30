@@ -1,0 +1,807 @@
+"""Unified Multi-Repo Single-Process Autopilot Hub (Issue #4700).
+
+Enrolls an unbounded number of repositories (zero invented caps) into ONE
+resident Python OS process governed by real OS RAM/CPU headroom, crash-safe
+singleton PID locking, strict per-repo fault isolation, lazy subsystem imports,
+and post-tick memory hygiene.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import gc
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from fractalpus.autopilot.cross_os_proc import (
+    atomic_write_lockfile,
+    build_pid_lock_payload,
+    get_process_identity,
+    inspect_pid_lock,
+    interprocess_file_lock,
+    is_pid_alive,
+    reclaim_stale_lockfile,
+    utc_iso,
+    verify_process_ownership,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+HUB_MARKERS: tuple[str, ...] = ("fractalpus", "autopilot")
+MAX_REPO_ERROR_HISTORY: int = 10
+
+
+def resolve_hub_paths(
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+) -> dict[str, Path]:
+    """Resolve machine-scoped hub state, PID lock, stop flag, and log paths."""
+    env_state = os.environ.get("FRACTALPUS_AUTOPILOT_HUB_STATE")
+    env_dir = os.environ.get("FRACTALPUS_AUTOPILOT_HUB_DIR")
+
+    if state_path is not None:
+        resolved_state = Path(state_path).expanduser().resolve()
+        base_dir = resolved_state.parent
+    elif hub_dir is not None:
+        base_dir = Path(hub_dir).expanduser().resolve()
+        resolved_state = base_dir / "autopilot_hub.json"
+    elif env_state:
+        resolved_state = Path(env_state).expanduser().resolve()
+        base_dir = resolved_state.parent
+    elif env_dir:
+        base_dir = Path(env_dir).expanduser().resolve()
+        resolved_state = base_dir / "autopilot_hub.json"
+    elif os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        base_dir = (Path(local_app_data) / "fractalpus").resolve()
+        resolved_state = base_dir / "autopilot_hub.json"
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        base_dir = (Path(xdg) / "fractalpus" if xdg else Path.home() / ".config" / "fractalpus").resolve()
+        resolved_state = base_dir / "autopilot_hub.json"
+
+    stem = resolved_state.stem or "autopilot_hub"
+    return {
+        "dir": base_dir,
+        "state": resolved_state,
+        "lock": base_dir / f"{stem}.lock",
+        "pid": base_dir / f"{stem}.pid",
+        "stop": base_dir / f"{stem}.stop",
+        "log": base_dir / f"{stem}.log",
+    }
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return default
+
+
+def _normalize_repo_key(repo_dir: Path | str) -> str:
+    resolved = str(Path(repo_dir).expanduser().resolve())
+    return os.path.normcase(resolved) if os.name == "nt" else resolved
+
+
+def get_process_rss_mb(pid: int | None = None) -> float | None:
+    """Measure live resident set size (RSS) in MiB for ``pid`` (defaults to current process)."""
+    target_pid = int(pid) if pid is not None else os.getpid()
+    if target_pid <= 0:
+        return None
+
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        rss_bytes = psutil.Process(target_pid).memory_info().rss
+        return round(float(rss_bytes) / (1024.0 * 1024.0), 3)
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        LOGGER.debug("psutil RSS check unavailable for PID %s: %s", target_pid, exc)
+
+    if os.name == "nt":
+        try:
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            process_query_limited = 0x1000
+            process_vm_read = 0x0010
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(process_query_limited | process_vm_read, False, target_pid)
+            if not handle:
+                return None
+            try:
+                counters = _PROCESS_MEMORY_COUNTERS()
+                counters.cb = ctypes.sizeof(counters)
+                ok = psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
+                if not ok:
+                    return None
+                return round(float(counters.WorkingSetSize) / (1024.0 * 1024.0), 3)
+            finally:
+                kernel32.CloseHandle(handle)
+        except (OSError, ValueError, AttributeError, ctypes.ArgumentError) as exc:
+            LOGGER.debug("Win32 GetProcessMemoryInfo failed for PID %s: %s", target_pid, exc)
+            return None
+
+    # POSIX fallback: /proc/<pid>/status then ps
+    status_path = Path(f"/proc/{target_pid}/status")
+    if status_path.is_file():
+        try:
+            for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = float(parts[1])
+                        return round(kb / 1024.0, 3)
+        except OSError:
+            pass
+
+    try:
+        import subprocess
+
+        out = subprocess.check_output(
+            ["ps", "-o", "rss=", "-p", str(target_pid)],
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            text=True,
+        ).strip()
+        if out:
+            return round(float(out) / 1024.0, 3)
+    except (OSError, ValueError, RuntimeError) as exc:
+        LOGGER.debug("ps RSS fallback failed for PID %s: %s", target_pid, exc)
+    return None
+
+
+def _try_blood_s0_tick(repo_dir: Path, entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Optional safe dispatch into native Blood S0 tick fast-path; returns None for Python fallback."""
+    try:
+        from fractalpus import blood_s0  # type: ignore[attr-defined]
+
+        fn = getattr(blood_s0, "run_fast_autopilot_tick", None)
+        if callable(fn):
+            res = fn(str(repo_dir), dict(entry))
+            if isinstance(res, dict):
+                return res
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        LOGGER.debug("Blood S0 fast-path unavailable for %s: %s", repo_dir, exc)
+        return None
+    return None
+
+
+def _empty_registry() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "updated_utc": utc_iso(),
+        "repos": {},
+    }
+
+
+def _load_registry(state_path: Path) -> dict[str, Any]:
+    raw = _read_json(state_path, None)
+    if not isinstance(raw, dict):
+        return _empty_registry()
+    repos = raw.get("repos")
+    if not isinstance(repos, dict):
+        raw["repos"] = {}
+    return raw
+
+
+def _save_registry(state_path: Path, registry: Mapping[str, Any]) -> Path:
+    payload = dict(registry)
+    payload["schema_version"] = 1
+    payload["updated_utc"] = utc_iso()
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    return atomic_write_lockfile(state_path, payload)
+
+
+def enroll_repo(
+    repo_dir: Path | str,
+    *,
+    interval: float = 5.0,
+    dry_run: bool = False,
+    subsystems: Sequence[str] | None = None,
+    preset: str | None = None,
+    shifts_dir: Path | str | None = None,
+    force_merge_train: bool = False,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically enroll (or update) a repository in the shared hub registry.
+
+    Zero invented repo caps: any number of repositories may be enrolled.
+    """
+    paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+    resolved_repo = Path(repo_dir).expanduser().resolve()
+    key = _normalize_repo_key(resolved_repo)
+    now = utc_iso()
+
+    with interprocess_file_lock(paths["lock"]):
+        registry = _load_registry(paths["state"])
+        repos = registry.setdefault("repos", {})
+        existing = repos.get(key) if isinstance(repos.get(key), dict) else {}
+        entry = {
+            "repo_dir": str(resolved_repo),
+            "repo_key": key,
+            "interval": max(0.05, float(interval)),
+            "dry_run": bool(dry_run),
+            "subsystems": [str(s) for s in subsystems] if subsystems is not None else None,
+            "preset": str(preset) if preset else None,
+            "shifts_dir": str(Path(shifts_dir).expanduser().resolve()) if shifts_dir else None,
+            "force_merge_train": bool(force_merge_train),
+            "enrolled_utc": str(existing.get("enrolled_utc") or now),
+            "updated_utc": now,
+            "tick_count": int(existing.get("tick_count") or 0),
+            "status": str(existing.get("status") or "enrolled"),
+            "last_tick_utc": str(existing.get("last_tick_utc") or ""),
+            "last_errors": list(existing.get("last_errors") or [])[-MAX_REPO_ERROR_HISTORY:],
+        }
+        repos[key] = entry
+        _save_registry(paths["state"], registry)
+        return dict(entry)
+
+
+def unenroll_repo(
+    repo_dir: Path | str,
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically remove a repository from the shared hub registry."""
+    paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+    key = _normalize_repo_key(repo_dir)
+    with interprocess_file_lock(paths["lock"]):
+        registry = _load_registry(paths["state"])
+        repos = registry.setdefault("repos", {})
+        removed = repos.pop(key, None)
+        _save_registry(paths["state"], registry)
+        return {
+            "ok": True,
+            "removed": removed is not None,
+            "repo_dir": str(Path(repo_dir).expanduser().resolve()),
+            "remaining_count": len(repos),
+        }
+
+
+def list_enrolled_repos(
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return all currently enrolled repository entries."""
+    paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+    registry = _load_registry(paths["state"])
+    repos = registry.get("repos") or {}
+    return [dict(v) for v in repos.values() if isinstance(v, dict)]
+
+
+def inspect_hub_status(
+    repo_dir: Path | str | None = None,
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Inspect singleton hub PID lock, live RSS, and enrolled repositories."""
+    paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+    lock_check = inspect_pid_lock(paths["pid"])
+    hub_pid = int(lock_check.pid) if lock_check.is_active and lock_check.pid else None
+    hub_alive = bool(lock_check.is_active and hub_pid is not None)
+    repos = list_enrolled_repos(state_path=paths["state"], hub_dir=paths["dir"])
+    rss_mb = get_process_rss_mb(hub_pid) if hub_alive and hub_pid is not None else None
+
+    result: dict[str, Any] = {
+        "hub_mode": True,
+        "hub_pid": hub_pid,
+        "hub_alive": hub_alive,
+        "hub_status": "running" if hub_alive else "stopped",
+        "hub_rss_mb": rss_mb,
+        "state_path": str(paths["state"]),
+        "pid_path": str(paths["pid"]),
+        "log_path": str(paths["log"]),
+        "enrolled_repos_count": len(repos),
+        "enrolled_repos": repos,
+    }
+    if repo_dir is not None:
+        key = _normalize_repo_key(repo_dir)
+        matched = next((r for r in repos if _normalize_repo_key(r.get("repo_dir", "")) == key), None)
+        result["repo_enrolled"] = matched is not None
+        result["repo_entry"] = matched
+    return result
+
+
+def _terminate_hub_pid(pid: int, lock_data: Mapping[str, Any] | None) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    ok, reason = verify_process_ownership(
+        pid,
+        lock_data,
+        identity_fn=get_process_identity,
+    )
+    if not ok:
+        LOGGER.warning("Refusing to terminate hub PID %d: %s", pid, reason)
+        return False
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        psutil.Process(pid).terminate()
+        return True
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        LOGGER.debug("psutil terminate failed for hub PID %s: %s", pid, exc)
+    try:
+        sig = getattr(signal, "SIGTERM", signal.SIGINT)
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def stop_hub(
+    timeout: float = 5.0,
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Gracefully stop the singleton multi-repo hub daemon."""
+    paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+    paths["dir"].mkdir(parents=True, exist_ok=True)
+    lock_check = inspect_pid_lock(paths["pid"])
+
+    if not lock_check.is_active or lock_check.pid is None:
+        try:
+            paths["pid"].unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            paths["stop"].unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {
+            "ok": True,
+            "was_running": False,
+            "stopped_pid": None,
+            "status": "stopped",
+        }
+
+    target_pid = int(lock_check.pid)
+    try:
+        paths["stop"].write_text(utc_iso(), encoding="utf-8")
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    while time.monotonic() < deadline:
+        if not is_pid_alive(target_pid):
+            break
+        time.sleep(0.05)
+
+    if is_pid_alive(target_pid):
+        _terminate_hub_pid(target_pid, lock_check.data)
+        term_deadline = time.monotonic() + 2.0
+        while time.monotonic() < term_deadline:
+            if not is_pid_alive(target_pid):
+                break
+            time.sleep(0.05)
+
+    alive_after = is_pid_alive(target_pid)
+    if not alive_after:
+        try:
+            paths["pid"].unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            paths["stop"].unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    return {
+        "ok": not alive_after,
+        "was_running": True,
+        "stopped_pid": target_pid,
+        "status": "stopped" if not alive_after else "stop_timeout",
+    }
+
+
+def start_hub_daemon(
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+    poll_interval: float = 0.25,
+    wait_timeout: float = 0.5,
+) -> dict[str, Any]:
+    """Ensure the single detached multi-repo hub daemon process is running."""
+    paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+    paths["dir"].mkdir(parents=True, exist_ok=True)
+
+    pid_check = reclaim_stale_lockfile(paths["pid"])
+    if pid_check.get("active_pid") is not None:
+        existing_data = (pid_check.get("inspection") or {}).get("data") or {}
+        return {
+            "ok": True,
+            "already_running": True,
+            "background": True,
+            "detached": True,
+            "hub_mode": True,
+            "hub_pid": int(pid_check["active_pid"]),
+            "pid": int(pid_check["active_pid"]),
+            "status": "running",
+            "started_utc": str(existing_data.get("started_utc") or ""),
+            "pid_path": str(paths["pid"]),
+            "state_path": str(paths["state"]),
+            "log_path": str(paths["log"]),
+        }
+
+    try:
+        paths["stop"].unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    cmd = [
+        sys.executable,
+        "-B",
+        "-m",
+        "fractalpus.cli",
+        "autopilot",
+        "hub-run",
+        "--hub-state",
+        str(paths["state"]),
+        "--interval",
+        str(max(0.05, float(poll_interval))),
+    ]
+    pkg_root = Path(__file__).resolve().parents[2]
+    from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
+        spawn_detached_autopilot,
+    )
+
+    proc, spawn_telemetry = spawn_detached_autopilot(cmd, cwd=pkg_root)
+
+    deadline = time.monotonic() + max(0.05, float(wait_timeout))
+    winning_pid: int | None = None
+    while time.monotonic() < deadline:
+        check = inspect_pid_lock(paths["pid"])
+        if check.is_active and check.pid is not None:
+            winning_pid = int(check.pid)
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+
+    exit_code = proc.poll()
+    if winning_pid is not None:
+        return {
+            "ok": True,
+            "already_running": winning_pid != int(proc.pid),
+            "background": True,
+            "detached": True,
+            "hub_mode": True,
+            "hub_pid": winning_pid,
+            "pid": winning_pid,
+            "status": "running",
+            "pid_path": str(paths["pid"]),
+            "state_path": str(paths["state"]),
+            "log_path": str(paths["log"]),
+            **spawn_telemetry,
+        }
+
+    if exit_code is not None and exit_code != 0:
+        return {
+            "ok": False,
+            "already_running": False,
+            "background": True,
+            "detached": True,
+            "hub_mode": True,
+            "hub_pid": int(proc.pid),
+            "pid": int(proc.pid),
+            "status": "failed",
+            "exit_code": int(exit_code),
+            "error": f"hub_exited_with_code_{exit_code}",
+            "pid_path": str(paths["pid"]),
+            "state_path": str(paths["state"]),
+            "log_path": str(paths["log"]),
+            **spawn_telemetry,
+        }
+
+    return {
+        "ok": True,
+        "already_running": False,
+        "background": True,
+        "detached": True,
+        "hub_mode": True,
+        "hub_pid": int(proc.pid),
+        "pid": int(proc.pid),
+        "status": "running",
+        "pid_path": str(paths["pid"]),
+        "state_path": str(paths["state"]),
+        "log_path": str(paths["log"]),
+        **spawn_telemetry,
+    }
+
+
+def write_hub_repo_heartbeat(
+    repo_dir: Path | str,
+    *,
+    hub_pid: int,
+    status: str,
+    tick_count: int,
+    last_tick_utc: str,
+    duration_ms: float = 0.0,
+    last_errors: Sequence[str] = (),
+    active_subsystems: Sequence[str] | None = None,
+    dry_run: bool = False,
+) -> Path:
+    """Atomically write per-repo `.ops/autopilot_daemon.json` heartbeat owned by the hub."""
+    ops_dir = Path(repo_dir) / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    status_path = ops_dir / "autopilot_daemon.json"
+    existing = _read_json(status_path, {})
+    if not isinstance(existing, dict):
+        existing = {}
+    payload: dict[str, Any] = {
+        **existing,
+        "pid": int(hub_pid),
+        "hub_pid": int(hub_pid),
+        "hub_mode": True,
+        "status": str(status),
+        "last_tick_utc": str(last_tick_utc),
+        "tick_count": int(tick_count),
+        "duration_ms": round(float(duration_ms), 3),
+        "tick_latency_ms": round(float(duration_ms), 3),
+        "dry_run": bool(dry_run),
+        "last_errors": list(last_errors)[-MAX_REPO_ERROR_HISTORY:],
+    }
+    if active_subsystems is not None:
+        payload["active_subsystems"] = list(active_subsystems)
+    return atomic_write_lockfile(status_path, payload)
+
+
+class MultiRepoAutopilotHub:
+    """Single-process round-robin autopilot hub serving N enrolled repositories."""
+
+    def __init__(
+        self,
+        *,
+        state_path: Path | str | None = None,
+        hub_dir: Path | str | None = None,
+        poll_interval: float = 0.25,
+        tick_fn: Callable[[Path, Mapping[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
+        self.paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+        self.poll_interval = max(0.05, float(poll_interval))
+        self._tick_fn = tick_fn
+        self._stop_event = threading.Event()
+        self._next_due: dict[str, float] = {}
+        self._supervisors: dict[str, Any] = {}
+        self._hub_pid = os.getpid()
+        self._started_utc = utc_iso()
+
+    def _acquire_lock(self) -> bool:
+        self.paths["dir"].mkdir(parents=True, exist_ok=True)
+        with interprocess_file_lock(self.paths["lock"]):
+            check = reclaim_stale_lockfile(self.paths["pid"])
+            active = check.get("active_pid")
+            if active is not None and int(active) != os.getpid():
+                return False
+            payload = build_pid_lock_payload(
+                pid=os.getpid(),
+                started_utc=self._started_utc,
+                extra={"hub_mode": True, "state_path": str(self.paths["state"])},
+            )
+            atomic_write_lockfile(self.paths["pid"], payload)
+            return True
+
+    def _release_lock(self) -> None:
+        try:
+            check = inspect_pid_lock(self.paths["pid"])
+            if check.pid == os.getpid():
+                self.paths["pid"].unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            self.paths["stop"].unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _default_tick(self, repo_dir: Path, entry: Mapping[str, Any]) -> dict[str, Any]:
+        # Optional Blood S0 native fast-path
+        fast = _try_blood_s0_tick(repo_dir, entry)
+        if fast is not None:
+            return fast
+
+        key = _normalize_repo_key(repo_dir)
+        sup = self._supervisors.get(key)
+        if sup is None:
+            # Lazy import to keep baseline resident RSS lean
+            from fractalpus.autopilot.daemon_supervisor import (
+                AutopilotDaemonSupervisor,
+                resolve_preset_subsystems,
+            )
+
+            subsystems = entry.get("subsystems")
+            preset = entry.get("preset")
+            if subsystems is None and preset:
+                subsystems = resolve_preset_subsystems(str(preset), None)
+            sup = AutopilotDaemonSupervisor(
+                repo_dir=repo_dir,
+                interval_seconds=float(entry.get("interval") or 5.0),
+                shifts_dir=entry.get("shifts_dir"),
+                subsystems=subsystems,
+                force_merge_train=bool(entry.get("force_merge_train", False)),
+            )
+            self._supervisors[key] = sup
+
+        res = sup.tick(dry_run=bool(entry.get("dry_run", False)))
+        return res if isinstance(res, dict) else {"status": "running"}
+
+    def _update_repo_telemetry(
+        self,
+        key: str,
+        *,
+        status: str,
+        tick_count: int,
+        last_tick_utc: str,
+        errors: list[str],
+    ) -> None:
+        with interprocess_file_lock(self.paths["lock"]):
+            registry = _load_registry(self.paths["state"])
+            repos = registry.setdefault("repos", {})
+            if key in repos and isinstance(repos[key], dict):
+                repos[key]["status"] = status
+                repos[key]["tick_count"] = tick_count
+                repos[key]["last_tick_utc"] = last_tick_utc
+                repos[key]["last_errors"] = errors[-MAX_REPO_ERROR_HISTORY:]
+                repos[key]["updated_utc"] = utc_iso()
+                _save_registry(self.paths["state"], registry)
+
+    def run_once(self) -> list[dict[str, Any]]:
+        """Execute one due round-robin pass across all enrolled repositories with fault isolation."""
+        repos = list_enrolled_repos(state_path=self.paths["state"], hub_dir=self.paths["dir"])
+        active_keys = {_normalize_repo_key(r["repo_dir"]) for r in repos if r.get("repo_dir")}
+        # Prune cached supervisors for unenrolled repos to free RAM
+        for stale_key in list(self._supervisors.keys()):
+            if stale_key not in active_keys:
+                self._supervisors.pop(stale_key, None)
+                self._next_due.pop(stale_key, None)
+
+        now = time.monotonic()
+        receipts: list[dict[str, Any]] = []
+        tick_fn = self._tick_fn or self._default_tick
+
+        for entry in repos:
+            if self._stop_event.is_set() or self.paths["stop"].is_file():
+                break
+            raw_repo = entry.get("repo_dir")
+            if not raw_repo:
+                continue
+            repo_dir = Path(str(raw_repo))
+            key = _normalize_repo_key(repo_dir)
+            interval = max(0.05, float(entry.get("interval") or 5.0))
+            due_at = self._next_due.get(key, 0.0)
+            if now < due_at:
+                continue
+
+            tick_count = int(entry.get("tick_count") or 0) + 1
+            errors = list(entry.get("last_errors") or [])[-MAX_REPO_ERROR_HISTORY:]
+            started = time.perf_counter()
+            tick_utc = utc_iso()
+            status = "running"
+
+            try:
+                res = tick_fn(repo_dir, entry)
+                tick_errors = res.get("last_errors") if isinstance(res, dict) else None
+                if isinstance(tick_errors, list) and tick_errors:
+                    status = "degraded"
+                    for err in tick_errors:
+                        errors.append(str(err))
+                    errors = errors[-MAX_REPO_ERROR_HISTORY:]
+                else:
+                    raw_status = str(res.get("status") or "running") if isinstance(res, dict) else "running"
+                    status = "degraded" if raw_status in {"degraded", "error", "failed"} else "running"
+            except Exception as exc:
+                status = "degraded"
+                errors.append(f"{type(exc).__name__}: {exc}")
+                errors = errors[-MAX_REPO_ERROR_HISTORY:]
+                LOGGER.exception("Hub fault-isolated tick error for repo %s", repo_dir)
+
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            self._next_due[key] = time.monotonic() + interval
+
+            try:
+                write_hub_repo_heartbeat(
+                    repo_dir,
+                    hub_pid=self._hub_pid,
+                    status=status,
+                    tick_count=tick_count,
+                    last_tick_utc=tick_utc,
+                    duration_ms=duration_ms,
+                    last_errors=errors,
+                    active_subsystems=entry.get("subsystems"),
+                    dry_run=bool(entry.get("dry_run", False)),
+                )
+            except (OSError, ValueError, TypeError) as exc:
+                LOGGER.warning("Failed to write hub heartbeat for %s: %s", repo_dir, exc)
+
+            try:
+                self._update_repo_telemetry(
+                    key,
+                    status=status,
+                    tick_count=tick_count,
+                    last_tick_utc=tick_utc,
+                    errors=errors,
+                )
+            except (OSError, ValueError, TypeError) as exc:
+                LOGGER.warning("Failed to update hub registry for %s: %s", repo_dir, exc)
+
+            receipts.append(
+                {
+                    "repo_dir": str(repo_dir),
+                    "status": status,
+                    "tick_count": tick_count,
+                    "duration_ms": round(duration_ms, 3),
+                    "error_count": len(errors),
+                }
+            )
+
+        if receipts:
+            # Post-tick memory hygiene
+            gc.collect()
+        return receipts
+
+    def run_forever(self, *, max_cycles: int | None = None) -> dict[str, Any]:
+        """Acquire singleton hub PID lock and run the round-robin loop until stopped."""
+        if not self._acquire_lock():
+            return {
+                "ok": True,
+                "already_running": True,
+                "status": "already_running",
+                "hub_pid": None,
+            }
+
+        def _handle_stop(_signum: int, _frame: Any) -> None:
+            self._stop_event.set()
+
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    signal.signal(sig, _handle_stop)
+                except (ValueError, OSError):
+                    pass
+
+        cycles = 0
+        try:
+            while not self._stop_event.is_set():
+                if self.paths["stop"].is_file():
+                    break
+                self.run_once()
+                cycles += 1
+                if max_cycles is not None and cycles >= max_cycles:
+                    break
+                self._stop_event.wait(timeout=self.poll_interval)
+        finally:
+            self._release_lock()
+
+        return {
+            "ok": True,
+            "status": "stopped",
+            "hub_pid": self._hub_pid,
+            "cycles": cycles,
+        }

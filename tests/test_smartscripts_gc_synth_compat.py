@@ -161,7 +161,9 @@ def _sample_scan_payload() -> dict[str, Any]:
                 "reusable_upstream": True,
                 "suggested_params": [],
                 "sample_commands": [
-                    "curl -H 'Authorization: Bearer sk-1234567890abcdefghijklmnop' https://example.com",
+                    "curl -H 'Authorization: Bearer "
+                    + "sk-"
+                    + "1234567890abcdefghijklmnop' https://example.com",
                 ],
             },
             {

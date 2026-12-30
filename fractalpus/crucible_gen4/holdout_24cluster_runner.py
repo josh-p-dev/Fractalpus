@@ -22,17 +22,17 @@ Pure Python 3.10+ stdlib + in-repo Fractalpus imports only.
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
 import hmac
 import json
 import math
 import os
-from pathlib import Path
 import secrets
 import subprocess
 import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -44,10 +44,10 @@ from fractalpus.crucible_gen4.holdout_contamination_guard import (
     verify_clean_holdout_preflight,
 )
 from fractalpus.crucible_gen4.slim_tablet_bon_solver import (
-    CrucibleClusterV2,
-    HoldoutV2SealError,
     _FORBIDDEN_CODE_CALLS,
     _FORBIDDEN_CODE_MODULES,
+    CrucibleClusterV2,
+    HoldoutV2SealError,
     build_crucible_v2_corpus,
     compute_split_v2,
     final_holdout_v2,
@@ -58,6 +58,7 @@ from fractalpus.octopus_ledger.emitter import (
     PROVENANCE_LIVE,
     PROVENANCE_SYNTHETIC,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 # ---------------------------------------------------------------------------
 # 1. Constants & Exception
@@ -631,9 +632,6 @@ def _default_blind_witness_scorer(
     except (TypeError, ValueError):
         return {"passed": False, "score": 0.0}
 
-    popen_kwargs: dict[str, Any] = (
-        {"creationflags": 0x08000000} if os.name == "nt" else {}
-    )
     try:
         proc = subprocess.run(
             [sys.executable, "-I", "-c", _SANDBOX_ORACLE_SCRIPT],
@@ -642,7 +640,8 @@ def _default_blind_witness_scorer(
             text=True,
             encoding="utf-8",
             timeout=timeout_s,
-            **popen_kwargs,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return {"passed": False, "score": 0.0}
@@ -793,8 +792,43 @@ def _validate_arm_budget(
 
 
 # ---------------------------------------------------------------------------
-# 5. Pairwise E-Value Engine
+# 5. Pairwise E-Value & Statistical Confidence Interval Engine
 # ---------------------------------------------------------------------------
+
+
+def compute_wilson_ci(
+    successes: int,
+    total: int,
+    *,
+    z: float = 1.959963984540054,
+) -> dict[str, Any]:
+    """Compute a pure-stdlib Wilson score binomial confidence interval."""
+    if total <= 0:
+        return {
+            "rate": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "n": total,
+            "successes": successes,
+            "confidence_level": 0.95,
+        }
+    p = max(0.0, min(1.0, successes / float(total)))
+    z2 = z * z
+    denom = 1.0 + z2 / float(total)
+    center = (p + z2 / (2.0 * float(total))) / denom
+    half_width = (
+        z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * float(total))) / float(total))
+    ) / denom
+    ci_low = max(0.0, min(1.0, center - half_width))
+    ci_high = max(0.0, min(1.0, center + half_width))
+    return {
+        "rate": round(p, 6),
+        "ci_low": round(ci_low, 6),
+        "ci_high": round(ci_high, 6),
+        "n": total,
+        "successes": successes,
+        "confidence_level": 0.95,
+    }
 
 
 def _compute_pairwise_e_values(
@@ -1028,11 +1062,10 @@ def run_24cluster_5arm_crucible(
         else (_canonical_burn_root(eff_repo_root) / "benchmarks" / "rev75_gen4_crucible_v2")
     )
     burn_lock_path = eff_burn_dir / f".holdout_v2_burn_{verified_seal[:16]}.lock"
-    if mode == "live":
-        if burn_lock_path.exists():
-            raise HoldoutBurnLockError(
-                f"Single-use holdout_v2 burn guard: holdout already consumed ({burn_lock_path})"
-            )
+    if mode == "live" and burn_lock_path.exists():
+        raise HoldoutBurnLockError(
+            f"Single-use holdout_v2 burn guard: holdout already consumed ({burn_lock_path})"
+        )
 
     # Always evaluate training clusters before holdout clusters so training qualification runs first.
     ordered_clusters = tuple(
@@ -1165,25 +1198,48 @@ def run_24cluster_5arm_crucible(
 
     per_arm_summary: dict[str, dict[str, Any]] = {}
     n_clusters = len(outcomes_by_cluster)
+    n_train = len(train_outcomes)
+    n_holdout = len(holdout_outcomes)
     for arm_name in CANONICAL_FIVE_ARMS:
         arm_outcomes = [cmap[arm_name] for cmap in outcomes_by_cluster]
         pass_count = sum(1 for o in arm_outcomes if o.passed)
-        mean_score = (
-            round(sum(o.score for o in arm_outcomes) / float(n_clusters), 6)
-            if n_clusters > 0
-            else 0.0
-        )
+        if n_clusters > 0:
+            raw_mean = sum(o.score for o in arm_outcomes) / float(n_clusters)
+            mean_score = round(raw_mean, 6)
+            variance = (
+                sum((o.score - raw_mean) ** 2 for o in arm_outcomes) / float(n_clusters)
+            )
+            std_dev = math.sqrt(variance)
+        else:
+            mean_score = 0.0
+            std_dev = 0.0
         total_tokens = sum(o.tokens_used for o in arm_outcomes)
         total_wall_clock_s = round(sum(o.wall_clock_s for o in arm_outcomes), 6)
+        h_pass = sum(1 for cmap in holdout_outcomes if cmap[arm_name].passed)
+        if n_train > 0 and n_holdout > 0:
+            t_pass = sum(1 for cmap in train_outcomes if cmap[arm_name].passed)
+            train_pass_rate = t_pass / float(n_train)
+            holdout_pass_rate = h_pass / float(n_holdout)
+            generalization_gap: float | None = round(
+                train_pass_rate - holdout_pass_rate, 6
+            )
+        else:
+            generalization_gap = None
         per_arm_summary[arm_name] = {
             "pass_count": pass_count,
             "mean_score": mean_score,
             "total_tokens": total_tokens,
             "total_wall_clock_s": total_wall_clock_s,
             "model_id": eff_budget.model_id,
+            "n_clusters": n_clusters,
+            "pass_rate_wilson_ci": compute_wilson_ci(pass_count, n_clusters),
+            "score_std": round(std_dev, 6),
+            "holdout_pass_count": h_pass,
+            "holdout_n": n_holdout,
+            "holdout_wilson_ci": compute_wilson_ci(h_pass, n_holdout),
+            "generalization_gap": generalization_gap,
         }
 
-    n_train = len(train_outcomes)
     train_summary: dict[str, Any] = {
         "cluster_count": n_train,
         "per_arm": {
@@ -1277,6 +1333,7 @@ __all__ = [
     "MatchedBudgetViolationError",
     "PairwiseEValueResult",
     "compute_24cluster_receipt_seal",
+    "compute_wilson_ci",
     "final_holdout_v2",
     "run_24cluster_5arm_crucible",
     "verify_24cluster_receipt_seal",

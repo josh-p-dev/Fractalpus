@@ -682,13 +682,11 @@ def run_real_daw_docker_seat(
         'if [ -n "$setup_wid" ]; then '
         'xdotool windowactivate --sync "$setup_wid" >/dev/null 2>&1 || true; '
         "sleep 0.3; "
-        "xdotool key --clearmodifiers Return >/dev/null 2>&1 || true; "
-        "sleep 0.8; "
         "fi; "
         "xdotool mousemove --sync 718 577 click 1 >/dev/null 2>&1 || true; "
+        "sleep 2; "
+        "xdotool key Return >/dev/null 2>&1 || true; "
         "sleep 1.0; "
-        "xdotool key --clearmodifiers Return >/dev/null 2>&1 || true; "
-        "sleep 1.5; "
         "wid=$(xdotool search --onlyvisible --class lmms 2>/dev/null | tail -n 1); "
         '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
         if daw_name == "lmms"
@@ -718,9 +716,9 @@ def run_real_daw_docker_seat(
         "xprop -root _NET_ACTIVE_WINDOW WM_CLASS 2>/dev/null || true; "
         "fi; "
         "sleep 1; "
-        f"{lmms_dismiss_dialog_cmd}"
         f"ffmpeg -y -f x11grab -video_size 1280x720 -i :{display}.0 -frames:v 1 "
         f"/workspace/out/{daw_name}_before.png >/dev/null 2>&1 || true; "
+        f"{lmms_dismiss_dialog_cmd}"
         "sh /workspace/out/xtest_actions.sh >/dev/null 2>&1 || true; "
         '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
         "xdotool key F9 >/dev/null 2>&1 || true; "

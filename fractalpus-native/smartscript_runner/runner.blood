@@ -1,0 +1,228 @@
+@derive(std.Json)
+pub struct StepResult {
+    pub id: str
+    pub ok: bool
+    pub exit_code: i64
+    pub output: str
+    pub elapsed_us: u64
+}
+
+@derive(std.Json)
+pub struct RunResponse {
+    pub schema_version: str
+    pub ok: bool
+    pub backend: str
+    pub workflow_id: str
+    pub execution_order: Vec<str>
+    pub waves: Vec<Vec<str>>
+    pub steps: Vec<StepResult>
+    pub elapsed_us: u64
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct BenchResponse {
+    pub schema_version: str
+    pub ok: bool
+    pub backend: str
+    pub workflow_id: str
+    pub iterations: u64
+    pub step_count: u64
+    pub total_us: u64
+    pub min_us: u64
+    pub median_us: u64
+    pub p95_us: u64
+    pub max_us: u64
+    pub per_step_us: f64
+    pub sub_millisecond: bool
+    pub error: str
+    pub error_code: str
+}
+
+priv fn run_step(spec: StepSpec, dry_run: bool) -> StepResult {
+    let t0 = std.perf.now_ns()
+    let kind = spec.kind.trim()
+    let output = if (kind == "noop") {
+        ""
+    } else if (kind == "echo") {
+        spec.payload.clone()
+    } else if (kind == "pure_transform") {
+        spec.payload.trim()
+    } else if (kind == "command") {
+        if (dry_run) {
+            "dry_run:${spec.command}"
+        } else {
+            "envelope:${spec.command}"
+        }
+    } else {
+        "ok:${spec.id}"
+    }
+    let t1 = std.perf.now_ns()
+    let elapsed_us = if (t1 >= t0) { (t1 - t0) / 1000 } else { 0 }
+    StepResult {
+        id: spec.id.clone()
+        ok: true
+        exit_code: 0
+        output: output
+        elapsed_us: elapsed_us
+    }
+}
+
+pub fn execute_workflow(spec: WorkflowSpec, force_dry_run: bool) -> RunResponse needs { std.sys.Random } {
+    let t0 = std.perf.now_ns()
+    let dag = validate_dag(spec.steps.view_of())
+    if (!dag.ok) {
+        let t1 = std.perf.now_ns()
+        let elapsed_us = if (t1 >= t0) { (t1 - t0) / 1000 } else { 0 }
+        return RunResponse {
+            schema_version: "smartscript.v2"
+            ok: false
+            backend: "blood_native"
+            workflow_id: spec.workflow_id.clone()
+            execution_order: []
+            waves: []
+            steps: []
+            elapsed_us: elapsed_us
+            error: dag.error
+            error_code: dag.error_code
+        }
+    }
+
+    let id_to_idx: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => {
+            let t1 = std.perf.now_ns()
+            let elapsed_us = if (t1 >= t0) { (t1 - t0) / 1000 } else { 0 }
+            return RunResponse {
+                schema_version: "smartscript.v2"
+                ok: false
+                backend: "blood_native"
+                workflow_id: spec.workflow_id.clone()
+                execution_order: []
+                waves: []
+                steps: []
+                elapsed_us: elapsed_us
+                error: "failed to initialize secure map"
+                error_code: "RNG_ERROR"
+            }
+        }
+    }
+    for i in 0..spec.steps.len() {
+        id_to_idx.insert(spec.steps[i].id.clone(), i)
+    }
+
+    let dry_run = force_dry_run || spec.dry_run
+    let results: Vec<StepResult> = Vec.with_capacity(dag.execution_order.len())
+    for sid in dag.execution_order {
+        let idx_opt = id_to_idx.get_cloned(sid)
+        if (idx_opt is .Some(idx)) {
+            results.push(run_step(spec.steps[idx], dry_run))
+        }
+    }
+
+    let t1 = std.perf.now_ns()
+    let elapsed_us = if (t1 >= t0) { (t1 - t0) / 1000 } else { 0 }
+    RunResponse {
+        schema_version: "smartscript.v2"
+        ok: true
+        backend: "blood_native"
+        workflow_id: spec.workflow_id.clone()
+        execution_order: dag.execution_order
+        waves: dag.waves
+        steps: results
+        elapsed_us: elapsed_us
+        error: ""
+        error_code: ""
+    }
+}
+
+pub fn validate_workflow(spec: WorkflowSpec) -> RunResponse needs { std.sys.Random } {
+    let t0 = std.perf.now_ns()
+    let dag = validate_dag(spec.steps.view_of())
+    let t1 = std.perf.now_ns()
+    let elapsed_us = if (t1 >= t0) { (t1 - t0) / 1000 } else { 0 }
+    RunResponse {
+        schema_version: "smartscript.v2"
+        ok: dag.ok
+        backend: "blood_native"
+        workflow_id: spec.workflow_id.clone()
+        execution_order: dag.execution_order
+        waves: dag.waves
+        steps: []
+        elapsed_us: elapsed_us
+        error: dag.error
+        error_code: dag.error_code
+    }
+}
+
+pub fn bench_workflow(spec: WorkflowSpec, iterations_override: u64, force_dry_run: bool) -> BenchResponse needs { std.sys.Random } {
+    let iterations = if (iterations_override > 0) {
+        iterations_override
+    } else if (spec.iterations > 0) {
+        spec.iterations
+    } else {
+        100
+    }
+    let step_count = spec.steps.len()
+
+    // Warmup/validate once
+    let dag_check = validate_dag(spec.steps.view_of())
+    if (!dag_check.ok) {
+        return BenchResponse {
+            schema_version: "smartscript.v2"
+            ok: false
+            backend: "blood_native"
+            workflow_id: spec.workflow_id.clone()
+            iterations: iterations
+            step_count: step_count
+            total_us: 0
+            min_us: 0
+            median_us: 0
+            p95_us: 0
+            max_us: 0
+            per_step_us: 0.0
+            sub_millisecond: false
+            error: dag_check.error
+            error_code: dag_check.error_code
+        }
+    }
+
+    let samples: Vec<u64> = Vec.with_capacity(iterations)
+    let total_start = std.perf.now_ns()
+    for _ in 0..iterations {
+        let t0 = std.perf.now_ns()
+        let _ = execute_workflow(spec, force_dry_run)
+        let t1 = std.perf.now_ns()
+        let us = if (t1 >= t0) { (t1 - t0) / 1000 } else { 0 }
+        samples.push(us)
+    }
+    let total_end = std.perf.now_ns()
+    let total_us = if (total_end >= total_start) { (total_end - total_start) / 1000 } else { 0 }
+
+    samples.sort()
+    let min_us = if (iterations > 0) { samples[0] } else { 0 }
+    let max_us = if (iterations > 0) { samples[iterations - 1] } else { 0 }
+    let median_us = if (iterations > 0) { samples[iterations / 2] } else { 0 }
+    let p95_idx = if (iterations > 0) { ((iterations - 1) * 95) / 100 } else { 0 }
+    let p95_us = if (iterations > 0) { samples[p95_idx] } else { 0 }
+    let denom = if (step_count > 0) { step_count.to_f64() } else { 1.0 }
+    let per_step_us = median_us.to_f64() / denom
+
+    BenchResponse {
+        schema_version: "smartscript.v2"
+        ok: true
+        backend: "blood_native"
+        workflow_id: spec.workflow_id.clone()
+        iterations: iterations
+        step_count: step_count
+        total_us: total_us
+        min_us: min_us
+        median_us: median_us
+        p95_us: p95_us
+        max_us: max_us
+        per_step_us: per_step_us
+        sub_millisecond: median_us < 1000
+        error: ""
+        error_code: ""
+    }
+}

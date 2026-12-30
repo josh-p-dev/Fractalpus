@@ -1,0 +1,164 @@
+@derive(std.Json)
+pub struct StepSpec {
+    pub id: str
+    pub kind: str
+    pub depends_on: Vec<str>
+    pub command: str
+    pub payload: str
+}
+
+@derive(std.Json)
+pub struct WorkflowSpec {
+    pub schema_version: str
+    pub workflow_id: str
+    pub dry_run: bool
+    pub iterations: u64
+    pub steps: Vec<StepSpec>
+}
+
+pub struct DagValidation {
+    pub ok: bool
+    pub execution_order: Vec<str>
+    pub waves: Vec<Vec<str>>
+    pub error: str
+    pub error_code: str
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw = std.bytes.of_str(s)
+    for b in raw {
+        if (b >= 65 && b <= 90) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn check_canon_law_1(command: str) -> Option<str> {
+    if (command.is_empty()) {
+        return .None
+    }
+    let low = to_ascii_lower(command)
+    if (low.contains("blender --background")) {
+        return .Some("canon law 1 violation: blender --background is forbidden")
+    }
+    if (low.contains("reaper -renderproject")) {
+        return .Some("canon law 1 violation: reaper -renderproject is forbidden")
+    }
+    if (low.contains("fluidsynth")) {
+        return .Some("canon law 1 violation: fluidsynth is forbidden")
+    }
+    if (low.contains("wm_settext")) {
+        return .Some("canon law 1 violation: wm_settext is forbidden")
+    }
+    if (low.contains("runtime.evaluate")) {
+        return .Some("canon law 1 violation: runtime.evaluate is forbidden")
+    }
+    .None
+}
+
+priv fn dag_err(code: str, msg: str) -> DagValidation {
+    DagValidation {
+        ok: false
+        execution_order: []
+        waves: []
+        error: msg.clone()
+        error_code: code.clone()
+    }
+}
+
+pub fn validate_dag(steps: [StepSpec]) -> DagValidation needs { std.sys.Random } {
+    let n = steps.len()
+    let id_to_idx: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return dag_err("RNG_ERROR", "failed to initialize secure map")
+    }
+
+    // Pass 1: check empty IDs, duplicate IDs, and Canon Law 1
+    for i in 0..n {
+        let s = steps[i]
+        let trimmed = s.id.trim()
+        if (trimmed.is_empty()) {
+            return dag_err("EMPTY_STEP_ID", "step at index $i has empty id")
+        }
+        if (id_to_idx.contains(s.id)) {
+            return dag_err("DUPLICATE_STEP_ID", "duplicate step id: ${s.id}")
+        }
+        id_to_idx.insert(s.id.clone(), i)
+
+        let cl1 = check_canon_law_1(s.command)
+        if (cl1 is .Some(reason)) {
+            return dag_err("CANON_LAW_1_VIOLATION", reason)
+        }
+    }
+
+    // Pass 2: build indegree and adjacency lists
+    let indegree: Vec<u64> = Vec.filled(n, 0)
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        dependents.push([])
+    }
+
+    for i in 0..n {
+        let s = steps[i]
+        for dep in s.depends_on {
+            let dep_idx = id_to_idx.get(dep) catch {
+                NotFound { .. } => return dag_err("MISSING_DEPENDENCY", "step ${s.id} depends on missing step $dep")
+            }
+            if (dep_idx == i) {
+                return dag_err("CYCLE_DETECTED", "step ${s.id} depends on itself")
+            }
+            let cur_in = indegree[i]
+            indegree[i] = cur_in + 1
+            dependents[dep_idx].push(i)
+        }
+    }
+
+    // Pass 3: Kahn's topological sort grouped into waves, preserving input order
+    let done: Vec<bool> = Vec.filled(n, false)
+    let execution_order: Vec<str> = Vec.with_capacity(n)
+    let waves: Vec<Vec<str>> = []
+    let processed: u64 = 0
+
+    loop {
+        if (processed >= n) {
+            break
+        }
+        let ready: Vec<u64> = []
+        for i in 0..n {
+            if (!done[i] && indegree[i] == 0) {
+                ready.push(i)
+            }
+        }
+        if (ready.is_empty()) {
+            return dag_err("CYCLE_DETECTED", "workflow DAG contains a cycle")
+        }
+        let wave_ids: Vec<str> = Vec.with_capacity(ready.len())
+        for idx in ready {
+            done[idx] = true
+            let sid = steps[idx].id.clone()
+            execution_order.push(sid.clone())
+            wave_ids.push(sid)
+            processed += 1
+        }
+        for idx in ready {
+            for next_idx in dependents[idx] {
+                let d = indegree[next_idx]
+                if (d > 0) {
+                    indegree[next_idx] = d - 1
+                }
+            }
+        }
+        waves.push(wave_ids)
+    }
+
+    DagValidation {
+        ok: true
+        execution_order: execution_order
+        waves: waves
+        error: ""
+        error_code: ""
+    }
+}

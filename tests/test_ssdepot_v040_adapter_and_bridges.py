@@ -17,6 +17,7 @@ from fractalpus.bridges import (
     ssdepot_v030_studio,
     ssdepot_v040_adapter,
 )
+from fractalpus.bridges.ssdepot_v040_adapter import is_depot_available
 from fractalpus.cli import main as cli_main
 
 EXPECTED_18_CORE_SYMBOLS: tuple[str, ...] = (
@@ -75,6 +76,10 @@ def _block_smartscript_depot(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(importlib, "import_module", _guarded_import)
 
 
+@pytest.mark.skipif(
+    not is_depot_available(),
+    reason="optional smartscript-depot not installed",
+)
 class TestLiveV040Adapter:
     """Live ``smartscript-depot`` v0.4.0 adapter behavior."""
 
@@ -203,6 +208,10 @@ class TestSterileFallbackWhenAbsent:
 class TestRefreshedBridges:
     """Refreshed v0.2.1 / v0.3.0 bridges routing through ``ssdepot_v040_adapter``."""
 
+    @pytest.mark.skipif(
+        not is_depot_available(),
+        reason="optional smartscript-depot not installed",
+    )
     def test_bridges_live_probe(self) -> None:
         v021 = ssdepot_v021_bridge.probe_depot_capabilities()
         assert v021["installed"] is True
@@ -245,10 +254,12 @@ class TestDepotParityCLI:
 
         captured = capsys.readouterr()
         payload = json.loads(captured.out)
-        assert payload["installed"] is True
-        assert payload["calls_ssdepot"] is True
-        assert payload["CALLS_SSDEPOT"] is True
-        assert payload["symbol_parity"]["all_present"] is True
+        expected = is_depot_available()
+        assert payload["installed"] == expected
+        assert payload["calls_ssdepot"] == expected
+        assert payload["CALLS_SSDEPOT"] == expected
+        if expected:
+            assert payload["symbol_parity"]["all_present"] is True
 
     def test_subprocess_depot_parity_json(self) -> None:
         proc = subprocess.run(
@@ -259,6 +270,7 @@ class TestDepotParityCLI:
         )
         assert proc.returncode == 0, f"stderr={proc.stderr}"
         payload = json.loads(proc.stdout)
-        assert payload["installed"] is True
-        assert payload["calls_ssdepot"] is True
-        assert payload["CALLS_SSDEPOT"] is True
+        expected = is_depot_available()
+        assert payload["installed"] == expected
+        assert payload["calls_ssdepot"] == expected
+        assert payload["CALLS_SSDEPOT"] == expected

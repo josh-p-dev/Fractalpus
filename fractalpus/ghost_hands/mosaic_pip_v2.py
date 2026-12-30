@@ -40,10 +40,28 @@ TILE_STATES: frozenset[str] = frozenset(
     {
         "autonomous",
         "tier_b_paused",
+        "takeover_pending",
         "human_in_control",
         "resuming",
         "completed",
         "error",
+    }
+)
+
+HANDOFF_STATUSES: frozenset[str] = frozenset(
+    {
+        "none",
+        "pending_worker_ack",
+        "acknowledged",
+        "resumed",
+    }
+)
+
+_LOCKED_CONTROL_STATES: frozenset[str] = frozenset(
+    {
+        "tier_b_paused",
+        "takeover_pending",
+        "human_in_control",
     }
 )
 
@@ -126,6 +144,11 @@ class AuditReceipt:
     timestamp_utc: str
     csrf_token_verified: bool
     notification_receipt: dict[str, Any] | None = None
+    handoff_status: str = ""
+    worker_acknowledged: bool = False
+    control_transfer_completed: bool = False
+    worker_ack_by: str = ""
+    handoff_epoch: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -229,6 +252,13 @@ class MosaicTile:
     updated_at: str = field(default_factory=_utc_now_iso)
     focus_stolen: bool = False
     cursor_stolen: bool = False
+    handoff_status: str = "none"
+    worker_acknowledged: bool = False
+    control_transfer_completed: bool = False
+    worker_ack_by: str = ""
+    worker_ack_at: str = ""
+    handoff_epoch: int = 0
+    worker_ack_epoch: int = 0
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -249,6 +279,12 @@ class MosaicTile:
             "updated_at": self.updated_at,
             "focus_stolen": self.focus_stolen,
             "cursor_stolen": self.cursor_stolen,
+            "handoff_status": self.handoff_status,
+            "worker_acknowledged": self.worker_acknowledged,
+            "control_transfer_completed": self.control_transfer_completed,
+            "worker_ack_by": self.worker_ack_by,
+            "worker_ack_at": self.worker_ack_at,
+            "handoff_epoch": self.handoff_epoch,
         }
 
 
@@ -318,7 +354,10 @@ class MosaicPipControlCenter:
                     tile.label = label.strip()
                 if surface:
                     tile.surface = surface.strip()
-                tile.state = state
+                # Fail-closed ownership guard: re-registration cannot strip active
+                # pause/takeover/human-control ownership back to autonomous.
+                if not (tile.state in _LOCKED_CONTROL_STATES and state == "autonomous"):
+                    tile.state = state
                 tile.updated_at = _utc_now_iso()
             self._bump_event_locked()
             return tile.to_public_dict()
@@ -435,6 +474,7 @@ class MosaicPipControlCenter:
         csrf_token_verified: bool = False,
         audio_cue: bool = True,
         auto_pip: bool = True,
+        notify: bool = True,
     ) -> tuple[dict[str, Any], AuditReceipt]:
         normalized_wall = str(wall_type).strip().lower()
         if normalized_wall not in HARD_WALL_TYPES:
@@ -455,6 +495,12 @@ class MosaicPipControlCenter:
             tile.state = "tier_b_paused"
             tile.wall_type = normalized_wall
             tile.pause_reason = reason or f"Tier-B hard wall: {normalized_wall}"
+            tile.handoff_epoch += 1
+            tile.handoff_status = "pending_worker_ack"
+            tile.worker_acknowledged = False
+            tile.control_transfer_completed = False
+            tile.worker_ack_by = ""
+            tile.worker_ack_at = ""
             tile.updated_at = _utc_now_iso()
             tile.focus_stolen = False
             tile.cursor_stolen = False
@@ -463,12 +509,16 @@ class MosaicPipControlCenter:
                     other.pip_pinned = False
                 tile.pip_pinned = True
                 self._active_pip_tile_id = tid
-            notif_dict = self._dispatch_notification(
-                tid,
-                receipt_id,
-                normalized_wall,
-                tile.pause_reason,
-                audio_cue=audio_cue,
+            notif_dict = (
+                self._dispatch_notification(
+                    tid,
+                    receipt_id,
+                    normalized_wall,
+                    tile.pause_reason,
+                    audio_cue=audio_cue,
+                )
+                if notify
+                else None
             )
             receipt = AuditReceipt(
                 receipt_id=receipt_id,
@@ -481,6 +531,71 @@ class MosaicPipControlCenter:
                 timestamp_utc=tile.updated_at,
                 csrf_token_verified=bool(csrf_token_verified),
                 notification_receipt=notif_dict,
+                handoff_status=tile.handoff_status,
+                worker_acknowledged=tile.worker_acknowledged,
+                control_transfer_completed=tile.control_transfer_completed,
+                worker_ack_by=tile.worker_ack_by,
+                handoff_epoch=tile.handoff_epoch,
+            )
+            self._receipts.append(receipt)
+            self._bump_event_locked()
+            return tile.to_public_dict(), receipt
+
+    def acknowledge_worker_suspension(
+        self,
+        tile_id: str,
+        *,
+        worker_id: str = "worker",
+        epoch: int | None = None,
+        reason: str = "worker_suspended_at_action_boundary",
+        csrf_token_verified: bool = False,
+    ) -> tuple[dict[str, Any], AuditReceipt]:
+        """Record cooperative worker suspension acknowledgment for the active handoff epoch."""
+        tid = tile_id.strip()
+        receipt_id = f"rcpt-{uuid.uuid4().hex[:12]}"
+        with self._cond:
+            tile = self._tiles.get(tid)
+            if tile is None:
+                raise UnknownTileError(f"Unknown tile_id: {tid!r}")
+            if tile.state not in _LOCKED_CONTROL_STATES:
+                raise InvalidTransitionError(
+                    f"Cannot acknowledge suspension for tile {tid!r} in state {tile.state!r}; "
+                    "expected 'tier_b_paused', 'takeover_pending', or 'human_in_control'."
+                )
+            if epoch is not None and int(epoch) != tile.handoff_epoch:
+                raise InvalidTransitionError(
+                    f"Stale worker suspension ack for tile {tid!r}: "
+                    f"epoch {epoch} != current handoff_epoch {tile.handoff_epoch}."
+                )
+            from_state = tile.state
+            ack_actor = str(worker_id).strip() or "worker"
+            now_iso = _utc_now_iso()
+            tile.worker_acknowledged = True
+            tile.worker_ack_by = ack_actor
+            tile.worker_ack_at = now_iso
+            tile.worker_ack_epoch = tile.handoff_epoch
+            tile.handoff_status = "acknowledged"
+            if tile.state == "takeover_pending":
+                tile.state = "human_in_control"
+                tile.control_transfer_completed = True
+            elif tile.state == "human_in_control":
+                tile.control_transfer_completed = True
+            tile.updated_at = now_iso
+            receipt = AuditReceipt(
+                receipt_id=receipt_id,
+                tile_id=tid,
+                from_state=from_state,
+                to_state=tile.state,
+                reason=reason,
+                wall_type=tile.wall_type,
+                actor=ack_actor,
+                timestamp_utc=tile.updated_at,
+                csrf_token_verified=bool(csrf_token_verified),
+                handoff_status=tile.handoff_status,
+                worker_acknowledged=tile.worker_acknowledged,
+                control_transfer_completed=tile.control_transfer_completed,
+                worker_ack_by=tile.worker_ack_by,
+                handoff_epoch=tile.handoff_epoch,
             )
             self._receipts.append(receipt)
             self._bump_event_locked()
@@ -507,7 +622,19 @@ class MosaicPipControlCenter:
                 )
             from_state = tile.state
             wall_type = tile.wall_type
-            tile.state = "human_in_control"
+            ack_valid = (
+                tile.worker_acknowledged and tile.worker_ack_epoch == tile.handoff_epoch
+            )
+            if ack_valid:
+                tile.state = "human_in_control"
+                tile.handoff_status = "acknowledged"
+                tile.control_transfer_completed = True
+            else:
+                # Honest fail-closed handoff: never claim completed control transfer
+                # before the worker acknowledges suspension for this handoff epoch.
+                tile.state = "takeover_pending"
+                tile.handoff_status = "pending_worker_ack"
+                tile.control_transfer_completed = False
             tile.updated_at = _utc_now_iso()
             for other in self._tiles.values():
                 other.pip_pinned = False
@@ -517,12 +644,17 @@ class MosaicPipControlCenter:
                 receipt_id=receipt_id,
                 tile_id=tid,
                 from_state=from_state,
-                to_state="human_in_control",
+                to_state=tile.state,
                 reason=reason,
                 wall_type=wall_type,
                 actor=actor,
                 timestamp_utc=tile.updated_at,
                 csrf_token_verified=bool(csrf_token_verified),
+                handoff_status=tile.handoff_status,
+                worker_acknowledged=tile.worker_acknowledged,
+                control_transfer_completed=tile.control_transfer_completed,
+                worker_ack_by=tile.worker_ack_by,
+                handoff_epoch=tile.handoff_epoch,
             )
             self._receipts.append(receipt)
             self._bump_event_locked()
@@ -542,16 +674,21 @@ class MosaicPipControlCenter:
             tile = self._tiles.get(tid)
             if tile is None:
                 raise UnknownTileError(f"Unknown tile_id: {tid!r}")
-            if tile.state not in {"human_in_control", "tier_b_paused"}:
+            if tile.state not in _LOCKED_CONTROL_STATES:
                 raise InvalidTransitionError(
                     f"Cannot resume tile {tid!r} from state {tile.state!r}; "
-                    "expected 'human_in_control' or 'tier_b_paused'."
+                    "expected 'human_in_control', 'takeover_pending', or 'tier_b_paused'."
                 )
             from_state = tile.state
             wall_type = tile.wall_type
             tile.state = "autonomous"
             tile.wall_type = ""
             tile.pause_reason = ""
+            tile.handoff_status = "resumed"
+            tile.worker_acknowledged = False
+            tile.control_transfer_completed = False
+            tile.worker_ack_by = ""
+            tile.worker_ack_at = ""
             tile.updated_at = _utc_now_iso()
             tile.focus_stolen = False
             tile.cursor_stolen = False
@@ -565,10 +702,63 @@ class MosaicPipControlCenter:
                 actor=actor,
                 timestamp_utc=tile.updated_at,
                 csrf_token_verified=bool(csrf_token_verified),
+                handoff_status=tile.handoff_status,
+                worker_acknowledged=False,
+                control_transfer_completed=False,
+                handoff_epoch=tile.handoff_epoch,
             )
             self._receipts.append(receipt)
             self._bump_event_locked()
             return tile.to_public_dict(), receipt
+
+    def abort_tile(
+        self,
+        tile_id: str,
+        *,
+        actor: str = "watch_server",
+        reason: str = "aborted",
+        csrf_token_verified: bool = False,
+    ) -> tuple[dict[str, Any], AuditReceipt]:
+        """Transition a tile to ``error`` on explicit abort or kill switch."""
+        tid = tile_id.strip()
+        receipt_id = f"rcpt-{uuid.uuid4().hex[:12]}"
+        with self._cond:
+            tile = self._tiles.get(tid)
+            if tile is None:
+                raise UnknownTileError(f"Unknown tile_id: {tid!r}")
+            from_state = tile.state
+            wall_type = tile.wall_type
+            tile.state = "error"
+            tile.pause_reason = reason
+            tile.handoff_status = "none"
+            tile.worker_acknowledged = False
+            tile.control_transfer_completed = False
+            tile.updated_at = _utc_now_iso()
+            receipt = AuditReceipt(
+                receipt_id=receipt_id,
+                tile_id=tid,
+                from_state=from_state,
+                to_state="error",
+                reason=reason,
+                wall_type=wall_type,
+                actor=actor,
+                timestamp_utc=tile.updated_at,
+                csrf_token_verified=bool(csrf_token_verified),
+                handoff_status=tile.handoff_status,
+                worker_acknowledged=False,
+                control_transfer_completed=False,
+                handoff_epoch=tile.handoff_epoch,
+            )
+            self._receipts.append(receipt)
+            self._bump_event_locked()
+            return tile.to_public_dict(), receipt
+
+    def is_autonomous(self, tile_id: str) -> bool:
+        """Return ``True`` only when ``tile_id`` is registered and strictly ``autonomous``."""
+        tid = tile_id.strip()
+        with self._lock:
+            tile = self._tiles.get(tid)
+            return tile is not None and tile.state == "autonomous"
 
     def complete_tile(
         self,
@@ -692,6 +882,7 @@ class MosaicPipControlCenter:
   .badge {{ font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; text-transform: uppercase; }}
   .badge.autonomous {{ color: #bae6fd; background: rgba(56,189,248,.16); }}
   .badge.tier_b_paused {{ color: #fde68a; background: rgba(245,158,11,.2); }}
+  .badge.takeover_pending {{ color: #fdba74; background: rgba(249,115,22,.22); }}
   .badge.human_in_control {{ color: #e0e7ff; background: rgba(99,102,241,.25); }}
   .badge.completed {{ color: #bbf7d0; background: rgba(34,197,94,.2); }}
   .viewport {{ aspect-ratio: 16 / 9; background: #05070a; display: flex; align-items: center; justify-content: center; }}

@@ -57,6 +57,10 @@ _PAUSED_STATUSES = frozenset(
 )
 
 
+class HumanControlActiveError(RuntimeError):
+    """Raised when a worker attempts to act while a surface is paused or human-controlled."""
+
+
 def _new_set_event() -> threading.Event:
     event = threading.Event()
     event.set()
@@ -78,6 +82,14 @@ class SwarmSurface:
     error: str | None = None
     started_at: float | None = None
     updated_at: float = field(default_factory=time.time)
+    ownership_epoch: int = 0
+    handoff_epoch: int = 0
+    handoff_status: str = "none"
+    worker_acknowledged_suspension: bool = False
+    control_transfer_completed: bool = False
+    worker_ack_by: str = ""
+    worker_ack_at: float | None = None
+    _worker_active: bool = field(default=False, repr=False)
     _resume_event: threading.Event = field(default_factory=_new_set_event, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -96,6 +108,14 @@ class SwarmSurface:
             "error": self.error,
             "started_at": self.started_at,
             "updated_at": self.updated_at,
+            "ownership_epoch": self.ownership_epoch,
+            "handoff_epoch": self.handoff_epoch,
+            "handoff_status": self.handoff_status,
+            "worker_acknowledged_suspension": self.worker_acknowledged_suspension,
+            "control_transfer_completed": self.control_transfer_completed,
+            "worker_ack_by": self.worker_ack_by,
+            "worker_ack_at": self.worker_ack_at,
+            "worker_active": self._worker_active,
         }
 
 
@@ -230,6 +250,19 @@ class GhostHandsSwarmOrchestrator:
             tracker.acquire()
             self._thread_local.held_surface_id = surface_id
 
+    def _append_log_locked(self, surface: SwarmSurface, line: str) -> None:
+        surface.logs.append(line)
+        if len(surface.logs) > self.default_log_limit:
+            surface.logs = surface.logs[-self.default_log_limit :]
+
+    def _record_ack_locked(self, surface: SwarmSurface, worker_id: str) -> None:
+        surface.worker_acknowledged_suspension = True
+        surface.handoff_status = "acknowledged"
+        surface.worker_ack_by = worker_id
+        surface.worker_ack_at = time.time()
+        if surface.status == SurfaceStatus.HUMAN_CONTROL:
+            surface.control_transfer_completed = True
+
     def trigger_tier_b_wall(
         self,
         surface_id: str,
@@ -242,9 +275,17 @@ class GhostHandsSwarmOrchestrator:
             surface = self._require_surface(surface_id)
             surface.status = SurfaceStatus.PAUSED_TIER_B
             surface.tier_b_wall_reason = reason
-            surface.logs.append(f"[tier-b wall] {reason}")
-            if len(surface.logs) > self.default_log_limit:
-                surface.logs = surface.logs[-self.default_log_limit :]
+            surface.ownership_epoch += 1
+            surface.handoff_epoch += 1
+            surface.control_transfer_completed = False
+            if wait:
+                self._record_ack_locked(surface, "cooperative_wait")
+            else:
+                surface.worker_acknowledged_suspension = False
+                surface.handoff_status = "pending_worker_ack"
+                surface.worker_ack_by = ""
+                surface.worker_ack_at = None
+            self._append_log_locked(surface, f"[tier-b wall] {reason}")
             surface.updated_at = time.time()
             surface._resume_event.clear()
             resume_event = surface._resume_event
@@ -263,26 +304,104 @@ class GhostHandsSwarmOrchestrator:
         with self._lock:
             surface = self._require_surface(surface_id)
             surface.status = SurfaceStatus.PAUSED_USER
+            surface.ownership_epoch += 1
+            surface.handoff_epoch += 1
+            surface.control_transfer_completed = False
+            if surface._worker_active:
+                surface.worker_acknowledged_suspension = False
+                surface.handoff_status = "pending_worker_ack"
+                surface.worker_ack_by = ""
+                surface.worker_ack_at = None
+            else:
+                self._record_ack_locked(surface, "no_active_worker")
             if reason is not None:
                 surface.tier_b_wall_reason = reason
-                surface.logs.append(f"[paused] {reason}")
-                if len(surface.logs) > self.default_log_limit:
-                    surface.logs = surface.logs[-self.default_log_limit :]
+                self._append_log_locked(surface, f"[paused] {reason}")
             surface.updated_at = time.time()
             surface._resume_event.clear()
             return surface
 
     def take_control(self, surface_id: str) -> SwarmSurface:
-        """Transfer control of a single surface to the human operator."""
+        """Transfer control of a single surface to the human operator (fail-closed)."""
         with self._lock:
             surface = self._require_surface(surface_id)
             surface.status = SurfaceStatus.HUMAN_CONTROL
-            surface.logs.append("[human control] Operator took control of surface")
-            if len(surface.logs) > self.default_log_limit:
-                surface.logs = surface.logs[-self.default_log_limit :]
-            surface.updated_at = time.time()
+            surface.ownership_epoch += 1
+            surface.handoff_epoch += 1
             surface._resume_event.clear()
+            if surface._worker_active:
+                surface.worker_acknowledged_suspension = False
+                surface.handoff_status = "pending_worker_ack"
+                surface.control_transfer_completed = False
+                surface.worker_ack_by = ""
+                surface.worker_ack_at = None
+                self._append_log_locked(
+                    surface,
+                    "[human control] Takeover locked; awaiting worker suspension ack",
+                )
+            else:
+                self._record_ack_locked(surface, "no_active_worker")
+                self._append_log_locked(
+                    surface,
+                    "[human control] Operator took control of surface",
+                )
+            surface.updated_at = time.time()
             return surface
+
+    def acknowledge_suspension(
+        self,
+        surface_id: str,
+        *,
+        worker_id: str = "worker",
+        epoch: int | None = None,
+    ) -> SwarmSurface:
+        """Acknowledge cooperative worker suspension at an action boundary."""
+        with self._lock:
+            surface = self._require_surface(surface_id)
+            if epoch is not None and int(epoch) != surface.handoff_epoch:
+                raise ValueError(
+                    f"Stale suspension ack for surface {surface_id!r}: "
+                    f"epoch {epoch} != current handoff_epoch {surface.handoff_epoch}"
+                )
+            if surface.status not in _PAUSED_STATUSES and surface._resume_event.is_set():
+                raise ValueError(
+                    f"Surface {surface_id!r} is not paused or human-controlled "
+                    f"(status={surface.status.value})"
+                )
+            ack_by = str(worker_id).strip() or "worker"
+            self._record_ack_locked(surface, ack_by)
+            self._append_log_locked(surface, f"[worker ack] Suspension acknowledged by {ack_by}")
+            surface.updated_at = time.time()
+            return surface
+
+    def begin_action(
+        self,
+        surface_id: str,
+        *,
+        expected_epoch: int | None = None,
+        action_name: str = "",
+    ) -> int:
+        """Fail-closed ownership gate checked immediately before dispatching any action."""
+        with self._lock:
+            surface = self._require_surface(surface_id)
+            if surface.status in _PAUSED_STATUSES or not surface._resume_event.is_set():
+                if surface.status in _PAUSED_STATUSES:
+                    self._record_ack_locked(surface, "action_boundary_gate")
+                label = action_name or "action"
+                self._append_log_locked(
+                    surface,
+                    f"[ownership] Refused dispatch of {label} while {surface.status.value}",
+                )
+                surface.updated_at = time.time()
+                raise HumanControlActiveError(
+                    f"Refusing to dispatch {label} on {surface_id!r}: status={surface.status.value}"
+                )
+            if expected_epoch is not None and int(expected_epoch) != surface.ownership_epoch:
+                raise HumanControlActiveError(
+                    f"Refusing to dispatch {action_name or 'action'} on {surface_id!r}: "
+                    f"ownership epoch changed ({expected_epoch} != {surface.ownership_epoch})"
+                )
+            return surface.ownership_epoch
 
     def resume_surface(self, surface_id: str) -> SwarmSurface:
         """Resume a paused or human-controlled surface."""
@@ -291,9 +410,13 @@ class GhostHandsSwarmOrchestrator:
             if surface.status in _PAUSED_STATUSES:
                 surface.status = SurfaceStatus.RUNNING
                 surface.tier_b_wall_reason = None
-                surface.logs.append("[resumed] Surface resumed")
-                if len(surface.logs) > self.default_log_limit:
-                    surface.logs = surface.logs[-self.default_log_limit :]
+                surface.ownership_epoch += 1
+                surface.handoff_status = "resumed"
+                surface.worker_acknowledged_suspension = False
+                surface.control_transfer_completed = False
+                surface.worker_ack_by = ""
+                surface.worker_ack_at = None
+                self._append_log_locked(surface, "[resumed] Surface resumed")
             surface.updated_at = time.time()
             surface._resume_event.set()
             return surface
@@ -303,7 +426,11 @@ class GhostHandsSwarmOrchestrator:
         with self._lock:
             surface = self._require_surface(surface_id)
             resume_event = surface._resume_event
-        if resume_event.is_set():
+            paused = surface.status in _PAUSED_STATUSES or not resume_event.is_set()
+            if paused and surface.status in _PAUSED_STATUSES:
+                self._record_ack_locked(surface, "action_boundary_wait")
+                surface.updated_at = time.time()
+        if not paused:
             return True
         released_tracker = self._release_slot_if_held(surface_id)
         try:
@@ -352,31 +479,66 @@ class GhostHandsSwarmOrchestrator:
             tracker.acquire()
             self._thread_local.held_surface_id = surface.surface_id
             try:
-                self.wait_if_paused(surface.surface_id)
-                with self._lock:
-                    surface.status = SurfaceStatus.RUNNING
-                    if surface.started_at is None:
-                        surface.started_at = time.time()
-                    surface.updated_at = time.time()
+                while True:
+                    self.wait_if_paused(surface.surface_id)
+                    with self._lock:
+                        if surface.status in _PAUSED_STATUSES or not surface._resume_event.is_set():
+                            # Takeover/pause arrived between wait_if_paused() and lock acquisition.
+                            # Fail-closed: refuse RUNNING transition and stay paused until Resume.
+                            if surface.status in _PAUSED_STATUSES:
+                                self._record_ack_locked(surface, "pre_running_guard")
+                                self._append_log_locked(
+                                    surface,
+                                    f"[ownership] Refused RUNNING transition while {surface.status.value}",
+                                )
+                                surface.updated_at = time.time()
+                            continue
+                        surface.status = SurfaceStatus.RUNNING
+                        surface._worker_active = True
+                        if surface.started_at is None:
+                            surface.started_at = time.time()
+                        surface.updated_at = time.time()
+                        break
                 result = fn(surface)
                 with self._lock:
-                    surface.result = result
-                    surface.status = SurfaceStatus.COMPLETED
-                    surface.updated_at = time.time()
+                    surface._worker_active = False
+                    if surface.status in _PAUSED_STATUSES or not surface._resume_event.is_set():
+                        # Fail-closed: NEVER overwrite HUMAN_CONTROL / PAUSED_* with COMPLETED.
+                        if surface.status in _PAUSED_STATUSES:
+                            self._record_ack_locked(surface, surface.worker_ack_by or "worker_exit")
+                        self._append_log_locked(
+                            surface,
+                            f"[ownership] Worker exited while {surface.status.value}; preserving status",
+                        )
+                        surface.updated_at = time.time()
+                    else:
+                        surface.result = result
+                        surface.status = SurfaceStatus.COMPLETED
+                        surface.updated_at = time.time()
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
-                    surface.error = f"{type(exc).__name__}: {exc}"
-                    surface.status = SurfaceStatus.FAILED
-                    surface.logs.append(f"[error] {surface.error}")
-                    if len(surface.logs) > self.default_log_limit:
-                        surface.logs = surface.logs[-self.default_log_limit :]
-                    surface.updated_at = time.time()
+                    surface._worker_active = False
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    if surface.status in _PAUSED_STATUSES or not surface._resume_event.is_set():
+                        if surface.status in _PAUSED_STATUSES:
+                            self._record_ack_locked(surface, surface.worker_ack_by or "worker_exit")
+                        self._append_log_locked(
+                            surface,
+                            f"[ownership] Suppressed FAILED overwrite while {surface.status.value}: {err_text}",
+                        )
+                        surface.updated_at = time.time()
+                    else:
+                        surface.error = err_text
+                        surface.status = SurfaceStatus.FAILED
+                        self._append_log_locked(surface, f"[error] {surface.error}")
+                        surface.updated_at = time.time()
             finally:
+                with self._lock:
+                    surface._worker_active = False
+                    self._active_slots.pop(surface.surface_id, None)
                 if getattr(self._thread_local, "held_surface_id", None) == surface.surface_id:
                     tracker.release()
                     self._thread_local.held_surface_id = None
-                with self._lock:
-                    self._active_slots.pop(surface.surface_id, None)
 
         for surface in resolved:
             thread = threading.Thread(
@@ -735,6 +897,46 @@ class WatchableMosaicServer:
                         return
                     if action == "take-control":
                         surface = mosaic._orchestrator.take_control(surface_id)
+                        http_status = (
+                            HTTPStatus.OK
+                            if surface.control_transfer_completed
+                            else HTTPStatus.ACCEPTED
+                        )
+                        mosaic._send_json(self, http_status, surface.to_dict())
+                        return
+                    if action == "ack-suspension":
+                        worker_id = "worker"
+                        epoch: int | None = None
+                        raw_len = self.headers.get("Content-Length")
+                        if raw_len:
+                            try:
+                                length = int(raw_len)
+                                if length > 0:
+                                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                                    if isinstance(payload, dict):
+                                        worker_id = str(payload.get("worker_id", "worker"))
+                                        if payload.get("epoch") is not None:
+                                            epoch = int(payload["epoch"])
+                            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                                mosaic._send_json(
+                                    self,
+                                    HTTPStatus.BAD_REQUEST,
+                                    {"error": f"invalid_json: {exc}"},
+                                )
+                                return
+                        try:
+                            surface = mosaic._orchestrator.acknowledge_suspension(
+                                surface_id,
+                                worker_id=worker_id,
+                                epoch=epoch,
+                            )
+                        except ValueError as exc:
+                            mosaic._send_json(
+                                self,
+                                HTTPStatus.CONFLICT,
+                                {"error": str(exc), "surface_id": surface_id},
+                            )
+                            return
                         mosaic._send_json(self, HTTPStatus.OK, surface.to_dict())
                         return
                     if action == "resume":

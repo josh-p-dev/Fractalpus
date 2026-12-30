@@ -152,14 +152,22 @@ def _make_boundary_runner(
         # gh run rerun ...
         if cmd[:3] == ["gh", "run", "rerun"]:
             return _done(0, "rerun queued\n", "")
-        # git pull / checkout / rev-parse / worktree / diff
+        # git pull / checkout / rev-parse / status / worktree / diff
+        if cmd[:4] == ["git", "rev-parse", "--abbrev-ref", "HEAD"]:
+            return _done(0, "main\n", "")
         if cmd[:2] == ["git", "rev-parse"]:
             return _done(0, f"{head_sha}\n", "")
+        if cmd[:3] == ["git", "status", "--porcelain"]:
+            return _done(0, "", "")
         if cmd[:2] == ["git", "checkout"]:
             return _done(0, "Switched to branch 'main'\n", "")
         if cmd[:2] == ["git", "pull"]:
             return _done(0, "Already up to date.\n", "")
         if cmd[:3] == ["git", "worktree", "remove"]:
+            return _done(0, "", "")
+        if cmd[:3] == ["git", "worktree", "list"]:
+            return _done(0, f"worktree {head_sha}\nHEAD {head_sha}\nbranch refs/heads/main\n", "")
+        if cmd[:3] == ["git", "worktree", "prune"]:
             return _done(0, "", "")
         if cmd[:2] == ["git", "diff"]:
             return _done(0, "", "")
@@ -190,7 +198,7 @@ def _make_boundary_runner(
                 "",
             )
         if cmd[:3] == [sys.executable, "-m", "fractalpus"] and tuple(cmd[3:5]) in {
-            ("board", "link"), ("bus", "retire"), ("bus", "rebind"),
+            ("board", "link"), ("bus", "retire"), ("bus", "rebind"), ("bus", "tidy"),
         }:
             return _done(0, "ok\n", "")
         if cmd[:2] == [sys.executable, "-B"] and cmd[2] in {
@@ -570,6 +578,10 @@ def test_all_six_fleet_smartscripts_execute_via_runtime_without_inventing_saving
             "body": "Body E2E",
             "labels": ["level:L3"],
             "parent_epic": "101",
+            "dry_run": False,
+        },
+        "worktree-and-bus-hygiene": {
+            "repo_root": str(repo),
             "dry_run": False,
         },
     }

@@ -26,6 +26,8 @@ _NOISE_ID_FRAGMENTS: tuple[str, ...] = (
     "set-location",
     "write-host",
     "write-hos",
+    "write-output",
+    "write-outp",
     "pop-location",
     "pop-locat",
     "push-location",
@@ -37,10 +39,30 @@ _NOISE_ID_FRAGMENTS: tuple[str, ...] = (
     "out-null",
 )
 
+_TRAILING_HEX_HASH_RE = re.compile(r"^[0-9a-f]{6,12}$")
+
+_JIT_NOISE_CONTROL_TOKENS: frozenset[str] = frozenset(
+    {
+        "if",
+        "else",
+        "elif",
+        "rc",
+        "rc2",
+        "rc3",
+        "r1",
+        "r",
+        "ec",
+        "p",
+        "pt",
+        "py",
+    }
+)
+
 _SHELL_FRAGMENT_START_RE = re.compile(
     r"^\s*(?:"
     r"set-location\b|"
     r"write-host\b|"
+    r"write-output\b|"
     r"pop-location\b|"
     r"push-location\b|"
     r"\$lastexitcode\b|"
@@ -53,6 +75,7 @@ _SHELL_FRAGMENT_ANY_RE = re.compile(
     r"(?:"
     r"\bset-location\b|"
     r"\bwrite-host\b|"
+    r"\bwrite-output\b|"
     r"\bpop-location\b|"
     r"\bpush-location\b|"
     r"\$lastexitcode\b|"
@@ -197,18 +220,51 @@ def _step_is_shell_fragment(step: Any, *, is_jit: bool) -> str | None:
     return None
 
 
+def _is_pinned(data: Mapping[str, Any] | None) -> bool:
+    return isinstance(data, Mapping) and data.get("pinned") is True
+
+
+def _classify_jit_noise_id(normalized: str) -> str | None:
+    """Return a noise reason if a ``jit-*`` skill ID is an auto-mined fragment."""
+    for frag in _NOISE_ID_FRAGMENTS:
+        if frag in normalized:
+            return f"jit_noise_fragment_id:{frag}"
+
+    tokens = [tok for tok in normalized[4:].split("-") if tok]
+    if tokens and _TRAILING_HEX_HASH_RE.match(tokens[-1]):
+        tokens = tokens[:-1]
+
+    for idx in range(len(tokens) - 1):
+        if tokens[idx] == tokens[idx + 1]:
+            return f"jit_duplicate_token:{tokens[idx]}"
+
+    for tok in tokens:
+        if tok in _JIT_NOISE_CONTROL_TOKENS:
+            return f"jit_shell_fragment_token:{tok}"
+
+    return None
+
+
 def is_noise_skill_id(
     skill_id: str,
     manifest_data: Mapping[str, Any] | None = None,
+    *,
+    active_data: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
-    """Return ``(is_noise, reason)`` for low-signal auto-mined shell fragments."""
-    normalized = str(skill_id or "").strip().lower()
-    is_jit = normalized.startswith("jit-")
+    """Return ``(is_noise, reason)`` for low-signal auto-mined shell fragments.
 
-    if is_jit:
-        for frag in _NOISE_ID_FRAGMENTS:
-            if frag in normalized:
-                return True, f"jit_noise_fragment_id:{frag}"
+    Strictly protects all non-``jit-`` curated/active skills and any skill marked
+    ``pinned: true`` in its manifest or ``active.json``.
+    """
+    normalized = str(skill_id or "").strip().lower()
+    if not normalized.startswith("jit-"):
+        return False, None
+    if _is_pinned(manifest_data) or _is_pinned(active_data):
+        return False, None
+
+    id_reason = _classify_jit_noise_id(normalized)
+    if id_reason is not None:
+        return True, id_reason
 
     if isinstance(manifest_data, Mapping):
         steps = manifest_data.get("steps")
@@ -219,7 +275,7 @@ def is_noise_skill_id(
                 if not _extract_step_text(step):
                     continue
                 non_empty_steps += 1
-                frag = _step_is_shell_fragment(step, is_jit=is_jit)
+                frag = _step_is_shell_fragment(step, is_jit=True)
                 if frag is None:
                     matched_fragments = []
                     break
@@ -719,7 +775,10 @@ def run_store_gc(
         manifest_data = _load_primary_manifest_dict(entry)
 
         if remove_noise:
-            is_noise, noise_reason = is_noise_skill_id(entry.name, manifest_data)
+            active_data = _safe_read_json_dict(entry / "active.json")
+            is_noise, noise_reason = is_noise_skill_id(
+                entry.name, manifest_data, active_data=active_data
+            )
             if is_noise:
                 if not dry_run:
                     try:

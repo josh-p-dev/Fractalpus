@@ -1,6 +1,6 @@
 """Default Fleet Starter Pack seeder for Fractalpus SmartScripts.
 
-Pure Python 3.10+ stdlib, zero external dependencies. Materializes all 6
+Pure Python 3.10+ stdlib, zero external dependencies. Materializes all
 universal Fleet SmartScripts and (optionally) detected stack SmartScript packs,
 refreshes ``capability_index.json``, and emits idempotent ``available`` and
 ``enabled`` capability ledger lifecycle events.

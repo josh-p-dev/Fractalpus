@@ -1,7 +1,7 @@
-"""Fleet-Ops SmartScripts: 8 deterministic, SHA-256-sealed, $0-token workflows.
+"""Fleet-Ops SmartScripts: deterministic, SHA-256-sealed, $0-token workflows.
 
 Pure Python 3.10+ stdlib implementation providing:
-- ``FLEET_SKILL_IDS``: canonical 8-skill fleet catalog.
+- ``FLEET_SKILL_IDS``: canonical fleet catalog.
 - ``FleetScriptSpec``: frozen specification for each fleet SmartScript.
 - ``get_fleet_catalog``, ``get_fleet_spec``, ``build_fleet_manifest``,
   ``materialize_fleet_skill``, ``materialize_fleet_scripts``.
@@ -34,6 +34,7 @@ from typing import Any, Callable, Sequence
 from fractalpus.quorum_policy import FreshnessGate, FreshnessStatus
 from fractalpus.smartscripts._primitives import InputParamSpec, SkillCondition, _utc_now_iso
 from fractalpus.smartscripts.compiler import (
+    DEFAULT_FRACTALPUS_VERSION_COMPAT,
     SmartScriptManifest,
     SmartScriptStep,
     _sha256_hex,
@@ -84,6 +85,7 @@ FLEET_SKILL_IDS: tuple[str, ...] = (
     "shift-rotate",
     "worktree-forge",
     "issue-and-link",
+    "worktree-and-bus-hygiene",
 )
 
 
@@ -542,6 +544,7 @@ def _fleet_merge_squash_and_pull(
     base_branch: str = "main",
     head_sha: str = "",
     expected_head_sha: str = "",
+    skip_local_pull: bool = False,
     dry_run: bool = False,
     **_: Any,
 ) -> dict[str, Any]:
@@ -550,19 +553,26 @@ def _fleet_merge_squash_and_pull(
         return err
     assert root is not None
 
-    planned = [
-        f"gh pr merge {pr_number} --squash",
-        f"git checkout {base_branch}",
-        f"git pull --ff-only origin {base_branch}",
-    ]
+    planned = [f"gh pr merge {pr_number} --squash"]
+    if not skip_local_pull:
+        planned.extend(
+            [
+                f"git checkout {base_branch}",
+                f"git pull --ff-only origin {base_branch}",
+            ]
+        )
     if dry_run:
-        return {
+        dry_res: dict[str, Any] = {
             "exit_code": 0,
             "merged_sha": "dry-run-sha",
             "pr_number": pr_number,
             "dry_run": True,
             "planned_actions": planned,
         }
+        if skip_local_pull:
+            dry_res["local_pull_skipped"] = True
+            dry_res["local_pull_skipped_reason"] = "skip_local_pull_requested"
+        return dry_res
 
     # For real PR merges (pr_number > 0), expected_head_sha is the PR's headRefOid
     # (verified strictly by _inspect_pr_ci_and_head below and on linked worktrees),
@@ -700,6 +710,42 @@ def _fleet_merge_squash_and_pull(
                 linked_worktrees,
                 expected_head_sha=resolved_head_sha or expected_wt_sha,
             )
+
+    local_pull_skipped_reason: str | None = None
+    if skip_local_pull:
+        local_pull_skipped_reason = "skip_local_pull_requested"
+    else:
+        rc_st, st_out, _err_st = _run_cmd(["git", "status", "--porcelain"], cwd=root)
+        if rc_st == 0 and st_out.strip():
+            local_pull_skipped_reason = "dirty_worktree"
+        else:
+            rc_br, br_out, _err_br = _run_cmd(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root
+            )
+            cur_branch = br_out.strip()
+            if rc_br == 0 and cur_branch and cur_branch != base_branch:
+                local_pull_skipped_reason = f"non_main_branch:{cur_branch}"
+
+    if local_pull_skipped_reason is not None:
+        merged_sha = resolved_head_sha or expected_head_sha.strip() or head_sha.strip()
+        if not merged_sha:
+            rc_sha, sha_out, _err_sha = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
+            if rc_sha == 0 and sha_out.strip():
+                merged_sha = sha_out.strip()
+        result_payload: dict[str, Any] = {
+            "exit_code": 0,
+            "merged_sha": merged_sha,
+            "pr_number": pr_number,
+            "already_merged": already_merged,
+            "dry_run": False,
+            "local_pull_skipped": True,
+            "local_pull_skipped_reason": local_pull_skipped_reason,
+        }
+        if cleaned_worktrees:
+            result_payload["cleaned_worktrees"] = cleaned_worktrees
+        if cleanup_warnings:
+            result_payload["partial_cleanup_warning"] = "; ".join(cleanup_warnings)
+        return result_payload
 
     rc_co, out_co, err_co = _run_cmd(["git", "checkout", base_branch], cwd=root)
     if rc_co != 0:
@@ -2262,6 +2308,105 @@ def _fleet_issue_and_link(
     }
 
 
+def _fleet_worktree_and_bus_hygiene(
+    repo_root: str = "",
+    dry_run: bool = False,
+    unpin_non_l0: bool = False,
+    archive_done: bool = False,
+    prune_worktrees: bool = False,
+    **_extra: Any,
+) -> dict[str, Any]:
+    """Run ``fractalpus bus tidy`` plus safe git worktree audit/prune (``shell=False``)."""
+    root, err = _validate_repo_root(repo_root)
+    if err is not None or root is None:
+        return err or {"exit_code": 1, "ok": False, "error": "invalid repo_root"}
+
+    tidy_cmd = [
+        sys.executable,
+        "-m",
+        "fractalpus",
+        "bus",
+        "tidy",
+        "--repo-root",
+        str(root),
+        "--json",
+    ]
+    if unpin_non_l0:
+        tidy_cmd.append("--unpin-non-l0")
+    if archive_done:
+        tidy_cmd.append("--archive-done")
+    if dry_run:
+        tidy_cmd.append("--dry-run")
+
+    wt_list_cmd = ["git", "worktree", "list", "--porcelain"]
+    wt_prune_cmd = (
+        ["git", "worktree", "prune"]
+        if (prune_worktrees and not dry_run)
+        else ["git", "worktree", "prune", "--dry-run"]
+    )
+    planned_commands: list[list[str]] = [tidy_cmd, wt_list_cmd, wt_prune_cmd]
+
+    if dry_run:
+        return {
+            "exit_code": 0,
+            "ok": True,
+            "dry_run": True,
+            "repo_root": str(root),
+            "unpin_non_l0": bool(unpin_non_l0),
+            "archive_done": bool(archive_done),
+            "prune_worktrees": bool(prune_worktrees),
+            "planned_commands": planned_commands,
+            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
+        }
+
+    rc_tidy, out_tidy, err_tidy = _run_cmd(tidy_cmd, cwd=root)
+    tidy_result: dict[str, Any] = {"exit_code": rc_tidy}
+    if out_tidy.strip():
+        try:
+            parsed = json.loads(out_tidy)
+            if isinstance(parsed, dict):
+                tidy_result.update(parsed)
+        except json.JSONDecodeError:
+            tidy_result["raw_stdout"] = out_tidy.strip()
+    if err_tidy.strip():
+        tidy_result["stderr"] = err_tidy.strip()
+
+    rc_list, out_list, err_list = _run_cmd(wt_list_cmd, cwd=root)
+    worktrees = [
+        line.split(" ", 1)[1].strip()
+        for line in out_list.splitlines()
+        if line.startswith("worktree ")
+    ]
+
+    rc_prune, out_prune, err_prune = _run_cmd(wt_prune_cmd, cwd=root)
+    ok = (rc_tidy == 0) and (rc_list == 0) and (rc_prune == 0)
+    exit_code = 0 if ok else (rc_tidy or rc_list or rc_prune or 1)
+    result: dict[str, Any] = {
+        "exit_code": exit_code,
+        "ok": ok,
+        "dry_run": False,
+        "repo_root": str(root),
+        "bus_tidy": tidy_result,
+        "worktree_count": len(worktrees),
+        "worktrees": worktrees,
+        "worktree_prune_applied": bool(prune_worktrees),
+        "worktree_prune_output": out_prune.strip(),
+        "commands_run": [" ".join(cmd) for cmd in planned_commands],
+    }
+    if not ok:
+        errors = [
+            msg
+            for msg in (
+                err_tidy.strip() if rc_tidy != 0 else "",
+                err_list.strip() if rc_list != 0 else "",
+                err_prune.strip() if rc_prune != 0 else "",
+            )
+            if msg
+        ]
+        result["error"] = "; ".join(errors) or f"hygiene command failed (exit_code={exit_code})"
+    return result
+
+
 def get_fleet_callable_registry() -> dict[str, Callable[..., Any]]:
     """Return the mapping of ``fleet.*`` callable names to implementations."""
     return {
@@ -2279,6 +2424,7 @@ def get_fleet_callable_registry() -> dict[str, Callable[..., Any]]:
         "fleet.shift.rebind_and_retire": _fleet_shift_rebind_and_retire,
         "fleet.worktree_forge": _fleet_worktree_forge,
         "fleet.issue_and_link": _fleet_issue_and_link,
+        "fleet.worktree_and_bus_hygiene": _fleet_worktree_and_bus_hygiene,
     }
 
 
@@ -2432,6 +2578,45 @@ def _build_fleet_specs() -> dict[str, FleetScriptSpec]:
             ),
             default_flag_hints={"--labels": "--label"},
         ),
+        "worktree-and-bus-hygiene": FleetScriptSpec(
+            skill_id="worktree-and-bus-hygiene",
+            workflow_name="Fleet Worktree And Bus Hygiene",
+            description=(
+                "Run fractalpus bus tidy alongside safe git worktree list audit and "
+                "stale worktree prune (dry-run by default)."
+            ),
+            category="hygiene",
+            mutating=False,
+            input_schema=(
+                InputParamSpec(name="repo_root", param_type="str", required=True),
+                InputParamSpec(name="unpin_non_l0", param_type="bool", required=False, default=False),
+                InputParamSpec(name="archive_done", param_type="bool", required=False, default=False),
+                InputParamSpec(name="prune_worktrees", param_type="bool", required=False, default=False),
+                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
+            ),
+            preconditions=(
+                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
+            ),
+            steps=(
+                SmartScriptStep(
+                    step_index=0,
+                    step_kind="python_callable",
+                    modality="cli",
+                    action="fleet.worktree_and_bus_hygiene",
+                    params={
+                        "repo_root": "{{repo_root}}",
+                        "unpin_non_l0": "{{unpin_non_l0}}",
+                        "archive_done": "{{archive_done}}",
+                        "prune_worktrees": "{{prune_worktrees}}",
+                        "dry_run": "{{dry_run}}",
+                    },
+                ),
+            ),
+            postconditions=(
+                SkillCondition(name="hygiene_ok", field_path="outputs.ok", operator="equals", expected=True),
+            ),
+            default_flag_hints={"--prune": "--prune-worktrees"},
+        ),
     }
 
 
@@ -2461,7 +2646,7 @@ def _get_catalog() -> dict[str, FleetScriptSpec]:
 
 
 def get_fleet_catalog() -> dict[str, FleetScriptSpec]:
-    """Return a copy of the 8-skill Fleet-Ops catalog."""
+    """Return a copy of the Fleet-Ops catalog."""
     return dict(_get_catalog())
 
 
@@ -2487,6 +2672,7 @@ def _build_fleet_manifest_with_timestamp(
         version=int(version),
         schema_version=FLEET_OPS_SCHEMA_VERSION,
         manifest_schema_version=FLEET_OPS_SCHEMA_VERSION,
+        fractalpus_version_compat=DEFAULT_FRACTALPUS_VERSION_COMPAT,
         input_schema=list(spec.input_schema),
         preconditions=list(spec.preconditions),
         steps=copy.deepcopy(list(spec.steps)),
@@ -2848,7 +3034,7 @@ def heal_fleet_scripts(
     store_dir: Path | str | None = None,
     heal: bool = True,
 ) -> dict[str, Any]:
-    """Run deterministic SmartScriptCanary recovery across the 8 built-in fleet skills."""
+    """Run deterministic SmartScriptCanary recovery across the built-in fleet skills."""
     from fractalpus.smartscripts.canary import run_smartscript_canary
 
     return run_smartscript_canary(

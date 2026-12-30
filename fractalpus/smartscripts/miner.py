@@ -25,6 +25,10 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from fractalpus.smartscripts.compiler import (
+    DEFAULT_FRACTALPUS_VERSION_COMPAT as FRACTALPUS_VERSION_COMPAT,
+)
+
 try:
     from fractalpus.smartscripts._primitives import compute_behavior_freedom as _ext_compute_behavior_freedom
 except Exception:  # pragma: no cover - fallback when _primitives is absent
@@ -93,7 +97,6 @@ MOTIFS_FILENAME = "motifs.json"
 MANIFEST_FILENAME = "manifest.json"
 COMPILER_ABI = "smartscripts.v2"
 MANIFEST_VERSION = "2.1"
-FRACTALPUS_VERSION_COMPAT = ">=3.0.0,<4.0.0"
 HEAD_HASH_BYTES = 4096
 DEFAULT_WINDOW_MIN = 2
 DEFAULT_WINDOW_MAX = 5

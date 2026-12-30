@@ -29,8 +29,13 @@ from fractalpus.smartscripts._primitives import (
     _strict_equal,
     compute_commit_point_index,
 )
+from fractalpus.vitals.common import SEMVER_3_0_0
 
 __all__ = [
+    "SEMVER_3_1_0",
+    "SEMVER_4_0_0",
+    "DEFAULT_FRACTALPUS_VERSION_COMPAT",
+    "default_fractalpus_version_compat",
     "SmartScriptStep",
     "SmartScriptManifest",
     "validate_step_safety",
@@ -42,6 +47,9 @@ __all__ = [
     "seal_cerebellum_playbook",
     "verify_sealed_playbook",
 ]
+
+SEMVER_3_1_0: str = "3.1.0"
+SEMVER_4_0_0: str = "4.0.0"
 
 _FORBIDDEN_ACTION_RE = re.compile(r"\b(eval|exec)\s*\(")
 _FORBIDDEN_AST_CALLS: frozenset[str] = frozenset({"eval", "exec", "compile", "__import__"})
@@ -146,6 +154,24 @@ def _parse_version_tuple(raw: Any) -> tuple[int, ...]:
     return tuple(parts) if parts else (0,)
 
 
+def default_fractalpus_version_compat(current_version: str | None = None) -> str:
+    """Return the default semver compat range covering v3.x through future majors."""
+    if current_version is None:
+        try:
+            from fractalpus import __version__ as _pkg_version
+
+            current_version = _pkg_version
+        except Exception:
+            current_version = SEMVER_3_0_0
+    parsed = _parse_version_tuple(current_version)
+    cur_major = parsed[0] if parsed else 3
+    upper_major = max(7, cur_major + 2)
+    return f">={SEMVER_3_0_0},<{upper_major}.0.0"
+
+
+DEFAULT_FRACTALPUS_VERSION_COMPAT: str = default_fractalpus_version_compat()
+
+
 # ---------------------------------------------------------------------------
 # Dataclasses
 # ---------------------------------------------------------------------------
@@ -226,7 +252,7 @@ class SmartScriptManifest:
     schema_version: str = "2.1"
     manifest_schema_version: str = "2.1"
     compiler_abi: str = "smartscripts.v2"
-    fractalpus_version_compat: str = ">=3.0.0,<4.0.0"
+    fractalpus_version_compat: str = DEFAULT_FRACTALPUS_VERSION_COMPAT
     auto_reverify_on_upgrade: bool = True
     commit_point_index: int | None = None
     deopt_policy: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(_DEFAULT_DEOPT_POLICY))
@@ -361,7 +387,7 @@ class SmartScriptManifest:
             manifest_schema_version=raw_manifest_schema_ver,
             compiler_abi=str(data.get("compiler_abi", "smartscripts.v2")),
             fractalpus_version_compat=str(
-                data.get("fractalpus_version_compat", ">=3.0.0,<4.0.0")
+                data.get("fractalpus_version_compat", DEFAULT_FRACTALPUS_VERSION_COMPAT)
             ),
             auto_reverify_on_upgrade=bool(data.get("auto_reverify_on_upgrade", True)),
             commit_point_index=int(raw_commit_pt) if raw_commit_pt is not None else None,
@@ -657,7 +683,7 @@ def _update_active_playbook_json(
 def refresh_capability_index(
     store_dir: Path | str,
     *,
-    fractalpus_version: str = "3.1.0",
+    fractalpus_version: str = SEMVER_3_1_0,
 ) -> Path:
     """Rebuild ``<store_dir>/capability_index.json`` from healthy compiled skills."""
     root = Path(store_dir)
@@ -1397,7 +1423,7 @@ class SmartScriptCompiler:
             schema_version="2.1",
             manifest_schema_version="2.1",
             compiler_abi="smartscripts.v2",
-            fractalpus_version_compat=">=3.0.0,<4.0.0",
+            fractalpus_version_compat=DEFAULT_FRACTALPUS_VERSION_COMPAT,
             auto_reverify_on_upgrade=True,
             commit_point_index=commit_point_index,
             deopt_policy=copy.deepcopy(_DEFAULT_DEOPT_POLICY),

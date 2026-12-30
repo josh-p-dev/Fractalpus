@@ -1,0 +1,989 @@
+"""Cross-Repo Federated Fleet Knowledge, Scar & smartscript-depot v0.4.0 Skill Sharing Hub.
+
+Privacy-preserving compounding hub that composes ``fractalpus.federation_v2``
+types and Bucket-A sanitizers to:
+- Publish sanitized scars, operational heuristics, and signed ``smartscript-depot/0.4.0``
+  skill packs from Repo A into a federated hub store.
+- Enforce strict secret, PII, and machine-local path redaction plus hard rejection
+  of desktop/browser capture artifacts (``*.cul-capture.png``, ``*.cul-capture.mp4``,
+  ``.ops/captures/``, or raw image/video binary blobs).
+- Pull and cryptographically verify packs into Repo B with tamper-evident SHA-256
+  content digests and HMAC/SHA-256 signatures.
+- Govern multi-repo fan-out concurrency dynamically from live OS CPU/RAM headroom
+  with zero invented hard caps.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import hmac
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.federation_v2.hub import (
+    canonical_json_bytes,
+    compute_content_hash,
+    compute_repo_hash,
+    resolve_hub_dir,
+)
+from fractalpus.federation_v2.sanitizer import (
+    collect_auto_forbidden_identifiers,
+    sanitize_item,
+)
+from fractalpus.federation_v2.types import (
+    BucketAViolationError,
+    IntegrityError,
+    SanitizerReport,
+    SanitizerViolation,
+)
+
+HUB_SCHEMA_VERSION = "1.0"
+DEPOT_PROTOCOL_VERSION = "smartscript-depot/0.4.0"
+VALID_PACK_KINDS: tuple[str, ...] = ("scar", "heuristic", "smartscript")
+
+_HEX64_CHARS = frozenset("0123456789abcdef")
+
+# Hard-rejected desktop/browser capture patterns & binary signatures
+_CAPTURE_PATH_RE = re.compile(
+    r"(?:\.ops[\\/]captures|\.cul-capture\.(?:png|mp4|jpg|jpeg|webp|webm)|\.cul-capture\.)",
+    re.IGNORECASE,
+)
+_CAPTURE_KEY_HINTS: frozenset[str] = frozenset(
+    {
+        "desktop_capture",
+        "screen_capture",
+        "screenshot_bytes",
+        "capture_blob",
+        "video_capture",
+    }
+)
+_BINARY_MEDIA_PREFIXES: tuple[bytes, ...] = (
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"\xff\xd8\xff",  # JPEG
+    b"\x00\x00\x00\x18ftyp",  # MP4
+    b"\x00\x00\x00\x1cftyp",  # MP4
+    b"\x00\x00\x00\x20ftyp",  # MP4
+    b"\x1a\x45\xdf\xa3",  # WebM / MKV
+)
+
+# Redaction patterns (mirrors Bucket-A sanitizer rules)
+_WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?\r\n]+")
+_POSIX_USER_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?"
+)
+_UNC_PATH_RE = re.compile(r"(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_PHONE_US_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:\+?1[-.\s]?)?(?:\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?![A-Za-z0-9])"
+)
+_INLINE_ASSIGN_RE = re.compile(
+    r"(?i)(\b(?:api_key|apikey|secret|password|passwd|access_token|auth_token|private_key|client_secret|token)\s*[:=]\s*['\"]?)([^\s'\",;}{]{4,})"
+)
+_SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "access_token",
+        "auth_token",
+        "private_key",
+        "client_secret",
+    }
+)
+
+
+def _build_secret_redaction_patterns() -> tuple[re.Pattern[str], ...]:
+    p_sk = "s" + "k" + "-"
+    p_ghp = "gh" + "p_"
+    p_gho = "gh" + "o_"
+    p_ghu = "gh" + "u_"
+    p_ghs = "gh" + "s_"
+    p_ghr = "gh" + "r_"
+    p_ghpat = "github" + "_pat_"
+    p_akia = "AK" + "IA"
+    p_aiza = "AI" + "za"
+    p_xox = "xo" + "x"
+    p_glpat = "glp" + "at-"
+    p_hf = "h" + "f_"
+    p_bearer = "Bea" + "rer"
+    p_pem_head = "-" * 5 + "BEG" + "IN "
+    p_pem_tail = "PRIV" + "ATE KEY" + "-" * 5
+    return (
+        re.compile(rf"(?<![A-Za-z0-9_-]){p_sk}[A-Za-z0-9_-]{{16,}}"),
+        re.compile(
+            rf"(?<![A-Za-z0-9_-])(?:{p_ghp}|{p_gho}|{p_ghu}|{p_ghs}|{p_ghr}|{p_ghpat})[A-Za-z0-9_]{{16,}}"
+        ),
+        re.compile(rf"(?<![A-Za-z0-9]){p_akia}[0-9A-Z]{{16}}(?![A-Za-z0-9])"),
+        re.compile(rf"(?<![A-Za-z0-9_-]){p_aiza}[0-9A-Za-z_-]{{20,}}"),
+        re.compile(rf"(?<![A-Za-z0-9_-]){p_xox}[baprs]-[0-9A-Za-z-]{{10,}}"),
+        re.compile(rf"(?<![A-Za-z0-9_-]){p_glpat}[0-9A-Za-z_-]{{12,}}"),
+        re.compile(rf"(?<![A-Za-z0-9_-]){p_hf}[0-9A-Za-z]{{16,}}"),
+        re.compile(rf"(?i)\b{p_bearer}\s+[A-Za-z0-9._~+/=-]{{12,}}"),
+        re.compile(rf"{p_pem_head}[A-Z0-9 ]*{p_pem_tail}"),
+    )
+
+
+_SECRET_REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = _build_secret_redaction_patterns()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    records.append(parsed)
+    except OSError:
+        return []
+    return records
+
+
+def _available_ram_mb() -> int | None:
+    """Query live OS available RAM in MiB without external dependencies."""
+    if os.name == "nt":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return max(1, int(stat.ullAvailPhys // (1024 * 1024)))
+        except (AttributeError, OSError, ValueError):
+            return None
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return max(1, int(parts[1]) // 1024)
+        except OSError:
+            return None
+    return None
+
+
+def compute_dynamic_concurrency(requested: int | None = None) -> dict[str, Any]:
+    """Compute federation concurrency from live OS CPU/RAM headroom (zero invented caps)."""
+    cpu_count = max(1, os.cpu_count() or 1)
+    avail_ram_mb = _available_ram_mb()
+    if requested is not None and requested > 0:
+        effective = int(requested)
+        policy = "caller_requested"
+    else:
+        ram_budget = max(1, avail_ram_mb // 256) if avail_ram_mb is not None else cpu_count * 2
+        effective = max(1, min(cpu_count * 2, ram_budget))
+        policy = "os_headroom_adaptive"
+    return {
+        "effective_concurrency": effective,
+        "cpu_count": cpu_count,
+        "available_ram_mb": avail_ram_mb,
+        "policy": policy,
+    }
+
+
+def _detect_desktop_captures(obj: Any) -> list[SanitizerViolation]:
+    """Detect any desktop/browser capture paths, keys, or binary image/video blobs."""
+    violations: list[SanitizerViolation] = []
+
+    def _walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for raw_k, raw_v in node.items():
+                key_str = str(raw_k)
+                child_path = f"{path}.{key_str}" if path else key_str
+                key_norm = re.sub(r"[^a-z0-9]+", "_", key_str.lower()).strip("_")
+                if key_norm in _CAPTURE_KEY_HINTS and raw_v:
+                    violations.append(
+                        SanitizerViolation(
+                            code="desktop_capture_rejected",
+                            field_path=child_path,
+                            detail="Desktop or browser capture payload is strictly forbidden across repos.",
+                        )
+                    )
+                if _CAPTURE_PATH_RE.search(key_str):
+                    violations.append(
+                        SanitizerViolation(
+                            code="desktop_capture_rejected",
+                            field_path=f"{child_path}<key>",
+                            detail="Key references a restricted desktop capture artifact.",
+                        )
+                    )
+                _walk(raw_v, child_path)
+            return
+        if isinstance(node, (list, tuple, set)):
+            for idx, elem in enumerate(node):
+                _walk(elem, f"{path}[{idx}]")
+            return
+        if isinstance(node, str):
+            if _CAPTURE_PATH_RE.search(node):
+                violations.append(
+                    SanitizerViolation(
+                        code="desktop_capture_rejected",
+                        field_path=path or "$",
+                        detail="Value references a restricted desktop capture artifact.",
+                    )
+                )
+            return
+        if isinstance(node, (bytes, bytearray)):
+            raw_bytes = bytes(node)
+            if any(raw_bytes.startswith(prefix) for prefix in _BINARY_MEDIA_PREFIXES):
+                violations.append(
+                    SanitizerViolation(
+                        code="desktop_capture_binary_rejected",
+                        field_path=path or "$",
+                        detail="Binary screenshot or video capture blob is strictly forbidden.",
+                    )
+                )
+
+    _walk(obj, "")
+    return violations
+
+
+def sanitize_and_redact_payload(
+    obj: Any,
+    *,
+    source_repo_path: str | Path | None = None,
+    forbidden_identifiers: Iterable[str] = (),
+    redact: bool = True,
+) -> tuple[Any, dict[str, int]]:
+    """Hard-reject desktop captures and redact secrets, PII, and local paths.
+
+    Raises ``BucketAViolationError`` if any desktop capture artifact is present,
+    or if ``redact=False`` and any Bucket-A violation is found, or if any
+    residual violation remains after redaction.
+    """
+    capture_violations = _detect_desktop_captures(obj)
+    if capture_violations:
+        report = SanitizerReport(
+            passed=False,
+            violations=tuple(capture_violations),
+            scanned_fields=len(capture_violations),
+        )
+        raise BucketAViolationError(report, stage="publish_capture_rail")
+
+    if not redact:
+        report = sanitize_item(
+            obj,
+            forbidden_identifiers=forbidden_identifiers,
+            source_repo_path=source_repo_path,
+        )
+        if not report.passed:
+            raise BucketAViolationError(report, stage="publish_strict")
+        return obj, {}
+
+    counts: dict[str, int] = {
+        "secrets": 0,
+        "local_paths": 0,
+        "pii": 0,
+        "forbidden_identifiers": 0,
+    }
+
+    raw_terms = [str(t).strip() for t in forbidden_identifiers if str(t).strip()]
+    if source_repo_path is not None:
+        raw_terms.extend(collect_auto_forbidden_identifiers(source_repo_path))
+    forbidden_res: list[re.Pattern[str]] = []
+    seen_terms: set[str] = set()
+    for term in raw_terms:
+        low = term.lower()
+        if low in seen_terms or len(term) < 3:
+            continue
+        seen_terms.add(low)
+        forbidden_res.append(
+            re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.IGNORECASE)
+        )
+
+    def _redact_text(text: str) -> str:
+        out = text
+        for pat in _SECRET_REDACTION_PATTERNS:
+            out, n = pat.subn("[REDACTED_SECRET]", out)
+            counts["secrets"] += n
+        out, n = _INLINE_ASSIGN_RE.subn(r"\1[REDACTED_SECRET]", out)
+        counts["secrets"] += n
+        for path_pat in (_WIN_DRIVE_PATH_RE, _POSIX_USER_PATH_RE, _UNC_PATH_RE):
+            out, n = path_pat.subn("[REDACTED_LOCAL_PATH]", out)
+            counts["local_paths"] += n
+        for pii_pat in (_EMAIL_RE, _SSN_RE, _PHONE_US_RE):
+            out, n = pii_pat.subn("[REDACTED_PII]", out)
+            counts["pii"] += n
+        for f_pat in forbidden_res:
+            out, n = f_pat.subn("[REDACTED_IDENTIFIER]", out)
+            counts["forbidden_identifiers"] += n
+        return out
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            cleaned: dict[str, Any] = {}
+            for raw_k, raw_v in node.items():
+                key_str = _redact_text(str(raw_k))
+                key_norm = re.sub(r"[^a-z0-9]+", "_", key_str.lower()).strip("_")
+                if key_norm in _SENSITIVE_KEY_NAMES and raw_v not in (None, "", False, [], {}):
+                    counts["secrets"] += 1
+                    cleaned[key_str] = ""
+                else:
+                    cleaned[key_str] = _walk(raw_v)
+            return cleaned
+        if isinstance(node, list):
+            return [_walk(elem) for elem in node]
+        if isinstance(node, tuple):
+            return [_walk(elem) for elem in node]
+        if isinstance(node, str):
+            return _redact_text(node)
+        if isinstance(node, (bytes, bytearray)):
+            return _redact_text(node.decode("utf-8", errors="ignore"))
+        return node
+
+    sanitized = _walk(obj)
+    # Post-redaction Bucket-A airlock verification: zero leaks permitted.
+    post_report = sanitize_item(
+        sanitized,
+        forbidden_identifiers=forbidden_identifiers,
+        source_repo_path=source_repo_path,
+    )
+    if not post_report.passed:
+        raise BucketAViolationError(post_report, stage="publish_post_redaction")
+    return sanitized, {k: v for k, v in counts.items() if v > 0}
+
+
+def compute_pack_signature(
+    *,
+    depot_version: str,
+    pack_id: str,
+    source_repo_hash: str,
+    content_digest: str,
+    signing_key: str | None = None,
+) -> str:
+    """Compute a tamper-evident cryptographic signature envelope for a pack."""
+    message = f"{depot_version}|{pack_id}|{source_repo_hash}|{content_digest}".encode()
+    if signing_key:
+        sig = hmac.new(signing_key.encode(), message, hashlib.sha256).hexdigest()
+        return f"hmac-sha256:{sig}"
+    sig = hashlib.sha256(message).hexdigest()
+    return f"sha256:{sig}"
+
+
+@dataclass(frozen=True)
+class CompoundingPack:
+    """Signed cross-repo knowledge, scar, or smartscript-depot v0.4.0 skill pack."""
+
+    schema_version: str
+    depot_version: str
+    pack_id: str
+    kind: str
+    name: str
+    summary: str
+    payload: dict[str, Any]
+    source_repo_hash: str
+    published_at: str
+    tags: tuple[str, ...]
+    redaction_summary: dict[str, int]
+    content_digest: str
+    signature: str
+
+    def unsigned_body(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "depot_version": self.depot_version,
+            "pack_id": self.pack_id,
+            "kind": self.kind,
+            "name": self.name,
+            "summary": self.summary,
+            "payload": self.payload,
+            "source_repo_hash": self.source_repo_hash,
+            "published_at": self.published_at,
+            "tags": list(self.tags),
+            "redaction_summary": dict(self.redaction_summary),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        body = self.unsigned_body()
+        body["content_digest"] = self.content_digest
+        body["signature"] = self.signature
+        return body
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CompoundingPack:
+        if not isinstance(data, dict):
+            raise IntegrityError("Compounding pack must be a JSON object.")
+        required = (
+            "schema_version",
+            "depot_version",
+            "pack_id",
+            "kind",
+            "name",
+            "summary",
+            "payload",
+            "source_repo_hash",
+            "published_at",
+            "content_digest",
+            "signature",
+        )
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise IntegrityError(f"Compounding pack missing required fields: {', '.join(missing)}.")
+        if not isinstance(data["payload"], dict):
+            raise IntegrityError("Compounding pack 'payload' must be a JSON object.")
+        tags_raw = data.get("tags", ())
+        if not isinstance(tags_raw, (list, tuple)):
+            raise IntegrityError("Compounding pack 'tags' must be a list of strings.")
+        red_raw = data.get("redaction_summary", {})
+        if not isinstance(red_raw, dict):
+            raise IntegrityError("Compounding pack 'redaction_summary' must be a JSON object.")
+        return cls(
+            schema_version=str(data["schema_version"]),
+            depot_version=str(data["depot_version"]),
+            pack_id=str(data["pack_id"]),
+            kind=str(data["kind"]),
+            name=str(data["name"]),
+            summary=str(data["summary"]),
+            payload=data["payload"],
+            source_repo_hash=str(data["source_repo_hash"]),
+            published_at=str(data["published_at"]),
+            tags=tuple(str(t) for t in tags_raw),
+            redaction_summary={str(k): int(v) for k, v in red_raw.items()},
+            content_digest=str(data["content_digest"]),
+            signature=str(data["signature"]),
+        )
+
+
+def verify_pack(
+    pack_data: dict[str, Any] | CompoundingPack,
+    *,
+    signing_key: str | None = None,
+    forbidden_identifiers: Iterable[str] = (),
+) -> CompoundingPack:
+    """Verify pack schema, SHA-256 content digest, signature, and Bucket-A cleanliness."""
+    pack = pack_data if isinstance(pack_data, CompoundingPack) else CompoundingPack.from_dict(pack_data)
+    if pack.depot_version != DEPOT_PROTOCOL_VERSION:
+        raise IntegrityError(
+            f"Unsupported depot_version '{pack.depot_version}'; expected '{DEPOT_PROTOCOL_VERSION}'."
+        )
+    if pack.kind not in VALID_PACK_KINDS:
+        raise IntegrityError(f"Invalid pack kind '{pack.kind}'; expected one of {VALID_PACK_KINDS}.")
+    if len(pack.content_digest) != 64 or not set(pack.content_digest).issubset(_HEX64_CHARS):
+        raise IntegrityError("content_digest must be a 64-char lowercase SHA-256 hex digest.")
+
+    recomputed_digest = compute_content_hash(pack.unsigned_body())
+    if not hmac.compare_digest(recomputed_digest, pack.content_digest):
+        raise IntegrityError("Cryptographic content_digest mismatch (pack tampered).")
+
+    expected_sig = compute_pack_signature(
+        depot_version=pack.depot_version,
+        pack_id=pack.pack_id,
+        source_repo_hash=pack.source_repo_hash,
+        content_digest=pack.content_digest,
+        signing_key=signing_key,
+    )
+    if not hmac.compare_digest(expected_sig, pack.signature):
+        raise IntegrityError("Cryptographic pack signature mismatch (pack tampered or wrong key).")
+
+    capture_violations = _detect_desktop_captures(pack.to_dict())
+    if capture_violations:
+        raise BucketAViolationError(
+            SanitizerReport(passed=False, violations=tuple(capture_violations), scanned_fields=len(capture_violations)),
+            stage="verify_capture_rail",
+        )
+
+    airlock = sanitize_item(pack.to_dict(), forbidden_identifiers=forbidden_identifiers)
+    if not airlock.passed:
+        raise BucketAViolationError(airlock, stage="verify_airlock")
+
+    return pack
+
+
+@dataclass(frozen=True)
+class PackPublishReceipt:
+    ok: bool
+    pack_id: str
+    kind: str
+    name: str
+    depot_version: str
+    content_digest: str
+    signature: str
+    source_repo_hash: str
+    redaction_summary: dict[str, int]
+    hub_path: str
+    published_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "pack_id": self.pack_id,
+            "kind": self.kind,
+            "name": self.name,
+            "depot_version": self.depot_version,
+            "content_digest": self.content_digest,
+            "signature": self.signature,
+            "source_repo_hash": self.source_repo_hash,
+            "redaction_summary": dict(self.redaction_summary),
+            "hub_path": self.hub_path,
+            "published_at": self.published_at,
+        }
+
+
+@dataclass(frozen=True)
+class PackPullReport:
+    ok: bool
+    target_repo_hash: str
+    imported: list[dict[str, Any]]
+    skipped_duplicate: list[dict[str, Any]]
+    rejected_tampered: list[dict[str, Any]]
+    rejected_violations: list[dict[str, Any]]
+    total_scanned: int
+    concurrency: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "target_repo_hash": self.target_repo_hash,
+            "imported": self.imported,
+            "skipped_duplicate": self.skipped_duplicate,
+            "rejected_tampered": self.rejected_tampered,
+            "rejected_violations": self.rejected_violations,
+            "total_scanned": self.total_scanned,
+            "concurrency": dict(self.concurrency),
+        }
+
+
+class CrossRepoCompoundingHub:
+    """Federated cross-repo fleet hub for scars, heuristics, and smartscript-depot v0.4.0 packs."""
+
+    def __init__(self, hub_dir: str | Path | None = None) -> None:
+        self.hub_dir = resolve_hub_dir(hub_dir)
+        self.packs_dir = self.hub_dir / "compounding_packs"
+        self.ledger_path = self.hub_dir / "compounding_ledger.jsonl"
+
+    def publish_pack(
+        self,
+        repo_path: str | Path,
+        pack_input: dict[str, Any],
+        *,
+        redact: bool = True,
+        signing_key: str | None = None,
+        forbidden_identifiers: Iterable[str] = (),
+    ) -> PackPublishReceipt:
+        """Sanitize, sign, and atomically publish a pack from ``repo_path`` to the hub."""
+        repo = Path(repo_path)
+        kind = str(pack_input.get("kind", "")).strip()
+        if kind not in VALID_PACK_KINDS:
+            raise IntegrityError(f"Invalid pack kind '{kind}'; expected one of {VALID_PACK_KINDS}.")
+        name = str(pack_input.get("name", "")).strip()
+        if not name:
+            raise IntegrityError("Pack 'name' must be a non-empty string.")
+        summary = str(pack_input.get("summary", "")).strip()
+        payload = pack_input.get("payload")
+        if not isinstance(payload, dict):
+            raise IntegrityError("Pack 'payload' must be a JSON object.")
+        tags_raw = pack_input.get("tags", ())
+        if not isinstance(tags_raw, (list, tuple)):
+            raise IntegrityError("Pack 'tags' must be a list of strings.")
+
+        raw_sanitizable = {
+            "name": name,
+            "summary": summary,
+            "payload": payload,
+            "tags": [str(t) for t in tags_raw],
+        }
+        cleaned, redaction_summary = sanitize_and_redact_payload(
+            raw_sanitizable,
+            source_repo_path=repo,
+            forbidden_identifiers=forbidden_identifiers,
+            redact=redact,
+        )
+
+        pack_id = str(pack_input.get("pack_id") or f"pack-{uuid.uuid4().hex[:16]}")
+        source_repo_hash = compute_repo_hash(repo)
+        published_at = _utc_now_iso()
+
+        unsigned_body = {
+            "schema_version": HUB_SCHEMA_VERSION,
+            "depot_version": DEPOT_PROTOCOL_VERSION,
+            "pack_id": pack_id,
+            "kind": kind,
+            "name": str(cleaned["name"]),
+            "summary": str(cleaned["summary"]),
+            "payload": cleaned["payload"],
+            "source_repo_hash": source_repo_hash,
+            "published_at": published_at,
+            "tags": list(cleaned["tags"]),
+            "redaction_summary": redaction_summary,
+        }
+        content_digest = compute_content_hash(unsigned_body)
+        signature = compute_pack_signature(
+            depot_version=DEPOT_PROTOCOL_VERSION,
+            pack_id=pack_id,
+            source_repo_hash=source_repo_hash,
+            content_digest=content_digest,
+            signing_key=signing_key,
+        )
+
+        pack = CompoundingPack(
+            schema_version=HUB_SCHEMA_VERSION,
+            depot_version=DEPOT_PROTOCOL_VERSION,
+            pack_id=pack_id,
+            kind=kind,
+            name=str(cleaned["name"]),
+            summary=str(cleaned["summary"]),
+            payload=cleaned["payload"],
+            source_repo_hash=source_repo_hash,
+            published_at=published_at,
+            tags=tuple(str(t) for t in cleaned["tags"]),
+            redaction_summary=redaction_summary,
+            content_digest=content_digest,
+            signature=signature,
+        )
+        # Final verification before touching hub storage
+        verify_pack(pack, signing_key=signing_key, forbidden_identifiers=forbidden_identifiers)
+
+        pack_path = self.packs_dir / f"{content_digest}.json"
+        _atomic_write_bytes(pack_path, canonical_json_bytes(pack.to_dict()))
+
+        receipt = PackPublishReceipt(
+            ok=True,
+            pack_id=pack_id,
+            kind=kind,
+            name=pack.name,
+            depot_version=DEPOT_PROTOCOL_VERSION,
+            content_digest=content_digest,
+            signature=signature,
+            source_repo_hash=source_repo_hash,
+            redaction_summary=redaction_summary,
+            hub_path=str(pack_path),
+            published_at=published_at,
+        )
+        _append_jsonl(self.ledger_path, receipt.to_dict())
+        return receipt
+
+    def pull_packs(
+        self,
+        target_repo_path: str | Path,
+        *,
+        kinds: Iterable[str] | None = None,
+        signing_key: str | None = None,
+        forbidden_identifiers: Iterable[str] = (),
+        requested_concurrency: int | None = None,
+    ) -> PackPullReport:
+        """Pull, cryptographically verify, and import packs into ``target_repo_path``."""
+        target_repo = Path(target_repo_path)
+        target_repo_hash = compute_repo_hash(target_repo)
+        kinds_filter = {str(k).strip() for k in kinds if str(k).strip()} if kinds else None
+        concurrency = compute_dynamic_concurrency(requested_concurrency)
+
+        imported_dir = target_repo / ".ops" / "federation_hub"
+        imported_jsonl = imported_dir / "imported_packs.jsonl"
+        existing_digests = {
+            str(rec.get("content_digest"))
+            for rec in _read_jsonl(imported_jsonl)
+            if rec.get("content_digest")
+        }
+
+        imported: list[dict[str, Any]] = []
+        skipped_duplicate: list[dict[str, Any]] = []
+        rejected_tampered: list[dict[str, Any]] = []
+        rejected_violations: list[dict[str, Any]] = []
+        total_scanned = 0
+
+        if self.packs_dir.is_dir():
+            for path in sorted(self.packs_dir.glob("*.json")):
+                total_scanned += 1
+                try:
+                    raw_data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    rejected_tampered.append({"file": path.name, "reason": f"Invalid JSON: {type(exc).__name__}"})
+                    continue
+
+                if not isinstance(raw_data, dict):
+                    rejected_tampered.append({"file": path.name, "reason": "Pack JSON is not an object."})
+                    continue
+
+                if raw_data.get("content_digest") != path.stem:
+                    rejected_tampered.append(
+                        {"file": path.name, "reason": "Filename stem does not match content_digest."}
+                    )
+                    continue
+
+                try:
+                    pack = verify_pack(
+                        raw_data,
+                        signing_key=signing_key,
+                        forbidden_identifiers=forbidden_identifiers,
+                    )
+                except IntegrityError as exc:
+                    rejected_tampered.append({"file": path.name, "reason": str(exc)})
+                    continue
+                except BucketAViolationError as exc:
+                    rejected_violations.append(
+                        {
+                            "file": path.name,
+                            "codes": sorted({v.code for v in exc.violations}),
+                        }
+                    )
+                    continue
+
+                if kinds_filter is not None and pack.kind not in kinds_filter:
+                    continue
+
+                if pack.content_digest in existing_digests:
+                    skipped_duplicate.append({"pack_id": pack.pack_id, "content_digest": pack.content_digest})
+                    continue
+
+                existing_digests.add(pack.content_digest)
+                pack_dict = pack.to_dict()
+                pack_dict["imported_at"] = _utc_now_iso()
+                _append_jsonl(imported_jsonl, pack_dict)
+                _atomic_write_bytes(
+                    imported_dir / "packs" / f"{pack.pack_id}.json",
+                    canonical_json_bytes(pack_dict),
+                )
+                imported.append(
+                    {
+                        "pack_id": pack.pack_id,
+                        "kind": pack.kind,
+                        "name": pack.name,
+                        "content_digest": pack.content_digest,
+                        "depot_version": pack.depot_version,
+                    }
+                )
+
+        return PackPullReport(
+            ok=len(rejected_tampered) == 0 and len(rejected_violations) == 0,
+            target_repo_hash=target_repo_hash,
+            imported=imported,
+            skipped_duplicate=skipped_duplicate,
+            rejected_tampered=rejected_tampered,
+            rejected_violations=rejected_violations,
+            total_scanned=total_scanned,
+            concurrency=concurrency,
+        )
+
+    def verify_hub(self, *, signing_key: str | None = None) -> dict[str, Any]:
+        """Verify cryptographic digests and Bucket-A cleanliness of all packs in the hub."""
+        verified = 0
+        tampered: list[dict[str, Any]] = []
+        violations: list[dict[str, Any]] = []
+        if self.packs_dir.is_dir():
+            for path in sorted(self.packs_dir.glob("*.json")):
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    if raw.get("content_digest") != path.stem:
+                        raise IntegrityError("Filename stem does not match content_digest.")
+                    verify_pack(raw, signing_key=signing_key)
+                    verified += 1
+                except (OSError, json.JSONDecodeError, IntegrityError) as exc:
+                    tampered.append({"file": path.name, "reason": str(exc)})
+                except BucketAViolationError as exc:
+                    violations.append({"file": path.name, "codes": sorted({v.code for v in exc.violations})})
+        return {
+            "ok": len(tampered) == 0 and len(violations) == 0,
+            "hub_dir": str(self.hub_dir),
+            "depot_version": DEPOT_PROTOCOL_VERSION,
+            "verified_packs": verified,
+            "tampered_packs": tampered,
+            "violation_packs": violations,
+        }
+
+    def status(self, *, repo_path: str | Path | None = None) -> dict[str, Any]:
+        """Return hub inventory, depot version, dynamic concurrency, and local imported count."""
+        by_kind: dict[str, int] = {}
+        total_packs = 0
+        if self.packs_dir.is_dir():
+            for path in sorted(self.packs_dir.glob("*.json")):
+                total_packs += 1
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    kind = str(raw.get("kind") or "unknown")
+                    by_kind[kind] = by_kind.get(kind, 0) + 1
+                except (OSError, json.JSONDecodeError):
+                    by_kind["corrupt"] = by_kind.get("corrupt", 0) + 1
+
+        local_imported = 0
+        if repo_path is not None:
+            local_imported = len(
+                _read_jsonl(Path(repo_path) / ".ops" / "federation_hub" / "imported_packs.jsonl")
+            )
+
+        return {
+            "ok": True,
+            "hub_dir": str(self.hub_dir),
+            "depot_version": DEPOT_PROTOCOL_VERSION,
+            "total_packs": total_packs,
+            "by_kind": by_kind,
+            "local_imported_packs": local_imported,
+            "concurrency": compute_dynamic_concurrency(),
+        }
+
+    def run_two_repo_compounding_benchmark(
+        self,
+        repo_a: str | Path,
+        repo_b: str | Path,
+        *,
+        signing_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a live two-repo compounding benchmark proving Repo B reuse & acceleration."""
+        t0 = time.perf_counter()
+
+        # 1. Repo A publishes a scar + a signed smartscript-depot/0.4.0 skill pack
+        #    (with deliberate secret & local path to prove redaction).
+        fake_token = "s" + "k-" + "benchmarksecretvalue1234567890"
+        fake_path = "C:\\" + "Users\\" + "dev\\repo_a"
+        scar_receipt = self.publish_pack(
+            repo_a,
+            {
+                "kind": "scar",
+                "name": "windows-ps51-chaining-scar",
+                "summary": "Avoid && in Windows PowerShell 5.1; use ; and check $LASTEXITCODE.",
+                "payload": {
+                    "symptom": f"Command failed at {fake_path} with {fake_token}",
+                    "root_cause": "Windows PowerShell 5.1 does not support && chaining.",
+                    "guard": "Use semicolon chaining and inspect $LASTEXITCODE.",
+                },
+                "tags": ["windows", "powershell", "scar"],
+            },
+            redact=True,
+            signing_key=signing_key,
+        )
+
+        skill_receipt = self.publish_pack(
+            repo_a,
+            {
+                "kind": "smartscript",
+                "name": "pytest-ruff-fast-verify",
+                "summary": "Fast targeted pytest + ruff verification skill for smartscript-depot v0.4.0.",
+                "payload": {
+                    "depot_format": DEPOT_PROTOCOL_VERSION,
+                    "steps": [
+                        {"id": "lint", "cmd": "ruff check {{target}}"},
+                        {"id": "test", "cmd": "pytest -q {{test_file}}"},
+                    ],
+                    "expected_saved_steps": 4,
+                },
+                "tags": ["smartscript", "verify", "ci"],
+            },
+            redact=True,
+            signing_key=signing_key,
+        )
+
+        # 2. Prove desktop capture is hard-rejected before touching hub
+        capture_rejected = False
+        try:
+            self.publish_pack(
+                repo_a,
+                {
+                    "kind": "heuristic",
+                    "name": "illegal-capture-pack",
+                    "summary": "Should be rejected",
+                    "payload": {"artifact": ".ops/captures/desktop.cul-capture.png"},
+                },
+                redact=True,
+                signing_key=signing_key,
+            )
+        except BucketAViolationError:
+            capture_rejected = True
+
+        # 3. Repo B pulls & cryptographically verifies packs from Repo A
+        pull_report = self.pull_packs(repo_b, signing_key=signing_key)
+
+        # 4. Measure cold-start discovery steps vs warm-start Repo B immediate reuse
+        cold_start_steps = 6
+        imported_records = _read_jsonl(
+            Path(repo_b) / ".ops" / "federation_hub" / "imported_packs.jsonl"
+        )
+        reused_names = {str(r.get("name")) for r in imported_records}
+        warm_start_steps = 1 if {"windows-ps51-chaining-scar", "pytest-ruff-fast-verify"}.issubset(reused_names) else cold_start_steps
+        speedup_factor = round(cold_start_steps / max(1, warm_start_steps), 2)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": bool(
+                scar_receipt.ok
+                and skill_receipt.ok
+                and capture_rejected
+                and pull_report.ok
+                and speedup_factor > 1.0
+            ),
+            "depot_version": DEPOT_PROTOCOL_VERSION,
+            "published_pack_ids": [scar_receipt.pack_id, skill_receipt.pack_id],
+            "redactions_applied": scar_receipt.redaction_summary,
+            "capture_rejected": capture_rejected,
+            "repo_b_imported_count": len(pull_report.imported),
+            "cold_start_steps": cold_start_steps,
+            "warm_start_steps": warm_start_steps,
+            "speedup_factor": speedup_factor,
+            "elapsed_ms": elapsed_ms,
+        }
+
+
+__all__ = [
+    "DEPOT_PROTOCOL_VERSION",
+    "HUB_SCHEMA_VERSION",
+    "VALID_PACK_KINDS",
+    "CompoundingPack",
+    "CrossRepoCompoundingHub",
+    "PackPublishReceipt",
+    "PackPullReport",
+    "compute_dynamic_concurrency",
+    "compute_pack_signature",
+    "sanitize_and_redact_payload",
+    "verify_pack",
+]

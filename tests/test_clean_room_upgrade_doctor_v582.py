@@ -32,10 +32,10 @@ def _exe_names() -> tuple[str, str, str]:
     return ("fractalpus", "python3", "git")
 
 
-def test_isolated_venv_path_keeps_system_dir_with_python_and_git(
+def test_isolated_venv_path_strips_host_python_and_preserves_git(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """POSIX /usr/bin co-locates python3 and git; it must stay on PATH after venv_bin."""
+    """POSIX /usr/bin co-locates python3 and git: strip host python3 dir yet keep git reachable."""
     fp_name, py_name, git_name = _exe_names()
     venv_dir = tmp_path / "venv"
     venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
@@ -56,12 +56,13 @@ def test_isolated_venv_path_keeps_system_dir_with_python_and_git(
     entries = [Path(e).resolve() for e in isolated.split(os.pathsep) if e]
 
     assert entries[0] == venv_bin.resolve()
-    assert sys_usr_bin.resolve() in entries
+    assert sys_usr_bin.resolve() not in entries
     assert host_shim_dir.resolve() not in entries
-    assert shutil.which("git", path=isolated) is not None
-    found_fp = shutil.which("fractalpus", path=isolated)
-    assert found_fp is not None
-    assert Path(found_fp).resolve().is_relative_to(venv_bin.resolve())
+    found_git = shutil.which("git", path=isolated)
+    assert found_git is not None
+    # Neither host python nor host fractalpus may leak into clean_tools_bin.
+    assert [p / py_name for p in entries if (p / py_name).is_file()] == [venv_bin.resolve() / py_name]
+    assert [p / fp_name for p in entries if (p / fp_name).is_file()] == [venv_bin.resolve() / fp_name]
 
 
 def test_isolated_venv_path_preserves_git_when_colocated_with_host_fractalpus(
@@ -89,17 +90,14 @@ def test_isolated_venv_path_preserves_git_when_colocated_with_host_fractalpus(
     found_git = shutil.which("git", path=isolated)
     assert found_git is not None
     assert not (Path(found_git).parent / fp_name).exists()
-    # Ensure host fractalpus shim is never reachable anywhere on isolated PATH
-    fp_hits = [
-        p / fp_name for p in entries if (p / fp_name).is_file()
-    ]
-    assert fp_hits == [venv_bin.resolve() / fp_name]
+    assert not (Path(found_git).parent / py_name).exists()
+    assert [p / fp_name for p in entries if (p / fp_name).is_file()] == [venv_bin.resolve() / fp_name]
 
 
-def test_isolated_venv_path_strips_host_shim_without_git(
+def test_isolated_venv_path_strips_host_python_and_keeps_separate_git_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Host shim directories without git are cleanly removed without creating clean_tools_bin."""
+    """Host Python/shim directories without git are removed without creating clean_tools_bin."""
     fp_name, py_name, git_name = _exe_names()
     venv_dir = tmp_path / "venv"
     venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
@@ -108,11 +106,13 @@ def test_isolated_venv_path_strips_host_shim_without_git(
     git_cmd_dir = tmp_path / "git_cmd"
     _make_exec(git_cmd_dir / git_name)
 
+    host_py_dir = tmp_path / "host_py"
+    _make_exec(host_py_dir / py_name)
+
     host_shim_dir = tmp_path / "host_shims"
     _make_exec(host_shim_dir / fp_name)
-    _make_exec(host_shim_dir / py_name)
 
-    monkeypatch.setenv("PATH", os.pathsep.join([str(host_shim_dir), str(git_cmd_dir)]))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(host_shim_dir), str(host_py_dir), str(git_cmd_dir)]))
 
     isolated = cra._isolated_venv_path(venv_dir, temp_root=tmp_path)
     entries = [Path(e).resolve() for e in isolated.split(os.pathsep) if e]

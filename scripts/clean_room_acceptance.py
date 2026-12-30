@@ -82,23 +82,27 @@ _ENV_ALLOWLIST = (
 
 
 def _isolated_venv_path(venv_dir: Path, *, temp_root: Path | None = None) -> str:
-    """Return a scrubbed PATH with venv bin/Scripts first and host fractalpus shims removed.
+    """Return a scrubbed PATH with venv bin/Scripts first and host python/fractalpus removed.
 
-    Preserves OS directories that co-locate ``python3`` with ``git`` (such as
-    ``/usr/bin`` on POSIX) because ``venv_bin`` is prepended first and host
-    isolation checks target ``fractalpus`` shims. When a directory contains both
-    a host ``fractalpus`` shim and ``git``, that directory is excluded and only
-    ``git`` is re-exposed through ``temp_root/clean_tools_bin`` if no other kept
-    PATH entry provides ``git``.
+    Strips every directory containing a host ``python``/``python3`` interpreter or
+    ``fractalpus`` shim so ``parity.split_brain`` and ``env.path_shim_shadow`` see
+    only the isolated venv. When stripping a directory (such as ``/usr/bin`` on
+    POSIX) would drop essential OS tools like ``git`` (or ``which``/``sh``/``env``
+    on POSIX), only those non-Python tools are re-exposed via
+    ``temp_root/clean_tools_bin``.
     """
     venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
-    fp_shims = ("fractalpus.exe", "fractalpus.cmd", "fractalpus.bat", "fractalpus") if os.name == "nt" else ("fractalpus",)
-    git_bins = ("git.exe", "git") if os.name == "nt" else ("git",)
+    host_markers = (
+        ("fractalpus.exe", "fractalpus.cmd", "fractalpus.bat", "fractalpus", "python.exe", "python3.exe")
+        if os.name == "nt"
+        else ("fractalpus", "python", "python3")
+    )
+    essential_tools = ("git.exe", "git") if os.name == "nt" else ("git", "which", "sh", "env")
     raw_path = os.environ.get("PATH", "")
     kept: list[str] = [str(venv_bin)]
     seen: set[str] = {str(venv_bin).lower() if os.name == "nt" else str(venv_bin)}
-    has_git_in_kept = False
-    git_fallback: Path | None = None
+    kept_tools: set[str] = set()
+    tool_fallbacks: dict[str, Path] = {}
     for entry in raw_path.split(os.pathsep):
         if not entry:
             continue
@@ -107,32 +111,42 @@ def _isolated_venv_path(venv_dir: Path, *, temp_root: Path | None = None) -> str
             continue
         p = Path(entry)
         try:
-            has_host_fp = any((p / name).is_file() for name in fp_shims)
-            git_path = next((p / name for name in git_bins if (p / name).is_file()), None)
+            has_host_py_or_fp = any((p / name).is_file() for name in host_markers)
+            found_tools = {name: p / name for name in essential_tools if (p / name).is_file()}
         except OSError:
-            has_host_fp = False
-            git_path = None
-        if has_host_fp:
-            if git_path is not None and git_fallback is None:
-                git_fallback = git_path
+            has_host_py_or_fp = False
+            found_tools = {}
+        if has_host_py_or_fp:
+            for tool_name, tool_path in found_tools.items():
+                tool_fallbacks.setdefault(tool_name, tool_path)
             continue
         seen.add(norm)
         kept.append(entry)
-        if git_path is not None:
-            has_git_in_kept = True
-    if not has_git_in_kept and git_fallback is not None and temp_root is not None:
+        kept_tools.update(found_tools.keys())
+    missing_tools = {
+        name: src for name, src in tool_fallbacks.items() if name not in kept_tools
+    }
+    # On Windows, git.exe and git both satisfy git lookup; avoid duplicating when one is already kept.
+    if os.name == "nt" and ({"git.exe", "git"} & kept_tools):
+        missing_tools.pop("git.exe", None)
+        missing_tools.pop("git", None)
+    if missing_tools and temp_root is not None:
         clean_tools_bin = temp_root / "clean_tools_bin"
         clean_tools_bin.mkdir(parents=True, exist_ok=True)
-        link_target = clean_tools_bin / git_fallback.name
-        if not link_target.exists():
-            try:
-                link_target.symlink_to(git_fallback)
-            except OSError:
+        added = False
+        for tool_name, tool_src in missing_tools.items():
+            link_target = clean_tools_bin / tool_name
+            if not link_target.exists():
                 try:
-                    shutil.copy2(git_fallback, link_target)
+                    link_target.symlink_to(tool_src)
                 except OSError:
-                    pass
-        if link_target.exists():
+                    try:
+                        shutil.copy2(tool_src, link_target)
+                    except OSError:
+                        continue
+            if link_target.exists():
+                added = True
+        if added:
             kept.append(str(clean_tools_bin))
     return os.pathsep.join(kept)
 
@@ -629,10 +643,11 @@ def run_acceptance(
             )
 
             # Scenario: unborn_main
-            res_unborn_init = _run([str(fp_cli), "init", str(unborn_repo)], cwd=unborn_repo, temp_root=temp_root)
+            res_unborn_init = _run([str(fp_cli), "init", str(unborn_repo)], cwd=unborn_repo, env=venv_path_env, temp_root=temp_root)
             res_unborn_doc = _run(
                 [str(fp_cli), "doctor", "--repo", str(unborn_repo), "--plugins-dir", str(temp_plugins_dir), "--json"],
                 cwd=unborn_repo,
+                env=venv_path_env,
                 temp_root=temp_root,
             )
             unborn_bom_ok = _utf8_no_bom_bytes(res_unborn_doc.stdout)
@@ -648,10 +663,11 @@ def run_acceptance(
             )
 
             # Scenario: existing_repo
-            res_exist_init = _run([str(fp_cli), "init", str(existing_repo)], cwd=existing_repo, temp_root=temp_root)
+            res_exist_init = _run([str(fp_cli), "init", str(existing_repo)], cwd=existing_repo, env=venv_path_env, temp_root=temp_root)
             res_exist_doc = _run(
                 [str(fp_cli), "doctor", "--repo", str(existing_repo), "--plugins-dir", str(temp_plugins_dir), "--json"],
                 cwd=existing_repo,
+                env=venv_path_env,
                 temp_root=temp_root,
             )
             exist_bom_ok = _utf8_no_bom_bytes(res_exist_doc.stdout)

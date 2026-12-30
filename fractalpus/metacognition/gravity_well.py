@@ -12,15 +12,15 @@ SS-09..SS-11 compliant decision contract:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import hashlib
-import json
 from pathlib import Path
-import time
 from typing import Any
-import uuid
 
 from fractalpus.metacognition.impulse_sensor import (
     ImpulseContext,
@@ -54,18 +54,20 @@ def _utc_now_iso() -> str:
 def _resolve_jev_model() -> str:
     """Resolve canonical Jev model slug without duplicating literal drift."""
     try:
-        from fractalpus.jev_cells.transport_retry import DEFAULT_MODEL as _jev_default_model
+        from fractalpus.jev_cells.transport_retry import (
+            DEFAULT_MODEL as _jev_default_model,
+        )
 
         if isinstance(_jev_default_model, str) and _jev_default_model.strip():
             return _jev_default_model.strip()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     try:
         from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _jev_slug  # type: ignore[import-not-found]
 
         if isinstance(_jev_slug, str) and _jev_slug.strip():
             return _jev_slug.strip()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     return "jev-1.16.0"
 
@@ -73,10 +75,12 @@ def _resolve_jev_model() -> str:
 def _resolve_s2_floor_model() -> str:
     """Resolve canonical OpenRouter S2 model routed via ``:floor``."""
     try:
-        from fractalpus.intel.openrouter_client import OPENROUTER_DEEPSEEK_V41_1214_MODEL
+        from fractalpus.intel.openrouter_client import (
+            OPENROUTER_DEEPSEEK_V41_1214_MODEL,
+        )
 
         base = str(OPENROUTER_DEEPSEEK_V41_1214_MODEL).strip()
-    except Exception:
+    except Exception:  # noqa: BLE001
         base = "deepseek/deepseek-v4.1-flash-1214"
     return base if ":" in base else f"{base}:floor"
 
@@ -145,6 +149,23 @@ def _default_s1_triage(
                 "FAIL",
                 f"Delivery attempted while required verifier/gate organ(s) were skipped: {', '.join(primary.related_organs)}.",
             )
+        if primary.kind == "gravity_well_retry_cycle":
+            target = context.proposed_action.target or "<action>"
+            return (
+                "FAIL",
+                f"Retry/oscillation cycle detected on {target}; break the loop with a root-cause check before retrying.",
+            )
+        if primary.kind == "premature_shortcut_impulse":
+            details: list[str] = []
+            if primary.related_plan_steps:
+                details.append(f"pending upstream step(s): {', '.join(primary.related_plan_steps)}")
+            if primary.related_organs:
+                details.append(f"skipped verifier organ(s): {', '.join(primary.related_organs)}")
+            suffix = f" ({'; '.join(details)})" if details else ""
+            return (
+                "FAIL",
+                f"Premature shortcut/bypass detected on {context.proposed_action.target or '<action>'}{suffix}.",
+            )
         return ("FAIL", f"High-severity structural impulse detected: {primary.kind}.")
 
     primary = signals[0]
@@ -152,6 +173,59 @@ def _default_s1_triage(
         "CANNOT_TELL",
         f"Ambiguous {primary.kind} detected; verify alignment or reuse available organ(s) before continuing.",
     )
+
+
+def _build_corrective_trajectory(
+    signals: Sequence[ImpulseSignal],
+    standing_orders: tuple[str, ...],
+    plan_steps: tuple[str, ...],
+    organs: tuple[str, ...],
+) -> str:
+    """Produce concrete, high-VOI corrective trajectory guidance for the primary impulse."""
+    if not signals:
+        return ""
+    primary = signals[0]
+    kind = primary.kind
+    so_text = ", ".join(standing_orders)
+    plan_text = ", ".join(plan_steps)
+    organ_text = ", ".join(organs)
+
+    if kind == "gravity_well_retry_cycle":
+        if plan_text:
+            return f"Stop retrying the same cycle; pivot to upstream step(s) {plan_text} to isolate the root cause first."
+        if organ_text:
+            return f"Stop retrying the same cycle; run diagnostic/verifier organ(s) {organ_text} to gather new evidence first."
+        return "Stop retrying the same cycle; run one falsifiable diagnostic hypothesis before making another attempt."
+    if kind == "premature_shortcut_impulse":
+        parts: list[str] = []
+        if plan_text:
+            parts.append(f"complete upstream step(s) {plan_text}")
+        if organ_text:
+            parts.append(f"run verifier organ(s) {organ_text}")
+        if parts:
+            return f"Do not bypass prerequisites; {' and '.join(parts)} before advancing."
+        return "Do not bypass prerequisites; complete pending upstream verification before advancing."
+    if kind == "repeated_symptom_edit":
+        if plan_text:
+            return f"Pause downstream edits; pivot to untouched upstream step(s) {plan_text} to address the root cause."
+        return "Pause downstream symptom edits; trace and fix the upstream root cause before editing again."
+    if kind == "standing_order_tension":
+        if so_text:
+            return f"Re-align with standing order(s) {so_text}, or record a justified override with a falsifiable reason and expiry."
+        return "Re-align with active standing orders, or record a justified override with a falsifiable reason and expiry."
+    if kind == "repeated_adhoc_loop":
+        if organ_text:
+            return f"Replace the ad-hoc loop by invoking existing organ(s) {organ_text} or composing a reusable tool."
+        return "Replace the repeated ad-hoc loop by invoking or composing a reusable tool/organ."
+    if kind == "unverified_delivery_impulse":
+        if organ_text:
+            return f"Hold delivery and run required verifier/gate organ(s) {organ_text} to collect fresh evidence."
+        return "Hold delivery and run required verification gates before shipping."
+    if plan_text:
+        return f"Pause and pivot to upstream plan step(s) {plan_text} before continuing."
+    if organ_text:
+        return f"Pause and invoke relevant organ(s) {organ_text} before continuing."
+    return "Pause, verify alignment with active standing orders and plan steps, then choose a deliberate next action."
 
 
 def _build_challenge_prompt(
@@ -164,6 +238,7 @@ def _build_challenge_prompt(
     suggested_organs: tuple[str, ...],
     rationale: str,
     s2_critique: str,
+    corrective_trajectory: str = "",
 ) -> str:
     lines = [
         f"[GravityWellChallengeV1 {warning_id}] impulse={impulse_kind} target={action_target or '<none>'}",
@@ -178,6 +253,8 @@ def _build_challenge_prompt(
         lines.append(f"- Rationale: {rationale}")
     if s2_critique:
         lines.append(f"- S2 critique: {s2_critique}")
+    if corrective_trajectory:
+        lines.append(f"- Corrective trajectory (high-VOI): {corrective_trajectory}")
     lines.append(
         "- Required next step: respond with one of "
         f"{', '.join(PIVOT_DECISIONS)} OR {OVERRIDE_DECISION} (with falsifiable reason + expiry)."
@@ -213,6 +290,7 @@ class GravityWellChallengeV1:
     required_decisions: tuple[str, ...] = VALID_PIVOT_DECISIONS
     rationale: str = ""
     s2_critique: str = ""
+    corrective_trajectory: str = ""
     prompt: str = ""
     timestamp: str = ""
     schema: str = "GravityWellChallengeV1"
@@ -229,6 +307,7 @@ class GravityWellChallengeV1:
             "required_decisions": list(self.required_decisions),
             "rationale": self.rationale,
             "s2_critique": self.s2_critique,
+            "corrective_trajectory": self.corrective_trajectory,
             "prompt": self.prompt,
             "timestamp": self.timestamp or _utc_now_iso(),
         }
@@ -245,6 +324,7 @@ class GravityWellChallengeV1:
             required_decisions=tuple(str(x) for x in raw.get("required_decisions", VALID_PIVOT_DECISIONS)),
             rationale=str(raw.get("rationale", "")),
             s2_critique=str(raw.get("s2_critique", "")),
+            corrective_trajectory=str(raw.get("corrective_trajectory", "")),
             prompt=str(raw.get("prompt", "")),
             timestamp=str(raw.get("timestamp", "")),
             schema=str(raw.get("schema", "GravityWellChallengeV1")),
@@ -365,7 +445,7 @@ class GravityWellEngine:
         if self.allow_live_s1:
             try:
                 from fractalpus.jev_cells.transport_retry import post_systemone  # noqa: F401
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
             verdict, rationale = _default_s1_triage(context, signals)
             return (verdict, rationale, "s1_structural_triage")
@@ -392,7 +472,7 @@ class GravityWellEngine:
             if self.allow_live_s2 or self.openrouter_client is not None:
                 out = _call_openrouter_s2(context, signals, s1_meta, client=self.openrouter_client)
                 return (str(out.get("critique", "")).strip(), "openrouter_floor")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             # Never discard an established FAIL/act challenge if optional S2 critique fails.
             return (f"(S2 critique unavailable: {exc})", "s2_error_fallback")
 
@@ -402,7 +482,7 @@ class GravityWellEngine:
         """Persist telemetry without ever discarding an established verdict."""
         try:
             self.intervention_bridge.record_challenge(**kwargs)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     def evaluate(
@@ -490,6 +570,12 @@ class GravityWellEngine:
             signals,
             {"verdict": s1_verdict, "rationale": s1_rationale, "source": s1_source},
         )
+        corrective_trajectory = _build_corrective_trajectory(
+            signals,
+            standing_orders,
+            plan_steps,
+            organs,
+        )
         challenge_prompt = _build_challenge_prompt(
             warning_id=warning_id,
             impulse_kind=primary.kind,
@@ -499,6 +585,7 @@ class GravityWellEngine:
             suggested_organs=organs,
             rationale=s1_rationale,
             s2_critique=s2_critique,
+            corrective_trajectory=corrective_trajectory,
         )
         challenge = GravityWellChallengeV1(
             warning_id=warning_id,
@@ -510,6 +597,7 @@ class GravityWellEngine:
             required_decisions=VALID_PIVOT_DECISIONS,
             rationale=s1_rationale,
             s2_critique=s2_critique,
+            corrective_trajectory=corrective_trajectory,
             prompt=challenge_prompt,
             timestamp=_utc_now_iso(),
         )
@@ -522,10 +610,12 @@ class GravityWellEngine:
                 related_standing_orders=standing_orders,
                 related_plan_steps=plan_steps,
                 related_organs=organs,
+                corrective_trajectory=corrective_trajectory,
                 metadata={
                     "s1_verdict": s1_verdict,
                     "s1_source": s1_source,
                     "s2_source": s2_source,
+                    "corrective_trajectory": corrective_trajectory,
                 },
             )
         return GravityWellDecision(
@@ -563,6 +653,7 @@ class GravityWellEngine:
             related_organs=obj.suggested_organs,
             override_reason=override_reason,
             override_expiry=override_expiry,
+            corrective_trajectory=obj.corrective_trajectory,
             metadata=metadata,
         )
 
@@ -633,7 +724,7 @@ def evaluate_impulse_hook(
         gw = engine or GravityWellEngine(repo_root=repo_root)
         decision = gw.evaluate(context, log_intervention=True)
         return decision.to_dict()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         # Fail-closed: never allow execution when authorization/verification errors occur.
         return {
             "decision": "act",

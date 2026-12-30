@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 DEFAULT_INTERVENTION_LOG_REL_PATH = Path(".ops/eval/gravity_well_interventions.jsonl")
@@ -22,6 +22,14 @@ PIVOT_DECISIONS: tuple[str, ...] = (
 )
 OVERRIDE_DECISION = "justified_override"
 VALID_RESOLUTION_DECISIONS: tuple[str, ...] = (*PIVOT_DECISIONS, OVERRIDE_DECISION)
+LOOP_BREAK_IMPULSE_KINDS: frozenset[str] = frozenset(
+    {
+        "gravity_well_retry_cycle",
+        "premature_shortcut_impulse",
+        "repeated_adhoc_loop",
+        "repeated_symptom_edit",
+    }
+)
 
 
 def _utc_now_iso() -> str:
@@ -43,6 +51,7 @@ class InterventionRecord:
     related_organs: tuple[str, ...] = ()
     override_reason: str = ""
     override_expiry: str = ""
+    corrective_trajectory: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     timestamp: str = ""
 
@@ -60,6 +69,7 @@ class InterventionRecord:
             "related_organs": list(self.related_organs),
             "override_reason": self.override_reason,
             "override_expiry": self.override_expiry,
+            "corrective_trajectory": self.corrective_trajectory,
             "metadata": dict(self.metadata),
             "timestamp": self.timestamp or _utc_now_iso(),
         }
@@ -98,6 +108,7 @@ class InterventionBridge:
         related_standing_orders: tuple[str, ...] = (),
         related_plan_steps: tuple[str, ...] = (),
         related_organs: tuple[str, ...] = (),
+        corrective_trajectory: str = "",
         metadata: Mapping[str, Any] | None = None,
     ) -> InterventionRecord:
         outcome = "challenged" if decision == "act" else ("escalated" if decision == "escalate" else "allowed")
@@ -111,6 +122,7 @@ class InterventionBridge:
             related_standing_orders=related_standing_orders,
             related_plan_steps=related_plan_steps,
             related_organs=related_organs,
+            corrective_trajectory=corrective_trajectory,
             metadata=dict(metadata) if metadata else {},
             timestamp=_utc_now_iso(),
         )
@@ -130,6 +142,7 @@ class InterventionBridge:
         related_organs: tuple[str, ...] = (),
         override_reason: str = "",
         override_expiry: str = "",
+        corrective_trajectory: str = "",
         metadata: Mapping[str, Any] | None = None,
     ) -> InterventionRecord:
         if decision not in VALID_RESOLUTION_DECISIONS:
@@ -155,6 +168,7 @@ class InterventionBridge:
             related_organs=related_organs,
             override_reason=override_reason.strip(),
             override_expiry=override_expiry.strip(),
+            corrective_trajectory=corrective_trajectory,
             metadata=dict(metadata) if metadata else {},
             timestamp=_utc_now_iso(),
         )
@@ -190,68 +204,7 @@ class InterventionBridge:
 
     def compute_stats(self) -> dict[str, Any]:
         """Compute SS-31 intervention effectiveness statistics (one credit per challenge)."""
-        rows = self.load_history()
-        challenges = 0
-        escalations = 0
-        holds = 0
-        pivots = 0
-        overrides = 0
-        prevented_impulses = 0
-        by_kind: dict[str, dict[str, int]] = {}
-        outstanding_challenges: set[str] = set()
-        consumed_challenges: set[str] = set()
-
-        for row in rows:
-            warning_id = str(row.get("warning_id", "")).strip()
-            decision = str(row.get("decision", ""))
-            outcome = str(row.get("outcome", ""))
-            kind = str(row.get("impulse_kind", "unknown"))
-            plan_delta = bool(row.get("plan_delta_detected", False))
-            bucket = by_kind.setdefault(
-                kind,
-                {"challenges": 0, "escalations": 0, "pivots": 0, "overrides": 0, "prevented": 0},
-            )
-            if decision == "act" and outcome == "challenged":
-                challenges += 1
-                bucket["challenges"] += 1
-                if warning_id:
-                    outstanding_challenges.add(warning_id)
-            elif decision == "escalate" and outcome == "escalated":
-                escalations += 1
-                bucket["escalations"] += 1
-            elif decision == "hold":
-                holds += 1
-            elif decision in PIVOT_DECISIONS:
-                pivots += 1
-                bucket["pivots"] += 1
-                if plan_delta:
-                    if warning_id:
-                        if warning_id in outstanding_challenges and warning_id not in consumed_challenges:
-                            consumed_challenges.add(warning_id)
-                            prevented_impulses += 1
-                            bucket["prevented"] += 1
-                    else:
-                        prevented_impulses += 1
-                        bucket["prevented"] += 1
-            elif decision == OVERRIDE_DECISION:
-                overrides += 1
-                bucket["overrides"] += 1
-                if warning_id and warning_id in outstanding_challenges:
-                    consumed_challenges.add(warning_id)
-
-        credit_rate = min(1.0, round(prevented_impulses / challenges, 4)) if challenges > 0 else 0.0
-        return {
-            "log_path": str(self.log_path),
-            "total_records": len(rows),
-            "challenges": challenges,
-            "escalations": escalations,
-            "holds": holds,
-            "pivots": pivots,
-            "overrides": overrides,
-            "prevented_impulses": prevented_impulses,
-            "intervention_credit_rate": credit_rate,
-            "by_impulse_kind": by_kind,
-        }
+        return _compute_stats_from_rows(self.load_history(), self.log_path)
 
 
 def _stable_warning_id(prefix: str, key: str) -> str:
@@ -278,6 +231,7 @@ def _compute_stats_from_rows(rows: list[dict[str, Any]], log_path: Path) -> dict
     pivots = 0
     overrides = 0
     prevented_impulses = 0
+    loop_breaks_prevented = 0
     by_kind: dict[str, dict[str, int]] = {}
     outstanding_challenges: set[str] = set()
     consumed_challenges: set[str] = set()
@@ -311,9 +265,13 @@ def _compute_stats_from_rows(rows: list[dict[str, Any]], log_path: Path) -> dict
                         consumed_challenges.add(warning_id)
                         prevented_impulses += 1
                         bucket["prevented"] += 1
+                        if kind in LOOP_BREAK_IMPULSE_KINDS:
+                            loop_breaks_prevented += 1
                 else:
                     prevented_impulses += 1
                     bucket["prevented"] += 1
+                    if kind in LOOP_BREAK_IMPULSE_KINDS:
+                        loop_breaks_prevented += 1
         elif decision == OVERRIDE_DECISION:
             overrides += 1
             bucket["overrides"] += 1
@@ -330,6 +288,7 @@ def _compute_stats_from_rows(rows: list[dict[str, Any]], log_path: Path) -> dict
         "pivots": pivots,
         "overrides": overrides,
         "prevented_impulses": prevented_impulses,
+        "loop_breaks_prevented": loop_breaks_prevented,
         "intervention_credit_rate": credit_rate,
         "by_impulse_kind": by_kind,
     }
@@ -537,9 +496,12 @@ def reconcile_retire_interventions(
             if _is_resolved_row(row):
                 reconciled_ids.add(warning_id)
                 open_challenges.pop(warning_id, None)
-            elif str(row.get("decision", "")) == "act" and str(row.get("outcome", "")) == "challenged":
-                if warning_id not in reconciled_ids:
-                    open_challenges[warning_id] = row
+            elif (
+                str(row.get("decision", "")) == "act"
+                and str(row.get("outcome", "")) == "challenged"
+                and warning_id not in reconciled_ids
+            ):
+                open_challenges[warning_id] = row
 
         new_records: list[InterventionRecord] = []
         prevented_disasters = 0

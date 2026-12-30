@@ -7,6 +7,7 @@ import json
 import textwrap
 from pathlib import Path
 
+from fractalpus.commands import discover_commands, get_command_spec
 from fractalpus.commands.anti_mock_gate_cmd import (
     COMMAND_SPEC,
     cmd_anti_mock_gate,
@@ -248,6 +249,56 @@ def test_cli_anti_mock_gate_exit_codes_and_json_output(tmp_path: Path, capsys) -
     clean_code = cmd_anti_mock_gate(clean_args)
     clean_out = capsys.readouterr().out
     clean_payload = json.loads(clean_out)
+
+    assert clean_code == 0
+    assert clean_payload["ok"] is True
+    assert clean_payload["findings"] == []
+
+
+# 6b. Live fractalpus.commands registry discovery & dispatch test
+def test_live_commands_registry_discovers_and_executes_anti_mock_gate(
+    tmp_path: Path, capsys
+) -> None:
+    bad_file = _write_py(
+        tmp_path / "tests" / "test_bad_registry.py",
+        '''
+        def test_pin(skills):
+            assert len(skills) == 7
+        ''',
+    )
+    clean_file = _write_py(
+        tmp_path / "tests" / "test_clean_registry.py",
+        '''
+        def test_add():
+            assert 2 + 2 == 4
+        ''',
+    )
+
+    discover_commands(reload=True)
+    spec = get_command_spec("anti-mock-gate")
+    assert spec is not None
+    assert spec.name == "anti-mock-gate"
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    spec.register_parser(subparsers)
+
+    bad_args = parser.parse_args(
+        ["anti-mock-gate", "--repo-root", str(tmp_path), "--files", str(bad_file), "--json"]
+    )
+    bad_code = spec.handler(bad_args)
+    bad_payload = json.loads(capsys.readouterr().out)
+
+    assert bad_code == 1
+    assert bad_payload["ok"] is False
+    assert bad_payload["files_scanned"] == 1
+    assert any(f["category"] == "CEMENT_PIN" for f in bad_payload["findings"])
+
+    clean_args = parser.parse_args(
+        ["anti-mock-gate", "--repo-root", str(tmp_path), "--files", str(clean_file), "--json"]
+    )
+    clean_code = spec.handler(clean_args)
+    clean_payload = json.loads(capsys.readouterr().out)
 
     assert clean_code == 0
     assert clean_payload["ok"] is True

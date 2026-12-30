@@ -18,6 +18,7 @@ from fractalpus.merkle_provenance.ledger import (
     GENESIS_HASH,
     SCHEMA_VERSION,
     SLSA_PREDICATE_TYPE,
+    ChainCheckpoint,
     ConsistencyProof,
     InclusionProof,
     LedgerEntry,
@@ -89,6 +90,18 @@ def verify_inclusion_proof(proof: InclusionProof) -> VerificationResult:
             valid=False,
             reason="invalid hex digest in proof",
             details={"seq": proof.seq},
+        )
+    if proof.tree_size > 1 and not proof.siblings:
+        return VerificationResult(
+            valid=False,
+            reason="empty inclusion proof for tree_size > 1",
+            details={"seq": proof.seq, "tree_size": proof.tree_size},
+        )
+    if proof.tree_size == 1 and proof.siblings:
+        return VerificationResult(
+            valid=False,
+            reason="non-empty inclusion proof for tree_size == 1",
+            details={"seq": proof.seq, "tree_size": proof.tree_size},
         )
 
     current = proof.leaf_hash
@@ -256,7 +269,11 @@ def verify_consistency_proof(
     )
 
 
-def verify_ledger_file(ledger_path: Path | str) -> LedgerAuditResult:
+def verify_ledger_file(
+    ledger_path: Path | str,
+    *,
+    expected_checkpoint: ChainCheckpoint | None = None,
+) -> LedgerAuditResult:
     """Scan and cryptographically verify an entire JSONL provenance ledger."""
     path = Path(ledger_path)
     if not path.exists():
@@ -268,9 +285,69 @@ def verify_ledger_file(ledger_path: Path | str) -> LedgerAuditResult:
             reason=f"ledger file not found: {path}",
         )
 
-    raw_text = path.read_text(encoding="utf-8")
+    if expected_checkpoint is not None:
+        if expected_checkpoint.tree_size < 0:
+            return LedgerAuditResult(
+                valid=False,
+                entry_count=0,
+                merkle_root=EMPTY_TREE_ROOT,
+                failure_seq=None,
+                reason="expected_checkpoint.tree_size must be non-negative",
+                details={"tree_size": expected_checkpoint.tree_size},
+            )
+        if expected_checkpoint.tree_size == 0 and (
+            expected_checkpoint.merkle_root != EMPTY_TREE_ROOT
+            or expected_checkpoint.last_entry_hash != GENESIS_HASH
+        ):
+            return LedgerAuditResult(
+                valid=False,
+                entry_count=0,
+                merkle_root=EMPTY_TREE_ROOT,
+                failure_seq=None,
+                reason="invalid genesis checkpoint for tree_size == 0",
+                details={
+                    "expected_merkle_root": EMPTY_TREE_ROOT,
+                    "checkpoint_merkle_root": expected_checkpoint.merkle_root,
+                    "expected_last_entry_hash": GENESIS_HASH,
+                    "checkpoint_last_entry_hash": expected_checkpoint.last_entry_hash,
+                },
+            )
+
+    raw_bytes = path.read_bytes()
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return LedgerAuditResult(
+            valid=False,
+            entry_count=0,
+            merkle_root=EMPTY_TREE_ROOT,
+            failure_seq=0,
+            reason=f"invalid UTF-8 bytes in ledger file: {exc}",
+        )
+
+    if raw_bytes and not raw_bytes.endswith(b"\n"):
+        complete_lines = [ln for ln in raw_bytes.splitlines()[:-1] if ln.strip()]
+        return LedgerAuditResult(
+            valid=False,
+            entry_count=len(complete_lines),
+            merkle_root=EMPTY_TREE_ROOT,
+            failure_seq=len(complete_lines),
+            reason="corrupted or truncated trailing bytes (missing trailing newline)",
+        )
+
     lines = [ln for ln in raw_text.splitlines() if ln.strip()]
     if not lines:
+        if expected_checkpoint is not None and expected_checkpoint.tree_size > 0:
+            return LedgerAuditResult(
+                valid=False,
+                entry_count=0,
+                merkle_root=EMPTY_TREE_ROOT,
+                failure_seq=0,
+                reason=(
+                    f"ledger truncated: expected at least {expected_checkpoint.tree_size} "
+                    "entries from checkpoint, found 0"
+                ),
+            )
         return LedgerAuditResult(
             valid=True,
             entry_count=0,
@@ -341,22 +418,56 @@ def verify_ledger_file(ledger_path: Path | str) -> LedgerAuditResult:
             )
 
         leaf_hashes.append(recomputed_leaf)
+        expected_root = compute_merkle_root(leaf_hashes)
+        if entry.merkle_root != expected_root:
+            return LedgerAuditResult(
+                valid=False,
+                entry_count=expected_seq + 1,
+                merkle_root=expected_root,
+                failure_seq=expected_seq,
+                reason=f"stored merkle_root mismatch at seq {expected_seq}",
+                details={
+                    "recomputed_root": expected_root,
+                    "stored_root": entry.merkle_root,
+                },
+            )
+
+        if (
+            expected_checkpoint is not None
+            and expected_seq + 1 == expected_checkpoint.tree_size
+        ) and (
+            expected_root != expected_checkpoint.merkle_root
+            or recomputed_entry_hash != expected_checkpoint.last_entry_hash
+        ):
+            return LedgerAuditResult(
+                valid=False,
+                entry_count=expected_seq + 1,
+                merkle_root=expected_root,
+                failure_seq=expected_seq,
+                reason=(
+                    f"history divergence/rewrite detected at checkpoint seq {expected_seq}"
+                ),
+                details={
+                    "expected_merkle_root": expected_checkpoint.merkle_root,
+                    "computed_merkle_root": expected_root,
+                    "expected_last_entry_hash": expected_checkpoint.last_entry_hash,
+                    "computed_last_entry_hash": recomputed_entry_hash,
+                },
+            )
+
         prev_entry_hash = recomputed_entry_hash
 
     final_root = compute_merkle_root(leaf_hashes)
-    # Verify the final stored merkle_root matches the recomputed full tree root
-    last_entry = LedgerEntry.from_dict(json.loads(lines[-1]))
-    if last_entry.merkle_root != final_root:
+    if expected_checkpoint is not None and len(leaf_hashes) < expected_checkpoint.tree_size:
         return LedgerAuditResult(
             valid=False,
             entry_count=len(leaf_hashes),
             merkle_root=final_root,
-            failure_seq=len(leaf_hashes) - 1,
-            reason="final stored merkle_root does not match recomputed Merkle tree root",
-            details={
-                "recomputed_root": final_root,
-                "stored_root": last_entry.merkle_root,
-            },
+            failure_seq=len(leaf_hashes),
+            reason=(
+                f"ledger truncated: expected at least {expected_checkpoint.tree_size} "
+                f"entries from checkpoint, found {len(leaf_hashes)}"
+            ),
         )
 
     return LedgerAuditResult(
@@ -365,6 +476,341 @@ def verify_ledger_file(ledger_path: Path | str) -> LedgerAuditResult:
         merkle_root=final_root,
         failure_seq=None,
         reason="ok",
+    )
+
+
+VERIFY_INCREMENTAL_EVENT = "merkle_provenance.verifier.verify_ledger_incremental"
+
+
+def verify_ledger_incremental(
+    ledger_path: Path | str,
+    checkpoint: ChainCheckpoint | None = None,
+) -> tuple[LedgerAuditResult, ChainCheckpoint | None]:
+    """Incrementally verify a JSONL provenance ledger from a prior checkpoint."""
+    result, next_checkpoint = _verify_ledger_incremental(ledger_path, checkpoint)
+    record_provenance_decision(
+        __name__,
+        surface="pre_tool_use",
+        event=VERIFY_INCREMENTAL_EVENT,
+        consumer="verify_ledger_incremental",
+        before="unchecked",
+        after="verified" if result.valid else "rejected",
+        merkle_root=result.merkle_root if result.valid else None,
+        entry_count=result.entry_count,
+    )
+    return result, next_checkpoint
+
+
+def _verify_ledger_incremental(
+    ledger_path: Path | str,
+    checkpoint: ChainCheckpoint | None = None,
+) -> tuple[LedgerAuditResult, ChainCheckpoint | None]:
+    path = Path(ledger_path)
+    if checkpoint is None:
+        result = verify_ledger_file(path)
+        if not result.valid:
+            return result, None
+        byte_offset = path.stat().st_size
+        last_entry_hash = GENESIS_HASH
+        if result.entry_count > 0:
+            raw_lines = [
+                ln for ln in path.read_bytes().decode("utf-8").splitlines() if ln.strip()
+            ]
+            last_entry = LedgerEntry.from_dict(json.loads(raw_lines[-1]))
+            last_entry_hash = last_entry.entry_hash
+        return (
+            result,
+            ChainCheckpoint(
+                tree_size=result.entry_count,
+                merkle_root=result.merkle_root,
+                last_entry_hash=last_entry_hash,
+                byte_offset=byte_offset,
+            ),
+        )
+
+    if not path.exists():
+        return (
+            LedgerAuditResult(
+                valid=False,
+                entry_count=0,
+                merkle_root=EMPTY_TREE_ROOT,
+                failure_seq=None,
+                reason=f"ledger file not found: {path}",
+            ),
+            None,
+        )
+    if checkpoint.tree_size < 0 or checkpoint.byte_offset < 0:
+        return (
+            LedgerAuditResult(
+                valid=False,
+                entry_count=0,
+                merkle_root=EMPTY_TREE_ROOT,
+                failure_seq=None,
+                reason="checkpoint tree_size and byte_offset must be non-negative",
+            ),
+            None,
+        )
+
+    file_size = path.stat().st_size
+    if file_size < checkpoint.byte_offset:
+        return (
+            LedgerAuditResult(
+                valid=False,
+                entry_count=checkpoint.tree_size,
+                merkle_root=checkpoint.merkle_root,
+                failure_seq=checkpoint.tree_size,
+                reason="ledger truncated below checkpoint byte_offset",
+                details={
+                    "file_size": file_size,
+                    "checkpoint_byte_offset": checkpoint.byte_offset,
+                },
+            ),
+            None,
+        )
+
+    raw_bytes = path.read_bytes()
+    if file_size == checkpoint.byte_offset:
+        if checkpoint.tree_size == 0:
+            return (
+                LedgerAuditResult(
+                    valid=True,
+                    entry_count=0,
+                    merkle_root=EMPTY_TREE_ROOT,
+                    reason="ok (unchanged)",
+                ),
+                checkpoint,
+            )
+        try:
+            prefix_text = raw_bytes.decode("utf-8")
+            prefix_lines = [ln for ln in prefix_text.splitlines() if ln.strip()]
+            if len(prefix_lines) != checkpoint.tree_size:
+                return (
+                    LedgerAuditResult(
+                        valid=False,
+                        entry_count=len(prefix_lines),
+                        merkle_root=EMPTY_TREE_ROOT,
+                        failure_seq=min(len(prefix_lines), checkpoint.tree_size),
+                        reason="prefix entry count does not match checkpoint tree_size",
+                    ),
+                    None,
+                )
+            last_prefix_entry = LedgerEntry.from_dict(json.loads(prefix_lines[-1]))
+            if last_prefix_entry.entry_hash != checkpoint.last_entry_hash:
+                return (
+                    LedgerAuditResult(
+                        valid=False,
+                        entry_count=len(prefix_lines),
+                        merkle_root=EMPTY_TREE_ROOT,
+                        failure_seq=checkpoint.tree_size - 1,
+                        reason="prefix last entry hash does not match checkpoint",
+                    ),
+                    None,
+                )
+        except Exception as exc:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=0,
+                    merkle_root=EMPTY_TREE_ROOT,
+                    failure_seq=0,
+                    reason=f"corrupt prefix at checkpoint: {exc}",
+                ),
+                None,
+            )
+        return (
+            LedgerAuditResult(
+                valid=True,
+                entry_count=checkpoint.tree_size,
+                merkle_root=checkpoint.merkle_root,
+                reason="ok (unchanged)",
+            ),
+            checkpoint,
+        )
+
+    prefix_bytes = raw_bytes[: checkpoint.byte_offset]
+    delta_bytes = raw_bytes[checkpoint.byte_offset :]
+    if not delta_bytes.endswith(b"\n"):
+        complete_delta_lines = [ln for ln in delta_bytes.splitlines()[:-1] if ln.strip()]
+        return (
+            LedgerAuditResult(
+                valid=False,
+                entry_count=checkpoint.tree_size + len(complete_delta_lines),
+                merkle_root=checkpoint.merkle_root,
+                failure_seq=checkpoint.tree_size + len(complete_delta_lines),
+                reason="corrupted or truncated trailing bytes (missing trailing newline)",
+            ),
+            None,
+        )
+
+    try:
+        prefix_text = prefix_bytes.decode("utf-8")
+        prefix_lines = [ln for ln in prefix_text.splitlines() if ln.strip()]
+        if len(prefix_lines) != checkpoint.tree_size:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=len(prefix_lines),
+                    merkle_root=EMPTY_TREE_ROOT,
+                    failure_seq=min(len(prefix_lines), checkpoint.tree_size),
+                    reason="prefix entry count does not match checkpoint tree_size",
+                ),
+                None,
+            )
+        leaf_hashes: list[str] = []
+        last_prefix_hash = GENESIS_HASH
+        for ln in prefix_lines:
+            prefix_entry = LedgerEntry.from_dict(json.loads(ln))
+            leaf_hashes.append(prefix_entry.leaf_hash)
+            last_prefix_hash = prefix_entry.entry_hash
+        if checkpoint.tree_size > 0 and last_prefix_hash != checkpoint.last_entry_hash:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=checkpoint.tree_size,
+                    merkle_root=EMPTY_TREE_ROOT,
+                    failure_seq=checkpoint.tree_size - 1,
+                    reason="prefix last entry hash does not match checkpoint",
+                ),
+                None,
+            )
+    except Exception as exc:
+        return (
+            LedgerAuditResult(
+                valid=False,
+                entry_count=0,
+                merkle_root=EMPTY_TREE_ROOT,
+                failure_seq=0,
+                reason=f"corrupt prefix at checkpoint: {exc}",
+            ),
+            None,
+        )
+
+    try:
+        delta_text = delta_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return (
+            LedgerAuditResult(
+                valid=False,
+                entry_count=checkpoint.tree_size,
+                merkle_root=checkpoint.merkle_root,
+                failure_seq=checkpoint.tree_size,
+                reason=f"invalid UTF-8 bytes in ledger delta: {exc}",
+            ),
+            None,
+        )
+
+    delta_lines = [ln for ln in delta_text.splitlines() if ln.strip()]
+    prev_entry_hash = checkpoint.last_entry_hash
+
+    for offset, line in enumerate(delta_lines):
+        expected_seq = checkpoint.tree_size + offset
+        try:
+            obj = json.loads(line)
+            entry = LedgerEntry.from_dict(obj)
+        except Exception as exc:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=expected_seq,
+                    merkle_root=compute_merkle_root(leaf_hashes),
+                    failure_seq=expected_seq,
+                    reason=f"corrupt JSONL entry at seq {expected_seq}: {exc}",
+                ),
+                None,
+            )
+
+        if entry.seq != expected_seq:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=expected_seq,
+                    merkle_root=compute_merkle_root(leaf_hashes),
+                    failure_seq=expected_seq,
+                    reason=f"non-monotonic seq: expected {expected_seq}, got {entry.seq}",
+                ),
+                None,
+            )
+
+        if entry.prev_entry_hash != prev_entry_hash:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=expected_seq,
+                    merkle_root=compute_merkle_root(leaf_hashes),
+                    failure_seq=expected_seq,
+                    reason=(
+                        f"hash-chain break at seq {expected_seq}: "
+                        f"expected prev_entry_hash {prev_entry_hash}, got {entry.prev_entry_hash}"
+                    ),
+                ),
+                None,
+            )
+
+        recomputed_leaf = hash_leaf(entry.core_dict())
+        if recomputed_leaf != entry.leaf_hash:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=expected_seq,
+                    merkle_root=compute_merkle_root(leaf_hashes),
+                    failure_seq=expected_seq,
+                    reason=f"leaf_hash mismatch (tampered entry) at seq {expected_seq}",
+                    details={
+                        "expected_leaf_hash": recomputed_leaf,
+                        "stored_leaf_hash": entry.leaf_hash,
+                    },
+                ),
+                None,
+            )
+
+        recomputed_entry_hash = compute_entry_hash(prev_entry_hash, recomputed_leaf)
+        if recomputed_entry_hash != entry.entry_hash:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=expected_seq,
+                    merkle_root=compute_merkle_root(leaf_hashes),
+                    failure_seq=expected_seq,
+                    reason=f"entry_hash mismatch at seq {expected_seq}",
+                ),
+                None,
+            )
+
+        leaf_hashes.append(recomputed_leaf)
+        expected_root = compute_merkle_root(leaf_hashes)
+        if entry.merkle_root != expected_root:
+            return (
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=expected_seq + 1,
+                    merkle_root=expected_root,
+                    failure_seq=expected_seq,
+                    reason=f"stored merkle_root mismatch at seq {expected_seq}",
+                    details={
+                        "recomputed_root": expected_root,
+                        "stored_root": entry.merkle_root,
+                    },
+                ),
+                None,
+            )
+
+        prev_entry_hash = recomputed_entry_hash
+
+    final_root = compute_merkle_root(leaf_hashes)
+    updated_checkpoint = ChainCheckpoint(
+        tree_size=len(leaf_hashes),
+        merkle_root=final_root,
+        last_entry_hash=prev_entry_hash,
+        byte_offset=file_size,
+    )
+    return (
+        LedgerAuditResult(
+            valid=True,
+            entry_count=len(leaf_hashes),
+            merkle_root=final_root,
+            reason="ok",
+        ),
+        updated_checkpoint,
     )
 
 

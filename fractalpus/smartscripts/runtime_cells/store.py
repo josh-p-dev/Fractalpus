@@ -46,6 +46,122 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def resolve_primary_repo_root(start_path: Path | str | None = None) -> Path | None:
+    """Locate the primary git repository root via pure-stdlib ``.git`` walk (zero subprocesses)."""
+    try:
+        current = Path(start_path).resolve() if start_path is not None else Path.cwd().resolve()
+    except OSError:
+        return None
+    if current.is_file():
+        current = current.parent
+
+    for directory in (current, *current.parents):
+        dot_git = directory / ".git"
+        if dot_git.is_dir():
+            return directory
+        if dot_git.is_file():
+            try:
+                content = dot_git.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return directory
+            gitdir_raw = ""
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("gitdir:"):
+                    gitdir_raw = stripped.split(":", 1)[1].strip()
+                    break
+            if not gitdir_raw:
+                return directory
+            gitdir_path = Path(gitdir_raw)
+            if not gitdir_path.is_absolute():
+                gitdir_path = (directory / gitdir_path).resolve()
+            else:
+                gitdir_path = gitdir_path.resolve()
+
+            commondir_file = gitdir_path / "commondir"
+            if commondir_file.is_file():
+                try:
+                    common_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    common_raw = ""
+                if common_raw:
+                    common_path = Path(common_raw)
+                    if not common_path.is_absolute():
+                        common_path = (gitdir_path / common_path).resolve()
+                    else:
+                        common_path = common_path.resolve()
+                    if common_path.name == ".git":
+                        return common_path.parent
+                    return common_path
+
+            if gitdir_path.name == ".git":
+                return gitdir_path.parent
+            for parent in gitdir_path.parents:
+                if parent.name == ".git":
+                    return parent.parent
+            return gitdir_path.parent
+    return None
+
+
+def resolve_smartscript_store_hierarchy(
+    store_dir_or_root: Path | str | None = None,
+    *,
+    include_depot: bool | None = None,
+) -> list[Path]:
+    """Return deduplicated SmartScript store directories in precedence order.
+
+    Precedence:
+      1. ``<current_worktree>/.ops/smartscripts`` (or explicit store_dir)
+      2. ``<primary_repo_root>/.ops/smartscripts`` (if inside a linked worktree)
+      3. ``~/.smartscript-depot/packs`` (global depot, for repo stores or when requested)
+    """
+    if store_dir_or_root is None:
+        primary_store = Path.cwd() / ".ops" / "smartscripts"
+        search_root = Path.cwd()
+        is_repo_store = True
+    else:
+        p = Path(store_dir_or_root)
+        if p.name == "smartscripts" and p.parent.name == ".ops":
+            primary_store = p
+            search_root = p.parent.parent
+            is_repo_store = True
+        elif (p / ".ops").is_dir() or (p / ".git").exists():
+            primary_store = p / ".ops" / "smartscripts"
+            search_root = p
+            is_repo_store = True
+        else:
+            primary_store = p
+            search_root = p
+            is_repo_store = False
+
+    candidates: list[Path] = [primary_store]
+    primary_repo_root: Path | None = None
+    if is_repo_store:
+        primary_repo_root = resolve_primary_repo_root(search_root)
+        if primary_repo_root is not None:
+            candidates.append(primary_repo_root / ".ops" / "smartscripts")
+
+    use_depot = (
+        include_depot
+        if include_depot is not None
+        else (is_repo_store and primary_repo_root is not None)
+    )
+    if use_depot:
+        candidates.append(Path.home() / ".smartscript-depot" / "packs")
+
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            key = os.path.normcase(str(cand.resolve()))
+        except OSError:
+            key = os.path.normcase(os.path.abspath(str(cand)))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(cand)
+    return deduped
+
+
 def _resolve_repo_root(store_dir: Path, repo_root: Path | str | None = None) -> Path:
     """Locate the repository from the store layout, before following store symlinks."""
     if repo_root is not None:
@@ -312,16 +428,31 @@ class SmartScriptStore:
                 self._skill_locks[skill_id] = lock
             return lock
 
+    def store_hierarchy(self) -> list[Path]:
+        """Return deduplicated store directories in precedence order."""
+        return resolve_smartscript_store_hierarchy(self.store_dir)
+
     def skill_dir(self, skill_id: str) -> Path:
-        """Return the directory path for ``skill_id``, rejecting traversal."""
+        """Return the directory path for ``skill_id`` in ``self.store_dir``, rejecting traversal."""
         if not isinstance(skill_id, str) or not skill_id.strip():
             raise ValueError("skill_id must be a non-empty string")
         if "/" in skill_id or "\\" in skill_id or ".." in skill_id:
             raise ValueError(f"invalid skill_id {skill_id!r}: path traversal rejected")
         return self.store_dir / skill_id
 
+    def resolve_skill_dir(self, skill_id: str) -> Path:
+        """Resolve ``skill_id`` across the store hierarchy, falling back to ``skill_dir``."""
+        default_dir = self.skill_dir(skill_id)
+        for layer_dir in self.store_hierarchy():
+            candidate = layer_dir / skill_id
+            if candidate.is_dir() and (
+                (candidate / "active.json").is_file() or _discover_versions(candidate)
+            ):
+                return candidate
+        return default_dir
+
     def list_skills(self) -> list[dict[str, Any]]:
-        """Scan ``store_dir`` and return summary dicts for discovered skills."""
+        """Scan the SmartScript store hierarchy and return deduplicated summary dicts."""
         builtin_catalog: dict[str, Any] = {}
         try:
             from fractalpus.smartscripts.fleet_ops import get_fleet_catalog
@@ -333,15 +464,19 @@ class SmartScriptStore:
 
         results: list[dict[str, Any]] = []
         disk_ids: set[str] = set()
-        if self.store_dir.is_dir():
-            for entry in sorted(self.store_dir.iterdir(), key=lambda p: p.name):
+        for layer_dir in self.store_hierarchy():
+            if not layer_dir.is_dir():
+                continue
+            for entry in sorted(layer_dir.iterdir(), key=lambda p: p.name):
                 if not entry.is_dir():
+                    continue
+                skill_id = entry.name
+                if skill_id in disk_ids:
                     continue
                 active_path = entry / "active.json"
                 versions = _discover_versions(entry)
                 if not active_path.is_file() and not versions:
                     continue
-                skill_id = entry.name
                 disk_ids.add(skill_id)
                 summary: dict[str, Any] = {
                     "skill_id": skill_id,
@@ -399,10 +534,18 @@ class SmartScriptStore:
         return results
 
     def ensure_builtin(self, skill_id: str) -> bool:
-        """Materialize a built-in fleet skill on disk if not yet present or incomplete."""
+        """Materialize a built-in fleet skill on disk if not yet present in any layer."""
         if not self.include_builtin:
             return False
         with self._get_skill_lock(skill_id):
+            resolved = self.resolve_skill_dir(skill_id)
+            if (
+                resolved.is_dir()
+                and (resolved / "v1_script.py").is_file()
+                and (resolved / "v1.manifest.json").is_file()
+                and (resolved / "active.json").is_file()
+            ):
+                return False
             sdir = self.skill_dir(skill_id)
             if (
                 sdir.is_dir()
@@ -422,7 +565,7 @@ class SmartScriptStore:
 
     def get_active_version(self, skill_id: str) -> int:
         """Return the active version integer for ``skill_id``."""
-        sdir = self.skill_dir(skill_id)
+        sdir = self.resolve_skill_dir(skill_id)
         if not sdir.is_dir():
             raise FileNotFoundError(f"skill directory not found: {sdir}")
         active_path = sdir / "active.json"
@@ -442,9 +585,10 @@ class SmartScriptStore:
         version: int | None = None,
     ) -> tuple[SmartScriptManifest, Path, Path]:
         """Load ``(manifest, manifest_path, script_path)`` for ``skill_id``."""
-        sdir = self.skill_dir(skill_id)
+        sdir = self.resolve_skill_dir(skill_id)
         if self.include_builtin and (version is None or version == 1):
-            self.ensure_builtin(skill_id)
+            if sdir == self.skill_dir(skill_id) and self.ensure_builtin(skill_id):
+                sdir = self.resolve_skill_dir(skill_id)
         resolved_version = self.get_active_version(skill_id) if version is None else int(version)
         manifest_path = sdir / f"v{resolved_version}.manifest.json"
         if not manifest_path.is_file():

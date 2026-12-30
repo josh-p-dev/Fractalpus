@@ -99,7 +99,7 @@ def _read_ops_cfg(repo: Path) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "profile,expected_gear,expected_slot,expected_autopilot,expected_auto_upgrade,expected_release_train,expected_ghost_hands,expected_adhoc",
     [
-        ("careful", "cruise", DEFAULT_CONSERVATIVE_SLOTS, False, False, False, False, "off"),
+        ("careful", "cruise", DEFAULT_CONSERVATIVE_SLOTS, False, False, False, False, "advisory"),
         ("balanced", "high", None, False, False, False, True, "advisory"),
         ("high", "high", None, True, True, False, True, "enforce"),
         ("ultra-aggro", "overdrive", None, True, True, True, True, "enforce"),

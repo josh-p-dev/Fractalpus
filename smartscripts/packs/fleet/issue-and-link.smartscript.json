@@ -1,0 +1,41 @@
+{
+  "skill_id": "issue-and-link",
+  "workflow_name": "Fleet Issue And Link",
+  "description": "Create a GitHub issue via gh (shell=False) and optionally link it as a native sub-issue to a parent epic via fractalpus board link.",
+  "category": "board",
+  "mutating": true,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "repo", "param_type": "str", "required": false, "default": ""},
+    {"name": "title", "param_type": "str", "required": true},
+    {"name": "body", "param_type": "str", "required": false, "default": ""},
+    {"name": "labels", "param_type": "list", "required": false, "default": []},
+    {"name": "parent_epic", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"},
+    {"name": "title_non_empty", "field_path": "inputs.title", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.issue_and_link",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "repo": "{{repo}}",
+        "title": "{{title}}",
+        "body": "{{body}}",
+        "labels": "{{labels}}",
+        "parent_epic": "{{parent_epic}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "issue_ok", "field_path": "outputs.ok", "operator": "equals", "expected": true}
+  ],
+  "default_flag_hints": {"--labels": "--label"}
+}

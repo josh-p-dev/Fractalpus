@@ -200,8 +200,20 @@ def _emit_error(
 
 
 def _resolve_record_cmd(args: argparse.Namespace) -> list[str]:
-    """Resolve command argv from positional REMAINDER or --cmd (PowerShell 5.1 safe)."""
+    """Resolve command argv from --argv-json, positional REMAINDER, or --cmd (PS 5.1 safe)."""
     import shlex
+
+    argv_json = getattr(args, "argv_json", None)
+    if argv_json is not None:
+        try:
+            parsed = json.loads(argv_json)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid --argv-json: {exc}") from exc
+        if not isinstance(parsed, list) or not parsed or not all(
+            isinstance(item, str) for item in parsed
+        ):
+            raise ValueError("--argv-json must be a non-empty JSON array of strings")
+        return list(parsed)
 
     cmd = _strip_leading_dashdash(getattr(args, "cmd", None))
     if cmd:
@@ -216,10 +228,14 @@ def _resolve_record_cmd(args: argparse.Namespace) -> list[str]:
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
-    cmd = _resolve_record_cmd(args)
+    try:
+        cmd = _resolve_record_cmd(args)
+    except ValueError as exc:
+        _emit_error(str(exc), as_json=args.json, verb="record")
+        return 2
     if not cmd:
         _emit_error(
-            "record requires a command after -- (or via --cmd '<command>')",
+            "record requires a command after -- (or via --cmd '<command>' / --argv-json '[...]')",
             as_json=args.json,
             verb="record",
         )
@@ -257,10 +273,14 @@ def _cmd_record_start(args: argparse.Namespace) -> int:
 
 
 def _cmd_record_step(args: argparse.Namespace) -> int:
-    cmd = _resolve_record_cmd(args)
+    try:
+        cmd = _resolve_record_cmd(args)
+    except ValueError as exc:
+        _emit_error(str(exc), as_json=args.json, verb="record-step")
+        return 2
     if not cmd:
         _emit_error(
-            "record-step requires a command after -- (or via --cmd '<command>')",
+            "record-step requires a command after -- (or via --cmd '<command>' / --argv-json '[...]')",
             as_json=args.json,
             verb="record-step",
         )
@@ -1388,6 +1408,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Workflow input key=value pair (repeatable).",
     )
     p_record.add_argument(
+        "--argv-json",
+        dest="argv_json",
+        default=None,
+        help="JSON array of argv strings (PowerShell 5.1 quote-safe alternative to -- <cmd>).",
+    )
+    p_record.add_argument(
         "--cmd",
         dest="cmd_opt",
         default=None,
@@ -1429,6 +1455,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--session-dir",
         default=DEFAULT_SESSION_DIR,
         help="Session state directory.",
+    )
+    p_step.add_argument(
+        "--argv-json",
+        dest="argv_json",
+        default=None,
+        help="JSON array of argv strings (PowerShell 5.1 quote-safe alternative to -- <cmd>).",
     )
     p_step.add_argument(
         "--cmd",

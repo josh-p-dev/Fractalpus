@@ -82,7 +82,8 @@ __all__ = [
     "HAS_SMARTSCRIPT_DEPOT", "SMARTSCRIPT_DEPOT_VERSION", "VALID_MODES",
     "SmartScriptHealth", "SmartScriptHealthCache", "InterceptionRule", "InterceptionDecision",
     "CommandSegment", "CommandFacts", "ThreeGearRouteReceipt",
-    "clear_health_cache", "get_smartscript_health", "strip_quoted_message_args",
+    "clear_health_cache", "get_smartscript_health", "resolve_primary_repo_root",
+    "strip_quoted_message_args",
     "extract_command_facts", "load_adhoc_intent_router_dag", "route_command_3gear",
     "build_interception_decision_receipt", "evaluate_shell_command",
     "suggest_smartscript_for_command", "distill_intercepted_trajectories",
@@ -91,6 +92,12 @@ __all__ = [
 ]
 
 VALID_MODES: frozenset[str] = frozenset({"enforce", "advisory", "off"})
+_AUTONOMY_PROFILE_ADHOC_MODES: dict[str, str] = {
+    "careful": "advisory",
+    "balanced": "advisory",
+    "high": "enforce",
+    "ultra-aggro": "enforce",
+}
 _HEALTHY_STATES: frozenset[str] = frozenset({"healthy", "ok"})
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -346,9 +353,125 @@ class SmartScriptHealthCache:
 
     def __init__(self) -> None:
         self._json_cache: dict[str, tuple[tuple[int, int], Any]] = {}
+        self._git_root_cache: dict[str, tuple[tuple[int, int] | None, Path | None]] = {}
+        self._candidate_ops_cache: dict[str, tuple[tuple[int, int] | None, tuple[Path, ...]]] = {}
 
     def clear(self) -> None:
         self._json_cache.clear()
+        self._git_root_cache.clear()
+        self._candidate_ops_cache.clear()
+
+    def resolve_primary_repo_root(self, start_path: Path | str | None) -> Path | None:
+        """Pure-stdlib stat-cached ``.git`` walk to locate primary repo root (zero subprocesses)."""
+        if start_path is None:
+            return None
+        key = start_path if isinstance(start_path, str) else str(start_path)
+        try:
+            current = Path(key)
+            dot_git_probe = current / ".git"
+            try:
+                st = os.stat(dot_git_probe)
+                sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = None
+        except OSError:
+            return None
+
+        cached = self._git_root_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+        primary: Path | None = None
+        try:
+            cur_resolved = current.resolve()
+            if cur_resolved.is_file():
+                cur_resolved = cur_resolved.parent
+            for directory in (cur_resolved, *cur_resolved.parents):
+                dot_git = directory / ".git"
+                if dot_git.is_dir():
+                    primary = directory
+                    break
+                if dot_git.is_file():
+                    try:
+                        text = dot_git.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        primary = directory
+                        break
+                    gitdir_raw = ""
+                    for line in text.splitlines():
+                        stripped = line.strip()
+                        if stripped.lower().startswith("gitdir:"):
+                            gitdir_raw = stripped.split(":", 1)[1].strip()
+                            break
+                    if not gitdir_raw:
+                        primary = directory
+                        break
+                    gitdir_path = Path(gitdir_raw)
+                    gitdir_path = (
+                        gitdir_path.resolve()
+                        if gitdir_path.is_absolute()
+                        else (directory / gitdir_path).resolve()
+                    )
+                    commondir_file = gitdir_path / "commondir"
+                    if commondir_file.is_file():
+                        try:
+                            common_raw = commondir_file.read_text(
+                                encoding="utf-8", errors="replace"
+                            ).strip()
+                        except OSError:
+                            common_raw = ""
+                        if common_raw:
+                            common_path = Path(common_raw)
+                            common_path = (
+                                common_path.resolve()
+                                if common_path.is_absolute()
+                                else (gitdir_path / common_path).resolve()
+                            )
+                            primary = (
+                                common_path.parent
+                                if common_path.name == ".git"
+                                else common_path
+                            )
+                            break
+                    if gitdir_path.name == ".git":
+                        primary = gitdir_path.parent
+                    else:
+                        found = next(
+                            (p.parent for p in gitdir_path.parents if p.name == ".git"),
+                            None,
+                        )
+                        primary = found if found is not None else gitdir_path.parent
+                    break
+        except OSError:
+            primary = None
+
+        self._git_root_cache[key] = (sig, primary)
+        return primary
+
+    def _candidate_ops_dirs(self, ops_dir: Path | str) -> tuple[Path, ...]:
+        ops_s = ops_dir if isinstance(ops_dir, str) else str(ops_dir)
+        parent_s = os.path.dirname(ops_s)
+        try:
+            st = os.stat(os.path.join(parent_s, ".git"))
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        cached = self._candidate_ops_cache.get(ops_s)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        ops_p = ops_dir if isinstance(ops_dir, Path) else Path(ops_s)
+        candidates: list[Path] = [ops_p]
+        primary_root = self.resolve_primary_repo_root(parent_s)
+        if primary_root is not None:
+            primary_ops = primary_root / ".ops"
+            same = os.path.normcase(os.path.abspath(str(primary_ops))) == os.path.normcase(
+                os.path.abspath(ops_s)
+            )
+            if not same:
+                candidates.append(primary_ops)
+        result = tuple(candidates)
+        self._candidate_ops_cache[ops_s] = (sig, result)
+        return result
 
     def _read_json_cached(self, path: str | Path) -> tuple[bool, Any]:
         """Return ``(exists_and_valid, parsed_data)`` keyed by ``(mtime_ns, size)``."""
@@ -372,22 +495,47 @@ class SmartScriptHealthCache:
         return True, data
 
     def get_mode_from_config(self, ops_dir: Path | str) -> str | None:
-        """Read ``smartscripts.adhoc_interceptor.mode`` from ``<ops_dir>/fractalpus.json``."""
-        ops_s = ops_dir if isinstance(ops_dir, str) else str(ops_dir)
-        ok, data = self._read_json_cached(f"{ops_s}{os.sep}fractalpus.json")
-        mode = (
-            data.get("smartscripts", {}).get("adhoc_interceptor", {}).get("mode")
-            if ok and isinstance(data, dict)
-            and isinstance(data.get("smartscripts"), dict)
-            and isinstance(data["smartscripts"].get("adhoc_interceptor"), dict)
-            else None
-        )
-        if isinstance(mode, str) and (norm := mode.strip().lower()) in VALID_MODES:
-            return norm
-        return None
+        """Read interceptor mode from local or primary ``<ops_dir>/fractalpus.json``.
 
-    def get_health(self, skill_id: str, ops_dir: Path | str) -> SmartScriptHealth:
-        """Verify SmartScript health against capability_index.json, active.json, and manifest."""
+        Precedence:
+          1. ``smartscripts.adhoc_interceptor.mode`` (local, then primary root)
+          2. top-level ``adhoc_interceptor.mode`` (local, then primary root)
+          3. ``autonomy_profile`` mapping (careful/balanced -> advisory, high/ultra-aggro -> enforce)
+          4. ``"advisory"`` if a valid ``fractalpus.json`` exists without a mode
+          5. ``None`` if no ``fractalpus.json`` exists
+        """
+        loaded_configs: list[dict[str, Any]] = []
+        for cand_ops in self._candidate_ops_dirs(ops_dir):
+            ok, data = self._read_json_cached(f"{cand_ops}{os.sep}fractalpus.json")
+            if ok and isinstance(data, dict):
+                loaded_configs.append(data)
+
+        if not loaded_configs:
+            return None
+
+        for data in loaded_configs:
+            ss = data.get("smartscripts")
+            if isinstance(ss, dict) and isinstance(ss.get("adhoc_interceptor"), dict):
+                mode = ss["adhoc_interceptor"].get("mode")
+                if isinstance(mode, str) and (norm := mode.strip().lower()) in VALID_MODES:
+                    return norm
+            top = data.get("adhoc_interceptor")
+            if isinstance(top, dict):
+                mode = top.get("mode")
+                if isinstance(mode, str) and (norm := mode.strip().lower()) in VALID_MODES:
+                    return norm
+
+        for data in loaded_configs:
+            profile = data.get("autonomy_profile")
+            if isinstance(profile, str):
+                mapped = _AUTONOMY_PROFILE_ADHOC_MODES.get(profile.strip().lower())
+                if mapped is not None:
+                    return mapped
+
+        return "advisory"
+
+    def _get_health_single(self, skill_id: str, ops_dir: Path | str) -> SmartScriptHealth:
+        """Verify SmartScript health against a single ``ops_dir``."""
         sep = os.sep
         ops_s = ops_dir if isinstance(ops_dir, str) else str(ops_dir)
         sm_s = f"{ops_s}{sep}smartscripts"
@@ -444,6 +592,17 @@ class SmartScriptHealthCache:
             return _unhealthy(skill_id, m_health, f"manifest health_state is '{m_health}'", **flags)
         return SmartScriptHealth(skill_id, active_ver, True, False, False, eff_state, True, "healthy")
 
+    def get_health(self, skill_id: str, ops_dir: Path | str) -> SmartScriptHealth:
+        """Verify SmartScript health across local worktree ``ops_dir`` and primary repo root."""
+        first_missing: SmartScriptHealth | None = None
+        for cand_ops in self._candidate_ops_dirs(ops_dir):
+            result = self._get_health_single(skill_id, cand_ops)
+            if result.health_state != "missing":
+                return result
+            if first_missing is None:
+                first_missing = result
+        return first_missing or _unhealthy(skill_id, "missing", "capability_index.json missing or invalid")
+
 
 _DEFAULT_HEALTH_CACHE = SmartScriptHealthCache()
 
@@ -453,8 +612,13 @@ def clear_health_cache() -> None:
     _DEFAULT_HEALTH_CACHE.clear()
 
 
+def resolve_primary_repo_root(start_path: Path | str | None = None) -> Path | None:
+    """Return the primary git repo root using the stat-cached pure-stdlib walker."""
+    return _DEFAULT_HEALTH_CACHE.resolve_primary_repo_root(start_path)
+
+
 def get_smartscript_health(skill_id: str, ops_dir: Path | str) -> SmartScriptHealth:
-    """Return cached ``SmartScriptHealth`` for ``skill_id`` under ``ops_dir``."""
+    """Return cached ``SmartScriptHealth`` for ``skill_id`` under ``ops_dir`` (or primary root)."""
     return _DEFAULT_HEALTH_CACHE.get_health(skill_id, ops_dir)
 
 
@@ -1097,10 +1261,16 @@ def _resolve_paths(ws_root: Path | str | None, ops_dir: Path | str | None) -> tu
 
 
 def _has_fractalpus_workspace(ws_root: Path | None, ops_dir: Path | None) -> bool:
-    return bool(
-        (ops_dir is not None and ops_dir.is_dir())
-        or (ws_root is not None and ((ws_root / ".ops").is_dir() or (ws_root / "fractalpus.config.json").is_file()))
-    )
+    if (ops_dir is not None and ops_dir.is_dir()) or (
+        ws_root is not None
+        and ((ws_root / ".ops").is_dir() or (ws_root / "fractalpus.config.json").is_file())
+    ):
+        return True
+    search_root = ws_root if ws_root is not None else (ops_dir.parent if ops_dir is not None else None)
+    primary_root = _DEFAULT_HEALTH_CACHE.resolve_primary_repo_root(search_root)
+    if primary_root is not None:
+        return (primary_root / ".ops").is_dir() or (primary_root / "fractalpus.config.json").is_file()
+    return False
 
 
 def _resolve_mode(explicit_mode: str | None, env: Mapping[str, str], ops_dir: Path | None) -> str:
@@ -1353,16 +1523,23 @@ def evaluate_shell_command(
 def _list_healthy_smartscript_ids(ops_dir: Path | None) -> list[str]:
     if ops_dir is None:
         return []
-    ok, data = _DEFAULT_HEALTH_CACHE._read_json_cached(ops_dir / "smartscripts" / "capability_index.json")
-    skills = data.get("skills") if ok and isinstance(data, dict) else None
-    if not isinstance(skills, list):
-        return []
-    return [
-        item["skill_id"]
-        for item in skills
-        if isinstance(item, dict) and isinstance(item.get("skill_id"), str)
-        and _DEFAULT_HEALTH_CACHE.get_health(item["skill_id"], ops_dir).is_healthy
-    ]
+    seen: set[str] = set()
+    healthy: list[str] = []
+    for cand_ops in _DEFAULT_HEALTH_CACHE._candidate_ops_dirs(ops_dir):
+        ok, data = _DEFAULT_HEALTH_CACHE._read_json_cached(cand_ops / "smartscripts" / "capability_index.json")
+        skills = data.get("skills") if ok and isinstance(data, dict) else None
+        if not isinstance(skills, list):
+            continue
+        for item in skills:
+            if not isinstance(item, dict):
+                continue
+            sid = item.get("skill_id")
+            if not isinstance(sid, str) or sid in seen:
+                continue
+            seen.add(sid)
+            if _DEFAULT_HEALTH_CACHE.get_health(sid, ops_dir).is_healthy:
+                healthy.append(sid)
+    return healthy
 
 
 # ---------------------------------------------------------------------------

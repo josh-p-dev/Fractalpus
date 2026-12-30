@@ -23,7 +23,7 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
     "careful": {
         "description": (
             "Safe & quiet — cruise gear, conservative parallelism (default 2 slots), "
-            "background automation & Ghost Hands OFF, adhoc interceptor OFF."
+            "background automation & Ghost Hands OFF, adhoc interceptor ADVISORY."
         ),
         "gear": "cruise",
         "parallelism": "conservative",
@@ -32,7 +32,7 @@ AUTONOMY_PROFILES: dict[str, dict[str, Any]] = {
         "auto_upgrade": False,
         "release_train": False,
         "ghost_hands": False,
-        "adhoc_mode": "off",
+        "adhoc_mode": "advisory",
     },
     "balanced": {
         "description": (

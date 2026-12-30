@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import copy
+import hashlib
+import json
+import os
+import shlex
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from fractalpus.smartscripts._primitives import _slugify
+from fractalpus.smartscripts._primitives import (
+    SkillCondition,
+    _slugify,
+    _utc_now_iso,
+)
+from fractalpus.smartscripts.compiler import (
+    SmartScriptManifest,
+    SmartScriptStep,
+    _atomic_write_text,
+    _update_active_json,
+    generate_script_source,
+    refresh_capability_index,
+    validate_step_safety,
+)
 from fractalpus.smartscripts.trajectory_cerebellum import (
     ActionTrajectory,
     CerebellumError,
@@ -275,6 +292,387 @@ class CerebellumAutoCompiler:
                     }
                 )
         return entries
+
+    def mine_and_publish_to_primary_root(
+        self,
+        sequences: Sequence[Sequence[str | Sequence[str]] | str | Mapping[str, Any]] | None = None,
+        *,
+        trajectories: Sequence[Sequence[str | Sequence[str]] | str | Mapping[str, Any]] | None = None,
+        repo_root: Path | str | None = None,
+        min_occurrences: int = 3,
+        skill_id: str | None = None,
+        broadcast_path: Path | str | None = None,
+        run_shadow_verify: bool = True,
+    ) -> dict[str, Any]:
+        """Mine repeated shell sequences and auto-publish verified SmartScripts to primary root."""
+        return auto_compile_and_publish_to_primary_root(
+            sequences=sequences,
+            trajectories=trajectories,
+            repo_root=repo_root,
+            min_occurrences=min_occurrences,
+            skill_id=skill_id,
+            broadcast_path=broadcast_path,
+            run_shadow_verify=run_shadow_verify,
+        )
+
+
+def _resolve_primary_repo_root(start_path: Path | str | None = None) -> Path:
+    """Resolve the primary repository root across linked git worktrees (pure stdlib)."""
+    current = Path(start_path).resolve() if start_path is not None else Path.cwd().resolve()
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        dot_git = candidate / ".git"
+        if dot_git.is_dir():
+            return candidate
+        if dot_git.is_file():
+            try:
+                content = dot_git.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            gitdir_str = ""
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("gitdir:"):
+                    gitdir_str = stripped.split(":", 1)[1].strip()
+                    break
+            if not gitdir_str:
+                continue
+            gitdir = Path(gitdir_str)
+            gitdir = gitdir.resolve() if gitdir.is_absolute() else (candidate / gitdir).resolve()
+            commondir_file = gitdir / "commondir"
+            if commondir_file.is_file():
+                try:
+                    raw_common = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                except OSError:
+                    raw_common = ""
+                if raw_common:
+                    common_dir = Path(raw_common)
+                    common_dir = (
+                        common_dir.resolve()
+                        if common_dir.is_absolute()
+                        else (gitdir / common_dir).resolve()
+                    )
+                    if common_dir.name == ".git":
+                        return common_dir.parent
+                    return common_dir
+            if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                return gitdir.parent.parent.parent
+            return candidate
+    return current
+
+
+def _split_command_to_argv(cmd: str) -> list[str]:
+    text = cmd.strip()
+    if not text:
+        return []
+    try:
+        tokens = shlex.split(text, posix=(os.name != "nt"))
+    except ValueError:
+        return []
+    if os.name == "nt":
+        tokens = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"') else tok
+            for tok in tokens
+        ]
+    return [str(tok) for tok in tokens if str(tok)]
+
+
+def _normalize_shell_sequence(
+    entry: Sequence[str | Sequence[str]] | str | Mapping[str, Any],
+) -> tuple[tuple[str, ...], ...] | None:
+    raw_items: Any
+    if isinstance(entry, Mapping):
+        if "commands" in entry:
+            raw_items = entry["commands"]
+        elif "steps" in entry:
+            raw_items = entry["steps"]
+        elif "argv" in entry:
+            raw_items = [entry["argv"]]
+        elif "command" in entry:
+            raw_items = [entry["command"]]
+        else:
+            return None
+    elif isinstance(entry, str):
+        raw_items = [entry]
+    elif isinstance(entry, Sequence):
+        raw_items = entry
+    else:
+        return None
+
+    if isinstance(raw_items, str):
+        raw_items = [raw_items]
+    if not isinstance(raw_items, Sequence) or len(raw_items) == 0:
+        return None
+
+    steps: list[tuple[str, ...]] = []
+    for item in raw_items:
+        if isinstance(item, Mapping):
+            cmd_val = item.get("argv") if "argv" in item else item.get("command")
+            if isinstance(cmd_val, Mapping):
+                return None
+            item = cmd_val
+        if isinstance(item, str):
+            argv = _split_command_to_argv(item)
+        elif isinstance(item, Sequence) and not isinstance(item, (bytes, bytearray)):
+            argv = [str(tok) for tok in item]
+            if not argv or any(not tok.strip() for tok in argv):
+                return None
+        else:
+            return None
+        if not argv:
+            return None
+        steps.append(tuple(argv))
+
+    return tuple(steps) if steps else None
+
+
+def _emit_publish_broadcast(broadcast_path: Path, event: dict[str, Any]) -> bool:
+    """Fail-open atomic JSONL append of a cerebellum publish broadcast event."""
+    try:
+        from fractalpus.smartscripts.recorder import atomic_append_jsonl
+
+        broadcast_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_append_jsonl(broadcast_path, event)
+        return True
+    except (OSError, ValueError, TypeError, ImportError):
+        return False
+
+
+def _next_unused_version(skill_dir: Path) -> int:
+    used: set[int] = set()
+    if skill_dir.is_dir():
+        for p in skill_dir.glob("v*.manifest.json"):
+            stem = p.name[1:].split(".", 1)[0]
+            if stem.isdigit():
+                used.add(int(stem))
+    return (max(used) + 1) if used else 1
+
+
+def auto_compile_and_publish_to_primary_root(
+    sequences: Sequence[Sequence[str | Sequence[str]] | str | Mapping[str, Any]] | None = None,
+    *,
+    trajectories: Sequence[Sequence[str | Sequence[str]] | str | Mapping[str, Any]] | None = None,
+    repo_root: Path | str | None = None,
+    min_occurrences: int = 3,
+    skill_id: str | None = None,
+    broadcast_path: Path | str | None = None,
+    run_shadow_verify: bool = True,
+) -> dict[str, Any]:
+    """Count repeated shell sequences and draft/verify/publish into primary root SmartScripts store."""
+    if min_occurrences < 1:
+        raise ValueError(f"min_occurrences must be >= 1, got {min_occurrences!r}")
+
+    raw_entries = sequences if sequences is not None else (trajectories or ())
+    counts: dict[tuple[tuple[str, ...], ...], int] = {}
+    for entry in raw_entries:
+        normalized = _normalize_shell_sequence(entry)
+        if normalized is None:
+            continue
+        counts[normalized] = counts.get(normalized, 0) + 1
+
+    primary_root = _resolve_primary_repo_root(repo_root)
+    store_dir = primary_root / ".ops" / "smartscripts"
+    resolved_broadcast_path = (
+        Path(broadcast_path)
+        if broadcast_path is not None
+        else (primary_root / ".ops" / "bus" / "broadcasts.jsonl")
+    )
+
+    if not counts:
+        return {
+            "published": False,
+            "reason": "no_valid_sequences",
+            "skill_id": skill_id,
+            "occurrences": 0,
+            "min_occurrences": int(min_occurrences),
+            "primary_repo_root": str(primary_root),
+            "store_dir": str(store_dir),
+            "manifest_path": None,
+            "script_path": None,
+            "active_path": None,
+            "shadow_verify": None,
+            "broadcast_path": str(resolved_broadcast_path),
+            "broadcast_emitted": False,
+        }
+
+    # Deterministic tie-break: highest count first, then canonical JSON representation.
+    best_seq, best_count = max(
+        counts.items(),
+        key=lambda item: (item[1], json.dumps([list(s) for s in item[0]], separators=(",", ":"))),
+    )
+    seq_canonical = json.dumps([list(s) for s in best_seq], separators=(",", ":"))
+    seq_hash = hashlib.sha256(seq_canonical.encode("utf-8")).hexdigest()
+    first_bin = Path(best_seq[0][0]).stem or "shell"
+    resolved_skill_id = skill_id or f"cb-auto-{_slugify(first_bin)}-{seq_hash[:10]}"
+
+    if best_count < int(min_occurrences):
+        return {
+            "published": False,
+            "reason": "below_min_occurrences",
+            "skill_id": resolved_skill_id,
+            "occurrences": int(best_count),
+            "min_occurrences": int(min_occurrences),
+            "primary_repo_root": str(primary_root),
+            "store_dir": str(store_dir),
+            "manifest_path": None,
+            "script_path": None,
+            "active_path": None,
+            "shadow_verify": None,
+            "broadcast_path": str(resolved_broadcast_path),
+            "broadcast_emitted": False,
+        }
+
+    steps: list[SmartScriptStep] = []
+    for idx, argv in enumerate(best_seq):
+        step = SmartScriptStep(
+            step_index=idx,
+            step_kind="shell",
+            modality="cli",
+            action=Path(argv[0]).name or argv[0],
+            params={"argv": list(argv)},
+            expected_exit_code=0,
+        )
+        ok, safety_reason = validate_step_safety(step)
+        if not ok:
+            return {
+                "published": False,
+                "reason": "unsafe_step",
+                "error": safety_reason,
+                "skill_id": resolved_skill_id,
+                "occurrences": int(best_count),
+                "min_occurrences": int(min_occurrences),
+                "primary_repo_root": str(primary_root),
+                "store_dir": str(store_dir),
+                "manifest_path": None,
+                "script_path": None,
+                "active_path": None,
+                "shadow_verify": None,
+                "broadcast_path": str(resolved_broadcast_path),
+                "broadcast_emitted": False,
+            }
+        steps.append(step)
+
+    skill_dir = store_dir / resolved_skill_id
+    version = _next_unused_version(skill_dir)
+    script_filename = f"v{version}_script.py"
+    manifest_filename = f"v{version}.manifest.json"
+    manifest = SmartScriptManifest(
+        skill_id=resolved_skill_id,
+        workflow_name=resolved_skill_id,
+        version=version,
+        provenance="live_execution",
+        verified_run_count=int(best_count),
+        preconditions=[
+            SkillCondition(name="inputs_present", field_path="inputs", operator="exists")
+        ],
+        steps=steps,
+        postconditions=[
+            SkillCondition(
+                name="exit_code_zero",
+                field_path="outputs.exit_code",
+                operator="equals",
+                expected=0,
+            )
+        ],
+        source_trajectory_ids=[f"mined-{seq_hash[:12]}"],
+        compiled_at_utc=_utc_now_iso(),
+        script_filename=script_filename,
+    )
+
+    try:
+        script_source = generate_script_source(manifest, store_dir=store_dir)
+    except (ValueError, TypeError) as exc:
+        return {
+            "published": False,
+            "reason": "script_generation_failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "skill_id": resolved_skill_id,
+            "occurrences": int(best_count),
+            "min_occurrences": int(min_occurrences),
+            "primary_repo_root": str(primary_root),
+            "store_dir": str(store_dir),
+            "manifest_path": None,
+            "script_path": None,
+            "active_path": None,
+            "shadow_verify": None,
+            "broadcast_path": str(resolved_broadcast_path),
+            "broadcast_emitted": False,
+        }
+
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    script_path = skill_dir / script_filename
+    manifest_path = skill_dir / manifest_filename
+    manifest.script_sha256 = hashlib.sha256(script_source.encode("utf-8")).hexdigest()
+    manifest.manifest_sha256 = manifest.compute_sha256()
+
+    _atomic_write_text(script_path, script_source)
+    manifest.save(manifest_path)
+
+    shadow_verify_result: dict[str, Any] | None = None
+    active_path: Path | None = None
+    if run_shadow_verify:
+        from fractalpus.smartscripts.dag_executor import shadow_verify_skill
+
+        shadow_verify_result = shadow_verify_skill(
+            resolved_skill_id,
+            store_dir=store_dir,
+            version=version,
+            fixtures=[{"inputs": {}}],
+            auto_activate=True,
+        )
+        if not bool(shadow_verify_result.get("verified")):
+            return {
+                "published": False,
+                "reason": "shadow_verify_failed",
+                "skill_id": resolved_skill_id,
+                "occurrences": int(best_count),
+                "min_occurrences": int(min_occurrences),
+                "primary_repo_root": str(primary_root),
+                "store_dir": str(store_dir),
+                "manifest_path": str(manifest_path),
+                "script_path": str(script_path),
+                "active_path": None,
+                "shadow_verify": shadow_verify_result,
+                "broadcast_path": str(resolved_broadcast_path),
+                "broadcast_emitted": False,
+            }
+        active_path = skill_dir / "active.json"
+    else:
+        active_path = _update_active_json(
+            skill_dir,
+            resolved_skill_id,
+            version,
+            reason="cerebellum_auto_published",
+        )
+        refresh_capability_index(store_dir)
+
+    broadcast_event = {
+        "event": "cerebellum.smartscript_published",
+        "skill_id": resolved_skill_id,
+        "occurrences": int(best_count),
+        "store_dir": str(store_dir),
+        "primary_repo_root": str(primary_root),
+        "version": int(version),
+        "ts_utc": _utc_now_iso(),
+    }
+    broadcast_emitted = _emit_publish_broadcast(resolved_broadcast_path, broadcast_event)
+
+    return {
+        "published": True,
+        "reason": "published",
+        "skill_id": resolved_skill_id,
+        "occurrences": int(best_count),
+        "min_occurrences": int(min_occurrences),
+        "primary_repo_root": str(primary_root),
+        "store_dir": str(store_dir),
+        "manifest_path": str(manifest_path),
+        "script_path": str(script_path),
+        "active_path": str(active_path) if active_path is not None else None,
+        "shadow_verify": shadow_verify_result,
+        "broadcast_path": str(resolved_broadcast_path),
+        "broadcast_emitted": broadcast_emitted,
+    }
 
 
 def compile_from_ghost_traces(

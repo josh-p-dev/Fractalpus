@@ -49,6 +49,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "bus_dispatch",
         "autopilot",
         "autopilot_ipc",
+        "autopilot_fast_ticks",
         "smartscripts",
         "smartscript_runner",
         "smartscript_dag_s0",

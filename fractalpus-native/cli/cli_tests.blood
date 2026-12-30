@@ -293,6 +293,7 @@ test "stdio capture run_cli self-test json" {
                 assert(std.text.contains(out, "\"passed\":$n"))
                 assert(std.text.contains(out, "\"total\":$n"))
                 assert(std.text.contains(out, "\"autopilot_ipc\""))
+                assert(std.text.contains(out, "\"autopilot_fast_ticks\""))
                 assert(std.text.contains(out, "\"bus_dispatch\""))
                 assert(std.text.contains(out, "\"kernel\""))
                 assert(std.text.contains(out, "\"hooks\""))

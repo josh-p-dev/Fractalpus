@@ -45,6 +45,7 @@ from fractalpus.autopilot.multi_repo_hub import (
     start_hub_daemon,
     stop_hub,
 )
+from fractalpus.bus import BusCommandSpec
 from fractalpus.bus.machine_pressure_broker import (
     acquire_machine_lease,
     reclaim_dead_leases,
@@ -546,18 +547,62 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = _parse_args(argv)
+def cmd_crucible_stress(args: argparse.Namespace) -> int:
     result = run_multi_project_stress_crucible(
-        repo_names=tuple(args.repos) if args.repos else DEFAULT_REPO_NAMES,
-        worktrees_per_repo=args.worktrees_per_repo,
-        heartbeat_timeout=args.heartbeat_timeout,
+        repo_names=tuple(args.repos) if getattr(args, "repos", None) else DEFAULT_REPO_NAMES,
+        worktrees_per_repo=int(getattr(args, "worktrees_per_repo", DEFAULT_WORKTREES_PER_REPO)),
+        heartbeat_timeout=float(getattr(args, "heartbeat_timeout", 45.0)),
     )
-    if args.json:
+    if getattr(args, "json", False):
         print(json.dumps(result, indent=2), flush=True)
     else:
         print(result["summary"], flush=True)
     return 0 if result["ok"] else 1
+
+
+def register_crucible_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
+    _ = org_bus_mod
+    p_cs = subparsers.add_parser(
+        "crucible-stress",
+        allow_abbrev=False,
+        help="Run the live multi-project 3-repo simultaneous swarm stress crucible.",
+    )
+    p_cs.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON telemetry to stdout.",
+    )
+    p_cs.add_argument(
+        "--repo",
+        dest="repos",
+        action="append",
+        help="Repository name to create (repeatable; default: repo_alpha, repo_beta, repo_gamma).",
+    )
+    p_cs.add_argument(
+        "--worktrees-per-repo",
+        type=int,
+        default=DEFAULT_WORKTREES_PER_REPO,
+        help="Number of concurrent git worktrees per repository (default: 2).",
+    )
+    p_cs.add_argument(
+        "--heartbeat-timeout",
+        type=float,
+        default=45.0,
+        help="Seconds to wait for initial hub heartbeats across all repos (default: 45.0).",
+    )
+    p_cs.set_defaults(func=cmd_crucible_stress)
+
+
+BUS_COMMAND_SPEC = BusCommandSpec(
+    names=("crucible-stress",),
+    register=register_crucible_commands,
+    help="Run the live multi-project 3-repo simultaneous swarm stress crucible",
+)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+    return cmd_crucible_stress(args)
 
 
 if __name__ == "__main__":

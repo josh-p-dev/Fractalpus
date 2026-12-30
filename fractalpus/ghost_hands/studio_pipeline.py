@@ -16,6 +16,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from fractalpus.ghost_hands.mosaic_pip_v2 import (
+    MosaicPipControlCenter,
+    resolve_airlocked_capture_path,
+)
+from fractalpus.ghost_hands.watch_server import WatchServer
+
 LUFS_TARGET_MIN: float = -14.0
 LUFS_TARGET_MAX: float = -11.0
 DEFAULT_SYNC_TOLERANCE_MS: float = 20.0
@@ -382,6 +388,84 @@ class _DefaultNoOpAdapter:
         return {"stage_id": stage.stage_id, "adapter_id": self.adapter_id, "status": "ok"}
 
 
+class StudioMissionControlBridge:
+    """Direct live seam wiring between StudioPipeline and WatchServer / MosaicPipControlCenter."""
+
+    def __init__(
+        self,
+        watch_server: WatchServer | None = None,
+        *,
+        repo_root: Path | str = ".",
+        seat_id: str = "studio_pipeline",
+        seat_kind: str = "hdesk",
+    ) -> None:
+        self.watch_server = watch_server
+        self.repo_root = Path(repo_root)
+        self.seat_id = seat_id
+        self.seat_kind = seat_kind
+
+    @classmethod
+    def create_local(
+        cls,
+        *,
+        repo_root: Path | str = ".",
+        host: str = "127.0.0.1",
+        port: int = 0,
+        seat_id: str = "studio_pipeline",
+        seat_kind: str = "hdesk",
+    ) -> StudioMissionControlBridge:
+        """Create a loopback-only WatchServer and wrap it in a StudioMissionControlBridge."""
+        server = WatchServer(host=host, port=port, repo_root=repo_root)
+        return cls(
+            server,
+            repo_root=repo_root,
+            seat_id=seat_id,
+            seat_kind=seat_kind,
+        )
+
+    @property
+    def mosaic(self) -> MosaicPipControlCenter | None:
+        return self.watch_server.mosaic if self.watch_server is not None else None
+
+    def publish_stage_event(
+        self,
+        stage_id: str,
+        status: str,
+        *,
+        narration: str = "",
+        frame_bytes: bytes | None = None,
+        content_type: str = "image/png",
+    ) -> dict[str, Any] | None:
+        """Publish a stage lifecycle event and optional preview frame to WatchServer."""
+        if self.watch_server is None:
+            return None
+        step_text = narration or f"{stage_id}: {status}"
+        self.watch_server.register_surface(
+            self.seat_id,
+            seat_id=self.seat_id,
+            seat_kind=self.seat_kind,
+            read_only=True,
+            step_narration=step_text,
+        )
+        if frame_bytes is not None:
+            self.watch_server.update_frame(
+                self.seat_id,
+                bytes(frame_bytes),
+                content_type=content_type,
+                step_narration=step_text,
+            )
+        return self.watch_server.get_mission_control_feed()
+
+    def save_stage_capture(self, capture_path: str | Path, data: bytes) -> Path:
+        """Persist a stage capture strictly inside the airlocked capture root."""
+        if self.watch_server is not None:
+            return self.watch_server.save_airlocked_capture(capture_path, data)
+        resolved = resolve_airlocked_capture_path(capture_path, repo_root=self.repo_root)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_bytes(data)
+        return resolved
+
+
 class StudioPipeline:
     """App-agnostic DAG orchestrator with dynamic StageAdapter registry."""
 
@@ -390,6 +474,10 @@ class StudioPipeline:
         stages: Sequence[StudioStage] | None = None,
         pipeline_id: str = "universal_studio_pipeline",
         critique_gate: VisualAudioCritiqueGate | None = None,
+        watch_server: WatchServer | None = None,
+        repo_root: Path | str = ".",
+        seat_id: str | None = None,
+        seat_kind: str = "hdesk",
     ) -> None:
         self.pipeline_id = pipeline_id
         self._stages: dict[str, StudioStage] = {
@@ -397,6 +485,12 @@ class StudioPipeline:
         }
         self._adapters: dict[str, StageAdapter] = {}
         self.critique_gate = critique_gate or VisualAudioCritiqueGate()
+        self.mission_control = StudioMissionControlBridge(
+            watch_server,
+            repo_root=repo_root,
+            seat_id=seat_id or pipeline_id,
+            seat_kind=seat_kind,
+        )
 
     @property
     def stages(self) -> dict[str, StudioStage]:
@@ -470,6 +564,19 @@ class StudioPipeline:
                         outputs=outputs,
                     )
                 )
+                if self.mission_control.watch_server is not None:
+                    raw_frame = (
+                        outputs.get("preview_frame_bytes") if isinstance(outputs, Mapping) else None
+                    )
+                    frame_bytes = (
+                        bytes(raw_frame) if isinstance(raw_frame, (bytes, bytearray)) else None
+                    )
+                    self.mission_control.publish_stage_event(
+                        stage.stage_id,
+                        "ok",
+                        narration=f"{stage.stage_id}: ok",
+                        frame_bytes=frame_bytes,
+                    )
             except (RuntimeError, ValueError, LookupError, OSError, TypeError) as exc:
                 duration_ms = (time.perf_counter() - start) * 1000.0
                 receipts.append(
@@ -481,6 +588,12 @@ class StudioPipeline:
                         errors=(str(exc),),
                     )
                 )
+                if self.mission_control.watch_server is not None:
+                    self.mission_control.publish_stage_event(
+                        stage.stage_id,
+                        "error",
+                        narration=f"{stage.stage_id}: error ({exc})",
+                    )
                 break
 
         return receipts, context

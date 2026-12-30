@@ -32,9 +32,12 @@ from fractalpus.ghost_hands.mosaic_pip_v2 import (
     AimdBackpressureController,
     InvalidTransitionError,
     InvalidWallTypeError,
+    LocalPrivacyAirlockError,
     MosaicPipControlCenter,
     UnknownTileError,
+    resolve_airlocked_capture_path,
     validate_loopback_origin,
+    validate_no_external_upload,
     verify_csrf_token,
 )
 
@@ -645,8 +648,16 @@ class WatchServer:
         target_fps: float = 4.0,
         token: str | None = None,
         notifier: Any = None,
+        upload_url: str | None = None,
+        relay_url: str | None = None,
     ) -> None:
         self.host = validate_loopback_host(host)
+        if upload_url is not None:
+            validate_no_external_upload(upload_url)
+        if relay_url is not None:
+            validate_no_external_upload(relay_url)
+        self.upload_url = upload_url
+        self.relay_url = relay_url
         self.port = int(port)
         self.repo_root = Path(repo_root)
         initial_fps = max(MIN_FPS, float(target_fps))
@@ -732,6 +743,32 @@ class WatchServer:
         with self._lock:
             return self._kill_switch_engaged
 
+    @property
+    def capture_airlock_dir(self) -> Path:
+        return self.repo_root / ".ops" / "captures"
+
+    def save_airlocked_capture(self, capture_path: str | Path, data: bytes) -> Path:
+        resolved = resolve_airlocked_capture_path(capture_path, repo_root=self.repo_root)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{resolved.name}.",
+            suffix=".tmp",
+            dir=str(resolved.parent),
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(bytes(data))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, resolved)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return resolved
+
     def start(self) -> None:
         with self._lock:
             if self.is_running:
@@ -783,6 +820,9 @@ class WatchServer:
         label: str = "",
         surface: str = "desktop",
         state: str = "autonomous",
+        seat_id: str = "",
+        seat_kind: str = "desktop",
+        read_only: bool = True,
     ) -> dict[str, Any]:
         return self.mosaic.register_tile(
             surface_id,
@@ -790,6 +830,9 @@ class WatchServer:
             label=label or surface_id,
             surface=surface,
             state=state,
+            seat_id=seat_id,
+            seat_kind=seat_kind,
+            read_only=read_only,
         )
 
     def _get_mosaic_tile_state(self, surface_id: str) -> str | None:
@@ -808,6 +851,9 @@ class WatchServer:
         step_narration: str = "",
         surface: str = "desktop",
         lane_id: str = "",
+        seat_id: str = "",
+        seat_kind: str = "desktop",
+        read_only: bool = True,
     ) -> dict[str, Any]:
         if not isinstance(surface_id, str) or not surface_id.strip():
             raise ValueError("surface_id must be a non-empty string.")
@@ -842,6 +888,9 @@ class WatchServer:
                 label=title or state.title or sid,
                 surface=surface,
                 state=mosaic_state if not locked_in_mosaic else tile_state,
+                seat_id=seat_id,
+                seat_kind=seat_kind,
+                read_only=read_only,
             )
             if validated_status.startswith(_PAUSED_STATUS_PREFIX):
                 raw_wall = validated_status[len(_PAUSED_STATUS_PREFIX) :].strip()
@@ -1014,6 +1063,14 @@ class WatchServer:
             reason=reason,
             csrf_token_verified=csrf_token_verified,
         )
+
+    def get_mission_control_feed(self) -> dict[str, Any]:
+        feed = self.mosaic.get_multi_seat_feed_snapshot()
+        feed["loopback_host"] = self.host
+        feed["base_url"] = self.base_url
+        feed["kill_switch_engaged"] = self.kill_switch_engaged
+        feed["focus_status"] = FOCUS_STATUS_TEXT
+        return feed
 
     def get_status_payload(self) -> dict[str, Any]:
         pending_handoffs = self.handoff_queue.list_handoffs(status="pending")
@@ -1212,6 +1269,32 @@ class WatchServer:
 
                 if path == "/api/v2/mosaic/events":
                     self._stream_v2_mosaic_sse(query)
+                    return
+
+                if path == "/api/v2/mission-control/feed":
+                    if not validate_loopback_origin(
+                        self.headers.get("Origin"),
+                        self.headers.get("Host"),
+                    ):
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "non_loopback_origin_or_host"},
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, watch_server.get_mission_control_feed())
+                    return
+
+                if path == "/api/v2/mission-control/stream.sse":
+                    if not validate_loopback_origin(
+                        self.headers.get("Origin"),
+                        self.headers.get("Host"),
+                    ):
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "non_loopback_origin_or_host"},
+                        )
+                        return
+                    self._stream_v2_mission_control_sse(query)
                     return
 
                 m_v2_mjpeg = _RE_V2_TILE_MJPEG.match(path)
@@ -1460,6 +1543,46 @@ class WatchServer:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
 
+            def _stream_v2_mission_control_sse(self, query: dict[str, list[str]]) -> None:
+                max_events: int | None = None
+                if "max_events" in query:
+                    try:
+                        max_events = int(query["max_events"][0])
+                        if max_events < 1:
+                            raise ValueError("max_events must be >= 1")
+                    except ValueError:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "invalid max_events parameter"},
+                        )
+                        return
+
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                sent = 0
+                last_seq = -1
+                try:
+                    while True:
+                        feed = watch_server.get_mission_control_feed()
+                        seq = int(feed["event_seq"])
+                        if seq != last_seq or sent == 0:
+                            event_bytes = f"data: {json.dumps(feed)}\n\n".encode()
+                            self.wfile.write(event_bytes)
+                            self.wfile.flush()
+                            last_seq = seq
+                            sent += 1
+                            if max_events is not None and sent >= max_events:
+                                break
+                        if not watch_server.is_running:
+                            break
+                        watch_server.mosaic.wait_for_event(last_seq, timeout=0.5)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+
             def do_POST(self) -> None:
                 parsed = urlparse(self.path)
                 path = parsed.path
@@ -1473,6 +1596,18 @@ class WatchServer:
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     return
+
+                for url_key in ("upload_url", "relay_url", "external_endpoint"):
+                    candidate_url = body.get(url_key)
+                    if candidate_url:
+                        try:
+                            validate_no_external_upload(str(candidate_url))
+                        except LocalPrivacyAirlockError:
+                            self._send_json(
+                                HTTPStatus.FORBIDDEN,
+                                {"ok": False, "error": "external_upload_blocked_by_privacy_airlock"},
+                            )
+                            return
 
                 if path == "/kill-switch":
                     result = watch_server._engage_kill_switch()

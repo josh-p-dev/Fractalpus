@@ -9,12 +9,14 @@ concurrency caps.
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
 import datetime as _dt
 import hashlib
 import json
 import os
 import platform
 import statistics
+import subprocess
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -42,10 +44,15 @@ __all__ = [
     "DEFAULT_OUTPUT_PATH",
     "SCHEMA_VERSION",
     "LiveTelemetrySnapshot",
+    "SuperlinearScalingVerdict",
     "TierTelemetryMetrics",
     "WorldFabricTelemetryAggregator",
+    "compute_headroom_concurrency_curve",
     "compute_snapshot_sha256",
+    "measure_os_headroom",
     "run_live_telemetry_session",
+    "run_superlinear_scaling_harness",
+    "verify_superlinear_compounding",
 ]
 
 SCHEMA_VERSION = "1.0.0"
@@ -66,7 +73,122 @@ def _now_utc_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _collect_os_headroom() -> dict[str, Any]:
+class _MEMORYSTATUSEX(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def _probe_os_ram_mb() -> tuple[float | None, float | None, float | None]:
+    """Return ``(ram_total_mb, ram_available_mb, ram_used_percent)`` from the host OS."""
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        try:
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            kernel32 = getattr(ctypes, "windll", None)
+            if kernel32 is not None and kernel32.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_mb = round(stat.ullTotalPhys / (1024 * 1024), 2)
+                avail_mb = round(stat.ullAvailPhys / (1024 * 1024), 2)
+                used_pct = (
+                    round((1.0 - (stat.ullAvailPhys / stat.ullTotalPhys)) * 100.0, 2)
+                    if stat.ullTotalPhys > 0
+                    else round(float(stat.dwMemoryLoad), 2)
+                )
+                return total_mb, avail_mb, used_pct
+        except (OSError, AttributeError, ValueError, TypeError):
+            return None, None, None
+        return None, None, None
+
+    if sys_name == "Linux":
+        try:
+            meminfo: dict[str, float] = {}
+            with Path("/proc/meminfo").open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    if ":" not in line:
+                        continue
+                    key, rest = line.split(":", 1)
+                    parts = rest.strip().split()
+                    if not parts:
+                        continue
+                    try:
+                        meminfo[key] = float(parts[0])
+                    except ValueError:
+                        continue
+            total_kb = meminfo.get("MemTotal")
+            if total_kb is None or total_kb <= 0.0:
+                return None, None, None
+            avail_kb = meminfo.get("MemAvailable")
+            if avail_kb is None:
+                avail_kb = (
+                    meminfo.get("MemFree", 0.0)
+                    + meminfo.get("Buffers", 0.0)
+                    + meminfo.get("Cached", 0.0)
+                )
+            total_mb = round(total_kb / 1024.0, 2)
+            avail_mb = round(avail_kb / 1024.0, 2)
+            used_pct = round((1.0 - (avail_kb / total_kb)) * 100.0, 2)
+            return total_mb, avail_mb, used_pct
+        except (OSError, ValueError):
+            return None, None, None
+
+    return None, None, None
+
+
+def _probe_nvidia_vram_mb(timeout_sec: float = 2.0) -> tuple[float | None, float | None, bool]:
+    """Probe optional NVIDIA GPU VRAM via ``nvidia-smi`` with graceful fallback."""
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None, False
+
+    if proc.returncode != 0 or not proc.stdout:
+        return None, None, False
+
+    total_vram = 0.0
+    free_vram = 0.0
+    gpu_count = 0
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            total_vram += float(parts[0])
+            free_vram += float(parts[1])
+            gpu_count += 1
+        except ValueError:
+            continue
+
+    if gpu_count == 0:
+        return None, None, False
+    return round(total_vram, 2), round(free_vram, 2), True
+
+
+def measure_os_headroom() -> dict[str, Any]:
+    """Measure live OS RAM, CPU, and optional GPU VRAM headroom with zero invented caps."""
+    ram_total_mb, ram_available_mb, ram_used_percent = _probe_os_ram_mb()
+    vram_total_mb, vram_available_mb, gpu_detected = _probe_nvidia_vram_mb()
     return {
         "concurrency_policy": "os_headroom_unbounded",
         "os": platform.system(),
@@ -74,6 +196,95 @@ def _collect_os_headroom() -> dict[str, Any]:
         "machine": platform.machine(),
         "python_version": platform.python_version(),
         "cpu_count": os.cpu_count() or 1,
+        "ram_total_mb": ram_total_mb,
+        "ram_available_mb": ram_available_mb,
+        "ram_used_percent": ram_used_percent,
+        "vram_total_mb": vram_total_mb,
+        "vram_available_mb": vram_available_mb,
+        "gpu_detected": gpu_detected,
+        "headroom_source": "live_os_probe",
+        "measured_utc": _now_utc_iso(),
+    }
+
+
+def _collect_os_headroom() -> dict[str, Any]:
+    return measure_os_headroom()
+
+
+def compute_headroom_concurrency_curve(
+    headroom: Mapping[str, Any] | None = None,
+    *,
+    ram_per_agent_mb: float = 16.0,
+    vram_per_agent_mb: float = 0.0,
+    cpu_oversubscription_factor: float = 16.0,
+    ram_reserve_fraction: float = 0.15,
+    vram_reserve_fraction: float = 0.10,
+) -> dict[str, Any]:
+    """Compute hardware-governed concurrency capacity strictly from OS headroom metrics."""
+    if ram_per_agent_mb <= 0.0:
+        raise ValueError(f"ram_per_agent_mb must be > 0, got {ram_per_agent_mb}")
+    if vram_per_agent_mb < 0.0:
+        raise ValueError(f"vram_per_agent_mb must be >= 0, got {vram_per_agent_mb}")
+    if cpu_oversubscription_factor <= 0.0:
+        raise ValueError(
+            f"cpu_oversubscription_factor must be > 0, got {cpu_oversubscription_factor}"
+        )
+    if not (0.0 <= ram_reserve_fraction < 1.0):
+        raise ValueError(f"ram_reserve_fraction must be in [0, 1), got {ram_reserve_fraction}")
+    if not (0.0 <= vram_reserve_fraction < 1.0):
+        raise ValueError(f"vram_reserve_fraction must be in [0, 1), got {vram_reserve_fraction}")
+
+    source = measure_os_headroom() if headroom is None else headroom
+    cpu_count = max(1, int(source.get("cpu_count") or os.cpu_count() or 1))
+    cpu_governed_seats = max(1, int(cpu_count * cpu_oversubscription_factor))
+
+    ram_available_mb = source.get("ram_available_mb")
+    if ram_available_mb is not None:
+        usable_ram_mb = max(0.0, float(ram_available_mb) * (1.0 - ram_reserve_fraction))
+        ram_governed_seats: int | None = max(1, int(usable_ram_mb // ram_per_agent_mb))
+    else:
+        ram_governed_seats = None
+
+    vram_available_mb = source.get("vram_available_mb")
+    if vram_per_agent_mb > 0.0 and vram_available_mb is not None:
+        usable_vram_mb = max(0.0, float(vram_available_mb) * (1.0 - vram_reserve_fraction))
+        vram_governed_seats: int | None = max(1, int(usable_vram_mb // vram_per_agent_mb))
+    else:
+        vram_governed_seats = None
+
+    bounds: list[tuple[str, int]] = [("cpu", cpu_governed_seats)]
+    if ram_governed_seats is not None:
+        bounds.append(("ram", ram_governed_seats))
+    if vram_governed_seats is not None:
+        bounds.append(("vram", vram_governed_seats))
+
+    limiting_resource, sustainable_seats = min(bounds, key=lambda item: item[1])
+
+    progression: set[int] = {1, sustainable_seats}
+    milestone = 10
+    while milestone < sustainable_seats:
+        progression.add(milestone)
+        if milestone * 2 < sustainable_seats:
+            progression.add(milestone * 2)
+        if milestone * 5 < sustainable_seats:
+            progression.add(milestone * 5)
+        milestone *= 10
+    recommended_tiers = sorted(t for t in progression if 1 <= t <= sustainable_seats)
+
+    return {
+        "concurrency_policy": "os_headroom_unbounded",
+        "invented_caps": False,
+        "ram_governed_seats": ram_governed_seats,
+        "cpu_governed_seats": cpu_governed_seats,
+        "vram_governed_seats": vram_governed_seats,
+        "sustainable_seats": sustainable_seats,
+        "limiting_resource": limiting_resource,
+        "recommended_tiers": recommended_tiers,
+        "ram_per_agent_mb": float(ram_per_agent_mb),
+        "vram_per_agent_mb": float(vram_per_agent_mb),
+        "cpu_oversubscription_factor": float(cpu_oversubscription_factor),
+        "ram_reserve_fraction": float(ram_reserve_fraction),
+        "vram_reserve_fraction": float(vram_reserve_fraction),
     }
 
 
@@ -160,6 +371,120 @@ class LiveTelemetrySnapshot:
             "os_headroom": dict(self.os_headroom),
             "snapshot_sha256": self.snapshot_sha256,
         }
+
+
+@dataclass(slots=True)
+class SuperlinearScalingVerdict:
+    passed: bool
+    tier_seat_counts: list[int]
+    monotonic_hit_rate_improved: bool
+    monotonic_cost_reduced: bool
+    latency_or_state_age_reduced: bool
+    hit_rate_gain: float
+    cost_reduction_ratio: float
+    state_age_delta_ms: float
+    peak_seats: int
+    reasons: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "tier_seat_counts": list(self.tier_seat_counts),
+            "monotonic_hit_rate_improved": self.monotonic_hit_rate_improved,
+            "monotonic_cost_reduced": self.monotonic_cost_reduced,
+            "latency_or_state_age_reduced": self.latency_or_state_age_reduced,
+            "hit_rate_gain": self.hit_rate_gain,
+            "cost_reduction_ratio": self.cost_reduction_ratio,
+            "state_age_delta_ms": self.state_age_delta_ms,
+            "peak_seats": self.peak_seats,
+            "reasons": list(self.reasons),
+        }
+
+
+def _tier_field(tier: TierTelemetryMetrics | Mapping[str, Any], field: str) -> Any:
+    if isinstance(tier, Mapping):
+        return tier[field]
+    return getattr(tier, field)
+
+
+def verify_superlinear_compounding(
+    tiers: Sequence[TierTelemetryMetrics | Mapping[str, Any]],
+) -> SuperlinearScalingVerdict:
+    """Verify monotonic superlinear compounding across increasing concurrency tiers."""
+    if len(tiers) < 2:
+        seats = [int(_tier_field(t, "active_seats")) for t in tiers]
+        return SuperlinearScalingVerdict(
+            passed=False,
+            tier_seat_counts=seats,
+            monotonic_hit_rate_improved=False,
+            monotonic_cost_reduced=False,
+            latency_or_state_age_reduced=False,
+            hit_rate_gain=0.0,
+            cost_reduction_ratio=0.0,
+            state_age_delta_ms=0.0,
+            peak_seats=max(seats) if seats else 0,
+            reasons=["at least 2 tiers are required to verify superlinear compounding"],
+        )
+
+    seats = [int(_tier_field(t, "active_seats")) for t in tiers]
+    hit_rates = [float(_tier_field(t, "zero_dollar_hit_rate")) for t in tiers]
+    costs = [float(_tier_field(t, "effective_cost_per_agent_usd")) for t in tiers]
+    ages = [float(_tier_field(t, "median_state_age_ms")) for t in tiers]
+
+    reasons: list[str] = []
+
+    strictly_increasing_seats = all(seats[i + 1] > seats[i] for i in range(len(seats) - 1))
+    if not strictly_increasing_seats:
+        reasons.append(f"active_seats must be strictly increasing, got {seats}")
+
+    monotonic_hit_rate_improved = (
+        all(hit_rates[i + 1] >= hit_rates[i] for i in range(len(hit_rates) - 1))
+        and hit_rates[-1] > hit_rates[0]
+    )
+    if not monotonic_hit_rate_improved:
+        reasons.append(
+            f"zero_dollar_hit_rate did not monotonically improve across tiers: {hit_rates}"
+        )
+
+    monotonic_cost_reduced = (
+        all(costs[i + 1] <= costs[i] for i in range(len(costs) - 1))
+        and costs[-1] < costs[0]
+    )
+    if not monotonic_cost_reduced:
+        reasons.append(
+            f"effective_cost_per_agent_usd did not monotonically decrease across tiers: {costs}"
+        )
+
+    latency_or_state_age_reduced = ages[-1] <= ages[0]
+    if not latency_or_state_age_reduced:
+        reasons.append(
+            f"median_state_age_ms degraded from {ages[0]} ms to {ages[-1]} ms"
+        )
+
+    hit_rate_gain = round(hit_rates[-1] - hit_rates[0], 6)
+    cost_reduction_ratio = (
+        round((costs[0] - costs[-1]) / costs[0], 6) if costs[0] > 0.0 else 0.0
+    )
+    state_age_delta_ms = round(ages[-1] - ages[0], 3)
+    passed = bool(
+        strictly_increasing_seats
+        and monotonic_hit_rate_improved
+        and monotonic_cost_reduced
+        and latency_or_state_age_reduced
+    )
+
+    return SuperlinearScalingVerdict(
+        passed=passed,
+        tier_seat_counts=seats,
+        monotonic_hit_rate_improved=monotonic_hit_rate_improved,
+        monotonic_cost_reduced=monotonic_cost_reduced,
+        latency_or_state_age_reduced=latency_or_state_age_reduced,
+        hit_rate_gain=hit_rate_gain,
+        cost_reduction_ratio=cost_reduction_ratio,
+        state_age_delta_ms=state_age_delta_ms,
+        peak_seats=max(seats),
+        reasons=reasons,
+    )
 
 
 def _verify_superlinear_network_effect(tiers: Sequence[TierTelemetryMetrics]) -> bool:
@@ -577,3 +902,87 @@ def run_live_telemetry_session(
         )
 
     return snapshot_dict
+
+
+def run_superlinear_scaling_harness(
+    tiers: Sequence[int] = (1, 10, 50, 200),
+    *,
+    ops_per_seat: int = 24,
+    output_path: str | Path | None = None,
+    prefer_native: bool = False,
+    live_os_probe: bool = True,
+    headroom_override: Mapping[str, Any] | None = None,
+    ram_per_agent_mb: float = 16.0,
+    vram_per_agent_mb: float = 0.0,
+) -> dict[str, Any]:
+    """Run multi-tier superlinear scaling verification governed by real OS headroom."""
+    tier_list = [int(t) for t in tiers]
+    if not tier_list:
+        raise ValueError("tiers must be non-empty")
+
+    if headroom_override is not None:
+        headroom = dict(headroom_override)
+    elif live_os_probe:
+        headroom = measure_os_headroom()
+    else:
+        headroom = {
+            "concurrency_policy": "os_headroom_unbounded",
+            "os": platform.system(),
+            "os_release": platform.release(),
+            "machine": platform.machine(),
+            "python_version": platform.python_version(),
+            "cpu_count": os.cpu_count() or 1,
+            "ram_total_mb": None,
+            "ram_available_mb": None,
+            "ram_used_percent": None,
+            "vram_total_mb": None,
+            "vram_available_mb": None,
+            "gpu_detected": False,
+            "headroom_source": "probe_disabled",
+            "measured_utc": _now_utc_iso(),
+        }
+
+    tier_metrics = [
+        _run_telemetry_tier(seat_count, ops_per_seat, prefer_native=prefer_native)
+        for seat_count in tier_list
+    ]
+    verdict = verify_superlinear_compounding(tier_metrics)
+    headroom_curve = compute_headroom_concurrency_curve(
+        headroom,
+        ram_per_agent_mb=ram_per_agent_mb,
+        vram_per_agent_mb=vram_per_agent_mb,
+    )
+
+    verification_tier = (
+        "live_verified"
+        if (
+            live_os_probe
+            and headroom_override is None
+            and headroom.get("ram_available_mb") is not None
+        )
+        else "unit_verified"
+    )
+
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": _now_utc_iso(),
+        "verification_tier": verification_tier,
+        "vision_model_slug": MODEL_SLUG_JEV_1_16_0,
+        "hosted_jev_endpoint": HOSTED_JEV_ENDPOINT,
+        "os_headroom": headroom,
+        "headroom_curve": headroom_curve,
+        "tiers": [t.to_dict() for t in tier_metrics],
+        "verdict": verdict.to_dict(),
+        "superlinear_network_effect_verified": verdict.passed,
+    }
+    payload["snapshot_sha256"] = compute_snapshot_sha256(payload)
+
+    if output_path is not None:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    return payload

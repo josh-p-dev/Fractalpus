@@ -25,9 +25,9 @@ from fractalpus.smartscripts.s2_providers.base import (
     MultimodalS2Response,
     S2ProviderError,
     enforce_pre_dispatch_guards,
+    isolated_subprocess_popen_kwargs,
     kill_process_tree,
     redact_egress_text,
-    windows_silent_subprocess_kwargs,
 )
 
 _SAFE_ENV_KEYS: tuple[str, ...] = (
@@ -227,7 +227,7 @@ class CustomCliS2Provider(MultimodalS2Provider):
                     shell=False,
                     env=env,
                     cwd=str(cwd) if cwd is not None else None,
-                    **windows_silent_subprocess_kwargs(),
+                    **isolated_subprocess_popen_kwargs(),
                 )
                 stdout, stderr = proc.communicate(timeout=timeout_s)
             except subprocess.TimeoutExpired as exc:

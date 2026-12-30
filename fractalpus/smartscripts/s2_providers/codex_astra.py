@@ -22,9 +22,9 @@ from fractalpus.smartscripts.s2_providers.base import (
     S2ProviderError,
     S2ProviderUnavailableError,
     enforce_pre_dispatch_guards,
+    isolated_subprocess_popen_kwargs,
     kill_process_tree,
     redact_egress_text,
-    windows_silent_subprocess_kwargs,
 )
 from fractalpus.smartscripts.s2_providers.registry import register_s2_provider
 
@@ -198,7 +198,7 @@ class CodexAstraProvider(MultimodalS2Provider):
                         stderr=subprocess.PIPE,
                         text=True,
                         shell=False,
-                        **windows_silent_subprocess_kwargs(),
+                        **isolated_subprocess_popen_kwargs(),
                     )
                     stdout, stderr = proc.communicate(
                         timeout=float(request.timeout_s)

@@ -26,6 +26,8 @@ from fractalpus.smartscripts.s2_providers.base import (
     S2ProviderError,
     enforce_pre_dispatch_guards,
     is_model_banned_safe,
+    isolated_subprocess_popen_kwargs,
+    kill_process_tree,
     redact_egress_text,
     windows_silent_subprocess_kwargs,
 )
@@ -403,6 +405,62 @@ def test_windows_silent_subprocess_kwargs_behavior() -> None:
         assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     else:
         assert kwargs == {}
+
+
+def test_isolated_subprocess_popen_kwargs_windows_and_posix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "name", "posix")
+    assert isolated_subprocess_popen_kwargs() == {"start_new_session": True}
+
+    monkeypatch.setattr(os, "name", "nt")
+    nt_kwargs = isolated_subprocess_popen_kwargs()
+    assert nt_kwargs == {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
+def test_kill_process_tree_guards_own_process_group_on_posix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "getpgrp", lambda: 4242, raising=False)
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 4242, raising=False)
+
+    killpg_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        os,
+        "killpg",
+        lambda pgid, sig: killpg_calls.append((pgid, sig)),
+        raising=False,
+    )
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.killed = False
+            self.waited_timeout: float | None = None
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waited_timeout = timeout
+            return 0
+
+    same_pg_proc = _FakeProc(pid=12345)
+    kill_process_tree(same_pg_proc)  # type: ignore[arg-type]
+    assert killpg_calls == []
+    assert same_pg_proc.killed is True
+    assert same_pg_proc.waited_timeout == 2.0
+
+    # Distinct session/process group SHOULD be terminated via os.killpg.
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 9999, raising=False)
+    other_pg_proc = _FakeProc(pid=23456)
+    kill_process_tree(other_pg_proc)  # type: ignore[arg-type]
+    assert killpg_calls == [(9999, getattr(signal, "SIGKILL", 9))]
+    assert other_pg_proc.killed is False
+    assert other_pg_proc.waited_timeout == 2.0
 
 
 def test_custom_cli_real_subprocess_timeout_raises_s2_provider_error(tmp_path: Path) -> None:

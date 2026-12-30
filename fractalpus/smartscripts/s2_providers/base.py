@@ -439,12 +439,20 @@ def windows_silent_subprocess_kwargs() -> dict[str, Any]:
     return {}
 
 
+def isolated_subprocess_popen_kwargs() -> dict[str, Any]:
+    """Return cross-platform Popen kwargs isolating the child process group/window."""
+    if os.name == "nt":
+        return windows_silent_subprocess_kwargs()
+    return {"start_new_session": True}
+
+
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Terminate a subprocess and its descendants cross-platform."""
     pid = getattr(proc, "pid", None)
     if pid is None:
         return
     if os.name == "nt":
+        killed = False
         try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
@@ -454,21 +462,29 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
                 check=False,
                 **windows_silent_subprocess_kwargs(),
             )
-            return
+            killed = True
         except (OSError, subprocess.SubprocessError):
             pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if not killed:
+            try:
+                proc.kill()
+            except OSError:
+                pass
     else:
+        killed_pg = False
         try:
             pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGKILL)
-            return
+            if pgid != os.getpgrp():
+                os.killpg(pgid, getattr(signal, "SIGKILL", 9))
+                killed_pg = True
         except (OSError, ProcessLookupError):
             pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if not killed_pg:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass

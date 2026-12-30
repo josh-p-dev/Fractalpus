@@ -685,7 +685,13 @@ class CrossFamilyParetoArena:
         """Return True if ``candidate_id`` appears as a rejection in ``negative_ledger``."""
         if self.negative_ledger is None:
             return False
-        for entry in self.negative_ledger.load_entries():
+        try:
+            entries = self.negative_ledger.load_entries()
+        except Exception:  # noqa: BLE001
+            return True
+        for entry in entries:
+            if not self.negative_ledger.verify_entry_sha256(entry):
+                return True
             if entry.get("mutant_id") == candidate_id:
                 return True
         return False
@@ -846,6 +852,17 @@ class CrossFamilyParetoArena:
                 violation_type="budget_missing_tasks",
                 reasons=(f"budget_missing_tasks:{','.join(missing_tasks)}",),
                 evidence={"missing_tasks": missing_tasks},
+            )
+        empty_tasks = [
+            tid for tid in self.budget.task_ids if not candidate.per_task_objectives[tid]
+        ]
+        if empty_tasks:
+            return self._make_rejection_receipt(
+                candidate,
+                decision="REJECTED",
+                violation_type="budget_missing_objectives",
+                reasons=(f"budget_missing_objectives:{','.join(empty_tasks)}",),
+                evidence={"empty_objective_tasks": empty_tasks},
             )
 
         # 4. Immutable rails check.

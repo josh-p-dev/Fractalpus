@@ -964,9 +964,15 @@ class EValueBAIRouter:
             "min_init_pulls", min_init_pulls
         )
         self.ph_slack = _validate_finite_float("ph_slack", ph_slack)
+        if self.ph_slack < 0.0:
+            raise ValueError(f"ph_slack must be >= 0, got {ph_slack!r}")
         self.ph_threshold = _validate_finite_float("ph_threshold", ph_threshold)
+        if self.ph_threshold <= 0.0:
+            raise ValueError(f"ph_threshold must be > 0, got {ph_threshold!r}")
         self.ph_min_samples = _validate_positive_int("ph_min_samples", ph_min_samples)
         self.ph_ewma_alpha = _validate_finite_float("ph_ewma_alpha", ph_ewma_alpha)
+        if not (0.0 < self.ph_ewma_alpha < 1.0):
+            raise ValueError(f"ph_ewma_alpha must be in (0, 1), got {ph_ewma_alpha!r}")
         self.enable_shift_monitor = bool(enable_shift_monitor)
         self.ops_dir: str | None = str(ops_dir) if ops_dir is not None else None
 
@@ -1272,11 +1278,15 @@ class EValueBAIRouter:
             if cost is None
             else _validate_finite_float("cost", cost)
         )
+        if eff_cost < 0.0:
+            raise ValueError(f"cost must be >= 0, got {cost!r}")
         eff_lat = (
             spec.expected_latency_ms
             if latency_ms is None
             else _validate_finite_float("latency_ms", latency_ms)
         )
+        if eff_lat < 0.0:
+            raise ValueError(f"latency_ms must be >= 0, got {latency_ms!r}")
 
         # Record strictly F_{t-1}-predictable bets BEFORE mutating any state.
         bets_used = self.predict_bets_for_arm(arm_id)

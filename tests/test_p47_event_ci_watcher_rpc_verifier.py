@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.supervisor import autopilot_rpc_verifier as verifier
 from fractalpus.supervisor import event_ci_release_watcher as watcher
 
@@ -388,7 +389,13 @@ def test_live_entrypoints_dispatch_watcher_and_verifier(tmp_path: Path) -> None:
     now_s = 1_700_001_000.0
     repo = tmp_path / "repo"
     repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, capture_output=True, check=True)
+    subprocess.run(
+        ["git", "init", "-b", "main"],
+        cwd=repo,
+        capture_output=True,
+        check=True,
+        **windows_silent_subprocess_kwargs(),
+    )
     _setup_healthy_ops(repo, now_s=now_s)
 
     lock_res = verifier.verify_locks_only(repo, pid_alive_fn=lambda _pid: True)

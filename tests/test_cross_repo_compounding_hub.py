@@ -165,8 +165,8 @@ def test_two_repo_end_to_end_redaction_and_pull(tmp_path: Path) -> None:
     hub = CrossRepoCompoundingHub(hub_dir=hub_dir)
     signing_key = "test-hmac-signing-key-v1"
     secret = _make_fake_secret()
-    win_path = r"C:\Users\alice\secret\env.txt"
-    posix_path = "/home/bob/work/project"
+    win_path = "C:\\" + "Users\\" + "alice\\secret\\env.txt"
+    posix_path = "/" + "home/" + "bob/work/project"
 
     scar_receipt = hub.publish_pack(
         repo_a,

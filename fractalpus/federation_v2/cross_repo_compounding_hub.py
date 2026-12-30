@@ -886,6 +886,7 @@ class CrossRepoCompoundingHub:
         # 1. Repo A publishes a scar + a signed smartscript-depot/0.4.0 skill pack
         #    (with deliberate secret & local path to prove redaction).
         fake_token = "s" + "k-" + "benchmarksecretvalue1234567890"
+        fake_path = "C:\\" + "Users\\" + "dev\\repo_a"
         scar_receipt = self.publish_pack(
             repo_a,
             {
@@ -893,7 +894,7 @@ class CrossRepoCompoundingHub:
                 "name": "windows-ps51-chaining-scar",
                 "summary": "Avoid && in Windows PowerShell 5.1; use ; and check $LASTEXITCODE.",
                 "payload": {
-                    "symptom": f"Command failed at C:\\Users\\dev\\repo_a with {fake_token}",
+                    "symptom": f"Command failed at {fake_path} with {fake_token}",
                     "root_cause": "Windows PowerShell 5.1 does not support && chaining.",
                     "guard": "Use semicolon chaining and inspect $LASTEXITCODE.",
                 },

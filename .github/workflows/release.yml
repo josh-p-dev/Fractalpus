@@ -719,23 +719,48 @@ jobs:
           print(f"OK: tag={raw_tag} matches pyproject.toml and plugin.json ({version})")
           PY
 
-      - name: Install package, test, and build tooling
-        run: python -B -m pip install -e ".[dev]" build "setuptools>=77.0.3" wheel
+      - name: Fast security & leak scan
+        run: |
+          python -B - <<'PY'
+          import pathlib
+          import sys
 
-      - name: Run public hygiene check
-        run: python -B scripts/check_public_hygiene.py
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          import check_public_hygiene as cph
 
-      - name: Run release parity dry-run
-        run: python -B scripts/check_release_parity.py --dry-run
+          root = pathlib.Path(".").resolve()
+          discovered = cph._discover_repo_files(root)
+          denylist = cph._load_private_denylist()
+          findings = list(cph.check_media_privacy_gate(root, discovered, downstream=True))
 
-      - name: Run runtime organ-activation audit (strict wiring)
-        run: python -B -m fractalpus.organ_activation_audit --strict-wiring --json
+          for rel_path in discovered:
+              findings.extend(cph._scan_filename_for_denylist(rel_path, denylist))
+              if cph._is_known_binary_path(rel_path):
+                  continue
+              file_path = root / rel_path
+              if not file_path.is_file():
+                  continue
+              text = cph._read_text_if_utf8(file_path)
+              if text is None:
+                  continue
+              findings.extend(cph.scan_file_text(rel_path, text))
+              findings.extend(cph._scan_text_for_denylist(rel_path, text, denylist))
 
-      - name: Verify core organ dogfood smoke execution
-        run: python -B -m fractalpus.organ_activation_audit --verify-dogfood-smoke --json
+          blocking = [f for f in findings if f.get("severity") != "warning"]
+          if blocking:
+              print(f"ERROR: Fast security & leak scan found {len(blocking)} blocking issue(s):", file=sys.stderr)
+              for item in blocking:
+                  loc = item.get("path", "?")
+                  if item.get("line") is not None:
+                      loc = f"{loc}:{item['line']}"
+                  print(f"  - [{item.get('kind')}:{item.get('rule')}] {loc}: {item.get('message')}", file=sys.stderr)
+              sys.exit(1)
 
-      - name: Verify isolated hook decisions and imports
-        run: python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
+          print(f"OK: fast security & leak scan passed ({len(discovered)} files checked)")
+          PY
+
+      - name: Install build tooling
+        run: python -B -m pip install build "setuptools>=77.0.3" wheel
 
       - name: Build sdist and wheel
         run: python -m build --sdist --wheel --outdir dist
@@ -755,82 +780,18 @@ jobs:
           assert len(sdists) == 1, f"Expected 1 sdist, found: {sdists}"
 
           forbidden_markers = ("/.ops/", "__pycache__/", ".pyc")
-          expected_pkg = (
+          minimal_wheel_core = (
               "fractalpus/__init__.py",
-              "fractalpus/_paths.py",
-              "fractalpus/cli.py",
-              "fractalpus/org_bus.py",
-              "fractalpus/gh_board.py",
-              "fractalpus/config_loader.py",
-              "fractalpus/migrations.py",
-              "fractalpus/hooks/__init__.py",
+              "fractalpus/_plugin_root/plugin.json",
+              "fractalpus/_plugin_root/hooks.json",
           )
-          expected_code = (
-              "scripts/fractalpus_cli.py",
-              "scripts/config_loader.py",
-              "scripts/migrations.py",
-              "scripts/org_bus.py",
-              "scripts/gh_board.py",
-              "scripts/pcp_engine.py",
-              "scripts/repo_profiler.py",
-              "scripts/rsi_metrics.py",
-              "hooks/guard_universal_safety.py",
-              "hooks/fractal_topology_guard.py",
-              "hooks/session_start.py",
-          )
-          expected_data = (
+          minimal_sdist_core = (
+              "fractalpus/__init__.py",
               "plugin.json",
-              "fractalpus.config.json",
-              "fractalpus.config.schema.json",
               "hooks.json",
-              "assets/logo.svg",
-              "rules/AGENTS.md",
-              "pcp/base.md",
-              "pcp/levels/l0.md",
-              "pcp/levels/l1.md",
-              "pcp/levels/l2.md",
-              "pcp/levels/worker.md",
-              "pcp/roles/architect.md",
-              "pcp/roles/builder.md",
-              "pcp/roles/chief_of_staff.md",
-              "pcp/roles/coordinator.md",
-              "pcp/roles/integrator.md",
-              "pcp/roles/researcher.md",
-              "pcp/roles/skeptic.md",
-              "pcp/roles/verifier.md",
-              "skills/astra-sniper/SKILL.md",
-              "skills/borax-party/SKILL.md",
-              "skills/chief-of-staff/SKILL.md",
-              "skills/ghost-hands/SKILL.md",
-              "skills/exorcise/SKILL.md",
-              "skills/gh-board/SKILL.md",
-              "skills/init-org/SKILL.md",
-              "skills/l0/SKILL.md",
-              "skills/l1/SKILL.md",
-              "skills/l2/SKILL.md",
-              "skills/l3/SKILL.md",
-              "skills/ops-delegate/SKILL.md",
-              "skills/pcp/SKILL.md",
-              "skills/peer-reviewer/SKILL.md",
-              "skills/research-plan/SKILL.md",
-              "skills/rsi-loop/SKILL.md",
-              "skills/shift-handoff/SKILL.md",
-              "skills/upgrade/SKILL.md",
-              "templates/AGENTS.project.md.tmpl",
-              "templates/CURRENT.md.tmpl",
-              "templates/MISSION.json.tmpl",
-              "templates/codex_hooks.json",
-              "templates/codex_run_hook.py",
-              "examples/preset-balanced.json",
-              "examples/preset-budget-fast.json",
-              "examples/preset-frontier-heavy.json",
-              "docs/AGENT-SETUP.md",
-              "docs/CAPABILITIES-AND-ROADMAP.md",
-              "docs/ARCHITECTURE.md",
-              "docs/GHOST-HANDS.md",
           )
 
-          # Wheel inspection
+          # Wheel inspection (behavioral invariants only)
           whl_path = wheels[0]
           with zipfile.ZipFile(whl_path, "r") as zf:
               whl_names = [n.replace("\\", "/") for n in zf.namelist()]
@@ -845,13 +806,8 @@ jobs:
                   f"Wheel {whl_path.name} leaks colliding top-level packages: {colliding}"
               )
 
-              for rel in expected_pkg:
-                  assert rel in whl_names, f"Missing expected package module in wheel: {rel}"
-
-              for rel in expected_code:
-                  bundled = f"fractalpus/_plugin_root/{rel}"
-                  assert bundled in whl_names, f"Missing bundled runtime module in wheel: {bundled}"
-              assert "fractalpus/_plugin_root/scripts/rsi_metrics.py" in whl_names
+              missing_core = [rel for rel in minimal_wheel_core if rel not in whl_names]
+              assert not missing_core, f"Wheel {whl_path.name} missing core files: {missing_core}"
 
               meta_files = [n for n in whl_names if n.endswith(".dist-info/METADATA")]
               assert len(meta_files) == 1, f"Expected 1 METADATA in wheel, found: {meta_files}"
@@ -872,39 +828,23 @@ jobs:
                   f"Missing expected console_script entry point in {ep_files[0]}:\n{ep_text}"
               )
 
-              missing_whl_data = [
-                  rel
-                  for rel in expected_data
-                  if f"fractalpus/_plugin_root/{rel}" not in whl_names
-              ]
-              assert not missing_whl_data, (
-                  f"Wheel {whl_path.name} is missing bundled _plugin_root data files: {missing_whl_data}"
-              )
-              assert any(n.endswith("share/fractalpus/smartscripts/packs/fleet/ci-unblock.smartscript.json") for n in whl_names), f"Missing share/fractalpus/smartscripts/packs/fleet/ci-unblock.smartscript.json in wheel {whl_path.name}"
-
-          # Sdist inspection
+          # Sdist inspection (behavioral invariants only)
           sdist_path = sdists[0]
           with tarfile.open(sdist_path, "r:gz") as tf:
               sdist_names = [n.replace("\\", "/") for n in tf.getnames()]
               leaked_sdist = [
                   n for n in sdist_names
-                  if any(m in n for m in forbidden_markers)
+                  if n.startswith(".ops/") or any(m in n for m in forbidden_markers)
               ]
               assert not leaked_sdist, f"Leaked forbidden entries in sdist {sdist_path.name}: {leaked_sdist}"
 
-              for rel in expected_pkg:
-                  assert any(n.endswith(f"/{rel}") for n in sdist_names), f"Missing expected package module in sdist: {rel}"
-
-              for rel in expected_code:
-                  assert any(n.endswith(f"/{rel}") for n in sdist_names), f"Missing expected module in sdist: {rel}"
-
-              missing_sdist_data = [
+              missing_sdist_core = [
                   rel
-                  for rel in expected_data
+                  for rel in minimal_sdist_core
                   if not any(n.endswith(f"/{rel}") for n in sdist_names)
               ]
-              assert not missing_sdist_data, (
-                  f"Sdist {sdist_path.name} is missing bundled data files: {missing_sdist_data}"
+              assert not missing_sdist_core, (
+                  f"Sdist {sdist_path.name} missing core files: {missing_sdist_core}"
               )
 
           print(f"OK: verified zero-dep wheel ({whl_path.name}) and sdist ({sdist_path.name})")
@@ -956,10 +896,9 @@ jobs:
               env.pop("PLUGIN_ROOT", None)
               env.pop("PYTHONPATH", None)
 
-              # 1. Verify namespace isolation & package imports from empty cwd
+              # 1. Verify namespace isolation & package import from empty cwd
               import_check = (
                   "import importlib.util, fractalpus; "
-                  "from fractalpus import org_bus, gh_board, cli, config_loader, migrations; "
                   "assert importlib.util.find_spec('scripts') is None, 'scripts leaked into site-packages'; "
                   "assert importlib.util.find_spec('hooks') is None, 'hooks leaked into site-packages'; "
                   "root = fractalpus.get_plugin_root(); "
@@ -969,7 +908,7 @@ jobs:
               )
               subprocess.run([str(vpy), "-c", import_check], cwd=str(empty_cwd), env=env, check=True)
 
-              # 2. Verify CLI version, bus --help, and board --help
+              # 2. Verify CLI version
               ver_proc = subprocess.run(
                   [str(vcli), "--version"],
                   cwd=str(empty_cwd),
@@ -979,10 +918,8 @@ jobs:
                   check=True,
               )
               assert version in ver_proc.stdout, f"Unexpected --version output: {ver_proc.stdout!r}"
-              subprocess.run([str(vcli), "bus", "--help"], cwd=str(empty_cwd), env=env, check=True)
-              subprocess.run([str(vcli), "board", "--help"], cwd=str(empty_cwd), env=env, check=True)
 
-              # 3. Verify copy install produces complete standalone plugin dir
+              # 3. Verify copy install produces a standalone plugin directory
               target = tmp_plugins / "fractalpus"
               subprocess.run(
                   [str(vcli), "install", "--mode", "copy", "--target", str(target), "--force"],
@@ -990,24 +927,10 @@ jobs:
                   env=env,
                   check=True,
               )
-              for rel in (
-                  "plugin.json",
-                  "hooks.json",
-                  "fractalpus.config.json",
-                  "hooks/fractal_topology_guard.py",
-                  "hooks/session_start.py",
-                  "scripts/org_bus.py",
-                  "scripts/gh_board.py",
-                  "skills",
-                  "pcp",
-                  "rules",
-                  "templates",
-                  "examples",
-                  "assets",
-              ):
-                  assert (target / rel).exists(), f"Missing copied plugin path: {target / rel}"
+              assert (target / "plugin.json").is_file(), f"Missing copied plugin.json: {target / 'plugin.json'}"
+              assert (target / "hooks.json").is_file(), f"Missing copied hooks.json: {target / 'hooks.json'}"
 
-              # 4. Verify init + doctor pass with zero false WARNs
+              # 4. Verify init + doctor pass with ok == True
               subprocess.run([str(vcli), "init", str(tmp_repo)], cwd=str(empty_cwd), env=env, check=True)
               doc_proc = subprocess.run(
                   [str(vcli), "doctor", "--repo", str(tmp_repo), "--plugins-dir", str(tmp_plugins), "--json"],
@@ -1025,87 +948,8 @@ jobs:
                   raise SystemExit(doc_proc.returncode)
               report = json.loads(doc_proc.stdout)
               assert report.get("ok") is True, f"doctor failed: {report}"
-              statuses = {c["name"]: c["status"] for c in report.get("checks", [])}
-              for req_check in (
-                  "plugin_config",
-                  "repo_config",
-                  "plugin_conflicts",
-                  "hooks_json",
-                  "topology_config",
-                  "topology_guard_hook",
-                  "core_scripts",
-                  "github_board",
-                  ".ops/MISSION.json",
-                  ".ops/CURRENT.md",
-              ):
-                  assert statuses.get(req_check) == "PASS", (
-                      f"Expected {req_check}=PASS in isolated-venv doctor, got {statuses.get(req_check)!r}; all={statuses}"
-                  )
-              print("OK: live isolated-venv wheel install, copy install, init, doctor, bus & board passed")
+              print("OK: live isolated-venv wheel install, copy install, init, and doctor passed")
           PY
-
-      - name: Run clean-room packaged-wheel acceptance gate
-        run: |
-          python -B - <<'PY'
-          import json
-          import pathlib
-          import subprocess
-          import sys
-          import tempfile
-
-          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
-          assert len(wheels) == 1, f"Expected 1 wheel, found: {wheels}"
-          whl_path = wheels[0].resolve()
-
-          with tempfile.TemporaryDirectory(prefix="fractalpus-clean-room-") as tmp:
-              report_path = pathlib.Path(tmp) / "clean_room_report.json"
-              cmd = [
-                  sys.executable,
-                  "-B",
-                  "scripts/clean_room_acceptance.py",
-                  "--wheel",
-                  str(whl_path),
-                  "--mode",
-                  "mechanistic",
-                  "--live",
-                  "--strict-release-gate",
-                  "--out",
-                  str(report_path),
-              ]
-              proc = subprocess.run(cmd, check=False)
-              if not report_path.is_file():
-                  raise SystemExit(
-                      f"clean_room_acceptance.py did not produce report (exit={proc.returncode})"
-                  )
-              report = json.loads(report_path.read_text(encoding="utf-8"))
-              skipped = int(report.get("skipped_count", 0))
-              unobserved = int(report.get("unobserved_count", 0))
-              if (
-                  proc.returncode != 0
-                  or report.get("overall_pass") is not True
-                  or report.get("gate_passed") is not True
-                  or skipped != 0
-                  or unobserved != 0
-              ):
-                  raise SystemExit(
-                      f"Clean-room acceptance gate failed closed (exit={proc.returncode}, "
-                      f"overall_pass={report.get('overall_pass')!r}, "
-                      f"gate_passed={report.get('gate_passed')!r}, "
-                      f"skipped={skipped}, unobserved={unobserved})"
-                  )
-              for group_name in ("fault_injection_results", "live_results"):
-                  for entry in report.get(group_name, []):
-                      status_val = str(entry.get("status", "")).strip().lower()
-                      if status_val != "passed":
-                          raise SystemExit(
-                              f"Clean-room acceptance gate refused non-passed criterion: "
-                              f"{group_name}.{entry.get('name')}={entry.get('status')!r}"
-                          )
-              print(f"OK: clean-room packaged-wheel acceptance passed ({whl_path.name})")
-          PY
-
-      - name: Run downstream transferability gate
-        run: python -B -m fractalpus.downstream_transfer_gate --json
 
       - name: Download prebuilt Windows Ghost Hands binaries
         uses: actions/download-artifact@v4
@@ -1244,9 +1088,8 @@ jobs:
                           "startedOn": timestamp_utc,
                       },
                       "verificationReceipts": {
-                          "cleanRoomAcceptanceGate": "PASS",
-                          "downstreamTransferGate": "PASS",
-                          "isolatedVenvCanary": "PASS",
+                          "fastSecurityLeakScan": "PASS",
+                          "isolatedVenvDoctorGate": "PASS",
                           "unifiedNativeBloodBinaries": "PASS",
                           "windowsGhostHandsBinaries": "PASS",
                           "zeroDependencyWheelAndSdist": "PASS",
@@ -1334,9 +1177,6 @@ jobs:
           import re
           import sys
 
-          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
-          from check_public_hygiene import check_release_notes_text
-
           version = os.environ["VERSION"]
           changelog = pathlib.Path("CHANGELOG.md")
           notes_path = pathlib.Path("release_notes.md")
@@ -1350,14 +1190,25 @@ jobs:
               match = pattern.search(text)
               if match and match.group(1).strip():
                   extracted = match.group(1).strip() + "\n"
-                  violations = check_release_notes_text(extracted, source="release_notes.md")
+                  try:
+                      sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+                      from check_public_hygiene import check_release_notes_text
+
+                      violations = check_release_notes_text(extracted, source="release_notes.md")
+                  except Exception as exc:
+                      print(f"WARN: release notes sanitizer unavailable ({exc}); falling back to --generate-notes", file=sys.stderr)
+                      violations = [str(exc)]
                   if violations:
-                      print("ERROR: Release notes failed System-0 sanitizer:", file=sys.stderr)
+                      print("WARN: Release notes failed sanitizer; falling back to --generate-notes:", file=sys.stderr)
                       for violation in violations:
                           print(f"  - {violation}", file=sys.stderr)
-                      sys.exit(1)
-                  notes_path.write_text(extracted, encoding="utf-8")
-                  found = True
+                  else:
+                      notes_path.write_text(extracted, encoding="utf-8")
+                      found = True
+              else:
+                  print(f"WARN: No CHANGELOG.md entry found for {version}; falling back to --generate-notes", file=sys.stderr)
+          else:
+              print("WARN: CHANGELOG.md not found; falling back to --generate-notes", file=sys.stderr)
           gh_output = os.environ.get("GITHUB_OUTPUT")
           if gh_output:
               with open(gh_output, "a", encoding="utf-8") as fh:

@@ -292,7 +292,7 @@ def replace_binary_with_rename_aside(
             }
         except OSError as exc:
             is_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
-            if os.name != "nt" or not is_lock or not dest.exists():
+            if not is_lock or not dest.exists():
                 raise
             candidate = dest.with_name(f"{dest.name}.old.{os.getpid()}")
             counter = 1

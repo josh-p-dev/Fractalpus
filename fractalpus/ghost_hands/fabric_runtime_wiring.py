@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Multi-seat Ghost Hands fabric runtime entrypoint invoked by fleet launcher and CLI facade expiry=2027-06-30
 """Ghost Hands Multi-Seat Perception Fabric Runtime Wiring.
 
 Composes the three core Ghost Hands perception & leasing primitives into a

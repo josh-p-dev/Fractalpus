@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Multi-seat Ghost Hands fabric runtime entrypoint invoked by fleet launcher and CLI facade expiry=2027-06-30
 """Multi-Seat Workflow DAG Orchestrator for Ghost Hands (P12-1 / Issue #4945).
 
 Coordinates parallel isolated Docker XTest/uinput seats across heterogeneous roles

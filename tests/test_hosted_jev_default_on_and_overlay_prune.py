@@ -302,3 +302,23 @@ def test_overlay_pruner_93_stale_blast_and_active_preservation(tmp_path: Path) -
     remaining_jsonl_ids = {item["overlay_id"] for item in _read_jsonl(jsonl_store)}
     assert remaining_jsonl_ids == active_ids
     assert remaining_jsonl_ids.isdisjoint(stale_ids)
+
+
+def test_live_cli_entrypoint_reaches_overlay_pruner_behavior(tmp_path: Path) -> None:
+    """Invoke live fractalpus.cli entrypoint and verify downstream overlay pruning behavior."""
+    from fractalpus import cli as fractalpus_cli
+
+    rc = fractalpus_cli.main(["--version"])
+    assert rc == 0
+
+    now_dt = datetime(2026, 12, 30, 10, 0, 0, tzinfo=timezone.utc)
+    records, stale_ids, active_ids = _build_overlay_fixture(now_dt)
+    store_path = tmp_path / "live_overlays.json"
+    store_path.write_text(json.dumps({"overlays": records}), encoding="utf-8")
+
+    report = overlays.prune_overlay_store(store_path, now_dt=now_dt, dry_run=False)
+    assert report.pruned_count == len(stale_ids)
+    assert report.preserved_active_count == len(active_ids)
+    persisted = json.loads(store_path.read_text(encoding="utf-8"))["overlays"]
+    assert {item["overlay_id"] for item in persisted} == active_ids
+

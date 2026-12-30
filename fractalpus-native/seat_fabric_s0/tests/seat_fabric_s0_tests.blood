@@ -127,7 +127,7 @@ test "order_events deterministic sort and cutoff pruning" {
     assert(resp.ordered_events[2u64].event_id == "e3")
 }
 
-priv fn test_run_cli_args_version() needs { std.sys.Fs, std.sys.Random } {
+priv fn test_run_cli_args_version() needs { std.sys.Fs } {
     provide { std.sys.Stdio.Capture } {
         let code = run_cli_args(["--version"])
         assert(code == 0u8)

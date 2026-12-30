@@ -388,12 +388,12 @@ pub fn handle_acquire_lease_json(mut arb: SeatArbiter, req: AcquireLeaseRequest)
     let _ = purge_expired(mut arb, req.now_ms)
     let c = find_conflict_in(
         arb.leases.view_of(),
-        seat_id.clone(),
-        hwnd.clone(),
-        profile_dir.clone(),
-        desktop_id.clone(),
-        input_channel.clone(),
-        clipboard_slot.clone(),
+        seat_id,
+        hwnd,
+        profile_dir,
+        desktop_id,
+        input_channel,
+        clipboard_slot,
     )
     if (c.found) {
         arb.total_conflicts += 1i64

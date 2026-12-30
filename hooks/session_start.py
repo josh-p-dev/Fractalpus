@@ -193,9 +193,21 @@ def _read_pending_consent_onboarding_notice(ws_root: Path, ops_dir: Path) -> str
 
     if not unasked_lines:
         return ""
+    if not au_unasked and not au_enabled:
+        cmd_hint = (
+            "`fractalpus consent-onboarding unlock-all --no-auto-upgrade` on yes "
+            "(preserves prior auto-upgrade denial)"
+        )
+    elif not au_unasked:
+        cmd_hint = (
+            "`fractalpus consent-onboarding unlock-all` on yes "
+            "(preserves decided auto-upgrade settings)"
+        )
+    else:
+        cmd_hint = "`fractalpus consent-onboarding unlock-all` on yes"
     return (
         f"[CONSENT_ONBOARDING_DUE] {len(unasked_lines)} unasked Fractalpus capability(ies) ready — "
-        "offer a 1-reply 'unlock all' switchboard (run `fractalpus consent-onboarding unlock-all` on yes, "
+        f"offer a 1-reply 'unlock all' switchboard (run {cmd_hint}, "
         "or `record --organ <id> --state declined|deferred` to stop asking forever):\n"
         + "\n".join(unasked_lines)
     )

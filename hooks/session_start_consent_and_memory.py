@@ -446,6 +446,7 @@ def _read_pending_consent_onboarding_notice(repo_root: str | Path) -> str:
         if not isinstance(unasked, list):
             unasked = []
         au_unasked = bool(marker.get("auto_upgrade_unasked") is True)
+        au_enabled = False
         if not unasked and not au_unasked:
             return ""
         import os
@@ -466,18 +467,26 @@ def _read_pending_consent_onboarding_notice(repo_root: str | Path) -> str:
                     if isinstance(sec, dict) and sec.get("auto_upgrade_decided") is True:
                         au_unasked = False
                     u_au = user_cfg.get("auto_upgrade")
-                    if isinstance(u_au, dict) and (u_au.get("enabled") is True or u_au.get("decided") is True):
-                        au_unasked = False
+                    if isinstance(u_au, dict):
+                        if u_au.get("enabled") is True:
+                            au_enabled = True
+                            au_unasked = False
+                        elif u_au.get("decided") is True:
+                            au_unasked = False
             except (OSError, ValueError, TypeError):
                 pass
         repo_cfg_path = root / ".ops" / "fractalpus.json"
-        if au_unasked and repo_cfg_path.is_file():
+        if (au_unasked or not au_enabled) and repo_cfg_path.is_file():
             try:
                 repo_cfg = json.loads(repo_cfg_path.read_text(encoding="utf-8-sig"))
                 if isinstance(repo_cfg, dict):
                     r_au = repo_cfg.get("auto_upgrade")
-                    if isinstance(r_au, dict) and (r_au.get("enabled") is True or r_au.get("decided") is True):
-                        au_unasked = False
+                    if isinstance(r_au, dict):
+                        if r_au.get("enabled") is True:
+                            au_enabled = True
+                            au_unasked = False
+                        elif r_au.get("decided") is True:
+                            au_unasked = False
             except (OSError, ValueError, TypeError):
                 pass
         lines: list[str] = []
@@ -494,9 +503,21 @@ def _read_pending_consent_onboarding_notice(repo_root: str | Path) -> str:
             lines.append("  - Auto-Upgrade [auto_upgrade]: $0 background check")
         if not lines:
             return ""
+        if not au_unasked and not au_enabled:
+            cmd_hint = (
+                "`fractalpus consent-onboarding unlock-all --no-auto-upgrade` — "
+                "preserves prior auto-upgrade denial"
+            )
+        elif not au_unasked:
+            cmd_hint = (
+                "`fractalpus consent-onboarding unlock-all` — "
+                "preserves decided auto-upgrade settings"
+            )
+        else:
+            cmd_hint = "`fractalpus consent-onboarding unlock-all`"
         return (
             f"[CONSENT_ONBOARDING_DUE] {len(lines)} unasked Fractalpus capability(ies) ready — "
-            "offer a 1-reply 'unlock all' switchboard (`fractalpus consent-onboarding unlock-all`):\n"
+            f"offer a 1-reply 'unlock all' switchboard ({cmd_hint}):\n"
             + "\n".join(lines)
         )
     except Exception:

@@ -29,6 +29,7 @@ from typing import Any
 from fractalpus.onboarding.consent_discovery import (
     ORGAN_IDS,
     OrganDiscoveryStatus,
+    _config_file_lock,
     default_user_config_path,
     discover_organs,
     record_consent_decisions,
@@ -55,6 +56,26 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     except (OSError, ValueError, TypeError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _read_json_dict_strict(path: Path) -> tuple[dict[str, Any], bool]:
+    """Read a JSON object strictly, failing closed on I/O errors or corrupt JSON.
+
+    Returns ``(data, existed)``. A missing file returns ``({}, False)``; all other
+    ``OSError`` / ``PermissionError`` exceptions propagate. Malformed or non-object
+    JSON raises ``ValueError`` so read-modify-write callers never clobber user data.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}, False
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Refusing to overwrite malformed JSON at {path}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Refusing to overwrite non-object JSON at {path}")  # noqa: TRY004
+    return data, True
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -227,21 +248,31 @@ def record_auto_upgrade_decision(
 
     if apply_to_repo:
         repo_cfg_path = root / ".ops" / "fractalpus.json"
-        repo_data = _read_json_dict(repo_cfg_path)
-        r_au = dict(repo_data.get("auto_upgrade")) if isinstance(repo_data.get("auto_upgrade"), dict) else {}
-        r_au["enabled"] = bool(enabled)
-        r_au["decided"] = True
-        r_au["decided_utc"] = now_iso
-        repo_data["auto_upgrade"] = r_au
-        _atomic_write_json(repo_cfg_path, repo_data)
+        with _config_file_lock(repo_cfg_path):
+            repo_data, _ = _read_json_dict_strict(repo_cfg_path)
+            raw_r_au = repo_data.get("auto_upgrade")
+            if "auto_upgrade" in repo_data and not isinstance(raw_r_au, dict):
+                raise ValueError(f"Refusing to overwrite non-object 'auto_upgrade' at {repo_cfg_path}")
+            r_au = dict(raw_r_au) if isinstance(raw_r_au, dict) else {}
+            r_au["enabled"] = bool(enabled)
+            r_au["decided"] = True
+            r_au["decided_utc"] = now_iso
+            repo_data["auto_upgrade"] = r_au
+            _atomic_write_json(repo_cfg_path, repo_data)
 
-    u_data = _read_json_dict(u_path)
-    section = dict(u_data.get(_USER_CONFIG_SECTION)) if isinstance(u_data.get(_USER_CONFIG_SECTION), dict) else {}
-    section["auto_upgrade_decided"] = True
-    section["auto_upgrade_enabled"] = bool(enabled)
-    section["auto_upgrade_decided_utc"] = now_iso
-    u_data[_USER_CONFIG_SECTION] = section
-    _atomic_write_json(u_path, u_data)
+    with _config_file_lock(u_path):
+        u_data, _ = _read_json_dict_strict(u_path)
+        raw_section = u_data.get(_USER_CONFIG_SECTION)
+        if _USER_CONFIG_SECTION in u_data and not isinstance(raw_section, dict):
+            raise ValueError(
+                f"Refusing to overwrite non-object '{_USER_CONFIG_SECTION}' at {u_path}"
+            )
+        section = dict(raw_section) if isinstance(raw_section, dict) else {}
+        section["auto_upgrade_decided"] = True
+        section["auto_upgrade_enabled"] = bool(enabled)
+        section["auto_upgrade_decided_utc"] = now_iso
+        u_data[_USER_CONFIG_SECTION] = section
+        _atomic_write_json(u_path, u_data)
     return {"enabled": bool(enabled), "decided": True, "decided_utc": now_iso}
 
 
@@ -282,22 +313,31 @@ def record_deferred_decisions(
     if not organ_ids:
         return
     cfg_path = _resolve_user_config_path(user_config_path)
-    data = _read_json_dict(cfg_path)
-    section = dict(data.get(_USER_CONFIG_SECTION)) if isinstance(data.get(_USER_CONFIG_SECTION), dict) else {}
-    decisions = dict(section.get("decisions")) if isinstance(section.get("decisions"), dict) else {}
-    now_iso = _utc_now_iso()
-    for oid in organ_ids:
-        if oid in ORGAN_IDS:
-            decisions[oid] = {
-                "state": "deferred",
-                "decided_utc": now_iso,
-                "actor": actor,
-                "harness": harness,
-            }
-    section["schema_version"] = SCHEMA_VERSION
-    section["decisions"] = decisions
-    data[_USER_CONFIG_SECTION] = section
-    _atomic_write_json(cfg_path, data)
+    with _config_file_lock(cfg_path):
+        data, _ = _read_json_dict_strict(cfg_path)
+        raw_section = data.get(_USER_CONFIG_SECTION)
+        if _USER_CONFIG_SECTION in data and not isinstance(raw_section, dict):
+            raise ValueError(
+                f"Refusing to overwrite non-object '{_USER_CONFIG_SECTION}' at {cfg_path}"
+            )
+        section = dict(raw_section) if isinstance(raw_section, dict) else {}
+        raw_decisions = section.get("decisions")
+        if "decisions" in section and not isinstance(raw_decisions, dict):
+            raise ValueError(f"Refusing to overwrite non-object 'decisions' at {cfg_path}")
+        decisions = dict(raw_decisions) if isinstance(raw_decisions, dict) else {}
+        now_iso = _utc_now_iso()
+        for oid in organ_ids:
+            if oid in ORGAN_IDS:
+                decisions[oid] = {
+                    "state": "deferred",
+                    "decided_utc": now_iso,
+                    "actor": actor,
+                    "harness": harness,
+                }
+        section["schema_version"] = SCHEMA_VERSION
+        section["decisions"] = decisions
+        data[_USER_CONFIG_SECTION] = section
+        _atomic_write_json(cfg_path, data)
 
 
 def sync_playbook_safe(
@@ -498,19 +538,17 @@ def run_interactive_consent_switchboard(
     try:
         if unasked:
             choice = (
-                input_fn("Unlock all recommended? [A]ll / [C]ustom / [S]kip for now (default: A): ")
+                input_fn("Unlock all recommended? [A]ll / [C]ustom / [N]o / [S]kip for now (default: S): ")
                 .strip()
                 .lower()
             )
-            if choice in ("", "a", "all", "y", "yes", "unlock", "unlock all"):
+            if choice in ("a", "all", "y", "yes", "unlock", "unlock all"):
                 for organ in unasked:
                     decided[organ.organ_id] = "granted"
-            elif choice in ("s", "skip", "d", "defer", "later"):
-                deferred.extend(organ.organ_id for organ in unasked)
             elif choice in ("n", "no", "decline", "none"):
                 for organ in unasked:
                     decided[organ.organ_id] = "declined"
-            else:
+            elif choice in ("c", "custom"):
                 for organ in unasked:
                     ans = (
                         input_fn(f"  {organ.display_name} ({organ.cost_summary}) [g/n/d]: ")
@@ -523,14 +561,21 @@ def run_interactive_consent_switchboard(
                         decided[organ.organ_id] = "declined"
                     else:
                         deferred.append(organ.organ_id)
+            else:
+                deferred.extend(organ.organ_id for organ in unasked)
 
         if offer_au:
             au_ans = (
-                input_fn("Enable automatic background Fractalpus upgrades? [Y/n]: ")
+                input_fn("Enable automatic background Fractalpus upgrades? [y/N]: ")
                 .strip()
                 .lower()
             )
-            auto_upgrade_choice = au_ans not in ("n", "no", "false", "0")
+            if au_ans in ("y", "yes", "true", "1", "enable", "grant"):
+                auto_upgrade_choice = True
+            elif au_ans in ("n", "no", "false", "0", "decline", "deny", "disable"):
+                auto_upgrade_choice = False
+            else:
+                auto_upgrade_choice = None
     except (EOFError, KeyboardInterrupt):
         marker = write_pending_consent_marker(
             root,
@@ -587,7 +632,7 @@ def run_interactive_consent_switchboard(
 def unlock_all_organs(
     repo_root: str | Path,
     *,
-    enable_auto_upgrade: bool = True,
+    enable_auto_upgrade: bool | None = None,
     harness: str = "antigravity",
     user_config_path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -605,12 +650,24 @@ def unlock_all_organs(
             harness=harness,
             repo_root=root,
         )
-    au_res = record_auto_upgrade_decision(
-        bool(enable_auto_upgrade),
-        root,
-        user_config_path=cfg_path,
-        apply_to_repo=True,
-    )
+    if enable_auto_upgrade is None:
+        au_status = get_auto_upgrade_status(root, user_config_path=cfg_path)
+        if au_status["decided"]:
+            au_res = {**au_status, "preserved": True}
+        else:
+            au_res = record_auto_upgrade_decision(
+                True,
+                root,
+                user_config_path=cfg_path,
+                apply_to_repo=True,
+            )
+    else:
+        au_res = record_auto_upgrade_decision(
+            bool(enable_auto_upgrade),
+            root,
+            user_config_path=cfg_path,
+            apply_to_repo=True,
+        )
     cleared = clear_pending_consent_marker(root)
     return {
         "ok": True,

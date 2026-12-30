@@ -180,7 +180,8 @@ def test_hierarchy_discovers_primary_root_and_respects_precedence(
 
     store = SmartScriptStore(wt_store_dir, include_builtin=False)
     listed = {item["skill_id"]: item for item in store.list_skills()}
-    assert set(listed.keys()) == {"shared-skill", "primary-only", "depot-only"}
+    assert {"shared-skill", "primary-only", "depot-only"}.issubset(listed)
+    assert len(listed) == 3
 
     assert listed["shared-skill"]["workflow_name"] == "from-worktree"
     assert (

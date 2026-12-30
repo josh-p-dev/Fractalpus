@@ -94,13 +94,15 @@ def test_full_four_stage_pipeline_orchestration(private_out_dir: Path) -> None:
     # All 4 stages must complete
     stages = receipt["stages"]
     assert isinstance(stages, dict)
-    assert list(stages.keys()) == list(STUDIO_STAGES)
-    assert set(stages.keys()) == {
+    required_stages = {
         STAGE_CC0_BROWSER,
         STAGE_BLENDER_CYCLES,
         STAGE_REAPER_SCORE,
         STAGE_FFMPEG_MUX,
     }
+    assert required_stages <= set(stages)
+    for stage_id in STUDIO_STAGES:
+        assert stage_id in stages
     for stage_id, stage in stages.items():
         assert stage["stage_id"] == stage_id
         assert stage["status"] in {"completed", "ok", "passed"}

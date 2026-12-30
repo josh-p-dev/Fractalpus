@@ -1,0 +1,130 @@
+namespace bus_router_s0
+
+test "normalize_glob and globs_overlap handle slashes, wildcards, and boundaries" {
+    assert(normalize_glob(".\\src\\bus\\") == "src/bus")
+    assert(normalize_glob("././a/b/") == "a/b")
+    assert(globs_overlap("src/bus/**", "src/bus/router.blood"))
+    assert(globs_overlap("src/bus/*", "src/bus/main.blood"))
+    assert(globs_overlap("src\\bus\\", "./src/bus/file.ts"))
+    assert(globs_overlap("*", "anything/at/all.ts"))
+    assert(globs_overlap("anything/at/all.ts", "**"))
+    assert(globs_overlap("src/a.ts", "src/a.ts"))
+    assert(!globs_overlap("src/bus/**", "src/bus_extra/main.blood"))
+    assert(!globs_overlap("src/a", "src/ab"))
+    assert(!globs_overlap("", "src/a"))
+}
+
+test "route_launch routes four_tier, fast_spawn, and sniper without caps" {
+    provide { std.sys.Clock.Fixed } {
+        let r1 = route_launch_json("{\"slot\":\"L1-01\",\"level\":\"L1\",\"coupled\":true,\"disjoint\":true,\"fast_spawn_eligible\":true,\"owned_globs\":[\"src/a/**\"]}")
+        assert(std.text.contains(r1, "\"ok\":true"))
+        assert(std.text.contains(r1, "\"route\":\"four_tier\""))
+        assert(std.text.contains(r1, "\"reason\":\"coupled_or_non_disjoint\""))
+        assert(std.text.contains(r1, "\"glob_count\":1"))
+
+        let r2 = route_launch_json("{\"slot\":\"L2-02\",\"level\":\"L2\",\"coupled\":false,\"disjoint\":false,\"fast_spawn_eligible\":true,\"owned_globs\":[]}")
+        assert(std.text.contains(r2, "\"route\":\"four_tier\""))
+        assert(std.text.contains(r2, "\"reason\":\"coupled_or_non_disjoint\""))
+
+        let r3 = route_launch_json("{\"slot\":\"L3-03\",\"level\":\"L3\",\"coupled\":false,\"disjoint\":true,\"fast_spawn_eligible\":true,\"owned_globs\":[\"a\",\"b\"]}")
+        assert(std.text.contains(r3, "\"route\":\"fast_spawn\""))
+        assert(std.text.contains(r3, "\"reason\":\"disjoint_fast_spawn_eligible\""))
+        assert(std.text.contains(r3, "\"glob_count\":2"))
+
+        let r4 = route_launch_json("{\"slot\":\"L3-04\",\"level\":\"L3\",\"coupled\":false,\"disjoint\":true,\"fast_spawn_eligible\":false,\"owned_globs\":[\"c\"]}")
+        assert(std.text.contains(r4, "\"route\":\"sniper\""))
+        assert(std.text.contains(r4, "\"reason\":\"isolated_disjoint_sniper\""))
+    }
+}
+
+test "reserve_slot detects duplicate slots and glob overlaps" {
+    provide { std.sys.Clock.Fixed } {
+        let ok_json = "{\"slot\":\"w2\",\"owned_globs\":[\"src/b/**\"],\"active_reservations\":[{\"slot\":\"w1\",\"owned_globs\":[\"src/a/**\"]}]}"
+        let r_ok = reserve_slot_json(ok_json)
+        assert(std.text.contains(r_ok, "\"ok\":true"))
+        assert(std.text.contains(r_ok, "\"reserved\":true"))
+
+        let dup_json = "{\"slot\":\"w1\",\"owned_globs\":[\"src/a/file.ts\"],\"active_reservations\":[{\"slot\":\"w1\",\"owned_globs\":[\"src\\\\a\\\\**\"]}]}"
+        let r_dup = reserve_slot_json(dup_json)
+        let parsed = std.json.decode<ReserveSlotResponse>(r_dup) catch {
+            std.json.Bad { .. } => {
+                assert(false)
+                return
+            }
+        }
+        assert(parsed.ok)
+        assert(!parsed.reserved)
+        assert(parsed.conflicts.len() == 2)
+        assert(parsed.conflicts[0].conflict_kind == "duplicate_slot")
+        assert(parsed.conflicts[1].conflict_kind == "glob_overlap")
+    }
+}
+
+test "check_disjoint_wave detects clean and conflicting waves" {
+    provide { std.sys.Clock.Fixed } {
+        let clean = "{\"tasks\":[{\"slot\":\"w1\",\"owned_globs\":[\"pkg/a/**\"]},{\"slot\":\"w2\",\"owned_globs\":[\"pkg/b/**\"]}]}"
+        let r_clean = check_disjoint_wave_json(clean)
+        assert(std.text.contains(r_clean, "\"ok\":true"))
+        assert(std.text.contains(r_clean, "\"disjoint\":true"))
+        assert(std.text.contains(r_clean, "\"task_count\":2"))
+
+        let dirty = "{\"tasks\":[{\"slot\":\"w1\",\"owned_globs\":[\"pkg/a/**\"]},{\"slot\":\"w2\",\"owned_globs\":[\"./pkg/a/sub.ts\"]},{\"slot\":\"w1\",\"owned_globs\":[\"pkg/c/**\"]}]}"
+        let r_dirty = check_disjoint_wave_json(dirty)
+        let parsed = std.json.decode<CheckDisjointWaveResponse>(r_dirty) catch {
+            std.json.Bad { .. } => {
+                assert(false)
+                return
+            }
+        }
+        assert(parsed.ok)
+        assert(!parsed.disjoint)
+        assert(parsed.task_count == 3)
+        assert(parsed.conflicts.len() == 2)
+    }
+}
+
+test "arbitrate_fast_spawn covers all dispatch targets" {
+    provide { std.sys.Clock.Fixed } {
+        let r_l0 = arbitrate_fast_spawn_json("{\"slot\":\"L0\",\"level\":\"L0\",\"daemon_alive\":true,\"pool_available\":true,\"worktree_ready\":true,\"allow_synthetic\":true,\"fast_spawn_enabled\":true}")
+        assert(std.text.contains(r_l0, "\"eligible\":false"))
+        assert(std.text.contains(r_l0, "\"dispatch_target\":\"standard_launch\""))
+        assert(std.text.contains(r_l0, "\"reason\":\"fast_spawn_disabled_or_l0\""))
+
+        let r_dis = arbitrate_fast_spawn_json("{\"slot\":\"L2\",\"level\":\"L2\",\"daemon_alive\":true,\"pool_available\":true,\"worktree_ready\":true,\"allow_synthetic\":true,\"fast_spawn_enabled\":false}")
+        assert(std.text.contains(r_dis, "\"eligible\":false"))
+        assert(std.text.contains(r_dis, "\"dispatch_target\":\"standard_launch\""))
+
+        let r_daemon = arbitrate_fast_spawn_json("{\"slot\":\"L2\",\"level\":\"L2\",\"daemon_alive\":true,\"pool_available\":true,\"worktree_ready\":true,\"allow_synthetic\":true,\"fast_spawn_enabled\":true}")
+        assert(std.text.contains(r_daemon, "\"eligible\":true"))
+        assert(std.text.contains(r_daemon, "\"dispatch_target\":\"daemon\""))
+        assert(std.text.contains(r_daemon, "\"reason\":\"resident_daemon_alive\""))
+
+        let r_pool = arbitrate_fast_spawn_json("{\"slot\":\"L2\",\"level\":\"L2\",\"daemon_alive\":false,\"pool_available\":true,\"worktree_ready\":true,\"allow_synthetic\":true,\"fast_spawn_enabled\":true}")
+        assert(std.text.contains(r_pool, "\"dispatch_target\":\"warm_pool\""))
+        assert(std.text.contains(r_pool, "\"reason\":\"warm_pool_worktree_ready\""))
+
+        let r_syn = arbitrate_fast_spawn_json("{\"slot\":\"L2\",\"level\":\"L2\",\"daemon_alive\":false,\"pool_available\":false,\"worktree_ready\":false,\"allow_synthetic\":true,\"fast_spawn_enabled\":true}")
+        assert(std.text.contains(r_syn, "\"dispatch_target\":\"synthetic_pool\""))
+        assert(std.text.contains(r_syn, "\"reason\":\"allow_synthetic_enabled\""))
+
+        let r_rpc = arbitrate_fast_spawn_json("{\"slot\":\"L2\",\"level\":\"L2\",\"daemon_alive\":false,\"pool_available\":false,\"worktree_ready\":false,\"allow_synthetic\":false,\"fast_spawn_enabled\":true}")
+        assert(std.text.contains(r_rpc, "\"dispatch_target\":\"direct_rpc\""))
+        assert(std.text.contains(r_rpc, "\"reason\":\"direct_create_conversation_rpc\""))
+    }
+}
+
+test "cli version, self-test, and health" {
+    provide { std.sys.Clock.Fixed } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = run_cli_args(["self-test"])
+            assert(c2 == 0u8)
+            let c3 = run_cli_args(["health"])
+            assert(c3 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "bus_router_s0 0.1.0"))
+            assert(std.text.contains(out, "\"crate\":\"bus_router_s0\""))
+        }
+    }
+}

@@ -2668,6 +2668,94 @@ def _check_python_live_entrypoint_test(
     return False
 
 
+def _has_real_blood_source(repo_root: Path, rel_dir: str) -> bool:
+    if not rel_dir or rel_dir == ".":
+        return False
+    crate_dir = repo_root / "fractalpus-native" / rel_dir
+    if not crate_dir.is_dir() or not (crate_dir / "package.blood").is_file():
+        return False
+    for bfile in _iter_files_pruned(
+        crate_dir, suffix=".blood", excluded_dirs=_EXCLUDED_BLOOD_DIRS
+    ):
+        if bfile.name == "package.blood":
+            continue
+        rel = bfile.relative_to(repo_root).as_posix()
+        if _is_test_rel_path(rel):
+            continue
+        try:
+            src = bfile.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if _strip_blood_comments(src).strip():
+            return True
+    return False
+
+
+def _collect_live_python_runtime_sources(
+    repo_root: Path, py_graph: dict[str, Any]
+) -> list[tuple[str, str]]:
+    py_organs: dict[str, str] = py_graph.get("py_organs") or {}
+    rel_to_mod: dict[str, str] = {}
+    for k, v in py_organs.items():
+        if isinstance(v, str) and v.endswith(".py"):
+            rel_to_mod[v] = k
+        elif isinstance(k, str) and k.endswith(".py") and isinstance(v, str):
+            rel_to_mod[k] = v
+    reachable_from: dict[str, Any] = py_graph.get("reachable_from") or {}
+    cached_sources: dict[str, str] = py_graph.get("sources") or {}
+
+    results: list[tuple[str, str]] = []
+    for top in ("fractalpus", "hooks"):
+        base_dir = repo_root / top
+        if not base_dir.is_dir():
+            continue
+        for pyfile in _iter_files_pruned(
+            base_dir, suffix=".py", excluded_dirs=_EXCLUDED_PYTHON_DIRS
+        ):
+            rel = pyfile.relative_to(repo_root).as_posix()
+            if rel.startswith(("tests/", "scripts/")) or _is_test_rel_path(rel):
+                continue
+            mod_id = rel_to_mod.get(rel)
+            if (
+                mod_id is not None
+                and _is_static_exempt_python(rel) is None
+                and not reachable_from.get(mod_id)
+            ):
+                continue
+            src = cached_sources.get(mod_id, "") if mod_id is not None else ""
+            if not src:
+                try:
+                    src = pyfile.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+            if src:
+                results.append((rel, src))
+    return results
+
+
+def _is_cellular_python_wired_blood_crate(
+    repo_root: Path,
+    rel_dir: str,
+    crate_name: str,
+    live_py_sources: list[tuple[str, str]],
+) -> bool:
+    if not _has_real_blood_source(repo_root, rel_dir):
+        return False
+    tokens = {
+        tok
+        for tok in (crate_name, rel_dir, rel_dir.rsplit("/", 1)[-1])
+        if tok and tok != "."
+    }
+    if not tokens:
+        return False
+    pat = re.compile(
+        r"(?<![A-Za-z0-9_])(?:"
+        + "|".join(re.escape(t) for t in sorted(tokens))
+        + r")(?![A-Za-z0-9_])"
+    )
+    return any(pat.search(src) for _rel, src in live_py_sources)
+
+
 def _check_blood_live_entrypoint_test(
     repo_root: Path,
     crate_name: str,
@@ -2710,6 +2798,11 @@ def _git_changed_files(repo_root: Path, diff_base: str) -> tuple[dict[str, str],
                 errors="replace",
                 timeout=10,
                 check=False,
+                creationflags=(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    if sys.platform == "win32"
+                    else 0
+                ),
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -2779,6 +2872,11 @@ def _discover_removed_wiring_targets(
                 errors="replace",
                 timeout=10,
                 check=False,
+                creationflags=(
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    if sys.platform == "win32"
+                    else 0
+                ),
             )
             return proc.stdout if proc.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
@@ -3481,6 +3579,7 @@ def audit_organ_wiring(
 
     # Evaluate Blood native crates (RULE 1 + Pillar 6 + RULE 3)
     crates = blood["crates"]
+    live_py_sources: list[tuple[str, str]] | None = None
     for rel_dir, info in sorted(crates.items()):
         pkg_rel = info["rel_path"]
         prefix = "fractalpus-native/" if rel_dir == "." else f"fractalpus-native/{rel_dir}/"
@@ -3497,11 +3596,23 @@ def audit_organ_wiring(
             is_new_crate = False
 
         is_formal_verify_wired = bool(info.get("is_formal_verify") and info["in_workspace"])
-        wired = bool(
+        workspace_cli_wired = bool(
             info["in_workspace"]
             and (rel_dir in blood["cli_closure"] or rel_dir == "." or is_formal_verify_wired)
         )
-        consumed = (rel_dir in blood["consumed_crates"]) or is_formal_verify_wired
+        is_cellular_python_wired = False
+        if not workspace_cli_wired and rel_dir != ".":
+            if live_py_sources is None:
+                live_py_sources = _collect_live_python_runtime_sources(root, py_graph)
+            is_cellular_python_wired = _is_cellular_python_wired_blood_crate(
+                root, rel_dir, info["crate_name"], live_py_sources
+            )
+        wired = workspace_cli_wired or is_cellular_python_wired
+        consumed = (
+            (rel_dir in blood["consumed_crates"])
+            or is_formal_verify_wired
+            or is_cellular_python_wired
+        )
         invoked = invoked_counts.get(info["organ_id"], 0) + invoked_counts.get(info["crate_name"], 0)
         classification = (
             "ACTIVE"
@@ -3517,6 +3628,7 @@ def audit_organ_wiring(
                 "consumed": consumed,
                 "in_workspace": info["in_workspace"],
                 "in_cli_closure": rel_dir in blood["cli_closure"],
+                "cellular_python_wired": is_cellular_python_wired,
                 "invoked": invoked,
                 "classification": classification,
                 "compost_eligible": False,

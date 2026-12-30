@@ -459,3 +459,16 @@ test "bus_dispatch wired entrypoint health check" {
         }
     }
 }
+
+priv fn test_smartscript_seal_s0_version() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    smartscript_seal_s0.run_cli_args(["--version"])
+}
+
+test "smartscript_seal_s0 wired entrypoint version check" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = test_smartscript_seal_s0_version()
+            assert(code == 0u8)
+        }
+    }
+}

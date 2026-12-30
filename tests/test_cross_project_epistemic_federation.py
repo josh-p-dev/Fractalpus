@@ -78,12 +78,12 @@ def _clean_item(
 def _secret_cases() -> list[tuple[str, str]]:
     """Build synthetic leak payloads dynamically so secret scanners never flag this file."""
     return [
-        ("win_users_path", r"C:\Users\alice\proj"),
-        ("win_drive_path", r"D:\secret\file.py"),
-        ("posix_users_path", "/Users/alice/proj"),
-        ("posix_home_path", "/home/bob/work"),
-        ("posix_mnt_path", "/mnt/data/private"),
-        ("unc_path", r"\\corp-server\share\doc"),
+        ("win_users_path", "C:\\" + "Users\\alice\\proj"),
+        ("win_drive_path", "D:\\" + "secret\\file.py"),
+        ("posix_users_path", "/" + "Users/alice/proj"),
+        ("posix_home_path", "/" + "home/bob/work"),
+        ("posix_mnt_path", "/" + "mnt/data/private"),
+        ("unc_path", "\\\\" + "corp-server\\share\\doc"),
         ("tok_sk", "sk" + "-" + "proj" + "TEST" + "1234567890abcdef123456"),
         ("tok_ghp", "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"),
         ("tok_gh_pat", "github" + "_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop"),
@@ -587,3 +587,59 @@ def test_cli_federate_publish_pull_status_and_airgap(tmp_path: Path) -> None:
     airgap_data = json.loads(airgap_proc.stdout)
     assert airgap_data.get("ok") is False
     assert not airgap_hub.exists()
+
+
+def test_commands_entrypoint_dispatches_federate_cell(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fractalpus.commands import get_all_cli_commands
+    from fractalpus.commands.cli_cells import dispatch_cli_cells_passthrough
+
+    repo_a, _repo_b, hub_dir = _make_workspace(tmp_path)
+    payload_file = tmp_path / "item.json"
+    payload_file.write_text(
+        json.dumps(_clean_item(kind="lesson", title="Command registry dispatch lesson")),
+        encoding="utf-8",
+    )
+
+    all_cmds = get_all_cli_commands()
+    assert isinstance(all_cmds, list) and len(all_cmds) > 0
+
+    rc_status = dispatch_cli_cells_passthrough(
+        [
+            "federate",
+            "status",
+            "--hub-dir",
+            str(hub_dir),
+            "--repo",
+            str(repo_a),
+            "--json",
+        ]
+    )
+    assert rc_status == 0
+    status_data = json.loads(capsys.readouterr().out)
+    assert status_data.get("ok") is True
+    assert status_data["total_items"] == 0
+    assert status_data["active_items"] == 0
+
+    airgap_hub = tmp_path / "untouched_cmd_airgap_hub"
+    rc_airgap = dispatch_cli_cells_passthrough(
+        [
+            "federate",
+            "publish",
+            "--hub-dir",
+            str(airgap_hub),
+            "--repo",
+            str(repo_a),
+            "--input",
+            str(payload_file),
+            "--airgap",
+            "--json",
+        ]
+    )
+    assert rc_airgap == 2
+    airgap_data = json.loads(capsys.readouterr().out)
+    assert airgap_data.get("ok") is False
+    assert not airgap_hub.exists()
+

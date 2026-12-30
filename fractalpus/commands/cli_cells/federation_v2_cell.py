@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from fractalpus.commands import CommandSpec
+
 PRIORITY = 100
 
 
@@ -215,7 +217,19 @@ def passthrough_dispatch(raw_argv: list[str]) -> int | None:
     return cmd_federate(args)
 
 
+COMMAND_SPEC = CommandSpec(
+    name="federate",
+    help="Cross-project epistemic memory federation (Bucket-A airlock).",
+    register_parser=register_parser,
+    handler=cmd_federate,
+    passthrough=True,
+    dispatch=passthrough_dispatch,
+    priority=PRIORITY,
+)
+
+
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
+    "COMMAND_SPEC",
     "cmd_federate",
     "passthrough_dispatch",
     "register_parser",

@@ -18,7 +18,14 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID
+from fractalpus.specialization.jev_triage import (
+    HostedJevTriageReceipt,
+    triage_with_hosted_jev,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+DEFAULT_HOSTED_JEV_TRIAGE_ENABLED: bool = True
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -2372,6 +2379,48 @@ class MergeCycleResult:
         return dataclasses.asdict(self)
 
 
+def triage_pr_with_hosted_jev(
+    pr: Mapping[str, Any],
+    *,
+    enabled: bool = DEFAULT_HOSTED_JEV_TRIAGE_ENABLED,
+    ops_dir: Path | str | None = None,
+    transport: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run hosted System-1 triage for a PR and return a verifiable receipt dict."""
+    pr_number = int(pr.get("number") or pr.get("pr_number") or 0)
+    title = str(pr.get("title") or "").strip()
+    head_sha = str(pr.get("headRefOid") or pr.get("head_sha") or "").strip()
+    head_ref = str(pr.get("headRefName") or pr.get("head_ref") or "").strip()
+    task_parts = [f"PR #{pr_number}" if pr_number else "PR"]
+    if title:
+        task_parts.append(title)
+    if head_ref:
+        task_parts.append(f"branch={head_ref}")
+    if head_sha:
+        task_parts.append(f"sha={head_sha[:12]}")
+    task_text = " | ".join(task_parts)
+
+    receipt: HostedJevTriageReceipt = triage_with_hosted_jev(
+        task_text,
+        enabled=enabled,
+        ops_dir=ops_dir,
+        caller_scope="autopilot.merge_train_v2",
+        transport=transport,
+    )
+    return {
+        "pr_number": pr_number,
+        "model_slug": getattr(receipt, "model_slug", HOSTED_JEV_MODEL_ID),
+        "endpoint_url": getattr(receipt, "endpoint_url", HOSTED_JEV_ENDPOINT),
+        "hosted_api": True,
+        "local_only": False,
+        "fail_closed": bool(receipt.fail_closed),
+        "status": str(receipt.status),
+        "fail_closed_reason": receipt.fail_closed_reason,
+        "cost_provenance": str(receipt.cost_provenance),
+        "receipt": receipt,
+    }
+
+
 class MergeTrainDaemonV2:
     """Deterministic background merge-train daemon targeting <5s per cycle."""
 
@@ -2388,6 +2437,7 @@ class MergeTrainDaemonV2:
         pipeline: MergeVerifyPipeline | None = None,
         enable_bon_mav: bool = False,
         bon_mav_use_jev: bool | None = None,
+        enable_hosted_jev_triage: bool = DEFAULT_HOSTED_JEV_TRIAGE_ENABLED,
         enable_phase4_gate: bool = True,
         phase4_run_lint_type: bool = False,
         phase4_run_cone_tests: bool = False,
@@ -2407,6 +2457,7 @@ class MergeTrainDaemonV2:
         self.dry_run = dry_run
         self.interval_seconds = float(interval_seconds)
         self.force_merge_train = bool(force_merge_train)
+        self.enable_hosted_jev_triage = bool(enable_hosted_jev_triage)
         if shifts_dir is not None:
             self.shifts_dir: Path | None = Path(shifts_dir).expanduser()
         else:

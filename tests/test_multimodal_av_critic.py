@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus.commands import discover_commands
 from fractalpus.commands.gh_critic_cmd import (
     COMMAND_SPEC,
     cmd_gh_critic,
@@ -368,3 +369,64 @@ def test_cli_cmd_gh_critic_json_end_to_end(tmp_path: Path, capsys: pytest.Captur
     assert payload["verdict"] == "pass"
     assert _SHA256_RE.match(payload["receipt_sha256"])
     assert receipt_out.is_file()
+
+
+def test_discovered_gh_critic_command_runs_on_ops_captures_end_to_end(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    specs = discover_commands()
+    assert "gh-critic" in specs
+    spec = specs["gh-critic"]
+    assert spec.register_parser is not None
+    assert spec.handler is not None
+
+    ops_captures_dir = _WORKTREE_ROOT / ".ops" / "captures" / "test_multimodal_av_critic_live"
+    ops_captures_dir.mkdir(parents=True, exist_ok=True)
+    before = ops_captures_dir / "before.png"
+    after = ops_captures_dir / "after.png"
+    tone = ops_captures_dir / "tone.wav"
+    receipt_out = ops_captures_dir / "live_receipt.json"
+    try:
+        _write_solid_png(before, 16, 16, (12, 34, 56))
+        _write_mutated_png(after, 16, 16, (12, 34, 56), (240, 100, 30))
+        _write_wav_sine(tone, freq_hz=440.0)
+
+        parser = argparse.ArgumentParser()
+        subparsers = parser.add_subparsers(dest="command")
+        spec.register_parser(subparsers)
+        args = parser.parse_args(
+            [
+                "gh-critic",
+                "--before-frame",
+                str(before),
+                "--after-frame",
+                str(after),
+                "--audio-clip",
+                str(tone),
+                "--require-audio",
+                "--json",
+                "--output",
+                str(receipt_out),
+            ]
+        )
+
+        rc = spec.handler(args)
+        assert rc == 0
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        assert payload["verdict"] == "pass"
+        assert payload["visual_score"] > 0
+        assert payload["audio_score"] > 0
+        assert _SHA256_RE.match(payload["receipt_sha256"])
+        assert receipt_out.is_file()
+        written = json.loads(receipt_out.read_text(encoding="utf-8"))
+        assert written["verdict"] == "pass"
+        assert written["receipt_sha256"] == payload["receipt_sha256"]
+    finally:
+        for f in (before, after, tone, receipt_out):
+            if f.exists():
+                f.unlink()
+        try:
+            ops_captures_dir.rmdir()
+        except OSError:
+            pass

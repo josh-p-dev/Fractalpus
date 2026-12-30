@@ -18,11 +18,11 @@ from fractalpus.effective_work import (
 )
 
 from ._common import (
+    _EFFECTIVENESS_ROW_KEYS,
     ACTIVE_LOW_EFFECT_TAG,
     BORAX_SHELFWARE_TAG,
     INTEGRATION_GAP_TAG,
     UNREALIZED_POTENTIAL_TAG,
-    _EFFECTIVENESS_ROW_KEYS,
     _f,
 )
 from .eligibility import (
@@ -522,3 +522,160 @@ def detect_stagnant_overlays_and_organs(
         "active_low_effect_ids": shelfware["active_low_effect_ids"],
         "compost_ids": [item["id"] for item in candidates],
     }
+
+
+def _build_borax_archive_metadata(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Construct normalized archive metadata for a Borax shelfware / organ record."""
+    comp_ev = item.get("comparative_evidence")
+    total_invoked = (
+        item.get("total_invoked")
+        if "total_invoked" in item
+        else item.get("eligible_exposure_count", 0)
+    )
+    return {
+        "organ_id": str(item.get("organ_id") or item.get("id") or ""),
+        "classification": str(item.get("classification") or item.get("status") or ""),
+        "waves_observed": list(item.get("waves_observed") or []),
+        "total_invoked": int(total_invoked or 0),
+        "total_effective": int(item.get("total_effective", 0) or 0),
+        "comparative_evidence": dict(comp_ev) if isinstance(comp_ev, Mapping) else None,
+    }
+
+
+def detect_borax_cli_shelfware(
+    ops_dir: Path | str,
+    *,
+    min_zero_effective_waves: int = 2,
+    min_fair_eval_invocations: int = DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
+    organ_ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Detect Borax CLI-shelfware candidates enriched with archive metadata.
+
+    Preserves Rev 62 Pillar 4 fail-closed guarantees: organs with ``invoked == 0``
+    remain in ``unrealized_potential_organs`` / ``integration_gap_ids`` and are
+    never placed in ``cli_shelfware_candidates`` or ``compost_ids``.
+    """
+    shelfware = _f("detect_borax_shelfware_organs", detect_borax_shelfware_organs)(
+        ops_dir,
+        min_zero_effective_waves=min_zero_effective_waves,
+        min_fair_eval_invocations=min_fair_eval_invocations,
+        organ_ids=organ_ids,
+    )
+    cli_shelfware_candidates: list[dict[str, Any]] = []
+    for item in shelfware.get("borax_shelfware_organs", []):
+        enriched = dict(item)
+        enriched["archive_metadata"] = _build_borax_archive_metadata(item)
+        cli_shelfware_candidates.append(enriched)
+
+    return {
+        "classification": _f("BORAX_SHELFWARE_TAG", BORAX_SHELFWARE_TAG),
+        "cli_shelfware_candidates": cli_shelfware_candidates,
+        "cli_shelfware_count": len(cli_shelfware_candidates),
+        "unrealized_potential_organs": list(shelfware.get("unrealized_potential_organs", [])),
+        "integration_gap_ids": list(shelfware.get("integration_gap_ids", [])),
+        "active_low_effect_organs": list(shelfware.get("active_low_effect_organs", [])),
+        "active_low_effect_ids": list(shelfware.get("active_low_effect_ids", [])),
+        "protected_prevention_guards": list(shelfware.get("protected_prevention_guards", [])),
+        "compost_ids": list(shelfware.get("compost_ids", [])),
+        "sources_scanned": list(shelfware.get("sources_scanned", [])),
+    }
+
+
+def collect_borax_pruning_candidates(
+    ops_dir: Path | str,
+    *,
+    min_zero_effective_waves: int = 2,
+    min_fair_eval_invocations: int = DEFAULT_MIN_FAIR_EVAL_INVOCATIONS,
+    organ_ids: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Emit normalized pruning candidate dicts for the autonomous pruning pipeline.
+
+    Only proven ``BORAX_SHELFWARE_CANDIDATE`` items with ``compost_candidate is True``
+    (and ``total_invoked > 0``) receive ``eligible_for_pruning=True``.
+    ``UNREALIZED_POTENTIAL`` (``invoked == 0``), ``ACTIVE_LOW_EFFECT``, and
+    ``protected_prevention_guards`` are emitted with ``eligible_for_pruning=False``.
+    """
+    report = _f("detect_borax_cli_shelfware", detect_borax_cli_shelfware)(
+        ops_dir,
+        min_zero_effective_waves=min_zero_effective_waves,
+        min_fair_eval_invocations=min_fair_eval_invocations,
+        organ_ids=organ_ids,
+    )
+    borax_tag = _f("BORAX_SHELFWARE_TAG", BORAX_SHELFWARE_TAG)
+    candidates: list[dict[str, Any]] = []
+
+    def _append_candidate(
+        item: Mapping[str, Any],
+        *,
+        eligible_for_pruning: bool,
+        default_classification: str,
+        default_action: str,
+        default_reason: str,
+    ) -> None:
+        organ_id = str(item.get("organ_id") or item.get("id") or "").strip()
+        if not organ_id:
+            return
+        raw_path = item.get("path")
+        path_val = str(raw_path) if raw_path is not None else None
+        raw_meta = item.get("archive_metadata")
+        archive_metadata = (
+            dict(raw_meta) if isinstance(raw_meta, Mapping) else _build_borax_archive_metadata(item)
+        )
+        candidates.append(
+            {
+                "candidate_id": f"borax-{organ_id}",
+                "source": "borax_shelfware",
+                "organ_id": organ_id,
+                "path": path_val,
+                "classification": str(
+                    item.get("classification") or item.get("status") or default_classification
+                ),
+                "eligible_for_pruning": eligible_for_pruning,
+                "recommended_action": str(item.get("recommended_action") or default_action),
+                "reason": str(item.get("reason") or item.get("note") or default_reason),
+                "archive_metadata": archive_metadata,
+            }
+        )
+
+    for item in report.get("cli_shelfware_candidates", []):
+        is_eligible = (
+            item.get("compost_candidate") is True
+            and str(item.get("classification") or "") == borax_tag
+            and int(item.get("total_invoked", 0) or 0) > 0
+        )
+        _append_candidate(
+            item,
+            eligible_for_pruning=is_eligible,
+            default_classification=borax_tag,
+            default_action="borax_compost",
+            default_reason="comparative_retirement_eligible",
+        )
+
+    for item in report.get("unrealized_potential_organs", []):
+        _append_candidate(
+            item,
+            eligible_for_pruning=False,
+            default_classification=_f("UNREALIZED_POTENTIAL_TAG", UNREALIZED_POTENTIAL_TAG),
+            default_action="diagnose_and_integrate",
+            default_reason="zero_invocations_unresolved_integration_gap",
+        )
+
+    for item in report.get("active_low_effect_organs", []):
+        _append_candidate(
+            item,
+            eligible_for_pruning=False,
+            default_classification=_f("ACTIVE_LOW_EFFECT_TAG", ACTIVE_LOW_EFFECT_TAG),
+            default_action="investigate_and_comparatively_evaluate",
+            default_reason="insufficient_comparative_evidence",
+        )
+
+    for item in report.get("protected_prevention_guards", []):
+        _append_candidate(
+            item,
+            eligible_for_pruning=False,
+            default_classification="protected_prevention_guard",
+            default_action="retain_prevention_guard",
+            default_reason="protected_prevention_guard",
+        )
+
+    return candidates

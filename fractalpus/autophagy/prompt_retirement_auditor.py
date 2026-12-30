@@ -12,16 +12,17 @@ Never deletes, rewrites, or mutates scanned source files.
 from __future__ import annotations
 
 import ast
+import contextlib
+import hashlib
+import json
+import math
+import posixpath
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-import hashlib
-import json
-import math
 from pathlib import Path
-import posixpath
-import re
 from typing import Any
 
 import fractalpus
@@ -73,34 +74,36 @@ SESSION_START_SURFACES: tuple[str, ...] = (
 )
 
 __all__ = [
-    "SCHEMA_VERSION",
-    "PRODUCER_ID",
     "DEFAULT_CONSUMER_ID",
-    "STATUS_RETIREMENT_CANDIDATE",
-    "STATUS_PROTECTED_IMMUTABLE_RAIL",
     "DEFAULT_MIN_LIVE_WAVES",
+    "PRODUCER_ID",
     "PROMPT_SCAN_DIRS",
+    "SCHEMA_VERSION",
     "SESSION_START_SURFACES",
+    "STATUS_PROTECTED_IMMUTABLE_RAIL",
+    "STATUS_RETIREMENT_CANDIDATE",
     "Pillar4Classification",
     "PromptAuditFinding",
     "PromptAuditReport",
-    "SessionStartSurfaceMetric",
     "SessionStartBudgetReport",
-    "estimate_tokens",
-    "sha256_canonical",
-    "detect_canonical_version",
-    "classify_pillar4_retirement",
+    "SessionStartSurfaceMetric",
     "audit_ledger_organs_pillar4",
-    "scan_duplicate_prose_rules",
-    "scan_stale_version_references",
-    "scan_gate_backed_prose_reminders",
     "audit_prompt_retirement",
     "audit_session_start_budget",
+    "classify_pillar4_retirement",
+    "detect_canonical_version",
+    "estimate_tokens",
+    "scan_duplicate_prose_rules",
+    "scan_expired_reason_expiry_rules",
+    "scan_gate_backed_prose_reminders",
+    "scan_stale_version_references",
+    "sha256_canonical",
 ]
 
 _CATEGORY_DUPLICATE = "duplicate_prose_rule"
 _CATEGORY_STALE_VERSION = "stale_version_reference"
 _CATEGORY_GATE_BACKED = "prose_duplicates_deterministic_gate"
+_CATEGORY_EXPIRED_REASON_EXPIRY = "expired_reason_expiry_rule"
 _NON_ORGAN_CAPABILITY_KINDS: frozenset[str] = frozenset(
     {"smartscript", "skill", "mcp_tool", "command"}
 )
@@ -162,6 +165,32 @@ _NON_PRODUCT_PREFIX_RE = re.compile(
 
 _NON_PRODUCT_EXACT_RE = re.compile(
     r"\b(?:ipv[46]|http/\d+(?:\.\d+)?|jev[- ]?\d+\.\d+|deepseek[- ]?v?\d+\.\d+)\b",
+    re.IGNORECASE,
+)
+
+_PERMANENT_EXPIRY_MARKERS: frozenset[str] = frozenset(
+    {"never", "none", "null", "permanent", "immutable", "indefinite", "n/a", "na"}
+)
+_ISO_DATE_ONLY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_ISO_DATETIME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)$",
+    re.IGNORECASE,
+)
+_FM_EXPIRY_KEY_RE = re.compile(
+    r"^\s*(?:expiry|expires|expires_utc|expiry_utc|expiration|expires_at|expiry_date)\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_FM_REASON_KEY_RE = re.compile(r"^\s*reason\s*:\s*(.+?)\s*$", re.IGNORECASE)
+_INLINE_EXPIRY_RE = re.compile(
+    r"\b(?:expiry|expires|expires_utc|expiry_utc|expiration|expires_at|expiry_date)\s*(?:[:=]\s*|\s+)([A-Za-z0-9_.:+-]+)",
+    re.IGNORECASE,
+)
+_INLINE_REASON_PLUS_EXPIRY_RE = re.compile(
+    r"\breason\s*\+\s*expiry\s*[:=]\s*(.+?)(?=(?:\s*\(\s*(?:expiry|expires)|[;|]|-->|$))",
+    re.IGNORECASE,
+)
+_INLINE_REASON_RE = re.compile(
+    r"\breason\s*[:=]\s*(.+?)(?=(?:\s*[;|]|\s*\b(?:expiry|expires|expires_utc|expiry_utc|expiration|expires_at|expiry_date)\b|-->|\)|$))",
     re.IGNORECASE,
 )
 
@@ -365,7 +394,7 @@ def _iter_prose_lines(text: str) -> list[tuple[int, str]]:
     while idx < len(lines):
         raw = lines[idx]
         stripped = raw.strip()
-        if not in_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+        if not in_fence and stripped.startswith(("```", "~~~")):
             in_fence = True
             fence_char = stripped[:3]
             idx += 1
@@ -520,7 +549,7 @@ def detect_canonical_version(repo_root: Path | str) -> str:
         except OSError:
             raw = ""
         if raw:
-            try:
+            with contextlib.suppress(ImportError, OSError, ValueError):
                 import tomllib  # type: ignore[import-not-found]
 
                 parsed = tomllib.loads(raw)
@@ -529,8 +558,6 @@ def detect_canonical_version(repo_root: Path | str) -> str:
                     ver = project.get("version")
                     if isinstance(ver, str) and ver.strip():
                         return ver.strip().lstrip("vV")
-            except Exception:
-                pass
             in_project = False
             for line in raw.splitlines():
                 stripped = line.strip()
@@ -1214,11 +1241,10 @@ def _is_non_product_version_match(line: str, match: re.Match[str]) -> bool:
     # Skip standalone "v1.0" / "v2.0" immediately following "schema" or "spec"
     if re.search(r"\b(?:schema|spec|draft|api|format|contract)\b[^\n]{0,12}$", prefix, re.IGNORECASE):
         return True
-    if matched_text.lower() in {"v1.1", "v1.2", "v1.3"} and re.search(
-        r"\b(?:http|tls|ssl)\b", prefix, re.IGNORECASE
-    ):
-        return True
-    return False
+    return bool(
+        matched_text.lower() in {"v1.1", "v1.2", "v1.3"}
+        and re.search(r"\b(?:http|tls|ssl)\b", prefix, re.IGNORECASE)
+    )
 
 
 def scan_stale_version_references(
@@ -1486,6 +1512,257 @@ def scan_gate_backed_prose_reminders(
     return findings
 
 
+def _strip_yaml_scalar(raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        return ""
+    if (val[0] in {"'", '"'}) and len(val) >= 2 and val[-1] == val[0]:
+        return val[1:-1].strip()
+    if " #" in val:
+        val = val.split(" #", 1)[0].strip()
+    return val.strip("\"' ")
+
+
+def _parse_expiry_datetime(raw: str) -> datetime | None:
+    """Parse an ISO-8601 date or timestamp into a UTC datetime, or return None."""
+    cleaned = raw.strip().strip("\"'`()[]<>,;.")
+    if not cleaned:
+        return None
+    if cleaned.lower() in _PERMANENT_EXPIRY_MARKERS:
+        return None
+    m_date = _ISO_DATE_ONLY_RE.match(cleaned)
+    if m_date:
+        try:
+            return datetime(
+                int(m_date.group(1)),
+                int(m_date.group(2)),
+                int(m_date.group(3)),
+                0,
+                0,
+                0,
+                tzinfo=timezone.utc,
+            )
+        except ValueError:
+            return None
+    m_dt = _ISO_DATETIME_RE.match(cleaned)
+    if m_dt:
+        iso_str = m_dt.group(1)
+        if iso_str.endswith(("Z", "z")):
+            iso_str = iso_str[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(iso_str)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return None
+
+
+def _extract_inline_reason(line: str) -> str:
+    m_re = _INLINE_REASON_PLUS_EXPIRY_RE.search(line)
+    if m_re:
+        return m_re.group(1).strip(" \t\"'`()[]")
+    m_r = _INLINE_REASON_RE.search(line)
+    if m_r:
+        return m_r.group(1).strip(" \t\"'`()[]")
+    return ""
+
+
+def scan_expired_reason_expiry_rules(
+    repo_root: Path | str,
+    *,
+    scan_dirs: Sequence[str] = PROMPT_SCAN_DIRS,
+    now_utc: datetime | None = None,
+) -> list[PromptAuditFinding]:
+    """Scan markdown prompt/rule surfaces for expired Reason+Expiry annotations."""
+    root = _validate_repo_root(repo_root)
+    if now_utc is None:
+        now_dt = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        now_dt = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_utc.astimezone(timezone.utc)
+
+    findings: list[PromptAuditFinding] = []
+    for md_path in _iter_markdown_files(root, scan_dirs):
+        rel = _rel_posix(md_path, root)
+        try:
+            text = md_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        protected, _ = _is_path_immutable_safe(rel, root)
+        lines = text.splitlines()
+        body_start_idx = 0
+
+        # (a) Parse YAML frontmatter if present.
+        if lines and lines[0].strip() == "---":
+            end_fm = -1
+            for j in range(1, len(lines)):
+                if lines[j].strip() == "---":
+                    end_fm = j
+                    break
+            if end_fm != -1:
+                body_start_idx = end_fm + 1
+                fm_expiry_raw = ""
+                fm_expiry_line = 0
+                fm_reason = ""
+                for j in range(1, end_fm):
+                    fm_line = lines[j]
+                    m_exp = _FM_EXPIRY_KEY_RE.match(fm_line)
+                    if m_exp and not fm_expiry_raw:
+                        fm_expiry_raw = _strip_yaml_scalar(m_exp.group(1))
+                        fm_expiry_line = j + 1
+                    m_rsn = _FM_REASON_KEY_RE.match(fm_line)
+                    if m_rsn and not fm_reason:
+                        fm_reason = _strip_yaml_scalar(m_rsn.group(1))
+                if fm_expiry_raw:
+                    expiry_dt = _parse_expiry_datetime(fm_expiry_raw)
+                    if expiry_dt is not None and expiry_dt < now_dt:
+                        expiry_iso = (
+                            expiry_dt.replace(microsecond=0)
+                            .isoformat()
+                            .replace("+00:00", "Z")
+                        )
+                        expired_days = max(0, (now_dt - expiry_dt).days)
+                        raw_line = lines[fm_expiry_line - 1]
+                        snippet = (
+                            raw_line.strip()
+                            if len(raw_line.strip()) <= 160
+                            else raw_line.strip()[:157] + "..."
+                        )
+                        fid = _make_finding_id(
+                            "exp",
+                            {
+                                "path": rel,
+                                "line": fm_expiry_line,
+                                "expiry_utc": expiry_iso,
+                                "source_kind": "frontmatter",
+                            },
+                        )
+                        findings.append(
+                            PromptAuditFinding(
+                                finding_id=fid,
+                                category=_CATEGORY_EXPIRED_REASON_EXPIRY,
+                                path=rel,
+                                line_start=fm_expiry_line,
+                                line_end=fm_expiry_line,
+                                summary=(
+                                    f"Expired Reason+Expiry rule in frontmatter "
+                                    f"(expired {expiry_iso}, {expired_days}d ago)."
+                                ),
+                                evidence=snippet,
+                                related_paths=[],
+                                estimated_chars=len(raw_line),
+                                estimated_lines=1,
+                                estimated_tokens_saved=estimate_tokens(raw_line),
+                                pillar4_status=(
+                                    STATUS_PROTECTED_IMMUTABLE_RAIL
+                                    if protected
+                                    else STATUS_RETIREMENT_CANDIDATE
+                                ),
+                                eligible_for_deletion=not protected,
+                                immutable_protected=protected,
+                                recommended_action=(
+                                    "keep_immutable_rail"
+                                    if protected
+                                    else "archive_and_retire_expired_rule"
+                                ),
+                                metadata={
+                                    "reason": fm_reason,
+                                    "expiry_utc": expiry_iso,
+                                    "expired_days": expired_days,
+                                    "is_expired": True,
+                                    "source_kind": "frontmatter",
+                                },
+                            )
+                        )
+
+        # (b) Parse body lines & HTML comments (excluding fenced code blocks).
+        in_fence = False
+        fence_char = ""
+        for idx in range(body_start_idx, len(lines)):
+            raw_line = lines[idx]
+            stripped = raw_line.strip()
+            if not in_fence and stripped.startswith(("```", "~~~")):
+                in_fence = True
+                fence_char = stripped[:3]
+                continue
+            if in_fence:
+                if stripped.startswith(fence_char):
+                    in_fence = False
+                    fence_char = ""
+                continue
+            if not stripped:
+                continue
+            expiry_dt: datetime | None = None
+            for m_exp in _INLINE_EXPIRY_RE.finditer(raw_line):
+                parsed = _parse_expiry_datetime(m_exp.group(1))
+                if parsed is not None:
+                    expiry_dt = parsed
+                    break
+            if expiry_dt is None or expiry_dt >= now_dt:
+                continue
+
+            line_no = idx + 1
+            expiry_iso = (
+                expiry_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            )
+            expired_days = max(0, (now_dt - expiry_dt).days)
+            reason_text = _extract_inline_reason(raw_line)
+            source_kind = "html_comment" if _HTML_COMMENT_RE.search(raw_line) else "body"
+            snippet = stripped if len(stripped) <= 160 else stripped[:157] + "..."
+            fid = _make_finding_id(
+                "exp",
+                {
+                    "path": rel,
+                    "line": line_no,
+                    "expiry_utc": expiry_iso,
+                    "source_kind": source_kind,
+                },
+            )
+            findings.append(
+                PromptAuditFinding(
+                    finding_id=fid,
+                    category=_CATEGORY_EXPIRED_REASON_EXPIRY,
+                    path=rel,
+                    line_start=line_no,
+                    line_end=line_no,
+                    summary=(
+                        f"Expired Reason+Expiry rule ({source_kind}, "
+                        f"expired {expiry_iso}, {expired_days}d ago)."
+                    ),
+                    evidence=snippet,
+                    related_paths=[],
+                    estimated_chars=len(raw_line),
+                    estimated_lines=1,
+                    estimated_tokens_saved=estimate_tokens(raw_line),
+                    pillar4_status=(
+                        STATUS_PROTECTED_IMMUTABLE_RAIL
+                        if protected
+                        else STATUS_RETIREMENT_CANDIDATE
+                    ),
+                    eligible_for_deletion=not protected,
+                    immutable_protected=protected,
+                    recommended_action=(
+                        "keep_immutable_rail"
+                        if protected
+                        else "archive_and_retire_expired_rule"
+                    ),
+                    metadata={
+                        "reason": reason_text,
+                        "expiry_utc": expiry_iso,
+                        "expired_days": expired_days,
+                        "is_expired": True,
+                        "source_kind": source_kind,
+                    },
+                )
+            )
+
+    findings.sort(key=lambda f: (f.path, f.line_start, f.finding_id))
+    return findings
+
+
 def _build_contract_and_effect(
     *,
     activation_mechanism: str,
@@ -1543,8 +1820,8 @@ def _compute_deduped_savings(
                 line_tokens[key] = per_tokens
     return (
         len(line_chars),
-        int(round(sum(line_chars.values()))),
-        int(round(sum(line_tokens.values()))),
+        round(sum(line_chars.values())),
+        round(sum(line_tokens.values())),
     )
 
 

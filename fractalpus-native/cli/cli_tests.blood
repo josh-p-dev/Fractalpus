@@ -114,7 +114,8 @@ test "route version flags and json" {
     assert(std.text.contains(r4.stdout, "\"binary\":\"fractalpus-native\""))
     assert(std.text.contains(r4.stdout, "\"version\":\"0.1.0\""))
     assert(std.text.contains(r4.stdout, "\"blood_toolchain\":\"0.0.23\""))
-    assert(std.text.contains(r4.stdout, "\"crates\":23"))
+    let n = canonical_crates().len()
+    assert(std.text.contains(r4.stdout, "\"crates\":$n"))
     assert(std.text.contains(r4.stdout, "\"unified\":true"))
 }
 
@@ -288,8 +289,11 @@ test "stdio capture run_cli self-test json" {
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 let err = std.sys.Stdio.Capture.stderr_text()?
                 assert(std.text.contains(out, "\"ok\":true"))
-                assert(std.text.contains(out, "\"passed\":23"))
-                assert(std.text.contains(out, "\"total\":23"))
+                let n = canonical_crates().len()
+                assert(std.text.contains(out, "\"passed\":$n"))
+                assert(std.text.contains(out, "\"total\":$n"))
+                assert(std.text.contains(out, "\"autopilot_ipc\""))
+                assert(std.text.contains(out, "\"bus_dispatch\""))
                 assert(std.text.contains(out, "\"kernel\""))
                 assert(std.text.contains(out, "\"hooks\""))
                 assert(std.text.contains(out, "\"bus\""))

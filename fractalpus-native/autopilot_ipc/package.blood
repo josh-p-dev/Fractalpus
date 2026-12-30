@@ -1,0 +1,5 @@
+Package {
+    name: "autopilot_ipc"
+    version: "0.1.0"
+    entry: "autopilot_ipc.main"
+}

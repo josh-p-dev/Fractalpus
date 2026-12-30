@@ -437,6 +437,58 @@ def _get_native_cutover() -> Any:
     return _load_sibling_module("native_cutover")
 
 
+def _get_s0_cutover() -> Any | None:
+    """Lazy-load `fractalpus.hooks_s0_cutover` (pure-stdlib safe, fail-open)."""
+    cached = _MODULE_CACHE.get("hooks_s0_cutover")
+    if cached is not None:
+        return cached
+    try:
+        mod = importlib.import_module("fractalpus.hooks_s0_cutover")
+    except Exception:
+        return None
+    _MODULE_CACHE["hooks_s0_cutover"] = mod
+    return mod
+
+
+def _try_s0_daemon_fallback(
+    payload: dict[str, Any],
+    event: Any,
+) -> dict[str, Any] | None:
+    """Fast-path IPC daemon fallback when opted-in or `<ws>/.ops/hook_daemon.json` exists."""
+    if payload.get("_from_hook_daemon"):
+        return None
+    enabled = _is_truthy_env("FRACTALPUS_USE_HOOK_DAEMON")
+    if not enabled:
+        for raw in _extract_workspace_candidates(payload, event=event):
+            try:
+                if (Path(raw) / ".ops" / "hook_daemon.json").is_file():
+                    enabled = True
+                    break
+            except OSError:
+                continue
+    if not enabled:
+        return None
+    cutover = _get_s0_cutover()
+    if cutover is None:
+        return None
+    try:
+        res = cutover.dispatch_pre_tool_use(
+            dict(payload, _from_hook_daemon=True),
+            allow_native=False,
+            allow_daemon=True,
+            auto_start_daemon=False,
+        )
+        if (
+            getattr(res, "ok", False)
+            and getattr(res, "backend", None) == "ipc_daemon"
+            and isinstance(getattr(res, "response", None), dict)
+        ):
+            return res.response
+    except Exception as exc:
+        _log_stderr("hooks_s0_cutover daemon fallback degraded", f"{type(exc).__name__}: {exc}")
+    return None
+
+
 def resolve_verified_native_hook_binary(
     payload: dict[str, Any] | None = None,
     event: Any | None = None,
@@ -1362,6 +1414,10 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                     if urgent_inbox_ctx:
                         _merge_inbox_context_into_response(native_resp, urgent_inbox_ctx, event=event)
                 return _sanitize_pre_tool_use_response(native_resp, event.harness)
+            if safety_deny is None:
+                daemon_resp = _try_s0_daemon_fallback(payload, event)
+                if daemon_resp is not None:
+                    return _sanitize_pre_tool_use_response(daemon_resp, event.harness)
         else:
             resolve_verified_native_hook_binary(payload, event=event)
 

@@ -40,13 +40,13 @@ def resolve_peer_sniper_model(repo_root: Path | None = None) -> str:
     """Resolve the configured cross-family peer sniper model from SSOT config."""
     try:
         cfg_loader = load_plugin_script("config_loader")
-        cfg = cfg_loader.load_config(repo_root=repo_root)
+        cfg = cfg_loader.load_config(repo_root)
         models = cfg.get("models") if isinstance(cfg, dict) else {}
         if isinstance(models, dict):
             slug = str(models.get("peer_sniper") or "").strip()
-            if slug:
+            if slug and not slug.lower().startswith("gemini"):
                 return slug
-    except (OSError, ValueError, KeyError, AttributeError, ImportError):
+    except (OSError, ValueError, KeyError, AttributeError, ImportError, TypeError):
         slug = ""
     try:
         portable = load_plugin_script("invoke_astra_portable")

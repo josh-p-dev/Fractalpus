@@ -77,6 +77,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "memory_cone_s0",
         "disjoint_glob_s0",
         "release_verify_s0",
+        "bus_router_s0",
         "world_state_delta_s0",
         "sys_ffi",
         "cli",

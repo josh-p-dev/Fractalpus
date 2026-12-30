@@ -1,32 +1,40 @@
 """Fast-spawn orchestration, receipt schema, and non-blocking async enrichment queue."""
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import queue
 import re
 import sys
 import threading
 import time
-from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fractalpus.bus.blood_dispatch_bridge import (
+    arbitrate_fast_spawn,
+    check_disjoint_wave,
+    reserve_slot,
+)
 
 __all__ = [
-    "AsyncEnrichmentQueue",
     "DEFAULT_ENRICHMENT_TASKS",
+    "AsyncEnrichmentQueue",
     "FastSpawnError",
     "FastSpawnReceipt",
+    "check_fast_spawn_wave_disjoint",
     "fast_spawn",
     "handle_launch_one_fast_spawn",
     "is_fast_spawn_enabled",
     "is_valid_conversation_uuid",
+    "reserve_fast_spawn_slot",
     "validate_conversation_id",
 ]
 
@@ -61,6 +69,9 @@ class FastSpawnReceipt:
     conversation_id: str
     worktree_path: str
     slot: str = ""
+    s0_backend: str = "python_fallback"
+    s0_latency_us: float = 0.0
+    s0_dispatch_target: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize receipt to a JSON-compatible dict."""
@@ -99,7 +110,7 @@ class AsyncEnrichmentQueue:
                     for cb in callbacks:
                         try:
                             cb(payload)
-                        except Exception:
+                        except Exception:  # noqa: BLE001
                             item_failed = True
                     with self._lock:
                         if item_failed:
@@ -170,7 +181,7 @@ def _enrich_scar_formatting(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         slot = str(payload.get("slot") or "")
         return {"task": "scar_formatting", "ok": True, "slot": slot}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"task": "scar_formatting", "ok": False, "error": str(exc)}
 
 
@@ -179,7 +190,7 @@ def _enrich_capability_hints(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         repo_root = str(payload.get("repo_root") or "")
         return {"task": "capability_hints", "ok": True, "repo_root": repo_root}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"task": "capability_hints", "ok": False, "error": str(exc)}
 
 
@@ -188,7 +199,7 @@ def _enrich_gh_label_sync(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         slot = str(payload.get("slot") or "")
         return {"task": "gh_label_sync", "ok": True, "slot": slot, "deferred": True}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"task": "gh_label_sync", "ok": False, "error": str(exc)}
 
 
@@ -209,9 +220,7 @@ def is_fast_spawn_enabled(args: Any = None, *, env: Mapping[str, str] | None = N
             return False
     source_env = os.environ if env is None else env
     raw = source_env.get("FRACTALPUS_FAST_SPAWN")
-    if raw is not None and str(raw).strip().lower() in _FAST_SPAWN_FALSE_VALUES:
-        return False
-    return True
+    return not (raw is not None and str(raw).strip().lower() in _FAST_SPAWN_FALSE_VALUES)
 
 
 def _enrich_shift_card_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
@@ -241,7 +250,7 @@ def _enrich_shift_card_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
         tmp_path.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_path, out_path)
         return {"task": "shift_card_telemetry", "ok": True, "written": True, "path": str(out_path)}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"task": "shift_card_telemetry", "ok": False, "error": str(exc)}
 
 
@@ -332,7 +341,7 @@ def _discover_cs_rpc_endpoint(
         store_addr, store_csrf = load_fresh_cs_endpoint(ops_dir=repo_root / ".ops")
         if store_addr:
             return _normalize_create_conversation_url(store_addr), (eff_csrf or store_csrf)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     return "", eff_csrf
@@ -438,6 +447,24 @@ def _default_thin_dispatch(conversation_id: str, worktree_path: str, prompt: str
     }
 
 
+def reserve_fast_spawn_slot(
+    slot: str,
+    owned_globs: list[str] | None = None,
+    active_reservations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Reserve a fast-spawn slot and its owned globs via the S0 router bridge."""
+    return reserve_slot(
+        slot,
+        owned_globs=owned_globs,
+        active_reservations=active_reservations,
+    )
+
+
+def check_fast_spawn_wave_disjoint(tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Verify pairwise slot and glob disjointness for a fast-spawn wave via the S0 router bridge."""
+    return check_disjoint_wave(tasks)
+
+
 def fast_spawn(
     *,
     slot: str,
@@ -459,6 +486,8 @@ def fast_spawn(
     tags: list[str] | None = None,
     allow_synthetic: bool = False,
     dry_run: bool = False,
+    owned_globs: list[str] | None = None,
+    active_reservations: list[dict[str, Any]] | None = None,
 ) -> FastSpawnReceipt:
     """Spawn a slot via resident bus daemon, validated warm pool, or CreateConversation RPC.
 
@@ -469,34 +498,68 @@ def fast_spawn(
     resolved_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
     eff_allow_synthetic = bool(allow_synthetic or dry_run)
 
+    if active_reservations is not None:
+        reservation = reserve_slot(
+            slot,
+            owned_globs=owned_globs,
+            active_reservations=active_reservations,
+        )
+        if not reservation.get("reserved", False):
+            raise FastSpawnError(
+                f"Slot reservation collision for {slot!r}: {reservation.get('conflicts', [])}"
+            )
+
+    daemon_alive = False
     if use_daemon:
         try:
             from fractalpus.bus.daemon import is_daemon_alive, send_daemon_request
 
-            if is_daemon_alive(state_path=state_path, repo_root=resolved_root):
-                resp = send_daemon_request(
-                    "fast_spawn",
-                    {
-                        "slot": slot,
-                        "title": title,
-                        "prompt": prompt,
-                        "branch_name": branch_name,
-                    },
-                    state_path=state_path,
-                    repo_root=resolved_root,
-                    timeout_s=timeout_s,
+            daemon_alive = bool(is_daemon_alive(state_path=state_path, repo_root=resolved_root))
+        except Exception:  # noqa: BLE001
+            daemon_alive = False
+
+    arb = arbitrate_fast_spawn(
+        slot,
+        daemon_alive=daemon_alive,
+        pool_available=pool is not None,
+        worktree_ready=pool is not None,
+        allow_synthetic=eff_allow_synthetic,
+        fast_spawn_enabled=True,
+    )
+    s0_backend = str(arb.get("backend", "python_fallback"))
+    s0_latency_us = float(arb.get("elapsed_us", 0.0) or 0.0)
+    s0_dispatch_target = str(arb.get("dispatch_target", ""))
+
+    if use_daemon and daemon_alive:
+        try:
+            from fractalpus.bus.daemon import send_daemon_request
+
+            resp = send_daemon_request(
+                "fast_spawn",
+                {
+                    "slot": slot,
+                    "title": title,
+                    "prompt": prompt,
+                    "branch_name": branch_name,
+                },
+                state_path=state_path,
+                repo_root=resolved_root,
+                timeout_s=timeout_s,
+            )
+            if isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("receipt"), dict):
+                receipt = FastSpawnReceipt(**resp["receipt"])
+                receipt.conversation_id = validate_conversation_id(
+                    receipt.conversation_id,
+                    source="bus_daemon",
+                    allow_synthetic=eff_allow_synthetic,
                 )
-                if isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("receipt"), dict):
-                    receipt = FastSpawnReceipt(**resp["receipt"])
-                    receipt.conversation_id = validate_conversation_id(
-                        receipt.conversation_id,
-                        source="bus_daemon",
-                        allow_synthetic=eff_allow_synthetic,
-                    )
-                    return receipt
+                receipt.s0_backend = s0_backend
+                receipt.s0_latency_us = s0_latency_us
+                receipt.s0_dispatch_target = s0_dispatch_target
+                return receipt
         except FastSpawnError:
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
 
     cold_start_ms = 0.0
@@ -631,6 +694,9 @@ def fast_spawn(
         conversation_id=conversation_id,
         worktree_path=worktree_path,
         slot=slot,
+        s0_backend=s0_backend,
+        s0_latency_us=s0_latency_us,
+        s0_dispatch_target=s0_dispatch_target,
     )
 
 

@@ -16,6 +16,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from fractalpus.ghost_hands.daw_orchestral_mixer import (
+    DawOrchestralMixerAdapter,
+    OrchestralMixerSpec,
+)
 from fractalpus.ghost_hands.mosaic_pip_v2 import (
     MosaicPipControlCenter,
     resolve_airlocked_capture_path,
@@ -489,6 +493,7 @@ class StudioPipeline:
         repo_root: Path | str = ".",
         seat_id: str | None = None,
         seat_kind: str = "hdesk",
+        register_default_audio_mixer: bool = False,
         visual_recovery: DeoptRecoveryLoop | None = None,
     ) -> None:
         self.pipeline_id = pipeline_id
@@ -508,6 +513,19 @@ class StudioPipeline:
             modal_detector=ModalInterruptDetector(),
             policy=RecoveryPolicy(),
         )
+        if register_default_audio_mixer:
+            self.register_daw_orchestral_mixer()
+
+    def register_daw_orchestral_mixer(
+        self,
+        spec: OrchestralMixerSpec | None = None,
+        *,
+        backend: str = "x11_xtest",
+    ) -> DawOrchestralMixerAdapter:
+        """Register ``DawOrchestralMixerAdapter`` for ``stage_6_audio_render_and_verify``."""
+        adapter = DawOrchestralMixerAdapter(spec=spec, backend=backend)
+        self.register_adapter(adapter, role="audio_render")
+        return adapter
 
     def recover_stage_visual_drift(
         self,
@@ -720,6 +738,24 @@ def run_stage_7_mux_and_qa(
     pipeline: StudioPipeline | None = None,
 ) -> StudioReceipt:
     return _run_single_stage("stage_7_mux_and_qa", context=context, pipeline=pipeline)
+
+
+def create_orchestral_studio_pipeline(
+    *,
+    spec: OrchestralMixerSpec | None = None,
+    backend: str = "x11_xtest",
+    pipeline_id: str = "orchestral_studio_pipeline",
+    watch_server: WatchServer | None = None,
+    repo_root: Path | str = ".",
+) -> StudioPipeline:
+    """Create a ``StudioPipeline`` pre-wired with ``DawOrchestralMixerAdapter``."""
+    pipeline = StudioPipeline(
+        pipeline_id=pipeline_id,
+        watch_server=watch_server,
+        repo_root=repo_root,
+    )
+    pipeline.register_daw_orchestral_mixer(spec=spec, backend=backend)
+    return pipeline
 
 
 def run_studio_pipeline(

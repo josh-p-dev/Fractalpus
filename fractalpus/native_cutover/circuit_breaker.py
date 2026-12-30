@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import math
 import os
 import random
+import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -13,6 +15,8 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
 _BREAKER_LOCK_TIMEOUT_S = 2.0
@@ -29,6 +33,145 @@ _TRANSIENT_LOCK_TOKENS: tuple[str, ...] = (
     "lock_contention",
     "transient_lock",
 )
+_S0_DISABLE_TOKENS: frozenset[str] = frozenset({"0", "disabled", "off"})
+_S0_BIN_REL_PATHS: tuple[tuple[str, ...], ...] = (
+    ("fractalpus-native", "cutover_oracle_s0", "build", "cutover_oracle_s0"),
+    ("fractalpus-native", "cutover_oracle_s0", "target", "release", "cutover_oracle_s0"),
+    ("fractalpus-native", "cutover_oracle_s0", "cutover_oracle_s0"),
+    ("fractalpus-native", "build", "cutover_oracle_s0"),
+)
+
+
+def discover_cutover_oracle_s0_binary(repo_root: Path | str | None = None) -> Path | None:
+    """Locate the compiled Pure-Blood S0 ``cutover_oracle_s0`` binary if available.
+
+    Returns ``None`` when disabled via ``FRACTALPUS_CUTOVER_ORACLE_S0_BIN``
+    (``"0"``, ``"disabled"``, ``"off"``) or when no compiled binary is present.
+    """
+    env_raw = os.environ.get("FRACTALPUS_CUTOVER_ORACLE_S0_BIN", "").strip()
+    if env_raw:
+        if env_raw.lower() in _S0_DISABLE_TOKENS:
+            return None
+        cand = Path(env_raw).expanduser()
+        try:
+            return cand if cand.is_file() else None
+        except OSError:
+            return None
+
+    root = (
+        Path(repo_root).resolve()
+        if repo_root is not None
+        else Path(__file__).resolve().parents[2]
+    )
+    suffixes = (".exe", "") if os.name == "nt" else ("", ".exe")
+    for rel_parts in _S0_BIN_REL_PATHS:
+        base = root.joinpath(*rel_parts)
+        for suffix in suffixes:
+            cand = Path(f"{base}{suffix}") if suffix else base
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def _compute_breaker_receipt_sha256(
+    action: str,
+    target: str,
+    state: TargetBreakerState,
+    now_epoch: float,
+) -> str:
+    canonical = json.dumps(
+        {
+            "action": str(action),
+            "target": str(target),
+            "now_epoch": float(now_epoch),
+            "state": state.to_dict(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def evaluate_breaker_transition_s0(
+    *,
+    action: str,
+    target: str,
+    now_epoch: float,
+    failure_threshold: int,
+    cooldown_seconds: float,
+    state: TargetBreakerState | Mapping[str, Any],
+    reason: str = "",
+    immediate_open: bool = False,
+    error_category: str = "execution",
+    binary_path: Path | str | None = None,
+    timeout_s: float = 2.0,
+) -> dict[str, Any] | None:
+    """Invoke ``cutover_oracle_s0 breaker-eval`` and return the parsed transition result.
+
+    Returns ``None`` on any unavailability, timeout, non-zero exit, or invalid output
+    so callers can seamlessly fall back to pure-Python evaluation.
+    """
+    if binary_path is not None:
+        bin_path = Path(binary_path)
+        try:
+            if not bin_path.is_file():
+                return None
+        except OSError:
+            return None
+    else:
+        bin_path = discover_cutover_oracle_s0_binary()
+        if bin_path is None:
+            return None
+
+    state_dict = (
+        state.to_dict() if isinstance(state, TargetBreakerState) else dict(state)
+    )
+    payload = {
+        "action": str(action),
+        "target": str(target),
+        "now_epoch": float(now_epoch),
+        "failure_threshold": int(failure_threshold),
+        "cooldown_seconds": float(cooldown_seconds),
+        "state": state_dict,
+        "reason": str(reason),
+        "immediate_open": bool(immediate_open),
+        "error_category": str(error_category or "execution").strip().lower() or "execution",
+    }
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "breaker-eval"],
+            input=json.dumps(payload, separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        parsed = json.loads(proc.stdout, parse_constant=_reject_json_constant)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or not parsed.get("ok"):
+        return None
+    raw_state = parsed.get("state")
+    if not isinstance(raw_state, Mapping):
+        return None
+    try:
+        TargetBreakerState.from_dict(raw_state)
+    except (TypeError, ValueError):
+        return None
+    return parsed
 
 
 def is_transient_lock_contention(reason: str) -> bool:
@@ -316,6 +459,8 @@ class NativeCircuitBreaker:
         self.cooldown_seconds = float(cooldown_seconds)
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self.corrupt_state_file: bool = False
+        self.last_engine: str = "python_fallback"
+        self.last_receipt_sha256: str = ""
 
     def _now(self) -> float:
         return float(self._clock())
@@ -417,9 +562,108 @@ class NativeCircuitBreaker:
         prev_failures = state.failure_count
         normalized_category = str(error_category or "execution").strip().lower() or "execution"
 
+        s0_res = evaluate_breaker_transition_s0(
+            action="record_failure",
+            target=target,
+            now_epoch=now,
+            failure_threshold=self.failure_threshold,
+            cooldown_seconds=self.cooldown_seconds,
+            state=state,
+            reason=str(reason),
+            immediate_open=bool(immediate_open),
+            error_category=normalized_category,
+        )
+        if s0_res is not None:
+            engine = str(s0_res.get("engine") or "blood_s0")
+            receipt_sha256 = str(s0_res.get("receipt_sha256") or "")
+            self.last_engine = engine
+            self.last_receipt_sha256 = receipt_sha256
+            new_state = TargetBreakerState.from_dict(s0_res["state"])
+            fatal = bool(s0_res.get("fatal", True))
+            ignored_reason = str(s0_res.get("ignored_reason") or "")
+            changed = bool(s0_res.get("changed", False))
+
+            if not fatal:
+                state_snapshot = f"{previous_state.value}:failures={prev_failures}"
+                emit_kwargs: dict[str, Any] = {
+                    "action": "non_fatal_failure_ignored",
+                    "before": state_snapshot,
+                    "after": state_snapshot,
+                    "receipt_id": f"cb_non_fatal:{target}:{normalized_category}:{prev_failures}",
+                    "effective": False,
+                    "crashed": False,
+                    "ops_dir": self.state_path.parent,
+                    "detail": {
+                        "subject": target,
+                        "previous_state": previous_state.value,
+                        "new_state": previous_state.value,
+                        "immediate_open": False,
+                        "reason": str(reason),
+                        "error_category": normalized_category,
+                        "fatal": False,
+                        "engine": engine,
+                        "receipt_sha256": receipt_sha256,
+                    },
+                }
+                return new_state, emit_kwargs
+
+            if ignored_reason == "transient_lock_contention" or (
+                not changed and not immediate_open and is_transient_lock_contention(reason)
+            ):
+                state_snapshot = f"{previous_state.value}:failures={prev_failures}"
+                emit_kwargs = {
+                    "action": "transient_lock_contention",
+                    "before": state_snapshot,
+                    "after": state_snapshot,
+                    "receipt_id": f"cb_contention:{target}:{prev_failures}",
+                    "effective": False,
+                    "crashed": False,
+                    "ops_dir": self.state_path.parent,
+                    "detail": {
+                        "subject": target,
+                        "previous_state": previous_state.value,
+                        "new_state": previous_state.value,
+                        "immediate_open": False,
+                        "reason": str(reason),
+                        "error_category": normalized_category,
+                        "engine": engine,
+                        "receipt_sha256": receipt_sha256,
+                    },
+                }
+                return new_state, emit_kwargs
+
+            targets[target] = new_state
+            self._persist(targets)
+            before = f"{previous_state.value}:failures={prev_failures}"
+            after = f"{new_state.state.value}:failures={new_state.failure_count}"
+            emit_kwargs = {
+                "action": "record_failure",
+                "before": before,
+                "after": after,
+                "receipt_id": f"cb_failure:{target}:{new_state.failure_count}",
+                "effective": bool(before != after),
+                "ops_dir": self.state_path.parent,
+                "detail": {
+                    "subject": target,
+                    "previous_state": previous_state.value,
+                    "new_state": new_state.state.value,
+                    "immediate_open": bool(immediate_open),
+                    "reason": str(reason),
+                    "error_category": normalized_category,
+                    "fatal": True,
+                    "engine": engine,
+                    "receipt_sha256": receipt_sha256,
+                },
+            }
+            return new_state, emit_kwargs
+
+        self.last_engine = "python_fallback"
         if normalized_category in NON_FATAL_ERROR_CATEGORIES:
+            self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+                "record_failure", target, state, now
+            )
             state_snapshot = f"{previous_state.value}:failures={prev_failures}"
-            emit_kwargs: dict[str, Any] = {
+            emit_kwargs = {
                 "action": "non_fatal_failure_ignored",
                 "before": state_snapshot,
                 "after": state_snapshot,
@@ -435,11 +679,15 @@ class NativeCircuitBreaker:
                     "reason": str(reason),
                     "error_category": normalized_category,
                     "fatal": False,
+                    "engine": "python_fallback",
                 },
             }
             return state, emit_kwargs
 
         if not immediate_open and is_transient_lock_contention(reason):
+            self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+                "record_failure", target, state, now
+            )
             state_snapshot = f"{previous_state.value}:failures={prev_failures}"
             emit_kwargs = {
                 "action": "transient_lock_contention",
@@ -456,6 +704,7 @@ class NativeCircuitBreaker:
                     "immediate_open": False,
                     "reason": str(reason),
                     "error_category": normalized_category,
+                    "engine": "python_fallback",
                 },
             }
             return state, emit_kwargs
@@ -476,6 +725,9 @@ class NativeCircuitBreaker:
 
         targets[target] = state
         self._persist(targets)
+        self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+            "record_failure", target, state, now
+        )
         before = f"{previous_state.value}:failures={prev_failures}"
         after = f"{state.state.value}:failures={state.failure_count}"
         emit_kwargs = {
@@ -493,6 +745,7 @@ class NativeCircuitBreaker:
                 "reason": str(reason),
                 "error_category": normalized_category,
                 "fatal": True,
+                "engine": "python_fallback",
             },
         }
         return state, emit_kwargs
@@ -528,22 +781,37 @@ class NativeCircuitBreaker:
                 allowed = False
             else:
                 state = targets.get(target)
-                if state is None or state.state == CircuitState.CLOSED:
-                    allowed = True
-                else:
-                    now = self._now()
-                    if state.state == CircuitState.OPEN:
+                current_state = (
+                    state if state is not None else TargetBreakerState(target=target)
+                )
+                now = self._now()
+                s0_res = evaluate_breaker_transition_s0(
+                    action="allow_native",
+                    target=target,
+                    now_epoch=now,
+                    failure_threshold=self.failure_threshold,
+                    cooldown_seconds=self.cooldown_seconds,
+                    state=current_state,
+                )
+                if s0_res is not None:
+                    engine = str(s0_res.get("engine") or "blood_s0")
+                    receipt_sha256 = str(s0_res.get("receipt_sha256") or "")
+                    self.last_engine = engine
+                    self.last_receipt_sha256 = receipt_sha256
+                    allowed = bool(s0_res.get("allowed", False))
+                    changed = bool(s0_res.get("changed", False))
+                    new_state = TargetBreakerState.from_dict(s0_res["state"])
+                    if changed:
+                        targets[target] = new_state
+                        self._persist(targets)
                         if (
-                            state.opened_at_epoch is not None
-                            and (now - state.opened_at_epoch) >= self.cooldown_seconds
-                            and not state.probe_in_flight
+                            current_state.state == CircuitState.OPEN
+                            and new_state.state == CircuitState.HALF_OPEN
                         ):
-                            state.state = CircuitState.HALF_OPEN
-                            state.probe_in_flight = True
-                            targets[target] = state
-                            self._persist(targets)
                             pending_emit = {
-                                "action": "open_to_half_open",
+                                "action": str(
+                                    s0_res.get("transition_action") or "open_to_half_open"
+                                ),
                                 "before": "OPEN",
                                 "after": "HALF_OPEN:probe_in_flight=True",
                                 "receipt_id": f"cb_half_open:{target}:{int(now)}",
@@ -554,11 +822,71 @@ class NativeCircuitBreaker:
                                     "previous_state": "OPEN",
                                     "new_state": "HALF_OPEN",
                                     "probe_in_flight": True,
+                                    "engine": engine,
+                                    "receipt_sha256": receipt_sha256,
                                 },
                             }
-                            allowed = True
-                    elif state.state == CircuitState.HALF_OPEN:
-                        if not state.probe_in_flight:
+                        elif (
+                            current_state.state == CircuitState.HALF_OPEN
+                            and new_state.probe_in_flight
+                        ):
+                            pending_emit = {
+                                "action": str(
+                                    s0_res.get("transition_action")
+                                    or "half_open_probe_acquired"
+                                ),
+                                "before": "HALF_OPEN:probe_in_flight=False",
+                                "after": "HALF_OPEN:probe_in_flight=True",
+                                "receipt_id": f"cb_probe:{target}:{int(now)}",
+                                "effective": True,
+                                "ops_dir": self.state_path.parent,
+                                "detail": {
+                                    "subject": target,
+                                    "previous_state": "HALF_OPEN",
+                                    "new_state": "HALF_OPEN",
+                                    "probe_in_flight": True,
+                                    "engine": engine,
+                                    "receipt_sha256": receipt_sha256,
+                                },
+                            }
+                else:
+                    self.last_engine = "python_fallback"
+                    if state is None or state.state == CircuitState.CLOSED:
+                        allowed = True
+                        self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+                            "allow_native", target, current_state, now
+                        )
+                    else:
+                        if state.state == CircuitState.OPEN:
+                            if (
+                                state.opened_at_epoch is not None
+                                and (now - state.opened_at_epoch) >= self.cooldown_seconds
+                                and not state.probe_in_flight
+                            ):
+                                state.state = CircuitState.HALF_OPEN
+                                state.probe_in_flight = True
+                                targets[target] = state
+                                self._persist(targets)
+                                pending_emit = {
+                                    "action": "open_to_half_open",
+                                    "before": "OPEN",
+                                    "after": "HALF_OPEN:probe_in_flight=True",
+                                    "receipt_id": f"cb_half_open:{target}:{int(now)}",
+                                    "effective": True,
+                                    "ops_dir": self.state_path.parent,
+                                    "detail": {
+                                        "subject": target,
+                                        "previous_state": "OPEN",
+                                        "new_state": "HALF_OPEN",
+                                        "probe_in_flight": True,
+                                        "engine": "python_fallback",
+                                    },
+                                }
+                                allowed = True
+                        elif (
+                            state.state == CircuitState.HALF_OPEN
+                            and not state.probe_in_flight
+                        ):
                             state.probe_in_flight = True
                             targets[target] = state
                             self._persist(targets)
@@ -574,9 +902,13 @@ class NativeCircuitBreaker:
                                     "previous_state": "HALF_OPEN",
                                     "new_state": "HALF_OPEN",
                                     "probe_in_flight": True,
+                                    "engine": "python_fallback",
                                 },
                             }
                             allowed = True
+                        self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+                            "allow_native", target, state, now
+                        )
         finally:
             _release_breaker_lock(lock_path)
         if pending_emit is not None:
@@ -594,12 +926,29 @@ class NativeCircuitBreaker:
             state = targets.get(target, TargetBreakerState(target=target))
             prev_state = state.state
             prev_failures = state.failure_count
-            state.state = CircuitState.CLOSED
-            state.failure_count = 0
-            state.opened_at_epoch = None
-            state.immediate_open = False
-            state.probe_in_flight = False
-            state.last_success_epoch = now
+            s0_res = evaluate_breaker_transition_s0(
+                action="record_success",
+                target=target,
+                now_epoch=now,
+                failure_threshold=self.failure_threshold,
+                cooldown_seconds=self.cooldown_seconds,
+                state=state,
+            )
+            if s0_res is not None:
+                state = TargetBreakerState.from_dict(s0_res["state"])
+                self.last_engine = str(s0_res.get("engine") or "blood_s0")
+                self.last_receipt_sha256 = str(s0_res.get("receipt_sha256") or "")
+            else:
+                state.state = CircuitState.CLOSED
+                state.failure_count = 0
+                state.opened_at_epoch = None
+                state.immediate_open = False
+                state.probe_in_flight = False
+                state.last_success_epoch = now
+                self.last_engine = "python_fallback"
+                self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+                    "record_success", target, state, now
+                )
             targets[target] = state
             self._persist(targets)
             before = f"{prev_state.value}:failures={prev_failures}"
@@ -615,6 +964,7 @@ class NativeCircuitBreaker:
                     "subject": target,
                     "previous_state": prev_state.value,
                     "new_state": "CLOSED",
+                    "engine": self.last_engine,
                 },
             }
         finally:
@@ -700,6 +1050,10 @@ class NativeCircuitBreaker:
         try:
             if target is None:
                 self._persist({})
+                self.last_engine = "python_fallback"
+                self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+                    "reset", "all", TargetBreakerState(target="all"), self._now()
+                )
                 pending_emit = {
                     "action": "reset",
                     "before": "breaker_state",
@@ -707,13 +1061,32 @@ class NativeCircuitBreaker:
                     "receipt_id": "cb_reset:all",
                     "effective": True,
                     "ops_dir": self.state_path.parent,
-                    "detail": {"subject": "all"},
+                    "detail": {"subject": "all", "engine": self.last_engine},
                 }
             else:
                 targets, corrupt = self._load_targets()
                 if corrupt:
                     targets = {}
-                targets[target] = TargetBreakerState(target=target)
+                current_state = targets.get(target, TargetBreakerState(target=target))
+                now = self._now()
+                s0_res = evaluate_breaker_transition_s0(
+                    action="reset",
+                    target=target,
+                    now_epoch=now,
+                    failure_threshold=self.failure_threshold,
+                    cooldown_seconds=self.cooldown_seconds,
+                    state=current_state,
+                )
+                if s0_res is not None:
+                    targets[target] = TargetBreakerState.from_dict(s0_res["state"])
+                    self.last_engine = str(s0_res.get("engine") or "blood_s0")
+                    self.last_receipt_sha256 = str(s0_res.get("receipt_sha256") or "")
+                else:
+                    targets[target] = TargetBreakerState(target=target)
+                    self.last_engine = "python_fallback"
+                    self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+                        "reset", target, targets[target], now
+                    )
                 self._persist(targets)
                 pending_emit = {
                     "action": "reset",
@@ -722,7 +1095,7 @@ class NativeCircuitBreaker:
                     "receipt_id": f"cb_reset:{target}",
                     "effective": True,
                     "ops_dir": self.state_path.parent,
-                    "detail": {"subject": target},
+                    "detail": {"subject": target, "engine": self.last_engine},
                 }
         finally:
             _release_breaker_lock(lock_path)

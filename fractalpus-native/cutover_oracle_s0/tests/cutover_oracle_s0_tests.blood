@@ -1,0 +1,103 @@
+namespace cutover_oracle_s0
+
+test "sha256 NIST vectors" {
+    assert(sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "breaker_eval allow_native, open_to_half_open, probe_in_flight, record_success" {
+    let closed_allow = "{\"action\":\"allow_native\",\"target\":\"bus\",\"now_epoch\":100.0,\"failure_threshold\":3,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"CLOSED\",\"failure_count\":0,\"last_failure_epoch\":null,\"last_failure_reason\":null,\"opened_at_epoch\":null,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":null,\"immediate_open\":false,\"error_category\":null}"
+    let out1 = breaker_eval_json(closed_allow)
+    assert(std.text.contains(out1, "\"ok\":true"))
+    assert(std.text.contains(out1, "\"engine\":\"blood_s0\""))
+    assert(std.text.contains(out1, "\"target\":\"bus\""))
+    assert(std.text.contains(out1, "\"allowed\":true"))
+    assert(std.text.contains(out1, "\"changed\":false"))
+
+    let open_cooldown = "{\"action\":\"allow_native\",\"target\":\"bus\",\"now_epoch\":140.0,\"failure_threshold\":3,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"OPEN\",\"failure_count\":3,\"last_failure_epoch\":100.0,\"last_failure_reason\":\"boom\",\"opened_at_epoch\":100.0,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":null,\"immediate_open\":false,\"error_category\":null}"
+    let out2 = breaker_eval_json(open_cooldown)
+    assert(std.text.contains(out2, "\"allowed\":true"))
+    assert(std.text.contains(out2, "\"changed\":true"))
+    assert(std.text.contains(out2, "\"transition_action\":\"open_to_half_open\""))
+    assert(std.text.contains(out2, "\"state\":\"HALF_OPEN\""))
+    assert(std.text.contains(out2, "\"probe_in_flight\":true"))
+
+    let half_open_busy = "{\"action\":\"allow_native\",\"target\":\"bus\",\"now_epoch\":141.0,\"failure_threshold\":3,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"HALF_OPEN\",\"failure_count\":3,\"last_failure_epoch\":100.0,\"last_failure_reason\":\"boom\",\"opened_at_epoch\":100.0,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":true},\"reason\":null,\"immediate_open\":false,\"error_category\":null}"
+    let out3 = breaker_eval_json(half_open_busy)
+    assert(std.text.contains(out3, "\"allowed\":false"))
+    assert(std.text.contains(out3, "\"changed\":false"))
+
+    let rec_ok = "{\"action\":\"record_success\",\"target\":\"bus\",\"now_epoch\":142.0,\"failure_threshold\":3,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"HALF_OPEN\",\"failure_count\":3,\"last_failure_epoch\":100.0,\"last_failure_reason\":\"boom\",\"opened_at_epoch\":100.0,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":true},\"reason\":null,\"immediate_open\":false,\"error_category\":null}"
+    let out4 = breaker_eval_json(rec_ok)
+    assert(std.text.contains(out4, "\"state\":\"CLOSED\""))
+    assert(std.text.contains(out4, "\"failure_count\":0"))
+    assert(std.text.contains(out4, "\"probe_in_flight\":false"))
+}
+
+test "breaker_eval non-fatal, transient lock, failure threshold, reset" {
+    let non_fatal = "{\"action\":\"record_failure\",\"target\":\"bus\",\"now_epoch\":200.0,\"failure_threshold\":2,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"CLOSED\",\"failure_count\":0,\"last_failure_epoch\":null,\"last_failure_reason\":null,\"opened_at_epoch\":null,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":\"bad input\",\"immediate_open\":false,\"error_category\":\"validation\"}"
+    let out_nf = breaker_eval_json(non_fatal)
+    assert(std.text.contains(out_nf, "\"changed\":false"))
+    assert(std.text.contains(out_nf, "\"fatal\":false"))
+    assert(std.text.contains(out_nf, "\"transition_action\":\"non_fatal_failure_ignored\""))
+
+    let transient = "{\"action\":\"record_failure\",\"target\":\"bus\",\"now_epoch\":201.0,\"failure_threshold\":2,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"CLOSED\",\"failure_count\":0,\"last_failure_epoch\":null,\"last_failure_reason\":null,\"opened_at_epoch\":null,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":\"Hit BREAKER_LOCK_TIMEOUT on sqlite\",\"immediate_open\":false,\"error_category\":null}"
+    let out_tr = breaker_eval_json(transient)
+    assert(std.text.contains(out_tr, "\"changed\":false"))
+    assert(std.text.contains(out_tr, "\"fatal\":false"))
+    assert(std.text.contains(out_tr, "\"transition_action\":\"transient_lock_contention\""))
+
+    let fatal_trip = "{\"action\":\"record_failure\",\"target\":\"bus\",\"now_epoch\":202.0,\"failure_threshold\":2,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"CLOSED\",\"failure_count\":1,\"last_failure_epoch\":199.0,\"last_failure_reason\":\"err1\",\"opened_at_epoch\":null,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":\"err2\",\"immediate_open\":false,\"error_category\":null}"
+    let out_open = breaker_eval_json(fatal_trip)
+    assert(std.text.contains(out_open, "\"state\":\"OPEN\""))
+    assert(std.text.contains(out_open, "\"failure_count\":2"))
+    assert(std.text.contains(out_open, "\"fatal\":true"))
+    assert(std.text.contains(out_open, "\"allowed\":false"))
+
+    let reset_req = "{\"action\":\"reset\",\"target\":\"bus\",\"now_epoch\":205.0,\"failure_threshold\":2,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"OPEN\",\"failure_count\":2,\"last_failure_epoch\":202.0,\"last_failure_reason\":\"err2\",\"opened_at_epoch\":202.0,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":null,\"immediate_open\":false,\"error_category\":null}"
+    let out_reset = breaker_eval_json(reset_req)
+    assert(std.text.contains(out_reset, "\"state\":\"CLOSED\""))
+    assert(std.text.contains(out_reset, "\"failure_count\":0"))
+}
+
+test "parity_eval exact match and tripwire fallback" {
+    let exact = "{\"target\":\"bus\",\"min_parity_rate\":0.95,\"max_mismatch_count\":0,\"pairs\":[{\"vector_id\":\"v1\",\"baseline_exit_code\":0,\"baseline_verdict\":\"PASS\",\"baseline_ok\":true,\"candidate_exit_code\":0,\"candidate_verdict\":\"PASS\",\"candidate_ok\":true}]}"
+    let out_exact = parity_eval_json(exact)
+    assert(std.text.contains(out_exact, "\"ok\":true"))
+    assert(std.text.contains(out_exact, "\"engine\":\"blood_s0\""))
+    assert(std.text.contains(out_exact, "\"exact_match\":true"))
+    assert(std.text.contains(out_exact, "\"fallback_triggered\":false"))
+    assert(std.text.contains(out_exact, "\"tripwire_reason\":\"parity_ok\""))
+    assert(std.text.contains(out_exact, "\"mismatched_vector_ids\":[]"))
+
+    let empty = "{\"target\":\"bus\",\"min_parity_rate\":0.95,\"max_mismatch_count\":0,\"pairs\":[]}"
+    let out_empty = parity_eval_json(empty)
+    assert(std.text.contains(out_empty, "\"ok\":true"))
+    assert(std.text.contains(out_empty, "\"exact_match\":false"))
+    assert(std.text.contains(out_empty, "\"fallback_triggered\":true"))
+    assert(std.text.contains(out_empty, "\"tripwire_reason\":\"empty_parity_vectors\""))
+
+    let drift = "{\"target\":\"bus\",\"min_parity_rate\":0.95,\"max_mismatch_count\":0,\"pairs\":[{\"vector_id\":\"v1\",\"baseline_exit_code\":0,\"baseline_verdict\":\"PASS\",\"baseline_ok\":true,\"candidate_exit_code\":1,\"candidate_verdict\":\"FAIL\",\"candidate_ok\":false}]}"
+    let out_drift = parity_eval_json(drift)
+    assert(std.text.contains(out_drift, "\"ok\":true"))
+    assert(std.text.contains(out_drift, "\"exact_match\":false"))
+    assert(std.text.contains(out_drift, "\"fallback_triggered\":true"))
+    assert(std.text.contains(out_drift, "\"mismatched_vector_ids\":[\"v1\"]"))
+}
+
+test "cli version and health" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = run_cli_args(["health"])
+            assert(c2 == 0u8)
+            let c3 = run_cli_args(["--health"])
+            assert(c3 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "cutover_oracle_s0 0.1.0"))
+            assert(std.text.contains(out, "\"crate\":\"cutover_oracle_s0\""))
+            assert(std.text.contains(out, "\"breaker_transition\""))
+        }
+    }
+}

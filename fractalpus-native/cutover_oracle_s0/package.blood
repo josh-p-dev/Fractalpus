@@ -1,0 +1,6 @@
+Package {
+    name: "cutover_oracle_s0"
+    version: "0.1.0"
+    entry: "cutover_oracle_s0.main"
+    caps: [.Env, .Stdio]
+}

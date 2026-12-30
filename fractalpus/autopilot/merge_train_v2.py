@@ -423,6 +423,55 @@ def _resolve_candidate_shift_dirs(
     return result
 
 
+def _is_card_retired(data: Mapping[str, Any]) -> bool:
+    status = str(data.get("status") or "active").strip().lower()
+    return bool(data.get("retired")) or data.get("active") is False or status in _RETIRED_AGENT_STATUSES
+
+
+def _is_cos_cid_retired_fast(
+    candidate_shift_dirs: Sequence[Path],
+    cid: str,
+    slot: str = "",
+) -> bool:
+    """O(1) targeted shift-card lookup for a ``bus_directory`` CoS candidate.
+
+    Avoids scanning hundreds of unrelated flat shift cards on every 5s tick.
+    """
+    keys: list[str] = []
+    if cid:
+        keys.append(cid)
+    if slot and slot != cid:
+        keys.append(slot)
+    if not keys:
+        return False
+
+    for sdir in candidate_shift_dirs:
+        if not sdir.is_dir():
+            continue
+        for key in keys:
+            direct_candidates = (
+                sdir / "active" / f"{key}.json",
+                sdir / f"{key}.json",
+                sdir / key / "card.json",
+                sdir / key / "pcp_card.json",
+                sdir / "archive" / f"{key}.json",
+            )
+            for card_path in direct_candidates:
+                if not card_path.is_file():
+                    continue
+                try:
+                    data = json.loads(card_path.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    continue
+                if not isinstance(data, Mapping):
+                    continue
+                card_cid = str(data.get("conversation_id") or data.get("cid") or "").strip()
+                if card_cid and cid and card_cid != cid:
+                    continue
+                return _is_card_retired(data)
+    return False
+
+
 def detect_active_cos_agent(
     repo_dir: Path | str,
     *,
@@ -430,66 +479,14 @@ def detect_active_cos_agent(
 ) -> dict[str, Any] | None:
     """Detect an active live ``@cos`` / ``@cos-*`` / ``chief_of_staff`` conversation.
 
-    Inspects ``.ops/bus_directory.json`` and active non-retired shift cards.
+    Fast-paths via ``.ops/bus_directory.json`` with O(1) targeted shift-card verification
+    before falling back to scanning ``shifts/active/`` and flat shift cards.
     Returns metadata for the first active CoS agent found, or ``None``.
     """
     root = Path(repo_dir).resolve()
     candidate_shift_dirs = _resolve_candidate_shift_dirs(root, shifts_dir=shifts_dir)
 
-    # Index shift card status by conversation_id so retired cards override stale directory entries.
-    card_status_by_cid: dict[str, str] = {}
-    active_cos_card: dict[str, Any] | None = None
-
-    for sdir in candidate_shift_dirs:
-        if not sdir.is_dir():
-            continue
-        card_files: list[Path] = []
-        try:
-            for entry in sorted(sdir.iterdir()):
-                if entry.name == "archive":
-                    continue
-                if entry.is_file() and entry.suffix.lower() == ".json":
-                    card_files.append(entry)
-                elif entry.name == "active" and entry.is_dir():
-                    for active_entry in sorted(entry.iterdir()):
-                        if active_entry.is_file() and active_entry.suffix.lower() == ".json":
-                            card_files.append(active_entry)
-                elif entry.is_dir():
-                    for fname in ("card.json", "pcp_card.json"):
-                        cf = entry / fname
-                        if cf.is_file():
-                            card_files.append(cf)
-                            break
-        except OSError:
-            continue
-
-        for card_path in card_files:
-            try:
-                data = json.loads(card_path.read_text(encoding="utf-8-sig"))
-            except Exception:
-                continue
-            if not isinstance(data, Mapping):
-                continue
-            cid = str(data.get("conversation_id") or data.get("cid") or "").strip()
-            status = str(data.get("status") or "active").strip().lower()
-            is_retired = bool(data.get("retired")) or data.get("active") is False or status in _RETIRED_AGENT_STATUSES
-            if cid:
-                card_status_by_cid[cid] = "retired" if is_retired else "active"
-            if is_retired or not cid:
-                continue
-            role_low = str(data.get("role") or "").strip().lower()
-            slot = str(data.get("slot") or "").strip()
-            if role_low in _COS_ROLES or (slot and _COS_SLOT_RE.search(slot)):
-                if active_cos_card is None:
-                    active_cos_card = {
-                        "role_key": f"@{role_low or 'cos'}",
-                        "conversation_id": cid,
-                        "slot": slot,
-                        "role": role_low or "chief_of_staff",
-                        "source": "shift_card",
-                    }
-
-    # Inspect .ops/bus_directory.json
+    # 1. Fast path: inspect .ops/bus_directory.json first and verify via O(1) targeted card lookup.
     bus_dir_path = root / ".ops" / "bus_directory.json"
     if bus_dir_path.is_file():
         try:
@@ -521,27 +518,81 @@ def detect_active_cos_agent(
                 )
                 if not is_cos:
                     continue
-                status = str(entry.get("status") or "active").strip().lower()
-                if (
-                    entry.get("retired") is True
-                    or entry.get("active") is False
-                    or status in _RETIRED_AGENT_STATUSES
-                ):
+                if _is_card_retired(entry):
                     continue
                 cid = str(entry.get("conversation_id") or entry.get("cid") or "").strip()
                 if not cid:
                     continue
-                if card_status_by_cid.get(cid) == "retired":
+                slot = str(entry.get("slot") or "").strip()
+                if _is_cos_cid_retired_fast(candidate_shift_dirs, cid, slot=slot):
                     continue
                 return {
                     "role_key": str(entry.get("role_key") or key).strip(),
                     "conversation_id": cid,
-                    "slot": str(entry.get("slot") or "").strip(),
+                    "slot": slot,
                     "role": role_low or "chief_of_staff",
                     "source": "bus_directory",
                 }
 
-    return active_cos_card
+    # 2. Fallback: scan shifts/active/ first (small), then flat/subdir shift cards.
+    def _extract_active_cos(card_path: Path) -> dict[str, Any] | None:
+        try:
+            data = json.loads(card_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            return None
+        if not isinstance(data, Mapping):
+            return None
+        cid = str(data.get("conversation_id") or data.get("cid") or "").strip()
+        if not cid or _is_card_retired(data):
+            return None
+        role_low = str(data.get("role") or "").strip().lower()
+        slot = str(data.get("slot") or "").strip()
+        if role_low in _COS_ROLES or (slot and _COS_SLOT_RE.search(slot)):
+            return {
+                "role_key": f"@{role_low or 'cos'}",
+                "conversation_id": cid,
+                "slot": slot,
+                "role": role_low or "chief_of_staff",
+                "source": "shift_card",
+            }
+        return None
+
+    for sdir in candidate_shift_dirs:
+        active_dir = sdir / "active"
+        if not active_dir.is_dir():
+            continue
+        try:
+            for active_entry in sorted(active_dir.iterdir()):
+                if active_entry.is_file() and active_entry.suffix.lower() == ".json":
+                    found = _extract_active_cos(active_entry)
+                    if found is not None:
+                        return found
+        except OSError:
+            continue
+
+    for sdir in candidate_shift_dirs:
+        if not sdir.is_dir():
+            continue
+        try:
+            for entry in sorted(sdir.iterdir()):
+                if entry.name in {"archive", "active"}:
+                    continue
+                if entry.is_file() and entry.suffix.lower() == ".json":
+                    found = _extract_active_cos(entry)
+                    if found is not None:
+                        return found
+                elif entry.is_dir():
+                    for fname in ("card.json", "pcp_card.json"):
+                        cf = entry / fname
+                        if cf.is_file():
+                            found = _extract_active_cos(cf)
+                            if found is not None:
+                                return found
+                            break
+        except OSError:
+            continue
+
+    return None
 
 
 def _sha_matches(candidate: str, current: str) -> bool:

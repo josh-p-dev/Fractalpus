@@ -163,13 +163,17 @@ test "200_seat_benchmark" {
     }
 }
 
+priv fn test_run_cli_entrypoint() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let code_st = world_ring_shm.run_cli(["self-test"])
+    assert(code_st == 0u8)
+    let code_ver = world_ring_shm.run_cli(["--version"])
+    assert(code_ver == 0u8)
+}
+
 test "run_cli_self_test_and_version" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
-            let code_st = world_ring_shm.run_cli(["self-test"])
-            assert(code_st == 0u8)
-            let code_ver = world_ring_shm.run_cli(["--version"])
-            assert(code_ver == 0u8)
+            test_run_cli_entrypoint()
         }
     }
 }

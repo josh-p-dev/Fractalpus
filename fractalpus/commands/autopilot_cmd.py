@@ -36,6 +36,8 @@ def _start_detached_background(
     max_ticks: int | None,
     subsystems: list[str] | None,
     shifts_dir: str | None,
+    force_merge_train: bool = False,
+    preset: str | None = None,
 ) -> dict[str, object]:
     ops_dir = repo_dir / ".ops"
     pid_path = ops_dir / "autopilot_daemon.pid"
@@ -95,6 +97,8 @@ def _start_detached_background(
         cmd.extend(["--shifts-dir", str(shifts_dir)])
     if subsystems is not None:
         cmd.extend(["--subsystems", ",".join(subsystems)])
+    if force_merge_train:
+        cmd.append("--force-merge-train")
     if dry_run:
         cmd.append("--dry-run")
     if max_ticks is not None:
@@ -136,6 +140,8 @@ def _start_detached_background(
         "pid": int(proc.pid),
         "status": "exited" if exit_code == 0 else "running",
         **({"exit_code": 0} if exit_code == 0 else {}),
+        **({"preset": preset} if preset else {}),
+        **({"active_subsystems": list(subsystems)} if subsystems is not None else {}),
         "pid_path": str(pid_path),
         "status_path": str(status_path),
         "log_path": str(log_path),
@@ -145,9 +151,24 @@ def _start_detached_background(
 
 
 def cmd_autopilot_start(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.daemon_supervisor import (
+        AutopilotDaemonSupervisor,
+        resolve_preset_subsystems,
+    )
+
     repo_dir = _resolve_repo(args.repo)
-    subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
+    raw_subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
+    preset = getattr(args, "preset", None)
+    try:
+        subsystems = resolve_preset_subsystems(preset, raw_subsystems)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[autopilot start] error: {exc}")
+        return 2
     shifts_dir = getattr(args, "shifts_dir", None)
+    force_merge_train = bool(getattr(args, "force_merge_train", False))
     run_foreground = bool(getattr(args, "foreground", False))
     run_background = bool(getattr(args, "background", False)) or not run_foreground
 
@@ -159,16 +180,17 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
             max_ticks=args.max_ticks,
             subsystems=subsystems,
             shifts_dir=shifts_dir,
+            force_merge_train=force_merge_train,
+            preset=preset,
         )
     else:
-        from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
-
         try:
             supervisor = AutopilotDaemonSupervisor(
                 repo_dir=repo_dir,
                 interval_seconds=float(args.interval),
                 shifts_dir=shifts_dir,
                 subsystems=subsystems,
+                force_merge_train=force_merge_train,
             )
         except ValueError as exc:
             if args.json:
@@ -185,6 +207,8 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
             dry_run=bool(args.dry_run),
             max_ticks=args.max_ticks,
         )
+        if preset and isinstance(result, dict):
+            result["preset"] = preset
 
     if args.json:
         print(json.dumps(result, indent=2))
@@ -237,17 +261,24 @@ def cmd_autopilot_status(args: argparse.Namespace) -> int:
 
 
 def cmd_autopilot_tick(args: argparse.Namespace) -> int:
-    from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
+    from fractalpus.autopilot.daemon_supervisor import (
+        AutopilotDaemonSupervisor,
+        resolve_preset_subsystems,
+    )
 
     repo_dir = _resolve_repo(args.repo)
-    subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
+    raw_subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
+    preset = getattr(args, "preset", None)
     shifts_dir = getattr(args, "shifts_dir", None)
+    force_merge_train = bool(getattr(args, "force_merge_train", False))
     try:
+        subsystems = resolve_preset_subsystems(preset, raw_subsystems)
         supervisor = AutopilotDaemonSupervisor(
             repo_dir=repo_dir,
             interval_seconds=float(args.interval),
             shifts_dir=shifts_dir,
             subsystems=subsystems,
+            force_merge_train=force_merge_train,
         )
     except ValueError as exc:
         if args.json:
@@ -276,6 +307,7 @@ def cmd_autopilot_merge_train(args: argparse.Namespace) -> int:
         repo_dir=repo_dir,
         dry_run=bool(args.dry_run),
         interval_seconds=float(args.interval),
+        force_merge_train=bool(getattr(args, "force_merge_train", False)),
     )
     if args.daemon:
         cycles = daemon.run_daemon(max_cycles=args.max_cycles)
@@ -385,9 +417,21 @@ def register_parser(
     p_start.add_argument("--interval", type=float, default=5.0, help="Base tick interval in seconds (default: 5).")
     p_start.add_argument("--max-ticks", type=int, default=None, help="Optional maximum number of ticks.")
     p_start.add_argument(
+        "--preset",
+        choices=("watchdog", "safe", "full"),
+        default=None,
+        help="Subsystem preset: watchdog (heartbeat,cerebellum), safe (heartbeat,cerebellum,merge_train), full (all).",
+    )
+    p_start.add_argument(
         "--subsystems",
         default=None,
         help="Comma-separated subset of subsystems to run (e.g. heartbeat).",
+    )
+    p_start.add_argument(
+        "--force-merge-train",
+        action="store_true",
+        default=False,
+        help="Override automatic @cos yielding in merge_train_v2.",
     )
     p_start.add_argument(
         "--shifts-dir",
@@ -427,9 +471,21 @@ def register_parser(
     p_tick.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
     p_tick.add_argument("--interval", type=float, default=5.0, help="Base interval used for backoff computation.")
     p_tick.add_argument(
+        "--preset",
+        choices=("watchdog", "safe", "full"),
+        default=None,
+        help="Subsystem preset: watchdog, safe, or full.",
+    )
+    p_tick.add_argument(
         "--subsystems",
         default=None,
         help="Comma-separated subset of subsystems to run (e.g. heartbeat).",
+    )
+    p_tick.add_argument(
+        "--force-merge-train",
+        action="store_true",
+        default=False,
+        help="Override automatic @cos yielding in merge_train_v2.",
     )
     p_tick.add_argument(
         "--shifts-dir",
@@ -448,6 +504,12 @@ def register_parser(
     p_mt.add_argument("--interval", type=float, default=5.0, help="Polling interval in seconds (default: 5).")
     p_mt.add_argument("--max-cycles", type=int, default=None, help="Optional max cycles in --daemon mode.")
     p_mt.add_argument("--dry-run", action="store_true", default=False, help="Inspect without mutating GitHub/git.")
+    p_mt.add_argument(
+        "--force-merge-train",
+        action="store_true",
+        default=False,
+        help="Override automatic @cos yielding when an active Chief-of-Staff is present.",
+    )
     p_mt.add_argument("--repo", default=None, help="Target repository directory.")
     p_mt.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
     p_mt.set_defaults(autopilot_func=cmd_autopilot_merge_train)

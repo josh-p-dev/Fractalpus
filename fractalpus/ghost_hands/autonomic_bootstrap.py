@@ -265,6 +265,7 @@ __all__ = [
     "GHOST_HANDS_READY_HINT",
     "GHOST_HANDS_KILL_SWITCH_HINT",
     "probe_ghost_hands_readiness",
+    "ensure_daemon_and_cdp_bridge",
     "format_ghost_hands_hint",
     "generate_cdp_launch_shortcut",
     "evaluate_hands_policy",
@@ -814,6 +815,129 @@ def generate_cdp_launch_shortcut(
     return f'{quoted_bin} --remote-debugging-port={safe_port} --user-data-dir="{prof}"'
 
 
+def _platform_live_feature_name() -> str:
+    if sys.platform == "win32" or os.name == "nt":
+        return "windows_live"
+    if sys.platform == "darwin":
+        return "macos_live"
+    return "linux_live"
+
+
+def _probe_native_live_features(binary_path: str | None) -> dict[str, Any]:
+    """Probe a discovered native binary for the platform live-capture feature.
+
+    Delegates to ``fractalpus.upgrade_cells.ghost_hands_binary_sync`` with a
+    pure-stdlib fallback when that module is unavailable. Only executes a
+    subprocess when ``binary_path`` is present and exists on disk.
+    """
+    required_feature = _platform_live_feature_name()
+    default_result: dict[str, Any] = {
+        "binary_path": binary_path,
+        "exists": False,
+        "required_feature": required_feature,
+        "live_feature_enabled": False,
+        "features": [],
+        "status_json": None,
+        "needs_live_feature_rebuild": False,
+        "remediation": "",
+        "error": None,
+    }
+    if not binary_path:
+        return default_result
+
+    path = Path(binary_path)
+    try:
+        if not path.is_file():
+            return default_result
+    except OSError as exc:
+        default_result["error"] = f"stat_failed: {exc}"
+        return default_result
+
+    sync_mod = _try_import_optional("fractalpus.upgrade_cells.ghost_hands_binary_sync")
+    probe_fn = getattr(sync_mod, "probe_binary_live_features", None) if sync_mod is not None else None
+    if callable(probe_fn):
+        try:
+            res = probe_fn(binary_path, timeout_s=3.0)
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+
+    # Pure-stdlib fallback
+    import subprocess
+
+    remediation = (
+        f"Rebuild Ghost Hands with '--features {required_feature}' "
+        f"(e.g. cargo build --release --features {required_feature}) "
+        f"or install a release binary built with {required_feature} enabled."
+    )
+    fallback: dict[str, Any] = {
+        **default_result,
+        "exists": True,
+    }
+    try:
+        proc = subprocess.run(
+            [str(path), "status", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+            check=False,
+        )
+        stdout = (proc.stdout or "").strip()
+        if proc.returncode != 0 or not stdout:
+            fallback["needs_live_feature_rebuild"] = True
+            fallback["remediation"] = remediation
+            fallback["error"] = f"status --json exited with code {proc.returncode}"
+            return fallback
+        parsed = json.loads(stdout)
+        if not isinstance(parsed, dict):
+            fallback["needs_live_feature_rebuild"] = True
+            fallback["remediation"] = remediation
+            fallback["error"] = "status --json did not return a JSON object"
+            return fallback
+        features: list[str] = []
+        live_enabled = False
+        if parsed.get(required_feature) is True:
+            live_enabled = True
+            features.append(required_feature)
+        if parsed.get("live_capture_enabled") is True:
+            live_enabled = True
+            if "live_capture_enabled" not in features:
+                features.append("live_capture_enabled")
+        raw_feats = parsed.get("features")
+        if isinstance(raw_feats, list):
+            for item in raw_feats:
+                if isinstance(item, str) and item.strip():
+                    name = item.strip()
+                    if name not in features:
+                        features.append(name)
+                    if name == required_feature:
+                        live_enabled = True
+        caps = parsed.get("capabilities")
+        if isinstance(caps, dict):
+            if caps.get(required_feature) is True:
+                live_enabled = True
+                if required_feature not in features:
+                    features.append(required_feature)
+            if caps.get("live_capture_enabled") is True:
+                live_enabled = True
+                if "live_capture_enabled" not in features:
+                    features.append("live_capture_enabled")
+        fallback["features"] = features
+        fallback["status_json"] = parsed
+        fallback["live_feature_enabled"] = live_enabled
+        fallback["needs_live_feature_rebuild"] = not live_enabled
+        fallback["remediation"] = remediation if not live_enabled else ""
+        return fallback
+    except Exception as exc:
+        fallback["needs_live_feature_rebuild"] = True
+        fallback["remediation"] = remediation
+        fallback["error"] = f"probe_failed: {exc}"
+        return fallback
+
+
 def probe_ghost_hands_readiness(
     repo_root: Path | str | None = None,
     *,
@@ -857,6 +981,20 @@ def probe_ghost_hands_readiness(
             desktop_info["cul_cli_path"] = mask_home_path(desktop_info.get("cul_cli_path"))
             desktop_info["culd_path"] = mask_home_path(desktop_info.get("culd_path"))
             desktop_info["tiers"] = list(VALID_DESKTOP_TIERS)
+            req_feat = desktop_info.get("live_feature_required") or _platform_live_feature_name()
+            desktop_info["live_feature_required"] = req_feat
+            desktop_info.setdefault("binary_features", [])
+            desktop_info.setdefault("remediation", "")
+            if desktop_info.get("needs_live_feature_rebuild") or desktop_info.get("live_feature_enabled") is False:
+                if desktop_info.get("cul_cli_available") or desktop_info.get("culd_available"):
+                    desktop_info["native_backend_available"] = False
+                    desktop_info["needs_live_feature_rebuild"] = True
+                    desktop_info["live_feature_enabled"] = False
+                    if not desktop_info.get("remediation"):
+                        desktop_info["remediation"] = (
+                            f"Rebuild Ghost Hands with '--features {req_feat}' "
+                            f"or install a release binary built with {req_feat} enabled."
+                        )
 
             payload = dict(cached)
             payload["desktop"] = desktop_info
@@ -898,7 +1036,28 @@ def probe_ghost_hands_readiness(
 
     from datetime import datetime, timezone
 
-    native_ready = (cul_cli_path is not None) or (culd_path is not None)
+    binary_found = (cul_cli_path is not None) or (culd_path is not None)
+    probe_target_bin = cul_cli_path or culd_path
+    live_feature_required = _platform_live_feature_name()
+    if binary_found:
+        live_probe = _probe_native_live_features(probe_target_bin)
+        live_feature_enabled = bool(live_probe.get("live_feature_enabled"))
+        needs_live_feature_rebuild = not live_feature_enabled
+        remediation = str(live_probe.get("remediation") or "")
+        if needs_live_feature_rebuild and not remediation:
+            remediation = (
+                f"Rebuild Ghost Hands with '--features {live_feature_required}' "
+                f"or install a release binary built with {live_feature_required} enabled."
+            )
+        binary_features = list(live_probe.get("features") or [])
+        native_ready = live_feature_enabled
+    else:
+        live_feature_enabled = False
+        needs_live_feature_rebuild = False
+        remediation = ""
+        binary_features = []
+        native_ready = False
+
     ready = (not kill_switch_engaged) and (native_ready or bool(cdp_live))
 
     payload = {
@@ -920,6 +1079,11 @@ def probe_ghost_hands_readiness(
             "cul_cli_available": cul_cli_path is not None,
             "culd_available": culd_path is not None,
             "native_backend_available": native_ready,
+            "live_feature_required": live_feature_required,
+            "live_feature_enabled": live_feature_enabled,
+            "needs_live_feature_rebuild": needs_live_feature_rebuild,
+            "remediation": remediation,
+            "binary_features": binary_features,
             "tiers": list(VALID_DESKTOP_TIERS),
             "platform": sys.platform,
         },
@@ -974,6 +1138,74 @@ def probe_ghost_hands_readiness(
             },
         )
     return payload
+
+
+def ensure_daemon_and_cdp_bridge(
+    repo_root: Path | str | None = None,
+    *,
+    cdp_host: str = "127.0.0.1",
+    cdp_port: int = 9222,
+    auto_start_daemon: bool = True,
+    auto_start_cdp: bool = True,
+) -> dict[str, Any]:
+    """Ensure loopback-only ``ghost-handsd`` daemon and dual-mode CDP bridge status.
+
+    Validates that ``cdp_host`` is a loopback address and enforces zero invented
+    tab or concurrency caps.
+    """
+    root = _resolve_root(repo_root)
+    if not _is_loopback_host(cdp_host) or not _is_valid_port(cdp_port):
+        return {
+            "ok": False,
+            "daemon": {"ok": False, "running": False, "skipped": True, "error": "invalid_cdp_host_or_port"},
+            "cdp": {"ok": False, "cdp_live": False, "skipped": True, "error": "invalid_cdp_host_or_port"},
+            "cdp_host": cdp_host,
+            "cdp_port": cdp_port,
+            "max_tabs": None,
+            "error": "Only loopback hosts (localhost, 127.0.0.1, ::1) and ports 1..65535 are permitted.",
+        }
+
+    daemon_result: dict[str, Any]
+    if auto_start_daemon:
+        ds_mod = _try_import_optional("fractalpus.ghost_hands.daemon_supervisor")
+        ensure_daemon_fn = getattr(ds_mod, "ensure_persistent_daemon", None) if ds_mod is not None else None
+        if callable(ensure_daemon_fn):
+            try:
+                daemon_result = dict(ensure_daemon_fn(repo_root=root))
+            except Exception as exc:
+                daemon_result = {"ok": False, "running": False, "error": f"{type(exc).__name__}: {exc}"}
+        else:
+            daemon_result = {"ok": False, "running": False, "error": "daemon_supervisor.ensure_persistent_daemon unavailable"}
+    else:
+        daemon_result = {"ok": False, "running": False, "skipped": True, "error": None}
+
+    cdp_result: dict[str, Any]
+    if auto_start_cdp:
+        rbb_mod = _try_import_optional("fractalpus.ghost_hands.real_browser_bridge")
+        ensure_cdp_fn = getattr(rbb_mod, "ensure_dual_mode_cdp_bridge", None) if rbb_mod is not None else None
+        if callable(ensure_cdp_fn):
+            try:
+                cdp_result = dict(ensure_cdp_fn(host=cdp_host, port=cdp_port))
+            except Exception as exc:
+                cdp_result = {"ok": False, "cdp_live": False, "error": f"{type(exc).__name__}: {exc}"}
+        else:
+            cdp_result = {"ok": False, "cdp_live": False, "error": "real_browser_bridge.ensure_dual_mode_cdp_bridge unavailable"}
+    else:
+        cdp_result = {"ok": False, "cdp_live": False, "skipped": True, "error": None}
+
+    daemon_ok = bool(daemon_result.get("ok"))
+    cdp_ok = bool(cdp_result.get("ok"))
+    return {
+        "ok": daemon_ok or cdp_ok,
+        "daemon": daemon_result,
+        "cdp": cdp_result,
+        "cdp_host": cdp_host,
+        "cdp_port": cdp_port,
+        "max_tabs": None,
+        "error": None if (daemon_ok or cdp_ok) else (
+            daemon_result.get("error") or cdp_result.get("error") or "Neither daemon nor CDP bridge is ready."
+        ),
+    }
 
 
 def format_ghost_hands_hint(

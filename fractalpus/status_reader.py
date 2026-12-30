@@ -46,6 +46,30 @@ JSONL_STREAMS = (
     "wave8_scars.jsonl",
 )
 
+GHOST_HANDS_LIVE_TELEMETRY_REL_PATH = ".ops/ghost_hands_live_telemetry.jsonl"
+_GH_SEGMENT_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_GH_MOCK_SEGMENTS = frozenset(
+    {
+        "mock",
+        "stub",
+        "fake",
+        "dummy",
+        "noop",
+        "synthetic",
+        "simulated",
+    }
+)
+_GH_MOCK_SUBSTRINGS = (
+    "dry_run",
+    "dry-run",
+    "plan_only",
+    "plan-only",
+    "no-op",
+    "no_op",
+    "test_adapter",
+    "test-adapter",
+)
+
 UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     re.IGNORECASE,
@@ -242,6 +266,151 @@ def _read_jev_receipts(
     if cache is not None and stat_key is not None:
         cache[cache_key] = (stat_key, (jev_calls, jev_cost, priced_calls))
     return jev_calls, jev_cost, priced_calls, "ok", None
+
+
+def _is_gh_mock_or_stub_adapter(adapter: Any) -> bool:
+    if not isinstance(adapter, str):
+        return True
+    norm = adapter.strip().lower()
+    if not norm:
+        return True
+    for token in _GH_MOCK_SUBSTRINGS:
+        if token in norm:
+            return True
+    segments = [seg for seg in _GH_SEGMENT_SPLIT_RE.split(norm) if seg]
+    if not segments:
+        return True
+    return any(seg in _GH_MOCK_SEGMENTS for seg in segments)
+
+
+def _empty_ghost_hands_live_telemetry(*, exists: bool = False) -> dict[str, Any]:
+    return {
+        "path": GHOST_HANDS_LIVE_TELEMETRY_REL_PATH,
+        "exists": exists,
+        "total_live_executions": 0,
+        "apps_exercised": [],
+        "surfaces": [],
+        "avg_measured_hz": None,
+        "total_duration_ms": 0.0,
+        "tier_b_handoffs_total": 0,
+        "last_execution_utc": None,
+        "last_app": None,
+        "rejected_non_live_lines": 0,
+    }
+
+
+def _read_ghost_hands_live_telemetry(
+    path: Path,
+    *,
+    cache: dict[str, tuple[tuple[int, int], Any]] | None = None,
+    tail_bytes: int = JSONL_TAIL_BYTES,
+) -> tuple[dict[str, Any], str, str | None]:
+    """Read bounded tail of ``.ops/ghost_hands_live_telemetry.jsonl`` strictly read-only."""
+    cache_key = f"gh_live:{tail_bytes}:{path}"
+    if cache is not None:
+        try:
+            st = path.stat()
+            stat_key = (st.st_mtime_ns, st.st_size)
+            cached = cache.get(cache_key)
+            if cached is not None and cached[0] == stat_key:
+                return dict(cached[1]), "ok", None
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
+    raw_lines, state, detail, stat_key = _iter_jsonl_tail_lines(
+        path, tail_bytes=tail_bytes
+    )
+    if state == "missing":
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return _empty_ghost_hands_live_telemetry(exists=False), "missing", None
+    if state != "ok":
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return _empty_ghost_hands_live_telemetry(exists=False), state, detail
+
+    total_live = 0
+    rejected = 0
+    apps: set[str] = set()
+    surfaces: set[str] = set()
+    hz_values: list[float] = []
+    total_duration_ms = 0.0
+    tier_b_handoffs_total = 0
+    last_execution_utc: str | None = None
+    last_app: str | None = None
+
+    loads = json.loads
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = loads(line)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            rejected += 1
+            continue
+        if not isinstance(rec, dict):
+            rejected += 1
+            continue
+        if rec.get("is_live") is not True:
+            rejected += 1
+            continue
+        if _is_gh_mock_or_stub_adapter(rec.get("adapter")):
+            rejected += 1
+            continue
+
+        total_live += 1
+        app_val = rec.get("app")
+        app_str = app_val.strip() if isinstance(app_val, str) else ""
+        if app_str:
+            apps.add(app_str)
+        surface_val = rec.get("surface")
+        surface_str = surface_val.strip() if isinstance(surface_val, str) else ""
+        if surface_str:
+            surfaces.add(surface_str)
+
+        hz_val = _sanitize_cost(rec.get("measured_hz"))
+        if hz_val is not None and hz_val >= 0.0:
+            hz_values.append(hz_val)
+
+        dur_val = _sanitize_cost(rec.get("duration_ms"))
+        if dur_val is not None and dur_val >= 0.0:
+            total_duration_ms += dur_val
+
+        handoffs = rec.get("tier_b_handoffs")
+        if not isinstance(handoffs, bool):
+            if isinstance(handoffs, int) and handoffs >= 0:
+                tier_b_handoffs_total += handoffs
+            elif isinstance(handoffs, float) and math.isfinite(handoffs) and handoffs >= 0.0:
+                tier_b_handoffs_total += int(handoffs)
+
+        ts_val = rec.get("ts_utc")
+        if isinstance(ts_val, str) and ts_val.strip():
+            last_execution_utc = ts_val.strip()
+        if app_str:
+            last_app = app_str
+
+    avg_hz = round(sum(hz_values) / len(hz_values), 3) if hz_values else None
+    summary: dict[str, Any] = {
+        "path": GHOST_HANDS_LIVE_TELEMETRY_REL_PATH,
+        "exists": True,
+        "total_live_executions": total_live,
+        "apps_exercised": sorted(apps),
+        "surfaces": sorted(surfaces),
+        "avg_measured_hz": avg_hz,
+        "total_duration_ms": round(total_duration_ms, 3),
+        "tier_b_handoffs_total": tier_b_handoffs_total,
+        "last_execution_utc": last_execution_utc,
+        "last_app": last_app,
+        "rejected_non_live_lines": rejected,
+    }
+    if rejected > 0:
+        if cache is not None:
+            cache.pop(cache_key, None)
+        return summary, "corrupt", f"{rejected} non-live/invalid line(s)"
+    if cache is not None and stat_key is not None:
+        cache[cache_key] = (stat_key, summary)
+    return summary, "ok", None
 
 
 def _sanitize_cost(value: Any) -> float | None:
@@ -883,10 +1052,11 @@ def read_status(
         exit_code = 1
 
     # 5. Shift cards / DONE.json / manifest_telemetry_*.json (+ JSONL tails, sqlite budget,
-    #    jev_receipts, and smartscripts exec_receipts all overlapped in one ThreadPoolExecutor)
+    #    jev_receipts, smartscripts exec_receipts, and ghost_hands_live_telemetry all overlapped in one ThreadPoolExecutor)
     db_path = ops_path / "budget_ledger.db"
     jev_path = ops_path / "jev_receipts.jsonl"
     ss_exec_path = ops_path / "smartscripts" / "exec_receipts.jsonl"
+    gh_live_path = ops_path / "ghost_hands_live_telemetry.jsonl"
 
     shift_files = _discover_shift_files(shifts_path)
     if not include_telemetry:
@@ -897,7 +1067,7 @@ def read_status(
     jsonl_results: list[tuple[list[dict[str, Any]], int, str, str | None]] = []
     stream_paths = [ops_path / stream_name for stream_name in JSONL_STREAMS] if include_telemetry else []
 
-    total_files = len(shift_files) + len(stream_paths) + 3
+    total_files = len(shift_files) + len(stream_paths) + 4
     if total_files >= THREADPOOL_MIN_FILES:
         import concurrent.futures
 
@@ -907,6 +1077,7 @@ def read_status(
                 db_fut = pool.submit(_read_sqlite_budget, db_path)
                 jev_fut = pool.submit(_read_jev_receipts, jev_path, cache=cache)
                 ss_fut = pool.submit(_count_jsonl_receipts, ss_exec_path, cache=cache)
+                gh_live_fut = pool.submit(_read_ghost_hands_live_telemetry, gh_live_path, cache=cache)
                 jsonl_futs = [pool.submit(_read_jsonl_tail, sp, cache=cache) for sp in stream_paths]
                 shift_futs = [pool.submit(_read_json_file, item[1], cache=cache) for item in shift_files]
                 shift_reads = [f.result() for f in shift_futs]
@@ -914,6 +1085,7 @@ def read_status(
                 db_result = db_fut.result()
                 jev_result = jev_fut.result()
                 ss_result = ss_fut.result()
+                gh_live_result = gh_live_fut.result()
             # Retry only transient descriptor-exhaustion (EMFILE/ENFILE) reads serially after pool drains.
             def _is_fd_exhaustion(detail: str | None) -> bool:
                 if not detail:
@@ -939,18 +1111,22 @@ def read_status(
                 jev_result = _read_jev_receipts(jev_path, cache=cache)
             if ss_result[1] == "error" and _is_fd_exhaustion(ss_result[2]):
                 ss_result = _count_jsonl_receipts(ss_exec_path, cache=cache)
+            if gh_live_result[1] == "error" and _is_fd_exhaustion(gh_live_result[2]):
+                gh_live_result = _read_ghost_hands_live_telemetry(gh_live_path, cache=cache)
         except RuntimeError:
             shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
             jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]
             db_result = _read_sqlite_budget(db_path)
             jev_result = _read_jev_receipts(jev_path, cache=cache)
             ss_result = _count_jsonl_receipts(ss_exec_path, cache=cache)
+            gh_live_result = _read_ghost_hands_live_telemetry(gh_live_path, cache=cache)
     else:
         shift_reads = [_read_json_file(fpath, cache=cache) for _k, fpath in shift_files]
         jsonl_results = [_read_jsonl_tail(sp, cache=cache) for sp in stream_paths]
         db_result = _read_sqlite_budget(db_path)
         jev_result = _read_jev_receipts(jev_path, cache=cache)
         ss_result = _count_jsonl_receipts(ss_exec_path, cache=cache)
+        gh_live_result = _read_ghost_hands_live_telemetry(gh_live_path, cache=cache)
 
     cost_measured_values: list[float] = []
     unmeasured_count = 0
@@ -1199,6 +1375,19 @@ def read_status(
         )
     )
 
+    gh_live_summary, gh_live_state, gh_live_detail = gh_live_result
+    source_status.append(
+        _source_entry(
+            "ghost_hands_live_telemetry.jsonl",
+            gh_live_path,
+            gh_live_state,
+            detail=gh_live_detail,
+            count=gh_live_summary["total_live_executions"]
+            if gh_live_state in ("ok", "corrupt")
+            else None,
+        )
+    )
+
     # Sort recent events by timestamp descending (keep newest 20)
     recent_events.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
     recent_events = recent_events[:20]
@@ -1250,6 +1439,7 @@ def read_status(
             "measured_items": measured_items,
             "unmeasured_items": unmeasured_count,
         },
+        "ghost_hands_live_telemetry": gh_live_summary,
         "source_status": source_status,
         "schema_warnings": schema_warnings,
     }
@@ -1346,6 +1536,21 @@ def format_dad(view: dict[str, Any]) -> str:
         lines.append(
             f"[OK] Progress: {done}/{total} done, {working} working, {stuck} stuck | Cost: {cost_label}"
         )
+
+    gh_live = (
+        view.get("ghost_hands_live_telemetry")
+        if isinstance(view.get("ghost_hands_live_telemetry"), dict)
+        else {}
+    )
+    gh_total = int(gh_live.get("total_live_executions") or 0)
+    if gh_total > 0:
+        apps = gh_live.get("apps_exercised") or []
+        apps_str = f"{len(apps)} app(s)" if apps else "0 apps"
+        hz = gh_live.get("avg_measured_hz")
+        hz_str = f", {hz}Hz" if hz is not None else ""
+        handoffs = int(gh_live.get("tier_b_handoffs_total") or 0)
+        ho_str = f", {handoffs} handoff(s)" if handoffs > 0 else ""
+        lines.append(f"[OK] Ghost Hands: {gh_total} live run(s) ({apps_str}{hz_str}{ho_str})")
 
     # Show up to 5 blockers, each with an explicit runnable Fix: hint
     for blk in blockers[:5]:
@@ -1452,6 +1657,29 @@ def format_verbose(view: dict[str, Any]) -> str:
         detail = f" ({src['detail']})" if src.get("detail") else ""
         cnt = f" count={src['count']}" if src.get("count") is not None else ""
         lines.append(f"  - {src['name']}: {src['state']}{cnt}{detail}")
+    gh_live = (
+        view.get("ghost_hands_live_telemetry")
+        if isinstance(view.get("ghost_hands_live_telemetry"), dict)
+        else {}
+    )
+    gh_total = int(gh_live.get("total_live_executions") or 0)
+    if gh_live.get("exists") or gh_total > 0:
+        lines.append("")
+        lines.append("Ghost Hands Live Telemetry:")
+        apps = ", ".join(str(a) for a in (gh_live.get("apps_exercised") or [])) or "none"
+        surfaces = ", ".join(str(s) for s in (gh_live.get("surfaces") or [])) or "none"
+        hz = gh_live.get("avg_measured_hz")
+        hz_str = f"{hz} Hz" if hz is not None else "n/a"
+        dur = gh_live.get("total_duration_ms") or 0.0
+        handoffs = int(gh_live.get("tier_b_handoffs_total") or 0)
+        rejected = int(gh_live.get("rejected_non_live_lines") or 0)
+        last_ts = gh_live.get("last_execution_utc") or "-"
+        last_app = gh_live.get("last_app") or "-"
+        lines.append(
+            f"  - executions={gh_total} apps={apps} surfaces={surfaces} "
+            f"avg_hz={hz_str} duration_ms={dur} tier_b_handoffs={handoffs} "
+            f"rejected_non_live={rejected} last={last_ts} ({last_app})"
+        )
     warnings = view.get("schema_warnings") or []
     if warnings:
         lines.append("")

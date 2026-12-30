@@ -461,3 +461,107 @@ class GhostHandsDaemonSupervisor:
         tb: object,
     ) -> None:
         self.stop()
+
+
+_PERSISTENT_SUPERVISOR_LOCK = threading.Lock()
+_PERSISTENT_SUPERVISOR: GhostHandsDaemonSupervisor | None = None
+_LOOPBACK_BIND_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::(\d+))?$", re.IGNORECASE)
+
+
+def _is_loopback_bind_addr(bind_addr: str) -> bool:
+    """Return ``True`` if ``bind_addr`` targets a loopback host with a valid port (0..65535)."""
+    if not isinstance(bind_addr, str):
+        return False
+    match = _LOOPBACK_BIND_HOST_RE.match(bind_addr.strip())
+    if not match:
+        return False
+    port_str = match.group(1)
+    if port_str is None:
+        return True
+    port = int(port_str)
+    return 0 <= port <= 65535
+
+
+def get_persistent_daemon_supervisor(
+    *,
+    binary_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    kill_switch_path: str | Path | None = None,
+    bind_addr: str = "127.0.0.1:0",
+    timeout: float = 10.0,
+) -> GhostHandsDaemonSupervisor:
+    """Return or create the module-level persistent ``ghost-handsd`` supervisor."""
+    if not _is_loopback_bind_addr(bind_addr):
+        raise GhostHandsDaemonError(
+            f"Persistent daemon bind_addr must be loopback-only, got {bind_addr!r}."
+        )
+    global _PERSISTENT_SUPERVISOR
+    with _PERSISTENT_SUPERVISOR_LOCK:
+        if _PERSISTENT_SUPERVISOR is None:
+            _PERSISTENT_SUPERVISOR = GhostHandsDaemonSupervisor(
+                binary_path=binary_path,
+                repo_root=repo_root,
+                kill_switch_path=kill_switch_path,
+                bind_addr=bind_addr,
+                timeout=timeout,
+            )
+        return _PERSISTENT_SUPERVISOR
+
+
+def ensure_persistent_daemon(
+    *,
+    binary_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    bind_addr: str = "127.0.0.1:0",
+    timeout: float = 10.0,
+) -> dict[str, object]:
+    """Auto-boot or reuse a persistent loopback-only ``ghost-handsd`` daemon.
+
+    Returns a structured status dictionary without invented concurrency caps.
+    Never crashes the caller on missing binary or startup failure.
+    """
+    if not _is_loopback_bind_addr(bind_addr):
+        return {
+            "ok": False,
+            "running": False,
+            "reused": False,
+            "host": None,
+            "port": None,
+            "pid": None,
+            "binary_path": None,
+            "bind_addr": bind_addr,
+            "error": f"bind_addr must be loopback-only (127.0.0.1, ::1, localhost), got {bind_addr!r}.",
+        }
+
+    try:
+        supervisor = get_persistent_daemon_supervisor(
+            binary_path=binary_path,
+            repo_root=repo_root,
+            bind_addr=bind_addr,
+            timeout=timeout,
+        )
+        was_running = supervisor.is_running() and supervisor.client is not None
+        supervisor.ensure_connected()
+        return {
+            "ok": True,
+            "running": supervisor.is_running(),
+            "reused": bool(was_running),
+            "host": supervisor.host,
+            "port": supervisor.port,
+            "pid": supervisor.pid,
+            "binary_path": str(supervisor.binary_resolved) if supervisor.binary_resolved is not None else None,
+            "bind_addr": supervisor.bind_addr,
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "running": False,
+            "reused": False,
+            "host": None,
+            "port": None,
+            "pid": None,
+            "binary_path": str(binary_path) if binary_path is not None else None,
+            "bind_addr": bind_addr,
+            "error": str(exc),
+        }

@@ -1075,6 +1075,96 @@ def acquire_real_browser(
     return session
 
 
+def ensure_dual_mode_cdp_bridge(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 9222,
+    timeout: float = 0.5,
+) -> dict[str, Any]:
+    """Probe and report dual-mode loopback CDP bridge status with zero invented caps.
+
+    Enforces loopback hosts only (``127.0.0.1``, ``::1``, ``localhost``) and
+    probes any already-running CDP endpoint before returning structured status.
+    """
+    raw_host = (host or "").strip()
+    clean_host = raw_host[1:-1] if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
+    profile_dir = str(default_swarm_profile_dir())
+    valid_port = isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+    safe_port = port if valid_port else 9222
+    launch_hint = generate_user_cdp_launch_hint(port=safe_port, user_data_dir=profile_dir)
+
+    if clean_host.lower() not in _LOOPBACK_HOSTS or not valid_port:
+        return {
+            "ok": False,
+            "cdp_live": False,
+            "mode": "auto_dual",
+            "host": raw_host,
+            "port": port,
+            "http_url": "",
+            "browser_ws_url": "",
+            "browser_name": "",
+            "browser_version": "",
+            "user_data_dir": profile_dir,
+            "persistent_profile_dir": profile_dir,
+            "launch_hint": launch_hint,
+            "attach_available": False,
+            "persistent_available": bool(find_chromium_executable()),
+            "max_tabs": None,
+            "error": (
+                f"CDP bridge is restricted to loopback hosts {sorted(_LOOPBACK_HOSTS)} "
+                f"and ports 1..65535, got host={raw_host!r}, port={port!r}."
+            ),
+        }
+
+    host_display = f"[{clean_host}]" if ":" in clean_host else clean_host
+    http_url = f"http://{host_display}:{port}"
+    endpoint = _probe_cdp_http_endpoint(
+        http_url,
+        port=port,
+        source="ensure_dual_mode_cdp_bridge",
+        timeout=timeout,
+    )
+    persistent_available = bool(find_chromium_executable())
+    if endpoint is not None:
+        return {
+            "ok": True,
+            "cdp_live": True,
+            "mode": "auto_dual",
+            "host": clean_host,
+            "port": endpoint.port,
+            "http_url": endpoint.http_url,
+            "browser_ws_url": redact_cdp_tokens(endpoint.browser_ws_url),
+            "browser_name": endpoint.browser_name,
+            "browser_version": endpoint.browser_version,
+            "user_data_dir": endpoint.user_data_dir or profile_dir,
+            "persistent_profile_dir": profile_dir,
+            "launch_hint": launch_hint,
+            "attach_available": True,
+            "persistent_available": persistent_available,
+            "max_tabs": None,
+            "error": None,
+        }
+
+    return {
+        "ok": False,
+        "cdp_live": False,
+        "mode": "auto_dual",
+        "host": clean_host,
+        "port": port,
+        "http_url": http_url,
+        "browser_ws_url": "",
+        "browser_name": "",
+        "browser_version": "",
+        "user_data_dir": profile_dir,
+        "persistent_profile_dir": profile_dir,
+        "launch_hint": launch_hint,
+        "attach_available": False,
+        "persistent_available": persistent_available,
+        "max_tabs": None,
+        "error": f"No live loopback CDP endpoint reachable at {http_url}.",
+    }
+
+
 __all__ = [
     "BridgeAttachResult",
     "CHROMIUM_ANTI_THROTTLING_FLAGS",
@@ -1093,6 +1183,7 @@ __all__ = [
     "attach_user_browser",
     "default_swarm_profile_dir",
     "discover_local_cdp_endpoints",
+    "ensure_dual_mode_cdp_bridge",
     "generate_user_cdp_launch_hint",
     "get_candidate_user_data_dirs",
     "redact_cdp_tokens",

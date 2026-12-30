@@ -106,6 +106,166 @@ _IMMUTABLE_WALL_RULES: frozenset[str] = frozenset(
     }
 )
 
+_NON_LIVE_ADAPTER_MARKERS: tuple[str, ...] = (
+    "mock",
+    "stub",
+    "fake",
+    "dry_run",
+    "dry-run",
+    "none",
+    "unavailable",
+    "error",
+    "noop",
+    "no-op",
+    "simulated",
+    "placeholder",
+)
+
+
+def _parse_uri_or_path(raw: str | Path | None) -> Path | None:
+    """Parse a ``file://`` URI or filesystem path into an existing directory."""
+    if raw is None:
+        return None
+    try:
+        from fractalpus.mcp_server.tools import parse_root_uri_or_path
+
+        parsed = parse_root_uri_or_path(raw)
+        if parsed is not None:
+            return parsed
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass
+    text = str(raw).strip()
+    if not text or "\x00" in text:
+        return None
+    if text.lower().startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
+        parsed_uri = urlparse(text)
+        if parsed_uri.scheme.lower() != "file":
+            return None
+        uri_path = unquote(parsed_uri.path or "")
+        if parsed_uri.netloc and parsed_uri.netloc.lower() != "localhost":
+            uri_path = f"//{parsed_uri.netloc}{uri_path}"
+        elif re.match(r"^/[A-Za-z]:", uri_path):
+            uri_path = uri_path[1:]
+        text = uri_path
+    if not text:
+        return None
+    try:
+        candidate = Path(text).expanduser().resolve()
+    except (OSError, ValueError):
+        return None
+    return candidate if candidate.is_dir() else None
+
+
+def resolve_default_workspace_root(
+    repo_root: str | Path | None = None,
+    *,
+    client_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+    env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Resolve the workspace root for Ghost Hands MCP tools without ever raising.
+
+    Precedence:
+      (a) explicit ``repo_root``
+      (b) first valid entry from ``client_roots`` (supporting ``file://`` URIs)
+      (c) ``FRACTALPUS_REPO_ROOT`` or ``FRACTALPUS_WORKSPACE_ROOT`` env var
+      (d) ``cwd`` (or ``Path.cwd()``) fallback
+    """
+    # (a) explicit repo_root
+    if repo_root is not None:
+        if isinstance(repo_root, Path):
+            return repo_root.expanduser().resolve()
+        text = str(repo_root).strip()
+        if text:
+            if text.lower().startswith("file://"):
+                parsed_explicit = _parse_uri_or_path(text)
+                if parsed_explicit is not None:
+                    return parsed_explicit
+                from urllib.parse import unquote, urlparse
+
+                parsed_uri = urlparse(text)
+                uri_path = unquote(parsed_uri.path or "")
+                if parsed_uri.netloc and parsed_uri.netloc.lower() != "localhost":
+                    uri_path = f"//{parsed_uri.netloc}{uri_path}"
+                elif re.match(r"^/[A-Za-z]:", uri_path):
+                    uri_path = uri_path[1:]
+                if uri_path:
+                    return Path(uri_path).expanduser().resolve()
+            return Path(text).expanduser().resolve()
+
+    # (b) first valid entry from client_roots
+    if client_roots:
+        for entry in client_roots:
+            resolved = _parse_uri_or_path(entry)
+            if resolved is not None:
+                return resolved
+
+    # (c) environment variables
+    env_map = os.environ if env is None else env
+    for key in ("FRACTALPUS_REPO_ROOT", "FRACTALPUS_WORKSPACE_ROOT"):
+        raw_env = env_map.get(key)
+        if raw_env and str(raw_env).strip():
+            resolved = _parse_uri_or_path(raw_env)
+            if resolved is not None:
+                return resolved
+
+    # (d) cwd fallback
+    if cwd is not None:
+        return Path(cwd).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def _is_mock_or_stub_adapter(adapter: Any) -> bool:
+    if not isinstance(adapter, str) or not adapter.strip():
+        return True
+    low = adapter.strip().lower()
+    return any(marker in low for marker in _NON_LIVE_ADAPTER_MARKERS)
+
+
+def _read_live_telemetry_summary(root: Path) -> dict[str, Any] | None:
+    try:
+        from fractalpus.ghost_hands import live_telemetry
+
+        summary = live_telemetry.read_live_telemetry_summary(root)
+        if isinstance(summary, dict):
+            return summary
+    except (ImportError, AttributeError, OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _record_live_execution(
+    root: Path,
+    *,
+    app: str,
+    surface: str,
+    adapter: Any,
+    duration_ms: float,
+    tier_b_handoffs: int,
+    action: str,
+    desktop_tier: str,
+) -> None:
+    if _is_mock_or_stub_adapter(adapter):
+        return
+    try:
+        from fractalpus.ghost_hands import live_telemetry
+
+        live_telemetry.record_live_execution(
+            root,
+            app=app,
+            surface=surface,
+            adapter=str(adapter).strip(),
+            duration_ms=round(max(0.0, float(duration_ms)), 3),
+            tier_b_handoffs=max(0, int(tier_b_handoffs)),
+            is_live=True,
+            action=action,
+            desktop_tier=desktop_tier,
+        )
+    except Exception:  # noqa: BLE001 - fail-open telemetry recording
+        pass
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -426,8 +586,8 @@ def _read_watch_session(root: Path) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
-def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+def _handle_status(args: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    root = resolve_default_workspace_root(repo_root)
     probe_cdp = _validate_optional_bool(args, "probe_cdp", True)
     use_cache = _validate_optional_bool(args, "use_cache", True)
     cdp_host = _validate_loopback_host(args, "cdp_host", DEFAULT_CDP_HOST)
@@ -439,6 +599,7 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     pending_handoffs = sum(1 for item in handoffs if item.get("status") == "pending")
     watch_url = _format_loopback_url(DEFAULT_WATCH_HOST, watch_port)
     watch_live = _probe_tcp_loopback(DEFAULT_WATCH_HOST, watch_port)
+    telemetry_summary = _read_live_telemetry_summary(root)
 
     try:
         bs = _lazy_bootstrap()
@@ -456,11 +617,17 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
             {
                 "ok": False,
                 "ready": False,
+                "needs_live_feature_rebuild": False,
                 "desktop": {
                     "surface": "HDESK+UIA",
                     "native_cli_available": False,
                     "daemon_available": False,
                     "native_backend_available": False,
+                    "live_feature_required": None,
+                    "live_feature_enabled": None,
+                    "needs_live_feature_rebuild": False,
+                    "remediation": None,
+                    "binary_features": None,
                     "tiers": list(VALID_DESKTOP_TIERS),
                 },
                 "watchable_pip": {
@@ -480,6 +647,7 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
                     "kill_switch_path": KILL_SWITCH_REL_PATH,
                     "pending_handoffs_count": pending_handoffs,
                 },
+                "live_telemetry": telemetry_summary,
                 "error": f"Failed to probe Ghost Hands readiness: {exc}",
             }
         )
@@ -489,11 +657,19 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     browser_raw = raw_probe.get("browser") if isinstance(raw_probe.get("browser"), dict) else {}
     authority_raw = raw_probe.get("authority") if isinstance(raw_probe.get("authority"), dict) else {}
 
+    live_feature_required = desktop_raw.get("live_feature_required")
+    live_feature_enabled = desktop_raw.get("live_feature_enabled")
+    needs_live_feature_rebuild = bool(desktop_raw.get("needs_live_feature_rebuild", False))
+    remediation = desktop_raw.get("remediation")
+    binary_features = desktop_raw.get("binary_features")
+
     native_cli_avail = bool(desktop_raw.get("native_cli_available") or desktop_raw.get("cul_cli_available"))
     daemon_avail = bool(desktop_raw.get("daemon_available") or desktop_raw.get("culd_available"))
     native_backend_avail = bool(
         desktop_raw.get("native_backend_available") or native_cli_avail or daemon_avail
     )
+    if needs_live_feature_rebuild:
+        native_backend_avail = False
 
     desktop_info = {
         "surface": "HDESK+UIA",
@@ -502,6 +678,11 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         "native_backend_available": native_backend_avail,
         "native_cli_path": desktop_raw.get("native_cli_path") or desktop_raw.get("cul_cli_path"),
         "daemon_path": desktop_raw.get("daemon_path") or desktop_raw.get("culd_path"),
+        "live_feature_required": live_feature_required,
+        "live_feature_enabled": live_feature_enabled,
+        "needs_live_feature_rebuild": needs_live_feature_rebuild,
+        "remediation": remediation,
+        "binary_features": binary_features,
         "tiers": list(desktop_raw.get("tiers") or VALID_DESKTOP_TIERS),
         "platform": desktop_raw.get("platform"),
     }
@@ -516,12 +697,13 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         "cdp_live": bool(browser_raw.get("cdp_live")),
     }
     ks_final = bool(ks_engaged or authority_raw.get("kill_switch_engaged"))
-    ready = (not ks_final) and (native_backend_avail or browser_info["browser_available"] or browser_info["cdp_live"])
+    ready = (not ks_final) and (native_backend_avail or browser_info["cdp_live"])
 
-    result = {
+    result: dict[str, Any] = {
         "ok": True,
         "ready": ready,
         "kill_switch_engaged": ks_final,
+        "needs_live_feature_rebuild": needs_live_feature_rebuild,
         "desktop": desktop_info,
         "watchable_pip": {
             "available": watch_live,
@@ -544,12 +726,15 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
             "tier_a_summary": authority_raw.get("tier_a_summary"),
             "tier_b_summary": authority_raw.get("tier_b_summary"),
         },
+        "live_telemetry": telemetry_summary,
     }
+    if needs_live_feature_rebuild:
+        result["remediation"] = str(remediation or "")
     return _sanitize_payload(_json_safe(result))
 
 
-def _handle_run_goal(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+def _handle_run_goal(args: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    root = resolve_default_workspace_root(repo_root)
     goal = _require_non_empty_str(args, "goal")
     target = _validate_optional_str(args, "target", "")
     surface = _validate_enum(args, "surface", VALID_SURFACES, default="auto")
@@ -637,6 +822,7 @@ def _handle_run_goal(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
             }
         )
 
+    t0 = time.perf_counter()
     try:
         dispatch_res = bs.dispatch_hands_act(
             goal=goal,
@@ -667,21 +853,35 @@ def _handle_run_goal(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
                 "error": f"Goal execution failed: {exc}",
             }
         )
+    duration_ms = (time.perf_counter() - t0) * 1000.0
 
     ok = bool(dispatch_res.get("ok"))
     paused = bool(dispatch_res.get("paused_tier_b"))
+    resolved_surface = str(dispatch_res.get("resolved_surface") or surface)
     handoff_id = None
     if paused:
         handoff = _record_tier_b_handoff(
             root,
             action="run_goal",
             target=target or app or (urls[0] if urls else ""),
-            surface=str(dispatch_res.get("resolved_surface") or surface),
+            surface=resolved_surface,
             reason=str(dispatch_res.get("guidance") or dispatch_res.get("error") or "Paused at Tier-B gate."),
             rule_id="tier_b_runtime_pause",
             summary=goal[:240],
         )
         handoff_id = handoff["handoff_id"]
+
+    if ok and not dry_run and not paused:
+        _record_live_execution(
+            root,
+            app=app or target or "",
+            surface=resolved_surface,
+            adapter=dispatch_res.get("backend"),
+            duration_ms=duration_ms,
+            tier_b_handoffs=0,
+            action="run_goal",
+            desktop_tier=desktop_tier,
+        )
 
     raw_steps = dispatch_res.get("steps")
     if isinstance(raw_steps, list):
@@ -724,8 +924,8 @@ def _handle_run_goal(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     )
 
 
-def _handle_observe(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+def _handle_observe(args: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    root = resolve_default_workspace_root(repo_root)
     desktop_tier = _validate_enum(args, "desktop_tier", VALID_DESKTOP_TIERS, default="isolated_hdesk")
     query = _validate_optional_str(args, "query", "")
     app = _validate_optional_str(args, "app", "")
@@ -752,6 +952,7 @@ def _handle_observe(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         )
 
     bs = _lazy_bootstrap()
+    t0 = time.perf_counter()
     try:
         win_res = bs.discover_desktop_windows(root, desktop_tier=desktop_tier, query=query)
     except Exception as exc:  # noqa: BLE001 - fail-closed MCP JSON error response
@@ -769,6 +970,19 @@ def _handle_observe(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
                 "kill_switch_engaged": False,
                 "error": f"Window observation failed: {exc}",
             }
+        )
+    duration_ms = (time.perf_counter() - t0) * 1000.0
+
+    if bool(win_res.get("ok")):
+        _record_live_execution(
+            root,
+            app=app or query or "",
+            surface="desktop",
+            adapter=win_res.get("backend"),
+            duration_ms=duration_ms,
+            tier_b_handoffs=0,
+            action="observe",
+            desktop_tier=desktop_tier,
         )
 
     windows = win_res.get("windows") if isinstance(win_res.get("windows"), list) else []
@@ -830,8 +1044,8 @@ def _handle_observe(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     )
 
 
-def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+def _handle_act(args: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    root = resolve_default_workspace_root(repo_root)
     action = _validate_enum(args, "action", VALID_ACT_ACTIONS, required=True)
     target = _validate_optional_str(args, "target", "")
     app = _validate_optional_str(args, "app", "")
@@ -917,6 +1131,7 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         before_obs = {}
         before_hash = _snapshot_hash([])
 
+    t0 = time.perf_counter()
     try:
         dispatch_res = bs.dispatch_hands_desktop(
             app=app or target or "active_window",
@@ -945,6 +1160,7 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
                 "error": f"Action execution failed: {exc}",
             }
         )
+    duration_ms = (time.perf_counter() - t0) * 1000.0
 
     try:
         after_obs = bs.discover_desktop_windows(root, desktop_tier=desktop_tier)
@@ -973,6 +1189,18 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         )
         handoff_id = handoff["handoff_id"]
 
+    if bool(dispatch_res.get("ok")) and not dry_run and not paused:
+        _record_live_execution(
+            root,
+            app=app or target or "active_window",
+            surface="desktop",
+            adapter=dispatch_res.get("backend"),
+            duration_ms=duration_ms,
+            tier_b_handoffs=0,
+            action=action,
+            desktop_tier=desktop_tier,
+        )
+
     return _sanitize_payload(
         _json_safe(
             {
@@ -1000,8 +1228,8 @@ def _handle_act(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     )
 
 
-def _handle_watch(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+def _handle_watch(args: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    root = resolve_default_workspace_root(repo_root)
     host = _validate_loopback_host(args, "host", DEFAULT_WATCH_HOST)
     port = _validate_port(args, "port", _resolve_watch_port(root))
     ensure_running = _validate_optional_bool(args, "ensure_running", False)
@@ -1047,8 +1275,8 @@ def _handle_watch(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     )
 
 
-def _handle_handoff(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    root = Path(repo_root).resolve()
+def _handle_handoff(args: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    root = resolve_default_workspace_root(repo_root)
     action = _validate_enum(args, "action", VALID_HANDOFF_ACTIONS, required=True)
     handoff_id = _validate_optional_str(args, "handoff_id", "").strip()
     note = _redact_secrets(_validate_optional_str(args, "note", ""))
@@ -1480,6 +1708,7 @@ def call_ghost_hands_tool(
     arguments: dict[str, Any] | None = None,
     *,
     repo_root: str | Path | None = None,
+    client_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
 ) -> dict[str, Any]:
     """Invoke a Ghost Hands MCP tool by name with fail-closed validation and JSON-safe output."""
     spec = _GHOST_HANDS_TOOL_MAP.get(name)
@@ -1487,7 +1716,7 @@ def call_ghost_hands_tool(
         raise MCPToolError(f"Unknown Ghost Hands MCP tool: '{name}'.")
     if arguments is not None and not isinstance(arguments, dict):
         raise MCPToolError("Tool arguments must be a JSON object.")
-    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    root = resolve_default_workspace_root(repo_root, client_roots=client_roots)
     result = spec.handler(dict(arguments or {}), root)
     safe_result = _sanitize_payload(_json_safe(result))
     json.dumps(safe_result)

@@ -51,12 +51,16 @@ test "precut_verify_json version mismatch and file scan" {
     }
 }
 
+priv fn test_release_verify_s0_cli_entrypoint() -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
 test "cli version and self-test" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
             let c1 = run_cli_args(["--version"])
             assert(c1 == 0u8)
-            let c2 = run_cli_args(["self-test"])
+            let c2 = test_release_verify_s0_cli_entrypoint()
             assert(c2 == 0u8)
             let out = std.sys.Stdio.Capture.stdout_text()?
             assert(std.text.contains(out, "release_verify_s0 0.1.0"))

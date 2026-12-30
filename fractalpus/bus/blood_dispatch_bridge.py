@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 _ENV_BIN_VAR = "FRACTALPUS_BUS_DISPATCH_BIN"
+_ROUTER_ENV_BIN_VAR = "FRACTALPUS_BUS_ROUTER_S0_BIN"
 _ESTIMATED_BYTES_PER_MESSAGE = 4096
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 15.0
 
@@ -116,6 +117,36 @@ def find_native_binary() -> Path | None:
     search_roots: list[Path] = []
     here = Path(__file__).resolve()
     # fractalpus/bus/blood_dispatch_bridge.py -> repo root is parents[2]
+    if len(here.parents) >= 3:
+        search_roots.append(here.parents[2])
+    cwd = Path.cwd()
+    if cwd not in search_roots:
+        search_roots.append(cwd)
+
+    for root in search_roots:
+        for rel in rel_candidates:
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def find_router_native_binary() -> Path | None:
+    """Locate the compiled ``bus_router_s0`` native binary if available."""
+    env_override = os.environ.get(_ROUTER_ENV_BIN_VAR, "").strip()
+    if env_override:
+        candidate = Path(env_override)
+        if candidate.is_file():
+            return candidate
+        return None
+
+    rel_candidates = (
+        Path("fractalpus-native") / "bus_router_s0" / "target" / "bus_router_s0.exe",
+        Path("fractalpus-native") / "bus_router_s0" / "target" / "bus_router_s0",
+    )
+
+    search_roots: list[Path] = []
+    here = Path(__file__).resolve()
     if len(here.parents) >= 3:
         search_roots.append(here.parents[2])
     cwd = Path.cwd()
@@ -350,11 +381,329 @@ def run_dispatch_benchmark(count: int = 256, iterations: int = 50) -> dict[str, 
     }
 
 
+def _normalize_glob(raw: str) -> str:
+    """Normalize a glob/path string: ``\\`` -> ``/``, strip leading ``./`` and trailing ``/``."""
+    s = str(raw).strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.rstrip("/")
+    return s
+
+
+def _strip_glob_wildcard_suffix(norm: str) -> str:
+    """Strip trailing ``/**``, ``/*``, ``*``, and ``/`` to obtain a directory/base prefix."""
+    s = norm
+    while True:
+        if s.endswith("/**"):
+            s = s[:-3]
+        elif s.endswith("/*"):
+            s = s[:-2]
+        elif s.endswith(("*", "/")):
+            s = s[:-1]
+        else:
+            break
+    return s
+
+
+def _globs_overlap(raw_a: str, raw_b: str) -> bool:
+    """Return True if two normalized globs/paths overlap at exact or ``/`` directory boundary."""
+    a = _normalize_glob(raw_a)
+    b = _normalize_glob(raw_b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if a in ("*", "**") or b in ("*", "**"):
+        return True
+    pa = _strip_glob_wildcard_suffix(a)
+    pb = _strip_glob_wildcard_suffix(b)
+    if not pa or not pb:
+        return True
+    if pa == pb:
+        return True
+    return bool(pa.startswith(pb + "/") or pb.startswith(pa + "/"))
+
+
+def route_launch(
+    slot: str,
+    *,
+    level: str = "L3",
+    coupled: bool = False,
+    disjoint: bool = True,
+    fast_spawn_eligible: bool = True,
+    owned_globs: list[str] | None = None,
+) -> dict[str, Any]:
+    """Route a launch request to ``four_tier``, ``fast_spawn``, or ``sniper``."""
+    globs = [str(g) for g in (owned_globs or [])]
+    payload = {
+        "slot": str(slot),
+        "level": str(level),
+        "coupled": bool(coupled),
+        "disjoint": bool(disjoint),
+        "fast_spawn_eligible": bool(fast_spawn_eligible),
+        "owned_globs": globs,
+    }
+
+    binary = find_router_native_binary()
+    fallback_reason = "native_binary_not_found"
+    if binary is not None:
+        native_res, err = _invoke_native(
+            binary,
+            ["route-launch"],
+            stdin_payload=json.dumps(payload),
+        )
+        if native_res is not None:
+            return native_res
+        fallback_reason = err or "native_invocation_failed"
+
+    t0 = time.perf_counter_ns()
+    if coupled or not disjoint:
+        route = "four_tier"
+        reason = "coupled_or_non_disjoint"
+    elif fast_spawn_eligible:
+        route = "fast_spawn"
+        reason = "disjoint_fast_spawn_eligible"
+    else:
+        route = "sniper"
+        reason = "isolated_disjoint_sniper"
+    elapsed_us = round((time.perf_counter_ns() - t0) / 1000.0, 3)
+
+    return {
+        "ok": True,
+        "slot": str(slot),
+        "route": route,
+        "reason": reason,
+        "glob_count": len(globs),
+        "elapsed_us": elapsed_us,
+        "backend": "python_fallback",
+        "fallback_reason": fallback_reason,
+    }
+
+
+def reserve_slot(
+    slot: str,
+    owned_globs: list[str] | None = None,
+    active_reservations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Reserve a slot and its owned globs against active reservations."""
+    slot_str = str(slot)
+    globs = [str(g) for g in (owned_globs or [])]
+    active_list: list[dict[str, Any]] = []
+    for item in active_reservations or []:
+        if isinstance(item, dict):
+            active_list.append(
+                {
+                    "slot": str(item.get("slot", "")),
+                    "owned_globs": [str(g) for g in (item.get("owned_globs") or [])],
+                }
+            )
+
+    payload = {
+        "slot": slot_str,
+        "owned_globs": globs,
+        "active_reservations": active_list,
+    }
+
+    binary = find_router_native_binary()
+    fallback_reason = "native_binary_not_found"
+    if binary is not None:
+        native_res, err = _invoke_native(
+            binary,
+            ["reserve-slot"],
+            stdin_payload=json.dumps(payload),
+        )
+        if native_res is not None:
+            return native_res
+        fallback_reason = err or "native_invocation_failed"
+
+    t0 = time.perf_counter_ns()
+    conflicts: list[dict[str, str]] = []
+    for existing in active_list:
+        existing_slot = existing["slot"]
+        if existing_slot == slot_str:
+            conflicts.append(
+                {
+                    "slot": existing_slot,
+                    "conflict_kind": "duplicate_slot",
+                    "requested_glob": "",
+                    "existing_glob": "",
+                }
+            )
+        for req_glob in globs:
+            for ext_glob in existing["owned_globs"]:
+                if _globs_overlap(req_glob, ext_glob):
+                    conflicts.append(
+                        {
+                            "slot": existing_slot,
+                            "conflict_kind": "glob_overlap",
+                            "requested_glob": req_glob,
+                            "existing_glob": ext_glob,
+                        }
+                    )
+    elapsed_us = round((time.perf_counter_ns() - t0) / 1000.0, 3)
+
+    return {
+        "ok": True,
+        "reserved": len(conflicts) == 0,
+        "slot": slot_str,
+        "conflicts": conflicts,
+        "elapsed_us": elapsed_us,
+        "backend": "python_fallback",
+        "fallback_reason": fallback_reason,
+    }
+
+
+def check_disjoint_wave(tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Verify pairwise slot and glob disjointness across a wave of tasks."""
+    normalized_tasks: list[dict[str, Any]] = []
+    for task in tasks or []:
+        if isinstance(task, dict):
+            normalized_tasks.append(
+                {
+                    "slot": str(task.get("slot", "")),
+                    "owned_globs": [str(g) for g in (task.get("owned_globs") or [])],
+                }
+            )
+
+    payload = {"tasks": normalized_tasks}
+
+    binary = find_router_native_binary()
+    fallback_reason = "native_binary_not_found"
+    if binary is not None:
+        native_res, err = _invoke_native(
+            binary,
+            ["check-disjoint-wave"],
+            stdin_payload=json.dumps(payload),
+        )
+        if native_res is not None:
+            return native_res
+        fallback_reason = err or "native_invocation_failed"
+
+    t0 = time.perf_counter_ns()
+    conflicts: list[dict[str, str]] = []
+    n = len(normalized_tasks)
+    for i in range(n):
+        task_a = normalized_tasks[i]
+        slot_a = task_a["slot"]
+        globs_a = task_a["owned_globs"]
+        for j in range(i + 1, n):
+            task_b = normalized_tasks[j]
+            slot_b = task_b["slot"]
+            globs_b = task_b["owned_globs"]
+            if slot_a == slot_b:
+                conflicts.append(
+                    {
+                        "slot_a": slot_a,
+                        "slot_b": slot_b,
+                        "conflict_kind": "duplicate_slot",
+                        "glob_a": "",
+                        "glob_b": "",
+                    }
+                )
+            for ga in globs_a:
+                for gb in globs_b:
+                    if _globs_overlap(ga, gb):
+                        conflicts.append(
+                            {
+                                "slot_a": slot_a,
+                                "slot_b": slot_b,
+                                "conflict_kind": "glob_overlap",
+                                "glob_a": ga,
+                                "glob_b": gb,
+                            }
+                        )
+    elapsed_us = round((time.perf_counter_ns() - t0) / 1000.0, 3)
+
+    return {
+        "ok": True,
+        "disjoint": len(conflicts) == 0,
+        "task_count": n,
+        "conflicts": conflicts,
+        "elapsed_us": elapsed_us,
+        "backend": "python_fallback",
+        "fallback_reason": fallback_reason,
+    }
+
+
+def arbitrate_fast_spawn(
+    slot: str,
+    *,
+    level: str = "L3",
+    daemon_alive: bool = False,
+    pool_available: bool = False,
+    worktree_ready: bool = False,
+    allow_synthetic: bool = False,
+    fast_spawn_enabled: bool = True,
+) -> dict[str, Any]:
+    """Arbitrate the optimal fast-spawn dispatch target for a slot."""
+    payload = {
+        "slot": str(slot),
+        "level": str(level),
+        "daemon_alive": bool(daemon_alive),
+        "pool_available": bool(pool_available),
+        "worktree_ready": bool(worktree_ready),
+        "allow_synthetic": bool(allow_synthetic),
+        "fast_spawn_enabled": bool(fast_spawn_enabled),
+    }
+
+    binary = find_router_native_binary()
+    fallback_reason = "native_binary_not_found"
+    if binary is not None:
+        native_res, err = _invoke_native(
+            binary,
+            ["arbitrate-fast-spawn"],
+            stdin_payload=json.dumps(payload),
+        )
+        if native_res is not None:
+            return native_res
+        fallback_reason = err or "native_invocation_failed"
+
+    t0 = time.perf_counter_ns()
+    norm_level = str(level).strip().lower()
+    if not fast_spawn_enabled or norm_level == "l0":
+        eligible = False
+        dispatch_target = "standard_launch"
+        reason = "fast_spawn_disabled_or_l0"
+    elif daemon_alive:
+        eligible = True
+        dispatch_target = "daemon"
+        reason = "resident_daemon_alive"
+    elif pool_available and worktree_ready:
+        eligible = True
+        dispatch_target = "warm_pool"
+        reason = "warm_pool_worktree_ready"
+    elif allow_synthetic:
+        eligible = True
+        dispatch_target = "synthetic_pool"
+        reason = "allow_synthetic_enabled"
+    else:
+        eligible = True
+        dispatch_target = "direct_rpc"
+        reason = "direct_create_conversation_rpc"
+    elapsed_us = round((time.perf_counter_ns() - t0) / 1000.0, 3)
+
+    return {
+        "ok": True,
+        "slot": str(slot),
+        "eligible": eligible,
+        "dispatch_target": dispatch_target,
+        "reason": reason,
+        "elapsed_us": elapsed_us,
+        "backend": "python_fallback",
+        "fallback_reason": fallback_reason,
+    }
+
+
 __all__ = [
+    "arbitrate_fast_spawn",
+    "check_disjoint_wave",
     "check_health",
     "compute_dynamic_batch_size",
     "find_native_binary",
+    "find_router_native_binary",
     "index_cards",
+    "reserve_slot",
     "route_inbox",
+    "route_launch",
     "run_dispatch_benchmark",
 ]

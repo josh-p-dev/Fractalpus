@@ -655,6 +655,7 @@ class ParetoBandit:
         *,
         tradeoff_vector: TradeoffVector | None = None,
         eligible_arms: Sequence[str] | None = None,
+        prefer_pareto_frontier: bool = False,
     ) -> RouteDecision:
         """Select the optimal arm under BaRP tradeoffs and primal-dual budget pacing."""
         t0 = time.perf_counter()
@@ -666,6 +667,19 @@ class ParetoBandit:
         )
         if not candidates:
             raise ValueError("No eligible arms registered in ParetoBandit")
+
+        if prefer_pareto_frontier:
+            frontier_ids = {
+                pt.arm_id
+                for pt in self.pareto_frontier(
+                    eligible_arms=[a.arm_id for a in candidates]
+                )
+            }
+            filtered = [
+                a for a in candidates if a.arm_id in frontier_ids or a.n_pulls == 0
+            ]
+            if filtered:
+                candidates = filtered
 
         cost_scale = max(max(a.cost_mean_usd for a in candidates), self.target_budget_per_step, 1e-9)
         lat_scale = max(max(a.latency_mean_ms for a in candidates), 1.0)
@@ -791,8 +805,69 @@ class ParetoBandit:
             },
         )
 
-    def pareto_frontier(self) -> list[ParetoPoint]:
+    def select_pareto_arm(
+        self,
+        *,
+        tradeoff_vector: TradeoffVector | None = None,
+        eligible_arms: Sequence[str] | None = None,
+    ) -> RouteDecision:
+        """Select the optimal arm preferring the non-dominated Pareto frontier."""
+        return self.select_arm(
+            tradeoff_vector=tradeoff_vector,
+            eligible_arms=eligible_arms,
+            prefer_pareto_frontier=True,
+        )
+
+    def compute_marginal_voi(
+        self,
+        arm_id: str,
+        *,
+        expected_task_value: float,
+        tradeoff_vector: TradeoffVector | None = None,
+        eligible_arms: Sequence[str] | None = None,
+    ) -> float:
+        """Compute marginal Value of Information (VOI) for pulling ``arm_id``."""
+        if arm_id not in self._arms:
+            raise KeyError(f"Unknown arm_id: {arm_id!r}")
+        arm = self._arms[arm_id]
+        tv = tradeoff_vector or self.tradeoff_vector
+        if eligible_arms is not None:
+            candidates = [self._arms[a] for a in eligible_arms if a in self._arms]
+            if arm not in candidates:
+                candidates.append(arm)
+        else:
+            candidates = list(self._arms.values())
+
+        mixed, _alpha, _rho, fallback = arm.estimate_mixed_reward(self._global_corr)
+        eff_n = arm.direct_weight if fallback else (arm.direct_weight + 0.5 * arm.surrogate_weight)
+        uncertainty = math.sqrt(math.log(self.total_steps + 2.0) / (eff_n + 1.0))
+
+        cost_scale = max(
+            max(a.cost_mean_usd for a in candidates),
+            self.target_budget_per_step,
+            1e-9,
+        )
+        lat_scale = max(max(a.latency_mean_ms for a in candidates), 1.0)
+        task_val = max(0.0, float(expected_task_value))
+
+        expected_gain = task_val * (tv.w_quality * mixed + self.ucb_c * uncertainty)
+        penalty = arm.cost_mean_usd + 0.1 * task_val * (
+            tv.w_cost * (arm.cost_mean_usd / cost_scale)
+            + tv.w_latency * (arm.latency_mean_ms / lat_scale)
+        )
+        return round(max(0.0, expected_gain - penalty), 10)
+
+    def pareto_frontier(
+        self,
+        *,
+        eligible_arms: Sequence[str] | None = None,
+    ) -> list[ParetoPoint]:
         """Compute non-dominated (quality, cost, latency) frontier across registered arms."""
+        arms = (
+            [self._arms[a] for a in eligible_arms if a in self._arms]
+            if eligible_arms is not None
+            else list(self._arms.values())
+        )
         points = [
             ParetoPoint(
                 arm_id=a.arm_id,
@@ -801,7 +876,7 @@ class ParetoBandit:
                 latency_ms=a.latency_mean_ms,
                 pulls=a.n_pulls,
             )
-            for a in self._arms.values()
+            for a in arms
         ]
         frontier: list[ParetoPoint] = []
         for p in points:

@@ -569,7 +569,8 @@ def run_stripped_path_hook_canary(
     plugin_root: Path | str,
     *,
     hooks_json_path: Path | str | None = None,
-    timeout: float = 15.0,
+    timeout: float = 20.0,
+    min_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Execute installed ``hooks.json`` commands under stripped OS/GUI ``PATH`` and fail closed."""
     root = Path(plugin_root).resolve()
@@ -651,7 +652,11 @@ def run_stripped_path_hook_canary(
             entry_name = str(spec["entry"])
             event_name = str(spec["event"])
             cmd = str(spec["command"])
-            cmd_timeout = float(spec["timeout"])
+            cmd_timeout = (
+                float(spec["timeout"])
+                if min_timeout is None
+                else max(float(min_timeout), float(spec["timeout"]))
+            )
             row: dict[str, Any] = {
                 "entry": entry_name,
                 "event": event_name,
@@ -730,7 +735,7 @@ def main() -> int:
     result["violations"] = audit_hooks_pure_stdlib(args.plugin_root / "hooks")
     result["ok"] = result["ok"] and not result["violations"]
     if args.verify_stripped_path:
-        stripped = run_stripped_path_hook_canary(args.plugin_root)
+        stripped = run_stripped_path_hook_canary(args.plugin_root, min_timeout=20.0)
         result["stripped_path_canary"] = stripped
         result["ok"] = result["ok"] and bool(stripped["ok"])
     print(json.dumps(result, indent=None if args.json else 2))

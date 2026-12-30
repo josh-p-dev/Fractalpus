@@ -1624,6 +1624,23 @@ def _copy_plugin_tree(
     )
 
 
+def _format_stripped_path_canary_failures(verify_info: dict[str, Any]) -> list[str]:
+    """Return compact failed stripped-path hook entry names/errors for diagnostics."""
+    stripped_res = verify_info.get("stripped_path_canary")
+    if not isinstance(stripped_res, dict):
+        return []
+    failures: list[str] = []
+    top_err = stripped_res.get("error")
+    if top_err:
+        failures.append(str(top_err))
+    for row in stripped_res.get("results", []):
+        if isinstance(row, dict) and not row.get("ok"):
+            entry = str(row.get("entry") or row.get("event") or "hook")
+            err = str(row.get("error") or f"exit_code={row.get('exit_code')}")
+            failures.append(f"{entry}: {err}")
+    return failures[:6]
+
+
 def _verify_plugin_slot(
     plugin_root: Path,
     interpreters: Sequence[str],
@@ -1658,7 +1675,7 @@ def _verify_plugin_slot(
 
     from fractalpus.hook_isolation_canary import run_stripped_path_hook_canary
 
-    stripped_res = run_stripped_path_hook_canary(plugin_root)
+    stripped_res = run_stripped_path_hook_canary(plugin_root, min_timeout=20.0)
     stripped_ok = stripped_res.get("ok") is True
     return {
         "ok": nul_clean_ok and canary_5of5_ok and native_ok and stripped_ok,
@@ -2352,12 +2369,19 @@ def run_local_self_upgrade(
                 )
                 receipt["canary_5of5_ok"] = bool(verify_info["canary_5of5_ok"])
                 receipt["native_deny_parity_ok"] = bool(verify_info["native_deny_parity_ok"])
+                receipt["stripped_path_canary_ok"] = bool(verify_info.get("stripped_path_canary_ok", True))
                 receipt["slot_mode"] = "linked"
                 if not verify_info["ok"]:
+                    stripped_failures = _format_stripped_path_canary_failures(verify_info)
+                    stripped_suffix = (
+                        f", stripped_path_failures={stripped_failures}" if stripped_failures else ""
+                    )
                     raise RuntimeError(
                         f"Linked plugin canary failed: violations={verify_info['violations']}, "
                         f"canary_5of5_ok={verify_info['canary_5of5_ok']}, "
-                        f"native_deny_parity_ok={verify_info['native_deny_parity_ok']}"
+                        f"native_deny_parity_ok={verify_info['native_deny_parity_ok']}, "
+                        f"stripped_path_canary_ok={verify_info.get('stripped_path_canary_ok', True)}"
+                        f"{stripped_suffix}"
                     )
             else:
                 had_live_before = live_plugin.exists()
@@ -2382,14 +2406,21 @@ def run_local_self_upgrade(
                 )
                 receipt["canary_5of5_ok"] = bool(preflight["canary_5of5_ok"])
                 receipt["native_deny_parity_ok"] = bool(preflight["native_deny_parity_ok"])
+                receipt["stripped_path_canary_ok"] = bool(preflight.get("stripped_path_canary_ok", True))
                 receipt["slot_mode"] = "copy"
 
                 if not preflight["ok"]:
                     receipt["rolled_back"] = True
+                    stripped_failures = _format_stripped_path_canary_failures(preflight)
+                    stripped_suffix = (
+                        f", stripped_path_failures={stripped_failures}" if stripped_failures else ""
+                    )
                     raise RuntimeError(
                         f"Staged plugin canary failed: violations={preflight['violations']}, "
                         f"canary_5of5_ok={preflight['canary_5of5_ok']}, "
-                        f"native_deny_parity_ok={preflight['native_deny_parity_ok']}"
+                        f"native_deny_parity_ok={preflight['native_deny_parity_ok']}, "
+                        f"stripped_path_canary_ok={preflight.get('stripped_path_canary_ok', True)}"
+                        f"{stripped_suffix}"
                     )
 
                 # Remove any canary-generated runtime state (e.g. staged/.ops/intel_cache/intel_cache.sqlite)

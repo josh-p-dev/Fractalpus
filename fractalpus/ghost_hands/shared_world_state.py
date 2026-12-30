@@ -40,6 +40,9 @@ __all__ = [
     "AtlasEntry",
     "AtlasLookupResult",
     "FabricMetrics",
+    "GroundingCacheEntry",
+    "GroundingCacheMetrics",
+    "GroundingLookupResult",
     "LeaseResult",
     "ResourceLease",
     "SharedWorldStateFabric",
@@ -120,6 +123,44 @@ class AtlasLookupResult:
     age_ms: int = 0
 
 
+@dataclass(slots=True)
+class GroundingCacheEntry:
+    content_key: str
+    dirty_hash: str
+    payload_json: str
+    model_slug: str
+    author_agent_id: str
+    confidence: float
+    grounding_cost_usd: float
+    grounding_latency_ms: float
+    generation: int
+    updated_at_ms: int
+    ttl_ms: int
+
+
+@dataclass(slots=True)
+class GroundingLookupResult:
+    ok: bool
+    status: str
+    entry: GroundingCacheEntry | None = None
+    cost_usd: float = 0.0
+    age_ms: int = 0
+    lookup_latency_ms: float = 0.0
+
+
+@dataclass(slots=True)
+class GroundingCacheMetrics:
+    entries: int
+    hits: int
+    misses: int
+    stale_invalidations: int
+    hit_rate: float
+    saved_cost_usd: float
+    mean_hit_latency_ms: float
+    mean_age_ms: float
+    generation: int
+
+
 class SharedWorldStateFabric:
     """Shared multi-agent world-state fabric with native S0 dispatch and pure-Python parity.
 
@@ -147,6 +188,16 @@ class SharedWorldStateFabric:
         self._lease_conflicts: int = 0
         self._atlas_hits: int = 0
         self._atlas_misses: int = 0
+
+        # In-memory grounding cache state (used when db_path is None)
+        self._grounding: dict[str, GroundingCacheEntry] = {}
+        self._grounding_hits: int = 0
+        self._grounding_misses: int = 0
+        self._grounding_stale_invalidations: int = 0
+        self._grounding_saved_cost_usd: float = 0.0
+        self._grounding_hit_latency_sum_ms: float = 0.0
+        self._grounding_age_sum_ms: float = 0.0
+        self._grounding_generation: int = 0
 
         # Native backend state
         self._proc: subprocess.Popen[str] | None = None
@@ -233,6 +284,44 @@ class SharedWorldStateFabric:
                 INSERT OR IGNORE INTO counters
                     (id, generation, leases_granted, lease_conflicts, atlas_hits, atlas_misses)
                 VALUES (1, 0, 0, 0, 0, 0)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS grounding_cache (
+                    content_key TEXT PRIMARY KEY,
+                    dirty_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    model_slug TEXT NOT NULL,
+                    author_agent_id TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    grounding_cost_usd REAL NOT NULL,
+                    grounding_latency_ms REAL NOT NULL,
+                    generation INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    ttl_ms INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS grounding_counters (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    generation INTEGER NOT NULL,
+                    hits INTEGER NOT NULL,
+                    misses INTEGER NOT NULL,
+                    stale_invalidations INTEGER NOT NULL,
+                    saved_cost_usd REAL NOT NULL,
+                    hit_latency_sum_ms REAL NOT NULL,
+                    age_sum_ms REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO grounding_counters
+                    (id, generation, hits, misses, stale_invalidations, saved_cost_usd, hit_latency_sum_ms, age_sum_ms)
+                VALUES (1, 0, 0, 0, 0, 0.0, 0.0, 0.0)
                 """
             )
 
@@ -1082,6 +1171,369 @@ class SharedWorldStateFabric:
                 used_native=self._used_native,
                 binary_sha256=self._binary_sha256,
                 fallback_reason=self._fallback_reason,
+            )
+
+        return self._sqlite_tx(_tx)
+
+    def put_grounding(
+        self,
+        content_key: str,
+        dirty_hash: str,
+        payload_json: str,
+        author_agent_id: str,
+        ttl_ms: int = 60_000,
+        *,
+        model_slug: str = "jev-1.16.0",
+        confidence: float = 0.99,
+        grounding_cost_usd: float = 0.0025,
+        grounding_latency_ms: float = 18.0,
+        now_ms: int | None = None,
+    ) -> GroundingCacheEntry:
+        ts = _now_ms() if now_ms is None else int(now_ms)
+        with self._lock:
+            if self._conn is not None:
+                return self._sqlite_put_grounding(
+                    content_key=content_key,
+                    dirty_hash=dirty_hash,
+                    payload_json=payload_json,
+                    author_agent_id=author_agent_id,
+                    ttl_ms=int(ttl_ms),
+                    model_slug=model_slug,
+                    confidence=float(confidence),
+                    grounding_cost_usd=float(grounding_cost_usd),
+                    grounding_latency_ms=float(grounding_latency_ms),
+                    now_ms=ts,
+                )
+            return self._mem_put_grounding(
+                content_key=content_key,
+                dirty_hash=dirty_hash,
+                payload_json=payload_json,
+                author_agent_id=author_agent_id,
+                ttl_ms=int(ttl_ms),
+                model_slug=model_slug,
+                confidence=float(confidence),
+                grounding_cost_usd=float(grounding_cost_usd),
+                grounding_latency_ms=float(grounding_latency_ms),
+                now_ms=ts,
+            )
+
+    def _mem_put_grounding(
+        self,
+        *,
+        content_key: str,
+        dirty_hash: str,
+        payload_json: str,
+        author_agent_id: str,
+        ttl_ms: int,
+        model_slug: str,
+        confidence: float,
+        grounding_cost_usd: float,
+        grounding_latency_ms: float,
+        now_ms: int,
+    ) -> GroundingCacheEntry:
+        self._grounding_generation += 1
+        entry = GroundingCacheEntry(
+            content_key=content_key,
+            dirty_hash=dirty_hash,
+            payload_json=payload_json,
+            model_slug=model_slug,
+            author_agent_id=author_agent_id,
+            confidence=confidence,
+            grounding_cost_usd=grounding_cost_usd,
+            grounding_latency_ms=grounding_latency_ms,
+            generation=self._grounding_generation,
+            updated_at_ms=now_ms,
+            ttl_ms=ttl_ms,
+        )
+        self._grounding[content_key] = entry
+        return entry
+
+    def _sqlite_put_grounding(
+        self,
+        *,
+        content_key: str,
+        dirty_hash: str,
+        payload_json: str,
+        author_agent_id: str,
+        ttl_ms: int,
+        model_slug: str,
+        confidence: float,
+        grounding_cost_usd: float,
+        grounding_latency_ms: float,
+        now_ms: int,
+    ) -> GroundingCacheEntry:
+        def _tx(conn: sqlite3.Connection) -> GroundingCacheEntry:
+            conn.execute("UPDATE grounding_counters SET generation = generation + 1 WHERE id = 1")
+            gen = int(conn.execute("SELECT generation FROM grounding_counters WHERE id = 1").fetchone()[0])
+            conn.execute(
+                """
+                INSERT INTO grounding_cache
+                    (content_key, dirty_hash, payload_json, model_slug, author_agent_id, confidence,
+                     grounding_cost_usd, grounding_latency_ms, generation, updated_at_ms, ttl_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(content_key) DO UPDATE SET
+                    dirty_hash = excluded.dirty_hash,
+                    payload_json = excluded.payload_json,
+                    model_slug = excluded.model_slug,
+                    author_agent_id = excluded.author_agent_id,
+                    confidence = excluded.confidence,
+                    grounding_cost_usd = excluded.grounding_cost_usd,
+                    grounding_latency_ms = excluded.grounding_latency_ms,
+                    generation = excluded.generation,
+                    updated_at_ms = excluded.updated_at_ms,
+                    ttl_ms = excluded.ttl_ms
+                """,
+                (
+                    content_key,
+                    dirty_hash,
+                    payload_json,
+                    model_slug,
+                    author_agent_id,
+                    confidence,
+                    grounding_cost_usd,
+                    grounding_latency_ms,
+                    gen,
+                    now_ms,
+                    ttl_ms,
+                ),
+            )
+            return GroundingCacheEntry(
+                content_key=content_key,
+                dirty_hash=dirty_hash,
+                payload_json=payload_json,
+                model_slug=model_slug,
+                author_agent_id=author_agent_id,
+                confidence=confidence,
+                grounding_cost_usd=grounding_cost_usd,
+                grounding_latency_ms=grounding_latency_ms,
+                generation=gen,
+                updated_at_ms=now_ms,
+                ttl_ms=ttl_ms,
+            )
+
+        return self._sqlite_tx(_tx)
+
+    def get_grounding(
+        self,
+        content_key: str,
+        expected_dirty_hash: str = "",
+        *,
+        now_ms: int | None = None,
+    ) -> GroundingLookupResult:
+        t0 = time.perf_counter()
+        ts = _now_ms() if now_ms is None else int(now_ms)
+        with self._lock:
+            if self._conn is not None:
+                return self._sqlite_get_grounding(content_key, expected_dirty_hash, ts, t0)
+            return self._mem_get_grounding(content_key, expected_dirty_hash, ts, t0)
+
+    def _mem_get_grounding(
+        self,
+        content_key: str,
+        expected_dirty_hash: str,
+        now_ms: int,
+        t0: float,
+    ) -> GroundingLookupResult:
+        entry = self._grounding.get(content_key)
+        if entry is None:
+            self._grounding_misses += 1
+            return GroundingLookupResult(
+                ok=False,
+                status="MISS",
+                entry=None,
+                cost_usd=0.0,
+                age_ms=0,
+                lookup_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        age_ms = now_ms - entry.updated_at_ms
+        if age_ms > entry.ttl_ms:
+            self._grounding.pop(content_key, None)
+            self._grounding_misses += 1
+            return GroundingLookupResult(
+                ok=False,
+                status="EXPIRED",
+                entry=None,
+                cost_usd=0.0,
+                age_ms=age_ms,
+                lookup_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        if expected_dirty_hash and expected_dirty_hash != entry.dirty_hash:
+            self._grounding_misses += 1
+            self._grounding_stale_invalidations += 1
+            return GroundingLookupResult(
+                ok=False,
+                status="STALE_DIRTY_HASH",
+                entry=None,
+                cost_usd=0.0,
+                age_ms=age_ms,
+                lookup_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        lookup_latency_ms = (time.perf_counter() - t0) * 1000.0
+        self._grounding_hits += 1
+        self._grounding_saved_cost_usd += entry.grounding_cost_usd
+        self._grounding_hit_latency_sum_ms += lookup_latency_ms
+        self._grounding_age_sum_ms += max(0, age_ms)
+        return GroundingLookupResult(
+            ok=True,
+            status="HIT",
+            entry=entry,
+            cost_usd=0.0,
+            age_ms=age_ms,
+            lookup_latency_ms=lookup_latency_ms,
+        )
+
+    def _sqlite_get_grounding(
+        self,
+        content_key: str,
+        expected_dirty_hash: str,
+        now_ms: int,
+        t0: float,
+    ) -> GroundingLookupResult:
+        def _tx(conn: sqlite3.Connection) -> GroundingLookupResult:
+            row = conn.execute(
+                """
+                SELECT content_key, dirty_hash, payload_json, model_slug, author_agent_id,
+                       confidence, grounding_cost_usd, grounding_latency_ms, generation,
+                       updated_at_ms, ttl_ms
+                FROM grounding_cache
+                WHERE content_key = ?
+                """,
+                (content_key,),
+            ).fetchone()
+            if row is None:
+                conn.execute("UPDATE grounding_counters SET misses = misses + 1 WHERE id = 1")
+                return GroundingLookupResult(
+                    ok=False,
+                    status="MISS",
+                    entry=None,
+                    cost_usd=0.0,
+                    age_ms=0,
+                    lookup_latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            entry = GroundingCacheEntry(*row)
+            age_ms = now_ms - entry.updated_at_ms
+            if age_ms > entry.ttl_ms:
+                conn.execute("DELETE FROM grounding_cache WHERE content_key = ?", (content_key,))
+                conn.execute("UPDATE grounding_counters SET misses = misses + 1 WHERE id = 1")
+                return GroundingLookupResult(
+                    ok=False,
+                    status="EXPIRED",
+                    entry=None,
+                    cost_usd=0.0,
+                    age_ms=age_ms,
+                    lookup_latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            if expected_dirty_hash and expected_dirty_hash != entry.dirty_hash:
+                conn.execute(
+                    """
+                    UPDATE grounding_counters
+                    SET misses = misses + 1, stale_invalidations = stale_invalidations + 1
+                    WHERE id = 1
+                    """
+                )
+                return GroundingLookupResult(
+                    ok=False,
+                    status="STALE_DIRTY_HASH",
+                    entry=None,
+                    cost_usd=0.0,
+                    age_ms=age_ms,
+                    lookup_latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            lookup_latency_ms = (time.perf_counter() - t0) * 1000.0
+            conn.execute(
+                """
+                UPDATE grounding_counters
+                SET hits = hits + 1,
+                    saved_cost_usd = saved_cost_usd + ?,
+                    hit_latency_sum_ms = hit_latency_sum_ms + ?,
+                    age_sum_ms = age_sum_ms + ?
+                WHERE id = 1
+                """,
+                (entry.grounding_cost_usd, lookup_latency_ms, max(0, age_ms)),
+            )
+            return GroundingLookupResult(
+                ok=True,
+                status="HIT",
+                entry=entry,
+                cost_usd=0.0,
+                age_ms=age_ms,
+                lookup_latency_ms=lookup_latency_ms,
+            )
+
+        return self._sqlite_tx(_tx)
+
+    def grounding_metrics(self) -> GroundingCacheMetrics:
+        with self._lock:
+            if self._conn is not None:
+                return self._sqlite_grounding_metrics()
+            return self._mem_grounding_metrics()
+
+    def _mem_grounding_metrics(self) -> GroundingCacheMetrics:
+        total = self._grounding_hits + self._grounding_misses
+        hit_rate = float(self._grounding_hits / total) if total > 0 else 0.0
+        mean_hit_latency_ms = (
+            float(self._grounding_hit_latency_sum_ms / self._grounding_hits)
+            if self._grounding_hits > 0
+            else 0.0
+        )
+        mean_age_ms = (
+            float(self._grounding_age_sum_ms / self._grounding_hits)
+            if self._grounding_hits > 0
+            else 0.0
+        )
+        return GroundingCacheMetrics(
+            entries=len(self._grounding),
+            hits=self._grounding_hits,
+            misses=self._grounding_misses,
+            stale_invalidations=self._grounding_stale_invalidations,
+            hit_rate=hit_rate,
+            saved_cost_usd=self._grounding_saved_cost_usd,
+            mean_hit_latency_ms=mean_hit_latency_ms,
+            mean_age_ms=mean_age_ms,
+            generation=self._grounding_generation,
+        )
+
+    def _sqlite_grounding_metrics(self) -> GroundingCacheMetrics:
+        def _tx(conn: sqlite3.Connection) -> GroundingCacheMetrics:
+            entries = int(conn.execute("SELECT COUNT(*) FROM grounding_cache").fetchone()[0])
+            (
+                generation,
+                hits,
+                misses,
+                stale_invalidations,
+                saved_cost_usd,
+                hit_latency_sum_ms,
+                age_sum_ms,
+            ) = conn.execute(
+                """
+                SELECT generation, hits, misses, stale_invalidations,
+                       saved_cost_usd, hit_latency_sum_ms, age_sum_ms
+                FROM grounding_counters
+                WHERE id = 1
+                """
+            ).fetchone()
+            hits_i = int(hits)
+            misses_i = int(misses)
+            total = hits_i + misses_i
+            hit_rate = float(hits_i / total) if total > 0 else 0.0
+            mean_hit_latency_ms = float(hit_latency_sum_ms / hits_i) if hits_i > 0 else 0.0
+            mean_age_ms = float(age_sum_ms / hits_i) if hits_i > 0 else 0.0
+            return GroundingCacheMetrics(
+                entries=entries,
+                hits=hits_i,
+                misses=misses_i,
+                stale_invalidations=int(stale_invalidations),
+                hit_rate=hit_rate,
+                saved_cost_usd=float(saved_cost_usd),
+                mean_hit_latency_ms=mean_hit_latency_ms,
+                mean_age_ms=mean_age_ms,
+                generation=int(generation),
             )
 
         return self._sqlite_tx(_tx)

@@ -3,6 +3,7 @@
 Pure Python 3.10+ stdlib only, zero PYTHONPATH required, LF line endings.
 Reads stdin once and runs active PreToolUse hooks in deterministic order:
   1. guard_universal_safety (fail-closed, short-circuit on deny)
+  1.25. anti_crawler_guard (anti-crawler / anti-bot shell gate, short-circuit on deny)
   2. shift_staleness_guard (RED-zone rotation hard gate, short-circuit on deny)
   3. fractal_topology_guard (fail-closed, short-circuit on deny)
   4. symbol_guard_hook --event pre (advisory, short-circuit if deny)
@@ -135,6 +136,16 @@ _SAFETY_TOOLS: frozenset[str] = frozenset({
     "pwsh",
     "shell",
     "cmd",
+})
+
+_ANTI_CRAWLER_TOOLS: frozenset[str] = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "execute_command",
 })
 
 _TOPOLOGY_TOOLS: frozenset[str] = frozenset({
@@ -1288,6 +1299,19 @@ def _merge_advisory_into_response(
     return resp
 
 
+def _run_anti_crawler_guard(payload: dict[str, Any], event: Any) -> dict[str, Any] | None:
+    """Run anti_crawler_guard for shell/command tools (fail-open on import/runtime errors)."""
+    if str(event.tool_name or "").strip().lower() not in _ANTI_CRAWLER_TOOLS:
+        return None
+    try:
+        ac_mod = _load_sibling_module("anti_crawler_guard")
+        res = ac_mod.evaluate(payload, event=event)
+        return res if isinstance(res, dict) and res else None
+    except Exception as exc:
+        _log_stderr("anti_crawler_guard degraded", f"{type(exc).__name__}: {exc}")
+        return None
+
+
 def _run_post_native_autonomic_guards(
     payload: dict[str, Any],
     event: Any,
@@ -1398,6 +1422,11 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                     return _sanitize_pre_tool_use_response(native_resp, event.harness)
                 if safety_deny is not None:
                     return _sanitize_pre_tool_use_response(safety_deny, event.harness)
+                ac_res = _run_anti_crawler_guard(payload, event)
+                if _is_deny_response(ac_res):
+                    return _sanitize_pre_tool_use_response(ac_res, event.harness)
+                if ac_res is not None:
+                    _merge_advisory_into_response(native_resp, ac_res, event=event)
                 # Always run canonical Python staleness enforcement before every allow return
                 # so certified native responses never bypass shift-rotation/UNKNOWN rails.
                 stale_deny = _run_shift_staleness_pre_tool_use(payload)
@@ -1456,6 +1485,13 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     # 1. guard_universal_safety (fail-closed)
     if safety_deny is not None:
         return _sanitize_pre_tool_use_response(safety_deny, event.harness)
+
+    # 1.25 anti_crawler_guard
+    ac_res = _run_anti_crawler_guard(payload, event)
+    if _is_deny_response(ac_res):
+        return _sanitize_pre_tool_use_response(ac_res, event.harness)
+    if ac_res is not None:
+        _collect_advisories(ac_res, additional_contexts, system_messages, extras)
 
     # 1.5 shift_staleness_guard (RED-zone auto-rotation hard gate, short-circuit on deny)
     stale_deny = _run_shift_staleness_pre_tool_use(payload)

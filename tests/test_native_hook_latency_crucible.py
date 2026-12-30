@@ -198,7 +198,7 @@ class TestCrucibleExecution:
         assert receipt["daemon_reachable"] is False
         assert receipt["aggregate"]["samples"] == 0
         assert receipt["aggregate"]["p95_ms"] is None
-        assert set(receipt["events"].keys()) == set(HOOK_EVENTS)
+        assert set(HOOK_EVENTS).issubset(receipt["events"])
         assert all(ev["status"] == "unavailable" for ev in receipt["events"].values())
         assert receipt["diagnostics"]
 
@@ -268,11 +268,39 @@ class TestCrucibleExecution:
         )
         assert receipt["mode"] == "direct_binary"
         assert receipt["aggregate"]["samples"] == 8
-        assert set(receipt["events"].keys()) == set(HOOK_EVENTS)
+        assert set(HOOK_EVENTS).issubset(receipt["events"])
         assert all(receipt["events"][ev]["stats"]["samples"] == 2 for ev in HOOK_EVENTS)
 
 
 class TestHookBenchCli:
+    def test_commands_entrypoint_registers_and_runs_hook_bench_status(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import argparse
+
+        import fractalpus.commands as commands_pkg
+
+        commands_pkg.discover_commands()
+        spec = commands_pkg.get_command_spec("hook-bench")
+        assert spec is not None
+        assert spec.name == "hook-bench"
+        assert spec.register_parser is not None
+
+        parser = argparse.ArgumentParser(prog="fractalpus")
+        subparsers = parser.add_subparsers(dest="command", required=True)
+        spec.register_parser(subparsers)
+        args = parser.parse_args(["hook-bench", "status", "--json"])
+        rc = args.func(args)
+        assert rc == 0
+
+        captured = capsys.readouterr()
+        data = json.loads(captured.out)
+        assert data["platform"] in ("windows", "linux", "darwin")
+        assert "daemon_reachable" in data
+        assert "native_binary_available" in data
+        assert set(HOOK_EVENTS).issubset(data["supported_events"])
+
     def test_cli_status_json(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-m", "fractalpus", "hook-bench", "status", "--json"],

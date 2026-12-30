@@ -15,6 +15,15 @@ import threading
 import time
 
 PLUGIN_STATE_DIR_NAME = ".fractalpus-plugin-state"
+RUNTIME_STATE_DIRS: frozenset[str] = frozenset({".ops"})
+
+
+def _strip_runtime_state_dirs(slot_dir: Path) -> None:
+    """Remove canary-created runtime state dirs (e.g. ``.ops``) from a staged slot."""
+    for name in RUNTIME_STATE_DIRS:
+        candidate = slot_dir / name
+        if candidate.exists() and not is_link(candidate):
+            shutil.rmtree(candidate, ignore_errors=True)
 
 
 def is_link(path: Path) -> bool:
@@ -369,6 +378,8 @@ def quarantine_and_restore(live: Path, backup: Path) -> Path:
 
 def activate_staged_plugin(staged: Path, live: Path, verify: Callable[[Path], bool]) -> None:
     """Activate a preflighted sibling under plugin_lock, undoing failed verification."""
+    # Never carry canary-created runtime state (e.g. staged/.ops) into the live plugin slot.
+    _strip_runtime_state_dirs(staged)
     state_dir = _state_dir_for_live(live)
     state_dir.mkdir(parents=True, exist_ok=True)
     backup = _migrate_legacy_backup_if_needed(live)

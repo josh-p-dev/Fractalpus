@@ -30,6 +30,7 @@ from fractalpus.hook_isolation_canary import (
     run_hook_isolation_canary,
 )
 from fractalpus.plugin_recovery import (
+    RUNTIME_STATE_DIRS,
     activate_staged_plugin,
     backup_path,
     evict_shadow_plugin_dirs,
@@ -1766,15 +1767,34 @@ def _is_dir_lock_error(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and getattr(exc, "winerror", None) in (5, 32)
 
 
+def _ignore_top_level_runtime_dirs(root: Path) -> Callable[[str, list[str]], list[str]]:
+    """Return a ``shutil.copytree`` ignore callback skipping top-level runtime state dirs."""
+    resolved_root = root.resolve()
+
+    def _ignore(dirpath: str, names: list[str]) -> list[str]:
+        if Path(dirpath).resolve() == resolved_root:
+            return [name for name in names if name in RUNTIME_STATE_DIRS]
+        return []
+
+    return _ignore
+
+
 def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
-    """Atomically overwrite files from ``src_dir`` into ``dst_dir`` and prune removed entries."""
+    """Atomically overwrite files from ``src_dir`` into ``dst_dir`` and prune removed entries.
+
+    Top-level runtime state directories (``RUNTIME_STATE_DIRS``, e.g. ``.ops``) are
+    explicitly skipped in both copy and prune passes so live runtime state such as
+    ``live_plugin/.ops/intel_cache/intel_cache.sqlite`` is never overwritten or deleted.
+    """
     dst_dir.mkdir(parents=True, exist_ok=True)
     src_files: set[Path] = set()
     src_dirs: set[Path] = set()
 
     for dirpath, dirnames, filenames in os.walk(src_dir, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(src_dir)
-        if rel_dir != Path("."):
+        if rel_dir == Path("."):
+            dirnames[:] = [d for d in dirnames if d not in RUNTIME_STATE_DIRS]
+        else:
             src_dirs.add(rel_dir)
             target_dir = dst_dir / rel_dir
             if target_dir.exists() and (is_link(target_dir) or not target_dir.is_dir()):
@@ -1800,12 +1820,16 @@ def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
 
     for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=False, followlinks=False):
         rel_dir = Path(dirpath).relative_to(dst_dir)
+        if rel_dir != Path(".") and rel_dir.parts[0] in RUNTIME_STATE_DIRS:
+            continue
         for fname in filenames:
             file_rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
             if file_rel not in src_files:
                 (dst_dir / file_rel).unlink()
         for dname in dirnames:
             sub_rel = rel_dir / dname if rel_dir != Path(".") else Path(dname)
+            if sub_rel.parts and sub_rel.parts[0] in RUNTIME_STATE_DIRS:
+                continue
             if sub_rel not in src_dirs:
                 sub_path = dst_dir / sub_rel
                 if is_link(sub_path):
@@ -1828,7 +1852,12 @@ def _snapshot_dir_to_backup(live: Path, backup: Path) -> None:
     tmp_backup = state_dir / f"{live.name}.backup-tmp.{os.urandom(4).hex()}"
     retired: Path | None = None
     try:
-        shutil.copytree(live, tmp_backup, symlinks=False)
+        shutil.copytree(
+            live,
+            tmp_backup,
+            symlinks=False,
+            ignore=_ignore_top_level_runtime_dirs(live),
+        )
         if backup.exists():
             retired = state_dir / f"{live.name}.backup-{time.time_ns()}"
             try:
@@ -1872,7 +1901,12 @@ def _activate_staged_in_place_fallback(
         qdir = plugin_state_dir(live.parent) / "quarantine"
         qdir.mkdir(parents=True, exist_ok=True)
         temp_quarantine = qdir / f"{live.name}.quarantined.{time.time_ns()}"
-        shutil.copytree(live, temp_quarantine, symlinks=False)
+        shutil.copytree(
+            live,
+            temp_quarantine,
+            symlinks=False,
+            ignore=_ignore_top_level_runtime_dirs(live),
+        )
         rollback_source = backup if (backup.is_dir() and verify(backup)) else temp_quarantine
 
     try:
@@ -2268,6 +2302,10 @@ def run_local_self_upgrade(
                         f"canary_5of5_ok={preflight['canary_5of5_ok']}, "
                         f"native_deny_parity_ok={preflight['native_deny_parity_ok']}"
                     )
+
+                # Remove any canary-generated runtime state (e.g. staged/.ops/intel_cache/intel_cache.sqlite)
+                # so it is never carried into the live plugin swap or collides with locked live SQLite files.
+                _rmtree_safe(staged / ".ops")
 
                 # Recycle stale fractalpus mcp serve PIDs BEFORE renaming live_plugin so open cwd handles release.
                 _run_mcp_recycle_once()

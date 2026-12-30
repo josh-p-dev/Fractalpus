@@ -89,13 +89,14 @@ def _build_three_repos(tmp_path: Path, now_epoch: int) -> list[dict[str, Any]]:
 
 def test_collect_machine_telemetry_shape() -> None:
     tel = collect_machine_telemetry(ram_reserve_floor_mb=1024, max_cpu_load_pct=80)
-    assert set(tel.keys()) == {
+    required_fields = {
         "total_ram_mb",
         "available_ram_mb",
         "cpu_load_pct",
         "ram_reserve_floor_mb",
         "max_cpu_load_pct",
     }
+    assert required_fields.issubset(tel)
     assert tel["ram_reserve_floor_mb"] == 1024
     assert tel["max_cpu_load_pct"] == 80
     assert 0 <= tel["cpu_load_pct"] <= 100

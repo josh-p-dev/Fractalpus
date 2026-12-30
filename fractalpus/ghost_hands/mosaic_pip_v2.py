@@ -11,19 +11,25 @@ Loopback-only, privacy-first multi-tile live streaming engine with:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
 import json
+import os
 import secrets
+import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from fractalpus.ghost_hands.aimd_governor import HostTelemetry, probe_host_telemetry
 from fractalpus.ghost_hands.os_notifier import NotificationReceipt, notify_tier_b_pause
 
 HARD_WALL_TYPES: frozenset[str] = frozenset(
@@ -155,11 +161,12 @@ class AuditReceipt:
 
 
 class AimdBackpressureController:
-    """AIMD frame-rate backpressure controller (zero invented tile caps).
+    """AIMD frame-rate backpressure controller (zero invented tile or FPS caps).
 
-    Adapts target FPS smoothly based on observed encode/push latency and
-    subscriber queue depth so arbitrary numbers of concurrent tiles can stream
-    without hard-coded tile ceilings.
+    Adapts target FPS smoothly based on observed encode/push latency,
+    subscriber queue depth, and live host CPU/RAM pressure so arbitrary
+    numbers of concurrent tiles can stream without hard-coded tile ceilings
+    or arbitrary low FPS caps.
     """
 
     def __init__(
@@ -167,23 +174,73 @@ class AimdBackpressureController:
         *,
         initial_fps: float = 6.0,
         min_fps: float = 0.5,
-        max_fps: float = 30.0,
+        max_fps: float | None = None,
         target_latency_ms: float = 80.0,
         additive_step: float = 0.5,
         multiplicative_beta: float = 0.5,
+        min_free_ram_mb: float = 512.0,
+        max_cpu_percent: float = 85.0,
+        telemetry_probe: Callable[[], HostTelemetry] | None = None,
+        telemetry_interval_s: float = 1.0,
+        auto_telemetry: bool = False,
     ) -> None:
         self._lock = threading.RLock()
         self.min_fps = max(0.1, float(min_fps))
-        self.max_fps = max(self.min_fps, float(max_fps))
-        self.current_fps = max(self.min_fps, min(self.max_fps, float(initial_fps)))
+        self.max_fps: float | None = (
+            max(self.min_fps, float(max_fps)) if max_fps is not None else None
+        )
+        initial = max(self.min_fps, float(initial_fps))
+        if self.max_fps is not None:
+            initial = min(self.max_fps, initial)
+        self.current_fps = initial
         self.target_latency_ms = max(1.0, float(target_latency_ms))
         self.additive_step = max(0.05, float(additive_step))
         self.multiplicative_beta = max(0.1, min(0.95, float(multiplicative_beta)))
+        self.min_free_ram_mb = max(0.0, float(min_free_ram_mb))
+        self.max_cpu_percent = max(1.0, min(100.0, float(max_cpu_percent)))
+        self._telemetry_probe = (
+            telemetry_probe if telemetry_probe is not None else probe_host_telemetry
+        )
+        self._telemetry_interval_s = max(0.0, float(telemetry_interval_s))
+        self._auto_telemetry = bool(auto_telemetry)
+        self._last_telemetry_ts: float = 0.0
+        self._last_telemetry: HostTelemetry | None = None
         self.last_latency_ms: float = 0.0
         self.last_queue_depth: int = 0
+        self.last_cpu_percent: float | None = None
+        self.last_free_ram_mb: float | None = None
+        self.last_pressure_sources: tuple[str, ...] = ()
+        self.last_telemetry_source: str = "unsampled"
         self.backpressure_events: int = 0
         self.frames_delivered: int = 0
         self.frames_dropped: int = 0
+
+    def _sample_telemetry_locked(self, *, force: bool = False) -> HostTelemetry | None:
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_telemetry is not None
+            and (now - self._last_telemetry_ts) < self._telemetry_interval_s
+        ):
+            return self._last_telemetry
+        try:
+            sample = self._telemetry_probe()
+        except Exception:  # noqa: BLE001
+            return self._last_telemetry
+        self._last_telemetry = sample
+        self._last_telemetry_ts = now
+        self.last_cpu_percent = float(sample.cpu_percent)
+        self.last_free_ram_mb = float(sample.free_ram_mb)
+        self.last_telemetry_source = str(sample.source)
+        return sample
+
+    def current_target_fps(self) -> float:
+        with self._lock:
+            return round(self.current_fps, 3)
+
+    def pace_interval(self) -> float:
+        with self._lock:
+            return 1.0 / max(self.min_fps, self.current_fps)
 
     def record_delivery(
         self,
@@ -191,6 +248,9 @@ class AimdBackpressureController:
         latency_ms: float,
         queue_depth: int = 0,
         dropped: bool = False,
+        cpu_percent: float | None = None,
+        free_ram_mb: float | None = None,
+        sample_telemetry: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self.last_latency_ms = max(0.0, float(latency_ms))
@@ -200,22 +260,56 @@ class AimdBackpressureController:
             else:
                 self.frames_delivered += 1
 
-            overloaded = (
-                self.last_latency_ms > self.target_latency_ms
-                or self.last_queue_depth > 2
-                or dropped
+            should_sample = (
+                self._auto_telemetry if sample_telemetry is None else bool(sample_telemetry)
             )
-            if overloaded:
+            eff_cpu = cpu_percent
+            eff_free_ram = free_ram_mb
+            eff_total_ram: float | None = None
+            if should_sample and (eff_cpu is None or eff_free_ram is None):
+                sample = self._sample_telemetry_locked()
+                if sample is not None:
+                    if eff_cpu is None:
+                        eff_cpu = float(sample.cpu_percent)
+                    if eff_free_ram is None:
+                        eff_free_ram = float(sample.free_ram_mb)
+                    eff_total_ram = float(sample.total_ram_mb)
+
+            if eff_cpu is not None:
+                self.last_cpu_percent = float(eff_cpu)
+            if eff_free_ram is not None:
+                self.last_free_ram_mb = float(eff_free_ram)
+
+            pressure: list[str] = []
+            if self.last_latency_ms > self.target_latency_ms:
+                pressure.append("latency")
+            if self.last_queue_depth > 2:
+                pressure.append("queue_depth")
+            if dropped:
+                pressure.append("dropped_frame")
+            if eff_cpu is not None and float(eff_cpu) > self.max_cpu_percent:
+                pressure.append("cpu_pressure")
+            if eff_free_ram is not None:
+                has_ram_reading = (
+                    eff_total_ram > 0.0
+                    if eff_total_ram is not None
+                    else float(eff_free_ram) >= 0.0
+                )
+                if has_ram_reading and float(eff_free_ram) < self.min_free_ram_mb:
+                    pressure.append("ram_pressure")
+
+            self.last_pressure_sources = tuple(pressure)
+            if pressure:
                 self.current_fps = max(
                     self.min_fps,
                     round(self.current_fps * self.multiplicative_beta, 3),
                 )
                 self.backpressure_events += 1
             else:
-                self.current_fps = min(
-                    self.max_fps,
-                    round(self.current_fps + self.additive_step, 3),
-                )
+                next_fps = round(self.current_fps + self.additive_step, 3)
+                if self.max_fps is not None:
+                    next_fps = min(self.max_fps, next_fps)
+                self.current_fps = next_fps
             return self.snapshot()
 
     def snapshot(self) -> dict[str, Any]:
@@ -224,13 +318,78 @@ class AimdBackpressureController:
                 "current_fps": round(self.current_fps, 3),
                 "min_fps": self.min_fps,
                 "max_fps": self.max_fps,
+                "unbounded": self.max_fps is None,
+                "pacing_mode": "aimd_cpu_ram_backpressure",
                 "target_latency_ms": self.target_latency_ms,
                 "last_latency_ms": round(self.last_latency_ms, 3),
                 "last_queue_depth": self.last_queue_depth,
+                "cpu_percent": (
+                    round(self.last_cpu_percent, 2)
+                    if self.last_cpu_percent is not None
+                    else None
+                ),
+                "free_ram_mb": (
+                    round(self.last_free_ram_mb, 2)
+                    if self.last_free_ram_mb is not None
+                    else None
+                ),
+                "max_cpu_percent": self.max_cpu_percent,
+                "min_free_ram_mb": self.min_free_ram_mb,
+                "pressure_sources": list(self.last_pressure_sources),
+                "telemetry_source": self.last_telemetry_source,
                 "backpressure_events": self.backpressure_events,
                 "frames_delivered": self.frames_delivered,
                 "frames_dropped": self.frames_dropped,
             }
+
+
+def probe_live_capture_provider(
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Probe available real native capture providers in ``fractalpus.ghost_hands``.
+
+    Never returns mock/fake capture status; reports ``available: False`` with an
+    honest ``reason`` when no live capture provider binary/daemon is present.
+    """
+    providers: dict[str, Any] = {}
+    selected_source = "none"
+
+    try:
+        from fractalpus.ghost_hands.native_probe import resolve_ghost_hands_cli_binary
+
+        cli_bin = resolve_ghost_hands_cli_binary(repo_root=repo_root)
+        providers["ghost_hands_cli"] = {
+            "available": cli_bin is not None,
+            "path": str(cli_bin) if cli_bin is not None else None,
+        }
+        if cli_bin is not None and selected_source == "none":
+            selected_source = "ghost_hands_cli_dxgi"
+    except Exception as exc:  # noqa: BLE001
+        providers["ghost_hands_cli"] = {"available": False, "error": str(exc)}
+
+    try:
+        from fractalpus.ghost_hands.culd_client import CuldClient  # noqa: F401
+
+        providers["culd_client"] = {"available": True}
+    except Exception as exc:  # noqa: BLE001
+        providers["culd_client"] = {"available": False, "error": str(exc)}
+
+    try:
+        from fractalpus.ghost_hands.desktop_matrix import DesktopMatrix  # noqa: F401
+
+        providers["desktop_matrix"] = {"available": True}
+    except Exception as exc:  # noqa: BLE001
+        providers["desktop_matrix"] = {"available": False, "error": str(exc)}
+
+    available = selected_source != "none"
+    reason = "" if available else "no_live_native_capture_binary_or_daemon_active"
+    return {
+        "available": available,
+        "source": selected_source,
+        "providers": providers,
+        "reason": reason,
+    }
 
 
 @dataclass
@@ -297,10 +456,14 @@ class MosaicPipControlCenter:
         csrf_token: str | None = None,
         notifier: Callable[..., Any] | None = None,
         aimd: AimdBackpressureController | None = None,
+        capture_provider: Callable[..., bytes | tuple[bytes, str] | dict[str, Any] | None] | None = None,
+        repo_root: str | Path | None = None,
     ) -> None:
         self.csrf_token = csrf_token if csrf_token else secrets.token_urlsafe(32)
         self._notifier = notifier if notifier is not None else notify_tier_b_pause
         self.aimd = aimd if aimd is not None else AimdBackpressureController()
+        self._capture_provider = capture_provider
+        self._repo_root = Path(repo_root) if repo_root is not None else None
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -308,6 +471,11 @@ class MosaicPipControlCenter:
         self._receipts: list[AuditReceipt] = []
         self._active_pip_tile_id: str | None = None
         self._event_seq: int = 0
+        self._last_capture_status: dict[str, Any] = {
+            "live_capture": False,
+            "source": "none",
+            "reason": "no_capture_attempted",
+        }
 
     def _bump_event_locked(self) -> int:
         self._event_seq += 1
@@ -423,6 +591,211 @@ class MosaicPipControlCenter:
             data = tile.frame_bytes if tile.frame_bytes is not None else _PLACEHOLDER_PNG
             ctype = tile.content_type if tile.frame_bytes is not None else "image/png"
             return data, ctype, tile.to_public_dict()
+
+    def capture_live_frame(
+        self,
+        tile_id: str,
+        *,
+        surface_id: int | None = None,
+        hwnd: int | None = None,
+        desktop_name: str | None = None,
+        culd_host: str = "127.0.0.1",
+        culd_port: int | None = None,
+        culd_pipe_path: str | None = None,
+        fmt: str = "png",
+        push: bool = True,
+        encode_latency_ms: float | None = None,
+    ) -> dict[str, Any]:
+        """Attempt to capture a real live frame from an active native provider.
+
+        Never generates mock/synthetic frames. Returns an honest status dict
+        with ``live_capture: True/False``, ``source``, and ``reason``.
+        """
+        tid = tile_id.strip()
+        if not tid:
+            raise ValueError("tile_id must be a non-empty string.")
+        t0 = time.monotonic()
+        frame_bytes: bytes = b""
+        content_type = f"image/{fmt.lower().lstrip('.')}"
+        source = "none"
+        reasons: list[str] = []
+
+        # 1. Explicit caller-supplied live capture provider hook.
+        if self._capture_provider is not None:
+            try:
+                raw_result = self._capture_provider(
+                    tile_id=tid,
+                    surface_id=surface_id,
+                    hwnd=hwnd,
+                    desktop_name=desktop_name,
+                    fmt=fmt,
+                )
+                if isinstance(raw_result, tuple) and len(raw_result) == 2:
+                    frame_bytes = bytes(raw_result[0] or b"")
+                    content_type = str(raw_result[1] or content_type)
+                    source = "custom_capture_provider"
+                elif isinstance(raw_result, dict):
+                    b64 = raw_result.get("data_base64") or raw_result.get("pixels_base64")
+                    if isinstance(raw_result.get("bytes"), (bytes, bytearray)):
+                        frame_bytes = bytes(raw_result["bytes"])
+                    elif isinstance(b64, str) and b64:
+                        frame_bytes = base64.b64decode(b64)
+                    if raw_result.get("content_type"):
+                        content_type = str(raw_result["content_type"])
+                    source = str(raw_result.get("source") or "custom_capture_provider")
+                elif isinstance(raw_result, (bytes, bytearray)):
+                    frame_bytes = bytes(raw_result)
+                    source = "custom_capture_provider"
+                if not frame_bytes:
+                    reasons.append("custom_capture_provider_returned_empty")
+            except Exception as exc:  # noqa: BLE001
+                reasons.append(f"custom_capture_provider_error:{type(exc).__name__}")
+
+        # 2. Live loopback daemon RPC capture via CuldClient when configured.
+        if not frame_bytes and (culd_pipe_path is not None or culd_port is not None):
+            try:
+                from fractalpus.ghost_hands.culd_client import CuldClient
+
+                with CuldClient(
+                    host=culd_host,
+                    port=int(culd_port or 0),
+                    pipe_path=culd_pipe_path,
+                    timeout=2.0,
+                ) as client:
+                    reply = client.capture_frame(
+                        surface_id=surface_id,
+                        fmt=fmt,
+                        include_pixels=True,
+                    )
+                result_obj = reply.get("result", reply) if isinstance(reply, dict) else {}
+                b64 = (
+                    result_obj.get("data_base64")
+                    or result_obj.get("pixels_base64")
+                    or result_obj.get("image_base64")
+                    if isinstance(result_obj, dict)
+                    else None
+                )
+                if isinstance(b64, str) and b64:
+                    frame_bytes = base64.b64decode(b64)
+                    source = "culd_client_rpc"
+                    if isinstance(result_obj, dict) and result_obj.get("content_type"):
+                        content_type = str(result_obj["content_type"])
+                else:
+                    reasons.append("culd_client_no_pixel_payload")
+            except Exception as exc:  # noqa: BLE001
+                reasons.append(f"culd_client_unavailable:{type(exc).__name__}")
+
+        # 3. Live DesktopMatrix window capture when desktop_name + hwnd provided.
+        if not frame_bytes and desktop_name and hwnd is not None and hwnd > 0:
+            tmp_path: str | None = None
+            try:
+                from fractalpus.ghost_hands.desktop_matrix import DesktopMatrix
+
+                fd, tmp_path = tempfile.mkstemp(prefix="gh_pip_", suffix=".png")
+                os.close(fd)
+                matrix = DesktopMatrix(repo_root=self._repo_root)
+                matrix.capture_desktop_window(
+                    desktop_name,
+                    int(hwnd),
+                    output_png_path=tmp_path,
+                )
+                if os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+                    frame_bytes = Path(tmp_path).read_bytes()
+                    content_type = "image/png"
+                    source = "desktop_matrix_window"
+                else:
+                    reasons.append("desktop_matrix_empty_capture")
+            except Exception as exc:  # noqa: BLE001
+                reasons.append(f"desktop_matrix_unavailable:{type(exc).__name__}")
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+        # 4. Native Rust DXGI CLI capture probe when binary is installed locally.
+        if not frame_bytes:
+            tmp_path = None
+            try:
+                from fractalpus.ghost_hands.native_probe import (
+                    probe_rust_dxgi_cul,
+                    resolve_ghost_hands_cli_binary,
+                )
+
+                cli_bin = resolve_ghost_hands_cli_binary(repo_root=self._repo_root)
+                if cli_bin is not None:
+                    fd, tmp_path = tempfile.mkstemp(prefix="gh_dxgi_", suffix=".png")
+                    os.close(fd)
+                    probe = probe_rust_dxgi_cul(
+                        cul_bin_path=cli_bin,
+                        hwnd=str(hwnd) if hwnd is not None else None,
+                        timeout=3.0,
+                        screenshot_path=tmp_path,
+                        repo_root=self._repo_root,
+                    )
+                    if (
+                        probe.get("capture_ok")
+                        and os.path.isfile(tmp_path)
+                        and os.path.getsize(tmp_path) > 0
+                    ):
+                        frame_bytes = Path(tmp_path).read_bytes()
+                        content_type = "image/png"
+                        source = str(probe.get("capture_backend") or "ghost_hands_cli_dxgi")
+                    else:
+                        reasons.append(str(probe.get("reason") or "dxgi_capture_failed"))
+                else:
+                    reasons.append("ghost_hands_cli_not_found")
+            except Exception as exc:  # noqa: BLE001
+                reasons.append(f"native_probe_error:{type(exc).__name__}")
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+        elapsed_ms = (
+            float(encode_latency_ms)
+            if encode_latency_ms is not None
+            else (time.monotonic() - t0) * 1000.0
+        )
+
+        if frame_bytes:
+            push_info: dict[str, Any] = {}
+            if push:
+                push_info = self.push_frame(
+                    tid,
+                    frame_bytes,
+                    content_type=content_type,
+                    encode_latency_ms=elapsed_ms,
+                )
+            status = {
+                "ok": True,
+                "tile_id": tid,
+                "live_capture": True,
+                "source": source,
+                "content_type": content_type,
+                "byte_len": len(frame_bytes),
+                "latency_ms": round(elapsed_ms, 3),
+                "frame_seq": push_info.get("frame_seq"),
+                "frame_hash": push_info.get("frame_hash"),
+                "reason": "",
+            }
+        else:
+            status = {
+                "ok": False,
+                "tile_id": tid,
+                "live_capture": False,
+                "source": "none",
+                "content_type": "",
+                "byte_len": 0,
+                "latency_ms": round(elapsed_ms, 3),
+                "reason": ";".join(reasons) if reasons else "no_live_capture_provider_available",
+            }
+        with self._lock:
+            self._last_capture_status = dict(status)
+        return status
 
     def _dispatch_notification(
         self,
@@ -848,6 +1221,7 @@ class MosaicPipControlCenter:
                 "active_pip_tile_id": self._active_pip_tile_id,
                 "tiles": tiles_list,
                 "aimd": self.aimd.snapshot(),
+                "live_capture": dict(self._last_capture_status),
                 "receipts": [r.to_dict() for r in self._receipts],
                 "hard_walls": sorted(HARD_WALL_TYPES),
                 "event_seq": self._event_seq,

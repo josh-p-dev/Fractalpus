@@ -29,6 +29,7 @@ from fractalpus.ghost_hands.cdp_channel import (
     CHROMIUM_ANTI_THROTTLING_FLAGS,
     DEFAULT_DISK_CACHE_SIZE_BYTES,
     PROFILE_LOCK_FILENAME,
+    PersistentCDPPool,
     ProfileDirectoryLock,
     TargetAllowlist,
     WebSocketCDPTransport,
@@ -38,6 +39,7 @@ from fractalpus.ghost_hands.cdp_channel import (
     _register_browser_pid,
     _unregister_browser_pid,
     find_chromium_executable,
+    get_persistent_cdp_pool,
     redact_cdp_tokens,
     redact_cdp_value,
 )
@@ -49,6 +51,7 @@ DEFAULT_SWARM_TAB_GROUP_NAME = "Fractalpus Swarm"
 DEFAULT_SWARM_TAB_GROUP_COLOR = "purple"
 DEFAULT_CDP_PORTS: tuple[int, ...] = (9222, 9223, 9224, 9229)
 
+_CREATE_NO_WINDOW: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _NET_ERRORS = (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError)
 _BROWSER_TOKENS: tuple[tuple[str, str], ...] = (
@@ -420,6 +423,7 @@ class UserBrowserSession(_BaseRealBrowser):
         allow_public_https: bool = True, allow_sensitive_cdp: bool = False,
         allow_user_tabs: bool = False, transport: CDPTransport | None = None,
         event_handler: Any = None, timeout: float = 10.0,
+        cdp_pool: PersistentCDPPool | None = None, auto_pool: bool = True,
     ) -> None:
         self.endpoint = endpoint
         self.http_url = _validate_loopback_http_endpoint(endpoint.http_url)[0] if endpoint.http_url else ""
@@ -440,7 +444,10 @@ class UserBrowserSession(_BaseRealBrowser):
         self._allow_user_tabs = bool(allow_user_tabs)
         self._transport: CDPTransport | None = transport
         self._event_handler = event_handler
+        self._cdp_pool = cdp_pool
+        self._auto_pool = bool(auto_pool)
         self._owns_transport = False
+        self._transport_pooled = False
         self._channel: CDPChannelManager | None = None
         self._timeout = timeout
         self._swarm_window_id: int | None = None
@@ -461,19 +468,45 @@ class UserBrowserSession(_BaseRealBrowser):
         if self._transport is None:
             if not self.browser_ws_url:
                 raise BridgeError("UserBrowserSession has no WebSocket URL to open a CDP channel")
-            ws_transport = WebSocketCDPTransport(
-                _validate_loopback_ws_url(self.browser_ws_url),
-                connect_timeout=timeout, command_timeout=timeout, event_handler=self._event_handler,
-            )
-            await ws_transport.connect()
-            self._transport = ws_transport
-            self._owns_transport = True
+            validated_ws = _validate_loopback_ws_url(self.browser_ws_url)
+            if self._auto_pool:
+                pool = self._cdp_pool if self._cdp_pool is not None else get_persistent_cdp_pool()
+                ws_transport, _reused = await pool.aacquire(
+                    validated_ws,
+                    connect_timeout=timeout,
+                    command_timeout=timeout,
+                    event_handler=self._event_handler,
+                )
+                self._transport = ws_transport
+                self._transport_pooled = True
+                self._owns_transport = False
+            else:
+                ws_transport = WebSocketCDPTransport(
+                    validated_ws,
+                    connect_timeout=timeout,
+                    command_timeout=timeout,
+                    event_handler=self._event_handler,
+                )
+                await ws_transport.connect()
+                self._transport = ws_transport
+                self._transport_pooled = False
+                self._owns_transport = True
         self._channel = CDPChannelManager(
             self._transport, allowlist=self._allowlist,
             protected_target_ids=self.initial_user_target_ids,
             allow_sensitive_cdp=self._allow_sensitive_cdp, allow_user_tabs=self._allow_user_tabs,
         )
         return self._channel
+
+    async def evict_pooled_transport(self) -> bool:
+        """Evict and close this session's pooled loopback CDP transport, if pooled."""
+        if not self._transport_pooled or not self.browser_ws_url:
+            return False
+        pool = self._cdp_pool if self._cdp_pool is not None else get_persistent_cdp_pool()
+        self._transport_pooled = False
+        self._transport = None
+        self._channel = None
+        return await pool.aevict(self.browser_ws_url)
 
     async def _isolate_swarm_window(
         self, channel: CDPChannelManager, target_id: str, *, background: bool, timeout: float
@@ -838,6 +871,8 @@ class PersistentSwarmBrowser(_BaseRealBrowser):
         args = self._build_launch_args()
         self.launch_args = tuple(args)
         popen_kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = _CREATE_NO_WINDOW
         if sys.platform == "win32" and not self.visible and self.offscreen and hasattr(subprocess, "STARTUPINFO"):
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -1075,6 +1110,103 @@ def acquire_real_browser(
     return session
 
 
+def ensure_dual_mode_cdp_bridge(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 9222,
+    timeout: float = 0.5,
+) -> dict[str, Any]:
+    """Probe and report dual-mode loopback CDP bridge status with zero invented caps.
+
+    Enforces loopback hosts only (``127.0.0.1``, ``::1``, ``localhost``) and
+    probes any already-running CDP endpoint before returning structured status.
+    """
+    raw_host = (host or "").strip()
+    clean_host = raw_host[1:-1] if raw_host.startswith("[") and raw_host.endswith("]") else raw_host
+    profile_dir = str(default_swarm_profile_dir())
+    valid_port = isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+    safe_port = port if valid_port else 9222
+    launch_hint = generate_user_cdp_launch_hint(port=safe_port, user_data_dir=profile_dir)
+    pool_stats = get_persistent_cdp_pool().stats()
+
+    if clean_host.lower() not in _LOOPBACK_HOSTS or not valid_port:
+        return {
+            "ok": False,
+            "cdp_live": False,
+            "mode": "auto_dual",
+            "host": raw_host,
+            "port": port,
+            "http_url": "",
+            "browser_ws_url": "",
+            "browser_name": "",
+            "browser_version": "",
+            "user_data_dir": profile_dir,
+            "persistent_profile_dir": profile_dir,
+            "launch_hint": launch_hint,
+            "attach_available": False,
+            "persistent_available": bool(find_chromium_executable()),
+            "pooled_connections": pool_stats["active_connections"],
+            "auto_attach_pool": True,
+            "max_tabs": None,
+            "error": (
+                f"CDP bridge is restricted to loopback hosts {sorted(_LOOPBACK_HOSTS)} "
+                f"and ports 1..65535, got host={raw_host!r}, port={port!r}."
+            ),
+        }
+
+    host_display = f"[{clean_host}]" if ":" in clean_host else clean_host
+    http_url = f"http://{host_display}:{port}"
+    endpoint = _probe_cdp_http_endpoint(
+        http_url,
+        port=port,
+        source="ensure_dual_mode_cdp_bridge",
+        timeout=timeout,
+    )
+    persistent_available = bool(find_chromium_executable())
+    if endpoint is not None:
+        return {
+            "ok": True,
+            "cdp_live": True,
+            "mode": "auto_dual",
+            "host": clean_host,
+            "port": endpoint.port,
+            "http_url": endpoint.http_url,
+            "browser_ws_url": redact_cdp_tokens(endpoint.browser_ws_url),
+            "browser_name": endpoint.browser_name,
+            "browser_version": endpoint.browser_version,
+            "user_data_dir": endpoint.user_data_dir or profile_dir,
+            "persistent_profile_dir": profile_dir,
+            "launch_hint": launch_hint,
+            "attach_available": True,
+            "persistent_available": persistent_available,
+            "pooled_connections": pool_stats["active_connections"],
+            "auto_attach_pool": True,
+            "max_tabs": None,
+            "error": None,
+        }
+
+    return {
+        "ok": False,
+        "cdp_live": False,
+        "mode": "auto_dual",
+        "host": clean_host,
+        "port": port,
+        "http_url": http_url,
+        "browser_ws_url": "",
+        "browser_name": "",
+        "browser_version": "",
+        "user_data_dir": profile_dir,
+        "persistent_profile_dir": profile_dir,
+        "launch_hint": launch_hint,
+        "attach_available": False,
+        "persistent_available": persistent_available,
+        "pooled_connections": pool_stats["active_connections"],
+        "auto_attach_pool": True,
+        "max_tabs": None,
+        "error": f"No live loopback CDP endpoint reachable at {http_url}.",
+    }
+
+
 __all__ = [
     "BridgeAttachResult",
     "CHROMIUM_ANTI_THROTTLING_FLAGS",
@@ -1084,6 +1216,7 @@ __all__ = [
     "DEFAULT_SWARM_TAB_GROUP_NAME",
     "DiscoveredCDPEndpoint",
     "PROFILE_LOCK_FILENAME",
+    "PersistentCDPPool",
     "PersistentSwarmBrowser",
     "ProfileDirectoryLock",
     "SwarmTabHandle",
@@ -1093,8 +1226,10 @@ __all__ = [
     "attach_user_browser",
     "default_swarm_profile_dir",
     "discover_local_cdp_endpoints",
+    "ensure_dual_mode_cdp_bridge",
     "generate_user_cdp_launch_hint",
     "get_candidate_user_data_dirs",
+    "get_persistent_cdp_pool",
     "redact_cdp_tokens",
     "redact_cdp_value",
 ]

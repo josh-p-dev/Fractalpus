@@ -67,6 +67,54 @@ Rather than forcing every program through a browser DOM or blindly firing slow c
 
 ---
 
+## Multi-Hundred-Agent Control-Plane Architecture (Mission Epoch 2)
+
+### 1. Universal Multi-Agent OS Control Plane
+
+Project Ghost Hands scales beyond single-agent desktop scripts to a **multi-hundred-agent concurrent real-computer control plane**:
+
+- **Strict Isolation Per Agent:** Concurrent agents operate across isolated Win32 `HDESK` desktops, OS Virtual Desktops (`2..N`), per-`HWND` GPU/WGC capture surfaces, per-process WASAPI audio sessions, and parallel private Chrome profiles/tab groups.
+- **Zero Toe-Stepping & Zero Focus Steal:** Disjoint desktop/`HWND`/profile/input leases guarantee agents never contend for the same cursor, clipboard, or window focus (`before_hwnd == after_hwnd` on the user's active desktop).
+- **`14.2µs` Hardware-Only Yield:** On any physical human input (`GetLastInputInfo` + atomic kill-switch check), foreground actuation yields in `14.2µs` without fighting the operator.
+- **Warm `<10ms` `ghost-handsd` IPC:** Hot-path actuation routes through the persistent warm `ghost-handsd` daemon at `<10ms` IPC latency — **never** through slow `6.5s` CLI cold spawns.
+- **Universal Bridges:** App-agnostic control across any real software (Blender, REAPER, DAWs, 3D suites, video editors, IDEs, browsers, creative/productivity apps) via UIA, isolated-`HDESK` `SendInput`, WGC/DXGI vision, and native scripting/OSC/CDP bridges.
+
+### 2. Shared World-State Fabric (Superlinear Network Effect)
+
+Instead of each agent re-perceiving the desktop from scratch, every concurrent agent feeds **one live, shared real-time World-State Fabric**:
+
+- **Shared Inputs:** WGC/DXGI dirty-tile deltas, UIA trees, packed `jev-1.16.0` visual groundings, cached CC0 assets, and compiled `smartscript.v2` skills.
+- **Superlinear Scaling:** `more agents = fresher = better + cheaper + faster` simultaneously. As concurrency rises, the fabric stays continuously fresher, raising `<1ms` / `$0` local cache hit rates while increasing accuracy, lowering per-action cost, and accelerating execution across the entire swarm.
+
+### 3. Parallel Private Chrome Asset Engine
+
+Browser swarms act as a parallel private asset and research engine alongside native desktop apps:
+
+- **Isolated Private Profiles & Tab Groups:** Parallel private Chrome profiles and `Fractalpus Swarm` tab groups keep personal tabs untouched while fetching docs, references, and CC0 asset packs in parallel.
+- **Zero Invented Caps:** Static concurrency caps (`MAX_WORKERS`, `MAX_TABS`, `MAX_FPS`, `HARD_CAP`) are banned. Concurrency is governed strictly by **real live OS RAM/CPU/GPU headroom** via a cross-project machine-wide pressure broker, shared `CARGO_TARGET_DIR`, `PowerShell -NoProfile`, single-process multi-repo Autopilot hub, and auto-force worktree hygiene.
+
+### 4. Universal Studio Pipeline & Anti-Hollowing Real Visual/Audio Proof Gate
+
+Ghost Hands is engineered for ambitious, real-world end-user workflows — **never** overfit to a single app and **never** regressed to toy Notepad/`charmap`/HTTP demos:
+
+- **Reference Studio Workflow:** End-to-end creative pipelines such as rendering a **photorealistic Blender GPU Cycles fantasy fight video** + composing an **original REAPER orchestral epic score** + **parallel private Chrome CC0 asset installs**, driven as an end user would.
+- **Anti-Hollowing Real Visual/Audio Proof Gate:** `ok: true` JSON payloads and protocol-loopback mocks are **never** accepted as live desktop proof. Every desktop capability must verify **real rendered pixels, audio waveforms/tracks, and output files** visually and auditorily.
+
+### 5. The 8 Founder Non-Negotiable Control-Plane Laws
+
+These 8 constitutional laws govern every shift, Epic, and release under Mission Epoch 2:
+
+1. **Multi-Hundred-Agent Concurrent Real-Computer Control Plane:** Hundreds of agents concurrently operate isolated `HDESK`s / Virtual Desktops, real desktop apps, per-`HWND` GPU/WGC surfaces, per-process WASAPI audio, and parallel private Chrome profiles/tab groups with disjoint leases, zero focus steal, and `14.2µs` hardware-only yield on human input.
+2. **Universal & Zero Overfitting (Everything a Human Can Do at Superhuman Speeds):** App-agnostic control across any real software (Blender, REAPER, DAWs, 3D suites, video editors, IDEs, browsers, creative/productivity apps) via persistent warm `<10ms` `ghost-handsd` IPC (never slow `6.5s` CLI cold spawns), universal UIA + isolated-`HDESK` `SendInput` + WGC/DXGI vision + native scripting/OSC/CDP bridges. Never overfit to one app or regress to toy Notepad/`charmap`/HTTP demos.
+3. **Superlinear Shared-State Network Effect:** Every agent's WGC/DXGI dirty-tile deltas, UIA trees, packed `jev-1.16.0` visual groundings, cached assets, and compiled `smartscript.v2` skills feed one live Shared World-State Fabric — more concurrent agents yield fresher state, higher `<1ms` / `$0` hit rates, higher accuracy, lower cost, and higher speed simultaneously.
+4. **Anti-Hollowing & Real Visual/Audio Proof Gate:** Never hollow out requirements across shifts and never accept `ok: true` JSON or protocol-loopback mocks as live desktop proof. Verify real rendered pixels, audio, and output files end to end.
+5. **True Multi-Project Unlimited Fan-Out, Zero Backpressure:** Zero invented caps (`MAX_WORKERS`/`MAX_TABS`/`MAX_FPS`/`HARD_CAP` banned). Governed strictly by real live OS RAM/CPU/GPU headroom via cross-project machine-wide pressure broker, shared `CARGO_TARGET_DIR`, `PowerShell -NoProfile`, single-process multi-repo Autopilot hub, and auto-force worktree hygiene.
+6. **Always-2-Epics-Ahead Track-Laying:** Continuously keep `>=2` fresh, strictly disjoint Epics pre-laid ahead of active parallel L1 waves so runway never drops to zero.
+7. **Implicit Standing Local-Tool & Execution Authority:** Standing autonomous authority to install free/open-source local software (Blender, FFmpeg, SFZ/VST3 players, CC0 asset packs, Python/Rust toolchains via `winget`/`pip`/`cargo`/private Chrome CC0 downloads) and drive local apps/builds/upgrades without asking permission. Pause for human confirmation **only** on real external spend/payments, external public posts/messages, logins/MFA/CAPTCHAs, destructive production deletes, or secrets/keystore walls.
+8. **Blood-First S0 & SmartScripts v2 Conversion Mandate:** Build all hot-path control-plane engines (Shared World-State Fabric, desktop/`HWND`/profile lease broker, universal app/bridge discovery, resident bus/autopilot/hooks IPC, SmartScript execution runtime) natively in Blood (`.blood` → `fractalpus-native`, zero Python GIL, sub-millisecond, `$0`) and compose reusable creative/engineering/desktop workflows as SHA-256-sealed `smartscript.v2` packs while continuing to convert remaining hot Python control-plane loops to Blood.
+
+---
+
 ## Dual-Mode Real Chrome/Edge Setup
 
 Hyper-parallel real browsers are **one powerful surface among all apps on the machine** — running alongside full-computer desktop control (`isolated_hdesk` and `watchable_os_desktop`). `GhostHands().browse_swarm(..., mode="persistent_profile")` defaults to the dedicated persistent profile and supports opt-in user-session attachment:

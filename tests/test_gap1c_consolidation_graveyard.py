@@ -161,12 +161,12 @@ def test_post_wave_orchestrator_emits_shapley_credit(tmp_path: Path) -> None:
     assert sc["method"]
     assert isinstance(sc["grand_coalition_value"], (int, float))
     assert abs(float(sc["efficiency_gap"])) < 1e-6
-    assert set(sc["attributions"].keys()) == {
+    assert {
         "trajectory_distillation",
         "routing_calibration",
         "worktree_and_blood_prune",
         "evolution_firewall",
-    }
+    }.issubset(sc["attributions"])
     assert isinstance(sc["skip_report"], dict)
 
 

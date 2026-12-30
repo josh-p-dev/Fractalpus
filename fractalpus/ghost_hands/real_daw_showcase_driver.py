@@ -61,7 +61,9 @@ from fractalpus.ghost_hands.purity_auditor import (
     audit_capture_bundle,
 )
 from fractalpus.ghost_hands.real_daw_orchestral_composer import (
+    OrchestralNoteEvent,
     OrchestralScoreSpec,
+    OrchestralTrackSpec,
     build_lmms_config_xml,
     build_orchestral_gui_action_plan,
     build_original_orchestral_score,
@@ -508,22 +510,22 @@ def _render_xtest_xdotool_script(actions: Sequence[Mapping[str, Any]]) -> str:
         if kind == "mouse_move":
             x = round(float(action["x"]))
             y = round(float(action["y"]))
-            lines.append(f"xdotool mousemove --sync {x} {y}")
+            lines.append(f"xdotool mousemove {x} {y}")
         elif kind == "mouse_click":
             x = round(float(action["x"]))
             y = round(float(action["y"]))
             btn = int(action.get("button", 1))
-            lines.append(f"xdotool mousemove --sync {x} {y} click {btn}")
+            lines.append(f"xdotool mousemove {x} {y} click {btn}")
         elif kind == "mouse_down":
             x = round(float(action["x"]))
             y = round(float(action["y"]))
             btn = int(action.get("button", 1))
-            lines.append(f"xdotool mousemove --sync {x} {y} mousedown {btn}")
+            lines.append(f"xdotool mousemove {x} {y} mousedown {btn}")
         elif kind == "mouse_up":
             x = round(float(action["x"]))
             y = round(float(action["y"]))
             btn = int(action.get("button", 1))
-            lines.append(f"xdotool mousemove --sync {x} {y} mouseup {btn}")
+            lines.append(f"xdotool mousemove {x} {y} mouseup {btn}")
         elif kind == "key_press":
             key = shlex.quote(str(action["key"]))
             lines.append(f"xdotool key {key}")
@@ -538,6 +540,56 @@ def _render_xtest_xdotool_script(actions: Sequence[Mapping[str, Any]]) -> str:
     script = "\n".join(lines) + "\n"
     validate_real_daw_command(script)
     return script
+
+
+def _enrich_score_with_bass_foundation(score: OrchestralScoreSpec) -> OrchestralScoreSpec:
+    """Add a sustained contrabass/celli pedal track so the live orchestral mix has full low end."""
+    if any(t.voice_role == "bass" for t in score.tracks):
+        return score
+    sf2 = score.tracks[0].sf2_path if score.tracks else "/usr/share/sounds/sf2/FluidR3_GM.sf2"
+    bass_notes = (
+        OrchestralNoteEvent(38, 0.0, 4.0, 108, "legato", "celli_D2_pedal"),
+        OrchestralNoteEvent(46, 4.0, 2.0, 104, "legato", "celli_Bb2"),
+        OrchestralNoteEvent(45, 6.0, 2.0, 106, "legato", "celli_A2"),
+        OrchestralNoteEvent(43, 8.0, 2.0, 106, "legato", "celli_G2"),
+        OrchestralNoteEvent(41, 10.0, 2.0, 104, "legato", "celli_F2"),
+        OrchestralNoteEvent(38, 12.0, 4.0, 112, "sustain", "celli_D2_final"),
+    )
+    bass_track = OrchestralTrackSpec(
+        name="Celli & Contrabass",
+        voice_role="bass",
+        gm_program=43,  # GM Contrabass
+        gm_bank=0,
+        sf2_path=sf2,
+        mixer_volume=0.95,
+        pan=-0.05,
+        notes=bass_notes,
+    )
+    return OrchestralScoreSpec(
+        title=score.title,
+        tempo_bpm=score.tempo_bpm,
+        time_signature=score.time_signature,
+        key_signature=score.key_signature,
+        is_original=score.is_original,
+        demo_file_used=score.demo_file_used,
+        tracks=score.tracks + (bass_track,),
+    )
+
+
+def _build_seat_lmmsrc_xml() -> str:
+    """Build a valid LMMS 1.2.2 `.lmmsrc.xml` that skips Setup LMMS and uses PulseAudio."""
+    xml = build_lmms_config_xml()
+    if 'configured="' not in xml:
+        xml = xml.replace("<app ", '<app configured="1" ', 1)
+    if 'audiodev="' not in xml:
+        xml = xml.replace(
+            '<mixer audioiface="pulseaudio"',
+            '<mixer audiodev="PulseAudio" audioiface="pulseaudio"',
+            1,
+        )
+    if 'mididev=""' in xml:
+        xml = xml.replace('mididev=""', 'mididev="Dummy (no MIDI support)"', 1)
+    return xml
 
 
 def run_real_daw_docker_seat(
@@ -643,14 +695,20 @@ def run_real_daw_docker_seat(
         else plan["actions"]
     )
     xtest_script_path = out_dir / "xtest_actions.sh"
-    xtest_script_path.write_text(_render_xtest_xdotool_script(xtest_actions), encoding="utf-8")
+    xtest_script_path.write_text(
+        _render_xtest_xdotool_script(xtest_actions), encoding="utf-8", newline="\n"
+    )
 
     sf_str = str(soundfont_path) if soundfont_path is not None else None
-    active_score = orchestral_score or build_original_orchestral_score(soundfont_path=sf_str)
+    active_score = orchestral_score or _enrich_score_with_bass_foundation(
+        build_original_orchestral_score(soundfont_path=sf_str)
+    )
     lmmsrc_path = out_dir / "lmmsrc.xml"
-    lmmsrc_path.write_text(build_lmms_config_xml(), encoding="utf-8")
+    lmmsrc_path.write_text(_build_seat_lmmsrc_xml(), encoding="utf-8", newline="\n")
     mmp_project_path = out_dir / "original_orchestral_score.mmp"
-    mmp_project_path.write_text(render_lmms_mmp_xml(active_score), encoding="utf-8")
+    mmp_project_path.write_text(
+        render_lmms_mmp_xml(active_score), encoding="utf-8", newline="\n"
+    )
 
     before_png_path = out_dir / f"{daw_name}_before.png"
     after_png_path = out_dir / f"{daw_name}_after.png"
@@ -691,16 +749,21 @@ def run_real_daw_docker_seat(
         else daw_name
     )
     lmms_dismiss_dialog_cmd = (
+        "for wait_i in $(seq 1 20); do "
+        'if [ -n "$(xdotool search --onlyvisible --name "Setup LMMS" 2>/dev/null | head -n 1)" ]; then break; fi; '
+        'if [ -n "$(wmctrl -lx 2>/dev/null | awk \'tolower($0) ~ /lmms/ && $0 ~ /- LMMS/ {print $1; exit}\')" ]; then break; fi; '
+        "sleep 0.4; "
+        "done; "
         "for attempt in $(seq 1 20); do "
         'setup_wid=$(xdotool search --onlyvisible --name "Setup LMMS" 2>/dev/null | head -n 1); '
         'if [ -z "$setup_wid" ]; then break; fi; '
-        'xdotool windowactivate --sync "$setup_wid" >/dev/null 2>&1 || true; '
+        'xdotool windowactivate "$setup_wid" >/dev/null 2>&1 || true; '
         "sleep 0.2; "
         'eval "$(xdotool getwindowgeometry --shell "$setup_wid" 2>/dev/null)" || true; '
         'if [ -n "${X:-}" ] && [ -n "${Y:-}" ] && [ -n "${WIDTH:-}" ] && [ -n "${HEIGHT:-}" ]; then '
-        "ok_x=$((X + WIDTH - 70)); "
+        "ok_x=$((X + WIDTH - 140)); "
         "ok_y=$((Y + HEIGHT - 28)); "
-        'xdotool mousemove --sync "$ok_x" "$ok_y" click 1 >/dev/null 2>&1 || true; '
+        'xdotool mousemove "$ok_x" "$ok_y" click 1 >/dev/null 2>&1 || true; '
         "fi; "
         "sleep 0.4; "
         'if [ -n "$(xdotool search --onlyvisible --name "Setup LMMS" 2>/dev/null | head -n 1)" ]; then '
@@ -715,7 +778,7 @@ def run_real_daw_docker_seat(
         'for modal_name in "Tip of the Day" "Working directory"; do '
         'modal_wid=$(xdotool search --onlyvisible --name "$modal_name" 2>/dev/null | head -n 1); '
         'if [ -n "$modal_wid" ]; then '
-        'xdotool windowactivate --sync "$modal_wid" >/dev/null 2>&1 || true; '
+        'xdotool windowactivate "$modal_wid" >/dev/null 2>&1 || true; '
         "sleep 0.2; "
         "xdotool key Return >/dev/null 2>&1 || true; "
         "sleep 0.3; "
@@ -725,8 +788,11 @@ def run_real_daw_docker_seat(
         "fi; "
         "fi; "
         "done; "
+        "wid=$(wmctrl -lx 2>/dev/null | awk 'tolower($0) ~ /lmms/ && $0 ~ /- LMMS/ {print $1; exit}'); "
+        'if [ -z "$wid" ]; then '
         "wid=$(xdotool search --onlyvisible --class lmms 2>/dev/null | tail -n 1); "
-        '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
+        "fi; "
+        '[ -n "$wid" ] && xdotool windowactivate "$wid" >/dev/null 2>&1 || true; '
         if daw_name == "lmms"
         else ""
     )
@@ -759,7 +825,7 @@ def run_real_daw_docker_seat(
         f"/workspace/out/{daw_name}_before.png >/dev/null 2>&1 || true; "
         f"{lmms_dismiss_dialog_cmd}"
         "sh /workspace/out/xtest_actions.sh >/dev/null 2>&1 || true; "
-        '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
+        '[ -n "$wid" ] && xdotool windowactivate "$wid" >/dev/null 2>&1 || true; '
         "xdotool key F5 >/dev/null 2>&1 || true; "
         "sleep 0.5; "
         "xdotool key space >/dev/null 2>&1 || true; "

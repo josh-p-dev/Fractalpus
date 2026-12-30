@@ -409,13 +409,13 @@ def build_xdotool_command(
     if action == "mouse_move":
         x = int(step["x"])
         y = int(step["y"])
-        return ["xdotool", "mousemove", "--sync", str(x), str(y)]
+        return ["xdotool", "mousemove", str(x), str(y)]
 
     if action == "mouse_click":
         button = _KEY_BUTTON_MAP.get(str(step.get("button", "left")).strip().lower(), "1")
         args = ["xdotool"]
         if "x" in step and "y" in step and step["x"] is not None and step["y"] is not None:
-            args.extend(["mousemove", "--sync", str(int(step["x"])), str(int(step["y"]))])
+            args.extend(["mousemove", str(int(step["x"])), str(int(step["y"]))])
         args.extend(["click", button])
         return args
 
@@ -428,13 +428,11 @@ def build_xdotool_command(
         return [
             "xdotool",
             "mousemove",
-            "--sync",
             str(x0),
             str(y0),
             "mousedown",
             button,
             "mousemove",
-            "--sync",
             str(x1),
             str(y1),
             "mouseup",
@@ -447,7 +445,7 @@ def build_xdotool_command(
         clicks = max(1, abs(delta_y) // 120)
         args = ["xdotool"]
         if "x" in step and "y" in step and step["x"] is not None and step["y"] is not None:
-            args.extend(["mousemove", "--sync", str(int(step["x"])), str(int(step["y"]))])
+            args.extend(["mousemove", str(int(step["x"])), str(int(step["y"]))])
         args.extend(["click", "--repeat", str(clicks), button])
         return args
 
@@ -962,50 +960,81 @@ def _dismiss_blender_file_view_overlays(
     blender_name: str,
     display: int,
 ) -> int:
-    """Dismiss any visible 'Blender File View' popup windows and focus the 3D Viewport.
+    """Dismiss any visible 'Blender File View' popup windows, cancel modal transforms,
+    and focus the 3D Viewport.
 
-    Uses genuine XTest (`xdotool windowactivate --sync <wid> key Escape`) and never
-    closes the main Blender window. Returns the number of popup windows dismissed.
+    Uses non-blocking genuine XTest (`xdotool windowactivate <wid> key Escape`
+    without `--sync`, avoiding Xvfb hangs) and never closes the main Blender window.
+    Returns the number of popup windows dismissed.
     """
     env_display = f":{int(display)}"
-    search_proc = _run_subprocess_checked(
-        [
-            docker_bin,
-            "exec",
-            "-e",
-            f"DISPLAY={env_display}",
-            blender_name,
-            "xdotool",
-            "search",
-            "--onlyvisible",
-            "--name",
-            "Blender File View",
-        ],
-        timeout_s=15.0,
-    )
+    try:
+        search_proc = _run_subprocess_checked(
+            [
+                docker_bin,
+                "exec",
+                "-e",
+                f"DISPLAY={env_display}",
+                blender_name,
+                "xdotool",
+                "search",
+                "--onlyvisible",
+                "--name",
+                "Blender File View",
+            ],
+            timeout_s=10.0,
+        )
+    except subprocess.TimeoutExpired:
+        _LOGGER.warning("Timed out searching for Blender File View overlays in %s", blender_name)
+        search_proc = None
+
     dismissed = 0
-    if search_proc.returncode == 0 and search_proc.stdout.strip():
+    if search_proc is not None and search_proc.returncode == 0 and search_proc.stdout.strip():
         for raw_wid in search_proc.stdout.splitlines():
             wid = raw_wid.strip()
             if not wid:
                 continue
-            _run_subprocess_checked(
-                [
-                    docker_bin,
-                    "exec",
-                    "-e",
-                    f"DISPLAY={env_display}",
-                    blender_name,
-                    "xdotool",
-                    "windowactivate",
-                    "--sync",
-                    wid,
-                    "key",
-                    "Escape",
-                ],
-                timeout_s=15.0,
-            )
-            dismissed += 1
+            try:
+                _run_subprocess_checked(
+                    [
+                        docker_bin,
+                        "exec",
+                        "-e",
+                        f"DISPLAY={env_display}",
+                        blender_name,
+                        "xdotool",
+                        "windowactivate",
+                        wid,
+                        "key",
+                        "--clearmodifiers",
+                        "Escape",
+                    ],
+                    timeout_s=10.0,
+                )
+                dismissed += 1
+            except subprocess.TimeoutExpired:
+                _LOGGER.warning(
+                    "Timed out dismissing Blender File View overlay %s in %s", wid, blender_name
+                )
+
+    # Cancel any active modal transform (grab/rotate/scale/pie menu) cleanly.
+    escape_argv = build_xdotool_command(
+        {
+            "action": "key_press",
+            "backend": "xdotool_xtest",
+            "key": "Escape",
+            "description": "Cancel any active Blender modal transform",
+        },
+        display=int(display),
+    )
+    try:
+        _run_subprocess_checked(
+            [docker_bin, "exec", "-e", f"DISPLAY={env_display}", blender_name, *escape_argv],
+            timeout_s=10.0,
+        )
+    except subprocess.TimeoutExpired:
+        _LOGGER.warning("Timed out sending Escape to %s", blender_name)
+
     click_argv = build_xdotool_command(
         {
             "action": "mouse_click",
@@ -1017,10 +1046,13 @@ def _dismiss_blender_file_view_overlays(
         },
         display=int(display),
     )
-    _run_subprocess_checked(
-        [docker_bin, "exec", "-e", f"DISPLAY={env_display}", blender_name, *click_argv],
-        timeout_s=15.0,
-    )
+    try:
+        _run_subprocess_checked(
+            [docker_bin, "exec", "-e", f"DISPLAY={env_display}", blender_name, *click_argv],
+            timeout_s=10.0,
+        )
+    except subprocess.TimeoutExpired:
+        _LOGGER.warning("Timed out focusing Blender 3D viewport center in %s", blender_name)
     return dismissed
 
 
@@ -1585,8 +1617,8 @@ def build_polyhaven_cc0_click_steps(
         {
             "action": "key_press",
             "backend": eff_backend,
-            "key": "Return",
-            "description": "Confirm Chromium Save As dialog into Downloads",
+            "key": "Alt_L+s",
+            "description": "Confirm Chromium GTK Save File dialog via Alt_L+s mnemonic",
         },
     ]
     enforce_canon_law_1(steps)
@@ -1807,6 +1839,29 @@ def run_chromium_polyhaven_cc0_download(
         )
 
         for idx, (step, argv) in enumerate(zip(steps, xdotool_commands, strict=True)):
+            if step.get("action") == "key_press" and step.get("key") == "Alt_L+s":
+                # Focus the visible GTK "Save File" dialog (without --sync) before confirming.
+                try:
+                    _run_subprocess_checked(
+                        [
+                            docker_bin,
+                            "exec",
+                            "-e",
+                            f"DISPLAY={display_str}",
+                            browser_name,
+                            "sh",
+                            "-c",
+                            (
+                                'swid=$(xdotool search --onlyvisible --name "Save File" 2>/dev/null | head -n 1); '
+                                'if [ -n "$swid" ]; then xdotool windowactivate "$swid" 2>/dev/null || true; fi'
+                            ),
+                        ],
+                        timeout_s=10.0,
+                    )
+                except subprocess.TimeoutExpired:
+                    _LOGGER.warning("Timed out focusing Save File dialog in %s", browser_name)
+                time.sleep(0.3)
+
             step_proc = _run_subprocess_checked(
                 [docker_bin, "exec", "-e", f"DISPLAY={display_str}", browser_name, *argv],
                 timeout_s=30.0,
@@ -1816,9 +1871,9 @@ def run_chromium_polyhaven_cc0_download(
                     f"Chromium hardware step failed ({argv}): {step_proc.stderr.strip()}"
                 )
             if step.get("action") == "key_press" and step.get("key") == "Return" and idx < len(steps) - 1:
-                time.sleep(4.0)
+                time.sleep(5.0)
             elif step.get("action") == "key_press" and step.get("key") == "Control_L+s":
-                time.sleep(1.5)
+                time.sleep(2.0)
 
         # Wait inside the container for a finalized download in /tmp/gh_downloads and copy
         # non-empty completed files cleanly to /downloads (host out_dir).

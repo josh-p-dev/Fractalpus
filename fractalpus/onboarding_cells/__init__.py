@@ -31,6 +31,10 @@ from .auto_consent_flow import (
     unlock_all_organs,
     write_pending_consent_marker,
 )
+from .boot_dashboard import (
+    collect_boot_dashboard_state,
+    render_boot_dashboard,
+)
 from .capability_playbook_generator import (
     PLAYBOOK_REL_PATH,
     capability_playbook_status,
@@ -38,33 +42,47 @@ from .capability_playbook_generator import (
     render_capability_playbook,
     sync_capability_playbook,
 )
+from .profile_activation import (
+    PROFILE_CAPABILITY_BUNDLES,
+    activate_profile_capabilities,
+    format_capability_migration_summary,
+    has_explicit_user_opt_out,
+    run_non_destructive_capability_migration,
+)
 
 __all__ = [
     "DEFAULT_SKIP_DIRS",
     "PENDING_MARKER_REL",
     "PLAYBOOK_REL_PATH",
+    "PROFILE_CAPABILITY_BUNDLES",
     "PolyglotStackDetection",
     "RepoFileIndex",
     "StackAdapterCell",
+    "activate_profile_capabilities",
     "build_repo_file_index",
     "capability_playbook_status",
     "clear_marker_if_all_decided",
     "clear_pending_consent_marker",
+    "collect_boot_dashboard_state",
     "collect_live_capability_metadata",
     "detect_local_organ_signals",
     "detect_polyglot_stacks",
     "discover_stack_adapters",
+    "format_capability_migration_summary",
     "format_consent_switchboard_text",
     "get_auto_upgrade_status",
     "get_registered_stack_adapters",
     "get_unasked_organs",
+    "has_explicit_user_opt_out",
     "read_pending_consent_marker",
     "record_auto_upgrade_decision",
     "register_adapter_instance",
     "register_stack_adapter_cell",
+    "render_boot_dashboard",
     "render_capability_playbook",
     "run_auto_consent_seam",
     "run_interactive_consent_switchboard",
+    "run_non_destructive_capability_migration",
     "sync_capability_playbook",
     "sync_playbook_safe",
     "unlock_all_organs",

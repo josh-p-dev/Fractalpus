@@ -23,7 +23,6 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -35,37 +34,11 @@ try:
 except ImportError:
     MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 
-try:
-    from fractalpus.budget.ledger import (
-        HOSTED_JEV_ENDPOINT,
-        HOSTED_JEV_PRICING_BASIS,
-        estimate_hosted_jev_cost_usd,
-    )
-except ImportError:
-    HOSTED_JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
-    HOSTED_JEV_PRICING_BASIS = "typesafe_std_2027_0.042_per_1M_in_0_out"
-    _FALLBACK_JEV_INPUT_USD_PER_1M = Decimal("0.042")
-    _FALLBACK_JEV_OUTPUT_USD_PER_1M = Decimal("0.0")
-
-    def estimate_hosted_jev_cost_usd(
-        input_tokens: int | None,
-        output_tokens: int | None = 0,
-        *,
-        cache_hit: bool = False,
-    ) -> float | None:
-        """Fallback hosted jev-1.16.0 cost estimator matching ledger pricing."""
-        if cache_hit:
-            return 0.0
-        if input_tokens is None and output_tokens is None:
-            return None
-        in_tok = 0 if input_tokens is None else max(0, int(input_tokens))
-        out_tok = 0 if output_tokens is None else max(0, int(output_tokens))
-        cost = (
-            Decimal(in_tok) * _FALLBACK_JEV_INPUT_USD_PER_1M / Decimal(1000000)
-            + Decimal(out_tok) * _FALLBACK_JEV_OUTPUT_USD_PER_1M / Decimal(1000000)
-        )
-        return float(cost)
-
+from fractalpus.budget.ledger import (
+    HOSTED_JEV_ENDPOINT,
+    HOSTED_JEV_PRICING_BASIS,
+    estimate_hosted_jev_cost_usd,
+)
 
 DEFAULT_HYBRID_PACK_ID = "hybrid-browser-os-workflow"
 HYBRID_WORKFLOW_SCHEMA = "smartscript.v2"

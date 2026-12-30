@@ -31,7 +31,7 @@
     "enabled": true,
     "model": "jev-1.16.0",
     "execution_kind": "hosted_api",
-    "endpoint": "https://api.typesafe.ai/v1/systemone",
+    "endpoint": "hosted_jev_ssot",
     "pricing_basis": "typesafe_std_2027_0.042_per_1M_in_0_out",
     "local_zero_cost": false,
     "require_receipt": true,

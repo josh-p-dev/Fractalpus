@@ -40,8 +40,98 @@ from fractalpus.onboarding_cells.capability_playbook_generator import (
 
 SCHEMA_VERSION: str = "1.0"
 PENDING_MARKER_REL: Path = Path(".ops") / "PENDING_CONSENT_ONBOARDING.json"
+ONBOARDING_STATE_REL: Path = Path(".ops") / "onboarding_state.json"
 DECIDED_STATES: frozenset[str] = frozenset({"granted", "declined", "deferred"})
 _USER_CONFIG_SECTION: str = "consent_onboarding"
+_REPO_SCOPED_LOCAL_ORGANS: frozenset[str] = frozenset(
+    {"autopilot", "ghost_hands", "smartscripts", "release_train"}
+)
+
+
+def _parse_semver_core(raw: str) -> tuple[int, int, int] | None:
+    text = str(raw or "").strip().lstrip("vV")
+    if not text:
+        return None
+    core = text.split("-", 1)[0].split("+", 1)[0]
+    parts = core.split(".")
+    if len(parts) < 3:
+        return None
+    try:
+        return (int(parts[0]), int(parts[1]), int(parts[2]))
+    except ValueError:
+        return None
+
+
+def _is_version_newer(installed: str, last_onboarded: str) -> bool:
+    inst_t = _parse_semver_core(installed)
+    if inst_t is None:
+        return False
+    last_t = _parse_semver_core(last_onboarded)
+    if last_t is None:
+        return True
+    return inst_t > last_t
+
+
+def _get_installed_version_safe() -> str:
+    try:
+        import fractalpus
+
+        ver = str(getattr(fractalpus, "__version__", "") or "").strip().lstrip("vV")
+        if ver:
+            return ver
+    except ImportError:
+        ver = ""
+    try:
+        plugin_json = Path(__file__).resolve().parents[2] / "plugin.json"
+        if plugin_json.is_file():
+            data = json.loads(plugin_json.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                ver = str(data.get("version") or "").strip().lstrip("vV")
+                if ver:
+                    return ver
+    except (OSError, ValueError, TypeError):
+        return ""
+    return ""
+
+
+def read_repo_onboarding_state(repo_root: str | Path) -> dict[str, Any]:
+    """Read per-repo onboarding watermark and decisions from gitignored ``.ops/onboarding_state.json``."""
+    root = _resolve_repo_root(repo_root)
+    return _read_json_dict(root / ONBOARDING_STATE_REL)
+
+
+def stamp_repo_onboarding_version(
+    repo_root: str | Path,
+    version: str = "",
+    *,
+    repo_decisions: Mapping[str, str] | None = None,
+    auto_enabled_capabilities: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Atomically stamp per-repo ``last_onboarded_version`` and optional decisions in ``.ops/onboarding_state.json``."""
+    root = _resolve_repo_root(repo_root)
+    state_path = root / ONBOARDING_STATE_REL
+    eff_ver = str(version or _get_installed_version_safe()).strip().lstrip("vV")
+    now_iso = _utc_now_iso()
+    with _config_file_lock(state_path):
+        state = _read_json_dict(state_path)
+        state["schema_version"] = SCHEMA_VERSION
+        if eff_ver:
+            state["last_onboarded_version"] = eff_ver
+        if repo_decisions:
+            existing_dec = state.get("repo_decisions")
+            dec_map: dict[str, Any] = dict(existing_dec) if isinstance(existing_dec, dict) else {}
+            for oid, st in repo_decisions.items():
+                dec_map[str(oid)] = {"state": str(st), "decided_utc": now_iso}
+            state["repo_decisions"] = dec_map
+        if auto_enabled_capabilities:
+            state["auto_enabled_notice"] = {
+                "version": eff_ver,
+                "capabilities": [str(c) for c in auto_enabled_capabilities],
+                "shown": False,
+            }
+        state["updated_utc"] = now_iso
+        _atomic_write_json(state_path, state)
+    return state
 
 
 def _utc_now_iso() -> str:
@@ -158,6 +248,14 @@ def detect_local_organ_signals(
         except OSError:
             continue
 
+    repo_cfg = _read_json_dict(root / ".ops" / "fractalpus.json")
+    ap_on = isinstance(repo_cfg.get("autopilot"), dict) and repo_cfg["autopilot"].get("enabled") is True
+    gh_on = isinstance(repo_cfg.get("ghost_hands"), dict) and repo_cfg["ghost_hands"].get("enabled") is True
+    ss_cfg = repo_cfg.get("smartscripts") if isinstance(repo_cfg.get("smartscripts"), dict) else {}
+    ss_ws = ss_cfg.get("worktree_sharing") if isinstance(ss_cfg.get("worktree_sharing"), dict) else {}
+    ss_on = bool(ss_cfg.get("enabled") is True or ss_ws.get("enabled") is True)
+    rt_on = isinstance(repo_cfg.get("release_train"), dict) and repo_cfg["release_train"].get("enabled") is True
+
     return {
         "openrouter_s2_floor": {
             "detected": has_openrouter,
@@ -182,6 +280,22 @@ def detect_local_organ_signals(
         "cross_project_federation": {
             "detected": False,
             "signal": "$0 local-only sharing",
+        },
+        "autopilot": {
+            "detected": ap_on,
+            "signal": "enabled in .ops/fractalpus.json" if ap_on else "off in this repo ($0 local)",
+        },
+        "ghost_hands": {
+            "detected": gh_on,
+            "signal": "enabled in .ops/fractalpus.json" if gh_on else "off in this repo ($0 local)",
+        },
+        "smartscripts": {
+            "detected": ss_on,
+            "signal": "enabled in .ops/fractalpus.json" if ss_on else "off in this repo ($0 local)",
+        },
+        "release_train": {
+            "detected": rt_on,
+            "signal": "enabled in .ops/fractalpus.json" if rt_on else "off in this repo ($0 local)",
         },
     }
 
@@ -282,11 +396,28 @@ def get_unasked_organs(
     harness: str = "antigravity",
     user_config_path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    installed_version: str = "",
 ) -> list[OrganDiscoveryStatus]:
-    """Return all registered consent organs that are still ``unasked``."""
+    """Return all registered consent organs that are still ``unasked`` for this repo/version."""
     root = _resolve_repo_root(repo_root)
     cfg_path = _resolve_user_config_path(user_config_path)
     extended = _load_extended_decisions(cfg_path)
+    repo_state = read_repo_onboarding_state(root)
+    repo_cfg = _read_json_dict(root / ".ops" / "fractalpus.json")
+    last_onboarded = str(
+        repo_state.get("last_onboarded_version") or repo_cfg.get("last_onboarded_version") or ""
+    ).strip()
+    eff_installed = str(installed_version or _get_installed_version_safe()).strip()
+    version_delta = _is_version_newer(eff_installed, last_onboarded) if eff_installed else False
+    raw_repo_dec = repo_state.get("repo_decisions")
+    repo_dec: dict[str, str] = {}
+    if isinstance(raw_repo_dec, dict):
+        for oid, rec in raw_repo_dec.items():
+            if isinstance(oid, str) and isinstance(rec, dict):
+                st = str(rec.get("state") or "").strip().lower()
+                if st:
+                    repo_dec[oid] = st
+
     statuses = discover_organs(
         root,
         harness=harness,
@@ -296,6 +427,17 @@ def get_unasked_organs(
     unasked: list[OrganDiscoveryStatus] = []
     for item in statuses:
         ext_state = extended.get(item.organ_id, "")
+        r_state = repo_dec.get(item.organ_id, "")
+        if r_state in DECIDED_STATES:
+            continue
+        if item.organ_id in _REPO_SCOPED_LOCAL_ORGANS:
+            if item.configured:
+                continue
+            if ext_state == "declined" or item.consent_state == "declined":
+                continue
+            if version_delta or (ext_state not in DECIDED_STATES and item.consent_state not in DECIDED_STATES):
+                unasked.append(item)
+            continue
         if ext_state in DECIDED_STATES or item.consent_state in DECIDED_STATES:
             continue
         unasked.append(item)
@@ -617,6 +759,14 @@ def run_interactive_consent_switchboard(
             apply_to_repo=True,
         )
 
+    repo_dec_map: dict[str, str] = dict(decided)
+    for oid in deferred:
+        repo_dec_map[oid] = "deferred"
+    stamp_repo_onboarding_version(
+        root,
+        version=installed_version,
+        repo_decisions=repo_dec_map or None,
+    )
     cleared = clear_pending_consent_marker(root)
     return {
         "prompted": True,
@@ -636,11 +786,23 @@ def unlock_all_organs(
     harness: str = "antigravity",
     user_config_path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    installed_version: str = "",
 ) -> dict[str, Any]:
-    """One-shot helper to grant all currently unasked organs, optionally enable auto-upgrade, and clear marker."""
+    """One-shot helper to grant all currently unasked organs, activate safe $0 local organs in this repo, stamp version, and clear marker."""
+    from fractalpus.onboarding_cells.profile_activation import (
+        activate_profile_capabilities,
+        has_explicit_user_opt_out,
+    )
+
     root = _resolve_repo_root(repo_root)
     cfg_path = _resolve_user_config_path(user_config_path)
-    unasked = get_unasked_organs(root, harness=harness, user_config_path=cfg_path, env=env)
+    unasked = get_unasked_organs(
+        root,
+        harness=harness,
+        user_config_path=cfg_path,
+        env=env,
+        installed_version=installed_version,
+    )
     to_grant = {organ.organ_id: "granted" for organ in unasked}
     if to_grant:
         record_consent_decisions(
@@ -650,6 +812,21 @@ def unlock_all_organs(
             harness=harness,
             repo_root=root,
         )
+
+    # Persist standing unlock_all_granted flag in user config
+    with _config_file_lock(cfg_path):
+        u_data, _ = _read_json_dict_strict(cfg_path)
+        raw_section = u_data.get(_USER_CONFIG_SECTION)
+        if _USER_CONFIG_SECTION in u_data and not isinstance(raw_section, dict):
+            raise ValueError(
+                f"Refusing to overwrite non-object '{_USER_CONFIG_SECTION}' at {cfg_path}"
+            )
+        section = dict(raw_section) if isinstance(raw_section, dict) else {}
+        section["unlock_all_granted"] = True
+        section["unlock_all_granted_utc"] = _utc_now_iso()
+        u_data[_USER_CONFIG_SECTION] = section
+        _atomic_write_json(cfg_path, u_data)
+
     if enable_auto_upgrade is None:
         au_status = get_auto_upgrade_status(root, user_config_path=cfg_path)
         if au_status["decided"]:
@@ -668,10 +845,43 @@ def unlock_all_organs(
             user_config_path=cfg_path,
             apply_to_repo=True,
         )
+
+    # Activate safe $0 local capabilities in this repo's .ops/fractalpus.json (respecting opt-outs)
+    repo_cfg_path = root / ".ops" / "fractalpus.json"
+    activated_local: list[str] = []
+    with _config_file_lock(repo_cfg_path):
+        repo_data, _ = _read_json_dict_strict(repo_cfg_path)
+        safe_overrides: dict[str, Any] = {}
+        for cap_key, opt_out_key in (
+            ("autopilot", "autopilot"),
+            ("ghost_hands", "ghost_hands"),
+            ("smartscripts_worktree_sharing", "smartscripts_worktree_sharing"),
+            ("native_hooks", "native_hooks"),
+        ):
+            if not has_explicit_user_opt_out(repo_data, opt_out_key, user_config_path=cfg_path):
+                safe_overrides[cap_key] = True
+        if safe_overrides:
+            updated_repo, activations = activate_profile_capabilities(
+                repo_data,
+                user_config_path=cfg_path,
+                explicit_overrides=safe_overrides,
+            )
+            if updated_repo != repo_data:
+                _atomic_write_json(repo_cfg_path, updated_repo)
+            activated_local = [str(a.get("capability") or "") for a in activations if a.get("capability")]
+
+    eff_ver = str(installed_version or _get_installed_version_safe()).strip().lstrip("vV")
+    stamp_repo_onboarding_version(
+        root,
+        version=eff_ver,
+        repo_decisions=to_grant or None,
+    )
     cleared = clear_pending_consent_marker(root)
     return {
         "ok": True,
         "granted": sorted(to_grant.keys()),
+        "activated_local_organs": activated_local,
+        "last_onboarded_version": eff_ver,
         "auto_upgrade": au_res,
         "marker_cleared": cleared,
     }

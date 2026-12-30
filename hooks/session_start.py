@@ -117,13 +117,63 @@ _CONSENT_ORGAN_META_STDLIB: tuple[tuple[str, str, str], ...] = (
     ("native_blood_hooks", "Native Blood Hooks", "$0 local execution"),
     ("brownfield_intent_recovery", "Brownfield Intent Recovery", "$0 local extraction"),
     ("cross_project_federation", "Local Cross-Repo Sharing/Federation", "$0 local-only exchange"),
+    ("autopilot", "Background Autopilot", "$0 local background daemon"),
+    ("ghost_hands", "Ghost Hands", "$0 local automation"),
+    ("smartscripts", "SmartScripts", "$0 local execution"),
+    ("release_train", "Release Train", "$0 local/CI automation"),
+)
+_REPO_SCOPED_CONSENT_ORGANS_STDLIB: frozenset[str] = frozenset(
+    {"autopilot", "ghost_hands", "smartscripts", "release_train"}
 )
 _DECIDED_CONSENT_STATES: frozenset[str] = frozenset({"granted", "declined", "deferred"})
+
+
+def _parse_semver_core_stdlib(raw: str) -> tuple[int, int, int] | None:
+    text = str(raw or "").strip().lstrip("vV")
+    if not text:
+        return None
+    parts = text.split("-", 1)[0].split("+", 1)[0].split(".")
+    if len(parts) < 3:
+        return None
+    try:
+        return (int(parts[0]), int(parts[1]), int(parts[2]))
+    except ValueError:
+        return None
+
+
+def _is_version_newer_stdlib(installed: str, last_onboarded: str) -> bool:
+    inst_t = _parse_semver_core_stdlib(installed)
+    if inst_t is None:
+        return False
+    last_t = _parse_semver_core_stdlib(last_onboarded)
+    if last_t is None:
+        return True
+    return inst_t > last_t
+
+
+def _is_repo_organ_enabled_stdlib(repo_cfg: dict[str, Any], oid: str) -> bool:
+    if oid == "autopilot":
+        sec = repo_cfg.get("autopilot")
+        return isinstance(sec, dict) and sec.get("enabled") is True
+    if oid == "ghost_hands":
+        sec = repo_cfg.get("ghost_hands")
+        return isinstance(sec, dict) and sec.get("enabled") is True
+    if oid == "smartscripts":
+        sec = repo_cfg.get("smartscripts")
+        if isinstance(sec, dict):
+            ws = sec.get("worktree_sharing")
+            return bool(sec.get("enabled") is True or (isinstance(ws, dict) and ws.get("enabled") is True))
+        return False
+    if oid == "release_train":
+        sec = repo_cfg.get("release_train")
+        return isinstance(sec, dict) and sec.get("enabled") is True
+    return False
 
 
 def _read_pending_consent_onboarding_notice(ws_root: Path, ops_dir: Path) -> str:
     """Pure-stdlib (<3ms) Seam 4 check emitting ``[CONSENT_ONBOARDING_DUE]`` once until decided."""
     marker_path = ops_dir / "PENDING_CONSENT_ONBOARDING.json"
+    state_path = ops_dir / "onboarding_state.json"
     user_cfg_override = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
     user_cfg_path = Path(user_cfg_override).expanduser() if user_cfg_override else (Path.home() / ".fractalpus" / "config.json")
 
@@ -140,13 +190,45 @@ def _read_pending_consent_onboarding_notice(ws_root: Path, ops_dir: Path) -> str
     section = user_cfg.get("consent_onboarding") if isinstance(user_cfg.get("consent_onboarding"), dict) else {}
     raw_decisions = section.get("decisions") if isinstance(section.get("decisions"), dict) else {}
     decided_ids: set[str] = set()
+    declined_ids: set[str] = set()
     for oid, rec in raw_decisions.items():
         if isinstance(oid, str) and isinstance(rec, dict):
             st = str(rec.get("state") or "").strip().lower()
             if st in _DECIDED_CONSENT_STATES:
                 decided_ids.add(oid)
+            if st == "declined":
+                declined_ids.add(oid)
 
     repo_cfg = _safe_load_dict(ops_dir / "fractalpus.json")
+    repo_state = _safe_load_dict(state_path)
+    raw_repo_dec = repo_state.get("repo_decisions") if isinstance(repo_state.get("repo_decisions"), dict) else {}
+    repo_decided_ids: set[str] = set()
+    for oid, rec in raw_repo_dec.items():
+        if isinstance(oid, str) and isinstance(rec, dict):
+            st = str(rec.get("state") or "").strip().lower()
+            if st in _DECIDED_CONSENT_STATES:
+                repo_decided_ids.add(oid)
+
+    marker = _safe_load_dict(marker_path)
+    installed_ver = str(marker.get("installed_version") or "").strip().lstrip("vV")
+    if not installed_ver:
+        plugin_meta = _safe_load_dict(_HOOKS_DIR.parent / "plugin.json")
+        installed_ver = str(plugin_meta.get("version") or "").strip().lstrip("vV")
+    last_onboarded = str(
+        repo_state.get("last_onboarded_version") or repo_cfg.get("last_onboarded_version") or ""
+    ).strip().lstrip("vV")
+    version_delta = _is_version_newer_stdlib(installed_ver, last_onboarded) if installed_ver else False
+
+    notice_parts: list[str] = []
+    auto_notice = repo_state.get("auto_enabled_notice")
+    if isinstance(auto_notice, dict) and auto_notice.get("shown") is False:
+        caps = [str(c) for c in (auto_notice.get("capabilities") or []) if str(c).strip()]
+        if caps:
+            n_ver = str(auto_notice.get("version") or installed_ver or "latest").strip()
+            notice_parts.append(
+                f"[POST_UPGRADE_ACTIVATED v{n_ver}] Auto-enabled safe $0 capabilities: {', '.join(caps)}"
+            )
+
     r_au = repo_cfg.get("auto_upgrade") if isinstance(repo_cfg.get("auto_upgrade"), dict) else {}
     u_au = user_cfg.get("auto_upgrade") if isinstance(user_cfg.get("auto_upgrade"), dict) else {}
     au_enabled = bool(r_au.get("enabled") is True or u_au.get("enabled") is True)
@@ -158,59 +240,75 @@ def _read_pending_consent_onboarding_notice(ws_root: Path, ops_dir: Path) -> str
     )
     au_unasked = not au_decided
 
-    marker = _safe_load_dict(marker_path)
     unasked_lines: list[str] = []
+    seen_oids: set[str] = set()
     if marker and isinstance(marker.get("unasked_organs"), list):
         for item in marker["unasked_organs"]:
             if not isinstance(item, dict):
                 continue
             oid = str(item.get("organ_id") or "").strip()
-            if not oid or oid in decided_ids:
+            if not oid or oid in repo_decided_ids:
+                continue
+            if oid in _REPO_SCOPED_CONSENT_ORGANS_STDLIB:
+                if _is_repo_organ_enabled_stdlib(repo_cfg, oid) or oid in declined_ids:
+                    continue
+            elif oid in decided_ids:
                 continue
             name = str(item.get("display_name") or oid).strip()
             cost = str(item.get("cost_summary") or "").strip()
             sig = str(item.get("detected_signal") or "").strip()
             sig_part = f" | {sig}" if sig else ""
             unasked_lines.append(f"  - {name} [{oid}]: {cost}{sig_part}")
+            seen_oids.add(oid)
         if marker.get("auto_upgrade_unasked") is True and au_unasked:
             unasked_lines.append(
                 "  - Auto-Upgrade [auto_upgrade]: $0 background check (keeps Fractalpus & .ops/CAPABILITY_PLAYBOOK.md synced)"
             )
     else:
         for oid, label, cost in _CONSENT_ORGAN_META_STDLIB:
-            if oid in decided_ids:
+            if oid in repo_decided_ids:
+                continue
+            if oid in _REPO_SCOPED_CONSENT_ORGANS_STDLIB:
+                if _is_repo_organ_enabled_stdlib(repo_cfg, oid) or oid in declined_ids:
+                    continue
+                if not version_delta and oid in decided_ids:
+                    continue
+            elif oid in decided_ids:
                 continue
             det = ""
             if oid == "openrouter_s2_floor" and str(os.environ.get("OPENROUTER_API_KEY", "")).strip():
                 det = " | OPENROUTER_API_KEY detected"
             elif oid == "hosted_jev_s1" and str(os.environ.get("JEV_API_KEY", "")).strip():
                 det = " | JEV_API_KEY detected"
+            elif oid in _REPO_SCOPED_CONSENT_ORGANS_STDLIB:
+                det = " | off in this repo ($0 local)"
             unasked_lines.append(f"  - {label} [{oid}]: {cost}{det}")
+            seen_oids.add(oid)
         if au_unasked:
             unasked_lines.append(
                 "  - Auto-Upgrade [auto_upgrade]: $0 background check (currently off; offer opt-in)"
             )
 
-    if not unasked_lines:
-        return ""
-    if not au_unasked and not au_enabled:
-        cmd_hint = (
-            "`fractalpus consent-onboarding unlock-all --no-auto-upgrade` on yes "
-            "(preserves prior auto-upgrade denial)"
+    if unasked_lines:
+        if not au_unasked and not au_enabled:
+            cmd_hint = (
+                "`fractalpus consent-onboarding unlock-all --no-auto-upgrade` on yes "
+                "(preserves prior auto-upgrade denial)"
+            )
+        elif not au_unasked:
+            cmd_hint = (
+                "`fractalpus consent-onboarding unlock-all` on yes "
+                "(preserves decided auto-upgrade settings)"
+            )
+        else:
+            cmd_hint = "`fractalpus consent-onboarding unlock-all` on yes"
+        notice_parts.append(
+            f"[CONSENT_ONBOARDING_DUE] {len(unasked_lines)} unasked Fractalpus capability(ies) ready — "
+            f"offer a 1-reply 'unlock all' switchboard (run {cmd_hint}, "
+            "or `record --organ <id> --state declined|deferred` to stop asking forever):\n"
+            + "\n".join(unasked_lines)
         )
-    elif not au_unasked:
-        cmd_hint = (
-            "`fractalpus consent-onboarding unlock-all` on yes "
-            "(preserves decided auto-upgrade settings)"
-        )
-    else:
-        cmd_hint = "`fractalpus consent-onboarding unlock-all` on yes"
-    return (
-        f"[CONSENT_ONBOARDING_DUE] {len(unasked_lines)} unasked Fractalpus capability(ies) ready — "
-        f"offer a 1-reply 'unlock all' switchboard (run {cmd_hint}, "
-        "or `record --organ <id> --state declined|deferred` to stop asking forever):\n"
-        + "\n".join(unasked_lines)
-    )
+    return "\n".join(notice_parts)
 
 
 def _read_jsonl_tail_rows(path: Path, *, max_bytes: int = 32768) -> list[dict[str, Any]]:

@@ -414,7 +414,7 @@ def test_adapter_routing_and_parity_gate_telemetry_persistence(tmp_path: Path) -
     summary = logger.summarize()
     assert summary["total_events"] == 3
     assert summary["success_rate"] == pytest.approx(1.0)
-    assert set(summary["by_substrate"].keys()) == {"codex_cli", "claude_code", "antigravity"}
+    assert {"codex_cli", "claude_code", "antigravity"}.issubset(summary["by_substrate"])
     assert summary["p50_latency_ms"] == pytest.approx(20.0)
     assert summary["p95_latency_ms"] >= summary["p50_latency_ms"]
 

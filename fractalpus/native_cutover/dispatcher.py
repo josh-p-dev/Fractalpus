@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import importlib
 import json
 import math
 import os
@@ -223,6 +224,11 @@ def emit_native_dispatch_ledger(
     finally:
         os.close(fd)
     cap_mod = sys.modules.get("fractalpus.capability_discovery")
+    if cap_mod is None:
+        try:
+            cap_mod = importlib.import_module("fractalpus.capability_discovery")
+        except ImportError:
+            cap_mod = None
     cache = getattr(cap_mod, "_LEDGER_CACHE", None) if cap_mod is not None else None
     if isinstance(cache, dict):
         cache.pop(str(resolved), None)

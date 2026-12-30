@@ -12,12 +12,14 @@ mutation. Passing ``repo_root=None`` guarantees zero ``.ops/`` filesystem writes
 
 from __future__ import annotations
 
+import hashlib
+import json
+import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-import time
 from typing import Any
-import uuid
 
 from fractalpus.bridges.gh_actions_bridge import (
     WorkflowGenConfig,
@@ -27,6 +29,22 @@ from fractalpus.bridges.gh_actions_bridge import (
 )
 from fractalpus.capability_discovery import record_capability_event
 from fractalpus.octopus_mesh.ledger import emit_organ_receipt, work_allowed
+
+try:
+    from fractalpus.octopus_mesh.neural_routing import REV48_BANNED_TOKENS
+except ImportError:
+    REV48_BANNED_TOKENS = (
+        "neon-xhigh",
+        "carbon",
+        "hydrogen",
+        "flash_lite",
+        "flash-lite",
+        "claude",
+        "anthropic",
+        "opus",
+        "sonnet",
+        "haiku",
+    )
 from fractalpus.wire_fleet_bridge import (
     ShadowTraceRecord,
     default_federation_standing_rules,
@@ -40,6 +58,40 @@ from fractalpus.wire_protocol import (
     decode_delta_ref,
     encode_delta_ref,
     validate_wire_message,
+)
+
+__all__ = [
+    "WIRE_MODALITY_TIERS",
+    "bridge_ci_event",
+    "dispatch_wire_frame",
+    "escalate_wire_modality",
+    "roundtrip_wire_frame",
+]
+
+WIRE_MODALITY_TIERS: tuple[str, ...] = (
+    "wire_delta_fwp3",
+    "cli_api",
+    "headless_dom",
+    "system2_escalation",
+)
+
+_MODEL_FIELD_KEYS: tuple[str, ...] = (
+    "model",
+    "l0_model",
+    "l1_model",
+    "l2_model",
+    "l3_model",
+    "l4_model",
+    "worker_model",
+    "models",
+)
+
+_NESTED_MODEL_CONTAINER_KEYS: tuple[str, ...] = (
+    "state_delta",
+    "delta",
+    "routing",
+    "models",
+    "extra_delta",
 )
 
 _WORKFLOW_CONFIG_FIELDS = (
@@ -139,7 +191,7 @@ def _emit_mesh_decision_effect(
         return None
     try:
         from fractalpus.octopus_ledger import emitter as _ledger_emitter
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     try:
         raw_prov = provenance.strip() if isinstance(provenance, str) else ""
@@ -213,7 +265,7 @@ def _emit_mesh_decision_effect(
             decision_contract=decision_contract,
             decision_effect=decision_effect,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -256,6 +308,210 @@ def _emit_organ_lifecycle(
         detail=safe_prov,
     )
     return [_to_json_safe(invoked)]
+
+
+def _find_banned_models(payload: Mapping[str, Any]) -> list[str]:
+    """Inspect top-level and nested model fields for banned model tokens."""
+    found: list[str] = []
+
+    def _check_value(val: Any) -> None:
+        if isinstance(val, str):
+            low = val.lower()
+            for token in REV48_BANNED_TOKENS:
+                if token in low and val not in found:
+                    found.append(val)
+                    break
+        elif isinstance(val, (list, tuple, set, frozenset)):
+            for item in val:
+                _check_value(item)
+        elif isinstance(val, Mapping):
+            for nested_val in val.values():
+                _check_value(nested_val)
+
+    def _scan_mapping(mapping: Mapping[str, Any], depth: int = 0) -> None:
+        if depth > 4:
+            return
+        for key in _MODEL_FIELD_KEYS:
+            if key in mapping:
+                _check_value(mapping[key])
+        for container_key in _NESTED_MODEL_CONTAINER_KEYS:
+            nested = mapping.get(container_key)
+            if isinstance(nested, Mapping):
+                _scan_mapping(nested, depth + 1)
+
+    _scan_mapping(payload)
+    return found
+
+
+def _build_receipt_sha256(receipt_body: Mapping[str, Any]) -> str:
+    """Compute deterministic SHA-256 hex digest over canonical JSON."""
+    encoded = json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def escalate_wire_modality(
+    event_spec: dict[str, Any],
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Deterministic-first wire-mesh modality escalation with verifiable receipt."""
+    execution_id = f"wmesh_esc_{uuid.uuid4().hex[:12]}"
+    receipt_id = f"rcpt_esc_{uuid.uuid4().hex[:12]}"
+
+    if not isinstance(event_spec, dict):
+        err = f"event_spec must be a dict, got {type(event_spec).__name__}"
+        chain = [
+            {
+                "tier": "wire_delta_fwp3",
+                "status": "blocked",
+                "reason": err,
+            }
+        ]
+        receipt_body = {
+            "receipt_id": receipt_id,
+            "initial_tier": "wire_delta_fwp3",
+            "selected_tier": None,
+            "escalated": False,
+            "escalation_chain": chain,
+            "rationale": [err],
+            "banned_models_enforced": True,
+        }
+        receipt = {
+            **receipt_body,
+            "receipt_sha256": _build_receipt_sha256(receipt_body),
+        }
+        return _to_json_safe(
+            {
+                "ok": False,
+                "status": "blocked",
+                "execution_id": execution_id,
+                "roundtrip_verified": False,
+                "banned_models_enforced": True,
+                "escalation_receipt": receipt,
+                "routing_receipt": receipt,
+                "errors": [err],
+            }
+        )
+
+    banned = _find_banned_models(event_spec)
+    if banned:
+        err = f"Banned model rejected: {', '.join(banned)}"
+        chain = [
+            {
+                "tier": "wire_delta_fwp3",
+                "status": "blocked",
+                "reason": err,
+            }
+        ]
+        receipt_body = {
+            "receipt_id": receipt_id,
+            "initial_tier": "wire_delta_fwp3",
+            "selected_tier": None,
+            "escalated": False,
+            "escalation_chain": chain,
+            "rationale": [err],
+            "banned_models_enforced": True,
+        }
+        receipt = {
+            **receipt_body,
+            "receipt_sha256": _build_receipt_sha256(receipt_body),
+        }
+        return _to_json_safe(
+            {
+                "ok": False,
+                "status": "blocked",
+                "execution_id": execution_id,
+                "roundtrip_verified": False,
+                "banned_models_enforced": True,
+                "escalation_receipt": receipt,
+                "routing_receipt": receipt,
+                "errors": [err],
+            }
+        )
+
+    requested_raw = event_spec.get("target_modality") or event_spec.get("modality")
+    requested = str(requested_raw).strip().lower() if requested_raw is not None else ""
+    requires_cli = bool(event_spec.get("requires_cli", False))
+    requires_browser = bool(event_spec.get("requires_browser", False))
+    requires_system2 = bool(event_spec.get("requires_system2", False))
+    wire_roundtrip_ok = event_spec.get("wire_roundtrip_ok", True) is not False
+    allow_system2_fallback = event_spec.get("allow_system2_fallback", True)
+
+    target_tier = "wire_delta_fwp3"
+    rationale: list[str] = []
+
+    if requested in WIRE_MODALITY_TIERS:
+        target_tier = requested
+        rationale.append(f"requested modality={requested}")
+    if requires_system2 and WIRE_MODALITY_TIERS.index("system2_escalation") > WIRE_MODALITY_TIERS.index(target_tier):
+        target_tier = "system2_escalation"
+        rationale.append("requires_system2=True")
+    elif requires_browser and WIRE_MODALITY_TIERS.index("headless_dom") > WIRE_MODALITY_TIERS.index(target_tier):
+        target_tier = "headless_dom"
+        rationale.append("requires_browser=True")
+    elif requires_cli and WIRE_MODALITY_TIERS.index("cli_api") > WIRE_MODALITY_TIERS.index(target_tier):
+        target_tier = "cli_api"
+        rationale.append("requires_cli=True")
+    elif not wire_roundtrip_ok and target_tier == "wire_delta_fwp3":
+        target_tier = "cli_api"
+        rationale.append("wire_roundtrip_ok=False; escalating from wire_delta_fwp3 to cli_api")
+
+    if not rationale:
+        rationale.append("deterministic wire_delta_fwp3 sufficient")
+
+    escalation_chain: list[dict[str, str]] = []
+    selected_tier: str | None = None
+    status = "selected"
+    ok = True
+    errors: list[str] = []
+
+    target_idx = WIRE_MODALITY_TIERS.index(target_tier)
+    for idx, tier in enumerate(WIRE_MODALITY_TIERS):
+        if idx < target_idx:
+            if tier == "wire_delta_fwp3" and not wire_roundtrip_ok:
+                reason = "wire_roundtrip_ok=False"
+            else:
+                reason = f"escalating toward {target_tier}"
+            escalation_chain.append({"tier": tier, "status": "declined", "reason": reason})
+            continue
+        if tier == "system2_escalation" and allow_system2_fallback is False:
+            reason = "system2_escalation blocked because allow_system2_fallback is explicitly False"
+            escalation_chain.append({"tier": tier, "status": "blocked", "reason": reason})
+            status = "blocked"
+            ok = False
+            errors.append(reason)
+            rationale.append(reason)
+            break
+        reason = "; ".join(rationale)
+        escalation_chain.append({"tier": tier, "status": "selected", "reason": reason})
+        selected_tier = tier
+        break
+
+    receipt_body = {
+        "receipt_id": receipt_id,
+        "initial_tier": "wire_delta_fwp3",
+        "selected_tier": selected_tier,
+        "escalated": bool(selected_tier is not None and selected_tier != "wire_delta_fwp3"),
+        "escalation_chain": escalation_chain,
+        "rationale": rationale,
+        "banned_models_enforced": True,
+    }
+    receipt = {
+        **receipt_body,
+        "receipt_sha256": _build_receipt_sha256(receipt_body),
+    }
+
+    return _to_json_safe(
+        {
+            "ok": ok,
+            "status": status,
+            "execution_id": execution_id,
+            "roundtrip_verified": bool(wire_roundtrip_ok and ok),
+            "banned_models_enforced": True,
+            "escalation_receipt": receipt,
+            "routing_receipt": receipt,
+            "errors": errors,
+        }
+    )
 
 
 def roundtrip_wire_frame(
@@ -314,6 +570,31 @@ def roundtrip_wire_frame(
             "organs_invoked": ["wire_protocol"],
             "ledger_events": ledger_events,
         }
+
+    banned = _find_banned_models(payload)
+    if banned:
+        err = f"Banned model rejected: {', '.join(banned)}"
+        errors.append(err)
+        return _to_json_safe(
+            {
+                "ok": False,
+                "execution_id": execution_id,
+                "wire_frame": None,
+                "decoded": None,
+                "roundtrip_verified": False,
+                "banned_models_enforced": True,
+                "validation": {
+                    "valid": False,
+                    "register": "UNKNOWN",
+                    "errors": list(errors),
+                    "warnings": [],
+                    "unregistered_tokens": [],
+                },
+                "errors": errors,
+                "organs_invoked": [],
+                "ledger_events": [],
+            }
+        )
 
     msg_type = _extract_msg_type(payload)
     entity_id = _extract_entity_id(payload)
@@ -465,9 +746,7 @@ def _build_workflow_config(ci_event: Mapping[str, Any]) -> WorkflowGenConfig:
 
     if "stacks" in merged:
         raw_stacks = merged["stacks"]
-        if isinstance(raw_stacks, list):
-            merged["stacks"] = tuple(str(s) for s in raw_stacks)
-        elif isinstance(raw_stacks, tuple):
+        if isinstance(raw_stacks, (list, tuple)):
             merged["stacks"] = tuple(str(s) for s in raw_stacks)
         else:
             raise TypeError(f"stacks must be a list or tuple, got {type(raw_stacks).__name__}")
@@ -655,6 +934,28 @@ def dispatch_wire_frame(
             "errors": [f"event_spec must be a dict, got {type(event_spec).__name__}"],
         }
 
+    banned = _find_banned_models(event_spec)
+    if banned:
+        err = f"Banned model rejected: {', '.join(banned)}"
+        esc_res = escalate_wire_modality(event_spec, repo_root=None)
+        return _to_json_safe(
+            {
+                "ok": False,
+                "execution_id": execution_id,
+                "wire_frame": None,
+                "decoded": None,
+                "roundtrip_verified": False,
+                "banned_models_enforced": True,
+                "fleet_bridge_result": None,
+                "gh_bridge_result": None,
+                "escalation_receipt": esc_res.get("escalation_receipt"),
+                "routing_receipt": esc_res.get("routing_receipt"),
+                "organs_invoked": [],
+                "ledger_events": [],
+                "errors": [err],
+            }
+        )
+
     if repo_root is not None and not work_allowed(Path(repo_root), event_spec):
         repo_root = None
     msg_type = _extract_msg_type(event_spec)
@@ -757,7 +1058,12 @@ def dispatch_wire_frame(
         ledger_events.extend(gh_bridge_result.get("ledger_events", []))
         errors.extend(gh_bridge_result.get("errors", []))
 
-    ok = bool(rt_ok and fleet_ok and (gh_ok if gh_called else True))
+    esc_input = dict(event_spec)
+    esc_input["wire_roundtrip_ok"] = bool(rt_res.get("roundtrip_verified", False))
+    esc_res = escalate_wire_modality(esc_input, repo_root=None)
+    if not esc_res.get("ok", False):
+        errors.extend(esc_res.get("errors", []))
+    ok = bool(rt_ok and fleet_ok and esc_res.get("ok", False) and (gh_ok if gh_called else True))
     if repo_root is not None:
         _emit_mesh_decision_effect(
             "fractalpus.octopus_mesh.wire_mesh",
@@ -788,8 +1094,11 @@ def dispatch_wire_frame(
             "wire_frame": rt_res.get("wire_frame"),
             "decoded": rt_res.get("decoded"),
             "roundtrip_verified": bool(rt_res.get("roundtrip_verified", False)),
+            "banned_models_enforced": True,
             "fleet_bridge_result": trace.to_dict(),
             "gh_bridge_result": gh_bridge_result,
+            "escalation_receipt": esc_res.get("escalation_receipt"),
+            "routing_receipt": esc_res.get("routing_receipt"),
             "organs_invoked": organs_invoked,
             "ledger_events": ledger_events,
             "errors": errors,

@@ -11,14 +11,16 @@ and zero stubs. PEP 420 namespace package (no ``__init__.py``).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+import hashlib
+import json
 import os
-from pathlib import Path
 import re
 import time
-from typing import Any
 import uuid
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.jev_features import (
     extract_routing_context_vector,
@@ -29,8 +31,8 @@ from fractalpus.jev_triage_reflex import run_jev_triage_reflex
 from fractalpus.modality_router import (
     ModalityAttemptResult,
     ModalityOutcome,
-    ModalityRouteRequest,
     ModalityRouter,
+    ModalityRouteRequest,
     ModalityTier,
 )
 from fractalpus.octopus_mesh.ledger import emit_organ_receipt, work_allowed
@@ -47,8 +49,8 @@ from fractalpus.quorum_policy import (
 )
 from fractalpus.topology_ledger import (
     ALLOWED_FEATURE_FIELDS,
-    LeakageError,
     VALID_RISKS,
+    LeakageError,
     append_ledger_record,
     validate_dispatch_features,
 )
@@ -61,18 +63,21 @@ from fractalpus.topology_router import (
 # Resolve canonical hosted-Jev model slug without duplicating literals.
 try:
     from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0 as _JEV_MODEL_SLUG
-except Exception:
+except Exception:  # noqa: BLE001
     _JEV_MODEL_SLUG = HOSTED_JEV_MODEL_ID
 
 __all__ = [
-    "ROUTE_ORGANS",
     "QUORUM_ORGANS",
     "REV48_BANNED_TOKENS",
     "REV48_L3_MODELS",
     "REV48_L4_WORKER_MODELS",
+    "ROUTE_ORGANS",
+    "decide_quorum",
+    "enforce_no_banned_models",
     "has_routing_input",
     "route_task_neural",
-    "decide_quorum",
+    "select_adaptive_topology",
+    "validate_model_allowed",
 ]
 
 ROUTE_ORGANS: tuple[str, ...] = (
@@ -135,6 +140,225 @@ def _is_banned_model(model: str) -> bool:
     return any(tok in norm for tok in REV48_BANNED_TOKENS)
 
 
+def validate_model_allowed(model: str, *, tier: str = "model") -> str:
+    """Validate that a model identifier is non-empty and not banned.
+
+    Raises ``ValueError`` fail-closed if ``model`` is empty or matches any
+    token in ``REV48_BANNED_TOKENS`` (case-insensitive substring match).
+    """
+    if _is_banned_model(model):
+        raise ValueError(f"Banned model rejected for {tier}: {model!r}")
+    return str(model).strip()
+
+
+_MODEL_OVERRIDE_FIELDS: tuple[str, ...] = (
+    "model",
+    "l0_model",
+    "l1_model",
+    "l2_model",
+    "l3_model",
+    "l4_model",
+    "worker_model",
+)
+
+
+def _find_banned_model_overrides(task: Mapping[str, Any]) -> list[str]:
+    """Return descriptions of any banned model overrides present in ``task``."""
+    rejected: list[str] = []
+    for field in _MODEL_OVERRIDE_FIELDS:
+        if field in task and task[field] is not None and _is_banned_model(str(task[field])):
+            rejected.append(f"{field}={task[field]!r}")
+    models_map = task.get("models")
+    if isinstance(models_map, Mapping):
+        for tier_key, model_val in models_map.items():
+            if model_val is not None and _is_banned_model(str(model_val)):
+                rejected.append(f"models.{tier_key}={model_val!r}")
+    return rejected
+
+
+def enforce_no_banned_models(task: Mapping[str, Any]) -> None:
+    """Fail-closed check across all model override fields in ``task``."""
+    for field in _MODEL_OVERRIDE_FIELDS:
+        if field in task and task[field] is not None:
+            validate_model_allowed(str(task[field]), tier=field)
+    models_map = task.get("models")
+    if isinstance(models_map, Mapping):
+        for tier_key, model_val in models_map.items():
+            if model_val is not None:
+                validate_model_allowed(str(model_val), tier=f"models.{tier_key}")
+
+
+def _parse_int_or_len(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return len(value)
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    return 0
+
+
+def _evaluate_blast_radius(raw: Any) -> tuple[str | float, bool]:
+    if isinstance(raw, bool) or raw is None:
+        return "low", False
+    if isinstance(raw, (int, float)):
+        score = max(0.0, min(1.0, float(raw)))
+        return round(score, 6), score >= 0.65
+    label = str(raw).strip().lower()
+    if label in {"high", "critical"}:
+        return label, True
+    if label in {"low", "medium"}:
+        return label, False
+    return label or "low", False
+
+
+def _evaluate_historical_outcomes(task: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    raw = task.get("historical_outcomes")
+    if raw is None:
+        raw = task.get("history_receipts")
+
+    reasons: list[str] = []
+    if isinstance(raw, Mapping):
+        raw_rate = raw.get("failure_rate", 0.0)
+        failure_rate = (
+            float(raw_rate)
+            if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool)
+            else 0.0
+        )
+        recent_failures = _parse_int_or_len(raw.get("recent_failures", 0))
+        prior_sniper_failure = bool(raw.get("prior_sniper_failure", False))
+        if failure_rate >= 0.35:
+            reasons.append(f"historical_failure_rate={failure_rate:.3f}>=0.35")
+        if recent_failures >= 2:
+            reasons.append(f"recent_failures={recent_failures}>=2")
+        if prior_sniper_failure:
+            reasons.append("prior_sniper_1hop_failure")
+        return (
+            {
+                "count": _parse_int_or_len(raw.get("count", 0)),
+                "failure_rate": round(failure_rate, 6),
+                "recent_failures": recent_failures,
+                "prior_sniper_failure": prior_sniper_failure,
+            },
+            reasons,
+        )
+
+    if isinstance(raw, (list, tuple)):
+        total = 0
+        failures = 0
+        prior_sniper_failure = False
+        for entry in raw:
+            if not isinstance(entry, Mapping):
+                continue
+            total += 1
+            outcome = str(entry.get("outcome") or entry.get("status") or "").strip().lower()
+            ok_flag = entry.get("ok")
+            is_failure = (ok_flag is False) or outcome in {
+                "fail",
+                "failed",
+                "failure",
+                "error",
+                "unsound",
+                "rejected",
+            }
+            if is_failure:
+                failures += 1
+                if str(entry.get("topology") or "").strip().lower() == "sniper_1hop":
+                    prior_sniper_failure = True
+        failure_rate = (failures / total) if total > 0 else 0.0
+        if failure_rate >= 0.35:
+            reasons.append(f"historical_failure_rate={failure_rate:.3f}>=0.35")
+        if failures >= 2:
+            reasons.append(f"recent_failures={failures}>=2")
+        if prior_sniper_failure:
+            reasons.append("prior_sniper_1hop_failure")
+        return (
+            {
+                "count": total,
+                "failure_rate": round(failure_rate, 6),
+                "recent_failures": failures,
+                "prior_sniper_failure": prior_sniper_failure,
+            },
+            reasons,
+        )
+
+    return (
+        {
+            "count": 0,
+            "failure_rate": 0.0,
+            "recent_failures": 0,
+            "prior_sniper_failure": False,
+        },
+        reasons,
+    )
+
+
+def select_adaptive_topology(
+    task: Mapping[str, Any],
+    *,
+    topo_features: Mapping[str, float],
+    risk_tier: str,
+    base_topology: str | None = None,
+) -> dict[str, Any]:
+    """Select ``sniper_1hop`` vs ``heterogeneous_4tier`` from intelligence signals only.
+
+    Zero file-count cutoffs: ``file_count`` / ``len(files)`` is never used to block
+    ``sniper_1hop`` eligibility.
+    """
+    raw_coupling = task.get("coupling_score")
+    if isinstance(raw_coupling, (int, float)) and not isinstance(raw_coupling, bool):
+        coupling_score = float(raw_coupling)
+    else:
+        coupling_score = float(topo_features.get("coupling_score", 0.0))
+
+    shared_contracts = _parse_int_or_len(task.get("shared_contracts", 0))
+    cross_subsystem_deps = _parse_int_or_len(
+        task.get("cross_subsystem_dependencies")
+        if task.get("cross_subsystem_dependencies") is not None
+        else task.get("cross_subsystem_deps", 0)
+    )
+    blast_radius_val, high_blast_radius = _evaluate_blast_radius(task.get("blast_radius"))
+    risk_norm = str(risk_tier or "low").strip().lower()
+    high_risk = risk_norm in {"high", "critical"}
+    history_summary, history_reasons = _evaluate_historical_outcomes(task)
+
+    rationale: list[str] = []
+    if coupling_score >= 0.45:
+        rationale.append(f"coupling_score={coupling_score:.3f}>=0.45")
+    if shared_contracts >= 1:
+        rationale.append(f"shared_contracts={shared_contracts}>=1")
+    if cross_subsystem_deps >= 1:
+        rationale.append(f"cross_subsystem_dependencies={cross_subsystem_deps}>=1")
+    if high_blast_radius:
+        rationale.append(f"high_blast_radius={blast_radius_val}")
+    if high_risk:
+        rationale.append(f"high_risk_tier={risk_norm}")
+    rationale.extend(history_reasons)
+
+    sniper_eligible = len(rationale) == 0
+    if sniper_eligible:
+        topology_choice = "sniper_1hop"
+        rationale.append("low_coupling_low_blast_radius_clean_history")
+    else:
+        topology_choice = "heterogeneous_4tier"
+
+    return {
+        "topology_choice": topology_choice,
+        "sniper_eligible": sniper_eligible,
+        "base_topology": base_topology,
+        "rationale": rationale,
+        "signals": {
+            "coupling_score": round(coupling_score, 6),
+            "shared_contracts": shared_contracts,
+            "cross_subsystem_dependencies": cross_subsystem_deps,
+            "blast_radius": blast_radius_val,
+            "risk_tier": risk_norm,
+            "historical_outcomes": history_summary,
+        },
+        "file_count_cutoff_used": False,
+    }
+
+
 def _select_rev48_gearing(
     task: Mapping[str, Any],
     *,
@@ -149,6 +373,8 @@ def _select_rev48_gearing(
       - L3 is strictly within ``gemini-helium-low..gemini-4-neon-low``.
       - L4/worker is strictly within ``gemini-helium-low..gemini-helium-medium``.
     """
+    if task.get("strict_model_policy"):
+        enforce_no_banned_models(task)
     risk_norm = str(risk_tier or "low").strip().lower()
     high_complexity = (
         risk_norm in {"high", "critical"}
@@ -246,13 +472,13 @@ def _build_dispatch_features(
     ):
         file_count = max(0, int(task["file_count"]))
     else:
-        file_count = max(1, int(round(float(topo_features.get("file_count", 0.05)) * 20.0)))
+        file_count = max(1, round(float(topo_features.get("file_count", 0.05)) * 20.0))
 
     raw_sc = task.get("shared_contracts")
     if isinstance(raw_sc, (int, float)) and not isinstance(raw_sc, bool):
         shared_contracts = max(0, int(raw_sc))
     else:
-        shared_contracts = int(round(float(topo_features.get("coupling_score", 0.0)) * 3.0))
+        shared_contracts = round(float(topo_features.get("coupling_score", 0.0)) * 3.0)
 
     raw_pa = task.get("prior_art_hit")
     prior_art_hit = bool(raw_pa) if isinstance(raw_pa, bool) else False
@@ -262,9 +488,11 @@ def _build_dispatch_features(
         estimated_steps = max(0, int(raw_steps))
     else:
         estimated_steps = max(
-            1, int(round(10 + 30 * float(topo_features.get("cognitive_depth", 0.35))))
+            1, round(10 + 30 * float(topo_features.get("cognitive_depth", 0.35)))
         )
 
+    if task.get("strict_model_policy"):
+        enforce_no_banned_models(task)
     risk_norm = str(risk_tier or "low").strip().lower()
     if risk_norm == "critical":
         risk_norm = "high"
@@ -381,7 +609,7 @@ def _emit_mesh_decision_effect(
         return None
     try:
         from fractalpus.octopus_ledger import emitter as _ledger_emitter
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     try:
         raw_prov = provenance.strip() if isinstance(provenance, str) else ""
@@ -455,7 +683,7 @@ def _emit_mesh_decision_effect(
             decision_contract=decision_contract,
             decision_effect=decision_effect,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -485,8 +713,11 @@ def route_task_neural(
     if not isinstance(task_spec, Mapping):
         raise TypeError(f"task_spec must be a dict/mapping, got {type(task_spec).__name__}")
 
-    t_route_start = time.perf_counter()
     task = dict(task_spec)
+    if task.get("strict_model_policy"):
+        enforce_no_banned_models(task)
+    rejected_model_overrides = _find_banned_model_overrides(task)
+    t_route_start = time.perf_counter()
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
     eligible = has_routing_input(task) and work_allowed(root, task)
     run_execution_id = _new_run_id("nr")
@@ -592,7 +823,7 @@ def route_task_neural(
                     else "hosted_jev_not_live_verified"
                 ),
             }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         risk_tier = str(feature_vec.risk_tier or "low").lower()
         triage_effective = False
         triage_label = OutcomeLabel.UNOBSERVED.value
@@ -663,15 +894,22 @@ def route_task_neural(
     topo_decision = route_topology(task, use_jev=True)
     dispatch_features_raw = _build_dispatch_features(task, topo_features, risk_tier)
     dispatch_pred = predict_topology(dispatch_features_raw)
+    adaptive_topology = select_adaptive_topology(
+        task,
+        topo_features=topo_features,
+        risk_tier=risk_tier,
+        base_topology=topo_decision.topology,
+    )
     gearing_payload = _select_rev48_gearing(
         task,
         risk_tier=risk_tier,
         cognitive_depth=float(topo_features["cognitive_depth"]),
-        topology_arm=topo_decision.topology,
+        topology_arm=adaptive_topology["topology_choice"],
     )
     topology_payload: dict[str, Any] = {
         "decision": topo_decision.to_dict(),
         "dispatch_prediction": dispatch_pred,
+        "adaptive_topology": adaptive_topology,
     }
     topo_latency_ms = (time.perf_counter() - t0) * 1000.0
     organs_invoked.append("topology_router")
@@ -790,6 +1028,34 @@ def route_task_neural(
             "gear": gearing_payload["gear"],
         },
     )
+    receipt_body: dict[str, Any] = {
+        "receipt_id": run_execution_id,
+        "timestamp_utc": _utc_now_iso(),
+        "topology_choice": adaptive_topology["topology_choice"],
+        "sniper_eligible": adaptive_topology["sniper_eligible"],
+        "rationale": adaptive_topology["rationale"],
+        "signals": adaptive_topology["signals"],
+        "file_count_cutoff_used": False,
+        "modality_route": {
+            "selected": modality_payload.get("modality_selected"),
+            "fallback_to_system2": modality_payload.get("fallback_to_system2", False),
+        },
+        "gearing": {
+            "gear": gearing_payload["gear"],
+            "l0": gearing_payload["l0"],
+            "l1": gearing_payload["l1"],
+            "l2": gearing_payload["l2"],
+            "l3": gearing_payload["l3"],
+            "worker": gearing_payload["worker"],
+        },
+        "banned_models_enforced": True,
+        "rejected_model_overrides": rejected_model_overrides,
+    }
+    receipt_sha256 = hashlib.sha256(
+        json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    routing_receipt = {**receipt_body, "receipt_sha256": receipt_sha256}
+
     return {
         "ok": ok,
         "execution_id": run_execution_id,
@@ -798,6 +1064,7 @@ def route_task_neural(
         "modality": modality_payload,
         "topology": topology_payload,
         "gearing": gearing_payload,
+        "routing_receipt": routing_receipt,
         "jev_receipt": jev_receipt,
         "outcome_label": final_label,
         "organs_invoked": organs_invoked,

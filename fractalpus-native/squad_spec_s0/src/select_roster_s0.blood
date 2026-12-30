@@ -1,0 +1,179 @@
+namespace squad_spec_s0
+
+@derive(std.Json)
+pub struct RosterCandidate {
+    pub member_id: str
+    pub role: str
+    pub skills: Vec<str>
+    pub synergy_tags: Vec<str>
+    pub owned_globs: Vec<str>
+    pub base_fitness: f64
+}
+
+@derive(std.Json)
+pub struct SelectRosterRequest {
+    pub required_skills: Vec<str>
+    pub candidates: Vec<RosterCandidate>
+}
+
+@derive(std.Json)
+pub struct SelectedMember {
+    pub member_id: str
+    pub role: str
+    pub marginal_score: f64
+    pub covered_new_skills: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SelectRosterResponse {
+    pub ok: bool
+    pub backend: str
+    pub selected: Vec<SelectedMember>
+    pub total_chemistry_score: f64
+    pub role_diversity_count: u64
+    pub required_skill_coverage: f64
+    pub error: str
+    pub error_code: str
+}
+
+pub fn select_roster(req: SelectRosterRequest) -> SelectRosterResponse {
+    let req_skills = unique_strings_preserve_order(req.required_skills)
+    let n = req.candidates.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+
+    let selected: Vec<SelectedMember> = []
+    let covered_skills: Vec<str> = []
+    let selected_roles: Vec<str> = []
+    let selected_synergy: Vec<str> = []
+    let selected_globs: Vec<str> = []
+    let total_chemistry_score: f64 = 0.0
+
+    loop {
+        let found = false
+        let best_idx: u64 = 0
+        let best_score: f64 = 0.0
+        let best_new_skills: Vec<str> = []
+
+        for i in 0..n {
+            if (used[i]) {
+                continue
+            }
+            let cand = req.candidates[i]
+            let glob_conflict = for cg in cand.owned_globs {
+                let hit = for sg in selected_globs {
+                    if (globs_overlap(cg, sg)) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if (hit) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if (glob_conflict) {
+                continue
+            }
+            let c_skills = unique_strings_preserve_order(cand.skills)
+            let c_tags = unique_strings_preserve_order(cand.synergy_tags)
+
+            let new_req_skills: u64 = 0
+            let new_extra_skills: u64 = 0
+            let redundant_skills: u64 = 0
+            let new_skills_list: Vec<str> = []
+
+            for s in c_skills {
+                if (vec_contains_str(covered_skills, s)) {
+                    redundant_skills += 1
+                } else {
+                    new_skills_list.push(s.clone())
+                    if (vec_contains_str(req_skills, s)) {
+                        new_req_skills += 1
+                    } else {
+                        new_extra_skills += 1
+                    }
+                }
+            }
+
+            let role_bonus: f64 = if (!vec_contains_str(selected_roles, cand.role)) { 6.0 } else { 0.0 }
+            let synergy_bonus: f64 = if (selected.len() > 0) {
+                3.0 * count_distinct_hits(c_tags, selected_synergy).to_f64()
+            } else {
+                1.0 * c_tags.len().to_f64()
+            }
+
+            let marginal_score: f64 =
+                new_req_skills.to_f64() * 10.0 +
+                new_extra_skills.to_f64() * 2.0 -
+                redundant_skills.to_f64() * 1.5 +
+                role_bonus +
+                synergy_bonus +
+                cand.base_fitness * 4.0
+
+            if (marginal_score > 0.0 && (!found || marginal_score > best_score)) {
+                found = true
+                best_idx = i
+                best_score = marginal_score
+                best_new_skills = new_skills_list
+            }
+        }
+
+        if (!found) {
+            break
+        }
+
+        used[best_idx] = true
+        let chosen = req.candidates[best_idx]
+        for s in best_new_skills {
+            if (!vec_contains_str(covered_skills, s)) {
+                covered_skills.push(s.clone())
+            }
+        }
+        if (!vec_contains_str(selected_roles, chosen.role)) {
+            selected_roles.push(chosen.role.clone())
+        }
+        for t in chosen.synergy_tags {
+            if (!vec_contains_str(selected_synergy, t)) {
+                selected_synergy.push(t.clone())
+            }
+        }
+        for g in chosen.owned_globs {
+            if (!vec_contains_str(selected_globs, g)) {
+                selected_globs.push(g.clone())
+            }
+        }
+
+        total_chemistry_score = total_chemistry_score + best_score
+        selected.push(SelectedMember {
+            member_id: chosen.member_id.clone()
+            role: chosen.role.clone()
+            marginal_score: best_score
+            covered_new_skills: best_new_skills
+        })
+    }
+
+    let req_covered: u64 = 0
+    for rs in req_skills {
+        if (vec_contains_str(covered_skills, rs)) {
+            req_covered += 1
+        }
+    }
+    let required_skill_coverage: f64 = if (req_skills.len() == 0) {
+        1.0
+    } else {
+        req_covered.to_f64() / req_skills.len().to_f64()
+    }
+
+    SelectRosterResponse {
+        ok: true
+        backend: "blood_s0"
+        selected: selected
+        total_chemistry_score: total_chemistry_score
+        role_diversity_count: selected_roles.len()
+        required_skill_coverage: required_skill_coverage
+        error: ""
+        error_code: ""
+    }
+}

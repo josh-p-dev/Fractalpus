@@ -45,8 +45,10 @@ from fractalpus.specialization.policy import (
 )
 from fractalpus.squads.catalog import (
     SPECIATED_SQUAD_CATALOG,
+    _invoke_squad_spec_s0,
     list_speciated_squads,
     match_lane_to_speciated_squad,
+    resolve_squad_spec_s0_binary,
 )
 from fractalpus.topology_ledger import canonical_json_sha256
 
@@ -63,8 +65,10 @@ __all__ = [
     "load_repo_outcomes",
     "match_lane_to_speciated_squad",
     "resolve_squad_for_task",
+    "resolve_squad_spec_s0_binary",
     "run_speciation_cycle",
     "scan_repo_stack_telemetry",
+    "select_complementary_roster",
 ]
 
 _SKIP_DIRS: frozenset[str] = frozenset(
@@ -1944,49 +1948,101 @@ def resolve_squad_for_task(
 
     best_squad: SquadBlueprintV1 | None = None
     best_score: float = 0.0
+    backend = "python_fallback"
 
-    for squad in squads:
-        if squad.state == "RETIRED":
-            continue
-        if squad.state == "SHADOW_EVAL" and not include_shadow:
-            continue
-
-        squad_tokens = _tokenize(
-            " ".join(
-                [
-                    squad.squad_id,
-                    squad.domain_signature,
-                    " ".join(squad.task_families),
-                    " ".join(m.domain_focus for m in squad.members),
-                ]
-            )
-        )
-        overlap = len(query_tokens & squad_tokens)
-
-        glob_hits = 0
-        if norm_owned:
-            squad_globs = [
-                g
+    squads_by_id: dict[str, SquadBlueprintV1] = {s.squad_id: s for s in squads}
+    squads_payload = [
+        {
+            "squad_id": squad.squad_id,
+            "state": str(squad.state or ""),
+            "squad_tokens": sorted(
+                _tokenize(
+                    " ".join(
+                        [
+                            squad.squad_id,
+                            squad.domain_signature,
+                            " ".join(squad.task_families),
+                            " ".join(m.domain_focus for m in squad.members),
+                        ]
+                    )
+                )
+            ),
+            "member_globs": [
+                _normalize_rel_path(g)
                 for m in squad.members
                 for g in m.owned_globs
                 if _normalize_rel_path(g)
-            ]
-            for qg in norm_owned:
-                if any(_globs_overlap(qg, sg) for sg in squad_globs):
-                    glob_hits += 1
+            ],
+            "causal_synergy_score": float(squad.causal_synergy_score),
+            "squad_pass_rate": float(squad.squad_pass_rate),
+        }
+        for squad in squads
+    ]
+    s0_resp = _invoke_squad_spec_s0(
+        "resolve_task",
+        {
+            "query_tokens": sorted(query_tokens),
+            "owned_globs": norm_owned,
+            "include_shadow": bool(include_shadow),
+            "squads": squads_payload,
+        },
+        repo_root=root,
+    )
+    if s0_resp is not None:
+        s0_best_id = str(s0_resp.get("best_squad_id") or "").strip()
+        s0_best_score = _as_float(s0_resp.get("best_score", 0.0), 0.0)
+        if s0_best_score > 0.0 and s0_best_id in squads_by_id:
+            best_squad = squads_by_id[s0_best_id]
+            best_score = s0_best_score
+            backend = "blood_s0"
+        elif s0_best_score <= 0.0 and not s0_best_id:
+            best_squad = None
+            best_score = 0.0
+            backend = "blood_s0"
 
-        if overlap == 0 and glob_hits == 0:
-            continue
+    if backend != "blood_s0":
+        for squad in squads:
+            if squad.state == "RETIRED":
+                continue
+            if squad.state == "SHADOW_EVAL" and not include_shadow:
+                continue
 
-        score = float(overlap) * 1.0 + float(glob_hits) * 2.5
-        if squad.state == "ACTIVE":
-            score += 0.5
-        score += max(-0.5, min(0.5, float(squad.causal_synergy_score)))
-        score += max(0.0, min(0.25, float(squad.squad_pass_rate) * 0.25))
+            squad_tokens = _tokenize(
+                " ".join(
+                    [
+                        squad.squad_id,
+                        squad.domain_signature,
+                        " ".join(squad.task_families),
+                        " ".join(m.domain_focus for m in squad.members),
+                    ]
+                )
+            )
+            overlap = len(query_tokens & squad_tokens)
 
-        if score > best_score:
-            best_score = score
-            best_squad = squad
+            glob_hits = 0
+            if norm_owned:
+                squad_globs = [
+                    g
+                    for m in squad.members
+                    for g in m.owned_globs
+                    if _normalize_rel_path(g)
+                ]
+                for qg in norm_owned:
+                    if any(_globs_overlap(qg, sg) for sg in squad_globs):
+                        glob_hits += 1
+
+            if overlap == 0 and glob_hits == 0:
+                continue
+
+            score = float(overlap) * 1.0 + float(glob_hits) * 2.5
+            if squad.state == "ACTIVE":
+                score += 0.5
+            score += max(-0.5, min(0.5, float(squad.causal_synergy_score)))
+            score += max(0.0, min(0.25, float(squad.squad_pass_rate) * 0.25))
+
+            if score > best_score:
+                best_score = score
+                best_squad = squad
 
     _emit_speciation_decision_effect(
         action="resolve_squad_for_task",
@@ -2000,6 +2056,159 @@ def resolve_squad_for_task(
         detail={
             "squad_id": best_squad.squad_id if best_squad is not None else None,
             "best_score": round(float(best_score), 4),
+            "backend": backend,
         },
     )
     return best_squad
+
+
+def select_complementary_roster(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    required_skills: Sequence[str] = (),
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Select a complementary, disjoint-glob squad roster with zero hardcoded size caps.
+
+    Delegates to Pure-Blood S0 ``squad_spec_s0 select_roster`` when available and
+    falls back to exact-parity pure-Python greedy marginal chemistry selection.
+    """
+    req_skill_list = sorted(
+        {str(s).strip().lower() for s in required_skills if str(s).strip()}
+    )
+    req_skill_set = set(req_skill_list)
+
+    normalized_candidates: list[dict[str, Any]] = []
+    for raw in candidates:
+        member_id = str(raw.get("member_id") or "").strip()
+        if not member_id:
+            continue
+        role = str(raw.get("role") or "builder").strip().lower() or "builder"
+        skills = sorted(
+            {str(s).strip().lower() for s in _as_str_tuple(raw.get("skills")) if str(s).strip()}
+        )
+        synergy_tags = sorted(
+            {
+                str(t).strip().lower()
+                for t in _as_str_tuple(raw.get("synergy_tags"))
+                if str(t).strip()
+            }
+        )
+        owned_globs = [
+            _normalize_rel_path(g)
+            for g in _as_str_tuple(raw.get("owned_globs"))
+            if _normalize_rel_path(g)
+        ]
+        base_fitness = _as_float(raw.get("base_fitness", 0.0), 0.0)
+        normalized_candidates.append(
+            {
+                "member_id": member_id,
+                "role": role,
+                "skills": skills,
+                "synergy_tags": synergy_tags,
+                "owned_globs": owned_globs,
+                "base_fitness": base_fitness,
+            }
+        )
+
+    s0_resp = _invoke_squad_spec_s0(
+        "select_roster",
+        {
+            "required_skills": req_skill_list,
+            "candidates": normalized_candidates,
+        },
+        repo_root=repo_root,
+    )
+    if s0_resp is not None and isinstance(s0_resp.get("selected"), list):
+        return {
+            "ok": True,
+            "backend": "blood_s0",
+            "selected": list(s0_resp["selected"]),
+            "total_chemistry_score": _as_float(s0_resp.get("total_chemistry_score", 0.0), 0.0),
+            "role_diversity_count": int(s0_resp.get("role_diversity_count", 0)),
+            "required_skill_coverage": _as_float(
+                s0_resp.get("required_skill_coverage", 0.0), 0.0
+            ),
+        }
+
+    covered_skills: set[str] = set()
+    selected_roles: set[str] = set()
+    selected_synergy_tags: set[str] = set()
+    selected_globs: list[str] = []
+    selected: list[dict[str, Any]] = []
+    remaining = list(normalized_candidates)
+
+    while remaining:
+        best_idx = -1
+        best_marginal = 0.0
+        best_new_skills: list[str] = []
+
+        for idx, cand in enumerate(remaining):
+            cand_globs = cand["owned_globs"]
+            if (
+                cand_globs
+                and selected_globs
+                and any(
+                    _globs_overlap(cg, sg)
+                    for cg in cand_globs
+                    for sg in selected_globs
+                )
+            ):
+                continue
+
+            cand_skills = set(cand["skills"])
+            cand_synergy = set(cand["synergy_tags"])
+            new_skills = cand_skills - covered_skills
+            new_req_skills = len(new_skills & req_skill_set)
+            new_extra_skills = len(new_skills - req_skill_set)
+            redundant_skills = len(cand_skills & covered_skills)
+            role_bonus = 6.0 if cand["role"] not in selected_roles else 0.0
+            synergy_bonus = (
+                3.0 * len(cand_synergy & selected_synergy_tags)
+                if selected
+                else 1.0 * len(cand_synergy)
+            )
+            marginal_score = (
+                new_req_skills * 10.0
+                + new_extra_skills * 2.0
+                - redundant_skills * 1.5
+                + role_bonus
+                + synergy_bonus
+                + cand["base_fitness"] * 4.0
+            )
+            if marginal_score > best_marginal:
+                best_marginal = marginal_score
+                best_idx = idx
+                best_new_skills = sorted(new_skills)
+
+        if best_idx < 0:
+            break
+
+        chosen = remaining.pop(best_idx)
+        selected.append(
+            {
+                "member_id": chosen["member_id"],
+                "role": chosen["role"],
+                "marginal_score": round(float(best_marginal), 6),
+                "covered_new_skills": best_new_skills,
+            }
+        )
+        covered_skills.update(chosen["skills"])
+        selected_roles.add(chosen["role"])
+        selected_synergy_tags.update(chosen["synergy_tags"])
+        selected_globs.extend(chosen["owned_globs"])
+
+    total_chemistry = round(sum(float(item["marginal_score"]) for item in selected), 6)
+    req_coverage = (
+        round(len(covered_skills & req_skill_set) / len(req_skill_set), 6)
+        if req_skill_set
+        else 1.0
+    )
+    return {
+        "ok": True,
+        "backend": "python_fallback",
+        "selected": selected,
+        "total_chemistry_score": total_chemistry,
+        "role_diversity_count": len(selected_roles),
+        "required_skill_coverage": req_coverage,
+    }

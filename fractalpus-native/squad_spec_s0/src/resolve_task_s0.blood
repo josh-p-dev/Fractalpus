@@ -1,0 +1,91 @@
+namespace squad_spec_s0
+
+@derive(std.Json)
+pub struct SquadCandidate {
+    pub squad_id: str
+    pub state: str
+    pub squad_tokens: Vec<str>
+    pub member_globs: Vec<str>
+    pub causal_synergy_score: f64
+    pub squad_pass_rate: f64
+}
+
+@derive(std.Json)
+pub struct ResolveTaskRequest {
+    pub query_tokens: Vec<str>
+    pub owned_globs: Vec<str>
+    pub include_shadow: bool
+    pub squads: Vec<SquadCandidate>
+}
+
+@derive(std.Json)
+pub struct ResolveTaskResponse {
+    pub ok: bool
+    pub backend: str
+    pub best_squad_id: str
+    pub best_score: f64
+    pub ranked: Vec<RankedSquad>
+    pub error: str
+    pub error_code: str
+}
+
+priv fn count_glob_hits(owned_globs: Vec<str>, member_globs: Vec<str>) -> u64 {
+    let hits: u64 = 0
+    for qg in owned_globs {
+        let matched = for sg in member_globs {
+            if (globs_overlap(qg, sg)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (matched) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+pub fn resolve_task(req: ResolveTaskRequest) -> ResolveTaskResponse {
+    let q_tokens = unique_strings_preserve_order(req.query_tokens)
+    let ranked_raw: Vec<RankedSquad> = []
+    let best_squad_id = ""
+    let best_score: f64 = 0.0
+
+    for sq in req.squads {
+        if (sq.state == "RETIRED") {
+            continue
+        }
+        if (sq.state == "SHADOW_EVAL" && !req.include_shadow) {
+            continue
+        }
+
+        let overlap = count_distinct_hits(q_tokens, sq.squad_tokens)
+        let glob_hits = count_glob_hits(req.owned_globs, sq.member_globs)
+        if (overlap == 0 && glob_hits == 0) {
+            continue
+        }
+
+        let active_bonus: f64 = if (sq.state == "ACTIVE") { 0.5 } else { 0.0 }
+        let synergy = clamp_f64(sq.causal_synergy_score, -0.5, 0.5)
+        let pass_bonus = clamp_f64(sq.squad_pass_rate * 0.25, 0.0, 0.25)
+        let score: f64 = overlap.to_f64() * 1.0 + glob_hits.to_f64() * 2.5 + active_bonus + synergy + pass_bonus
+
+        ranked_raw.push(RankedSquad { squad_id: sq.squad_id.clone(), score: score })
+        if (score > best_score) {
+            best_score = score
+            best_squad_id = sq.squad_id.clone()
+        }
+    }
+
+    let ranked = sort_ranked_desc(ranked_raw)
+    ResolveTaskResponse {
+        ok: true
+        backend: "blood_s0"
+        best_squad_id: best_squad_id
+        best_score: best_score
+        ranked: ranked
+        error: ""
+        error_code: ""
+    }
+}

@@ -10,8 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fnmatch import fnmatch
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 from typing import Any, Mapping, Sequence
 
 from fractalpus.specialization import SpecializationStore, SquadBlueprintV1
@@ -24,12 +27,15 @@ from fractalpus.squads.personality_chemistry import (
     get_squad_chemistry,
     render_chemistry_overlay,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 __all__ = [
     "SPECIATED_SQUAD_CATALOG",
     "list_speciated_squads",
     "match_lane_to_speciated_squad",
+    "resolve_squad_spec_s0_binary",
+    "score_catalog_with_s0",
 ]
 
 _CORE_ROLE_SET: frozenset[str] = frozenset(CORE_WORKFLOW_ROLES)
@@ -1123,6 +1129,175 @@ def _score_catalog_spec(
     return score
 
 
+def resolve_squad_spec_s0_binary(repo_root: Path | str | None = None) -> Path | None:
+    """Locate the Pure-Blood S0 ``squad_spec_s0`` executable if present."""
+    env_bin = os.environ.get("FRACTALPUS_SQUAD_SPEC_S0_BIN", "").strip()
+    if env_bin:
+        if env_bin.lower() in {"disabled", "0", "none"}:
+            return None
+        candidate = Path(env_bin).expanduser()
+        if candidate.is_file():
+            return candidate.resolve()
+
+    exe_names = (
+        ("squad_spec_s0.exe", "squad_spec_s0")
+        if os.name == "nt"
+        else ("squad_spec_s0", "squad_spec_s0.exe")
+    )
+    rel_dirs = (
+        Path("fractalpus-native") / "squad_spec_s0",
+        Path("fractalpus-native") / "squad_spec_s0" / "build",
+        Path("fractalpus-native") / "squad_spec_s0" / "target" / "release",
+        Path("fractalpus-native") / "squad_spec_s0" / "target" / "debug",
+        Path("fractalpus-native") / "squad_spec_s0" / "target",
+        Path("fractalpus-native") / "squad_spec_s0" / "bin",
+    )
+
+    search_roots: list[Path] = []
+    if repo_root is not None:
+        search_roots.append(Path(repo_root).expanduser().resolve())
+    module_path = Path(__file__).resolve()
+    for parent in module_path.parents:
+        if parent not in search_roots:
+            search_roots.append(parent)
+
+    for root in search_roots:
+        for rel_dir in rel_dirs:
+            for name in exe_names:
+                candidate = root / rel_dir / name
+                if candidate.is_file():
+                    return candidate.resolve()
+
+    which_hit = shutil.which("squad_spec_s0")
+    if which_hit:
+        return Path(which_hit).resolve()
+    return None
+
+
+def _invoke_squad_spec_s0(
+    subcommand: str,
+    payload: Mapping[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Any] | None:
+    """Invoke ``squad_spec_s0 <subcommand>`` with JSON stdin/stdout; return None on any error."""
+    binary = resolve_squad_spec_s0_binary(repo_root=repo_root)
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary), subcommand],
+            input=json.dumps(payload, separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        return None
+    try:
+        data = json.loads(raw_out)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or not data.get("ok"):
+        return None
+    return data
+
+
+def score_catalog_with_s0(
+    *,
+    extensions: set[str] | Sequence[str],
+    filenames: set[str] | Sequence[str],
+    path_tokens: set[str] | Sequence[str],
+    title_tokens: set[str] | Sequence[str],
+    epic_tokens: set[str] | Sequence[str],
+    stack_tokens: set[str] | Sequence[str],
+    task_family_norm: str,
+    repo_root: str | Path | None = None,
+) -> tuple[str, float, str]:
+    """Score the speciated catalog via Pure-Blood S0 ``score_catalog`` with Python fallback.
+
+    Returns ``(best_squad_id, best_score, backend)`` where ``backend`` is
+    ``"blood_s0"`` or ``"python_fallback"``.
+    """
+    ext_set = {str(x) for x in extensions}
+    file_set = {str(x) for x in filenames}
+    path_set = {str(x) for x in path_tokens}
+    title_set = {str(x) for x in title_tokens}
+    epic_set = {str(x) for x in epic_tokens}
+    stack_set = {str(x) for x in stack_tokens}
+    tf_norm = str(task_family_norm or "").strip().lower()
+
+    candidates = [
+        {
+            "squad_id": spec.squad_id,
+            "is_specialist_overlay": bool(spec.is_specialist_overlay),
+            "extensions": list(spec.extensions),
+            "filenames": list(spec.filenames),
+            "path_tokens": list(spec.path_tokens),
+            "title_tokens": list(spec.title_tokens),
+            "stack_tokens": list(spec.stack_tokens),
+            "task_families": list(spec.task_families),
+        }
+        for spec in _RAW_CATALOG_SPECS
+        if spec.squad_id != "polyglot-swe-squad"
+    ]
+    payload = {
+        "extensions": sorted(ext_set),
+        "filenames": sorted(file_set),
+        "path_tokens": sorted(path_set),
+        "title_tokens": sorted(title_set),
+        "epic_tokens": sorted(epic_set),
+        "stack_tokens": sorted(stack_set),
+        "task_family_norm": tf_norm,
+        "candidates": candidates,
+    }
+    resp = _invoke_squad_spec_s0("score_catalog", payload, repo_root=repo_root)
+    if resp is not None:
+        s0_best_id = str(resp.get("best_squad_id") or "").strip()
+        try:
+            s0_best_score = float(resp.get("best_score", 0.0))
+        except (TypeError, ValueError):
+            s0_best_score = 0.0
+        if s0_best_score <= 0.0:
+            return ("polyglot-swe-squad", 1.0, "blood_s0")
+        if s0_best_id in _CATALOG_BY_ID:
+            return (s0_best_id, s0_best_score, "blood_s0")
+
+    best_squad_id = "polyglot-swe-squad"
+    best_score = 0.0
+    for spec in _RAW_CATALOG_SPECS:
+        if spec.squad_id == "polyglot-swe-squad":
+            continue
+        score = _score_catalog_spec(
+            spec,
+            extensions=ext_set,
+            filenames=file_set,
+            path_tokens=path_set,
+            title_tokens=title_set,
+            epic_tokens=epic_set,
+            stack_tokens=stack_set,
+            task_family_norm=tf_norm,
+        )
+        if score > best_score:
+            best_score = score
+            best_squad_id = spec.squad_id
+
+    if best_score <= 0.0:
+        best_squad_id = "polyglot-swe-squad"
+        best_score = 1.0
+    return (best_squad_id, best_score, "python_fallback")
+
+
 def match_lane_to_speciated_squad(
     repo_root: str | Path,
     *,
@@ -1286,29 +1461,17 @@ def match_lane_to_speciated_squad(
             match_source="repo_store",
         )
 
-    # 3. 20/20 Speciated Catalog deterministic scoring
-    best_squad_id = "polyglot-swe-squad"
-    best_score = 0.0
-    for spec in _RAW_CATALOG_SPECS:
-        if spec.squad_id == "polyglot-swe-squad":
-            continue
-        score = _score_catalog_spec(
-            spec,
-            extensions=extensions,
-            filenames=filenames,
-            path_tokens=path_tokens,
-            title_tokens=title_tokens,
-            epic_tokens=epic_tokens,
-            stack_tokens=stack_tokens,
-            task_family_norm=task_family_norm,
-        )
-        if score > best_score:
-            best_score = score
-            best_squad_id = spec.squad_id
-
-    if best_score <= 0.0:
-        best_squad_id = "polyglot-swe-squad"
-        best_score = 1.0
+    # 3. 20/20 Speciated Catalog deterministic scoring (Pure-Blood S0 with Python fallback)
+    best_squad_id, best_score, _scoring_backend = score_catalog_with_s0(
+        extensions=extensions,
+        filenames=filenames,
+        path_tokens=path_tokens,
+        title_tokens=title_tokens,
+        epic_tokens=epic_tokens,
+        stack_tokens=stack_tokens,
+        task_family_norm=task_family_norm,
+        repo_root=repo_root,
+    )
 
     chosen = _CATALOG_BY_ID[best_squad_id]
     return _finalize(

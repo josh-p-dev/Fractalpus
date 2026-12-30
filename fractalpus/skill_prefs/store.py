@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.skill_prefs.nl_parser import _invoke_skill_route_s0
 from fractalpus.skill_prefs.schemas import (
     SKILL_SCHEMAS,
     SUPPORTED_SKILLS,
@@ -38,24 +39,52 @@ class SecretValueError(ValueError):
     """Raised when a caller attempts to persist a secret-like value in skill_prefs.json."""
 
 
-def validate_no_secrets(value: Any, *, path: str = "config") -> None:
-    """Recursively reject strings matching known API key or private key patterns."""
+def _collect_string_values(value: Any, path: str, out: list[tuple[str, str]]) -> None:
+    """Recursively collect ``(path, string_value)`` pairs for secret scanning."""
     if isinstance(value, str):
-        for label, pattern in _SECRET_PATTERNS:
-            if pattern.search(value):
-                raise SecretValueError(
-                    f"Refusing to store secret-like value ({label}) at '{path}'. "
-                    "Use /setup-keys or environment variables instead."
-                )
+        out.append((path, value))
         return
     if isinstance(value, dict):
         for k, v in value.items():
-            validate_no_secrets(k, path=f"{path}.<key>")
-            validate_no_secrets(v, path=f"{path}.{k}")
+            _collect_string_values(k, f"{path}.<key>", out)
+            _collect_string_values(v, f"{path}.{k}", out)
         return
     if isinstance(value, (list, tuple, set)):
         for idx, item in enumerate(value):
-            validate_no_secrets(item, path=f"{path}[{idx}]")
+            _collect_string_values(item, f"{path}[{idx}]", out)
+
+
+def validate_no_secrets(value: Any, *, path: str = "config") -> None:
+    """Recursively reject strings matching known API key or private key patterns.
+
+    Uses Pure-Blood S0 ``skill_route_s0 check-secrets`` when available and always
+    enforces the full Python regex check as defense-in-depth / fallback.
+    """
+    collected: list[tuple[str, str]] = []
+    _collect_string_values(value, path, collected)
+    if not collected:
+        return
+
+    native_resp = _invoke_skill_route_s0(
+        "check-secrets",
+        {"values": [item_val for _, item_val in collected]},
+    )
+
+    # Always run Python regex check as defense-in-depth (and exact path reporting)
+    for item_path, item_val in collected:
+        for label, pattern in _SECRET_PATTERNS:
+            if pattern.search(item_val):
+                raise SecretValueError(
+                    f"Refusing to store secret-like value ({label}) at '{item_path}'. "
+                    "Use /setup-keys or environment variables instead."
+                )
+
+    if native_resp is not None and bool(native_resp.get("has_secret")):
+        matched_label = str(native_resp.get("matched_label") or "secret")
+        raise SecretValueError(
+            f"Refusing to store secret-like value ({matched_label}) at '{path}'. "
+            "Use /setup-keys or environment variables instead."
+        )
 
 
 def resolve_global_prefs_path(global_path: str | Path | None = None) -> Path:
@@ -312,22 +341,74 @@ def resolve_skill_config(
         effective[k] = copy.deepcopy(v)
         sources[k] = "repo"
 
+    explicit_non_null_keys: list[str] = []
     for k, v in explicit_cfg.items():
         if v is None:
             continue
         effective[k] = copy.deepcopy(v)
         sources[k] = "explicit"
+        explicit_non_null_keys.append(k)
 
-    onboarded = bool(
-        (isinstance(repo_entry, dict) and repo_entry.get("onboarded"))
-        or (isinstance(global_entry, dict) and global_entry.get("onboarded"))
+    global_onboarded = bool(isinstance(global_entry, dict) and global_entry.get("onboarded"))
+    repo_onboarded = bool(isinstance(repo_entry, dict) and repo_entry.get("onboarded"))
+    schema_q_keys = get_schema_question_keys(skill_key) if skill_key in SKILL_SCHEMAS else []
+
+    native_policy = _invoke_skill_route_s0(
+        "resolve-policy",
+        {
+            "skill": skill_key,
+            "default_keys": list(defaults.keys()),
+            "global_keys": list(global_cfg.keys()),
+            "repo_keys": list(repo_cfg.keys()),
+            "explicit_keys": explicit_non_null_keys,
+            "global_onboarded": global_onboarded,
+            "repo_onboarded": repo_onboarded,
+            "schema_question_keys": schema_q_keys,
+        },
     )
 
-    missing_onboarding_keys: list[str] = []
-    if skill_key in SKILL_SCHEMAS and not onboarded:
-        for q_key in get_schema_question_keys(skill_key):
-            if q_key not in repo_cfg and q_key not in global_cfg and q_key not in explicit_cfg:
-                missing_onboarding_keys.append(q_key)
+    backend = "python_fallback"
+    onboarded: bool
+    missing_onboarding_keys: list[str]
+    route_policy: str
+
+    if native_policy is not None and "onboarded" in native_policy and "sources" in native_policy:
+        raw_sources = native_policy.get("sources")
+        parsed_sources: dict[str, str] | None = None
+        if isinstance(raw_sources, list):
+            parsed_sources = {}
+            for entry in raw_sources:
+                if isinstance(entry, dict) and "key" in entry and "source" in entry:
+                    parsed_sources[str(entry["key"])] = str(entry["source"])
+        elif isinstance(raw_sources, dict):
+            parsed_sources = {str(k): str(v) for k, v in raw_sources.items()}
+
+        if parsed_sources is not None:
+            sources = parsed_sources
+            onboarded = bool(native_policy.get("onboarded"))
+            raw_missing = native_policy.get("missing_onboarding_keys")
+            missing_onboarding_keys = (
+                [str(k) for k in raw_missing] if isinstance(raw_missing, list) else []
+            )
+            raw_route_policy = str(native_policy.get("route_policy") or "")
+            if raw_route_policy in ("ready", "onboarding_required"):
+                route_policy = raw_route_policy
+            else:
+                route_policy = "onboarding_required" if missing_onboarding_keys else "ready"
+            backend = "blood_native"
+
+    if backend == "python_fallback":
+        onboarded = bool(repo_onboarded or global_onboarded)
+        missing_onboarding_keys = []
+        if skill_key in SKILL_SCHEMAS and not onboarded:
+            for q_key in schema_q_keys:
+                if (
+                    q_key not in repo_cfg
+                    and q_key not in global_cfg
+                    and q_key not in explicit_non_null_keys
+                ):
+                    missing_onboarding_keys.append(q_key)
+        route_policy = "onboarding_required" if missing_onboarding_keys else "ready"
 
     return {
         "skill": skill_key,
@@ -337,6 +418,8 @@ def resolve_skill_config(
         "repo_path": str(r_path) if r_path is not None else None,
         "global_path": str(g_path),
         "missing_onboarding_keys": missing_onboarding_keys,
+        "route_policy": route_policy,
+        "backend": backend,
     }
 
 

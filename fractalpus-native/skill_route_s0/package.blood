@@ -1,0 +1,6 @@
+Package {
+    name: "skill_route_s0"
+    version: "0.1.0"
+    entry: "skill_route_s0.main"
+    caps: [.Clock, .Env, .Stdio]
+}

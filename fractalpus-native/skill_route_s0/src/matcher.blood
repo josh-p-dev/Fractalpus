@@ -1,0 +1,1106 @@
+namespace skill_route_s0
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct ParseNlInput {
+    pub skill: str
+    pub prompt: str
+}
+
+@derive(std.Json)
+pub struct ResolvePolicyInput {
+    pub skill: str
+    pub default_keys: Vec<str>
+    pub global_keys: Vec<str>
+    pub repo_keys: Vec<str>
+    pub explicit_keys: Vec<str>
+    pub global_onboarded: bool
+    pub repo_onboarded: bool
+    pub schema_question_keys: Vec<str>
+}
+
+@derive(std.Json)
+pub struct KeySource {
+    pub key: str
+    pub source: str
+}
+
+@derive(std.Json)
+pub struct ResolvePolicyResponse {
+    pub ok: bool
+    pub skill: str
+    pub onboarded: bool
+    pub sources: Vec<KeySource>
+    pub missing_onboarding_keys: Vec<str>
+    pub route_policy: str
+}
+
+@derive(std.Json)
+pub struct CheckSecretsInput {
+    pub values: Vec<str>
+}
+
+@derive(std.Json)
+pub struct CheckSecretsResponse {
+    pub ok: bool
+    pub has_secret: bool
+    pub matched_label: str
+}
+
+// --- ASCII / Word Boundary Helpers ---
+
+priv fn byte_at(s: str, idx: u64) -> u8 needs {} {
+    s.byte(idx)
+}
+
+priv fn is_ascii_digit(c: u8) -> bool needs {} {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_ascii_upper(c: u8) -> bool needs {} {
+    c >= 65u8 && c <= 90u8
+}
+
+priv fn is_ascii_lower(c: u8) -> bool needs {} {
+    c >= 97u8 && c <= 122u8
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool needs {} {
+    is_ascii_digit(c) || is_ascii_upper(c) || is_ascii_lower(c)
+}
+
+priv fn is_word_byte(c: u8) -> bool needs {} {
+    is_ascii_alnum(c) || c == 95u8
+}
+
+priv fn is_space_byte(c: u8) -> bool needs {} {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn is_token_char_sk(c: u8) -> bool needs {} {
+    is_ascii_alnum(c) || c == 95u8 || c == 45u8
+}
+
+priv fn is_token_char_bearer(c: u8) -> bool needs {} {
+    is_ascii_alnum(c) || c == 46u8 || c == 95u8 || c == 126u8 || c == 43u8 || c == 47u8 || c == 45u8
+}
+
+priv fn is_token_char_xox(c: u8) -> bool needs {} {
+    is_ascii_alnum(c) || c == 45u8
+}
+
+priv fn is_token_char_akia(c: u8) -> bool needs {} {
+    is_ascii_digit(c) || is_ascii_upper(c)
+}
+
+priv fn is_token_char_ghpat(c: u8) -> bool needs {} {
+    is_ascii_alnum(c) || c == 95u8
+}
+
+priv fn to_lower_ascii(s: str) -> str needs {} {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while (i < s.len()) {
+        let c = s.byte(i)
+        if (c >= 65u8 && c <= 90u8) {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn normalize_spaces(s: str) -> str needs {} {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let prev_space = true
+    while (i < s.len()) {
+        let c = s.byte(i)
+        if (is_space_byte(c)) {
+            if (!prev_space) {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_space = false
+        }
+        i = i + 1u64
+    }
+    let res = out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+    res.trim().clone()
+}
+
+priv fn find_sub_from(haystack: str, needle: str, start: u64) -> Option<u64> needs {} {
+    let h_len = haystack.len()
+    let n_len = needle.len()
+    if (n_len == 0u64 || n_len > h_len || start > h_len - n_len) {
+        return .None
+    }
+    let i = start
+    while (i <= h_len - n_len) {
+        let matched = true
+        let j = 0u64
+        while (j < n_len) {
+            if (haystack.byte(i + j) != needle.byte(j)) {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if (matched) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn has_word_at(haystack: str, start: u64, end: u64) -> bool needs {} {
+    let left_ok = if (start == 0u64) { true } else { !is_word_byte(byte_at(haystack, start - 1u64)) }
+    let right_ok = if (end >= haystack.len()) { true } else { !is_word_byte(byte_at(haystack, end)) }
+    left_ok && right_ok
+}
+
+priv fn has_word(haystack: str, needle: str) -> bool needs {} {
+    let pos = 0u64
+    while (pos < haystack.len()) {
+        let found = find_sub_from(haystack, needle, pos)
+        if (found is .Some(idx)) {
+            if (has_word_at(haystack, idx, idx + needle.len())) {
+                return true
+            }
+            pos = idx + 1u64
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn has_any_word(haystack: str, words: [str]) -> bool needs {} {
+    let i = 0u64
+    while (i < words.len()) {
+        if (has_word(haystack, words[i])) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> needs {} {
+    if (s.is_empty() || s.len() > 3u64) {
+        return .None
+    }
+    let val = 0u64
+    let i = 0u64
+    while (i < s.len()) {
+        let c = byte_at(s, i)
+        if (!is_ascii_digit(c)) {
+            return .None
+        }
+        val = val * 10u64 + (c - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(val)
+}
+
+priv fn vec_contains(items: Vec<str>, target: str) -> bool needs {} {
+    let i = 0u64
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+// --- Secret Hygiene Scanner ---
+
+priv fn scan_secret_prefix(text: str, prefix: str, min_tail: u64, kind: u8, case_insensitive: bool) -> bool needs {} {
+    let hay = if (case_insensitive) { to_lower_ascii(text) } else { text.clone() }
+    let ndl = if (case_insensitive) { to_lower_ascii(prefix) } else { prefix.clone() }
+    let pos = 0u64
+    while (pos < hay.len()) {
+        let found = find_sub_from(hay, ndl, pos)
+        if (found is .Some(idx)) {
+            let left_ok = if (idx == 0u64) { true } else { !is_word_byte(byte_at(hay, idx - 1u64)) }
+            if (left_ok) {
+                let tail_start = idx + ndl.len()
+                if (kind == 4u8) {
+                    // Bearer: require at least 1 space after "bearer"
+                    let sp = tail_start
+                    while (sp < text.len() && is_space_byte(byte_at(text, sp))) {
+                        sp = sp + 1u64
+                    }
+                    if (sp > tail_start) {
+                        let count = 0u64
+                        let k = sp
+                        while (k < text.len() && is_token_char_bearer(byte_at(text, k))) {
+                            count = count + 1u64
+                            k = k + 1u64
+                        }
+                        if (count >= min_tail) {
+                            return true
+                        }
+                    }
+                } else {
+                    let count = 0u64
+                    let k = tail_start
+                    while (k < text.len()) {
+                        let c = byte_at(text, k)
+                        let ok_char = if (kind == 1u8) {
+                            is_token_char_sk(c)
+                        } else if (kind == 2u8) {
+                            is_ascii_alnum(c)
+                        } else if (kind == 3u8) {
+                            is_token_char_ghpat(c)
+                        } else if (kind == 5u8) {
+                            is_token_char_xox(c)
+                        } else {
+                            is_token_char_akia(c)
+                        }
+                        if (!ok_char) {
+                            break
+                        }
+                        count = count + 1u64
+                        k = k + 1u64
+                    }
+                    if (count >= min_tail) {
+                        return true
+                    }
+                }
+            }
+            pos = idx + 1u64
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn scan_pem_private_key(text: str) -> bool needs {} {
+    let begin_marker = "-----BEGIN "
+    let end_marker = "PRIVATE KEY-----"
+    let pos = 0u64
+    while (pos < text.len()) {
+        let found = find_sub_from(text, begin_marker, pos)
+        if (found is .Some(idx)) {
+            let after = idx + begin_marker.len()
+            let end_found = find_sub_from(text, end_marker, after)
+            if (end_found is .Some(eidx)) {
+                // Ensure no newline between BEGIN and PRIVATE KEY
+                let same_line = true
+                let k = after
+                while (k < eidx) {
+                    let c = byte_at(text, k)
+                    if (c == 10u8 || c == 13u8) {
+                        same_line = false
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if (same_line) {
+                    return true
+                }
+            }
+            pos = idx + 1u64
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+pub fn detect_secret_label(value: str) -> str needs {} {
+    if (scan_secret_prefix(value, "sk-", 8u64, 1u8, false)) {
+        return "sk-"
+    }
+    if (scan_secret_prefix(value, "ghp_", 10u64, 2u8, false)) {
+        return "ghp_"
+    }
+    if (scan_secret_prefix(value, "github_pat_", 10u64, 3u8, false)) {
+        return "github_pat_"
+    }
+    if (scan_secret_prefix(value, "AIza", 10u64, 1u8, false)) {
+        return "AIza"
+    }
+    if (scan_secret_prefix(value, "Bearer", 8u64, 4u8, true)) {
+        return "Bearer"
+    }
+    if (scan_secret_prefix(value, "xoxb-", 8u64, 5u8, false)) {
+        return "xoxb-"
+    }
+    if (scan_secret_prefix(value, "xoxp-", 8u64, 5u8, false)) {
+        return "xoxp-"
+    }
+    if (scan_secret_prefix(value, "AKIA", 12u64, 6u8, false)) {
+        return "AKIA"
+    }
+    if (scan_pem_private_key(value)) {
+        return "PRIVATE KEY"
+    }
+    ""
+}
+
+pub fn check_secrets_json(raw_json: str) -> str needs {} {
+    let input = std.json.decode<CheckSecretsInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+    let i = 0u64
+    while (i < input.values.len()) {
+        let lbl = detect_secret_label(input.values[i])
+        if (!lbl.is_empty()) {
+            return std.json.encode(CheckSecretsResponse {
+                ok: true,
+                has_secret: true,
+                matched_label: lbl,
+            })
+        }
+        i = i + 1u64
+    }
+    std.json.encode(CheckSecretsResponse {
+        ok: true,
+        has_secret: false,
+        matched_label: "",
+    })
+}
+
+// --- Layered Routing Policy Evaluation ---
+
+pub fn resolve_policy_json(raw_json: str) -> str needs {} {
+    let input = std.json.decode<ResolvePolicyInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+    let skill_key = to_lower_ascii(input.skill.trim().clone())
+    let all_keys = Vec.new()
+
+    let i = 0u64
+    while (i < input.default_keys.len()) {
+        let k = input.default_keys[i].clone()
+        if (!vec_contains(all_keys, k)) {
+            all_keys.push(k)
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while (i < input.global_keys.len()) {
+        let k = input.global_keys[i].clone()
+        if (!vec_contains(all_keys, k)) {
+            all_keys.push(k)
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while (i < input.repo_keys.len()) {
+        let k = input.repo_keys[i].clone()
+        if (!vec_contains(all_keys, k)) {
+            all_keys.push(k)
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while (i < input.explicit_keys.len()) {
+        let k = input.explicit_keys[i].clone()
+        if (!vec_contains(all_keys, k)) {
+            all_keys.push(k)
+        }
+        i = i + 1u64
+    }
+
+    let sources = Vec.new()
+    i = 0u64
+    while (i < all_keys.len()) {
+        let k = all_keys[i].clone()
+        let src = if (vec_contains(input.explicit_keys, k)) {
+            "explicit"
+        } else if (vec_contains(input.repo_keys, k)) {
+            "repo"
+        } else if (vec_contains(input.global_keys, k)) {
+            "global"
+        } else {
+            "default"
+        }
+        sources.push(KeySource { key: k, source: src })
+        i = i + 1u64
+    }
+
+    let onboarded = input.repo_onboarded || input.global_onboarded
+    let missing = Vec.new()
+    if (!onboarded) {
+        i = 0u64
+        while (i < input.schema_question_keys.len()) {
+            let qk = input.schema_question_keys[i].clone()
+            let covered = vec_contains(input.repo_keys, qk) || vec_contains(input.global_keys, qk) || vec_contains(input.explicit_keys, qk)
+            if (!covered) {
+                missing.push(qk)
+            }
+            i = i + 1u64
+        }
+    }
+
+    let route_policy = if (missing.len() > 0u64) { "onboarding_required" } else { "ready" }
+
+    std.json.encode(ResolvePolicyResponse {
+        ok: true,
+        skill: skill_key,
+        onboarded,
+        sources,
+        missing_onboarding_keys: missing,
+        route_policy,
+    })
+}
+
+// --- Natural-Language Skill Preference Parser (S0) ---
+
+priv fn default_hosts_for_count(count: u64) -> Vec<str> needs {} {
+    let hosts = Vec.new()
+    let n = if (count < 1u64) { 1u64 } else { count }
+    if (n >= 1u64) { hosts.push("Maya") }
+    if (n >= 2u64) { hosts.push("Leo") }
+    if (n >= 3u64) { hosts.push("Nova") }
+    if (n >= 4u64) { hosts.push("Kai") }
+    let idx = 5u64
+    while (idx <= n) {
+        hosts.push("Host$idx")
+        idx = idx + 1u64
+    }
+    hosts
+}
+
+priv fn is_host_name_char(c: u8) -> bool needs {} {
+    is_ascii_alnum(c) || c == 95u8 || c == 45u8
+}
+
+priv fn extract_explicit_hosts(text: str) -> Vec<str> needs {} {
+    let lower = to_lower_ascii(text)
+    let triggers = ["hosted by", "featuring", "hosts", "host"]
+    let t_idx = 0u64
+    while (t_idx < triggers.len()) {
+        let trig = triggers[t_idx]
+        let pos = 0u64
+        while (pos < lower.len()) {
+            let found = find_sub_from(lower, trig, pos)
+            if (found is .Some(idx)) {
+                if (has_word_at(lower, idx, idx + trig.len())) {
+                    let cur = idx + trig.len()
+                    while (cur < text.len() && (is_space_byte(byte_at(text, cur)) || byte_at(text, cur) == 58u8 || byte_at(text, cur) == 61u8)) {
+                        cur = cur + 1u64
+                    }
+                    let names = Vec.new()
+                    let keep_going = true
+                    while (keep_going && cur < text.len()) {
+                        if (is_ascii_upper(byte_at(text, cur))) {
+                            let start_n = cur
+                            while (cur < text.len() && is_host_name_char(byte_at(text, cur))) {
+                                cur = cur + 1u64
+                            }
+                            names.push(text[start_n..cur].clone())
+                            // Skip separator: ", and ", ",", "&", "and"
+                            let sep_start = cur
+                            while (cur < text.len() && is_space_byte(byte_at(text, cur))) {
+                                cur = cur + 1u64
+                            }
+                            if (cur < text.len() && (byte_at(text, cur) == 44u8 || byte_at(text, cur) == 38u8)) {
+                                cur = cur + 1u64
+                                while (cur < text.len() && is_space_byte(byte_at(text, cur))) {
+                                    cur = cur + 1u64
+                                }
+                                if (cur + 3u64 <= lower.len() && lower[cur..cur + 3u64] == "and" && has_word_at(lower, cur, cur + 3u64)) {
+                                    cur = cur + 3u64
+                                    while (cur < text.len() && is_space_byte(byte_at(text, cur))) {
+                                        cur = cur + 1u64
+                                    }
+                                }
+                            } else if (cur + 3u64 <= lower.len() && lower[cur..cur + 3u64] == "and" && has_word_at(lower, cur, cur + 3u64)) {
+                                cur = cur + 3u64
+                                while (cur < text.len() && is_space_byte(byte_at(text, cur))) {
+                                    cur = cur + 1u64
+                                }
+                            } else {
+                                cur = sep_start
+                                keep_going = false
+                            }
+                        } else {
+                            keep_going = false
+                        }
+                    }
+                    if (names.len() >= 2u64) {
+                        return names
+                    }
+                }
+                pos = idx + 1u64
+            } else {
+                break
+            }
+        }
+        t_idx = t_idx + 1u64
+    }
+    Vec.new()
+}
+
+priv fn extract_host_count(lower: str) -> u64 needs {} {
+    if (has_any_word(lower, ["solo voice memo", "solo episode", "solo host", "1-host", "1 host", "one-host", "one host"])) {
+        return 1u64
+    }
+    let digits = ["1", "2", "3", "4", "5"]
+    let suffixes = ["hosts", "host", "speakers", "speaker", "panelists", "panelist", "person panel"]
+    let d = 0u64
+    while (d < digits.len()) {
+        let s = 0u64
+        while (s < suffixes.len()) {
+            let p1 = "${digits[d]} ${suffixes[s]}"
+            let p2 = "${digits[d]}-${suffixes[s]}"
+            let p3 = "${digits[d]}${suffixes[s]}"
+            if (has_word(lower, p1) || has_word(lower, p2) || has_word(lower, p3)) {
+                return d + 1u64
+            }
+            s = s + 1u64
+        }
+        d = d + 1u64
+    }
+    if (has_word(lower, "solo")) { return 1u64 }
+    if (has_word(lower, "duo")) { return 2u64 }
+    if (has_word(lower, "trio")) { return 3u64 }
+    if (has_word(lower, "quad")) { return 4u64 }
+
+    let word_nums = ["single", "one", "two", "three", "four", "five"]
+    let word_vals = [1u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    let w_suffixes = ["hosts", "host", "speakers", "speaker", "panel", "roundtable"]
+    let w = 0u64
+    while (w < word_nums.len()) {
+        let s = 0u64
+        while (s < w_suffixes.len()) {
+            let p1 = "${word_nums[w]} ${w_suffixes[s]}"
+            let p2 = "${word_nums[w]}-${w_suffixes[s]}"
+            if (has_word(lower, p1) || has_word(lower, p2)) {
+                return word_vals[w]
+            }
+            s = s + 1u64
+        }
+        w = w + 1u64
+    }
+    0u64
+}
+
+priv struct DurationResult {
+    pub found: bool
+    pub min_minutes: u64
+    pub max_minutes: u64
+    pub length_preset: str
+    pub signal: str
+}
+
+priv fn is_minute_suffix(lower: str, pos: u64) -> bool needs {} {
+    let cur = pos
+    while (cur < lower.len() && (is_space_byte(byte_at(lower, cur)) || byte_at(lower, cur) == 45u8)) {
+        cur = cur + 1u64
+    }
+    let opts = ["minutes", "minute", "mins", "min"]
+    let i = 0u64
+    while (i < opts.len()) {
+        let o = opts[i]
+        if (cur + o.len() <= lower.len() && lower[cur..cur + o.len()] == o && has_word_at(lower, cur, cur + o.len())) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn extract_duration(lower: str) -> DurationResult needs {} {
+    // 1. Scan for range: N - M min(ute)s or N to M min(ute)s
+    let i = 0u64
+    while (i < lower.len()) {
+        if (is_ascii_digit(byte_at(lower, i)) && (i == 0u64 || !is_word_byte(byte_at(lower, i - 1u64)))) {
+            let n1_start = i
+            while (i < lower.len() && is_ascii_digit(byte_at(lower, i))) {
+                i = i + 1u64
+            }
+            let n1_end = i
+            let n1_opt = parse_u64_digits(lower[n1_start..n1_end].clone())
+            if (n1_opt is .Some(n1)) {
+                let cur = n1_end
+                while (cur < lower.len() && is_space_byte(byte_at(lower, cur))) {
+                    cur = cur + 1u64
+                }
+                let has_sep = false
+                if (cur < lower.len() && byte_at(lower, cur) == 45u8) {
+                    cur = cur + 1u64
+                    has_sep = true
+                } else if (cur + 2u64 <= lower.len() && lower[cur..cur + 2u64] == "to" && has_word_at(lower, cur, cur + 2u64)) {
+                    cur = cur + 2u64
+                    has_sep = true
+                }
+                if (has_sep) {
+                    while (cur < lower.len() && is_space_byte(byte_at(lower, cur))) {
+                        cur = cur + 1u64
+                    }
+                    let n2_start = cur
+                    while (cur < lower.len() && is_ascii_digit(byte_at(lower, cur))) {
+                        cur = cur + 1u64
+                    }
+                    let n2_end = cur
+                    let n2_opt = parse_u64_digits(lower[n2_start..n2_end].clone())
+                    if (n2_opt is .Some(n2)) {
+                        if (is_minute_suffix(lower, n2_end)) {
+                            let lo = if (n1 <= n2) { n1 } else { n2 }
+                            let hi = if (n1 <= n2) { n2 } else { n1 }
+                            return DurationResult {
+                                found: true,
+                                min_minutes: lo,
+                                max_minutes: hi,
+                                length_preset: "custom",
+                                signal: "duration=$lo-${hi}m",
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    // 2. Scan for single N min(ute)s
+    i = 0u64
+    while (i < lower.len()) {
+        if (is_ascii_digit(byte_at(lower, i)) && (i == 0u64 || !is_word_byte(byte_at(lower, i - 1u64)))) {
+            let n1_start = i
+            while (i < lower.len() && is_ascii_digit(byte_at(lower, i))) {
+                i = i + 1u64
+            }
+            let n1_end = i
+            let n1_opt = parse_u64_digits(lower[n1_start..n1_end].clone())
+            if (n1_opt is .Some(target)) {
+                if (is_minute_suffix(lower, n1_end)) {
+                    let lo = if (target > 1u64) { target - 1u64 } else { 1u64 }
+                    let hi = target + 1u64
+                    let preset = if (target <= 5u64) { "quick_memo" } else { "custom" }
+                    return DurationResult {
+                        found: true,
+                        min_minutes: lo,
+                        max_minutes: hi,
+                        length_preset: preset,
+                        signal: "duration=~${target}m ($lo-${hi}m)",
+                    }
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    // 3. Length presets
+    if (has_any_word(lower, ["quick voice memo", "quick memo", "short memo"])) {
+        return DurationResult {
+            found: true,
+            min_minutes: 3u64,
+            max_minutes: 5u64,
+            length_preset: "quick_memo",
+            signal: "length_preset=quick_memo",
+        }
+    }
+    if (has_word(lower, "commute")) {
+        return DurationResult {
+            found: true,
+            min_minutes: 10u64,
+            max_minutes: 15u64,
+            length_preset: "commute",
+            signal: "length_preset=commute",
+        }
+    }
+    if (has_word(lower, "marathon")) {
+        return DurationResult {
+            found: true,
+            min_minutes: 45u64,
+            max_minutes: 60u64,
+            length_preset: "marathon",
+            signal: "length_preset=marathon",
+        }
+    }
+    if (has_any_word(lower, ["deep dive", "deep-dive"]) && !std.text.contains(lower, "skeptical")) {
+        return DurationResult {
+            found: true,
+            min_minutes: 25u64,
+            max_minutes: 45u64,
+            length_preset: "deep_dive",
+            signal: "length_preset=deep_dive",
+        }
+    }
+
+    DurationResult {
+        found: false,
+        min_minutes: 0u64,
+        max_minutes: 0u64,
+        length_preset: "",
+        signal: "",
+    }
+}
+
+priv fn trim_topic_trailing(raw: str) -> str needs {} {
+    let lower = to_lower_ascii(raw)
+    let cut_markers = [
+        "and save as",
+        "save as",
+        "and make that",
+        "make that",
+        "and remember this",
+        "remember this",
+        "globally",
+        "for this repo",
+        "using gemini",
+        "using kokoro",
+        "using openai",
+        "using elevenlabs",
+        "using os voice",
+    ]
+    let best = raw.len()
+    let i = 0u64
+    while (i < cut_markers.len()) {
+        let m = cut_markers[i]
+        let found = find_sub_from(lower, m, 0u64)
+        if (found is .Some(idx)) {
+            if (has_word_at(lower, idx, idx + m.len()) && idx < best) {
+                best = idx
+            }
+        }
+        i = i + 1u64
+    }
+    let trimmed = raw[0u64..best].trim().clone()
+    while (!trimmed.is_empty()) {
+        let last = byte_at(trimmed, trimmed.len() - 1u64)
+        if (last == 32u8 || last == 46u8 || last == 44u8 || last == 45u8) {
+            trimmed = trimmed[0u64..trimmed.len() - 1u64].clone()
+        } else {
+            break
+        }
+    }
+    trimmed
+}
+
+priv fn extract_topic(text: str) -> str needs {} {
+    let lower = to_lower_ascii(text)
+    let prefixes = ["about ", "covering ", "focusing on ", "on pr #", "on issue #", "on the "]
+    let p = 0u64
+    while (p < prefixes.len()) {
+        let pref = prefixes[p]
+        let found = find_sub_from(lower, pref, 0u64)
+        if (found is .Some(idx)) {
+            let left_ok = if (idx == 0u64) { true } else { !is_word_byte(byte_at(lower, idx - 1u64)) }
+            if (left_ok) {
+                let start = if (p >= 3u64) { idx + 3u64 } else { idx + pref.len() }
+                let end = start
+                while (end < text.len()) {
+                    let c = byte_at(text, end)
+                    if (c == 44u8 || c == 46u8 || c == 59u8 || c == 10u8) {
+                        break
+                    }
+                    end = end + 1u64
+                }
+                let candidate = trim_topic_trailing(text[start..end].trim().clone())
+                if (!candidate.is_empty()) {
+                    return candidate
+                }
+            }
+        }
+        p = p + 1u64
+    }
+    ""
+}
+
+priv fn append_kv(mut entries: Vec<str>, key: str, json_val: str) needs {} {
+    let k_enc = std.json.encode(key)
+    entries.push("$k_enc:$json_val")
+}
+
+priv fn join_comma(items: Vec<str>) -> str needs {} {
+    let out = ""
+    let i = 0u64
+    while (i < items.len()) {
+        if (i > 0u64) {
+            out = "$out,${items[i]}"
+        } else {
+            out = items[i].clone()
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn parse_nl_json(raw_json: str) -> str needs {} {
+    let input = std.json.decode<ParseNlInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+
+    let skill_key = to_lower_ascii(input.skill.trim().clone())
+    let text = input.prompt.trim().clone()
+    let lower = normalize_spaces(to_lower_ascii(text))
+    let matched = Vec.new()
+    let ov_entries = Vec.new()
+
+    if (skill_key == "podcast") {
+        // 1. Explicit hosts
+        let hosts = extract_explicit_hosts(text)
+        let has_hosts = hosts.len() > 0u64
+        if (has_hosts) {
+            append_kv(mut ov_entries, "hosts", std.json.encode(hosts))
+            matched.push("hosts=${std.json.encode(hosts)}")
+        }
+
+        // 2. Host count
+        let hc = extract_host_count(lower)
+        if (hc > 0u64) {
+            append_kv(mut ov_entries, "host_count", "$hc")
+            matched.push("host_count=$hc")
+            if (!has_hosts) {
+                let def_hosts = default_hosts_for_count(hc)
+                append_kv(mut ov_entries, "hosts", std.json.encode(def_hosts))
+            }
+        } else if (has_hosts) {
+            let hlen = hosts.len()
+            append_kv(mut ov_entries, "host_count", "$hlen")
+            matched.push("host_count=$hlen (from hosts)")
+        }
+
+        // 3. Duration
+        let dur = extract_duration(lower)
+        if (dur.found) {
+            append_kv(mut ov_entries, "min_minutes", "${dur.min_minutes}")
+            append_kv(mut ov_entries, "max_minutes", "${dur.max_minutes}")
+            append_kv(mut ov_entries, "length_preset", std.json.encode(dur.length_preset))
+            matched.push(dur.signal)
+        }
+
+        // 4. Tone
+        if (has_any_word(lower, ["brutal honesty", "unfiltered roast", "roast"])) {
+            append_kv(mut ov_entries, "tone", std.json.encode("brutal_honesty"))
+            matched.push("tone=brutal_honesty")
+        } else if (has_any_word(lower, ["executive", "briefing", "exec brief"])) {
+            append_kv(mut ov_entries, "tone", std.json.encode("executive_brief"))
+            matched.push("tone=executive_brief")
+        } else if (has_word(lower, "skeptical")) {
+            append_kv(mut ov_entries, "tone", std.json.encode("skeptical_deep_dive"))
+            matched.push("tone=skeptical_deep_dive")
+        } else if (has_any_word(lower, ["calm", "late-night", "late night", "chill", "relaxed"])) {
+            append_kv(mut ov_entries, "tone", std.json.encode("calm_walk"))
+            matched.push("tone=calm_walk")
+        } else if (has_word(lower, "banter")) {
+            append_kv(mut ov_entries, "tone", std.json.encode("sharp_banter"))
+            matched.push("tone=sharp_banter")
+        }
+
+        // 5. Technical level
+        if (has_any_word(lower, ["non-technical", "non technical", "founder", "eli5", "big-picture", "big picture"])) {
+            append_kv(mut ov_entries, "technical_level", std.json.encode("founder"))
+            matched.push("technical_level=founder")
+        } else if (has_any_word(lower, ["deep systems", "code-level", "code level", "internals", "low-level", "low level"])) {
+            append_kv(mut ov_entries, "technical_level", std.json.encode("deep_systems"))
+            matched.push("technical_level=deep_systems")
+        } else if (has_any_word(lower, ["staff engineer", "senior engineer", "staff-level", "staff level"])) {
+            append_kv(mut ov_entries, "technical_level", std.json.encode("staff_engineer"))
+            matched.push("technical_level=staff_engineer")
+        } else if (has_word(lower, "mixed")) {
+            append_kv(mut ov_entries, "technical_level", std.json.encode("mixed"))
+            matched.push("technical_level=mixed")
+        }
+
+        // 6. Scope & topic
+        let has_scope = false
+        if (has_any_word(lower, ["git log", "last week", "recent commits", "recent prs", "commits and prs"])) {
+            append_kv(mut ov_entries, "scope", std.json.encode("recent_git"))
+            matched.push("scope=recent_git")
+            has_scope = true
+        } else if (has_any_word(lower, ["whole repo", "entire repo", "architecture", "repo walkthrough"])) {
+            append_kv(mut ov_entries, "scope", std.json.encode("repo_walkthrough"))
+            matched.push("scope=repo_walkthrough")
+            has_scope = true
+        } else if (has_any_word(lower, ["swarm", "wave recap", "latest wave", "session recap"])) {
+            append_kv(mut ov_entries, "scope", std.json.encode("swarm_recap"))
+            matched.push("scope=swarm_recap")
+            has_scope = true
+        }
+
+        let topic_val = extract_topic(text)
+        if (!topic_val.is_empty()) {
+            append_kv(mut ov_entries, "topic", std.json.encode(topic_val))
+            if (!has_scope) {
+                append_kv(mut ov_entries, "scope", std.json.encode("specific_topic"))
+            }
+            matched.push("topic='$topic_val'")
+        }
+
+        // 7. TTS provider
+        if (has_any_word(lower, ["gemini tts", "cloud gemini", "gemini voice"])) {
+            append_kv(mut ov_entries, "tts_provider", std.json.encode("gemini_tts"))
+            matched.push("tts_provider=gemini_tts")
+        } else if (has_any_word(lower, ["local kokoro", "kokoro", "gpu tts", "gpu"])) {
+            append_kv(mut ov_entries, "tts_provider", std.json.encode("kokoro_local"))
+            matched.push("tts_provider=kokoro_local")
+        } else if (has_any_word(lower, ["openai tts", "openai voice", "openai"])) {
+            append_kv(mut ov_entries, "tts_provider", std.json.encode("openai_tts"))
+            matched.push("tts_provider=openai_tts")
+        } else if (has_word(lower, "elevenlabs")) {
+            append_kv(mut ov_entries, "tts_provider", std.json.encode("elevenlabs_tts"))
+            matched.push("tts_provider=elevenlabs_tts")
+        } else if (has_any_word(lower, ["os voice", "os native", "system voice"])) {
+            append_kv(mut ov_entries, "tts_provider", std.json.encode("os_native"))
+            matched.push("tts_provider=os_native")
+        } else if (has_any_word(lower, ["script only", "no audio", "text only"])) {
+            append_kv(mut ov_entries, "tts_provider", std.json.encode("script_only"))
+            matched.push("tts_provider=script_only")
+        }
+
+        // 8. Metaphor pack
+        if (has_any_word(lower, ["no metaphors", "no metaphor", "literal only"])) {
+            append_kv(mut ov_entries, "metaphor_pack", std.json.encode("none"))
+            matched.push("metaphor_pack=none")
+        } else if (has_word(lower, "kitchen")) {
+            append_kv(mut ov_entries, "metaphor_pack", std.json.encode("kitchen"))
+            matched.push("metaphor_pack=kitchen")
+        } else if (has_any_word(lower, ["pit crew", "pit-crew"])) {
+            append_kv(mut ov_entries, "metaphor_pack", std.json.encode("pit_crew"))
+            matched.push("metaphor_pack=pit_crew")
+        } else if (has_word(lower, "organism")) {
+            append_kv(mut ov_entries, "metaphor_pack", std.json.encode("organism"))
+            matched.push("metaphor_pack=organism")
+        }
+    } else if (skill_key == "init-org") {
+        let profiles = ["ultra-aggro", "careful", "balanced", "high"]
+        let p = 0u64
+        while (p < profiles.len()) {
+            if (has_word(lower, profiles[p])) {
+                append_kv(mut ov_entries, "autonomy_profile", std.json.encode(profiles[p]))
+                matched.push("autonomy_profile=${profiles[p]}")
+                break
+            }
+            p = p + 1u64
+        }
+    } else if (skill_key == "status") {
+        if (has_word(lower, "json")) {
+            append_kv(mut ov_entries, "detail_level", std.json.encode("json_only"))
+            matched.push("detail_level=json_only")
+        } else if (has_word(lower, "detailed")) {
+            append_kv(mut ov_entries, "detail_level", std.json.encode("detailed_diagnostics"))
+            matched.push("detail_level=detailed_diagnostics")
+        }
+    } else if (skill_key == "upgrade") {
+        if (has_word(lower, "local main")) {
+            append_kv(mut ov_entries, "upgrade_source", std.json.encode("local_main"))
+            matched.push("upgrade_source=local_main")
+        } else if (has_word(lower, "track main")) {
+            append_kv(mut ov_entries, "upgrade_source", std.json.encode("track_main"))
+            matched.push("upgrade_source=track_main")
+        }
+    } else if (skill_key == "cul") {
+        if (has_any_word(lower, ["browser-only", "browser only"])) {
+            append_kv(mut ov_entries, "desktop_isolation", std.json.encode("browser_only"))
+            matched.push("desktop_isolation=browser_only")
+        }
+    }
+
+    // Persistence & Reconfigure
+    let persist_requested = has_any_word(lower, [
+        "save as default",
+        "save this as default",
+        "save that as default",
+        "save as my default",
+        "save this as my default",
+        "save that as my default",
+        "make this default",
+        "make that default",
+        "make this my default",
+        "make that my default",
+        "remember this",
+        "remember these",
+        "persist this",
+        "persist these",
+        "permanently",
+        "always use this",
+    ])
+
+    let persist_scope = ""
+    if (has_any_word(lower, ["globally", "global default", "all my repos", "every repo", "across repos"])) {
+        persist_scope = "global"
+        persist_requested = true
+        matched.push("persist_scope=global")
+    } else if (has_any_word(lower, ["for this repo", "for this repository", "repo-local", "repo local", "in this repo", "in this repository"])) {
+        persist_scope = "repo"
+        matched.push("persist_scope=repo")
+    }
+
+    if (persist_requested && persist_scope.is_empty()) {
+        persist_scope = "repo"
+    }
+    if (persist_requested) {
+        matched.push("persist_requested=True")
+    }
+
+    let reconfigure_requested = has_any_word(lower, [
+        "reconfigure",
+        "change settings",
+        "change defaults",
+        "change preferences",
+        "change prefs",
+        "change my settings",
+        "change my defaults",
+        "change my preferences",
+        "change my prefs",
+        "reset settings",
+        "reset defaults",
+        "reset preferences",
+        "reset prefs",
+        "reset my settings",
+        "reset my defaults",
+        "reset my preferences",
+        "reset my prefs",
+        "update settings",
+        "update defaults",
+        "update preferences",
+        "update prefs",
+        "update my settings",
+        "update my defaults",
+        "update my preferences",
+        "update my prefs",
+    ])
+    if (reconfigure_requested) {
+        matched.push("reconfigure_requested=True")
+    }
+
+    let ov_json = "{${join_comma(ov_entries)}}"
+    let skill_enc = std.json.encode(skill_key)
+    let scope_enc = std.json.encode(persist_scope)
+    let sig_enc = std.json.encode(matched)
+    let persist_str = if (persist_requested) { "true" } else { "false" }
+    let reconf_str = if (reconfigure_requested) { "true" } else { "false" }
+
+    "{\"ok\":true,\"skill\":$skill_enc,\"overrides\":$ov_json,\"persist_requested\":$persist_str,\"persist_scope\":$scope_enc,\"reconfigure_requested\":$reconf_str,\"matched_signals\":$sig_enc}"
+}

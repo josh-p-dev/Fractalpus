@@ -19,10 +19,27 @@ use serde_json::{json, Value};
 use super::desktops::now_ms;
 use super::DaemonState;
 
-const DEFAULT_CAPTURE_ROOT: &str = "D:/Fractalpus-ops";
+pub(super) const CAPTURE_ROOT_ENV: &str = "FRACTALPUS_CAPTURE_ROOT";
 pub(super) const CAPTURE_TEST_ROOT_ENV: &str = "FRACTALPUS_CUL_TEST_CAPTURE_ROOT";
 #[cfg(all(windows, feature = "windows_live"))]
 const LIVE_CAPTURE_IDLE_TTL: Duration = Duration::from_secs(60);
+
+pub(super) fn default_capture_root() -> PathBuf {
+    if let Ok(val) = std::env::var(CAPTURE_ROOT_ENV) {
+        if !val.trim().is_empty() {
+            return PathBuf::from(val);
+        }
+    }
+    if let Ok(val) = std::env::var(CAPTURE_TEST_ROOT_ENV) {
+        if !val.trim().is_empty() {
+            return PathBuf::from(val);
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".ops")
+        .join("captures")
+}
 
 #[cfg(any(test, all(windows, feature = "windows_live")))]
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -194,11 +211,7 @@ pub(super) fn validate_capture_output_png_path(raw: &str) -> Result<PathBuf, Str
         }
     }
 
-    let allowed_root_raw = std::env::var(CAPTURE_TEST_ROOT_ENV)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_CAPTURE_ROOT.to_string());
-    let allowed_root_path = PathBuf::from(&allowed_root_raw);
+    let allowed_root_path = default_capture_root();
     let canonical_root = std::fs::canonicalize(&allowed_root_path).unwrap_or(allowed_root_path);
 
     let full_candidate = if candidate.is_absolute() {
@@ -468,19 +481,30 @@ impl DaemonState {
                     captures.get_mut(&hwnd).expect("inserted capture entry")
                 }
             };
-            let pf = match entry.source.capture_pixels() {
-                Ok(pf) => pf,
+            let obs = match entry.source.observe_dirty_tiles_in_ram(tile_size) {
+                Ok(obs) => obs,
                 Err(e) => {
                     captures.remove(&hwnd);
                     return Err(format!("capture_failed:{e}"));
                 }
             };
-            let backend = pf.backend.as_str();
-            let dirty_rect_count = pf.dirty_rects.len();
-            let width = pf.frame.width;
-            let height = pf.frame.height;
-            let seq = pf.frame.seq;
-            let pixel_hash = pf.pixel_hash;
+            let backend = obs.backend.as_str();
+            let dirty_rect_count = obs.dirty_rects.len();
+            let width = obs.width;
+            let height = obs.height;
+            let seq = obs.seq;
+            let mut pixel_hash: u64 = 0xcbf29ce484222325;
+            for v in [
+                width as u64,
+                height as u64,
+                seq,
+                obs.dirty_tile_count as u64,
+                obs.move_rect_count as u64,
+                u64::from(obs.changed),
+            ] {
+                pixel_hash ^= v;
+                pixel_hash = pixel_hash.wrapping_mul(0x100000001b3);
+            }
             drop(captures);
 
             let mut guard = self.locked_ws.lock().unwrap_or_else(|p| p.into_inner());
@@ -607,6 +631,169 @@ impl DaemonState {
 
         #[cfg(not(all(windows, feature = "windows_live")))]
         {
+            Err("windows_live_not_enabled".to_string())
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn wait_for_visual_change_live(
+        &self,
+        hwnd: u64,
+        timeout_ms: u64,
+    ) -> Result<bool, String> {
+        if self.dry_run {
+            return Err("capture_unavailable_dry_run".to_string());
+        }
+        if hwnd == 0 {
+            return Err("invalid_hwnd".to_string());
+        }
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            use fractalpus_ghost_hands::platform::WinDxgiDuplicationSource;
+
+            self.evict_stale_live_captures();
+            let tile_size = {
+                let guard = self.locked_ws.lock().unwrap_or_else(|p| p.into_inner());
+                guard.world.tile_size()
+            };
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                let obs = {
+                    let mut captures = self
+                        .live_captures
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let entry = match captures.get_mut(&hwnd) {
+                        Some(e) => {
+                            e.last_used = Instant::now();
+                            e
+                        }
+                        None => {
+                            let source = WinDxgiDuplicationSource::new_for_hwnd(
+                                format!("hwnd:{hwnd}"),
+                                hwnd as isize,
+                                1,
+                            )
+                            .map_err(|_| "invalid_hwnd".to_string())?;
+                            let tile_index = DirtyTileIndex::new(tile_size)
+                                .map_err(|e| format!("dirty_tile_init_failed:{e:?}"))?;
+                            captures.insert(
+                                hwnd,
+                                LiveCaptureEntry {
+                                    source,
+                                    tile_index,
+                                    last_used: Instant::now(),
+                                },
+                            );
+                            captures.get_mut(&hwnd).expect("inserted capture entry")
+                        }
+                    };
+                    match entry.source.observe_dirty_tiles_in_ram(tile_size) {
+                        Ok(obs) => obs,
+                        Err(e) => {
+                            captures.remove(&hwnd);
+                            return Err(format!("capture_failed:{e}"));
+                        }
+                    }
+                };
+                if obs.changed || obs.dirty_tile_count > 0 || !obs.dirty_rects.is_empty() {
+                    return Ok(true);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            let _ = timeout_ms;
+            Err("windows_live_not_enabled".to_string())
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn wait_for_region_settle_live(
+        &self,
+        hwnd: u64,
+        quiet_ms: u64,
+        timeout_ms: u64,
+    ) -> Result<bool, String> {
+        if self.dry_run {
+            return Err("capture_unavailable_dry_run".to_string());
+        }
+        if hwnd == 0 {
+            return Err("invalid_hwnd".to_string());
+        }
+
+        #[cfg(all(windows, feature = "windows_live"))]
+        {
+            use fractalpus_ghost_hands::platform::WinDxgiDuplicationSource;
+
+            self.evict_stale_live_captures();
+            let tile_size = {
+                let guard = self.locked_ws.lock().unwrap_or_else(|p| p.into_inner());
+                guard.world.tile_size()
+            };
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let quiet_duration = Duration::from_millis(quiet_ms);
+            let mut last_change = Instant::now();
+            loop {
+                let obs = {
+                    let mut captures = self
+                        .live_captures
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let entry = match captures.get_mut(&hwnd) {
+                        Some(e) => {
+                            e.last_used = Instant::now();
+                            e
+                        }
+                        None => {
+                            let source = WinDxgiDuplicationSource::new_for_hwnd(
+                                format!("hwnd:{hwnd}"),
+                                hwnd as isize,
+                                1,
+                            )
+                            .map_err(|_| "invalid_hwnd".to_string())?;
+                            let tile_index = DirtyTileIndex::new(tile_size)
+                                .map_err(|e| format!("dirty_tile_init_failed:{e:?}"))?;
+                            captures.insert(
+                                hwnd,
+                                LiveCaptureEntry {
+                                    source,
+                                    tile_index,
+                                    last_used: Instant::now(),
+                                },
+                            );
+                            captures.get_mut(&hwnd).expect("inserted capture entry")
+                        }
+                    };
+                    match entry.source.observe_dirty_tiles_in_ram(tile_size) {
+                        Ok(obs) => obs,
+                        Err(e) => {
+                            captures.remove(&hwnd);
+                            return Err(format!("capture_failed:{e}"));
+                        }
+                    }
+                };
+                if obs.changed || obs.dirty_tile_count > 0 || !obs.dirty_rects.is_empty() {
+                    last_change = Instant::now();
+                } else if last_change.elapsed() >= quiet_duration {
+                    return Ok(true);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        #[cfg(not(all(windows, feature = "windows_live")))]
+        {
+            let _ = (quiet_ms, timeout_ms);
             Err("windows_live_not_enabled".to_string())
         }
     }

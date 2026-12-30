@@ -22,6 +22,10 @@ pub mod interrupt_win;
 pub mod uia_win;
 #[cfg(all(windows, feature = "windows_live"))]
 pub mod virtual_desktop_win;
+#[cfg(all(windows, feature = "windows_live"))]
+pub mod wasapi_loopback_win;
+#[cfg(all(windows, feature = "windows_live"))]
+pub mod wgc_win;
 
 use std::error::Error;
 use std::fmt;
@@ -57,8 +61,14 @@ pub use window_message::{
 
 #[cfg(all(windows, feature = "windows_live"))]
 pub use dxgi_win::{
-    capture_hwnd_print_window_bgra, CaptureBackendKind, DirtyRect, PixelCaptureFrame,
-    WinDxgiDuplicationSource,
+    capture_hwnd_print_window_bgra, CaptureBackendKind, DirtyRect, DxgiDirtyTileObservation,
+    PixelCaptureFrame, WinDxgiDuplicationSource,
+};
+#[cfg(all(windows, feature = "windows_live"))]
+pub use wasapi_loopback_win::{ProcessLoopbackConfig, WasapiProcessLoopbackSession};
+#[cfg(all(windows, feature = "windows_live"))]
+pub use wgc_win::{
+    capture_hwnd_wgc_bgra, shannon_entropy_bgra, WgcFrame, WgcWindowCaptureSession,
 };
 #[cfg(all(windows, feature = "windows_live"))]
 pub use input_win::{

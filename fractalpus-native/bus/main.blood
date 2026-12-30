@@ -480,7 +480,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     run_cli(args)
 }

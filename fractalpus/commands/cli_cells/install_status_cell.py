@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +103,7 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     from fractalpus.public_api import API_VERSION, FractalpusOrg
 
     org_status = FractalpusOrg(repo_dir).status()
+    living_organs = _collect_living_organs_telemetry(repo_dir)
 
     return {
         "plugin_root": str(plugin_root),
@@ -125,6 +129,203 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             "mission_status": org_status.get("mission_status"),
             "files_present": org_status.get("files_present"),
         },
+        "living_organs": living_organs,
+    }
+
+
+def _stat_freshness(path: Path) -> tuple[bool, str | None, float | None]:
+    """Fast file-stat helper returning (exists, iso_mtime, age_seconds)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False, None, None
+    mtime = float(st.st_mtime)
+    iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+    age_s = max(0.0, round(time.time() - mtime, 1))
+    return True, iso, age_s
+
+
+def _count_jsonl_lines_bounded(path: Path, *, max_bytes: int = 262144) -> int:
+    """Count non-empty JSONL lines using a bounded tail read (<1ms)."""
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return 0
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            raw = fh.read(max_bytes)
+        return sum(1 for ln in raw.splitlines() if ln.strip())
+    except OSError:
+        return 0
+
+
+def _read_json_bounded(path: Path, *, max_bytes: int = 65536) -> dict[str, Any] | None:
+    """Read a small JSON object fail-open."""
+    try:
+        if not path.is_file() or path.stat().st_size > max_bytes:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _collect_living_organs_telemetry(repo_dir: Path) -> dict[str, Any]:
+    """Fast (<200ms), read-only file-stat/JSONL-tail telemetry for Wave 9 living organs."""
+    ops = repo_dir / ".ops"
+
+    # 1. routing_economy
+    re_path = ops / "routing_economy_state.json"
+    re_exists, re_mtime, re_age = _stat_freshness(re_path)
+    re_data = _read_json_bounded(re_path) if re_exists else None
+    re_mode = str(re_data.get("mode") or "active") if isinstance(re_data, dict) else None
+    routing_economy = {
+        "status": "active" if re_exists else "cold",
+        "state_exists": re_exists,
+        "state_path": str(re_path),
+        "mode": re_mode,
+        "updated_at": re_mtime,
+        "age_seconds": re_age,
+    }
+
+    # 2. smartscripts (active count + recent hits)
+    ss_dir = ops / "smartscripts"
+    ss_count = 0
+    ss_hits = 0
+    ss_mtime: str | None = None
+    ss_age: float | None = None
+    if ss_dir.is_dir():
+        try:
+            for entry in ss_dir.iterdir():
+                if entry.is_file() and entry.suffix in {".json", ".yaml", ".yml"} and not entry.name.startswith("."):
+                    ss_count += 1
+        except OSError:
+            pass
+    for hit_rel in (
+        "smartscripts/hits.jsonl",
+        "smartscripts/telemetry.jsonl",
+        "smartscripts/runs.jsonl",
+        "smartscripts_telemetry.jsonl",
+    ):
+        cand = ops / hit_rel
+        ex, mt, age = _stat_freshness(cand)
+        if ex:
+            ss_hits += _count_jsonl_lines_bounded(cand)
+            if ss_mtime is None:
+                ss_mtime, ss_age = mt, age
+    smartscripts = {
+        "status": "active" if (ss_count > 0 or ss_hits > 0) else "idle",
+        "active_count": ss_count,
+        "recent_hits": ss_hits,
+        "updated_at": ss_mtime,
+        "age_seconds": ss_age,
+    }
+
+    # 3. ghost_hands (live telemetry / binary capability)
+    gh_bin = shutil.which("ghost-hands") or shutil.which("ghost_hands")
+    gh_tel_path: Path | None = None
+    gh_events = 0
+    gh_mtime: str | None = None
+    gh_age: float | None = None
+    for gh_rel in (
+        "ghost_hands_live_telemetry.jsonl",
+        "ghost_hands/live_telemetry.jsonl",
+        "ghost_hands/telemetry.jsonl",
+    ):
+        cand = ops / gh_rel
+        ex, mt, age = _stat_freshness(cand)
+        if ex:
+            gh_tel_path = cand
+            gh_events = _count_jsonl_lines_bounded(cand)
+            gh_mtime, gh_age = mt, age
+            break
+    ghost_hands = {
+        "status": "active" if (gh_events > 0 or gh_bin is not None) else "idle",
+        "binary_available": gh_bin is not None,
+        "binary_path": gh_bin,
+        "telemetry_events": gh_events,
+        "telemetry_path": str(gh_tel_path) if gh_tel_path else None,
+        "updated_at": gh_mtime,
+        "age_seconds": gh_age,
+    }
+
+    # 4. board_runway (.ops/board_runway_alert.json)
+    br_path = ops / "board_runway_alert.json"
+    br_exists, br_mtime, br_age = _stat_freshness(br_path)
+    br_data = _read_json_bounded(br_path) if br_exists else None
+    board_runway = {
+        "status": str(br_data.get("status") or br_data.get("level") or "alert") if br_data else ("present" if br_exists else "ok"),
+        "alert_present": br_exists,
+        "alert_path": str(br_path),
+        "summary": str(br_data.get("message") or br_data.get("summary") or "") if br_data else "",
+        "updated_at": br_mtime,
+        "age_seconds": br_age,
+    }
+
+    # 5. release_parity
+    rp_exists = False
+    rp_mtime: str | None = None
+    rp_age: float | None = None
+    rp_path_str: str | None = None
+    for rp_rel in ("release_parity.json", "release_parity_state.json", "release_parity.jsonl"):
+        cand = ops / rp_rel
+        ex, mt, age = _stat_freshness(cand)
+        if ex:
+            rp_exists, rp_mtime, rp_age, rp_path_str = True, mt, age, str(cand)
+            break
+    release_parity = {
+        "status": "active" if rp_exists else "idle",
+        "state_exists": rp_exists,
+        "path": rp_path_str,
+        "updated_at": rp_mtime,
+        "age_seconds": rp_age,
+    }
+
+    # 6. role_tournament
+    rt_exists = False
+    rt_mtime: str | None = None
+    rt_age: float | None = None
+    rt_entries = 0
+    rt_path_str: str | None = None
+    for rt_rel in ("role_tournament.jsonl", "role_tournament.json", "role_tournament/state.json"):
+        cand = ops / rt_rel
+        ex, mt, age = _stat_freshness(cand)
+        if ex:
+            rt_exists, rt_mtime, rt_age, rt_path_str = True, mt, age, str(cand)
+            if cand.suffix == ".jsonl":
+                rt_entries = _count_jsonl_lines_bounded(cand)
+            break
+    role_tournament = {
+        "status": "active" if rt_exists else "idle",
+        "state_exists": rt_exists,
+        "entries": rt_entries,
+        "path": rt_path_str,
+        "updated_at": rt_mtime,
+        "age_seconds": rt_age,
+    }
+
+    # 7. reopen_radar
+    rr_path = ops / "reopen_radar.jsonl"
+    rr_exists, rr_mtime, rr_age = _stat_freshness(rr_path)
+    rr_entries = _count_jsonl_lines_bounded(rr_path) if rr_exists else 0
+    reopen_radar = {
+        "status": "active" if rr_exists else "idle",
+        "state_exists": rr_exists,
+        "entries": rr_entries,
+        "path": str(rr_path) if rr_exists else None,
+        "updated_at": rr_mtime,
+        "age_seconds": rr_age,
+    }
+
+    return {
+        "routing_economy": routing_economy,
+        "smartscripts": smartscripts,
+        "ghost_hands": ghost_hands,
+        "board_runway": board_runway,
+        "release_parity": release_parity,
+        "role_tournament": role_tournament,
+        "reopen_radar": reopen_radar,
     }
 
 
@@ -190,6 +391,36 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"  {role:18s}-> {model}")
     else:
         print("Role overrides: (none)")
+    organs = info.get("living_organs")
+    if isinstance(organs, dict):
+        print("Living Organs Telemetry:")
+        re_info = organs.get("routing_economy") or {}
+        print(
+            f"  routing_economy   : {re_info.get('status', 'cold')}"
+            + (f" (mode={re_info['mode']})" if re_info.get("mode") else "")
+        )
+        ss_info = organs.get("smartscripts") or {}
+        print(
+            f"  smartscripts      : {ss_info.get('status', 'idle')} "
+            f"(active={ss_info.get('active_count', 0)}, hits={ss_info.get('recent_hits', 0)})"
+        )
+        gh_info = organs.get("ghost_hands") or {}
+        print(
+            f"  ghost_hands       : {gh_info.get('status', 'idle')} "
+            f"(binary={'yes' if gh_info.get('binary_available') else 'no'}, "
+            f"events={gh_info.get('telemetry_events', 0)})"
+        )
+        br_info = organs.get("board_runway") or {}
+        br_summary = f" - {br_info['summary']}" if br_info.get("summary") else ""
+        print(f"  board_runway      : {br_info.get('status', 'ok')}{br_summary}")
+        rp_info = organs.get("release_parity") or {}
+        rt_info = organs.get("role_tournament") or {}
+        rr_info = organs.get("reopen_radar") or {}
+        print(
+            f"  wave9_organs      : release_parity={rp_info.get('status', 'idle')}, "
+            f"role_tournament={rt_info.get('status', 'idle')}, "
+            f"reopen_radar={rr_info.get('status', 'idle')} ({rr_info.get('entries', 0)} entries)"
+        )
     return 0
 
 

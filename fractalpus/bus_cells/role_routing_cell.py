@@ -552,6 +552,13 @@ def route_model_for_role(
         "state_path": "",
         "state_exists": False,
     }
+    if _RoutingEconomy is None and not hasattr(ob, "RoutingEconomy"):
+        try:
+            from fractalpus.routing_economy import RoutingEconomy as _LazyRoutingEconomy
+
+            _RoutingEconomy = _LazyRoutingEconomy
+        except Exception:
+            pass
     if _RoutingEconomy is None:
         econ_telemetry["fallback_reason"] = "routing_economy_unavailable"
     elif is_explicit_pin:
@@ -586,6 +593,11 @@ def route_model_for_role(
             econ_mode = str(getattr(econ, "mode", "active") or "active").strip().lower()
             econ_telemetry["invoked"] = True
             econ_telemetry["mode"] = econ_mode
+            if state_p is not None:
+                try:
+                    econ_telemetry["state_exists"] = state_p.is_file()
+                except OSError:
+                    econ_telemetry["state_exists"] = False
             if econ_mode == "active":
                 decision = econ.select_arm(routing_task, is_child=not allow_l0)
                 sel_arm = str(getattr(decision, "arm_id", "") or "").strip()

@@ -2511,6 +2511,7 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
     skip_native = bool(getattr(args, "skip_native", False))
     rebuild_native = bool(getattr(args, "rebuild_native", False))
     dry_run = bool(getattr(args, "dry_run", False))
+    force = bool(getattr(args, "force", False))
     as_json = bool(getattr(args, "json", False))
 
     try:
@@ -2520,6 +2521,7 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
             skip_native=skip_native,
             rebuild_native=rebuild_native,
             dry_run=dry_run,
+            force=force,
         )
     except Exception as exc:
         err_payload = {

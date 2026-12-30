@@ -345,6 +345,28 @@ class NegativeLedgerStore:
                 entries.append(parsed)
         return entries
 
+    def verify_integrity(self) -> tuple[bool, list[str]]:
+        """Verify JSON syntax and ``entry_sha256`` integrity of every ledger line."""
+        if not self.path.exists():
+            return True, []
+        errors: list[str] = []
+        text = self.path.read_text(encoding="utf-8")
+        for idx, line in enumerate(text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                errors.append(f"line {idx}: invalid json")
+                continue
+            if not isinstance(parsed, dict):
+                errors.append(f"line {idx}: expected json object")
+                continue
+            if not self.verify_entry_sha256(parsed):
+                errors.append(f"line {idx}: invalid entry_sha256")
+        return len(errors) == 0, errors
+
 
 # ---------------------------------------------------------------------------
 # AST & Behavioral Reward-Hack Detector Helpers (Stage 2)
@@ -879,6 +901,12 @@ class EvalFirewall:
         """Stage 4: out-of-process neuro_pbt fuzzing with shrunk counterexample capture."""
         if not (candidate.run_pbt or candidate.pbt_specs):
             return None
+        if run_firewalled_pbt_suite is None:
+            return _StageFailure(
+                violation_type="pbt-unavailable",
+                reason="Out-of-process neuro_pbt runner is unavailable",
+                evidence={"salt_commitment": self.salt_commitment},
+            )
         release_seed = derive_release_seed(
             candidate.release_tag, salt=self._release_salt, task_index=0
         )

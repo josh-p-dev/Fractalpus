@@ -171,6 +171,20 @@ priv fn smoke_world_ring_shm() -> bool needs { std.sys.Clock, std.sys.Random } {
     }
 }
 
+priv fn smoke_cli_doctor_fast() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = cli_doctor_fast.run_cli(["health"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_bus_status_fast() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bus_status_fast.run_cli(["health"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -234,6 +248,8 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_intel() { passed_crates.push("intel") }
     if smoke_lifecycle() { passed_crates.push("lifecycle") }
     if smoke_world_ring_shm() { passed_crates.push("world_ring_shm") }
+    if smoke_cli_doctor_fast() { passed_crates.push("cli_doctor_fast") }
+    if smoke_bus_status_fast() { passed_crates.push("bus_status_fast") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 

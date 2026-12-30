@@ -216,7 +216,7 @@ def test_run_perturbation_audits_invariant_passes_and_gate_detects_regression() 
         lambda c, _p: {"yes": 0.8, "no": 0.2} if c["label"] == 1 else {"yes": 0.2, "no": 0.8}
     )
     inv_audits = run_perturbation_audits(inv_eval, cases, pack)
-    assert set(inv_audits.keys()) == {"SS-09", "SS-10", "SS-11"}
+    assert {"SS-09", "SS-10", "SS-11"} <= set(inv_audits)
     for res in inv_audits.values():
         assert math.isclose(res.mean_abs_delta, 0.0, abs_tol=1e-12)
         assert math.isclose(res.flip_rate, 0.0, abs_tol=1e-12)

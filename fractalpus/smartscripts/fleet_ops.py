@@ -86,6 +86,9 @@ FLEET_SKILL_IDS: tuple[str, ...] = (
     "worktree-forge",
     "issue-and-link",
     "worktree-and-bus-hygiene",
+    "roadmap-replenish",
+    "live-dogfood-crucible",
+    "release-verify-upgrade",
 )
 
 
@@ -2407,6 +2410,294 @@ def _fleet_worktree_and_bus_hygiene(
     return result
 
 
+def _fleet_roadmap_replenish(
+    repo_root: str = "",
+    repo: str = "",
+    limit: int = 20,
+    include_reopen_radar: bool = True,
+    dry_run: bool = False,
+    **_extra: Any,
+) -> dict[str, Any]:
+    """Check open issue runway via ``fractalpus board`` and ``reopen-radar`` (``shell=False``)."""
+    root, err = _validate_repo_root(repo_root)
+    if err is not None or root is None:
+        return err or {"exit_code": 1, "ok": False, "error": "invalid repo_root"}
+
+    safe_limit = max(1, int(limit)) if isinstance(limit, int) and not isinstance(limit, bool) else 20
+    board_cmd = [
+        sys.executable,
+        "-m",
+        "fractalpus",
+        "board",
+        "list",
+        "--limit",
+        str(safe_limit),
+        "--json",
+    ]
+    if isinstance(repo, str) and repo.strip():
+        board_cmd.extend(["--repo", repo.strip()])
+
+    planned_commands: list[list[str]] = [board_cmd]
+    radar_cmd: list[str] | None = None
+    if include_reopen_radar:
+        radar_cmd = [
+            sys.executable,
+            "-m",
+            "fractalpus",
+            "reopen-radar",
+            "--repo-root",
+            str(root),
+            "--json",
+        ]
+        planned_commands.append(radar_cmd)
+
+    if dry_run:
+        return {
+            "exit_code": 0,
+            "ok": True,
+            "dry_run": True,
+            "repo_root": str(root),
+            "repo": repo.strip() if isinstance(repo, str) else "",
+            "limit": safe_limit,
+            "include_reopen_radar": bool(include_reopen_radar),
+            "planned_commands": planned_commands,
+            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
+        }
+
+    rc_board, out_board, err_board = _run_cmd(board_cmd, cwd=root)
+    board_summary: dict[str, Any] = {"exit_code": rc_board}
+    if out_board.strip():
+        try:
+            parsed = json.loads(out_board)
+            board_summary["data"] = parsed
+            if isinstance(parsed, list):
+                board_summary["open_count"] = len(parsed)
+            elif isinstance(parsed, dict):
+                issues = parsed.get("issues") or parsed.get("items")
+                if isinstance(issues, list):
+                    board_summary["open_count"] = len(issues)
+        except json.JSONDecodeError:
+            board_summary["raw_stdout"] = out_board.strip()
+    if err_board.strip():
+        board_summary["stderr"] = err_board.strip()
+
+    radar_summary: dict[str, Any] | None = None
+    rc_radar = 0
+    err_radar = ""
+    if radar_cmd is not None:
+        rc_radar, out_radar, err_radar = _run_cmd(radar_cmd, cwd=root)
+        radar_summary = {"exit_code": rc_radar}
+        if out_radar.strip():
+            try:
+                radar_summary["data"] = json.loads(out_radar)
+            except json.JSONDecodeError:
+                radar_summary["raw_stdout"] = out_radar.strip()
+        if err_radar.strip():
+            radar_summary["stderr"] = err_radar.strip()
+
+    ok = (rc_board == 0) and (rc_radar == 0)
+    exit_code = 0 if ok else (rc_board or rc_radar or 1)
+    result: dict[str, Any] = {
+        "exit_code": exit_code,
+        "ok": ok,
+        "dry_run": False,
+        "repo_root": str(root),
+        "board_summary": board_summary,
+        "reopen_radar": radar_summary,
+        "commands_run": [" ".join(cmd) for cmd in planned_commands],
+    }
+    if not ok:
+        errors = [
+            msg
+            for msg in (
+                err_board.strip() if rc_board != 0 else "",
+                err_radar.strip() if rc_radar != 0 else "",
+            )
+            if msg
+        ]
+        result["error"] = "; ".join(errors) or f"roadmap replenish failed (exit_code={exit_code})"
+    return result
+
+
+def _fleet_live_dogfood_crucible(
+    repo_root: str = "",
+    dry_run: bool = False,
+    **_extra: Any,
+) -> dict[str, Any]:
+    """Run the fast core live-verification smoke suite and emit a structured receipt."""
+    root, err = _validate_repo_root(repo_root)
+    if err is not None or root is None:
+        return err or {"exit_code": 1, "ok": False, "error": "invalid repo_root"}
+
+    checks: list[tuple[str, list[str]]] = [
+        ("version", [sys.executable, "-m", "fractalpus", "--version"]),
+        ("doctor", [sys.executable, "-m", "fractalpus", "doctor", "--json"]),
+        ("autopilot_status", [sys.executable, "-m", "fractalpus", "autopilot", "status"]),
+        ("cascade_report", [sys.executable, "-m", "fractalpus", "cascade", "report", "--json"]),
+        ("smartscripts_list", [sys.executable, "-m", "fractalpus", "smartscripts", "list"]),
+    ]
+    planned_commands = [cmd for _, cmd in checks]
+
+    if dry_run:
+        return {
+            "exit_code": 0,
+            "ok": True,
+            "dry_run": True,
+            "repo_root": str(root),
+            "checks": [name for name, _ in checks],
+            "planned_commands": planned_commands,
+            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
+        }
+
+    results: list[dict[str, Any]] = []
+    first_nonzero = 0
+    for name, cmd in checks:
+        rc, out, err_txt = _run_cmd(cmd, cwd=root)
+        check_ok = rc == 0
+        if not check_ok and first_nonzero == 0:
+            first_nonzero = rc
+        results.append(
+            {
+                "name": name,
+                "command": " ".join(cmd),
+                "exit_code": rc,
+                "ok": check_ok,
+                "stdout_preview": out.strip()[:400],
+                "stderr_preview": err_txt.strip()[:400],
+            }
+        )
+
+    passed = sum(1 for item in results if item["ok"])
+    ok = passed == len(results)
+    result: dict[str, Any] = {
+        "exit_code": 0 if ok else (first_nonzero or 1),
+        "ok": ok,
+        "dry_run": False,
+        "repo_root": str(root),
+        "checks_passed": passed,
+        "checks_total": len(results),
+        "results": results,
+        "commands_run": [" ".join(cmd) for cmd in planned_commands],
+    }
+    if not ok:
+        failed_names = [item["name"] for item in results if not item["ok"]]
+        result["error"] = f"dogfood crucible failed checks: {', '.join(failed_names)}"
+    return result
+
+
+def _fleet_release_verify_upgrade(
+    repo_root: str = "",
+    tag: str = "",
+    repo: str = "",
+    run_upgrade: bool = True,
+    dry_run: bool = False,
+    **_extra: Any,
+) -> dict[str, Any]:
+    """Verify GitHub Release tag/assets, run local-main upgrade, and verify zero RuntimeWarnings."""
+    root, err = _validate_repo_root(repo_root)
+    if err is not None or root is None:
+        return err or {"exit_code": 1, "ok": False, "error": "invalid repo_root"}
+
+    tag_str = tag.strip() if isinstance(tag, str) else ""
+    repo_str = repo.strip() if isinstance(repo, str) else ""
+
+    release_cmd = ["gh", "release", "view"]
+    if tag_str:
+        release_cmd.append(tag_str)
+    release_cmd.extend(["--json", "tagName,assets,isDraft,isPrerelease"])
+    if repo_str:
+        release_cmd.extend(["--repo", repo_str])
+
+    upgrade_cmd = [
+        sys.executable,
+        "-m",
+        "fractalpus",
+        "upgrade",
+        "--local-main",
+        "-y",
+        "--non-interactive",
+        "--skip-native",
+    ]
+    verify_cmd = [
+        sys.executable,
+        "-W",
+        "error::RuntimeWarning",
+        "-m",
+        "fractalpus",
+        "--version",
+    ]
+
+    planned_commands: list[list[str]] = [release_cmd]
+    if run_upgrade:
+        planned_commands.append(upgrade_cmd)
+    planned_commands.append(verify_cmd)
+
+    if dry_run:
+        return {
+            "exit_code": 0,
+            "ok": True,
+            "dry_run": True,
+            "repo_root": str(root),
+            "tag": tag_str,
+            "repo": repo_str,
+            "run_upgrade": bool(run_upgrade),
+            "planned_commands": planned_commands,
+            "planned_actions": [" ".join(cmd) for cmd in planned_commands],
+        }
+
+    rc_rel, out_rel, err_rel = _run_cmd(release_cmd, cwd=root)
+    release_info: dict[str, Any] = {"exit_code": rc_rel}
+    if out_rel.strip():
+        try:
+            parsed_rel = json.loads(out_rel)
+            if isinstance(parsed_rel, dict):
+                release_info.update(parsed_rel)
+        except json.JSONDecodeError:
+            release_info["raw_stdout"] = out_rel.strip()
+    if err_rel.strip():
+        release_info["stderr"] = err_rel.strip()
+
+    rc_upg = 0
+    err_upg = ""
+    upgrade_info: dict[str, Any] = {"skipped": not bool(run_upgrade)}
+    if run_upgrade:
+        rc_upg, out_upg, err_upg = _run_cmd(upgrade_cmd, cwd=root)
+        upgrade_info = {
+            "skipped": False,
+            "exit_code": rc_upg,
+            "stdout_preview": out_upg.strip()[:400],
+            "stderr_preview": err_upg.strip()[:400],
+        }
+
+    rc_ver, out_ver, err_ver = _run_cmd(verify_cmd, cwd=root)
+    runtime_warnings_detected = "RuntimeWarning" in err_ver
+    ok = (rc_rel == 0) and (rc_upg == 0) and (rc_ver == 0) and (not runtime_warnings_detected)
+    exit_code = 0 if ok else (rc_rel or rc_upg or rc_ver or 1)
+    result: dict[str, Any] = {
+        "exit_code": exit_code,
+        "ok": ok,
+        "dry_run": False,
+        "repo_root": str(root),
+        "release": release_info,
+        "upgrade": upgrade_info,
+        "post_upgrade_version": out_ver.strip(),
+        "runtime_warnings_detected": runtime_warnings_detected,
+        "commands_run": [" ".join(cmd) for cmd in planned_commands],
+    }
+    if not ok:
+        errors = [
+            msg
+            for msg in (
+                err_rel.strip() if rc_rel != 0 else "",
+                err_upg.strip() if rc_upg != 0 else "",
+                err_ver.strip() if rc_ver != 0 or runtime_warnings_detected else "",
+            )
+            if msg
+        ]
+        result["error"] = "; ".join(errors) or f"release verify upgrade failed (exit_code={exit_code})"
+    return result
+
+
 def get_fleet_callable_registry() -> dict[str, Callable[..., Any]]:
     """Return the mapping of ``fleet.*`` callable names to implementations."""
     return {
@@ -2425,6 +2716,9 @@ def get_fleet_callable_registry() -> dict[str, Callable[..., Any]]:
         "fleet.worktree_forge": _fleet_worktree_forge,
         "fleet.issue_and_link": _fleet_issue_and_link,
         "fleet.worktree_and_bus_hygiene": _fleet_worktree_and_bus_hygiene,
+        "fleet.roadmap_replenish": _fleet_roadmap_replenish,
+        "fleet.live_dogfood_crucible": _fleet_live_dogfood_crucible,
+        "fleet.release_verify_upgrade": _fleet_release_verify_upgrade,
     }
 
 
@@ -2616,6 +2910,117 @@ def _build_fleet_specs() -> dict[str, FleetScriptSpec]:
                 SkillCondition(name="hygiene_ok", field_path="outputs.ok", operator="equals", expected=True),
             ),
             default_flag_hints={"--prune": "--prune-worktrees"},
+        ),
+        "roadmap-replenish": FleetScriptSpec(
+            skill_id="roadmap-replenish",
+            workflow_name="Fleet Roadmap Replenish",
+            description=(
+                "Check open issue runway and emit deterministic fractalpus board and "
+                "reopen-radar summaries ($0 local steps)."
+            ),
+            category="roadmap",
+            mutating=False,
+            input_schema=(
+                InputParamSpec(name="repo_root", param_type="str", required=True),
+                InputParamSpec(name="repo", param_type="str", required=False, default=""),
+                InputParamSpec(name="limit", param_type="int", required=False, default=20),
+                InputParamSpec(name="include_reopen_radar", param_type="bool", required=False, default=True),
+                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
+            ),
+            preconditions=(
+                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
+            ),
+            steps=(
+                SmartScriptStep(
+                    step_index=0,
+                    step_kind="python_callable",
+                    modality="cli",
+                    action="fleet.roadmap_replenish",
+                    params={
+                        "repo_root": "{{repo_root}}",
+                        "repo": "{{repo}}",
+                        "limit": "{{limit}}",
+                        "include_reopen_radar": "{{include_reopen_radar}}",
+                        "dry_run": "{{dry_run}}",
+                    },
+                ),
+            ),
+            postconditions=(
+                SkillCondition(name="roadmap_ok", field_path="outputs.ok", operator="equals", expected=True),
+            ),
+            default_flag_hints={"--radar": "--include-reopen-radar"},
+        ),
+        "live-dogfood-crucible": FleetScriptSpec(
+            skill_id="live-dogfood-crucible",
+            workflow_name="Fleet Live Dogfood Crucible",
+            description=(
+                "Run the fast core live-verification smoke suite (--version, doctor --json, "
+                "autopilot status, cascade report --json, smartscripts list) and emit a structured receipt."
+            ),
+            category="verification",
+            mutating=False,
+            input_schema=(
+                InputParamSpec(name="repo_root", param_type="str", required=True),
+                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
+            ),
+            preconditions=(
+                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
+            ),
+            steps=(
+                SmartScriptStep(
+                    step_index=0,
+                    step_kind="python_callable",
+                    modality="cli",
+                    action="fleet.live_dogfood_crucible",
+                    params={
+                        "repo_root": "{{repo_root}}",
+                        "dry_run": "{{dry_run}}",
+                    },
+                ),
+            ),
+            postconditions=(
+                SkillCondition(name="crucible_ok", field_path="outputs.ok", operator="equals", expected=True),
+            ),
+            default_flag_hints={},
+        ),
+        "release-verify-upgrade": FleetScriptSpec(
+            skill_id="release-verify-upgrade",
+            workflow_name="Fleet Release Verify Upgrade",
+            description=(
+                "Verify published GitHub Release tag/assets, run upgrade --local-main -y "
+                "--non-interactive --skip-native, and verify post-upgrade CLI version with zero RuntimeWarnings."
+            ),
+            category="release",
+            mutating=True,
+            input_schema=(
+                InputParamSpec(name="repo_root", param_type="str", required=True),
+                InputParamSpec(name="tag", param_type="str", required=False, default=""),
+                InputParamSpec(name="repo", param_type="str", required=False, default=""),
+                InputParamSpec(name="run_upgrade", param_type="bool", required=False, default=True),
+                InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
+            ),
+            preconditions=(
+                SkillCondition(name="repo_root_non_empty", field_path="inputs.repo_root", operator="non_empty"),
+            ),
+            steps=(
+                SmartScriptStep(
+                    step_index=0,
+                    step_kind="python_callable",
+                    modality="cli",
+                    action="fleet.release_verify_upgrade",
+                    params={
+                        "repo_root": "{{repo_root}}",
+                        "tag": "{{tag}}",
+                        "repo": "{{repo}}",
+                        "run_upgrade": "{{run_upgrade}}",
+                        "dry_run": "{{dry_run}}",
+                    },
+                ),
+            ),
+            postconditions=(
+                SkillCondition(name="release_verify_ok", field_path="outputs.ok", operator="equals", expected=True),
+            ),
+            default_flag_hints={"--no-upgrade": "--run-upgrade=false"},
         ),
     }
 

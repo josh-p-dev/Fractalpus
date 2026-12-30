@@ -1410,6 +1410,23 @@ class SmartScriptCompiler:
                 skill_id = f"{skill_id}-jit-{short_hash}"
         except ImportError:
             pass
+        try:
+            from fractalpus.smartscripts.store_gc import is_noise_skill_id
+
+            step_dicts = [
+                s.to_dict() if hasattr(s, "to_dict") else s
+                for s in compiled_steps
+            ]
+            is_noise, noise_reason = is_noise_skill_id(
+                skill_id,
+                manifest_data={"steps": step_dicts},
+            )
+            if is_noise:
+                raise CompilationGateError(
+                    f"JIT noise filter rejected {skill_id!r} ({noise_reason})"
+                )
+        except ImportError:
+            pass
         provenance = str(getattr(verified[0], "provenance", "live_execution"))
         commit_point_index = compute_commit_point_index(compiled_steps)
 

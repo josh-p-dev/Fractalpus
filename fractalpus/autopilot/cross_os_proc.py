@@ -9,8 +9,10 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import hashlib
 import json
 import os
+import random
 import shlex
 import subprocess
 import sys
@@ -312,11 +314,36 @@ def spawn_detached_process(
     }
 
 
-def atomic_write_lockfile(path: Path | str, payload: Mapping[str, Any]) -> Path:
-    """Atomically write JSON lock/state payload via same-dir temp file + fsync + os.replace."""
+def _is_transient_lock_error(exc: OSError) -> bool:
+    """Return True for transient Windows/POSIX file-lock or sharing violations."""
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, "winerror", None) in (5, 32):
+        return True
+    return exc.errno in (errno.EACCES, errno.EBUSY)
+
+
+def atomic_write_lockfile(
+    path: Path | str,
+    payload: Mapping[str, Any],
+    *,
+    max_retries: int = 5,
+    base_delay_sec: float = 0.02,
+    max_delay_sec: float = 0.25,
+    replace_fn: Callable[[Path | str, Path | str], Any] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+) -> Path:
+    """Atomically write JSON lock/state payload via same-dir temp file + fsync + os.replace.
+
+    Retries transient ``PermissionError`` / WinError 5 / WinError 32 / ``EACCES`` /
+    ``EBUSY`` errors on ``os.replace`` with bounded exponential backoff and jitter,
+    falling back to direct truncate-and-write if all retries are exhausted.
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    replace = replace_fn or os.replace
+    sleeper = sleep_fn or time.sleep
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent),
         prefix=f".{target.name}.",
@@ -328,14 +355,98 @@ def atomic_write_lockfile(path: Path | str, payload: Mapping[str, Any]) -> Path:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
+        replaced = False
+        for attempt in range(max_retries + 1):
+            try:
+                replace(tmp_path, target)
+                replaced = True
+                break
+            except OSError as exc:
+                if not _is_transient_lock_error(exc):
+                    raise
+                if attempt < max_retries:
+                    delay = min(max_delay_sec, base_delay_sec * (2**attempt)) * random.uniform(
+                        0.75, 1.25
+                    )
+                    sleeper(delay)
+        if not replaced:
+            with target.open("w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+    finally:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
-        raise
     return target
+
+
+def resolve_daemon_state_dir(
+    repo_root: Path | str | None = None,
+    *,
+    app_name: str = "fractalpus",
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve an off-cloud-sync local state directory for daemon lock/PID files."""
+    target_platform = platform if platform is not None else sys.platform
+    environ = env if env is not None else os.environ
+
+    base_dir: Path | None = None
+    if target_platform == "win32":
+        local_app_data = environ.get("LOCALAPPDATA")
+        if local_app_data:
+            base_dir = Path(local_app_data) / app_name
+        else:
+            try:
+                base_dir = Path.home() / "AppData" / "Local" / app_name
+            except (OSError, RuntimeError):
+                base_dir = Path(tempfile.gettempdir()) / app_name
+    else:
+        xdg_runtime = environ.get("XDG_RUNTIME_DIR")
+        xdg_state = environ.get("XDG_STATE_HOME")
+        if xdg_runtime:
+            base_dir = Path(xdg_runtime) / app_name
+        elif xdg_state:
+            base_dir = Path(xdg_state) / app_name
+        else:
+            try:
+                base_dir = Path.home() / ".local" / "state" / app_name
+            except (OSError, RuntimeError):
+                base_dir = Path(tempfile.gettempdir()) / app_name
+
+    if repo_root is not None:
+        raw_root = str(repo_root).strip()
+        if raw_root:
+            try:
+                resolved = str(Path(raw_root).resolve())
+            except OSError:
+                resolved = raw_root
+            norm = _normalize_repo_dir(resolved)
+            repo_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+            return base_dir / "repos" / repo_hash
+    return base_dir
+
+
+def resolve_daemon_lock_path(
+    filename: str = "autopilot.pid",
+    *,
+    repo_root: Path | str | None = None,
+    app_name: str = "fractalpus",
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve an off-cloud-sync daemon lockfile path under ``resolve_daemon_state_dir``."""
+    return (
+        resolve_daemon_state_dir(
+            repo_root=repo_root,
+            app_name=app_name,
+            platform=platform,
+            env=env,
+        )
+        / filename
+    )
 
 
 def is_pid_alive(pid: int) -> bool:

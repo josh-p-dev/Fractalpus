@@ -425,7 +425,7 @@ def _check_stack_adaptive_profiler(repo_root: Path, tmp_root: Path) -> dict[str,
             detail,
             {"repos": repo_evidence, "subprocess": subprocess_evidence},
         )
-    except Exception as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
         return _make_check(name, False, f"Unexpected error: {type(exc).__name__}: {exc}")
 
 
@@ -496,7 +496,7 @@ def _check_build_backend_core_docs_and_payload(repo_root: Path) -> dict[str, Any
                 "extra_docs": extra_docs,
             },
         )
-    except Exception as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
         return _make_check(name, False, f"Unexpected error: {type(exc).__name__}: {exc}")
 
 
@@ -639,7 +639,7 @@ def _check_binary_installer_fail_closed_security(tmp_root: Path) -> dict[str, An
             else "; ".join(errors)
         )
         return _make_check(name, ok, detail, {"sub_checks": sub_results})
-    except Exception as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
         return _make_check(name, False, f"Unexpected error: {type(exc).__name__}: {exc}")
 
 
@@ -803,7 +803,7 @@ def _check_release_workflow_windows_binaries_parity(repo_root: Path) -> dict[str
                 "missing_release_markers": missing_release_markers,
             },
         )
-    except Exception as exc:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
         return _make_check(name, False, f"Unexpected error: {type(exc).__name__}: {exc}")
 
 
@@ -949,7 +949,7 @@ def _check_release_workflow_posix_binaries_parity(repo_root: Path) -> dict[str, 
 
 
 def run_downstream_transfer_gate(repo_root: str | Path | None = None) -> dict[str, Any]:
-    """Run all 5 deterministic Downstream Transferability Gate checks."""
+    """Run all 6 deterministic Downstream Transferability Gate checks."""
     started = time.perf_counter()
     resolved_root = _resolve_repo_root(repo_root)
 
@@ -961,6 +961,7 @@ def run_downstream_transfer_gate(repo_root: str | Path | None = None) -> dict[st
             _check_binary_installer_fail_closed_security(tmp_root),
             _check_release_workflow_windows_binaries_parity(resolved_root),
             _check_release_workflow_posix_binaries_parity(resolved_root),
+            _check_downstream_repo_mission_dogfood(tmp_root),
         ]
 
     passed_count = sum(1 for c in checks if c.get("ok") is True)
@@ -977,6 +978,707 @@ def run_downstream_transfer_gate(repo_root: str | Path | None = None) -> dict[st
     }
 
 
+# ---------------------------------------------------------------------------
+# Autonomous Downstream Repo Mission Dogfood & Public/Private Airlock Engine
+# ---------------------------------------------------------------------------
+
+_OPENAI_KEY_PREFIX = "s" + "k" + "-"
+_AIRLOCK_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "openai_style_key",
+        re.compile(re.escape(_OPENAI_KEY_PREFIX) + r"(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}"),
+    ),
+    (
+        "aws_access_key_id",
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    ),
+    (
+        "github_token",
+        re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    ),
+    (
+        "pem_private_key",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    ),
+)
+_AIRLOCK_LOCAL_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "windows_users_path",
+        re.compile(r"[A-Za-z]:\\Users\\", re.IGNORECASE),
+    ),
+    (
+        "windows_users_posix_slash",
+        re.compile(r"[A-Za-z]:/Users/", re.IGNORECASE),
+    ),
+    (
+        "fractalpus_local_root",
+        re.compile(r"D:[\\/]+Fractalpus", re.IGNORECASE),
+    ),
+    (
+        "macos_users_home",
+        re.compile(r"(?<![A-Za-z0-9_])/Users/[A-Za-z0-9_.-]+/"),
+    ),
+    (
+        "linux_home_dir",
+        re.compile(r"(?<![A-Za-z0-9_])/home/[A-Za-z0-9_.-]+/"),
+    ),
+    (
+        "file_uri_windows_drive",
+        re.compile(r"file:///C:/", re.IGNORECASE),
+    ),
+)
+_AIRLOCK_PRIVATE_CAPTURE_SUFFIXES: tuple[str, ...] = (
+    ".cul-capture.png",
+    ".cul-capture.mp4",
+)
+_AIRLOCK_INTERNAL_LEAK_TOKENS: tuple[str, ...] = (
+    "scripts/org_bus.py",
+    "borax_stub_audit.py",
+    "anti_theater_guard.py",
+)
+_DISALLOWED_PR_BRANCHES: frozenset[str] = frozenset({"main", "master", "HEAD", ""})
+
+
+def _run_git_cmd(repo_dir: Path, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+
+def _is_git_repo(repo_dir: Path) -> bool:
+    if not repo_dir.is_dir():
+        return False
+    proc = _run_git_cmd(repo_dir, ("rev-parse", "--is-inside-work-tree"))
+    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+
+def _collect_airlock_files(repo_dir: Path) -> list[str]:
+    """Collect tracked, staged, and unignored working-tree relative paths."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def _add(rel: str) -> None:
+        normalized = rel.replace("\\", "/").strip()
+        if not normalized or normalized in seen:
+            return
+        seen.add(normalized)
+        ordered.append(normalized)
+
+    if _is_git_repo(repo_dir):
+        for git_args in (
+            ("ls-files",),
+            ("diff", "--cached", "--name-only"),
+            ("ls-files", "--others", "--exclude-standard"),
+        ):
+            proc = _run_git_cmd(repo_dir, git_args)
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    _add(line)
+        return ordered
+
+    for root, dirs, files in os.walk(repo_dir):
+        dirs[:] = sorted(d for d in dirs if d not in {".git", ".ops"})
+        root_path = Path(root)
+        for fname in sorted(files):
+            rel = (root_path / fname).relative_to(repo_dir).as_posix()
+            _add(rel)
+    return ordered
+
+
+def _parse_major_version(version: str | None) -> int | None:
+    if not version or not isinstance(version, str):
+        return None
+    cleaned = version.strip()
+    if cleaned.lower().startswith("v"):
+        cleaned = cleaned[1:]
+    match = re.match(r"^(\d+)(?:\.\d+)*", cleaned)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def evaluate_public_private_airlock(repo_dir: str | Path) -> dict[str, Any]:
+    """Scan tracked, staged, and unignored files for secrets, local paths, and leaks."""
+    repo_path = Path(repo_dir).expanduser().resolve()
+    violations: list[dict[str, Any]] = []
+
+    if not repo_path.is_dir():
+        return {
+            "ok": False,
+            "airlock_status": "blocked",
+            "scanned_files": 0,
+            "violations": [
+                {
+                    "category": "internal_leak",
+                    "rule": "missing_repo_dir",
+                    "file": str(repo_path),
+                    "detail": f"Repository directory does not exist: {repo_path}",
+                }
+            ],
+        }
+
+    rel_files = _collect_airlock_files(repo_path)
+    scanned_files = 0
+
+    for rel in rel_files:
+        norm_lower = rel.replace("\\", "/").lower()
+        file_path = repo_path / rel
+
+        # (c) Path-based private capture / internal leak checks
+        for suffix in _AIRLOCK_PRIVATE_CAPTURE_SUFFIXES:
+            if norm_lower.endswith(suffix):
+                violations.append(
+                    {
+                        "category": "private_capture",
+                        "rule": "private_capture_suffix",
+                        "file": rel,
+                        "detail": f"Disallowed private capture file ({suffix}): {rel}",
+                    }
+                )
+                break
+
+        if norm_lower.startswith(".ops/captures/") or "/.ops/captures/" in norm_lower:
+            violations.append(
+                {
+                    "category": "private_capture",
+                    "rule": "ops_captures_path",
+                    "file": rel,
+                    "detail": f"Private capture directory path exposed: {rel}",
+                }
+            )
+
+        for token in _AIRLOCK_INTERNAL_LEAK_TOKENS:
+            if token.lower() in norm_lower:
+                violations.append(
+                    {
+                        "category": "internal_leak",
+                        "rule": "internal_leak_path",
+                        "file": rel,
+                        "detail": f"Internal Fractalpus path '{token}' exposed: {rel}",
+                    }
+                )
+
+        if not file_path.is_file():
+            continue
+
+        scanned_files += 1
+        try:
+            raw_bytes = file_path.read_bytes()
+        except OSError as exc:
+            violations.append(
+                {
+                    "category": "internal_leak",
+                    "rule": "unreadable_file",
+                    "file": rel,
+                    "detail": f"Unable to read file for airlock scan: {exc}",
+                }
+            )
+            continue
+
+        if b"\x00" in raw_bytes:
+            continue
+
+        text = raw_bytes.decode("utf-8", errors="ignore")
+
+        # (a) Secrets
+        for rule_name, pattern in _AIRLOCK_SECRET_PATTERNS:
+            if pattern.search(text):
+                violations.append(
+                    {
+                        "category": "secret",
+                        "rule": rule_name,
+                        "file": rel,
+                        "detail": f"Secret pattern '{rule_name}' detected in {rel}",
+                    }
+                )
+
+        # (b) Machine-local paths / usernames
+        for rule_name, pattern in _AIRLOCK_LOCAL_PATH_PATTERNS:
+            if pattern.search(text):
+                violations.append(
+                    {
+                        "category": "machine_local_path",
+                        "rule": rule_name,
+                        "file": rel,
+                        "detail": f"Machine-local path pattern '{rule_name}' detected in {rel}",
+                    }
+                )
+
+        # (c) Internal leak tokens in content
+        text_lower = text.lower()
+        for token in _AIRLOCK_INTERNAL_LEAK_TOKENS:
+            if token.lower() in text_lower:
+                violations.append(
+                    {
+                        "category": "internal_leak",
+                        "rule": "internal_leak_token",
+                        "file": rel,
+                        "detail": f"Internal leak token '{token}' detected in {rel}",
+                    }
+                )
+
+    ok = len(violations) == 0
+    return {
+        "ok": ok,
+        "airlock_status": "clean" if ok else "blocked",
+        "scanned_files": scanned_files,
+        "violations": violations,
+    }
+
+
+def verify_downstream_v5_upgrade_parity(
+    repo_dir: str | Path,
+    expected_major: int = 5,
+) -> dict[str, Any]:
+    """Verify installed Fractalpus v5.x parity and clean downstream upgrade metadata."""
+    import fractalpus
+
+    repo_path = Path(repo_dir).expanduser().resolve()
+    installed_version = str(getattr(fractalpus, "__version__", "")).strip()
+    installed_major = _parse_major_version(installed_version)
+
+    downstream_version: str | None = None
+    leaks: list[str] = []
+    errors: list[str] = []
+
+    if installed_major is None or installed_major < expected_major:
+        errors.append(
+            f"Installed version '{installed_version}' does not satisfy major >= {expected_major}"
+        )
+
+    ops_root = repo_path / ".ops"
+    for fname in ("fractalpus.json", "upgrade_receipt.json"):
+        cfg_path = ops_root / fname
+        if not cfg_path.is_file():
+            continue
+        try:
+            raw = cfg_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"Unable to read {cfg_path.name}: {exc}")
+            continue
+        found_leaks = _find_forbidden_leaks(raw)
+        if found_leaks:
+            leaks.extend(found_leaks)
+            errors.append(f"Forbidden leaks in .ops/{fname}: {found_leaks}")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            errors.append(f"Invalid JSON in .ops/{fname}: {exc}")
+            continue
+        if isinstance(payload, dict) and downstream_version is None:
+            for key in (
+                "version",
+                "fractalpus_version",
+                "installed_version",
+                "target_version",
+                "to_version",
+            ):
+                val = payload.get(key)
+                if isinstance(val, str) and val.strip():
+                    downstream_version = val.strip()
+                    break
+
+    if downstream_version is not None:
+        ds_major = _parse_major_version(downstream_version)
+        if ds_major is None or ds_major < expected_major:
+            errors.append(
+                f"Downstream version '{downstream_version}' does not satisfy major >= {expected_major}"
+            )
+
+    dedup_leaks = sorted(set(leaks))
+    ok = not errors
+    detail = (
+        f"v{installed_version.lstrip('v')} upgrade parity verified (expected major >= {expected_major}, zero leaks)."
+        if ok
+        else "; ".join(errors)
+    )
+    return {
+        "ok": ok,
+        "installed_version": installed_version,
+        "downstream_version": downstream_version,
+        "expected_major": expected_major,
+        "leaks": dedup_leaks,
+        "detail": detail,
+    }
+
+
+def _classify_hook_tier(entry: dict[str, Any]) -> str | None:
+    for key in ("tier", "system", "hook_tier", "kind", "hook", "stage"):
+        raw = entry.get(key)
+        if not isinstance(raw, str):
+            continue
+        norm = raw.strip().lower()
+        if norm in {"s1", "system1", "system_1", "system-1"} or norm.startswith(("s1_", "s1-")):
+            return "s1"
+        if norm in {"s2", "system2", "system_2", "system-2"} or norm.startswith(("s2_", "s2-")):
+            return "s2"
+    return None
+
+
+def verify_downstream_smartscripts_and_hooks(
+    repo_dir: str | Path,
+    ops_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Execute a live SmartScript guarded trace and validate S1/S2 hook receipts."""
+    from fractalpus.smartscripts._primitives import (
+        GuardedTrace,
+        TraceStep,
+        non_null_guard,
+    )
+
+    repo_path = Path(repo_dir).expanduser().resolve()
+    effective_ops = Path(ops_dir).expanduser().resolve() if ops_dir is not None else repo_path / ".ops"
+
+    smartscript_ok = False
+    smartscript_detail = ""
+    try:
+        trace = GuardedTrace(
+            name="downstream_repo_metadata_guard",
+            steps=[
+                TraceStep(
+                    name="verify_repo_metadata",
+                    guards=[non_null_guard("repo_name"), non_null_guard("repo_path")],
+                    action=lambda state: {
+                        **state,
+                        "verified": bool(state.get("repo_exists")),
+                    },
+                )
+            ],
+        )
+        res = trace.execute(
+            {
+                "repo_name": repo_path.name,
+                "repo_path": str(repo_path),
+                "repo_exists": repo_path.is_dir(),
+            }
+        )
+        smartscript_ok = (
+            res.succeeded is True
+            and res.guard_result == "pass"
+            and res.final_state.get("verified") is True
+        )
+        if not smartscript_ok:
+            smartscript_detail = f"SmartScript trace failed: guard_result={res.guard_result}"
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        smartscript_ok = False
+        smartscript_detail = f"SmartScript error: {type(exc).__name__}: {exc}"
+
+    hook_receipts_path = effective_ops / "hook_receipts.jsonl"
+    if not hook_receipts_path.is_file():
+        alt_path = effective_ops / "cognitive_traces.jsonl"
+        if alt_path.is_file():
+            hook_receipts_path = alt_path
+
+    s1_count = 0
+    s2_count = 0
+    hook_errors: list[str] = []
+
+    if not hook_receipts_path.is_file():
+        hook_receipts_ok = False
+        hook_errors.append(
+            f"Missing S1/S2 hook receipts file under {effective_ops} (expected hook_receipts.jsonl)"
+        )
+    else:
+        try:
+            lines = hook_receipts_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            lines = []
+            hook_errors.append(f"Unable to read {hook_receipts_path.name}: {exc}")
+
+        for idx, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                entry = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                hook_errors.append(f"{hook_receipts_path.name}:{idx}: invalid JSON ({exc})")
+                continue
+            if not isinstance(entry, dict):
+                hook_errors.append(f"{hook_receipts_path.name}:{idx}: expected JSON object")
+                continue
+            status = entry.get("status")
+            if status != "ok":
+                hook_errors.append(
+                    f"{hook_receipts_path.name}:{idx}: receipt status is {status!r}, expected 'ok'"
+                )
+                continue
+            tier = _classify_hook_tier(entry)
+            if tier == "s1":
+                s1_count += 1
+            elif tier == "s2":
+                s2_count += 1
+
+        if s1_count < 1:
+            hook_errors.append("Missing passing S1 hook receipt (status == 'ok')")
+        if s2_count < 1:
+            hook_errors.append("Missing passing S2 hook receipt (status == 'ok')")
+        hook_receipts_ok = not hook_errors
+
+    errors: list[str] = []
+    if smartscript_detail:
+        errors.append(smartscript_detail)
+    errors.extend(hook_errors)
+
+    ok = smartscript_ok and hook_receipts_ok
+    detail = (
+        f"SmartScript trace passed and validated {s1_count} S1 + {s2_count} S2 hook receipts."
+        if ok
+        else "; ".join(errors)
+    )
+    return {
+        "ok": ok,
+        "smartscript_ok": smartscript_ok,
+        "hook_receipts_ok": hook_receipts_ok,
+        "s1_receipt_count": s1_count,
+        "s2_receipt_count": s2_count,
+        "detail": detail,
+    }
+
+
+def verify_downstream_pr_readiness(
+    repo_dir: str | Path,
+    *,
+    run_tests: bool = True,
+) -> dict[str, Any]:
+    """Verify git branch hygiene, clean tree, tests, and airlock for PR readiness."""
+    repo_path = Path(repo_dir).expanduser().resolve()
+    errors: list[str] = []
+
+    branch = ""
+    head_sha = ""
+    working_tree_clean = False
+    tests_ok = False
+    airlock_ok = False
+
+    if not _is_git_repo(repo_path):
+        errors.append(f"Not a git repository: {repo_path}")
+        return {
+            "ok": False,
+            "pr_ready": False,
+            "branch": branch,
+            "head_sha": head_sha,
+            "working_tree_clean": working_tree_clean,
+            "tests_ok": tests_ok,
+            "airlock_ok": airlock_ok,
+            "errors": errors,
+        }
+
+    branch_proc = _run_git_cmd(repo_path, ("rev-parse", "--abbrev-ref", "HEAD"))
+    if branch_proc.returncode == 0:
+        branch = branch_proc.stdout.strip()
+    if branch in _DISALLOWED_PR_BRANCHES:
+        errors.append(
+            f"Current branch '{branch}' is not PR-ready (must be a feature branch, not main/master/detached)."
+        )
+
+    sha_proc = _run_git_cmd(repo_path, ("rev-parse", "HEAD"))
+    if sha_proc.returncode == 0:
+        head_sha = sha_proc.stdout.strip()
+    else:
+        errors.append("Unable to resolve HEAD commit SHA.")
+
+    count_proc = _run_git_cmd(repo_path, ("rev-list", "--count", "HEAD"))
+    commit_count = 0
+    if count_proc.returncode == 0:
+        try:
+            commit_count = int(count_proc.stdout.strip())
+        except ValueError:
+            commit_count = 0
+    if commit_count < 1:
+        errors.append("Repository has zero commits on HEAD.")
+
+    status_proc = _run_git_cmd(repo_path, ("status", "--porcelain"))
+    if status_proc.returncode == 0:
+        working_tree_clean = status_proc.stdout.strip() == ""
+        if not working_tree_clean:
+            errors.append("Working tree is dirty (uncommitted or untracked files present).")
+    else:
+        errors.append(f"git status failed: {status_proc.stderr.strip()}")
+
+    if run_tests and (repo_path / "tests").is_dir():
+        test_proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        tests_ok = test_proc.returncode == 0
+        if not tests_ok:
+            tail = (test_proc.stdout + "\n" + test_proc.stderr).strip()[-300:]
+            errors.append(f"pytest failed (exit {test_proc.returncode}): {tail}")
+    else:
+        tests_ok = True
+
+    airlock = evaluate_public_private_airlock(repo_path)
+    airlock_ok = bool(airlock.get("ok"))
+    if not airlock_ok:
+        errors.append(
+            f"Public/private airlock blocked with {len(airlock.get('violations') or [])} violation(s)."
+        )
+
+    pr_ready = not errors and working_tree_clean and tests_ok and airlock_ok
+    return {
+        "ok": pr_ready,
+        "pr_ready": pr_ready,
+        "branch": branch,
+        "head_sha": head_sha,
+        "working_tree_clean": working_tree_clean,
+        "tests_ok": tests_ok,
+        "airlock_ok": airlock_ok,
+        "errors": errors,
+    }
+
+
+def run_downstream_repo_mission_dogfood(
+    downstream_repo: str | Path,
+    *,
+    ops_dir: str | Path | None = None,
+    run_tests: bool = True,
+    expected_major: int = 5,
+) -> dict[str, Any]:
+    """Run all 4 autonomous downstream repo mission dogfood pillars."""
+    started = time.perf_counter()
+    repo_path = Path(downstream_repo).expanduser().resolve()
+
+    v5_upgrade_parity = verify_downstream_v5_upgrade_parity(
+        repo_path, expected_major=expected_major
+    )
+    smartscripts_and_hooks = verify_downstream_smartscripts_and_hooks(
+        repo_path, ops_dir=ops_dir
+    )
+    pr_readiness = verify_downstream_pr_readiness(repo_path, run_tests=run_tests)
+    public_private_airlock = evaluate_public_private_airlock(repo_path)
+
+    pillars = {
+        "v5_upgrade_parity": v5_upgrade_parity,
+        "smartscripts_and_hooks": smartscripts_and_hooks,
+        "pr_readiness": pr_readiness,
+        "public_private_airlock": public_private_airlock,
+    }
+    ok = all(pillar.get("ok") is True for pillar in pillars.values())
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+        "downstream_repo": str(repo_path),
+        "pillars": pillars,
+        "airlock": public_private_airlock,
+        "pr_readiness_receipt": pr_readiness,
+        "elapsed_ms": round(elapsed_ms, 2),
+    }
+
+
+def _check_downstream_repo_mission_dogfood(tmp_root: Path) -> dict[str, Any]:
+    """Gate check proving clean dogfood pass AND fail-closed airlock rejection."""
+    name = "downstream_repo_mission_dogfood"
+    try:
+        import fractalpus
+
+        clean_repo = tmp_root / "dogfood_clean"
+        clean_repo.mkdir(parents=True, exist_ok=True)
+        for cmd in (
+            ("init",),
+            ("config", "user.name", "Fractalpus Gate"),
+            ("config", "user.email", "gate@example.invalid"),
+            ("checkout", "-b", "main"),
+        ):
+            proc = _run_git_cmd(clean_repo, cmd)
+            if proc.returncode != 0:
+                return _make_check(
+                    name,
+                    False,
+                    f"git {' '.join(cmd)} failed: {proc.stderr.strip()}",
+                )
+
+        _write_text(clean_repo / ".gitignore", ".ops/\n__pycache__/\n.pytest_cache/\n")
+        _write_text(
+            clean_repo / "sample_pkg" / "__init__.py",
+            "def greet() -> str:\n    return 'ok'\n",
+        )
+        _write_text(
+            clean_repo / "tests" / "test_sample.py",
+            "from sample_pkg import greet\n\n\ndef test_greet() -> None:\n    assert greet() == 'ok'\n",
+        )
+        _run_git_cmd(clean_repo, ("add", "-A"))
+        commit_proc = _run_git_cmd(clean_repo, ("commit", "-m", "chore: initial commit"))
+        if commit_proc.returncode != 0:
+            return _make_check(
+                name,
+                False,
+                f"git commit failed: {commit_proc.stderr.strip()}",
+            )
+        _run_git_cmd(clean_repo, ("checkout", "-b", "feat/downstream-mission"))
+
+        _write_text(
+            clean_repo / ".ops" / "fractalpus.json",
+            json.dumps({"version": str(fractalpus.__version__)}, indent=2) + "\n",
+        )
+        _write_text(
+            clean_repo / ".ops" / "hook_receipts.jsonl",
+            "\n".join(
+                [
+                    json.dumps({"tier": "S1", "hook": "s1_pre_edit", "status": "ok"}),
+                    json.dumps({"tier": "S2", "hook": "s2_post_verify", "status": "ok"}),
+                ]
+            )
+            + "\n",
+        )
+
+        clean_result = run_downstream_repo_mission_dogfood(
+            clean_repo,
+            run_tests=False,
+        )
+
+        # Fail-closed airlock verification on a separate sterile repo
+        blocked_repo = tmp_root / "dogfood_airlock_blocked"
+        blocked_repo.mkdir(parents=True, exist_ok=True)
+        _run_git_cmd(blocked_repo, ("init",))
+        synthetic_secret = _OPENAI_KEY_PREFIX + "proj-" + ("a" * 32)
+        _write_text(blocked_repo / "leak.txt", f"token={synthetic_secret}\n")
+        _run_git_cmd(blocked_repo, ("add", "leak.txt"))
+        blocked_result = evaluate_public_private_airlock(blocked_repo)
+
+        clean_ok = clean_result.get("ok") is True
+        fail_closed_ok = (
+            blocked_result.get("ok") is False
+            and blocked_result.get("airlock_status") == "blocked"
+            and len(blocked_result.get("violations") or []) >= 1
+        )
+        ok = clean_ok and fail_closed_ok
+        errors: list[str] = []
+        if not clean_ok:
+            errors.append(f"clean downstream dogfood failed: {clean_result.get('pillars')}")
+        if not fail_closed_ok:
+            errors.append(f"airlock did not fail closed on synthetic secret: {blocked_result}")
+        detail = (
+            "Clean downstream repo dogfood passed all 4 pillars and airlock failed closed on synthetic leak."
+            if ok
+            else "; ".join(errors)
+        )
+        return _make_check(
+            name,
+            ok,
+            detail,
+            {
+                "clean_ok": clean_ok,
+                "fail_closed_ok": fail_closed_ok,
+                "blocked_violation_count": len(blocked_result.get("violations") or []),
+            },
+        )
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+        return _make_check(name, False, f"Unexpected error: {type(exc).__name__}: {exc}")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.downstream_transfer_gate",
@@ -988,6 +1690,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Repository root to inspect (defaults to checkout root or bundled plugin root).",
     )
     parser.add_argument(
+        "--downstream-repo",
+        default=None,
+        help="Run the autonomous downstream repo mission dogfood & airlock against PATH.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit full structured JSON report.",
@@ -997,6 +1704,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _format_human(result: dict[str, Any]) -> str:
     status = "PASS" if result["ok"] else "FAIL"
+    if "pillars" in result:
+        lines = [
+            (
+                f"Downstream Repo Mission Dogfood: {status} "
+                f"({result['downstream_repo']}, {result['elapsed_ms']} ms)"
+            )
+        ]
+        for pillar_name, pillar in result["pillars"].items():
+            mark = "PASS" if pillar.get("ok") else "FAIL"
+            detail = pillar.get("detail") or (
+                f"airlock_status={pillar.get('airlock_status')}"
+                if "airlock_status" in pillar
+                else f"pr_ready={pillar.get('pr_ready')}"
+            )
+            lines.append(f"  [{mark}] {pillar_name}: {detail}")
+        return "\n".join(lines)
     lines = [
         f"Downstream Transferability Gate: {status} "
         f"({result['passed_checks']}/{result['total_checks']} passed, {result['elapsed_ms']} ms)"
@@ -1010,7 +1733,10 @@ def _format_human(result: dict[str, Any]) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``python -m fractalpus.downstream_transfer_gate``."""
     args = _build_parser().parse_args(argv)
-    result = run_downstream_transfer_gate(repo_root=args.repo_root)
+    if args.downstream_repo:
+        result = run_downstream_repo_mission_dogfood(args.downstream_repo)
+    else:
+        result = run_downstream_transfer_gate(repo_root=args.repo_root)
     if args.json:
         print(json.dumps(result, indent=2))
     else:

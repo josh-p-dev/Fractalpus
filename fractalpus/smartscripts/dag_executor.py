@@ -84,6 +84,7 @@ from fractalpus.smartscripts.dag import (
 )
 from fractalpus.smartscripts.jev_s1_adapter import (
     ConformalGate,
+    JevQuestionPack,
     ask_s1_pack,
 )
 from fractalpus.smartscripts.native_portal_bridge import (
@@ -832,6 +833,7 @@ class HybridDagExecutor:
         subplaybook_executor: Callable[..., Any] | None = None,
         subplaybook_composer: Any | None = None,
         s2_handler: Callable[..., Any] | None = None,
+        motor_handler: Callable[..., Any] | None = None,
         embedded_s2_fn: Callable[..., dict[str, Any]] | None = None,
         agentic_engine: Any | None = None,
         openrouter_base_url: str | None = None,
@@ -886,6 +888,7 @@ class HybridDagExecutor:
         self.subplaybook_executor = subplaybook_executor
         self.subplaybook_composer = subplaybook_composer
         self.s2_handler = s2_handler
+        self.motor_handler = motor_handler
         self.embedded_s2_fn = embedded_s2_fn
         self.agentic_engine = agentic_engine
         self.openrouter_base_url = openrouter_base_url
@@ -935,6 +938,16 @@ class HybridDagExecutor:
         self.ops_dir = Path(ops_dir) if ops_dir is not None else None
         self.merkle_ledger_path = Path(merkle_ledger_path) if merkle_ledger_path is not None else None
         self.enable_causal_blame = bool(enable_causal_blame)
+
+    def _get_effective_s2_handler(self) -> Callable[..., Any] | None:
+        if self.s2_handler is not None:
+            return self.s2_handler
+        try:
+            from fractalpus.smartscripts.s2_providers import build_default_s2_handler
+
+            return build_default_s2_handler(repo_root=self.repo_root)
+        except Exception:
+            return None
 
     def _plan_to_frontier_manifest(self, plan: DagPlan) -> dict[str, Any]:
         steps: list[dict[str, Any]] = []
@@ -1500,6 +1513,10 @@ class HybridDagExecutor:
                 return self._run_agentic_explore_node(node, wave_index=wave_index, context=context, outputs=outputs, node_breakers=node_breakers, t0=t0), new_skips
             if kind == "escalate_s2":
                 return self._run_escalate_s2_node(node, wave_index=wave_index, context=context, node_breakers=node_breakers, t0=t0), new_skips
+            if kind == "multimodal_s2":
+                return self._run_multimodal_s2_node(node, wave_index=wave_index, context=context, outputs=outputs, node_breakers=node_breakers, t0=t0), new_skips
+            if kind == "ghost_hands_act":
+                return self._run_ghost_hands_act_node(node, wave_index=wave_index, context=context, node_breakers=node_breakers, t0=t0), new_skips
             if kind == "det":
                 return _mk_receipt(node, wave_index, "tier0_det", "ok", t0, node_breakers, output=self._run_det_node(node, context)), new_skips
             if kind == "call":
@@ -1678,10 +1695,36 @@ class HybridDagExecutor:
         t0: float,
     ) -> NodeExecutionReceipt:
         model_id = str(node.spec.get("model_id", HOSTED_JEV_MODEL_ID))
+        is_packed = (
+            ("questions" in node.spec and node.spec["questions"] is not None)
+            or ("question_pack" in node.spec and node.spec["question_pack"] is not None)
+        )
+        wire_questions: Any = node.spec.get("questions", ())
+        if is_packed:
+            raw_questions = (
+                node.spec.get("questions")
+                if node.spec.get("questions") is not None
+                else node.spec.get("question_pack")
+            )
+            normalized_qs: list[dict[str, Any]] = []
+            if isinstance(raw_questions, Sequence) and not isinstance(raw_questions, (str, bytes)):
+                for item in raw_questions:
+                    if isinstance(item, Mapping):
+                        q = dict(item)
+                        if "type" not in q and "wire_type" in q:
+                            q["type"] = q["wire_type"]
+                        normalized_qs.append(q)
+                    else:
+                        normalized_qs.append(item)  # type: ignore[arg-type]
+            pack = JevQuestionPack(
+                questions=normalized_qs,
+                reverse_choices=bool(node.spec.get("debias_choice", True)),
+            )
+            wire_questions = pack.to_wire_questions()
         try:
             decision = ask_s1_pack(
                 node.spec.get("state", context.get("state", {})),
-                node.spec.get("questions", ()),
+                wire_questions,
                 model=model_id,
                 budget_ledger=self.budget_ledger,
                 budget_scope=self.budget_scope,
@@ -1694,12 +1737,37 @@ class HybridDagExecutor:
         in_tok, out_tok = int(decision.input_tokens or 0), int(decision.output_tokens or 0)
         status, tri_state = "ok", decision.tri_state
         output: dict[str, Any] = {"answer": decision.answer, "skipped_reason": decision.skipped_reason, "answered_model": decision.answered_model}
+        if is_packed:
+            raw_vrs = getattr(decision, "verification_records", None) or {}
+            serialized_vrs: dict[str, Any] = {}
+            score_mad_confidence: dict[str, Any] = {}
+            if isinstance(raw_vrs, Mapping):
+                for qid, rec in raw_vrs.items():
+                    if callable(getattr(rec, "to_dict", None)):
+                        serialized_vrs[str(qid)] = rec.to_dict()
+                    elif is_dataclass(rec) and not isinstance(rec, type):
+                        serialized_vrs[str(qid)] = asdict(rec)
+                    else:
+                        serialized_vrs[str(qid)] = rec
+                    mad_conf = getattr(rec, "mad_confidence", None)
+                    if mad_conf is not None:
+                        score_mad_confidence[str(qid)] = mad_conf
+            output["per_question_confidences"] = dict(getattr(decision, "per_question_confidences", {}) or {})
+            output["per_question_answers"] = dict(getattr(decision, "per_question_answers", {}) or {})
+            output["verification_records"] = serialized_vrs
+            output["score_mad_confidence"] = score_mad_confidence
+            output["debiasing"] = {
+                "enabled": bool(node.spec.get("debias_choice", True)),
+                "packing_mode": node.spec.get("packing_mode"),
+                "ecoc_config": node.spec.get("ecoc_config"),
+            }
         if decision.status == "error" or (decision.skipped_reason and decision.answer is None):
             status, tri_state = "escalated", "escalate"
-            if self.s2_handler is not None:
+            handler = self._get_effective_s2_handler()
+            if handler is not None:
                 route_info = resolve_escalate_s2_route(gear=node.spec.get("gear"), tier=str(node.spec.get("tier", "peer_sniper")))
                 output["escalation_route"] = route_info
-                output["s2_result"] = self.s2_handler(node, context, route_info)
+                output["s2_result"] = handler(node, context, route_info)
         return _mk_receipt(
             node, wave_index, "tier2_jev_s1", status, t0, node_breakers,
             tokens_used=in_tok + out_tok, input_tokens=in_tok, output_tokens=out_tok,
@@ -1896,9 +1964,178 @@ class HybridDagExecutor:
         t0: float,
     ) -> NodeExecutionReceipt:
         route_info = resolve_escalate_s2_route(gear=node.spec.get("gear"), tier=str(node.spec.get("tier", "peer_sniper")))
-        if self.s2_handler is not None:
-            return _mk_receipt(node, wave_index, "tier3_escalate_s2", "ok", t0, node_breakers, output={"route": route_info, "result": self.s2_handler(node, context, route_info)})
-        return _mk_receipt(node, wave_index, "tier3_escalate_s2", "escalated", t0, node_breakers, output={"route": route_info})
+        handler = self._get_effective_s2_handler()
+        if handler is not None:
+            res = handler(node, context, route_info)
+            if isinstance(res, Mapping) and str(res.get("status", "ok")).lower() in {"error", "unavailable", "unconfigured"}:
+                return _mk_receipt(
+                    node, wave_index, "tier3_escalate_s2", "escalated", t0, node_breakers,
+                    output={"route": route_info, "result": res},
+                    error=str(res.get("error") or res.get("status")),
+                )
+            return _mk_receipt(node, wave_index, "tier3_escalate_s2", "ok", t0, node_breakers, output={"route": route_info, "result": res})
+        return _mk_receipt(node, wave_index, "tier3_escalate_s2", "escalated", t0, node_breakers, output={"route": route_info}, error="s2_handler_unavailable")
+
+    def _run_multimodal_s2_node(
+        self,
+        node: DagNode,
+        *,
+        wave_index: int,
+        context: Mapping[str, Any],
+        outputs: Mapping[str, Any],
+        node_breakers: list[dict[str, Any]],
+        t0: float,
+    ) -> NodeExecutionReceipt:
+        spec = node.spec
+        template = str(spec.get("prompt_template") or spec.get("prompt") or "")
+
+        class _SafeDict(dict[str, Any]):
+            def __missing__(self, key: str) -> str:
+                return "{" + key + "}"
+
+        rendered_prompt = template.format_map(_SafeDict({**context, **outputs}))
+        route_info = resolve_escalate_s2_route(gear=spec.get("gear"), tier=str(spec.get("tier", "peer_sniper")))
+        handler = self._get_effective_s2_handler()
+        if handler is None:
+            return _mk_receipt(
+                node, wave_index, "tier3_multimodal_s2", "escalated", t0, node_breakers,
+                tri_state="escalate",
+                output={
+                    "provider_id": None,
+                    "modalities": list(spec.get("require_modalities") or ()),
+                    "output": None,
+                    "g8_verdict": "escalate",
+                    "archived": False,
+                    "s2_role": spec.get("s2_role"),
+                },
+                error="s2_handler_unavailable",
+            )
+        node_proxy = types.SimpleNamespace(
+            id=node.id,
+            kind=node.kind,
+            depends_on=node.depends_on,
+            spec={**spec, "prompt": rendered_prompt},
+        )
+        raw_resp = handler(node_proxy, context, route_info)
+        resp_map = dict(raw_resp) if isinstance(raw_resp, Mapping) else {"status": "ok", "payload": raw_resp}
+        resp_status = str(resp_map.get("status", "ok")).lower()
+        payload = resp_map.get("payload", resp_map.get("raw_text", raw_resp))
+        provider_id = resp_map.get("provider_id")
+        modalities = list(resp_map.get("modalities") or spec.get("require_modalities") or ())
+        archived = bool(resp_map.get("archived", False))
+        valid_g8 = {"proceed", "escalate", "hold", "revise"}
+        payload_g8 = str(payload.get("g8_verdict")).lower() if isinstance(payload, Mapping) and payload.get("g8_verdict") is not None else None
+        resp_g8 = str(resp_map.get("g8_verdict")).lower() if resp_map.get("g8_verdict") is not None else None
+        if payload_g8 in valid_g8:
+            g8_verdict = payload_g8
+        elif resp_g8 in valid_g8:
+            g8_verdict = resp_g8
+        else:
+            g8_verdict = "proceed" if resp_status == "ok" else "escalate"
+        return _mk_receipt(
+            node, wave_index, "tier3_multimodal_s2",
+            "ok" if resp_status == "ok" else "escalated",
+            t0, node_breakers,
+            estimated_cost_usd=float(resp_map.get("cost_usd", 0.0) or 0.0),
+            model_id=str(resp_map["model"]) if resp_map.get("model") else None,
+            tri_state=g8_verdict,
+            output={
+                "provider_id": provider_id,
+                "modalities": modalities,
+                "output": payload,
+                "g8_verdict": g8_verdict,
+                "archived": archived,
+                "s2_role": spec.get("s2_role"),
+                "ephemeral_cid": resp_map.get("ephemeral_cid"),
+                "receipt_sha256": resp_map.get("receipt_sha256"),
+            },
+            error=resp_map.get("error") if resp_status != "ok" else None,
+        )
+
+    def _run_ghost_hands_act_node(
+        self,
+        node: DagNode,
+        *,
+        wave_index: int,
+        context: Mapping[str, Any],
+        node_breakers: list[dict[str, Any]],
+        t0: float,
+    ) -> NodeExecutionReceipt:
+        spec = node.spec
+        action = spec.get("action")
+        channel = spec.get("channel")
+        target = spec.get("target")
+        expected_post_state = spec.get("expected_post_state")
+        deopt_policy = (
+            dict(spec["deopt_policy"])
+            if isinstance(spec.get("deopt_policy"), Mapping)
+            else {"on_selector_drift": "abort_fail_closed", "fallback_vision": False, "emit_deopt_bailout": True}
+        )
+        if callable(self.motor_handler):
+            raw_res = self.motor_handler(node, context)
+        else:
+            raw_res = {"status": "unavailable", "error": "motor_handler_unavailable"}
+        res_map = dict(raw_res) if isinstance(raw_res, Mapping) else {"status": "ok", "result": raw_res}
+        res_status = str(res_map.get("status", "ok")).lower()
+        is_drift = bool(
+            res_map.get("selector_drift")
+            or res_map.get("target_missing")
+            or res_status in {"selector_drift", "target_missing", "not_found"}
+        )
+        if is_drift:
+            drift_reason = str(res_map.get("reason") or res_map.get("error") or res_status)
+            drift_action = str(deopt_policy.get("on_selector_drift", "abort_fail_closed"))
+            fallback_vision = bool(deopt_policy.get("fallback_vision", False))
+            deopt_receipt: dict[str, Any] = {
+                "deopt_bailout": True,
+                "reason": drift_reason,
+                "fallback_tier": drift_action,
+            }
+            if drift_action == "escalate_jev_s1" and fallback_vision:
+                jd = ask_s1_pack(
+                    {"action": action, "target": target, "drift_reason": drift_reason, "context": context.get("state", {})},
+                    [{"id": "target_located", "type": "noul", "instructions": f"Is the intended target {target!r} visible for action {action!r}?"}],
+                    model=HOSTED_JEV_MODEL_ID,
+                    budget_ledger=self.budget_ledger,
+                    budget_scope=self.budget_scope,
+                    conformal_gate=self.conformal_gate,
+                    ask_pack_fn=self.ask_pack_fn,
+                )
+                deopt_receipt["vision_result"] = {"status": jd.status, "answer": jd.answer, "tri_state": jd.tri_state}
+                return _mk_receipt(
+                    node, wave_index, "tier0_motor", "escalated", t0, node_breakers,
+                    tri_state="escalate",
+                    output={**deopt_receipt, "channel": channel, "action": action, "target": target},
+                    error=drift_reason,
+                )
+            if drift_action == "escalate_multimodal_s2" and fallback_vision:
+                s2 = self._get_effective_s2_handler()
+                deopt_receipt["vision_result"] = s2(node, context, resolve_escalate_s2_route()) if s2 is not None else None
+                return _mk_receipt(
+                    node, wave_index, "tier0_motor", "escalated", t0, node_breakers,
+                    tri_state="escalate",
+                    output={**deopt_receipt, "channel": channel, "action": action, "target": target},
+                    error=drift_reason,
+                )
+            return _mk_receipt(
+                node, wave_index, "tier0_motor", "blocked", t0, node_breakers,
+                tri_state="hold",
+                output={**deopt_receipt, "channel": channel, "action": action, "target": target},
+                error=drift_reason,
+            )
+        ok = res_status == "ok"
+        return _mk_receipt(
+            node, wave_index, "tier0_motor", "ok" if ok else "error", t0, node_breakers,
+            output={
+                "action": action,
+                "channel": channel,
+                "target": target,
+                "result": res_map,
+                "expected_post_state": expected_post_state,
+                "deopt_bailout": False,
+            },
+            error=None if ok else str(res_map.get("error") or res_status),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1912,6 +2149,8 @@ _MISSING = object()
 _TIER_TO_TRAJECTORY_STEP: dict[str, tuple[str, str]] = {
     "tier2_jev_s1": ("system1_judge", "judge"),
     "tier3_escalate_s2": ("system2_escalate", "escalate"),
+    "tier3_multimodal_s2": ("system2_escalate", "multimodal"),
+    "tier0_motor": ("desktop", "act"),
     "tier_2_5_embedded_s2": ("system2_escalate", "solve"),
     "tier_2_5_agentic_explore": ("system2_escalate", "explore"),
 }

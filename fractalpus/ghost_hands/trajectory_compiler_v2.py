@@ -16,7 +16,7 @@ import copy
 import json
 import os
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -63,11 +63,87 @@ from fractalpus.smartscripts.dag import (
     DagPlan,
     DagValidationError,
     canonical_hash,
+    lift_plan,
 )
 
 COMPILER_VERSION = "2.0.0"
 
 _STAGE_ORDER: tuple[str, ...] = ("parameterize", "synthesize_loops", "fallback_hooks")
+
+_ALLOWED_DEOPT_STRATEGIES: frozenset[str] = frozenset(
+    {"escalate_jev_s1", "escalate_multimodal_s2", "abort_fail_closed"}
+)
+_ALLOWED_ACTION_CHANNELS: frozenset[str] = frozenset(
+    {"native_api", "post_message", "uia", "send_input"}
+)
+_ALLOWED_JEV_WIRE_TYPES: frozenset[str] = frozenset({"noul", "choice", "score", "box"})
+_ALLOWED_S2_ROLES: frozenset[str] = frozenset(
+    {"compile_dag", "synthesize_jev_pack", "temporal_critic", "heal_atlas"}
+)
+_BANNED_DEOPT_REGEX_KEYS: frozenset[str] = frozenset(
+    {"regex", "verdict_regex", "semantic_regex", "pattern", "match_regex"}
+)
+
+
+def build_default_deopt_policy(
+    *,
+    on_selector_drift: str = "escalate_jev_s1",
+    fallback_vision: bool = True,
+    emit_deopt_bailout: bool = True,
+) -> dict[str, Any]:
+    """Build a GATE-05 compliant ``deopt_policy`` dict (zero regex verdicts)."""
+    strategy = str(on_selector_drift).strip().lower()
+    if strategy not in _ALLOWED_DEOPT_STRATEGIES:
+        raise ValueError(
+            f"Invalid on_selector_drift {on_selector_drift!r}; "
+            f"expected one of {sorted(_ALLOWED_DEOPT_STRATEGIES)}"
+        )
+    return {
+        "on_selector_drift": strategy,
+        "fallback_vision": bool(fallback_vision),
+        "emit_deopt_bailout": bool(emit_deopt_bailout),
+    }
+
+
+def _validate_deopt_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(policy, Mapping) or not policy:
+        raise ValueError("deopt_policy must be a non-empty mapping")
+    normalized = copy.deepcopy(dict(policy))
+    bad_keys = sorted(k for k in normalized if str(k).strip().lower() in _BANNED_DEOPT_REGEX_KEYS)
+    if bad_keys:
+        raise ValueError(
+            f"deopt_policy must not contain regex semantic verdict keys: {bad_keys}"
+        )
+    strategy = str(normalized.get("on_selector_drift", "")).strip().lower()
+    if strategy not in _ALLOWED_DEOPT_STRATEGIES:
+        raise ValueError(
+            f"Invalid deopt_policy.on_selector_drift {normalized.get('on_selector_drift')!r}; "
+            f"expected one of {sorted(_ALLOWED_DEOPT_STRATEGIES)}"
+        )
+    normalized["on_selector_drift"] = strategy
+    normalized.setdefault("fallback_vision", True)
+    normalized.setdefault("emit_deopt_bailout", True)
+    return normalized
+
+
+def _validate_jev_questions(
+    questions: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    if isinstance(questions, (str, bytes)) or not isinstance(questions, Sequence) or not questions:
+        raise ValueError("jev_questions must be a non-empty sequence of mappings")
+    validated: list[dict[str, Any]] = []
+    for idx, q in enumerate(questions):
+        if not isinstance(q, Mapping):
+            raise TypeError(f"jev_questions[{idx}] must be a mapping")
+        q_copy = copy.deepcopy(dict(q))
+        wire_type = q_copy.get("wire_type")
+        if wire_type not in _ALLOWED_JEV_WIRE_TYPES:
+            raise ValueError(
+                f"jev_questions[{idx}]: invalid wire_type {wire_type!r}; "
+                f"allowed={sorted(_ALLOWED_JEV_WIRE_TYPES)} ('json' is forbidden)"
+            )
+        validated.append(q_copy)
+    return validated
 
 _BUILTIN_CELL_TYPES = (
     ParameterizerCell,
@@ -204,8 +280,39 @@ class TrajectoryCompilerV2:
         pack_name: str | None = None,
         loop_policy: LoopPolicy | None = None,
         extra_params: Mapping[str, Any] | None = None,
+        emit_ghost_hands_act: bool = True,
+        deopt_policy: Mapping[str, Any] | None = None,
+        include_jev_s1: bool = False,
+        jev_questions: Sequence[Mapping[str, Any]] | None = None,
+        include_multimodal_s2: bool = False,
+        s2_role: str = "heal_atlas",
+        s2_prompt_template: str | None = None,
+        preferred_provider: str | None = None,
+        default_channel: str | None = None,
     ) -> CompiledSmartScriptV2:
         """Compile a ``TrajectoryRecord`` or raw mapping into a validated ``smartscript.v2`` pack."""
+        resolved_deopt_policy = (
+            _validate_deopt_policy(deopt_policy)
+            if deopt_policy is not None
+            else build_default_deopt_policy()
+        )
+        if default_channel is not None:
+            norm_default_channel = str(default_channel).strip().lower()
+            if norm_default_channel not in _ALLOWED_ACTION_CHANNELS:
+                raise ValueError(
+                    f"Unsupported default_channel {default_channel!r}; "
+                    f"expected one of {sorted(_ALLOWED_ACTION_CHANNELS)}"
+                )
+        else:
+            norm_default_channel = None
+
+        norm_s2_role = str(s2_role).strip().lower()
+        if norm_s2_role not in _ALLOWED_S2_ROLES:
+            raise ValueError(
+                f"Unsupported s2_role {s2_role!r}; "
+                f"expected one of {sorted(_ALLOWED_S2_ROLES)}"
+            )
+
         redacted = _extract_redacted_record(trajectory)
         resolved_pack_name = (
             pack_name.strip()
@@ -307,9 +414,49 @@ class TrajectoryCompilerV2:
                 "input_name": str(step.get("input_name") or ""),
                 "is_secret": bool(step.get("is_secret", False)),
             }
+
+            if emit_ghost_hands_act:
+                step_deopt = (
+                    _validate_deopt_policy(step["deopt_policy"])
+                    if isinstance(step.get("deopt_policy"), Mapping)
+                    else copy.deepcopy(resolved_deopt_policy)
+                )
+                spec["deopt_policy"] = step_deopt
+                step_channel_raw = step.get("channel") or norm_default_channel
+                if step_channel_raw is not None:
+                    step_channel = str(step_channel_raw).strip().lower()
+                    if step_channel in _ALLOWED_ACTION_CHANNELS:
+                        spec["channel"] = step_channel
+                target: dict[str, Any] = {}
+                if spec["selector"]:
+                    target["selector"] = spec["selector"]
+                if spec["uia_anchor"] is not None:
+                    target["uia_anchor"] = copy.deepcopy(spec["uia_anchor"])
+                if spec["dom_anchor"] is not None:
+                    target["dom_anchor"] = copy.deepcopy(spec["dom_anchor"])
+                if spec["url_template"]:
+                    target["url_template"] = spec["url_template"]
+                if target:
+                    spec["target"] = target
+                args_dict: dict[str, Any] = {"step_index": step_index}
+                if spec["value_template"]:
+                    args_dict["value_template"] = spec["value_template"]
+                if spec["url_template"]:
+                    args_dict["url_template"] = spec["url_template"]
+                if spec["hotkey"]:
+                    args_dict["hotkey"] = spec["hotkey"]
+                if spec["input_name"]:
+                    args_dict["input_name"] = spec["input_name"]
+                if requires_tier_b_pause:
+                    args_dict["requires_tier_b_pause"] = True
+                spec["args"] = args_dict
+                node_kind = "ghost_hands_act"
+            else:
+                node_kind = "det"
+
             node: dict[str, Any] = {
                 "id": node_id,
-                "kind": "det",
+                "kind": node_kind,
                 "depends_on": depends_on,
                 "optional_stub": False,
                 "spec": spec,
@@ -318,6 +465,84 @@ class TrajectoryCompilerV2:
             }
             nodes.append(node)
             topo_order.append(node_id)
+
+        if include_jev_s1 or jev_questions is not None:
+            questions = (
+                _validate_jev_questions(jev_questions)
+                if jev_questions is not None
+                else [
+                    {
+                        "id": "post_state_matches",
+                        "wire_type": "noul",
+                        "prompt": (
+                            f"Verify post-action UI state matches expected outcome "
+                            f"for compiled trajectory '{resolved_pack_name}'."
+                        ),
+                    },
+                    {
+                        "id": "ui_drift_action",
+                        "wire_type": "choice",
+                        "options": ["proceed", "revise", "hold", "escalate"],
+                        "prompt": (
+                            f"Classify any UI layout drift after executing "
+                            f"'{resolved_pack_name}'."
+                        ),
+                    },
+                ]
+            )
+            jev_node_id = f"verify_{plan_id}_s1"
+            if jev_node_id in used_node_ids:
+                jev_node_id = f"verify_{plan_id}_s1_{len(used_node_ids)}"
+            used_node_ids.add(jev_node_id)
+            nodes.append(
+                {
+                    "id": jev_node_id,
+                    "kind": "jev_s1",
+                    "depends_on": [prev_node_id] if prev_node_id is not None else [],
+                    "optional_stub": False,
+                    "spec": {
+                        "trigger": "on_post_action",
+                        "questions": questions,
+                        "plan_id": plan_id,
+                    },
+                }
+            )
+            topo_order.append(jev_node_id)
+            prev_node_id = jev_node_id
+
+        if include_multimodal_s2:
+            prompt_tmpl = (
+                s2_prompt_template.strip()
+                if isinstance(s2_prompt_template, str) and s2_prompt_template.strip()
+                else (
+                    f"Analyze any deopt bailout or UI drift for compiled pack "
+                    f"'{resolved_pack_name}' and propose a healed smartscript.v2 patch."
+                )
+            )
+            s2_spec: dict[str, Any] = {
+                "prompt_template": prompt_tmpl,
+                "s2_role": norm_s2_role,
+                "output_schema": "json_object",
+                "plan_id": plan_id,
+            }
+            if preferred_provider is not None and str(preferred_provider).strip():
+                s2_spec["preferred_provider"] = str(preferred_provider).strip()
+
+            s2_node_id = f"heal_{plan_id}_s2"
+            if s2_node_id in used_node_ids:
+                s2_node_id = f"heal_{plan_id}_s2_{len(used_node_ids)}"
+            used_node_ids.add(s2_node_id)
+            nodes.append(
+                {
+                    "id": s2_node_id,
+                    "kind": "multimodal_s2",
+                    "depends_on": [prev_node_id] if prev_node_id is not None else [],
+                    "optional_stub": False,
+                    "spec": s2_spec,
+                }
+            )
+            topo_order.append(s2_node_id)
+            prev_node_id = s2_node_id
 
         valid_node_ids = set(topo_order)
         fallback_hooks = _normalize_fallback_hooks(
@@ -377,8 +602,11 @@ class TrajectoryCompilerV2:
             },
         }
 
-        # Strict schema validation.
-        DagPlan.from_dict(pack)
+        # Strict schema validation via lift_plan + validate_smartscript_v2_pack.
+        try:
+            lift_plan(pack)
+        except DagValidationError:
+            DagPlan.from_dict(pack)
         is_valid, reason = validate_smartscript_v2_pack(pack)
         if not is_valid:
             raise DagValidationError(f"Invalid smartscript.v2 pack: {reason}")
@@ -471,6 +699,15 @@ def compile_trajectory_v2(
     pack_name: str | None = None,
     loop_policy: LoopPolicy | None = None,
     extra_params: Mapping[str, Any] | None = None,
+    emit_ghost_hands_act: bool = True,
+    deopt_policy: Mapping[str, Any] | None = None,
+    include_jev_s1: bool = False,
+    jev_questions: Sequence[Mapping[str, Any]] | None = None,
+    include_multimodal_s2: bool = False,
+    s2_role: str = "heal_atlas",
+    s2_prompt_template: str | None = None,
+    preferred_provider: str | None = None,
+    default_channel: str | None = None,
 ) -> CompiledSmartScriptV2:
     """Convenience wrapper around :meth:`TrajectoryCompilerV2.compile`."""
     return TrajectoryCompilerV2().compile(
@@ -478,6 +715,15 @@ def compile_trajectory_v2(
         pack_name=pack_name,
         loop_policy=loop_policy,
         extra_params=extra_params,
+        emit_ghost_hands_act=emit_ghost_hands_act,
+        deopt_policy=deopt_policy,
+        include_jev_s1=include_jev_s1,
+        jev_questions=jev_questions,
+        include_multimodal_s2=include_multimodal_s2,
+        s2_role=s2_role,
+        s2_prompt_template=s2_prompt_template,
+        preferred_provider=preferred_provider,
+        default_channel=default_channel,
     )
 
 
@@ -493,6 +739,7 @@ __all__ = [
     "COMPILER_VERSION",
     "CompiledSmartScriptV2",
     "TrajectoryCompilerV2",
+    "build_default_deopt_policy",
     "compile_trajectory_v2",
     "verify_trajectory_replay_v2",
 ]

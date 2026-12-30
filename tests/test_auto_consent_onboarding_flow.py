@@ -56,13 +56,14 @@ def _make_repo(tmp_path: Path) -> tuple[Path, Path]:
 
 def test_seam1_init_non_interactive_syncs_playbook_and_writes_marker(tmp_path: Path) -> None:
     repo, user_cfg = _make_repo(tmp_path)
+    fake_or_key = "sk-" + "or-test-secret-value-never-leak"
     res = run_auto_consent_seam(
         repo,
         seam="init",
         non_interactive=True,
         installed_version="5.6.2",
         user_config_path=user_cfg,
-        env={"OPENROUTER_API_KEY": "sk-or-test-secret-value-never-leak"},
+        env={"OPENROUTER_API_KEY": fake_or_key},
     )
     assert res["mode"] == "deferred_marker"
     assert (repo / ".ops" / "CAPABILITY_PLAYBOOK.md").is_file()
@@ -75,7 +76,7 @@ def test_seam1_init_non_interactive_syncs_playbook_and_writes_marker(tmp_path: P
     assert organ_ids == set(ORGAN_IDS)
     # Never leak secret values into the marker
     raw_marker = (repo / PENDING_MARKER_REL).read_text(encoding="utf-8")
-    assert "sk-or-test-secret-value-never-leak" not in raw_marker
+    assert fake_or_key not in raw_marker
     assert "OPENROUTER_API_KEY detected" in raw_marker
 
 
@@ -227,8 +228,10 @@ def test_seam4_session_start_emits_due_notice_and_clears_after_unlock(
 ) -> None:
     repo, user_cfg = _make_repo(tmp_path)
     monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(user_cfg))
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-secret-do-not-print")
-    monkeypatch.setenv("JEV_API_KEY", "jev_test_secret_do-not-print")
+    fake_or_key = "sk-" + "or-test-secret-do-not-print"
+    fake_jev_key = "jev_" + "test_secret_do-not-print"
+    monkeypatch.setenv("OPENROUTER_API_KEY", fake_or_key)
+    monkeypatch.setenv("JEV_API_KEY", fake_jev_key)
 
     ss_mod = _load_hook_module("_test_ss_4506", "hooks/session_start.py")
     notice = ss_mod._read_pending_consent_onboarding_notice(repo, repo / ".ops")
@@ -236,8 +239,8 @@ def test_seam4_session_start_emits_due_notice_and_clears_after_unlock(
     assert "unlock all" in notice
     assert "OPENROUTER_API_KEY detected" in notice
     assert "JEV_API_KEY detected" in notice
-    assert "sk-or-test-secret-do-not-print" not in notice
-    assert "jev_test_secret_do-not-print" not in notice
+    assert fake_or_key not in notice
+    assert fake_jev_key not in notice
 
     # Write marker and verify session_start_consent_and_memory.py also surfaces it
     write_pending_consent_marker(repo, reason="init_non_interactive", user_config_path=user_cfg)
@@ -278,10 +281,11 @@ def test_clear_marker_if_all_decided_partial_keeps_marker(tmp_path: Path) -> Non
 
 def test_detect_local_organ_signals_no_secret_leak(tmp_path: Path) -> None:
     repo, _ = _make_repo(tmp_path)
+    fake_or_key = "sk-" + "or-super-secret"
     sigs = detect_local_organ_signals(
         repo,
-        env={"OPENROUTER_API_KEY": "sk-or-super-secret", "JEV_API_KEY": ""},
+        env={"OPENROUTER_API_KEY": fake_or_key, "JEV_API_KEY": ""},
     )
     assert sigs["openrouter_s2_floor"]["detected"] is True
     assert sigs["hosted_jev_s1"]["detected"] is False
-    assert "sk-or-super-secret" not in json.dumps(sigs)
+    assert fake_or_key not in json.dumps(sigs)

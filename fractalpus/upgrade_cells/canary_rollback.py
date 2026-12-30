@@ -499,6 +499,16 @@ def _count_files(directory: Path) -> int:
     return total
 
 
+def resolve_plugin_backup_root(live_dir: Path | str) -> Path:
+    """Resolve the out-of-band backup/staging root outside ``plugins/``."""
+    live = Path(live_dir)
+    plugins_dir = live.parent
+    plugins_parent = plugins_dir.parent
+    if plugins_parent == plugins_dir:
+        return plugins_dir / ".fractalpus-plugin-state" / "backups"
+    return plugins_parent / ".fractalpus-plugin-state" / "backups"
+
+
 def create_install_backup(
     live_dir: Path | str,
     backup_dir: Path | str,
@@ -577,11 +587,13 @@ def restore_install_backup(
         }
 
     token = f"{os.getpid()}.{os.urandom(4).hex()}"
-    tmp_new = live.parent / f".{live.name}.rollback_new.{token}"
-    tmp_old = live.parent / f".{live.name}.rollback_old.{token}"
+    staging_root = resolve_plugin_backup_root(live)
+    tmp_new = staging_root / f".{live.name}.rollback_new.{token}"
+    tmp_old = staging_root / f".{live.name}.rollback_old.{token}"
 
     try:
         live.parent.mkdir(parents=True, exist_ok=True)
+        staging_root.mkdir(parents=True, exist_ok=True)
         shutil.copytree(backup, tmp_new, symlinks=True)
     except Exception as exc:  # noqa: BLE001
         if tmp_new.exists():
@@ -620,7 +632,7 @@ def restore_install_backup(
         live_missing = not live.exists()
         if live_missing:
             # Preserve recovery material and write a recovery journal (B1-09).
-            journal_path = live.parent / f".{live.name}.rollback_journal.json"
+            journal_path = staging_root / f".{live.name}.rollback_journal.json"
             journal_payload = {
                 "timestamp_utc": _utc_now_iso(),
                 "live_dir": str(live),
@@ -731,7 +743,8 @@ def apply_upgrade_with_canary_rollback(
     if backup_dir is not None:
         bkp = Path(backup_dir)
     else:
-        bkp = live.parent / f".{live.name}.backup.{os.getpid()}.{os.urandom(4).hex()}"
+        backup_root = resolve_plugin_backup_root(live)
+        bkp = backup_root / f".{live.name}.backup.{os.getpid()}.{os.urandom(4).hex()}"
         created_temp_backup = True
 
     receipt: dict[str, Any] = {
@@ -1178,6 +1191,7 @@ __all__ = [
     "parse_sha256sums",
     "prune_legacy_skills",
     "recycle_stale_mcp_before_swap",
+    "resolve_plugin_backup_root",
     "restore_install_backup",
     "run_five_point_canary",
     "safe_extract_zip",

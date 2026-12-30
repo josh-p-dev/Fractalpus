@@ -45,6 +45,7 @@ REQUIRED_HOOKS_JSON_SCRIPTS: frozenset[str] = frozenset({"session_start.py"}) | 
 DELEGATED_HOOKS: frozenset[str] = frozenset(
     {
         "composition_reflex_hook.py",
+        "hook_daemon.py",
         "native_cutover.py",
         "native_hook_shim.py",
         "stop_truth_check_hook.py",

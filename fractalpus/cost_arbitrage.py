@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from .jev_receipt_lock import compute_receipt_hash
 
 SCHEMA_VERSION = "cost_arbitrage.v1"
 VALID_SINCE_WINDOWS: tuple[str, ...] = ("24h", "7d", "all")
@@ -58,6 +61,191 @@ _SAVINGS_KEYS: tuple[str, ...] = (
 )
 
 _INVOKED_STATES = frozenset({"invoked", "started", "start", "pending"})
+_GENESIS_PREV_SHA256 = "0" * 64
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Conservative per-call frontier baseline estimates (USD/call) for
+# deterministic offload savings delta calculation.
+_FRONTIER_BASELINE_PER_CALL_USD: dict[str, float] = {
+    "s0": 0.015,
+    "s1": 0.012,
+    "s2": 0.008,
+}
+
+
+def _resolve_ops_dir(root: Path) -> Path:
+    """Prefer ``<root>/.ops`` if present so isolated fixtures stay local.
+
+    Only fall back to ``config_loader.resolve_ops_root`` for linked git
+    worktrees (where ``<root>/.git`` is a file pointing at the primary repo)
+    so unrelated parent directories (e.g. ``Temp/.ops``) never leak into
+    empty-repo callers or tests.
+    """
+    local_ops = root / ".ops"
+    if local_ops.is_dir():
+        return local_ops
+    if (root / ".git").is_file():
+        try:
+            from fractalpus.config_loader import resolve_ops_root
+
+            resolved = resolve_ops_root(root)
+            if isinstance(resolved, Path) and resolved.is_dir():
+                return resolved
+        except (ImportError, OSError, RuntimeError, ValueError):
+            return local_ops
+    return local_ops
+
+
+def _is_cache_hit(record: Mapping[str, Any]) -> bool:
+    """Return True when a Jev S1 or OpenRouter S2 record indicates a cache hit."""
+    if record.get("cache_hit") is True:
+        return True
+    for key in ("cached_tokens", "cache_read_input_tokens"):
+        if _safe_nonneg_float(record.get(key)) > 0.0:
+            return True
+    for nested_key in ("usage", "cost", "billing", "detail", "details", "metadata"):
+        nested = record.get(nested_key)
+        if isinstance(nested, Mapping):
+            if nested.get("cache_hit") is True:
+                return True
+            for key in ("cached_tokens", "cache_read_input_tokens"):
+                if _safe_nonneg_float(nested.get(key)) > 0.0:
+                    return True
+    return _extract_first_amount(record, _SAVINGS_KEYS) > 0.0
+
+
+def _empty_jev_chain() -> dict[str, Any]:
+    return {
+        "observed": False,
+        "total_chained": 0,
+        "verified_links": 0,
+        "broken_links": 0,
+        "concurrent_append_forks": 0,
+        "tampered_records": 0,
+        "orphan_links": 0,
+        "diagnosis": "no_chained_receipts",
+        "valid": False,
+        "head_sha256": "",
+    }
+
+
+def _classify_chain_diagnosis(
+    *,
+    total_chained: int,
+    broken_links: int,
+    concurrent_append_forks: int,
+    tampered_records: int,
+    orphan_links: int,
+) -> str:
+    if total_chained == 0:
+        return "no_chained_receipts"
+    if broken_links == 0 and tampered_records == 0:
+        return "valid"
+    classes = [
+        name
+        for name, count in (
+            ("payload_tamper", tampered_records),
+            ("concurrent_append_forks", concurrent_append_forks),
+            ("orphan_links", orphan_links),
+        )
+        if count > 0
+    ]
+    if len(classes) == 1:
+        return classes[0]
+    if len(classes) > 1:
+        return "mixed_integrity_issues"
+    return "broken_links"
+
+
+def _verify_jev_hash_chain(path: Path) -> dict[str, Any]:
+    """Verify ``prev_receipt_sha256`` -> ``receipt_sha256`` links in ``jev_receipts.jsonl``.
+
+    Distinguishes:
+      - **concurrent_append_forks**: ``prev_receipt_sha256`` references a previously
+        seen valid ``receipt_sha256`` (or genesis) instead of the immediately
+        preceding record — typical of pre-lock concurrent writers.
+      - **tampered_records**: a 64-hex ``receipt_sha256`` does not match the
+        recomputed canonical SHA-256 of the record payload.
+      - **orphan_links**: ``prev_receipt_sha256`` references an unknown/missing hash
+        not previously seen in the ledger.
+    """
+    total_chained = 0
+    verified_links = 0
+    broken_links = 0
+    concurrent_append_forks = 0
+    tampered_records = 0
+    orphan_links = 0
+    seen_valid_hashes: set[str] = {_GENESIS_PREV_SHA256}
+    prev_expected: str | None = None
+    head_sha256 = ""
+
+    for rec in _iter_jsonl_records(path):
+        rec_sha = rec.get("receipt_sha256")
+        prev_sha = rec.get("prev_receipt_sha256")
+        if not (isinstance(rec_sha, str) and rec_sha.strip()):
+            continue
+        if not (isinstance(prev_sha, str) and prev_sha.strip()):
+            continue
+        rec_sha = rec_sha.strip()
+        prev_sha = prev_sha.strip()
+        total_chained += 1
+
+        payload_ok = True
+        is_canonical_receipt = bool(
+            isinstance(rec.get("schema_version"), str)
+            and rec.get("schema_version", "").strip()
+            and isinstance(rec.get("call_id"), str)
+            and rec.get("call_id", "").strip()
+        )
+        if is_canonical_receipt and _SHA256_HEX_RE.match(rec_sha):
+            try:
+                recomputed = compute_receipt_hash(rec)
+            except (TypeError, ValueError):
+                recomputed = ""
+            if recomputed != rec_sha:
+                payload_ok = False
+                tampered_records += 1
+
+        expected = _GENESIS_PREV_SHA256 if prev_expected is None else prev_expected
+        if prev_sha == expected:
+            if payload_ok:
+                verified_links += 1
+            else:
+                broken_links += 1
+        else:
+            broken_links += 1
+            if prev_sha in seen_valid_hashes:
+                concurrent_append_forks += 1
+            else:
+                orphan_links += 1
+
+        if payload_ok:
+            seen_valid_hashes.add(rec_sha)
+        prev_expected = rec_sha
+        head_sha256 = rec_sha
+
+    if total_chained == 0:
+        return _empty_jev_chain()
+
+    diagnosis = _classify_chain_diagnosis(
+        total_chained=total_chained,
+        broken_links=broken_links,
+        concurrent_append_forks=concurrent_append_forks,
+        tampered_records=tampered_records,
+        orphan_links=orphan_links,
+    )
+    return {
+        "observed": True,
+        "total_chained": total_chained,
+        "verified_links": verified_links,
+        "broken_links": broken_links,
+        "concurrent_append_forks": concurrent_append_forks,
+        "tampered_records": tampered_records,
+        "orphan_links": orphan_links,
+        "diagnosis": diagnosis,
+        "valid": broken_links == 0 and tampered_records == 0,
+        "head_sha256": head_sha256,
+    }
 
 
 def _utc_now(now: datetime | None) -> datetime:
@@ -316,10 +504,12 @@ def collect_cost_arbitrage(
     ref_now = _utc_now(now)
     cutoff = _parse_cutoff(since, ref_now)
     root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
-    ops_dir = root / ".ops"
+    ops_dir = _resolve_ops_dir(root)
 
     buckets: dict[str, dict[str, Any]] = {key: _empty_bucket() for key in SOURCE_KEYS}
     scanned_sets: dict[str, set[str]] = {key: set() for key in SOURCE_KEYS}
+    jev_chain = _empty_jev_chain()
+    s1_s2_cache_hits = 0
 
     def _mark_scanned(source_key: str, path: Path) -> None:
         label = _rel_label(path, root)
@@ -328,6 +518,11 @@ def collect_cost_arbitrage(
             buckets[source_key]["files_scanned"].append(label)
 
     if ops_dir.is_dir():
+        # Verify Jev receipt hash chain across the full ledger before window filtering.
+        jev_ledger = ops_dir / "jev_receipts.jsonl"
+        if jev_ledger.is_file():
+            jev_chain = _verify_jev_hash_chain(jev_ledger)
+
         # 1. Hosted Jev S1 receipts
         jev_files = _discover_files(
             ops_dir,
@@ -340,6 +535,8 @@ def collect_cost_arbitrage(
                 if not _in_window(rec, cutoff):
                     continue
                 _record_event(buckets["jev_s1"], rec)
+                if _is_cache_hit(rec):
+                    s1_s2_cache_hits += 1
 
         # 2. Shared capability ledger (Blood S0 & SmartScripts S0)
         cap_ledger = ops_dir / "capability_ledger.jsonl"
@@ -415,6 +612,8 @@ def collect_cost_arbitrage(
                     continue
                 if _is_openrouter_row(rec, from_openrouter_file=True):
                     _record_event(buckets["openrouter_s2"], rec)
+                    if _is_cache_hit(rec):
+                        s1_s2_cache_hits += 1
 
         # 6. Check routing_ledger.jsonl strictly for actual OpenRouter S2 cost/cache rows
         routing_ledger = ops_dir / "routing_ledger.jsonl"
@@ -426,32 +625,59 @@ def collect_cost_arbitrage(
                 if not _in_window(rec, cutoff):
                     continue
                 _record_event(buckets["openrouter_s2"], rec)
+                if _is_cache_hit(rec):
+                    s1_s2_cache_hits += 1
 
     sources = {key: _finalize_bucket(buckets[key]) for key in SOURCE_KEYS}
     s0_events = int(sources["smartscripts"]["events"] + sources["blood_s0"]["events"])
     s1_events = int(sources["jev_s1"]["events"])
     s2_events = int(sources["openrouter_s2"]["events"])
+    jev_calls = s1_events
+    s0_blood_zero_cost_calls = int(sources["blood_s0"]["events"])
     total_events = s0_events + s1_events + s2_events
     realized_spend_usd = round(sum(float(src["spend_usd"]) for src in sources.values()), 8)
     cache_savings_usd = round(sum(float(src["cache_savings_usd"]) for src in sources.values()), 8)
+    observed = total_events > 0
 
-    if total_events > 0:
+    if observed:
         s0_ratio = round(s0_events / total_events, 6)
         s1_ratio = round(s1_events / total_events, 6)
         s2_ratio = round(s2_events / total_events, 6)
+        baseline_usd = (
+            s0_events * _FRONTIER_BASELINE_PER_CALL_USD["s0"]
+            + s1_events * _FRONTIER_BASELINE_PER_CALL_USD["s1"]
+            + s2_events * _FRONTIER_BASELINE_PER_CALL_USD["s2"]
+        )
+        offload_delta_usd = max(0.0, baseline_usd - realized_spend_usd)
+        usd_saved = round(max(cache_savings_usd, cache_savings_usd + offload_delta_usd), 6)
     else:
         s0_ratio = 0.0
         s1_ratio = 0.0
         s2_ratio = 0.0
+        usd_saved = 0.0
+
+    s1_s2_events = s1_events + s2_events
+    cache_hit_rate = (
+        round(min(1.0, s1_s2_cache_hits / s1_s2_events), 6) if s1_s2_events > 0 else 0.0
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
         "since": since,
         "generated_at": _format_iso_utc(ref_now),
-        "observed": total_events > 0,
+        "observed": observed,
+        "usd_saved": usd_saved,
+        "cache_hit_rate": cache_hit_rate,
+        "jev_calls": jev_calls,
+        "s0_blood_zero_cost_calls": s0_blood_zero_cost_calls,
+        "jev_chain": jev_chain,
         "totals": {
             "realized_spend_usd": realized_spend_usd,
             "cache_savings_usd": cache_savings_usd,
+            "usd_saved": usd_saved,
+            "cache_hit_rate": cache_hit_rate,
+            "jev_calls": jev_calls,
+            "s0_blood_zero_cost_calls": s0_blood_zero_cost_calls,
             "total_events": total_events,
             "s0_events": s0_events,
             "s1_events": s1_events,
@@ -470,6 +696,7 @@ def format_cost_summary(report: dict[str, Any]) -> str:
     observed = bool(report.get("observed", False))
     totals = report.get("totals") or {}
     sources = report.get("sources") or {}
+    jev_chain = report.get("jev_chain") or {}
 
     lines = [
         f"Fractalpus Cost Arbitrage (window: {since}, observed: {'yes' if observed else 'no'})",
@@ -482,16 +709,43 @@ def format_cost_summary(report: dict[str, Any]) -> str:
         total_events = int(totals.get("total_events", 0))
         spend = float(totals.get("realized_spend_usd", 0.0))
         savings = float(totals.get("cache_savings_usd", 0.0))
+        usd_saved = float(totals.get("usd_saved", report.get("usd_saved", 0.0)))
+        cache_hit_rate = float(totals.get("cache_hit_rate", report.get("cache_hit_rate", 0.0)))
+        jev_calls = int(totals.get("jev_calls", report.get("jev_calls", 0)))
+        blood_calls = int(
+            totals.get(
+                "s0_blood_zero_cost_calls", report.get("s0_blood_zero_cost_calls", 0)
+            )
+        )
         s0_pct = float(totals.get("s0_offload_ratio", 0.0)) * 100.0
         s1_pct = float(totals.get("s1_offload_ratio", 0.0)) * 100.0
         s2_pct = float(totals.get("s2_offload_ratio", 0.0)) * 100.0
         lines.append(
-            f"Totals: events={total_events} | spend=${spend:.6f} | cache_savings=${savings:.6f}"
+            f"Totals: events={total_events} | spend=${spend:.6f} | "
+            f"cache_savings=${savings:.6f} | usd_saved=${usd_saved:.6f} | "
+            f"cache_hit_rate={cache_hit_rate * 100.0:.1f}%"
         )
         lines.append(
             f"Tier split: S0={int(totals.get('s0_events', 0))} ({s0_pct:.1f}%) | "
             f"S1={int(totals.get('s1_events', 0))} ({s1_pct:.1f}%) | "
             f"S2={int(totals.get('s2_events', 0))} ({s2_pct:.1f}%)"
+        )
+        if jev_chain.get("observed"):
+            diag = jev_chain.get("diagnosis", "unknown")
+            chain_status = (
+                f"valid={jev_chain.get('valid', False)} "
+                f"({int(jev_chain.get('verified_links', 0))}/{int(jev_chain.get('total_chained', 0))} verified, "
+                f"{int(jev_chain.get('broken_links', 0))} broken, "
+                f"forks={int(jev_chain.get('concurrent_append_forks', 0))}, "
+                f"tampered={int(jev_chain.get('tampered_records', 0))}, "
+                f"orphans={int(jev_chain.get('orphan_links', 0))}, "
+                f"diagnosis={diag})"
+            )
+        else:
+            chain_status = "unobserved"
+        lines.append(
+            f"Calls: jev_calls={jev_calls} | s0_blood_zero_cost_calls={blood_calls} | "
+            f"jev_chain={chain_status}"
         )
 
     lines.append("Sources:")

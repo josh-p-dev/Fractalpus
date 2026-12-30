@@ -1,4 +1,5 @@
 """CLI cell for `fractalpus upgrade` command and argument parser."""
+# wiring-exempt: reason=CLI cell consumed as upgrade_runner=upgrade_cell.cmd_upgrade in upgrade_cmd.py and registered via cli_cells.__init__.py expiry=2027-06-30
 
 from __future__ import annotations
 
@@ -158,12 +159,56 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         print("error: scripts/migrations.py is unavailable", file=sys.stderr)
         return 1
 
-    plugin_report = refresh_fn(
-        plugin_root=plugin_root,
-        plugins_dir=plugins_dir,
-        mode=effective_mode,
-        dry_run=bool(args.dry_run),
-    )
+    repo_dir_gate = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    force_while_active = bool(getattr(args, "force_while_active", False))
+    recycle_stale_mcp = bool(getattr(args, "recycle_stale_mcp", False))
+    active_shift_gate: dict[str, Any] | None = None
+    if not args.dry_run:
+        try:
+            from fractalpus.upgrade_cells.canary_rollback import (
+                evaluate_active_shift_gate,
+            )
+
+            active_shift_gate = evaluate_active_shift_gate(
+                repo_dir_gate,
+                force_while_active=force_while_active,
+            )
+        except (ImportError, OSError, ValueError, RuntimeError):
+            active_shift_gate = None
+        if (
+            isinstance(active_shift_gate, dict)
+            and active_shift_gate.get("status") == "deferred_active_shifts"
+            and not force_while_active
+        ):
+            deferred_payload: dict[str, Any] = {
+                "ok": True,
+                "changed": False,
+                "status": "deferred_active_shifts",
+                "deferred": True,
+                "dry_run": False,
+                "active_shift_gate": active_shift_gate,
+                "active_shifts": active_shift_gate.get("active_shifts", 0),
+                "active_shift_ids": active_shift_gate.get("active_shift_ids", []),
+                "hint": "Re-run with --force-while-active to proceed despite active bus shifts.",
+            }
+            if args.json:
+                print(json.dumps(deferred_payload, indent=2))
+            else:
+                print(
+                    f"deferred: {deferred_payload['active_shifts']} active bus shift(s) detected. "
+                    "Use --force-while-active to override."
+                )
+            return 0
+
+    refresh_kwargs: dict[str, Any] = {
+        "plugin_root": plugin_root,
+        "plugins_dir": plugins_dir,
+        "mode": effective_mode,
+        "dry_run": bool(args.dry_run),
+    }
+    if recycle_stale_mcp:
+        refresh_kwargs["recycle_stale_mcp"] = True
+    plugin_report = refresh_fn(**refresh_kwargs)
     # Windows WinError 5/32/33 fallback: when directory rename during staged activation
     # is blocked by sibling sessions, fall back to bounded-retry in-place atomic overlay.
     if (
@@ -399,6 +444,52 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
+    # Non-destructive capability migration: activate newly available profile capabilities
+    # parked behind legacy config snapshots while honoring explicit user opt-outs.
+    capability_migration_result: dict[str, Any] | None = None
+    if not mig_has_err_fn(mig_report) and lockfile_error is None:
+        try:
+            from fractalpus.onboarding_cells.profile_activation import (
+                run_non_destructive_capability_migration,
+            )
+
+            capability_migration_result = run_non_destructive_capability_migration(
+                repo_dir,
+                dry_run=bool(args.dry_run),
+            )
+        except Exception:
+            capability_migration_result = None
+
+    # Seam 2: Sync .ops/CAPABILITY_PLAYBOOK.md & run incremental consent onboarding for unasked organs
+    consent_seam_result: dict[str, Any] | None = None
+    if not args.dry_run and not mig_has_err_fn(mig_report) and lockfile_error is None:
+        try:
+            from fractalpus.onboarding_cells.auto_consent_flow import run_auto_consent_seam
+
+            prev_ver = str(plugin_report.get("version_before") or "")
+            new_ver = str(
+                plugin_report.get("version_after")
+                or get_ver_fn(plugin_root)
+                or ""
+            )
+            non_inter = bool(
+                getattr(args, "yes", False)
+                or getattr(args, "non_interactive", False)
+                or getattr(args, "json", False)
+            )
+            no_consent = bool(getattr(args, "no_consent", False))
+            consent_seam_result = run_auto_consent_seam(
+                repo_dir,
+                seam="upgrade",
+                non_interactive=non_inter,
+                no_consent=no_consent,
+                previous_version=prev_ver,
+                installed_version=new_ver,
+                print_fn=print,
+            )
+        except Exception:
+            consent_seam_result = None
+
     prefix = "[dry-run] " if args.dry_run else ""
     actions: list[str] = []
     if plugin_report.get("changed"):
@@ -431,8 +522,22 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         "actions": actions,
         "warnings": warnings,
     }
+    if isinstance(active_shift_gate, dict) and active_shift_gate.get("forced_while_active"):
+        payload["forced_while_active"] = True
+        payload["active_shifts"] = active_shift_gate.get("active_shifts", 0)
+        payload["active_shift_ids"] = active_shift_gate.get("active_shift_ids", [])
+    if "legacy_skills_pruned" in plugin_report:
+        payload["legacy_skills_pruned"] = plugin_report["legacy_skills_pruned"]
+    if "skills_pruned" in plugin_report:
+        payload["skills_pruned"] = plugin_report["skills_pruned"]
+    if "mcp_recycled" in plugin_report:
+        payload["mcp_recycled"] = plugin_report["mcp_recycled"]
     if lockfile_error is not None:
         payload["error"] = f"lockfile update failed: {lockfile_error}"
+    if consent_seam_result is not None:
+        payload["consent_onboarding"] = consent_seam_result
+    if capability_migration_result is not None:
+        payload["capability_migration"] = capability_migration_result
 
     has_error = lockfile_error is not None or mig_has_err_fn(mig_report)
 
@@ -466,6 +571,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         for w in warnings:
             print(f"  ! {w}")
     print(f"Modified files to commit: {', '.join(modified_files) if modified_files else '(none)'}")
+    if capability_migration_result and capability_migration_result.get("summary"):
+        print(capability_migration_result["summary"])
     print(f"  {MIGRATION_NOTE_V1_2}")
     print("Result:", "ERROR" if has_error else ("CHANGES PLANNED" if (args.dry_run and payload["changed"]) else "OK"))
     return 1 if has_error else 0
@@ -545,6 +652,19 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | None = None) -> None:
         action="store_true",
         help="Force rebuilding and staging unified native Blood binary during --local-main.",
     )
+    p_upgrade.add_argument(
+        "--force-while-active",
+        action="store_true",
+        help="Proceed with upgrade even when active bus shifts are detected (logs forced_while_active receipt).",
+    )
+    p_upgrade.add_argument(
+        "--recycle-stale-mcp",
+        action="store_true",
+        help="Recycle stale fractalpus mcp serve processes by exact PID before plugin swap.",
+    )
+    p_upgrade.add_argument("-y", "--yes", action="store_true", default=False, help="Non-interactive mode: never block on stdin; defer consent onboarding marker for first live session.")
+    p_upgrade.add_argument("--non-interactive", dest="non_interactive", action="store_true", default=False, help="Run non-interactively without prompting for consent; write pending marker instead.")
+    p_upgrade.add_argument("--no-consent", dest="no_consent", action="store_true", default=False, help="Skip interactive consent switchboard prompt during upgrade.")
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
 

@@ -1,0 +1,329 @@
+"""Release train orchestration runner."""
+
+from __future__ import annotations
+
+import datetime
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from .changelog import build_structured_changelog, render_markdown_changelog
+from .ci_gate import CIStatus, StatusProvider, check_ci_status
+from .git_history import (
+    compute_next_version,
+    find_latest_tag,
+    get_head_sha,
+    list_unreleased_commits,
+    resolve_github_repo,
+)
+from .parity_hook import run_pre_tag_parity_gate
+from .policy import ReleaseTrainPolicy, load_policy
+from .receipts import write_receipt
+
+REASON_READY = "ready"
+REASON_BELOW_MIN_COMMITS = "below_min_commits"
+REASON_COOLDOWN_ACTIVE = "cooldown_active"
+REASON_CI_NOT_GREEN = "ci_not_green"
+REASON_NO_UNRELEASED_COMMITS = "no_unreleased_commits"
+REASON_PARITY_FAILED = "parity_failed"
+REASON_DISABLED = "disabled"
+
+
+def _parse_iso_ts(raw: str | None) -> datetime.datetime | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
+
+def _evaluate_policy_state(
+    repo_root: Path,
+    *,
+    policy: ReleaseTrainPolicy,
+    branch: str,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    latest_tag, latest_sv, latest_tag_ts = find_latest_tag(
+        repo_root,
+        prefix=policy.tag_prefix,
+    )
+    commits = list_unreleased_commits(
+        repo_root,
+        since_tag=latest_tag,
+        branch=branch,
+    )
+    head_sha = get_head_sha(repo_root, branch=branch)
+    next_tag: str | None = None
+    bump_kind: str | None = None
+    if commits:
+        next_tag, bump_kind = compute_next_version(
+            latest_sv,
+            commits,
+            prefix=policy.tag_prefix,
+        )
+
+    current_time = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=datetime.timezone.utc)
+
+    cooldown_remaining = 0
+    if policy.cooldown_seconds > 0 and latest_tag_ts:
+        tag_dt = _parse_iso_ts(latest_tag_ts)
+        if tag_dt is not None:
+            elapsed = (current_time - tag_dt).total_seconds()
+            if elapsed < policy.cooldown_seconds:
+                cooldown_remaining = int(policy.cooldown_seconds - elapsed)
+
+    return {
+        "repo_root": str(repo_root),
+        "branch": branch,
+        "head_sha": head_sha,
+        "latest_tag": latest_tag,
+        "latest_version": str(latest_sv) if latest_sv is not None else None,
+        "latest_tag_timestamp": latest_tag_ts,
+        "unreleased_commit_count": len(commits),
+        "commits": commits,
+        "next_tag": next_tag,
+        "bump_kind": bump_kind,
+        "cooldown_remaining_seconds": cooldown_remaining,
+    }
+
+
+def get_status(
+    repo_root: Path,
+    *,
+    branch: str | None = None,
+    policy: ReleaseTrainPolicy | None = None,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Return current release train status without creating tags or receipts."""
+    root = Path(repo_root).resolve()
+    active_policy = policy if policy is not None else load_policy(root)
+    target_branch = branch or active_policy.branch
+    state = _evaluate_policy_state(
+        root,
+        policy=active_policy,
+        branch=target_branch,
+        now=now,
+    )
+    return {
+        "repo_root": state["repo_root"],
+        "branch": state["branch"],
+        "head_sha": state["head_sha"],
+        "latest_tag": state["latest_tag"],
+        "latest_version": state["latest_version"],
+        "latest_tag_timestamp": state["latest_tag_timestamp"],
+        "unreleased_commit_count": state["unreleased_commit_count"],
+        "next_tag": state["next_tag"],
+        "bump_kind": state["bump_kind"],
+        "cooldown_remaining_seconds": state["cooldown_remaining_seconds"],
+        "policy": active_policy.to_dict(),
+    }
+
+
+def generate_changelog(
+    repo_root: Path,
+    *,
+    branch: str | None = None,
+    policy: ReleaseTrainPolicy | None = None,
+    github_repo: str = "",
+) -> dict[str, Any]:
+    """Build structured and Markdown changelog for unreleased commits."""
+    root = Path(repo_root).resolve()
+    active_policy = policy if policy is not None else load_policy(root)
+    target_branch = branch or active_policy.branch
+    state = _evaluate_policy_state(root, policy=active_policy, branch=target_branch)
+    resolved_repo = (
+        github_repo.strip()
+        or active_policy.github_repo
+        or resolve_github_repo(root, remote=active_policy.remote)
+    )
+    structured = build_structured_changelog(
+        state["commits"],
+        version=state["next_tag"],
+        previous_tag=state["latest_tag"],
+        github_repo=resolved_repo,
+    )
+    return {
+        "structured": structured,
+        "markdown": render_markdown_changelog(structured),
+    }
+
+
+def plan_release(
+    repo_root: Path,
+    *,
+    branch: str | None = None,
+    policy: ReleaseTrainPolicy | None = None,
+    ci_provider: StatusProvider | None = None,
+    now: datetime.datetime | None = None,
+    run_parity: bool = True,
+) -> dict[str, Any]:
+    """Evaluate release readiness without mutating git tags."""
+    root = Path(repo_root).resolve()
+    active_policy = policy if policy is not None else load_policy(root)
+    target_branch = branch or active_policy.branch
+    state = _evaluate_policy_state(
+        root,
+        policy=active_policy,
+        branch=target_branch,
+        now=now,
+    )
+
+    reason = REASON_READY
+    ready = True
+
+    if not active_policy.enabled:
+        ready = False
+        reason = REASON_DISABLED
+    elif state["unreleased_commit_count"] == 0:
+        ready = False
+        reason = REASON_NO_UNRELEASED_COMMITS
+    elif state["unreleased_commit_count"] < active_policy.min_commits:
+        ready = False
+        reason = REASON_BELOW_MIN_COMMITS
+    elif state["cooldown_remaining_seconds"] > 0:
+        ready = False
+        reason = REASON_COOLDOWN_ACTIVE
+
+    ci_status: CIStatus | None = None
+    if active_policy.require_ci_green:
+        ci_status = check_ci_status(
+            root,
+            branch=target_branch,
+            provider=ci_provider,
+            github_repo=active_policy.github_repo,
+        )
+        if ready and not ci_status.green:
+            ready = False
+            reason = REASON_CI_NOT_GREEN
+
+    parity_result_dict: dict[str, Any] | None = None
+    if run_parity and active_policy.require_parity:
+        expected_ver = (
+            state["next_tag"].lstrip(active_policy.tag_prefix)
+            if state["next_tag"] and active_policy.tag_prefix
+            else state["next_tag"]
+        )
+        parity_res = run_pre_tag_parity_gate(root, expected_version=expected_ver)
+        parity_result_dict = parity_res.to_dict()
+        if ready and not parity_res.ok:
+            ready = False
+            reason = REASON_PARITY_FAILED
+
+    resolved_repo = active_policy.github_repo or resolve_github_repo(
+        root,
+        remote=active_policy.remote,
+    )
+    structured_changelog = build_structured_changelog(
+        state["commits"],
+        version=state["next_tag"],
+        previous_tag=state["latest_tag"],
+        github_repo=resolved_repo,
+    )
+
+    return {
+        "ready": ready,
+        "ok": ready,
+        "decision": "ready" if ready else "blocked",
+        "reason": reason,
+        "repo_root": state["repo_root"],
+        "branch": state["branch"],
+        "head_sha": state["head_sha"],
+        "latest_tag": state["latest_tag"],
+        "latest_version": state["latest_version"],
+        "next_tag": state["next_tag"],
+        "bump_kind": state["bump_kind"],
+        "unreleased_commit_count": state["unreleased_commit_count"],
+        "cooldown_remaining_seconds": state["cooldown_remaining_seconds"],
+        "ci_status": ci_status.to_dict() if ci_status is not None else None,
+        "parity": parity_result_dict,
+        "changelog": structured_changelog,
+        "changelog_markdown": render_markdown_changelog(structured_changelog),
+        "policy": active_policy.to_dict(),
+    }
+
+
+def run_release(
+    repo_root: Path,
+    *,
+    branch: str | None = None,
+    execute: bool = False,
+    policy: ReleaseTrainPolicy | None = None,
+    ci_provider: StatusProvider | None = None,
+    now: datetime.datetime | None = None,
+    run_parity: bool = True,
+    push_tag: bool = False,
+) -> dict[str, Any]:
+    """Plan and optionally execute a micro-release train tag, writing a receipt."""
+    root = Path(repo_root).resolve()
+    active_policy = policy if policy is not None else load_policy(root)
+    plan = plan_release(
+        root,
+        branch=branch,
+        policy=active_policy,
+        ci_provider=ci_provider,
+        now=now,
+        run_parity=run_parity,
+    )
+
+    tag_created = False
+    tag_pushed = False
+    tag_error = ""
+
+    if execute and plan["ready"] and plan["next_tag"]:
+        tag_name = str(plan["next_tag"])
+        message = f"Release {tag_name}\n\n{plan['changelog_markdown']}"
+        proc = subprocess.run(
+            ["git", "-C", str(root), "tag", "-a", tag_name, "-m", message],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode == 0:
+            tag_created = True
+            if push_tag:
+                push_proc = subprocess.run(
+                    ["git", "-C", str(root), "push", active_policy.remote, tag_name],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                if push_proc.returncode == 0:
+                    tag_pushed = True
+                else:
+                    tag_error = (push_proc.stderr or push_proc.stdout).strip()
+        else:
+            tag_error = (proc.stderr or proc.stdout).strip()
+
+    result: dict[str, Any] = {
+        **plan,
+        "execute": execute,
+        "dry_run": not execute,
+        "executed": bool(execute and tag_created),
+        "tag_created": tag_created,
+        "tag_pushed": tag_pushed,
+        "tag_error": tag_error,
+        "timestamp": (
+            now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+        ).isoformat(),
+    }
+    receipt_path = write_receipt(
+        root,
+        result,
+        receipt_dir=active_policy.receipt_dir,
+    )
+    result["receipt_path"] = str(receipt_path)
+    return result

@@ -523,6 +523,59 @@ def _stage1_trajectory_distillation(
     if not dry_run and activated_count > 0:
         update_capability_index(smartscripts_dir)
 
+    from fractalpus.graveyard_cells.blackboard_compat import (
+        read_blackboard_entries,
+        resolve_blackboard_dir,
+    )
+    from fractalpus.graveyard_cells.github_search import (
+        normalize_keywords,
+        search_graveyard,
+    )
+    from fractalpus.graveyard_cells.wisdom_pipeline import (
+        WisdomPipeline,
+        evaluate_effectiveness,
+    )
+
+    bb_dir: Path | str = ops_path / "blackboard"
+    bb_entries: list[dict[str, Any]] = []
+    bb_kinds: dict[str, int] = {}
+    try:
+        bb_dir = resolve_blackboard_dir(ops_dir=str(ops_path))
+        bb_entries = read_blackboard_entries(
+            ops_dir=str(ops_path), for_injection=True, use_stigmergic=False
+        )
+        for entry in bb_entries:
+            kind = str(entry.get("kind") or "unknown").strip().lower()
+            bb_kinds[kind] = bb_kinds.get(kind, 0) + 1
+    except (OSError, ValueError):
+        bb_entries = []
+        bb_kinds = {}
+
+    motif_names = [str(g["workflow_name"]) for g in qualifying] + [
+        str(r.get("workflow_name") or "") for r in rejected_motifs
+    ]
+    keywords = normalize_keywords(motif_names)
+    matches, warnings = (
+        search_graveyard(ops_path / "graveyard.jsonl", keywords, max_matches=10)
+        if keywords
+        else ([], [])
+    )
+
+    wisdom_summary: dict[str, Any] = {}
+    effective_verified = 0
+    try:
+        pipeline = WisdomPipeline(
+            ledger_path=ops_path / "wisdom_receipts.jsonl",
+            repo_root=ops_path.parent,
+        )
+        wisdom_summary = pipeline.summary()
+        for rec in pipeline.list_receipts():
+            if evaluate_effectiveness(rec).get("effective"):
+                effective_verified += 1
+    except (OSError, ValueError):
+        wisdom_summary = {}
+        effective_verified = 0
+
     elapsed_ms = max(0.001, round((_facade("time", time).perf_counter() - t0) * 1000.0, 3))
     return {
         "status": "ok",
@@ -534,4 +587,21 @@ def _stage1_trajectory_distillation(
         "shadow_verified_count": shadow_verified_count,
         "activated_count": activated_count,
         "rejected_motifs": rejected_motifs,
+        "blackboard_context": {
+            "blackboard_dir": str(bb_dir),
+            "entry_count": len(bb_entries),
+            "kinds": dict(sorted(bb_kinds.items())),
+        },
+        "prior_art_summary": {
+            "keywords": keywords,
+            "match_count": len(matches),
+            "matches": matches,
+            "warnings": warnings,
+        },
+        "wisdom_effectiveness": {
+            "total": wisdom_summary.get("total", 0),
+            "effective_verified": effective_verified,
+            "effect_state_counts": wisdom_summary.get("effect_state_counts", {}),
+            "stage_counts": wisdom_summary.get("stage_counts", {}),
+        },
     }

@@ -148,7 +148,7 @@ def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
         cfg["enabled"] = raw["enabled"] if isinstance(raw["enabled"], bool) else False
     if isinstance(raw.get("channel"), str) and raw["channel"].strip():
         ch = raw["channel"].strip().lower()
-        if ch in ("latest", "main"):
+        if ch in ("latest", "stable", "main", "local-main"):
             cfg["channel"] = ch
     if "check_interval_minutes" in raw:
         try:
@@ -223,7 +223,7 @@ def save_auto_upgrade_config(
         section["check_interval_minutes"] = max(1, int(interval_minutes))
     if allow_major is not None:
         section["allow_major"] = bool(allow_major) if isinstance(allow_major, bool) else False
-    if channel is not None and channel.strip().lower() in ("latest", "main"):
+    if channel is not None and channel.strip().lower() in ("latest", "stable", "main", "local-main"):
         section["channel"] = channel.strip().lower()
     data["auto_upgrade"] = _normalize_config(section)
     _atomic_write_json(target, data)
@@ -622,7 +622,12 @@ def _default_upgrade_runner(
             "changed": False,
             "installed_version": "",
             "canary_ok": None,
+            "canary_checks": [],
             "rolled_back": False,
+            "rollback_ok": False,
+            "backup_preserved_path": "",
+            "wheel_sha256": "",
+            "verified_wheel_path": "",
             "wheel_sha256_verified": False,
             "error": f"{type(exc).__name__}: {exc}",
         }
@@ -642,7 +647,12 @@ def _default_upgrade_runner(
             "changed": False,
             "installed_version": "",
             "canary_ok": None,
+            "canary_checks": [],
             "rolled_back": False,
+            "rollback_ok": False,
+            "backup_preserved_path": "",
+            "wheel_sha256": "",
+            "verified_wheel_path": "",
             "wheel_sha256_verified": False,
             "error": (proc.stderr or "missing_upgrade_receipt").strip()[:500],
         }
@@ -650,7 +660,13 @@ def _default_upgrade_runner(
     changed = parsed.get("changed") is True
     raw_canary = parsed.get("canary_ok")
     canary_ok: bool | None = raw_canary if isinstance(raw_canary, bool) else None
+    raw_checks = parsed.get("canary_checks")
+    canary_checks: list[Any] = list(raw_checks or []) if isinstance(raw_checks, list) else []
     rolled_back = parsed.get("rolled_back") is True
+    rollback_ok = parsed.get("rollback_ok") is True
+    backup_preserved_path = str(parsed.get("backup_preserved_path") or "")
+    wheel_sha256 = str(parsed.get("wheel_sha256") or "")
+    verified_wheel_path = str(parsed.get("verified_wheel_path") or "")
     wheel_verified = parsed.get("wheel_sha256_verified") is True
     actual_ver = str(
         parsed.get("installed_version")
@@ -667,7 +683,12 @@ def _default_upgrade_runner(
         "changed": changed,
         "installed_version": actual_ver,
         "canary_ok": canary_ok,
+        "canary_checks": canary_checks,
         "rolled_back": rolled_back,
+        "rollback_ok": rollback_ok,
+        "backup_preserved_path": backup_preserved_path,
+        "wheel_sha256": wheel_sha256,
+        "verified_wheel_path": verified_wheel_path,
         "wheel_sha256_verified": wheel_verified,
         "error": err,
         "raw": parsed,
@@ -863,6 +884,7 @@ def run_downstream_auto_upgrade(
     repo_root: Path | str | None = None,
     *,
     force: bool = False,
+    force_while_active: bool = False,
     dry_run: bool = False,
     quiet: bool = False,
     user_config_path: Path | None = None,
@@ -907,14 +929,18 @@ def run_downstream_auto_upgrade(
     if not force:
         active_count, active_ids = count_active_shifts(root, shifts_dirs=shifts_dirs)
         if active_count > 0:
-            receipt["ok"] = True
-            receipt["action"] = "deferred_active_shifts"
-            receipt["status"] = "deferred_active_shifts"
-            receipt["skipped_reason"] = "active_shifts"
+            if not force_while_active:
+                receipt["ok"] = True
+                receipt["action"] = "deferred_active_shifts"
+                receipt["status"] = "deferred_active_shifts"
+                receipt["skipped_reason"] = "active_shifts"
+                receipt["active_shifts"] = active_count
+                receipt["active_shift_ids"] = active_ids
+                receipt["reason"] = f"Deferred auto-upgrade while {active_count} bus shift(s) are active"
+                return receipt
+            receipt["forced_while_active"] = True
             receipt["active_shifts"] = active_count
             receipt["active_shift_ids"] = active_ids
-            receipt["reason"] = f"Deferred auto-upgrade while {active_count} bus shift(s) are active"
-            return receipt
 
     with acquire_lock(lock_path) as acquired:
         if not acquired:
@@ -1019,7 +1045,15 @@ def run_downstream_auto_upgrade(
             up_res = runner(target_ref)
         raw_canary = up_res.get("canary_ok")
         receipt["canary_ok"] = raw_canary if isinstance(raw_canary, bool) else None
+        raw_checks = up_res.get("canary_checks")
+        receipt["canary_checks"] = list(raw_checks or []) if isinstance(raw_checks, list) else []
         receipt["rolled_back"] = up_res.get("rolled_back") is True
+        receipt["rollback_ok"] = up_res.get("rollback_ok") is True
+        backup_preserved_path = str(up_res.get("backup_preserved_path") or "")
+        if backup_preserved_path:
+            receipt["backup_preserved_path"] = backup_preserved_path
+        receipt["wheel_sha256"] = str(up_res.get("wheel_sha256") or "")
+        receipt["verified_wheel_path"] = str(up_res.get("verified_wheel_path") or "")
         actual_installed = str(up_res.get("installed_version") or "").strip().lstrip("vV")
         installer_wheel_ok = up_res.get("wheel_sha256_verified") is True
         installer_changed = up_res.get("changed") is True
@@ -1043,6 +1077,47 @@ def run_downstream_auto_upgrade(
                 receipt["upgraded_to"] = actual_installed
                 receipt["installed_version"] = actual_installed
                 receipt["error"] = ""
+                # Seam 3: sync .ops/CAPABILITY_PLAYBOOK.md, run non-destructive capability migration & write pending consent marker
+                if root is not None and root.is_dir():
+                    try:
+                        from fractalpus.onboarding_cells.auto_consent_flow import (
+                            sync_playbook_safe,
+                            write_pending_consent_marker,
+                        )
+                        from fractalpus.onboarding_cells.profile_activation import (
+                            run_non_destructive_capability_migration,
+                        )
+
+                        cap_mig = run_non_destructive_capability_migration(
+                            root,
+                            dry_run=False,
+                            user_config_path=user_config_path,
+                        )
+                        pb_res = sync_playbook_safe(root)
+                        marker_res = write_pending_consent_marker(
+                            root,
+                            reason="auto_upgrade",
+                            installed_version=actual_installed,
+                            previous_version=inst_ver,
+                            user_config_path=user_config_path,
+                        )
+                        receipt["capability_migration"] = {
+                            "changed": bool(cap_mig.get("changed", False)),
+                            "activated": list(cap_mig.get("activated") or []),
+                            "needs_opt_in": list(cap_mig.get("needs_opt_in") or []),
+                            "summary": str(cap_mig.get("summary") or ""),
+                        }
+                        receipt["playbook_sync"] = {
+                            "written": bool(pb_res.get("written", False)),
+                            "in_sync": bool(pb_res.get("in_sync", False)),
+                        }
+                        receipt["consent_marker"] = {
+                            "written": bool(marker_res.get("written", False)),
+                            "unasked_count": int(marker_res.get("unasked_count", 0)),
+                            "auto_upgrade_unasked": bool(marker_res.get("auto_upgrade_unasked", False)),
+                        }
+                    except Exception:  # noqa: BLE001
+                        pass
         else:
             receipt["status"] = "failed"
             receipt["error"] = str(up_res.get("error") or "upgrade_failed")

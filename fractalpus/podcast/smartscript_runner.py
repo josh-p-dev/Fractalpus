@@ -9,8 +9,14 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.podcast.glossary import apply_glossary_to_cuesheet
 from fractalpus.podcast.pipeline import compile_cues, plan_episode, render_episode
 from fractalpus.podcast.tts_providers.router import select_tts_provider
+from fractalpus.podcast.voice_preview import (
+    generate_voice_preview,
+    get_kokoro_voice_pack_status,
+    list_kokoro_voices,
+)
 from fractalpus.smartscripts.pack_loader import load_declarative_pack
 
 __all__ = [
@@ -222,6 +228,7 @@ def run_podcast_studio(
     global_prefs_path: Path | str | None = None,
     glossary_overrides: Mapping[str, str] | None = None,
     preferred_accelerator: str | None = None,
+    emit_voice_previews: bool = False,
 ) -> dict[str, Any]:
     """Execute or dry-run the modular 6-stage ``podcast-studio`` SmartScript."""
     t0 = time.perf_counter()
@@ -287,19 +294,24 @@ def run_podcast_studio(
             else []
         )
     )
+    voice_catalog = list_kokoro_voices()
+    catalog_voice_ids = tuple(
+        str(entry["id"]) for entry in voice_catalog if entry.get("id")
+    )
+    fallback_voice_pool = catalog_voice_ids or DEFAULT_PODCAST_VOICE_POOL
     eff_voices: list[str] = list(raw_voices)
     if len(eff_voices) < eff_host_count:
-        for candidate in DEFAULT_PODCAST_VOICE_POOL:
+        for candidate in fallback_voice_pool:
             if candidate not in eff_voices:
                 eff_voices.append(candidate)
             if len(eff_voices) >= eff_host_count:
                 break
         while len(eff_voices) < eff_host_count:
             eff_voices.append(
-                DEFAULT_PODCAST_VOICE_POOL[len(eff_voices) % len(DEFAULT_PODCAST_VOICE_POOL)]
+                fallback_voice_pool[len(eff_voices) % len(fallback_voice_pool)]
             )
     if not eff_voices:
-        eff_voices = list(DEFAULT_PODCAST_VOICE_POOL[: max(1, eff_host_count)])
+        eff_voices = list(fallback_voice_pool[: max(1, eff_host_count)])
 
     eff_accelerator: str | None
     if preferred_accelerator is not None and str(preferred_accelerator).strip():
@@ -327,6 +339,11 @@ def run_podcast_studio(
         skip_stages=skip_stages,
     )
     routing = select_tts_provider(eff_tts, providers=tts_providers)
+    kokoro_voice_pack_status = (
+        get_kokoro_voice_pack_status()
+        if eff_tts in ("auto", "kokoro_local", "local_first")
+        else None
+    )
 
     effective_config = {
         "topic": topic,
@@ -359,6 +376,9 @@ def run_podcast_studio(
             "plan": plan,
             "stages": stages,
             "tts_routing_receipt": routing,
+            "voice_catalog": voice_catalog,
+            "kokoro_voice_pack_status": kokoro_voice_pack_status,
+            "voice_previews": [],
             "elapsed_seconds": round(time.perf_counter() - t0, 3),
         }
 
@@ -482,13 +502,7 @@ def run_podcast_studio(
             wpm=wpm,
             prefer_native=False,
         )
-        try:
-            from fractalpus.podcast.glossary import apply_glossary_to_cuesheet
-        except ImportError:
-            if glossary_overrides is not None:
-                raise
-        else:
-            cuesheet = apply_glossary_to_cuesheet(cuesheet, overrides=glossary_overrides)
+        cuesheet = apply_glossary_to_cuesheet(cuesheet, overrides=glossary_overrides)
         cuesheet_path.write_text(
             json.dumps(cuesheet, indent=2, sort_keys=True),
             encoding="utf-8",
@@ -615,6 +629,19 @@ def run_podcast_studio(
             )
             player_path = str(player_out)
 
+    voice_previews: list[dict[str, Any]] = []
+    if emit_voice_previews:
+        preview_dir = out / "voice_previews"
+        for voice_id in dict.fromkeys(eff_voices):
+            voice_previews.append(
+                generate_voice_preview(
+                    voice_id,
+                    out_path=preview_dir / f"{voice_id}.wav",
+                    tts_provider=eff_tts,
+                    providers=tts_providers,
+                )
+            )
+
     _persist_stage_artifacts(out, stage_statuses)
 
     ok = bool(portal_receipt.get("ok")) and (
@@ -634,6 +661,9 @@ def run_podcast_studio(
         "stage_statuses": stage_statuses,
         "stage_timings_seconds": stage_timings,
         "tts_routing_receipt": (render_receipt or {}).get("tts_routing_receipt") or routing,
+        "voice_catalog": voice_catalog,
+        "kokoro_voice_pack_status": kokoro_voice_pack_status,
+        "voice_previews": voice_previews,
         "script_path": str(script_path),
         "cuesheet_path": str(cuesheet_path) if cuesheet_path.is_file() else None,
         "player_path": player_path,

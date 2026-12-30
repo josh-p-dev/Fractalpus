@@ -143,9 +143,13 @@ def _candidate_paths(path_str: str, ws_root: Path | None) -> list[str]:
     if ws_root is not None and abs_p is not None:
         try:
             abs_root = ws_root.resolve(strict=False)
-            rel = abs_p.relative_to(abs_root)
-            return [rel.as_posix()]
-        except ValueError:
+            if _path_is_within(abs_p, abs_root):
+                abs_p_str = os.path.normpath(str(abs_p))
+                root_str = os.path.normpath(str(abs_root))
+                if os.path.normcase(abs_p_str) == os.path.normcase(root_str):
+                    return []
+                rel = os.path.relpath(abs_p_str, root_str).replace("\\", "/")
+                return [rel] if rel and rel != "." else []
             cands = [abs_p.as_posix()]
             for parent in abs_p.parents:
                 if (parent / ".git").exists():
@@ -155,7 +159,7 @@ def _candidate_paths(path_str: str, ws_root: Path | None) -> list[str]:
                         pass
                     break
             return cands
-        except OSError:
+        except (OSError, ValueError):
             pass
     norm = posixpath.normpath(raw)
     if norm.startswith("./"):

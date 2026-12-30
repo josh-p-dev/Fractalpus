@@ -10,7 +10,7 @@ and version rollback support.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -19,6 +19,18 @@ import os
 from pathlib import Path
 import threading
 from typing import Any
+
+from fractalpus.eval.faculty_swap_survival_harness import (
+    SubstrateProfile,
+    SwapSurvivalReport,
+    run_swap_survival_harness,
+)
+from fractalpus.eval.legible_faculty_contract import (
+    FacultyBundle,
+    LegibleFacultyContract,
+    validate_bundle,
+    validate_contract,
+)
 
 DEFAULT_FACULTY_REGISTRY_PATH: Path = Path(".ops") / "eval" / "faculties.jsonl"
 GENESIS_DIGEST: str = "0" * 64
@@ -213,9 +225,24 @@ class FacultyRegistry:
         reason: str = "",
     ) -> FacultyRegistryEntry:
         """Persist a new versioned faculty snapshot into the append-only registry."""
+        if isinstance(faculty, FacultyBundle):
+            bundle_validation = validate_bundle(faculty)
+            if not bundle_validation.valid:
+                raise ValueError(
+                    f"invalid_faculty_bundle:{','.join(bundle_validation.violations)}"
+                )
+        elif isinstance(faculty, LegibleFacultyContract):
+            contract_validation = validate_contract(faculty)
+            if not contract_validation.valid:
+                raise ValueError(
+                    f"invalid_faculty_contract:{','.join(contract_validation.violations)}"
+                )
+
         faculty_dict = _coerce_faculty_dict(faculty)
         family = _normalize_family(str(faculty_dict.get("family") or "general_defect"))
-        faculty_id = str(faculty_dict.get("faculty_id") or "").strip()
+        faculty_id = str(
+            faculty_dict.get("faculty_id") or faculty_dict.get("bundle_id") or ""
+        ).strip()
         if not faculty_id:
             faculty_id = f"faculty_{family}_{_sha256_canonical(faculty_dict)[:10]}"
             faculty_dict["faculty_id"] = faculty_id
@@ -243,6 +270,62 @@ class FacultyRegistry:
                 ),
                 reason=str(reason),
             )
+
+    def register_bundle(
+        self,
+        bundle: FacultyBundle,
+        *,
+        family: str = "general_defect",
+        status: str = "candidate",
+        calibration_summary: Mapping[str, Any] | None = None,
+        reason: str = "",
+    ) -> FacultyRegistryEntry:
+        """Validate a portable ``FacultyBundle`` and its contracts before persisting."""
+        bundle_validation = validate_bundle(bundle)
+        if not bundle_validation.valid:
+            raise ValueError(
+                f"invalid_faculty_bundle:{','.join(bundle_validation.violations)}"
+            )
+        for contract in bundle.contracts:
+            contract_validation = validate_contract(contract)
+            if not contract_validation.valid:
+                raise ValueError(
+                    f"invalid_faculty_contract:{','.join(contract_validation.violations)}"
+                )
+
+        sealed = bundle.with_computed_digest()
+        payload: dict[str, Any] = {
+            "faculty_id": sealed.bundle_id,
+            "family": _normalize_family(family),
+            "status": status,
+            "evidence_digest": sealed.evidence_dag_root,
+            "integrity_digest": sealed.integrity_digest,
+            "bundle": sealed.to_dict(),
+        }
+        return self.register(
+            payload,
+            event_type="register_bundle",
+            status=status,
+            calibration_summary=calibration_summary,
+            evidence_digest=sealed.evidence_dag_root,
+            reason=reason or "register_validated_bundle",
+        )
+
+    def verify_swap_survival(
+        self,
+        bundle: FacultyBundle,
+        benchmark_episodes: Sequence[Mapping[str, Any]],
+        *,
+        substrates: Sequence[SubstrateProfile] | None = None,
+        invariance_tolerance: float = 1.0,
+    ) -> SwapSurvivalReport:
+        """Run the #365 swap-out survival harness on a bundle across substrates."""
+        return run_swap_survival_harness(
+            bundle,
+            benchmark_episodes,
+            substrates=substrates,
+            invariance_tolerance=invariance_tolerance,
+        )
 
     def record_meta_upgrade(
         self,

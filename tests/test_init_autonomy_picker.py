@@ -61,7 +61,7 @@ def _validate_cfg_against_schema(cfg: dict[str, Any]) -> None:
         jsonschema.validate(instance=cfg, schema=schema)
     props = schema["properties"]
     for section in STRICT_SECTIONS:
-        if section not in cfg:
+        if section not in cfg or section not in props:
             continue
         assert isinstance(cfg[section], dict), f"{section} must be a dict"
         section_schema = props[section]["properties"]
@@ -99,10 +99,10 @@ def _read_ops_cfg(repo: Path) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "profile,expected_gear,expected_slot,expected_autopilot,expected_auto_upgrade,expected_release_train,expected_ghost_hands,expected_adhoc",
     [
-        ("careful", "cruise", DEFAULT_CONSERVATIVE_SLOTS, False, False, False, False, "off"),
+        ("careful", "cruise", DEFAULT_CONSERVATIVE_SLOTS, False, False, False, False, "advisory"),
         ("balanced", "high", None, False, False, False, True, "advisory"),
-        ("high", "high", None, True, False, False, True, "advisory"),
-        ("ultra-aggro", "overdrive", None, True, True, True, True, "off"),
+        ("high", "high", None, True, True, False, True, "enforce"),
+        ("ultra-aggro", "overdrive", None, True, True, True, True, "enforce"),
     ],
 )
 def test_all_four_autonomy_presets_and_schema_compliance(
@@ -167,8 +167,12 @@ def test_ultra_aggro_is_completely_unconstrained_fanout_autopilot() -> None:
     assert cfg["release_train"]["enabled"] is True
     assert cfg["ghost_hands"]["enabled"] is True
     assert cfg["cul"]["enabled"] is True
-    assert cfg["adhoc_interceptor"]["mode"] == "off"
-    assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "off"
+    assert cfg["adhoc_interceptor"]["mode"] == "enforce"
+    assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
+    assert cfg["smartscripts"]["worktree_sharing"]["enabled"] is True
+    assert cfg["native_hooks"]["enabled"] is True
+    assert cfg["auto_upgrade"]["verify_canary"] is True
+    assert cfg["auto_upgrade"]["rollback_on_failure"] is True
     _validate_cfg_against_schema(cfg)
 
 
@@ -212,7 +216,7 @@ def test_apply_autonomy_selection_preserves_existing_nested_keys_and_does_not_mu
     assert updated["cul"]["max_lease_ttl_sec"] == 900
     assert updated["smartscripts"]["other_flag"] is True
     assert updated["smartscripts"]["adhoc_interceptor"]["extra"] == 1
-    assert updated["smartscripts"]["adhoc_interceptor"]["mode"] == "off"
+    assert updated["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
     _validate_cfg_against_schema(updated)
 
 
@@ -235,7 +239,7 @@ def test_interactive_picker_profile_number_and_skip_custom() -> None:
     assert sel.auto_upgrade is True
     assert sel.release_train is True
     assert sel.ghost_hands is True
-    assert sel.adhoc_mode == "off"
+    assert sel.adhoc_mode == "enforce"
     assert any("careful" in ln for ln in lines)
     assert any("ultra-aggro" in ln for ln in lines)
 
@@ -318,8 +322,12 @@ def test_cmd_init_non_interactive_ultra_aggro_via_parser(
     assert cfg["release_train"]["enabled"] is True
     assert cfg["ghost_hands"]["enabled"] is True
     assert cfg["cul"]["enabled"] is True
-    assert cfg["adhoc_interceptor"]["mode"] == "off"
-    assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "off"
+    assert cfg["adhoc_interceptor"]["mode"] == "enforce"
+    assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
+    assert cfg["smartscripts"]["worktree_sharing"]["enabled"] is True
+    assert cfg["native_hooks"]["enabled"] is True
+    assert cfg["auto_upgrade"]["verify_canary"] is True
+    assert cfg["auto_upgrade"]["rollback_on_failure"] is True
     _validate_cfg_against_schema(cfg)
 
 

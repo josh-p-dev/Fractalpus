@@ -7,14 +7,22 @@ import math as _math
 from pathlib import Path as _Path
 from typing import Any as _Any
 
+from . import jev_receipts as _jev_receipts_mod
 from ._paths import load_plugin_script as _load_plugin_script
 from .conformal_gate import ConformalGate as _ConformalGate
-from .jev_receipts import (
-    redact_error_summary as _redact_error_summary,
-    verify_receipt_chain as _verify_receipt_chain,
+from .jev_receipt_lock import (
+    append_chained_jev_receipt as _append_chained_jev_receipt,
 )
+from .jev_receipt_lock import (
+    ensure_locked_receipt_writer as _ensure_locked_receipt_writer,
+)
+from .jev_receipts import redact_error_summary as _redact_error_summary
+from .jev_receipts import verify_receipt_chain as _verify_receipt_chain
 
+_ensure_locked_receipt_writer(_jev_receipts_mod)
 _mod = _load_plugin_script("jev_adapter")
+_ensure_locked_receipt_writer(getattr(_mod, "_receipts_mod", None))
+_ensure_locked_receipt_writer(_mod)
 
 _reexported: list[str] = []
 for _name, _val in vars(_mod).items():
@@ -24,8 +32,15 @@ for _name, _val in vars(_mod).items():
 
 __all__ = sorted(
     set(_reexported)
-    | {"run_cli_jev_probe", "run_cli_jev_calibrate", "run_cli_jev_triage"}
+    | {
+        "append_chained_jev_receipt",
+        "run_cli_jev_probe",
+        "run_cli_jev_calibrate",
+        "run_cli_jev_triage",
+    }
 )
+
+append_chained_jev_receipt = _append_chained_jev_receipt
 
 
 def _verify_chain_bool(ledger: _Path) -> bool:

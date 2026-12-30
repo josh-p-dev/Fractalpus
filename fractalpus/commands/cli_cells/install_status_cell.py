@@ -1,4 +1,5 @@
 """CLI cell for ``fractalpus install``, ``status``, and ``fleet``."""
+# wiring-exempt: reason=CLI cell registered dynamically via cli_cells.__init__.py expiry=2027-06-30
 
 from __future__ import annotations
 
@@ -96,6 +97,9 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     legacy_plugins = _cli_attr("_detect_legacy_plugins", _detect_legacy_plugins)(plugins_dir)
     effective_cfg = _cli_attr("_load_effective_config", _load_effective_config)(repo_dir=repo_dir)
     role_overrides = _cli_attr("_get_resolved_role_overrides", _get_resolved_role_overrides)(effective_cfg)
+    from fractalpus.public_api import API_VERSION, FractalpusOrg
+
+    org_status = FractalpusOrg(repo_dir).status()
 
     return {
         "plugin_root": str(plugin_root),
@@ -114,6 +118,13 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             "has_local_override": has_local_override,
         },
         "legacy_plugins": legacy_plugins,
+        "public_api": {
+            "api_version": API_VERSION,
+            "initialized": org_status.get("initialized"),
+            "schema_version": org_status.get("schema_version"),
+            "mission_status": org_status.get("mission_status"),
+            "files_present": org_status.get("files_present"),
+        },
     }
 
 
@@ -133,10 +144,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     info["status_reader"] = v3_status
     info["read_ms"] = v3_status.get("read_ms")
     info["schema_version"] = v3_status.get("schema_version")
+    boot_dashboard_state: dict[str, Any] | None = None
+    try:
+        from fractalpus.onboarding_cells.boot_dashboard import collect_boot_dashboard_state
+
+        boot_dashboard_state = collect_boot_dashboard_state(repo_dir)
+        info["boot_dashboard"] = boot_dashboard_state
+    except Exception:
+        boot_dashboard_state = None
     if args.json:
         print(json.dumps(info, indent=2))
         return 0
 
+    if boot_dashboard_state and boot_dashboard_state.get("lines"):
+        print("\n".join(boot_dashboard_state["lines"]))
+        print("")
     print(format_dad(v3_status))
     print("Fractalpus Status:")
     print(f"  plugin_root       : {info['plugin_root']}")

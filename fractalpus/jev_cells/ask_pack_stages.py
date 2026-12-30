@@ -30,6 +30,10 @@ from .craft_advisor import (
     reduce_permuted_choice,
     strip_volatile_fields_for_cache,
 )
+from .cyclic_permutation import (
+    debiased_choice_aggregate,
+    generate_cyclic_permutations,
+)
 from .receipts import (
     _emit_jev_receipt,
     _emit_sub_batch_receipts,
@@ -816,7 +820,22 @@ def _run_order_verification(
             p1_resp = p1_prob_resps.get(qid)
             p2_resp = p2_prob_resps.get(qid)
             if p1_resp and p2_resp:
-                permuted_consensus[qid] = reduce_permuted_choice([p1_resp, p2_resp])
+                consensus = reduce_permuted_choice([p1_resp, p2_resp])
+                p1_probs = p1_resp.get("probabilities")
+                p2_probs = p2_resp.get("probabilities")
+                if (
+                    isinstance(p1_probs, Mapping)
+                    and isinstance(p2_probs, Mapping)
+                    and len(p1_probs) == 2
+                    and set(p1_probs.keys()) == set(p2_probs.keys())
+                ):
+                    options = tuple(str(k) for k in p1_probs)
+                    perms = generate_cyclic_permutations(options)
+                    dist_s0 = [float(p1_probs[options[idx]]) for idx in perms[0].slot_to_canonical]
+                    dist_s1 = [float(p2_probs[options[idx]]) for idx in perms[1].slot_to_canonical]
+                    debiased_result = debiased_choice_aggregate(options, [dist_s0, dist_s1])
+                    consensus["cyclic_debiased"] = debiased_result.to_dict()
+                permuted_consensus[qid] = consensus
         if permuted_consensus:
             answer_dict["permuted_choice_consensus"] = permuted_consensus
         missing_in_either = any(

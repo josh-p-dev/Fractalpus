@@ -11,6 +11,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from fractalpus.reopen_radar.auto_ingest import (
+    EPISTEMIC_CLOSEOUT_REL,
+    GRAVEYARD_REL,
+    auto_ingest_closeout_memory,
+)
 from fractalpus.reopen_radar.graveyard_wisdom_pipeline import (
     DEFAULT_GRAVEYARD_REL,
     DEFAULT_WISDOM_RECEIPTS_REL,
@@ -324,7 +329,9 @@ __all__ = [
     "DEFAULT_STORE_REL",
     "DEFAULT_TELEMETRY_REGISTRY",
     "DEFAULT_WISDOM_RECEIPTS_REL",
+    "EPISTEMIC_CLOSEOUT_REL",
     "FAST_IGNORED_DIRS",
+    "GRAVEYARD_REL",
     "VALID_MATCH_MODES",
     "VALID_OPERATORS",
     "VALID_STATUSES",
@@ -347,6 +354,7 @@ __all__ = [
     "WaveTelemetryEvaluation",
     "analyze",
     "assert_predicates_grounded",
+    "auto_ingest_closeout_memory",
     "bind_s2_predicates",
     "challenges",
     "collect_telemetry_snapshot",

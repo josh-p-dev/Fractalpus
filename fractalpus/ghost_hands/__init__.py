@@ -64,9 +64,49 @@ from fractalpus.ghost_hands.gta1_grounding_judge import (
     roi_norm_milli_to_px_box,
     verify_redacted_regions_black,
 )
+from fractalpus.ghost_hands.a11y_cells import (
+    A11yExtractorCell,
+    A11yNode,
+    A11yTreeSnapshot,
+    discover_a11y_cells,
+    get_active_a11y_cell,
+    register_a11y_cell,
+)
+from fractalpus.ghost_hands.grounding_fusion import (
+    GROUNDING_SOURCE_A11Y,
+    GROUNDING_SOURCE_JEV_FUSION,
+    GroundingFusionConfig,
+    GroundingFusionEngine,
+    HybridGroundingReceipt,
+    ground_target_hybrid,
+)
 from fractalpus.ghost_hands.ghost_hands import (
     GhostHands,
     GhostHandsConfig,
+)
+from fractalpus.ghost_hands.primitives import (
+    FrameDelta,
+    GhostHandsPrimitiveAdapter,
+    PrimitiveBackendAdapter,
+    PrimitivePipelineResult,
+    PrimitiveReceipt,
+    PrimitiveSession,
+    PrimitiveTierGuard,
+    SEMANTIC_ACCELERATORS,
+    SemanticPrimitiveLibrary,
+    TierGuardDecision,
+    compute_frame_delta,
+    drag_between_windows,
+    edit_cell,
+    invoke_menu_command,
+    normalize_hotkey,
+    normalize_os_name,
+    open_app,
+    parse_hotkey_tokens,
+    resolve_accelerator,
+    submit_form_field,
+    switch_tab,
+    wait_visual_stable,
 )
 from fractalpus.ghost_hands.tier_policy import (
     ActionTier,
@@ -195,6 +235,13 @@ from fractalpus.ghost_hands.dogfood_reporter import (
     summarize_triage_queue,
     write_draft_or_blocked,
 )
+from fractalpus.ghost_hands.trajectory_compiler_v2 import (
+    CompiledSmartScriptV2,
+    ReplayParityReceipt,
+    TrajectoryCompilerV2,
+    compile_trajectory_v2,
+    verify_trajectory_replay_v2,
+)
 
 __all__ = [
     # errors
@@ -260,9 +307,45 @@ __all__ = [
     "TierPolicy",
     "fence_untrusted_web_content",
     "is_fenced_web_content",
+    # a11y_cells & grounding_fusion
+    "A11yNode",
+    "A11yTreeSnapshot",
+    "A11yExtractorCell",
+    "discover_a11y_cells",
+    "get_active_a11y_cell",
+    "register_a11y_cell",
+    "GROUNDING_SOURCE_A11Y",
+    "GROUNDING_SOURCE_JEV_FUSION",
+    "GroundingFusionConfig",
+    "GroundingFusionEngine",
+    "HybridGroundingReceipt",
+    "ground_target_hybrid",
     # ghost_hands
     "GhostHandsConfig",
     "GhostHands",
+    # semantic GUI primitives
+    "FrameDelta",
+    "GhostHandsPrimitiveAdapter",
+    "PrimitiveBackendAdapter",
+    "PrimitivePipelineResult",
+    "PrimitiveReceipt",
+    "PrimitiveSession",
+    "PrimitiveTierGuard",
+    "SEMANTIC_ACCELERATORS",
+    "SemanticPrimitiveLibrary",
+    "TierGuardDecision",
+    "compute_frame_delta",
+    "drag_between_windows",
+    "edit_cell",
+    "invoke_menu_command",
+    "normalize_hotkey",
+    "normalize_os_name",
+    "open_app",
+    "parse_hotkey_tokens",
+    "resolve_accelerator",
+    "submit_form_field",
+    "switch_tab",
+    "wait_visual_stable",
     # dogfood & defect triage
     "labels_for_severity",
     "triage_and_file_defect",
@@ -357,6 +440,12 @@ __all__ = [
     "perturb_future_frames_with_noise",
     "run_crucible_suite",
     "run_falsification_gate",
+    # trajectory compiler v2
+    "CompiledSmartScriptV2",
+    "ReplayParityReceipt",
+    "TrajectoryCompilerV2",
+    "compile_trajectory_v2",
+    "verify_trajectory_replay_v2",
     # runtime coordinator
     "GhostHandsRuntime",
     "create_runtime",

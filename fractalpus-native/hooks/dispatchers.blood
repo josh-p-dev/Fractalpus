@@ -300,6 +300,46 @@ priv fn read_level_from_json_file(path: str) -> str needs { std.sys.Fs, std.sys.
     ""
 }
 
+priv fn read_level_from_configured_shifts(cwd: str, safe: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+    if !fs_exists(cfg_path) {
+        return ""
+    }
+    if fs_read_text(cfg_path) is .Some(raw) {
+        if parse_json_opt(strip_utf8_bom(raw)) is .Some(root) {
+            if root.get_view_str("paths") is .Some(paths_val) {
+                if paths_val.is_object() {
+                    let sdir = val_get_str(paths_val, "shifts_dir").trim()
+                    if !sdir.is_empty() {
+                        let resolved_sdir = join_path(cwd, sdir)
+                        let found = read_level_from_json_file(join_path(resolved_sdir, "$safe.json"))
+                        if !found.is_empty() {
+                            return found
+                        }
+                    }
+                    let rt_dir = val_get_str(paths_val, "ops_runtime_dir").trim()
+                    if !rt_dir.is_empty() {
+                        let resolved_rt = join_path(cwd, rt_dir)
+                        let found = read_level_from_json_file(join_path(resolved_rt, "shifts/$safe.json"))
+                        if !found.is_empty() {
+                            return found
+                        }
+                    }
+                }
+            }
+            let top_rt = map_get_str(root, "ops_runtime_dir").trim()
+            if !top_rt.is_empty() {
+                let resolved_top = join_path(cwd, top_rt)
+                let found = read_level_from_json_file(join_path(resolved_top, "shifts/$safe.json"))
+                if !found.is_empty() {
+                    return found
+                }
+            }
+        }
+    }
+    ""
+}
+
 priv fn resolve_caller_level(event: HookEvent, fallback_level: str) -> str needs { std.sys.Fs, std.sys.Random } {
     if !event.level_hint.is_empty() {
         let norm = normalize_level_str(event.level_hint)
@@ -315,6 +355,10 @@ priv fn resolve_caller_level(event: HookEvent, fallback_level: str) -> str needs
     if !cid.is_empty() && !event.cwd.is_empty() {
         let safe = safe_cid(cid)
         if !safe.is_empty() {
+            let cfg_found = read_level_from_configured_shifts(event.cwd, safe)
+            if !cfg_found.is_empty() {
+                return cfg_found
+            }
             let shift_path = join_path(event.cwd, ".ops/shifts/$safe.json")
             let found = read_level_from_json_file(shift_path)
             if !found.is_empty() {
@@ -323,6 +367,11 @@ priv fn resolve_caller_level(event: HookEvent, fallback_level: str) -> str needs
         }
     }
     if !event.artifact_dir.is_empty() {
+        let scratch_card_path = join_path(event.artifact_dir, "scratch/pcp_card.json")
+        let scratch_found = read_level_from_json_file(scratch_card_path)
+        if !scratch_found.is_empty() {
+            return scratch_found
+        }
         let card_path = join_path(event.artifact_dir, "pcp_card.json")
         let found = read_level_from_json_file(card_path)
         if !found.is_empty() {

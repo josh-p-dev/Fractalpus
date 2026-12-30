@@ -914,9 +914,18 @@ def _probe_organ_runtime_activation(repo_root: Path, temp_dir: Path, env: dict[s
             if isinstance(rec, dict) and rec.get("id") and rec.get("id") != "subpackage_wiring_coverage"
         ]
     if organ_ids:
-        report = fn(repo_root=repo_root, include_downstream_init=False, organ_ids=organ_ids)
+        report = fn(
+            repo_root=repo_root,
+            include_downstream_init=False,
+            organ_ids=organ_ids,
+            strict_wiring=True,
+        )
     else:
-        report = fn(repo_root=repo_root, include_downstream_init=False)
+        report = fn(
+            repo_root=repo_root,
+            include_downstream_init=False,
+            strict_wiring=True,
+        )
     if not isinstance(report, dict):
         return (
             "FAILED",

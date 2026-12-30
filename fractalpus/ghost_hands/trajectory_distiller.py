@@ -238,6 +238,24 @@ def validate_smartscript_v2_pack(pack: Mapping[str, Any]) -> tuple[bool, str]:
 class TrajectoryDistiller:
     """Compile redacted Ghost Hands trajectories into ``smartscript.v2`` DAG packs."""
 
+    def distill_v2(
+        self,
+        trajectory: Any,
+        *,
+        pack_name: str | None = None,
+        loop_policy: Any = None,
+        extra_params: Mapping[str, Any] | None = None,
+    ) -> Any:
+        """Delegate compilation to :class:`TrajectoryCompilerV2`."""
+        from fractalpus.ghost_hands.trajectory_compiler_v2 import TrajectoryCompilerV2
+
+        return TrajectoryCompilerV2().compile(
+            trajectory,
+            pack_name=pack_name,
+            loop_policy=loop_policy,
+            extra_params=extra_params,
+        )
+
     def distill(
         self,
         trajectory: Any,

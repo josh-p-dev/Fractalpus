@@ -351,11 +351,25 @@ def _discover_handler_modules(
     metadata: dict[str, dict[str, Any]] = {}
 
     if library_dir is None:
+        from fractalpus.smartscripts.library import (
+            dev_packs,
+            polyglot_packs,
+            quality_packs,
+            swarm_packs,
+        )
+
+        loaded_modules: set[str] = set()
+        for builtin_mod in (dev_packs, polyglot_packs, quality_packs, swarm_packs):
+            _extract_module_packs(builtin_mod, builtin_mod.__name__, handlers, metadata)
+            loaded_modules.add(builtin_mod.__name__)
+
         lib_path = Path(__file__).resolve().parent
         module_names: list[str] = []
         for mod_info in pkgutil.iter_modules([str(lib_path)]):
             if mod_info.name.endswith("_packs") and not mod_info.name.startswith("_"):
-                module_names.append(f"{_LIBRARY_PACKAGE}.{mod_info.name}")
+                full_name = f"{_LIBRARY_PACKAGE}.{mod_info.name}"
+                if full_name not in loaded_modules:
+                    module_names.append(full_name)
         for full_name in sorted(module_names):
             try:
                 mod = importlib.import_module(full_name)

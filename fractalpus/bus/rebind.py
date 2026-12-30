@@ -12,6 +12,7 @@ import tempfile
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
+from fractalpus.bus.rotate import cmd_atomic_rotate
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -732,9 +733,25 @@ def _cmd_rebind(args):
 
 
 def _cmd_rotate(args):
-    from fractalpus.bus.retire import cmd_rotate
+    from_cid = (
+        str(getattr(args, "from_cid", "") or "").strip()
+        or str(getattr(args, "conversation_id", "") or "").strip()
+    )
+    handoff_dir = str(getattr(args, "handoff_dir", "") or "").strip()
+    use_atomic = bool(getattr(args, "atomic", False)) or not handoff_dir
 
-    rc = cmd_rotate(args)
+    if use_atomic:
+        rc = cmd_atomic_rotate(args)
+    else:
+        from fractalpus.bus.retire import cmd_rotate
+
+        args.from_cid = from_cid
+        if getattr(args, "recursive", None) is None:
+            args.recursive = True
+        if getattr(args, "archive", None) is None:
+            args.archive = True
+        rc = cmd_rotate(args)
+
     repo_root = str(getattr(args, "repo_root", "") or "").strip()
     shifts_dir = str(getattr(args, "shifts_dir", "") or "").strip()
     ops_hint = (
@@ -746,17 +763,40 @@ def _cmd_rotate(args):
         action="cmd_rotate",
         consumer_id="org_bus.rotate_cli_consumer",
         activation_mechanism="fractalpus.bus.rebind:_cmd_rotate",
-        before=f"from:{getattr(args, 'from_cid', '') or 'unknown'}",
+        before=f"from:{from_cid or 'unknown'}",
         after=f"rotate_rc:{rc}",
-        receipt_id=f"rotate:{getattr(args, 'from_cid', '') or 'unknown'}:{rc}",
+        receipt_id=f"rotate:{from_cid or 'unknown'}:{rc}",
         effective=(rc == 0) and not bool(getattr(args, "dry_run", False)),
         ops_dir=ops_hint,
-        detail={"dry_run": bool(getattr(args, "dry_run", False)), "rc": rc},
+        detail={"dry_run": bool(getattr(args, "dry_run", False)), "rc": rc, "atomic": use_atomic},
     )
     return rc
 
 
 def _cmd_rotate_shift(args):
+    shift_id = str(getattr(args, "shift_id", "") or "").strip()
+    from_cid = (
+        str(getattr(args, "from_cid", "") or "").strip()
+        or str(getattr(args, "conversation_id", "") or "").strip()
+    )
+    if not shift_id:
+        if from_cid:
+            return _cmd_rotate(args)
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": (
+                        "Provide --from-cid/--conversation-id for atomic rotation "
+                        "(launch-one -> rebind -> retire --no-recursive) or --shift-id for shift-handoff rotation."
+                    ),
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
     from fractalpus.bus.retire import cmd_rotate_shift
 
     rc = cmd_rotate_shift(args)
@@ -775,9 +815,9 @@ def _cmd_rotate_shift(args):
         action="cmd_rotate_shift",
         consumer_id="org_bus.rotate_shift_cli_consumer",
         activation_mechanism="fractalpus.bus.rebind:_cmd_rotate_shift",
-        before=f"shift:{getattr(args, 'shift_id', '') or 'unknown'}",
+        before=f"shift:{shift_id or 'unknown'}",
         after=f"rotate_shift_rc:{rc}",
-        receipt_id=f"rotate_shift:{getattr(args, 'shift_id', '') or 'unknown'}:{rc}",
+        receipt_id=f"rotate_shift:{shift_id or 'unknown'}:{rc}",
         effective=(rc == 0) and not bool(getattr(args, "dry_run", False)),
         ops_dir=ops_hint,
         detail={"dry_run": bool(getattr(args, "dry_run", False)), "rc": rc},
@@ -791,28 +831,35 @@ def register_rebind_commands(subparsers, org_bus_mod=None):
     p_rotate = subparsers.add_parser(
         "rotate",
         allow_abbrev=False,
-        help="Atomically rotate from an old coordinator CID with handoff artifacts and bottom-up retirement",
+        help="Atomically rotate a coordinator shift: launch-one -> rebind -> retire --no-recursive (alias: rotate-shift)",
     )
-    p_rotate.add_argument("--from-cid", required=True)
-    p_rotate.add_argument("--handoff-dir", required=True)
-    p_rotate.add_argument("--trigger", required=True, choices=["yellow", "red", "phase_boundary"])
-    p_rotate.add_argument("--new-cid", "--new-conversation-id", dest="new_cid", default="")
-    p_rotate.add_argument("--exclude-cid", action="append", default=[])
-    p_rotate.add_argument("--shifts-dir", default="")
-    p_rotate.add_argument("--repo-root", default="")
-    p_rotate.add_argument("--manifest", default="")
-    p_rotate.add_argument("--registry-json", default="")
-    p_rotate.add_argument("--project-id", default="")
-    p_rotate.add_argument("--level", default="L0")
-    p_rotate.add_argument("--role", default="")
-    p_rotate.add_argument("--model", default="")
-    p_rotate.add_argument("--prefix", default="[SHIFT-ENDED]")
-    p_rotate.add_argument("--archive", dest="archive", action="store_true")
-    p_rotate.add_argument("--no-archive", dest="archive", action="store_false")
-    p_rotate.add_argument("--recursive", dest="recursive", action="store_true")
-    p_rotate.add_argument("--no-recursive", dest="recursive", action="store_false")
-    p_rotate.add_argument("--dry-run", action="store_true")
-    p_rotate.set_defaults(func=_cmd_rotate, archive=True, recursive=True)
+    p_rotate.add_argument("--from-cid", "--conversation-id", dest="from_cid", default="", help="Outgoing coordinator conversation ID to rotate")
+    p_rotate.add_argument("--handoff-dir", default="", help="Optional legacy handoff directory containing SHIFT_HANDOFF.json/.md")
+    p_rotate.add_argument("--trigger", default="yellow", choices=["yellow", "red", "phase_boundary", "manual"], help="Rotation trigger level (default: yellow)")
+    p_rotate.add_argument("--new-cid", "--new-conversation-id", dest="new_cid", default="", help="Optional pre-launched successor CID (if omitted, runs launch-one)")
+    p_rotate.add_argument("--exclude-cid", action="append", default=[], help="Conversation ID to exclude from rebind/retire (repeatable)")
+    p_rotate.add_argument("--shifts-dir", default="", help="Override shifts index directory")
+    p_rotate.add_argument("--repo-root", default="", help="Repository root directory")
+    p_rotate.add_argument("--manifest", default="", help="Optional manifest JSON path")
+    p_rotate.add_argument("--registry-json", default="", help="Optional registry JSON path")
+    p_rotate.add_argument("--project-id", default="", help="Optional project ID")
+    p_rotate.add_argument("--level", "--role-level", dest="level", default="L0", help="Coordinator level (default: L0)")
+    p_rotate.add_argument("--role", default="", help="Optional coordinator role")
+    p_rotate.add_argument("--slot", default="", help="Optional slot name for launched successor")
+    p_rotate.add_argument("--title", default="", help="Optional title for launched successor")
+    p_rotate.add_argument("--brief-file", default="", help="Optional brief file for launched successor")
+    p_rotate.add_argument("--brief", default="", help="Optional inline brief for launched successor")
+    p_rotate.add_argument("--model", default="", help="Optional model override for launched successor")
+    p_rotate.add_argument("--prefix", default="[SHIFT-ENDED]", help="Retire title prefix (default: [SHIFT-ENDED])")
+    p_rotate.add_argument("--atomic", action="store_true", help="Force atomic launch-one -> rebind -> retire --no-recursive flow")
+    p_rotate.add_argument("--no-retire", action="store_true", help="Skip retiring --from-cid after rebind")
+    p_rotate.add_argument("--no-notify", action="store_true", help="Do not notify rebound children")
+    p_rotate.add_argument("--archive", dest="archive", action="store_true", help="Archive retired outgoing CID (default)")
+    p_rotate.add_argument("--no-archive", dest="archive", action="store_false", help="Do not archive retired outgoing CID")
+    p_rotate.add_argument("--recursive", dest="recursive", action="store_true", help="Recursively retire descendants")
+    p_rotate.add_argument("--no-recursive", dest="recursive", action="store_false", help="Retire only outgoing CID without killing rebound children (default in atomic mode)")
+    p_rotate.add_argument("--dry-run", action="store_true", help="Plan launch-one -> rebind -> retire without mutating live conversations")
+    p_rotate.set_defaults(func=_cmd_rotate, archive=None, recursive=None)
 
     p_rebind = subparsers.add_parser(
         "rebind",
@@ -840,12 +887,25 @@ def register_rebind_commands(subparsers, org_bus_mod=None):
     p_rebind.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
     p_rebind.set_defaults(func=_cmd_rebind)
 
-    p_rs = subparsers.add_parser("rotate-shift", allow_abbrev=False)
-    p_rs.add_argument("--shift-id", required=True)
-    p_rs.add_argument("--role-level", choices=["L0", "L1", "L2", "L3"], default="L0")
+    p_rs = subparsers.add_parser(
+        "rotate-shift",
+        allow_abbrev=False,
+        help="Alias for atomic bus rotate (supports --from-cid launch-one -> rebind -> retire --no-recursive and legacy --shift-id handoff)",
+    )
+    p_rs.add_argument("--shift-id", default="", help="Shift ID for legacy handoff rotation (omit to use atomic --from-cid rotation)")
+    p_rs.add_argument("--from-cid", default="", help="Outgoing coordinator CID for atomic rotation (alias for --conversation-id)")
+    p_rs.add_argument("--role-level", "--level", dest="role_level", choices=["L0", "L1", "L2", "L3"], default="L0")
     p_rs.add_argument("--conversation-id", default="")
-    p_rs.add_argument("--new-conversation-id", default="")
+    p_rs.add_argument("--new-conversation-id", "--new-cid", dest="new_conversation_id", default="")
     p_rs.add_argument("--parent-cid", default="")
+    p_rs.add_argument("--role", default="", help="Optional role for atomic successor launch")
+    p_rs.add_argument("--slot", default="", help="Optional slot name for atomic successor launch")
+    p_rs.add_argument("--title", default="", help="Optional title for atomic successor launch")
+    p_rs.add_argument("--brief-file", default="", help="Optional brief file for atomic successor launch")
+    p_rs.add_argument("--brief", default="", help="Optional inline brief for atomic successor launch")
+    p_rs.add_argument("--model", default="", help="Optional model override for atomic successor launch")
+    p_rs.add_argument("--handoff-dir", default="", help="Optional handoff directory")
+    p_rs.add_argument("--trigger", default="", help="Alias for --trigger-level in atomic mode")
     p_rs.add_argument("--trigger-level", choices=sorted(org_bus.VALID_TRIGGER_LEVELS), default="yellow")
     p_rs.add_argument("--trigger-reason", action="append", default=[])
     p_rs.add_argument("--intent", default="")
@@ -856,7 +916,9 @@ def register_rebind_commands(subparsers, org_bus_mod=None):
     p_rs.add_argument("--ops-dir", default="")
     p_rs.add_argument("--current-md", default="")
     p_rs.add_argument("--handoff-out", default="")
+    p_rs.add_argument("--atomic", action="store_true", help="Force atomic launch-one -> rebind -> retire --no-recursive flow")
     p_rs.add_argument("--no-retire", action="store_true")
+    p_rs.add_argument("--no-notify", action="store_true")
     p_rs.add_argument("--auto-archive", action="store_true", help="Non-recursively retire & archive the previous shift conversation_id after rotation succeeds")
     p_rs.add_argument("--dry-run", action="store_true")
     p_rs.add_argument("--archive", dest="archive", action="store_true")

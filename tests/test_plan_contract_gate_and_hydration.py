@@ -41,7 +41,7 @@ def _make_sealed_contract(
         intent="W1-A parity test contract",
         alternatives_rejected=["No gate"],
         invariants=["Fail closed on invalid or drifted contract"],
-        verification=["pytest tests/test_w1a_plan_contract_gate_and_hydration.py"],
+        verification=["pytest tests/test_plan_contract_gate_and_hydration.py"],
         consumer_wiring_proof={
             "producer_paths": ["fractalpus/planner_council/contract.py"],
             "runtime_callers": ["hooks/pre_tool_use_dispatcher.py"],

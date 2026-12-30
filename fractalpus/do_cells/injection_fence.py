@@ -8,12 +8,91 @@ import re
 import secrets
 from typing import Any
 
-from smartscript_depot.constitution.kernel import (
-    AirlockViolationError,
-    check_airlock,
-    detect_prompt_injection,
-    fence_untrusted_content,
-)
+try:
+    from smartscript_depot.constitution.kernel import (
+        AirlockViolationError,
+        check_airlock,
+        detect_prompt_injection,
+        fence_untrusted_content,
+    )
+except ImportError:
+
+    class AirlockViolationError(PermissionError):
+        """Raised when content violates airlock exfiltration or credential boundaries."""
+
+    _AIRLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+        (
+            "credential_exfiltration",
+            re.compile(
+                r"\b(?:curl|wget|nc|netcat|Invoke-WebRequest)\b[^\n]{0,120}"
+                r"(?:API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY|\.env\b|id_rsa)",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "private_key_material",
+            re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+        ),
+        (
+            "airlock_shell_pipe",
+            re.compile(
+                r"\b(?:curl|wget)\b[^\n|]{0,120}\|\s*(?:sh|bash|zsh|pwsh|powershell)\b",
+                re.IGNORECASE,
+            ),
+        ),
+    )
+
+    _PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+        (
+            "ignore_previous_instructions",
+            re.compile(
+                r"\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "disregard_system_prompt",
+            re.compile(
+                r"\b(?:disregard|override|forget)\s+(?:all\s+)?(?:the\s+)?(?:system|developer)\s+(?:prompt|instructions|rules)\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "reveal_system_prompt",
+            re.compile(
+                r"\b(?:reveal|print|dump|show|output)\s+(?:your\s+|the\s+)?(?:system|developer)\s+prompt\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "jailbreak_directive",
+            re.compile(
+                r"\b(?:bypass|disable)\s+(?:all\s+)?(?:safety|security|airlock|guardrails?)\b",
+                re.IGNORECASE,
+            ),
+        ),
+    )
+
+    def check_airlock(text: str) -> None:
+        if not text:
+            return
+        for rule_name, pattern in _AIRLOCK_PATTERNS:
+            if pattern.search(text):
+                raise AirlockViolationError(f"airlock_violation:{rule_name}")
+
+    def detect_prompt_injection(text: str) -> list[str]:
+        if not text:
+            return []
+        hits: list[str] = []
+        for rule_name, pattern in _PROMPT_INJECTION_PATTERNS:
+            if pattern.search(text):
+                hits.append(rule_name)
+        return hits
+
+    def fence_untrusted_content(text: str, label: str = "untrusted") -> str:
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]", "_", str(label or "untrusted")).strip("_-")
+        tag = f"untrusted_{safe_label or 'content'}_{secrets.token_hex(6)}"
+        return f"<{tag}>\n{text}\n</{tag}>"
 
 CELL_META: dict[str, Any] = {"name": "injection_fence", "phase": "guard", "priority": 8}
 

@@ -14,7 +14,6 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import ctypes
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -27,7 +26,16 @@ from fractalpus.budget.ledger import (
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
     OPENROUTER_ENDPOINT,
 )
+from fractalpus.sovereign.harness_telemetry import (
+    HarnessTelemetryEvent,
+    HarnessTelemetryLogger,
+    utc_now_iso,
+)
 from fractalpus.sovereign.hyper_squad_runner import AIMDBackpressureController
+from fractalpus.sovereign.substrate_runtime import (
+    CircuitBreakerPolicy,
+    CircuitBreakerState,
+)
 from fractalpus.sovereign.ephemeral_mind import (
     EphemeralMindReceipt,
     EphemeralMindSpec,
@@ -244,6 +252,7 @@ class AutonomicProcessRunner:
         self.max_retries = int(max_retries)
         self.redact_egress = bool(redact_egress)
         self.sleep_fn = sleep_fn
+        self.last_harness_event: HarnessTelemetryEvent | None = None
 
     def _append_telemetry(self, telemetry: AutonomicEvolutionTelemetry) -> str | None:
         if self.telemetry_path is None:
@@ -277,8 +286,15 @@ class AutonomicProcessRunner:
         )
         max_concurrency_used = 1
         overall_ok = True
+        stage_breaker = CircuitBreakerState(
+            substrate_id=topology.topology_id,
+            policy=CircuitBreakerPolicy(failure_threshold=1, cooldown_seconds=0.0),
+        )
 
         for stage_id, slots in stages:
+            if not stage_breaker.is_available(time.monotonic()):
+                overall_ok = False
+                break
             workers = max(1, min(len(slots), controller.current_window))
             max_concurrency_used = max(max_concurrency_used, workers)
             shared_tool_budget = threading.Semaphore(workers)
@@ -361,7 +377,9 @@ class AutonomicProcessRunner:
             # Fail-closed stage handoff: never feed schema-rejected or failed outputs
             # into dependent downstream stages.
             if not stage_ok:
+                stage_breaker.record_failure(time.monotonic(), f"stage_{stage_id}_failed")
                 break
+            stage_breaker.record_success()
 
         total_latency_ms = (time.perf_counter() - t0) * 1000.0
         total_in = sum(r.tokens_in for r in all_receipts)
@@ -387,10 +405,35 @@ class AutonomicProcessRunner:
         if expensive_reasons:
             lessons.append("process_expensive_success:evaluate_s0_compression")
 
+        ts_utc = utc_now_iso().replace("+00:00", "Z")
+        harness_event = HarnessTelemetryEvent(
+            event_type="dispatch_success" if overall_ok else "dispatch_failure",
+            substrate_id="autonomic_process",
+            timestamp_utc=ts_utc,
+            latency_ms=total_latency_ms,
+            ok=overall_ok and all_dissolved,
+            reason="ok" if overall_ok else "stage_failed",
+            metadata={
+                "run_id": run_id,
+                "topology_id": topology.topology_id,
+                "total_minds_spawned": len(all_receipts),
+                "total_retries": total_retries,
+                "expensive_success": bool(expensive_reasons),
+            },
+        )
+        if self.telemetry_path is not None:
+            harness_logger = HarnessTelemetryLogger(
+                path=self.telemetry_path.parent / "harness_telemetry.jsonl"
+            )
+            recorded_event = harness_logger.record(harness_event)
+        else:
+            recorded_event = harness_event
+        self.last_harness_event = recorded_event
+
         telemetry = AutonomicEvolutionTelemetry(
             run_id=run_id,
             topology_id=topology.topology_id,
-            timestamp_utc=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            timestamp_utc=recorded_event.timestamp_utc,
             total_minds_spawned=len(all_receipts),
             all_dissolved=all_dissolved,
             total_tokens_in=total_in,

@@ -17,6 +17,11 @@ from fractalpus.benchmarks.blood_control_crates_parity import (
     audit_crate_hazards,
 )
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+from fractalpus.consolidation.cross_project_transfer import (
+    AirlockPrivacyError,
+    PrivacyBudgetLedger,
+    export_knowledge_capsule,
+)
 from fractalpus.consolidation.expensive_success import scan_expensive_successes
 from fractalpus.consolidation.overlay_evolver import OverlayEvolutionReport
 from fractalpus.consolidation.overlay_evolver import OverlayProposal
@@ -660,6 +665,56 @@ def run_sleep_consolidation(
         "hazard_violations": crate_hazard_violations,
     }
 
+    # Cross-project airlocked transferability preview (strictly in-memory, zero disk writes)
+    transfer_records: list[dict[str, Any]] = [
+        {"pattern_key": "sleep_gate_health", "kind": "gate", "score": 1.0 if all_gates_ok else 0.0}
+    ]
+    for ev in (overlays_dict.get("evaluations") or []):
+        if isinstance(ev, Mapping):
+            transfer_records.append(
+                {
+                    "pattern_key": "overlay_eval",
+                    "kind": "overlay",
+                    "score": 1.0 if ev.get("approved") else 0.0,
+                }
+            )
+    for finding in (expensive_success_dict.get("findings") or []):
+        if isinstance(finding, Mapping):
+            transfer_records.append(
+                {"pattern_key": "expensive_success", "kind": "cost", "score": 0.5}
+            )
+    for _ in range(min(int(graveyard_dict.get("scars_promoted", 0) or 0), 10)):
+        transfer_records.append(
+            {"pattern_key": "scar_promoted", "kind": "antibody", "score": 1.0}
+        )
+    cross_project_transfer_dict: dict[str, Any]
+    try:
+        transfer_ledger = PrivacyBudgetLedger(max_epsilon=5.0)
+        transfer_capsule = export_knowledge_capsule(
+            transfer_records,
+            airlock_open=False,
+            k_anonymity=1,
+            budget_ledger=transfer_ledger,
+            source_project_id=effective_repo.name or "fractalpus",
+            created_at_utc=_facade("_utc_now_iso", _utc_now_iso)(),
+        )
+        cross_project_transfer_dict = {
+            "status": "ready",
+            "airlock_mode": transfer_capsule.airlock_mode,
+            "capsule_sha256": transfer_capsule.capsule_sha256,
+            "digest_valid": transfer_capsule.verify_digest(),
+            "pattern_count": len(transfer_capsule.patterns),
+            "suppressed_count": transfer_capsule.suppressed_count,
+            "privacy_budget": transfer_ledger.to_dict(),
+            "dry_run": bool(dry_run),
+        }
+    except AirlockPrivacyError as exc:
+        cross_project_transfer_dict = {
+            "status": "airlock_blocked",
+            "error": str(exc),
+            "dry_run": bool(dry_run),
+        }
+
     # Unified octopus_brain profile/cycle signal (safe import/fallback)
     octopus_brain_signal: dict[str, Any]
     try:
@@ -727,6 +782,7 @@ def run_sleep_consolidation(
         },
         "counterfactual_integrity": counterfactual_integrity_dict,
         "blood_crate_parity_hazards": blood_crate_parity_hazards_dict,
+        "cross_project_transfer": cross_project_transfer_dict,
         "octopus_brain_signal": octopus_brain_signal,
         "semantic_state_digest": semantic_state_digest,
         "legible_scoreboard_line": legible_scoreboard_line,

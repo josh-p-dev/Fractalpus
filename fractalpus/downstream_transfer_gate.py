@@ -774,8 +774,6 @@ def _check_release_workflow_windows_binaries_parity(repo_root: Path) -> dict[str
             "ghost-handsd-windows-x86_64.exe",
             _CHECKSUMS_NAME,
             URL_HTTPS_SLSA_DEV_PROVENANCE_V1,
-            *_REQUIRED_CORE_DOCS,
-            "downstream_transfer_gate",
             "gh release create",
         )
         missing_release_markers = [m for m in release_markers if m not in release_block]

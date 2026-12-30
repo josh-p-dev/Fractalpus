@@ -20,6 +20,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.smartscripts.nl_composer_v2 import (
+    ComposedDagResult,
+    NLComposerV2Error,
+    compose_nl_to_dag,
+    validate_composed_dag,
+)
 from fractalpus.smartscripts.port_graph import (
     PLAN_SCHEMA_VERSION,
     CompositionPlan,
@@ -30,16 +36,21 @@ from fractalpus.smartscripts.port_graph import (
 )
 
 __all__ = [
+    "ComposedDagResult",
     "ComposerError",
     "CompositionCycleError",
     "CompositionReceipt",
     "MissingRequiredPortError",
+    "NLComposerV2Error",
     "NodeRunReceipt",
     "PortTypeMismatchError",
     "UnknownPackError",
     "UnsafeConditionError",
+    "compose_nl_to_dag",
     "evaluate_when",
     "execute_composition",
+    "execute_nl_composition",
+    "validate_composed_dag",
     "validate_port_bindings",
 ]
 
@@ -1074,7 +1085,7 @@ def execute_composition(
     if catalog is None:
         try:
             catalog_list = list(load_port_catalog())
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             catalog_list = []
     else:
         catalog_list = list(catalog)
@@ -1197,4 +1208,51 @@ def execute_composition(
         errors=errors,
         dry_run=dry_run,
         schema_version=PLAN_SCHEMA_VERSION,
+    )
+
+
+def execute_nl_composition(
+    intent: str,
+    *,
+    name: str | None = None,
+    initial_inputs: Mapping[str, Any] | None = None,
+    catalog: Sequence[PackPortNode] | None = None,
+    pack_registry: Mapping[str, Any] | None = None,
+    depot_registry: Any = None,
+    depot_store: Any = None,
+    deopt_policy: Mapping[str, Any] | None = None,
+    dry_run: bool = False,
+    repo_root: str | Path = ".",
+) -> CompositionReceipt:
+    """Compose a ``smartscript.v2`` DAG from natural-language *intent* and execute it.
+
+    Enforces S0 safety rails, strict schema validation, and deopt bailout
+    policies via :func:`fractalpus.smartscripts.nl_composer_v2.compose_nl_to_dag`
+    and :func:`fractalpus.smartscripts.nl_composer_v2.validate_composed_dag`
+    before dispatching to :func:`execute_composition`.
+    """
+    composed = compose_nl_to_dag(
+        intent,
+        name=name,
+        catalog=catalog,
+        depot_registry=depot_registry,
+        depot_store=depot_store,
+        deopt_policy=deopt_policy,
+        fail_closed=True,
+        repo_root=repo_root,
+    )
+    validate_composed_dag(
+        composed.dag,
+        registry=depot_registry,
+        store=depot_store,
+        strict_deopt=True,
+        raise_on_error=True,
+    )
+    return execute_composition(
+        composed.dag,
+        initial_inputs=initial_inputs,
+        catalog=catalog,
+        pack_registry=pack_registry,
+        dry_run=dry_run,
+        repo_root=repo_root,
     )

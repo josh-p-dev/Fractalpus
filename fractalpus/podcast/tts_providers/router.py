@@ -14,8 +14,10 @@ from fractalpus.podcast.tts_providers.openai_tts import OpenAITTSProvider
 from fractalpus.podcast.tts_providers.os_native_tts import OSNativeTTSProvider
 
 __all__ = [
+    "PROVIDER_ALIASES",
     "PROVIDER_IDS",
     "build_default_providers",
+    "normalize_tts_provider_preference",
     "probe_all_providers",
     "select_tts_provider",
     "synthesize_with_router",
@@ -28,6 +30,21 @@ PROVIDER_IDS: tuple[str, ...] = (
     "elevenlabs_tts",
     "os_native",
 )
+
+PROVIDER_ALIASES: dict[str, str] = {
+    "gemini": "gemini_tts",
+    "kokoro": "kokoro_local",
+    "openai": "openai_tts",
+    "elevenlabs": "elevenlabs_tts",
+    "os": "os_native",
+    "none": "script_only",
+}
+
+
+def normalize_tts_provider_preference(preference: str) -> str:
+    """Normalize CLI short aliases (e.g. ``gemini``, ``none``) to canonical provider keys."""
+    raw = str(preference or "auto").strip().lower()
+    return PROVIDER_ALIASES.get(raw, raw)
 
 
 def build_default_providers() -> dict[str, TTSProvider]:
@@ -73,7 +90,7 @@ def _rank_candidates(
     preference: str,
     probed: Mapping[str, Mapping[str, Any]],
 ) -> list[str]:
-    pref = str(preference or "auto").strip().lower()
+    pref = normalize_tts_provider_preference(preference)
     if pref == "script_only":
         return []
     if pref in probed:
@@ -112,7 +129,7 @@ def select_tts_provider(
     providers: Mapping[str, TTSProvider] | None = None,
 ) -> dict[str, Any]:
     """Select the best available TTS provider and emit an honest ``tts_routing_receipt``."""
-    pref = str(preference or "auto").strip().lower()
+    pref = normalize_tts_provider_preference(preference)
     if pref == "script_only":
         return {
             "preference": pref,

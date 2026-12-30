@@ -455,6 +455,26 @@ class BrowserTransport(Protocol):
         """Execute a UI action (click/type/etc.) on ``url``."""
         ...
 
+    async def run_fleet_stress(
+        self,
+        tasks: Sequence[BrowserTask],
+        *,
+        os_platform: str | None = None,
+        desktop_kind: str | None = None,
+    ) -> Any:
+        """Execute browser tasks through the multi-desktop AIMD swarm executor."""
+        from fractalpus.ghost_hands.aimd_fleet_stress import FleetAimdController
+        from fractalpus.ghost_hands.swarm_executor import SwarmExecutor
+
+        controller = self.aimd_controller if self.aimd_controller is not None else FleetAimdController()
+        self.aimd_controller = controller
+        swarm = SwarmExecutor(browser_executor=self, aimd_controller=controller)
+        return await swarm.execute_mixed_fleet(
+            browser_tasks=tasks,
+            os_platform=os_platform,
+            desktop_kind=desktop_kind,
+        )
+
     async def close(self) -> None:
         """Release transport resources."""
         ...
@@ -535,6 +555,26 @@ class LoopbackHttpTransport:
             "body": "",
             "error": f"unsupported_action: {action!r} is not supported by {self.name}",
         }
+
+    async def run_fleet_stress(
+        self,
+        tasks: Sequence[BrowserTask],
+        *,
+        os_platform: str | None = None,
+        desktop_kind: str | None = None,
+    ) -> Any:
+        """Execute browser tasks through the multi-desktop AIMD swarm executor."""
+        from fractalpus.ghost_hands.aimd_fleet_stress import FleetAimdController
+        from fractalpus.ghost_hands.swarm_executor import SwarmExecutor
+
+        controller = self.aimd_controller if self.aimd_controller is not None else FleetAimdController()
+        self.aimd_controller = controller
+        swarm = SwarmExecutor(browser_executor=self, aimd_controller=controller)
+        return await swarm.execute_mixed_fleet(
+            browser_tasks=tasks,
+            os_platform=os_platform,
+            desktop_kind=desktop_kind,
+        )
 
     async def close(self) -> None:
         return None
@@ -755,6 +795,26 @@ class CDPLiveTransport:
         finally:
             await channel.close_tab(tab.session_id)
 
+    async def run_fleet_stress(
+        self,
+        tasks: Sequence[BrowserTask],
+        *,
+        os_platform: str | None = None,
+        desktop_kind: str | None = None,
+    ) -> Any:
+        """Execute browser tasks through the multi-desktop AIMD swarm executor."""
+        from fractalpus.ghost_hands.aimd_fleet_stress import FleetAimdController
+        from fractalpus.ghost_hands.swarm_executor import SwarmExecutor
+
+        controller = self.aimd_controller if self.aimd_controller is not None else FleetAimdController()
+        self.aimd_controller = controller
+        swarm = SwarmExecutor(browser_executor=self, aimd_controller=controller)
+        return await swarm.execute_mixed_fleet(
+            browser_tasks=tasks,
+            os_platform=os_platform,
+            desktop_kind=desktop_kind,
+        )
+
     async def close(self) -> None:
         if self._transport is not None:
             close_fn = getattr(self._transport, "close", None)
@@ -838,6 +898,26 @@ class BloodBrowserTransport:
             "error": f"unsupported_action: {action!r} is not supported by {self.name}",
         }
 
+    async def run_fleet_stress(
+        self,
+        tasks: Sequence[BrowserTask],
+        *,
+        os_platform: str | None = None,
+        desktop_kind: str | None = None,
+    ) -> Any:
+        """Execute browser tasks through the multi-desktop AIMD swarm executor."""
+        from fractalpus.ghost_hands.aimd_fleet_stress import FleetAimdController
+        from fractalpus.ghost_hands.swarm_executor import SwarmExecutor
+
+        controller = self.aimd_controller if self.aimd_controller is not None else FleetAimdController()
+        self.aimd_controller = controller
+        swarm = SwarmExecutor(browser_executor=self, aimd_controller=controller)
+        return await swarm.execute_mixed_fleet(
+            browser_tasks=tasks,
+            os_platform=os_platform,
+            desktop_kind=desktop_kind,
+        )
+
     async def close(self) -> None:
         if self._adapter is not None:
             close_fn = getattr(self._adapter, "close", None)
@@ -861,6 +941,7 @@ class BrowserExecutor:
         config: BrowserExecutorConfig | None = None,
         policy: TierPolicy | None = None,
         authority: StandingAuthorityEnvelope | None = None,
+        aimd_controller: Any | None = None,
     ) -> None:
         self.transport: BrowserTransport = transport if transport is not None else CDPLiveTransport()
         self.config: BrowserExecutorConfig = config if config is not None else BrowserExecutorConfig()
@@ -871,6 +952,7 @@ class BrowserExecutor:
             max_delay_seconds=self.config.max_backoff_seconds,
         )
         self.governor = DynamicConcurrencyGovernor(per_tab_ram_mb=self.config.per_tab_ram_mb)
+        self.aimd_controller: Any | None = aimd_controller
 
     def _origin(self, url: str) -> str:
         parsed = urlparse(url)
@@ -1202,6 +1284,12 @@ class BrowserExecutor:
             headers = {str(k).lower(): str(v) for k, v in (payload.get("headers") or {}).items()}
             if status_code in (429, 503):
                 delay = self.backoff.record_rate_limit(origin, headers.get("retry-after"))
+                if self.aimd_controller is not None and hasattr(self.aimd_controller, "record_http_429"):
+                    self.aimd_controller.record_http_429(
+                        delay,
+                        origin=origin,
+                        reason=f"http_{status_code}",
+                    )
                 if attempt < max_attempts:
                     await asyncio.sleep(delay)
                     result.retry_after_slept_s += delay
@@ -1213,6 +1301,8 @@ class BrowserExecutor:
 
             if status_code and 200 <= status_code < 400 and not payload.get("error") and payload.get("ok") is not False:
                 self.backoff.record_success(origin)
+                if self.aimd_controller is not None and hasattr(self.aimd_controller, "evaluate"):
+                    self.aimd_controller.evaluate()
             break
 
         payload_meta = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
@@ -1411,6 +1501,26 @@ class BrowserExecutor:
                     )
 
         return list(await asyncio.gather(*(_run(t) for t in tasks)))
+
+    async def run_fleet_stress(
+        self,
+        tasks: Sequence[BrowserTask],
+        *,
+        os_platform: str | None = None,
+        desktop_kind: str | None = None,
+    ) -> Any:
+        """Execute browser tasks through the multi-desktop AIMD swarm executor."""
+        from fractalpus.ghost_hands.aimd_fleet_stress import FleetAimdController
+        from fractalpus.ghost_hands.swarm_executor import SwarmExecutor
+
+        controller = self.aimd_controller if self.aimd_controller is not None else FleetAimdController()
+        self.aimd_controller = controller
+        swarm = SwarmExecutor(browser_executor=self, aimd_controller=controller)
+        return await swarm.execute_mixed_fleet(
+            browser_tasks=tasks,
+            os_platform=os_platform,
+            desktop_kind=desktop_kind,
+        )
 
     async def close(self) -> None:
         """Close the underlying transport."""

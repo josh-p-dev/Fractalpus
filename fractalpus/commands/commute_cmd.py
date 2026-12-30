@@ -107,6 +107,38 @@ def _cmd_respond(args: argparse.Namespace) -> int:
     return 0 if decision.routed else 2
 
 
+def _cmd_steer(args: argparse.Namespace) -> int:
+    from fractalpus.commute.steering_v2 import execute_voice_steering_turn
+
+    receipt = execute_voice_steering_turn(
+        str(args.utterance),
+        repo_root=Path(getattr(args, "repo_root", ".")).resolve(),
+        confirmed=bool(getattr(args, "confirm", False)),
+        tts_provider=str(getattr(args, "tts_provider", "auto")),
+        dry_run_tts=not bool(getattr(args, "speak", False)),
+    )
+    if getattr(args, "json", False):
+        _emit_json(receipt)
+    else:
+        if receipt["status"] == "blocked_hard_wall":
+            print(
+                f"BLOCKED ({receipt['hard_wall_violated']}): {receipt['audit_reason']}",
+                file=sys.stderr,
+            )
+        elif receipt["status"] == "awaiting_confirmation":
+            print(f"CONFIRM REQUIRED [{receipt['intent']}]: {receipt['confirmation_text']}")
+        elif receipt["status"] == "executed":
+            print(f"[{receipt['intent']}] {receipt['reply_text']}")
+        else:
+            print(f"{receipt['status']}: {receipt['reply_text']}", file=sys.stderr)
+
+    if receipt["status"] == "blocked_hard_wall":
+        return 3
+    if receipt["status"] in {"executed", "awaiting_confirmation"}:
+        return 0
+    return 2
+
+
 def cmd_commute(args: argparse.Namespace) -> int:
     subcmd = getattr(args, "commute_cmd", None) or "brief"
     if subcmd == "brief":
@@ -115,6 +147,8 @@ def cmd_commute(args: argparse.Namespace) -> int:
         return _cmd_serve(args)
     if subcmd == "respond":
         return _cmd_respond(args)
+    if subcmd == "steer":
+        return _cmd_steer(args)
 
     _emit_json({"ok": False, "error": f"unknown commute subcommand: {subcmd}"})
     return 2
@@ -145,7 +179,7 @@ def register_parser(
 ) -> argparse.ArgumentParser:
     p = subparsers.add_parser(
         "commute",
-        help="Two-way live commute voice copilot (brief, serve, respond).",
+        help="Two-way live commute voice copilot (brief, serve, respond, steer).",
     )
     sub = p.add_subparsers(dest="commute_cmd")
 
@@ -168,13 +202,35 @@ def register_parser(
     p_resp.add_argument("--message", default="", help="Optional message text.")
     _add_common_flags(p_resp)
 
+    p_steer = sub.add_parser(
+        "steer",
+        help="Execute a hands-free commute voice steering turn with 5 hard walls.",
+    )
+    p_steer.add_argument("utterance", help="Spoken natural-language steering directive.")
+    _add_common_flags(p_steer)
+    p_steer.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm execution of mutating intents (pause_wave, approve_release, queue_priority_issue).",
+    )
+    p_steer.add_argument(
+        "--speak",
+        action="store_true",
+        help="Route spoken reply through local/cloud TTS instead of offline dry-run.",
+    )
+    p_steer.add_argument(
+        "--tts-provider",
+        default="auto",
+        help="TTS provider preference (default: auto).",
+    )
+
     p.set_defaults(func=cmd_commute)
     return p
 
 
 COMMAND_SPEC = CommandSpec(
     name="commute",
-    help="Two-way live commute voice copilot (brief, serve, respond).",
+    help="Two-way live commute voice copilot (brief, serve, respond, steer).",
     register_parser=register_parser,
     handler=cmd_commute,
     group="media",

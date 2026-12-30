@@ -1,11 +1,13 @@
 """Cellular CLI command: ``fractalpus smartscripts``.
 
 Provides ``gc`` store hygiene/integrity repair via ``fractalpus.smartscripts.store_gc``,
-forwards live runtime subcommands (``list``, ``inspect``, ``run``, ``rollback``,
-``doctor``, ``record-start``, ``record-step``, ``record-finish``, ``compile``,
-``shadow-verify``, ``graduate``, ...) to ``fractalpus.smartscripts.__main__``,
-and emits guidance for archived Gen-3 subcommands (``hunt``, ``consent``,
-``compose``, ``promote``).
+wires live SmartScripts & Depot subcommands (``create``, ``form``, ``suggest``,
+``exec-composition``, ``creative``, ``depot``, ``agentic``, ``constitution``,
+``ablation``, ``fsm``, ``skill-compile``), forwards runtime subcommands
+(``list``, ``inspect``, ``run``, ``rollback``, ``doctor``, ``record-start``,
+``record-step``, ``record-finish``, ``compile``, ``shadow-verify``, ``graduate``,
+...) to ``fractalpus.smartscripts.__main__``, and emits guidance for archived
+Gen-3 subcommands (``hunt``, ``consent``, ``compose``, ``promote``).
 """
 
 from __future__ import annotations
@@ -28,6 +30,30 @@ Store hygiene & integrity commands:
   gc [--store-dir PATH] [--sandbox PATH] [--ttl-days 14] [--dry-run] [--no-repair-hashes] [--no-remove-noise] [--no-rebuild-index] [--json]
       Remove noise/stale SmartScript dirs, repair missing manifest hashes, and rebuild capability_index.json.
 
+Authoring, composition, creative packs, depot & diagnostics:
+  create "<description>" [--name SLUG] [--preview-diff] [--save] [--repo-root PATH] [--offline] [--json]
+      Compile plain English into a validated smartscript.v2 Hybrid DAG (nl_creator).
+  form <pack_id_or_path> [--repo-root PATH] [--skill NAME] [--all-rounds] [--include-empty-confirm] [--json]
+      Generate a validated Antigravity ask_question input form for a SmartScript pack.
+  suggest "<intent>" [--min-steps 2] [--repo-root PATH] [--json]
+      Suggest a $0 S0-composed multi-step SmartScript plan for an intent.
+  exec-composition --spec <json-or-path> [--input K=V] [--repo-root PATH] [--dry-run] [--json]
+      Execute or dry-run a declarative SmartScript composition plan.
+  creative {list,graph,run} [...]
+      Discover, inspect port compatibility, and run creative SmartScript packs.
+  depot {list,verify,pin,remove,install} [...]
+      Inspect, verify, pin, install, or remove locally cached SmartScript Depot packs.
+  agentic "<goal>" [--repo-root PATH] [--model MODEL] [--file PATH] [--jev-pre-gate] [--jev-final-check] [--doctrine-gate] [--no-cache] [--max-turns N] [--json]
+      Execute a harness-agnostic multi-turn SmartScriptAgenticEngine run.
+  constitution {review,evolve} [...]
+      Run HMAC-signed constitutional review or substrate evolution checks.
+  ablation [--seed 42] [--id-count 40] [--ood-count 20] [--t4-tokens 1000] [--ledger-path PATH] [--json]
+      Run the deterministic stack-descent ablation benchmark.
+  fsm compile --traces PATH [--workflow-name NAME] [--max-freedom 0.35] [--min-support 1] [--json]
+      Compile repeated trajectories into a SHA-256-sealed deterministic FSM.
+  skill-compile --wal PATH [--version 1.0.0] [--min-runs 2] [--allow-synthetic] [--json]
+      Compile verified WAL trajectories into System-1 SkillManifests.
+
 Runtime commands (forwarded to fractalpus.smartscripts.__main__):
   doctor [--store-dir PATH] [--sandbox PATH] [--json]
       Run health and integrity diagnostics on the SmartScript store.
@@ -41,8 +67,8 @@ Runtime commands (forwarded to fractalpus.smartscripts.__main__):
       Roll back a SmartScript to a previous version.
   record-start --workflow <name> [--wal PATH] [--session-dir PATH] [--input K=V] [--json]
       Start a multi-step recording session.
-  record-step --session <id> [--session-dir PATH] -- <command>
-      Append and execute a shell step in an active session.
+  record-step --session <id> [--session-dir PATH] [--cmd "<command>" | --argv-json '[...]'] -- <command>
+      Append and execute a shell step in an active session (use --cmd or --argv-json on PowerShell 5.1).
   record-finish --session <id> [--session-dir PATH] [--json]
       Finish a recording session and commit to the WAL.
   compile [--workflow <name> | --motif-id <id>] [--require-live] [--json]
@@ -388,6 +414,421 @@ def _dispatch_smartscripts(forwarded: list[str]) -> int:
     )
 
 
+def _parse_kv_inputs(pairs: list[str] | None) -> dict[str, Any]:
+    inputs: dict[str, Any] = {}
+    for item in pairs or ():
+        if "=" not in item:
+            raise ValueError(f"Invalid --input {item!r}: expected key=value")
+        key, raw_val = item.split("=", 1)
+        if not key.strip():
+            raise ValueError(f"Invalid --input {item!r}: key cannot be empty")
+        low = raw_val.strip().lower()
+        if low == "true":
+            val: Any = True
+        elif low == "false":
+            val = False
+        else:
+            try:
+                val = int(raw_val)
+            except ValueError:
+                try:
+                    val = float(raw_val)
+                except ValueError:
+                    val = raw_val
+        inputs[key.strip()] = val
+    return inputs
+
+
+def _load_json_arg(raw_value: str) -> Any:
+    stripped = raw_value.strip()
+    if stripped.startswith(("{", "[")):
+        return json.loads(stripped)
+    candidate = Path(stripped)
+    if not candidate.is_file():
+        raise FileNotFoundError(f"JSON file not found: {stripped}")
+    return json.loads(candidate.read_text(encoding="utf-8"))
+
+
+def _cmd_create(argv: list[str]) -> int:
+    from fractalpus.smartscripts.nl_creator import main as nl_creator_main
+
+    return int(nl_creator_main(argv))
+
+
+def _cmd_form(argv: list[str]) -> int:
+    from fractalpus.smartscripts.input_forms import main as input_forms_main
+
+    return int(input_forms_main(argv))
+
+
+def _cmd_constitution(argv: list[str]) -> int:
+    from fractalpus.smartscripts.constitution_kernel import main as constitution_main
+
+    return int(constitution_main(argv))
+
+
+def _cmd_suggest(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts suggest")
+    parser.add_argument("intent", help="Plain-English intent to match against composable SmartScripts.")
+    parser.add_argument("--min-steps", type=int, default=2, help="Minimum number of steps in suggestion.")
+    parser.add_argument("--repo-root", default=None, help="Target repository root.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    from fractalpus.smartscripts.autonomic_compose_hook import suggest_composition
+
+    suggestion = suggest_composition(
+        str(args.intent),
+        min_steps=int(args.min_steps),
+        repo_root=_resolve_repo_root(args.repo_root),
+    )
+    if suggestion is None:
+        payload: dict[str, Any] = {"ok": True, "matched": False, "suggestion": None}
+        summary = "smartscripts suggest: no multi-step composition matched"
+    else:
+        payload = {"ok": True, "matched": True, "suggestion": suggestion}
+        summary = str(suggestion.get("summary") or "smartscripts suggest: matched")
+    _emit(payload, as_json=bool(args.json), summary=summary)
+    return 0
+
+
+def _cmd_exec_composition(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts exec-composition")
+    parser.add_argument("--spec", required=True, help="Inline JSON object or path to a composition JSON file.")
+    parser.add_argument("--input", action="append", default=[], metavar="K=V", help="Initial input key=value pair.")
+    parser.add_argument("--repo-root", default=None, help="Target repository root.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview composition without executing side effects.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    try:
+        spec = _load_json_arg(str(args.spec))
+        init_inputs = _parse_kv_inputs(args.input)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=bool(args.json), summary=f"error: {exc}")
+        return 1
+
+    from fractalpus.smartscripts.composer_runtime import execute_composition
+
+    receipt = execute_composition(
+        spec,
+        initial_inputs=init_inputs,
+        dry_run=bool(args.dry_run),
+        repo_root=_resolve_repo_root(args.repo_root),
+    )
+    payload = receipt.to_dict()
+    summary = (
+        f"smartscripts exec-composition: plan={receipt.plan_id} "
+        f"ok={receipt.ok} nodes={len(receipt.node_receipts)} dry_run={receipt.dry_run}"
+    )
+    _emit(payload, as_json=bool(args.json), summary=summary)
+    return 0 if receipt.ok else 1
+
+
+def _cmd_creative(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts creative")
+    sub = parser.add_subparsers(dest="creative_action", required=True)
+
+    p_list = sub.add_parser("list", help="List discovered creative SmartScript packs.")
+    p_list.add_argument("--packs-root", default=None, help="Optional custom packs directory.")
+    p_list.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_graph = sub.add_parser("graph", help="Build creative pack port compatibility graph.")
+    p_graph.add_argument("--packs-root", default=None, help="Optional custom packs directory.")
+    p_graph.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_run = sub.add_parser("run", help="Run a single creative SmartScript pack.")
+    p_run.add_argument("pack_id", help="Domain-qualified creative pack ID.")
+    p_run.add_argument("--repo-root", default=None, help="Target repository root.")
+    p_run.add_argument("--input", action="append", default=[], metavar="K=V", help="Pack keyword argument key=value.")
+    p_run.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    args = parser.parse_args(argv)
+    from fractalpus.smartscripts.creative_packs import (
+        build_port_compatibility_graph,
+        discover_creative_packs,
+        run_creative_pack,
+    )
+
+    if args.creative_action == "list":
+        packs = discover_creative_packs(packs_root=args.packs_root)
+        payload = {"ok": True, "count": len(packs), "pack_ids": sorted(packs.keys()), "packs": packs}
+        summary = f"smartscripts creative list: count={len(packs)}"
+        _emit(payload, as_json=bool(args.json), summary=summary)
+        return 0
+    if args.creative_action == "graph":
+        graph = build_port_compatibility_graph(packs_root=args.packs_root)
+        payload = {
+            "ok": True,
+            "pack_count": len(graph["packs"]),
+            "edge_count": len(graph["port_edges"]),
+            "port_edges": graph["port_edges"],
+            "by_port": graph["by_port"],
+        }
+        summary = (
+            f"smartscripts creative graph: packs={len(graph['packs'])} "
+            f"edges={len(graph['port_edges'])}"
+        )
+        _emit(payload, as_json=bool(args.json), summary=summary)
+        return 0
+
+    try:
+        kwargs = _parse_kv_inputs(args.input)
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=bool(args.json), summary=f"error: {exc}")
+        return 1
+    result = run_creative_pack(
+        str(args.pack_id),
+        repo_root=_resolve_repo_root(args.repo_root),
+        **kwargs,
+    )
+    ok = bool(result.get("ok", True)) if isinstance(result, dict) else True
+    summary = str(result.get("summary") or f"smartscripts creative run {args.pack_id}: ok={ok}")
+    _emit(result, as_json=bool(args.json), summary=summary)
+    return 0 if ok else 1
+
+
+def _cmd_depot(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts depot")
+    sub = parser.add_subparsers(dest="depot_action", required=True)
+
+    def _add_root(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--depot-root", default=None, help="Local Depot cache root (default: ~/.fractalpus/depot).")
+        p.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_list = sub.add_parser("list", help="List locally installed pinned Depot packs.")
+    _add_root(p_list)
+
+    p_verify = sub.add_parser("verify", help="Verify cached integrity and pin for an installed Depot pack.")
+    p_verify.add_argument("pack_id", help="Installed Depot pack ID.")
+    _add_root(p_verify)
+
+    p_pin = sub.add_parser("pin", help="Record or update expected SHA-256 pin for a Depot pack.")
+    p_pin.add_argument("pack_id", help="Depot pack ID.")
+    p_pin.add_argument("sha256", help="Expected 64-char SHA-256 digest.")
+    _add_root(p_pin)
+
+    p_remove = sub.add_parser("remove", help="Remove a cached Depot pack and its pin.")
+    p_remove.add_argument("pack_id", help="Depot pack ID.")
+    _add_root(p_remove)
+
+    p_install = sub.add_parser("install", help="Resolve, verify, cache, and pin a Depot pack from a registry.")
+    p_install.add_argument("ref", help="Depot pack ref (<ns>/<name>@sha256:<hex>).")
+    p_install.add_argument("--registry", required=True, help="Path to local Depot registry JSON/directory.")
+    _add_root(p_install)
+
+    args = parser.parse_args(argv)
+    from fractalpus.depot.depot_store import DepotStore
+
+    root = Path(args.depot_root) if args.depot_root else None
+    store = DepotStore(root=root)
+
+    if args.depot_action == "list":
+        records = store.list_installed()
+        payload = {
+            "ok": True,
+            "root": str(store.root),
+            "count": len(records),
+            "packs": [r.to_dict() for r in records],
+        }
+        _emit(payload, as_json=bool(args.json), summary=f"smartscripts depot list: count={len(records)}")
+        return 0
+    if args.depot_action == "verify":
+        result = store.verify_installed(str(args.pack_id))
+        payload = {
+            "ok": bool(result.ok),
+            "pack_id": str(args.pack_id),
+            "verdict": result.verdict,
+            "reason": result.reason,
+            "sha256": result.sha256,
+            "expected_sha256": result.expected_sha256,
+            "findings": list(result.findings),
+        }
+        summary = f"smartscripts depot verify {args.pack_id}: ok={result.ok} verdict={result.verdict}"
+        _emit(payload, as_json=bool(args.json), summary=summary)
+        return 0 if result.ok else 1
+    if args.depot_action == "pin":
+        store.pin(str(args.pack_id), str(args.sha256))
+        pinned = store.get_pin(str(args.pack_id))
+        payload = {"ok": bool(pinned), "pack_id": str(args.pack_id), "sha256": pinned}
+        _emit(payload, as_json=bool(args.json), summary=f"smartscripts depot pin {args.pack_id}: sha256={pinned}")
+        return 0 if pinned else 1
+    if args.depot_action == "remove":
+        removed = store.remove(str(args.pack_id))
+        payload = {"ok": True, "pack_id": str(args.pack_id), "removed": removed}
+        _emit(payload, as_json=bool(args.json), summary=f"smartscripts depot remove {args.pack_id}: removed={removed}")
+        return 0
+
+    from fractalpus.depot.depot_registry import DepotRegistry
+
+    reg_path = Path(args.registry)
+    registry = (
+        DepotRegistry.from_directory(reg_path)
+        if reg_path.is_dir()
+        else DepotRegistry.from_json_file(reg_path)
+    )
+    record = store.install(str(args.ref), registry)
+    payload = {"ok": True, "record": record.to_dict()}
+    _emit(payload, as_json=bool(args.json), summary=f"smartscripts depot install {record.pack_id}: sha256={record.sha256}")
+    return 0
+
+
+def _cmd_agentic(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts agentic")
+    parser.add_argument("goal", help="Goal for SmartScriptAgenticEngine.")
+    parser.add_argument("--repo-root", default=None, help="Target repository root.")
+    parser.add_argument("--model", default=None, help="Optional model override.")
+    parser.add_argument("--file", action="append", default=[], help="Initial file path relative to repo root.")
+    parser.add_argument("--jev-pre-gate", action="store_true", help="Enable Jev S1 pre-gate.")
+    parser.add_argument("--jev-final-check", action="store_true", help="Enable Jev S1 final check.")
+    parser.add_argument("--doctrine-gate", action="store_true", help="Enable doctrine wisdom gate.")
+    parser.add_argument("--no-cache", action="store_true", help="Disable OpenRouter response cache.")
+    parser.add_argument("--max-turns", type=int, default=None, help="Optional turn limit.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    from fractalpus.smartscripts.agentic.engine import SmartScriptAgenticEngine
+
+    engine = SmartScriptAgenticEngine(
+        repo_root=_resolve_repo_root(args.repo_root),
+        model=args.model,
+        jev_pre_gate=bool(args.jev_pre_gate),
+        jev_final_check=bool(args.jev_final_check),
+        doctrine_gate=bool(args.doctrine_gate),
+        use_cache=not bool(args.no_cache),
+        max_turns=args.max_turns,
+    )
+    receipt = engine.run(str(args.goal), initial_files=args.file or None)
+    payload = receipt.to_dict()
+    ok = receipt.status == "ok"
+    payload.setdefault("ok", ok)
+    summary = f"smartscripts agentic: status={receipt.status} turns={receipt.turns}"
+    _emit(payload, as_json=bool(args.json), summary=summary)
+    return 0 if ok else 1
+
+
+def _cmd_ablation(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts ablation")
+    parser.add_argument("--seed", type=int, default=42, help="PRNG seed.")
+    parser.add_argument("--id-count", type=int, default=40, help="In-distribution case count.")
+    parser.add_argument("--ood-count", type=int, default=20, help="Out-of-distribution case count.")
+    parser.add_argument("--t4-tokens", type=int, default=1000, help="Baseline T4 tokens per call.")
+    parser.add_argument("--ledger-path", default=None, help="Optional ledger JSONL output path.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    from fractalpus.smartscripts.primitive_cells.ablation import (
+        run_stack_descent_ablation,
+    )
+
+    report = run_stack_descent_ablation(
+        ledger_path=args.ledger_path,
+        seed=int(args.seed),
+        id_count=int(args.id_count),
+        ood_count=int(args.ood_count),
+        t4_tokens_per_call=int(args.t4_tokens),
+    )
+    payload = report.to_dict()
+    payload["ok"] = bool(report.passed)
+    summary = (
+        f"smartscripts ablation: passed={report.passed} "
+        f"token_reduction={report.c2_id_token_reduction_pct:.1f}% "
+        f"ood_delta={report.c2_vs_c3_ood_accuracy_delta:.2f}"
+    )
+    _emit(payload, as_json=bool(args.json), summary=summary)
+    return 0 if report.passed else 1
+
+
+def _cmd_fsm(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts fsm")
+    sub = parser.add_subparsers(dest="fsm_action", required=True)
+    p_compile = sub.add_parser("compile", help="Compile trajectories JSON/JSONL into a deterministic FSM.")
+    p_compile.add_argument("--traces", required=True, help="Path to JSON array or JSONL trajectories file.")
+    p_compile.add_argument("--workflow-name", default="compiled_fsm", help="Workflow name.")
+    p_compile.add_argument("--max-freedom", type=float, default=0.35, help="Maximum allowed behavior freedom.")
+    p_compile.add_argument("--min-support", type=int, default=1, help="Minimum canonical path support.")
+    p_compile.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    traces_path = Path(args.traces)
+    if not traces_path.is_file():
+        _emit({"ok": False, "error": f"Traces file not found: {traces_path}"}, as_json=bool(args.json))
+        return 1
+    raw_text = traces_path.read_text(encoding="utf-8").strip()
+    if raw_text.startswith("["):
+        traces = json.loads(raw_text)
+    else:
+        traces = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+
+    from fractalpus.smartscripts.primitive_cells.fsm_compiler import (
+        try_compile_fsm_smartscript,
+    )
+
+    workflow, rejection = try_compile_fsm_smartscript(
+        traces,
+        max_freedom=float(args.max_freedom),
+        min_support=int(args.min_support),
+        workflow_name=str(args.workflow_name),
+    )
+    if workflow is None:
+        reason = rejection.reason if rejection is not None else "unknown"
+        payload = {
+            "ok": False,
+            "rejected": True,
+            "reason": reason,
+            "behavior_freedom": rejection.behavior_freedom if rejection is not None else None,
+            "max_freedom": rejection.max_freedom if rejection is not None else float(args.max_freedom),
+        }
+        _emit(payload, as_json=bool(args.json), summary=f"smartscripts fsm compile: rejected ({reason})")
+        return 1
+    if hasattr(workflow, "to_dict"):
+        wf_dict = workflow.to_dict()
+    else:
+        wf_dict = {
+            "skill_id": workflow.skill_id,
+            "workflow_name": workflow.workflow_name,
+            "version": workflow.version,
+            "behavior_freedom": workflow.behavior_freedom,
+            "max_freedom": workflow.max_freedom,
+            "initial_state": workflow.initial_state,
+            "terminal_states": list(workflow.terminal_states),
+            "fsm_sha256": workflow.fsm_sha256,
+            "states": {
+                sid: state.to_dict() if hasattr(state, "to_dict") else str(state)
+                for sid, state in workflow.states.items()
+            },
+        }
+    payload = {"ok": True, "workflow": wf_dict}
+    _emit(
+        payload,
+        as_json=bool(args.json),
+        summary=f"smartscripts fsm compile: skill_id={workflow.skill_id} freedom={workflow.behavior_freedom:.3f}",
+    )
+    return 0
+
+
+def _cmd_skill_compile(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts skill-compile")
+    parser.add_argument("--wal", required=True, help="Path to WAL JSONL trajectory file.")
+    parser.add_argument("--version", default="1.0.0", help="Compiled skill version string.")
+    parser.add_argument("--min-runs", type=int, default=2, help="Minimum verified runs (>= 2).")
+    parser.add_argument("--allow-synthetic", action="store_true", help="Allow synthetic_test provenance.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    from fractalpus.smartscripts.primitive_cells.skill_compiler import SkillCompiler
+
+    compiler = SkillCompiler(
+        min_verified_runs=int(args.min_runs),
+        require_live_provenance=not bool(args.allow_synthetic),
+    )
+    manifests = compiler.compile_from_wal(args.wal, version=str(args.version))
+    serialized = [m.to_dict() for m in manifests]
+    payload = {"ok": True, "count": len(serialized), "manifests": serialized}
+    _emit(payload, as_json=bool(args.json), summary=f"smartscripts skill-compile: count={len(serialized)}")
+    return 0
+
+
 def _dispatch_smartscripts_cli(forwarded: list[str]) -> int:
     args = list(forwarded or [])
     if not args or args[0] in {"-h", "--help"}:
@@ -398,6 +839,28 @@ def _dispatch_smartscripts_cli(forwarded: list[str]) -> int:
     rest = args[1:]
     if subcmd == "gc":
         return _cmd_gc(rest)
+    if subcmd == "create":
+        return _cmd_create(rest)
+    if subcmd == "form":
+        return _cmd_form(rest)
+    if subcmd == "suggest":
+        return _cmd_suggest(rest)
+    if subcmd == "exec-composition":
+        return _cmd_exec_composition(rest)
+    if subcmd == "creative":
+        return _cmd_creative(rest)
+    if subcmd == "depot":
+        return _cmd_depot(rest)
+    if subcmd == "agentic":
+        return _cmd_agentic(rest)
+    if subcmd == "constitution":
+        return _cmd_constitution(rest)
+    if subcmd == "ablation":
+        return _cmd_ablation(rest)
+    if subcmd == "fsm":
+        return _cmd_fsm(rest)
+    if subcmd == "skill-compile":
+        return _cmd_skill_compile(rest)
     if subcmd == "hunt":
         return _cmd_hunt(rest)
     if subcmd == "consent":

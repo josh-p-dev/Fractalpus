@@ -105,6 +105,9 @@ def classify_worktrees(
         elif wt.get("bare"):
             item["reason"] = "bare"
             protected.append(item)
+        elif wt.get("locked"):
+            item["reason"] = "locked_worktree"
+            protected.append(item)
         elif wt.get("prunable"):
             item["reason"] = "prunable"
             stale.append(item)
@@ -164,6 +167,20 @@ def audit_worktrees(
             return {"error": str(exc), "manifest": str(manifest), "mode": mode}, 2
     else:
         active_branches, active_paths = set(), set()
+
+    # Always consult active non-retired shift-card worktree paths & branches so
+    # active agent worktrees are never pruned even without --manifest.
+    try:
+        from fractalpus.autopilot.disk_worktree_watchdog import (
+            collect_active_shift_worktree_info,
+        )
+
+        shift_paths, shift_branches = collect_active_shift_worktree_info(resolved_root)
+        active_paths = set(active_paths) | shift_paths
+        active_branches = set(active_branches) | shift_branches
+    except Exception:
+        pass
+
     rc, out, err = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
     if rc != 0:
         _emit_bus_decision_effect(
@@ -179,6 +196,22 @@ def audit_worktrees(
         )
         return {"error": f"git worktree list failed (rc={rc}): {err.strip()}"}, 1
     worktrees = ob.parse_git_worktree_porcelain(out)
+    # Ensure locked worktrees are always flagged even if parser omits `locked`.
+    locked_norms: set[str] = set()
+    cur_wt_raw = ""
+    for raw_line in str(out or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            cur_wt_raw = ""
+        elif line.startswith("worktree "):
+            cur_wt_raw = line[len("worktree ") :].strip()
+        elif cur_wt_raw and (line == "locked" or line.startswith("locked ")):
+            locked_norms.add(ob._norm_resolved_path(pathlib.Path(cur_wt_raw)))
+    if locked_norms:
+        for wt in worktrees:
+            raw_p = str(wt.get("path") or "").strip()
+            if raw_p and ob._norm_resolved_path(pathlib.Path(raw_p)) in locked_norms:
+                wt["locked"] = True
     report = classify_worktrees(
         worktrees,
         main_repo_root=resolved_root,

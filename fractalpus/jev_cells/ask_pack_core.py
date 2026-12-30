@@ -38,6 +38,7 @@ from .receipts import (
     _estimate_cost_usd,
     _finalize_decision,
 )
+from .semantic_dag import SemanticDependencyDAG
 from .transport_retry import (
     DEFAULT_BASE_URL,
     DEFAULT_BUDGET_LEDGER_PATH,
@@ -338,6 +339,36 @@ def ask_pack(
             if is_vision_proactive
             else [questions_map]
         )
+
+        batch_dag = SemanticDependencyDAG(default_project=receipt_caller_scope)
+        profile_rev = rubric_version or "v1"
+        batch_dag.register_node(
+            "state_root",
+            state_digest=state_digest,
+            model=model,
+            profile_rev=profile_rev,
+            cell_rev=effective_scope,
+        )
+        batch_nodes: dict[str, dict[str, dict[str, Any]]] = {}
+        for idx, batch in enumerate(pass1_batches):
+            node_id = f"batch_{idx}"
+            batch_nodes[node_id] = batch
+            batch_dag.register_node(
+                node_id,
+                state_digest=compute_state_digest(batch),
+                model=model,
+                profile_rev=profile_rev,
+                cell_rev=effective_scope,
+                dependencies=("state_root",),
+            )
+        co_batches = batch_dag.plan_co_batches(list(batch_nodes.keys()))
+        planned_pass1_batches: list[dict[str, dict[str, Any]]] = [
+            batch_nodes[node_id]
+            for group in co_batches
+            for node_id in group.node_ids
+        ]
+        if len(planned_pass1_batches) == len(pass1_batches):
+            pass1_batches = planned_pass1_batches
 
         exec_batches_fn = _facade_attr("_execute_batches_with_bisection", _execute_batches_with_bisection)
         pass1_ok, pass1_records = exec_batches_fn(

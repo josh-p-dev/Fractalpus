@@ -196,6 +196,9 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "require_ci_green": True,
         "max_batch_size": 6,
     },
+    "adhoc_interceptor": {
+        "mode": "advisory",
+    },
     "smartscripts": {
         "adhoc_interceptor": {
             "mode": "advisory",

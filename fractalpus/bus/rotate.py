@@ -1,0 +1,446 @@
+"""Atomic shift rotation helper for ``fractalpus bus rotate`` and ``rotate-shift``.
+
+Orchestrates the canonical non-destructive shift rotation sequence:
+  1. ``launch-one``: launch successor coordinator (or reuse explicit ``--new-cid``).
+  2. ``rebind``: rebind active child conversations from ``from_cid`` to ``new_cid``.
+  3. ``retire``: retire ``from_cid`` with ``--no-recursive`` (default) and ``--archive``.
+
+Supports ``--dry-run`` for zero-side-effect validation and testing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable
+from typing import Any
+
+from fractalpus.bus import resolve_org_bus
+
+VALID_ATOMIC_TRIGGERS: frozenset[str] = frozenset({"yellow", "red", "phase_boundary", "manual"})
+
+
+def _default_launch_successor(
+    *,
+    ob: Any,
+    level: str,
+    role: str,
+    slot: str,
+    title: str,
+    brief_file: str,
+    brief: str,
+    model: str,
+    repo_root: str,
+    shifts_dir: str,
+    from_cid: str,
+) -> dict[str, Any]:
+    """Launch a successor conversation via ``org_bus.cmd_launch_one``."""
+    import io
+    from contextlib import redirect_stdout
+
+    eff_slot = slot.strip() or f"{level.lower()}-rotated"
+    eff_title = title.strip() or f"[{level}] Rotated successor of {from_cid[:8]}"
+    ns = argparse.Namespace(
+        level=level,
+        role=role,
+        slot=eff_slot,
+        title=eff_title,
+        brief_file=brief_file,
+        brief=brief,
+        model=model,
+        repo_root=repo_root,
+        shifts_dir=shifts_dir,
+        parent_cid="",
+        epic=None,
+        issue=None,
+        dry_run=False,
+        allow_l0_model=(level.upper() == "L0"),
+    )
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = int(ob.cmd_launch_one(ns) or 0)
+    raw = buf.getvalue().strip()
+    parsed: dict[str, Any] = {}
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = {"raw_output": raw}
+    cid = str(parsed.get("conversation_id") or parsed.get("cid") or "").strip()
+    return {
+        "ok": rc == 0 and bool(cid),
+        "rc": rc,
+        "conversation_id": cid,
+        "slot": eff_slot,
+        "title": eff_title,
+        "detail": parsed,
+    }
+
+
+def _default_retire_old(
+    *,
+    from_cid: str,
+    archive: bool,
+    recursive: bool,
+    prefix: str,
+    shifts_dir: str,
+    repo_root: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Retire the outgoing coordinator CID non-recursively by default."""
+    import io
+    from contextlib import redirect_stdout
+
+    from fractalpus.bus.retire import cmd_retire
+
+    ns = argparse.Namespace(
+        conversation_id=from_cid,
+        archive=archive,
+        recursive=recursive,
+        no_reap_orphans=True,
+        no_worktree_cleanup=True,
+        prefix=prefix,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        dry_run=dry_run,
+        slot="",
+        manifest="",
+        all_completed=False,
+        ops_dir="",
+    )
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = int(cmd_retire(ns) or 0)
+    raw = buf.getvalue().strip()
+    parsed: dict[str, Any] = {}
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = {"raw_output": raw}
+    return {
+        "ok": rc == 0,
+        "rc": rc,
+        "conversation_id": from_cid,
+        "recursive": recursive,
+        "archive": archive,
+        "detail": parsed,
+    }
+
+
+def run_atomic_rotate(
+    *,
+    from_cid: str,
+    new_cid: str = "",
+    level: str = "L0",
+    role: str = "",
+    slot: str = "",
+    title: str = "",
+    brief_file: str = "",
+    brief: str = "",
+    model: str = "",
+    trigger: str = "yellow",
+    manifest_path: str = "",
+    shifts_dir: str = "",
+    repo_root: str = "",
+    prefix: str = "[SHIFT-ENDED]",
+    archive: bool = True,
+    recursive: bool = False,
+    no_retire: bool = False,
+    no_notify: bool = False,
+    dry_run: bool = False,
+    exclude_cids: list[str] | None = None,
+    launch_fn: Callable[..., dict[str, Any]] | None = None,
+    rebind_fn: Callable[..., tuple[dict[str, Any], int]] | None = None,
+    retire_fn: Callable[..., dict[str, Any]] | None = None,
+    org_bus_mod: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """Execute atomic ``launch-one -> rebind -> retire --no-recursive`` shift rotation."""
+    cleaned_from = str(from_cid or "").strip()
+    if not cleaned_from:
+        return (
+            {
+                "ok": False,
+                "mode": "atomic_rotate",
+                "error": "Provide --from-cid (or --conversation-id) to rotate.",
+            },
+            2,
+        )
+
+    cleaned_trigger = str(trigger or "yellow").strip().lower()
+    if cleaned_trigger not in VALID_ATOMIC_TRIGGERS:
+        return (
+            {
+                "ok": False,
+                "mode": "atomic_rotate",
+                "error": f"Invalid trigger {trigger!r}; expected one of {sorted(VALID_ATOMIC_TRIGGERS)}.",
+            },
+            2,
+        )
+
+    cleaned_new = str(new_cid or "").strip()
+    if cleaned_new and cleaned_new == cleaned_from:
+        return (
+            {
+                "ok": False,
+                "mode": "atomic_rotate",
+                "error": "new_cid must be distinct from from_cid.",
+            },
+            2,
+        )
+
+    norm_level = str(level or "L0").strip().upper() or "L0"
+    steps: list[dict[str, Any]] = []
+
+    # Step 1: launch-one (or reuse supplied --new-cid)
+    if cleaned_new:
+        steps.append(
+            {
+                "step": "launch-one",
+                "status": "skipped",
+                "reason": "explicit_new_cid_provided",
+                "conversation_id": cleaned_new,
+            }
+        )
+    elif dry_run:
+        cleaned_new = f"dry-run-successor-{cleaned_from[:8]}"
+        steps.append(
+            {
+                "step": "launch-one",
+                "status": "planned",
+                "dry_run": True,
+                "level": norm_level,
+                "role": role,
+                "slot": slot or f"{norm_level.lower()}-rotated",
+                "title": title or f"[{norm_level}] Rotated successor of {cleaned_from[:8]}",
+                "conversation_id": cleaned_new,
+            }
+        )
+    else:
+        ob = resolve_org_bus(org_bus_mod)
+        launcher = launch_fn or _default_launch_successor
+        launch_res = launcher(
+            ob=ob,
+            level=norm_level,
+            role=role,
+            slot=slot,
+            title=title,
+            brief_file=brief_file,
+            brief=brief,
+            model=model,
+            repo_root=repo_root,
+            shifts_dir=shifts_dir,
+            from_cid=cleaned_from,
+        )
+        cleaned_new = str(launch_res.get("conversation_id") or "").strip()
+        steps.append(
+            {
+                "step": "launch-one",
+                "status": "ok" if launch_res.get("ok") else "failed",
+                **launch_res,
+            }
+        )
+        if not launch_res.get("ok") or not cleaned_new:
+            return (
+                {
+                    "ok": False,
+                    "mode": "atomic_rotate",
+                    "dry_run": False,
+                    "from_cid": cleaned_from,
+                    "new_cid": cleaned_new,
+                    "level": norm_level,
+                    "trigger": cleaned_trigger,
+                    "error": "launch-one failed; aborted before rebind/retire to preserve live coordinator.",
+                    "steps": steps,
+                },
+                1,
+            )
+
+    # Step 2: rebind active children from_cid -> new_cid
+    if rebind_fn is None:
+        from fractalpus.bus.rebind import rebind_children
+
+        rebind_fn = rebind_children
+
+    rebind_excludes = list(exclude_cids or [])
+    if cleaned_new not in rebind_excludes:
+        rebind_excludes.append(cleaned_new)
+
+    rebind_res, rebind_rc = rebind_fn(
+        manifest_path=manifest_path,
+        new_parent_cid=cleaned_new,
+        from_parent_cid=cleaned_from,
+        dry_run=dry_run,
+        no_notify=no_notify,
+        exclude_cids=rebind_excludes,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+    )
+    rebound_list = (
+        rebind_res.get("rebound")
+        if isinstance(rebind_res, dict) and isinstance(rebind_res.get("rebound"), list)
+        else []
+    )
+    steps.append(
+        {
+            "step": "rebind",
+            "status": "planned" if dry_run else ("ok" if rebind_rc == 0 else "failed"),
+            "dry_run": dry_run,
+            "from_parent": cleaned_from,
+            "to_parent": cleaned_new,
+            "rebound_count": len(rebound_list),
+            "rc": rebind_rc,
+            "detail": rebind_res,
+        }
+    )
+    if rebind_rc != 0 and not dry_run:
+        return (
+            {
+                "ok": False,
+                "mode": "atomic_rotate",
+                "dry_run": False,
+                "from_cid": cleaned_from,
+                "new_cid": cleaned_new,
+                "level": norm_level,
+                "trigger": cleaned_trigger,
+                "error": f"rebind failed (rc={rebind_rc}); aborted before retire.",
+                "steps": steps,
+            },
+            1,
+        )
+
+    # Step 3: retire outgoing from_cid (--no-recursive by default!)
+    if no_retire:
+        steps.append(
+            {
+                "step": "retire",
+                "status": "skipped",
+                "reason": "no_retire_flag",
+                "conversation_id": cleaned_from,
+                "recursive": False,
+                "archive": archive,
+            }
+        )
+    elif dry_run:
+        steps.append(
+            {
+                "step": "retire",
+                "status": "planned",
+                "dry_run": True,
+                "conversation_id": cleaned_from,
+                "recursive": bool(recursive),
+                "archive": bool(archive),
+                "prefix": prefix,
+            }
+        )
+    else:
+        retirer = retire_fn or _default_retire_old
+        retire_res = retirer(
+            from_cid=cleaned_from,
+            archive=bool(archive),
+            recursive=bool(recursive),
+            prefix=prefix,
+            shifts_dir=shifts_dir,
+            repo_root=repo_root,
+            dry_run=False,
+        )
+        steps.append(
+            {
+                "step": "retire",
+                "status": "ok" if retire_res.get("ok") else "failed",
+                **retire_res,
+            }
+        )
+        if not retire_res.get("ok"):
+            return (
+                {
+                    "ok": False,
+                    "mode": "atomic_rotate",
+                    "dry_run": False,
+                    "from_cid": cleaned_from,
+                    "new_cid": cleaned_new,
+                    "level": norm_level,
+                    "trigger": cleaned_trigger,
+                    "error": "retire failed after successor launch and child rebind.",
+                    "steps": steps,
+                },
+                1,
+            )
+
+    payload = {
+        "ok": True,
+        "mode": "atomic_rotate",
+        "dry_run": bool(dry_run),
+        "from_cid": cleaned_from,
+        "new_cid": cleaned_new,
+        "level": norm_level,
+        "trigger": cleaned_trigger,
+        "recursive": bool(recursive),
+        "archive": bool(archive),
+        "steps": steps,
+    }
+    return payload, 0
+
+
+def cmd_atomic_rotate(args: argparse.Namespace) -> int:
+    """CLI handler for atomic ``fractalpus bus rotate`` / ``rotate-shift``."""
+    from_cid = (
+        str(getattr(args, "from_cid", "") or "").strip()
+        or str(getattr(args, "conversation_id", "") or "").strip()
+    )
+    new_cid = (
+        str(getattr(args, "new_cid", "") or "").strip()
+        or str(getattr(args, "new_conversation_id", "") or "").strip()
+    )
+    level = (
+        str(getattr(args, "level", "") or "").strip()
+        or str(getattr(args, "role_level", "") or "").strip()
+        or "L0"
+    )
+    trigger = (
+        str(getattr(args, "trigger", "") or "").strip()
+        or str(getattr(args, "trigger_level", "") or "").strip()
+        or "yellow"
+    )
+    recursive_arg = getattr(args, "recursive", None)
+    effective_recursive = False if recursive_arg is None else bool(recursive_arg)
+    archive_arg = getattr(args, "archive", None)
+    effective_archive = True if archive_arg is None else bool(archive_arg)
+
+    payload, rc = run_atomic_rotate(
+        from_cid=from_cid,
+        new_cid=new_cid,
+        level=level,
+        role=str(getattr(args, "role", "") or ""),
+        slot=str(getattr(args, "slot", "") or ""),
+        title=str(getattr(args, "title", "") or ""),
+        brief_file=str(getattr(args, "brief_file", "") or ""),
+        brief=str(getattr(args, "brief", "") or ""),
+        model=str(getattr(args, "model", "") or ""),
+        trigger=trigger,
+        manifest_path=str(getattr(args, "manifest", "") or ""),
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        repo_root=str(getattr(args, "repo_root", "") or ""),
+        prefix=str(getattr(args, "prefix", "[SHIFT-ENDED]") or "[SHIFT-ENDED]"),
+        archive=effective_archive,
+        recursive=effective_recursive,
+        no_retire=bool(getattr(args, "no_retire", False)),
+        no_notify=bool(getattr(args, "no_notify", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        exclude_cids=list(getattr(args, "exclude_cid", None) or []),
+    )
+    stream = sys.stderr if rc == 2 else sys.stdout
+    print(json.dumps(payload, indent=2), file=stream, flush=True)
+    return rc
+
+
+__all__ = [
+    "VALID_ATOMIC_TRIGGERS",
+    "cmd_atomic_rotate",
+    "run_atomic_rotate",
+]

@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.9.0] - 2026-12-29
+
+3-OS Native Ghost Hands Binaries, Lean Nuclear Release Pipeline & Full `v6.0`–`v6.4` Autonomy Wave **Fractalpus v5.9.0**.
+
+### Added & Changed
+- **3-OS Native Ghost Hands Release Binaries (`#4420`):** Shipped native macOS (`arm64`, `fractalpus-ghost-hands-macos-arm64.tar.gz`) and Linux (`x86_64`, `fractalpus-ghost-hands-linux-x86_64.tar.gz`) Ghost Hands builds alongside Windows (`x86_64`, `.zip`), with SHA-256 verified artifact reuse, fail-closed `.tar.gz` extraction with executable-bit enforcement and path-traversal/link rejection, and honest SLSA v1 provenance receipts across all three operating systems.
+- **Lean Nuclear Release Pipeline:** Preserved the fast, anti-ossification `.github/workflows/release.yml` (tag/SemVer check, fast security & leak scan, behavioral zero-dep wheel/sdist inspection, isolated-venv wheel install & doctor gate, 3-OS Ghost Hands + unified native Blood binaries, SHA256SUMS + SLSA provenance) while keeping heavy meta-audits in `nightly-audits.yml`.
+- **Completed `v6.0`–`v6.4` Autonomy, Ghost Hands Gen-3 & Collective Intelligence Upgrades:** Includes cross-OS autopilot supervisor, pre-release parity mirror, hybrid browser+native Ghost Hands sessions, visual effect verifier, Tier B policy engine, benchmark crucible, selector migration, role-prompt BAI tournament, speculative execution cascade, zero-to-first-swarm onboarding wizard, and downstream transfer crucible.
+
+## [5.8.2] - 2026-12-29
+
+Clean-room release-gate cure & consolidated Gen-2 release **Fractalpus v5.8.2 — "POSIX Clean-Room PATH Cure, 5/5 Downstream Friction Cures, Native Blood S0 Bus, Strangler-Fig Phase 2 & 4-Layer `schedule()` Guard"**.
+
+### Fixed, Added & Changed (Since v5.6.2 / v5.8.1)
+- **Clean-Room `upgrade_case_detection` (`doctor_rc=1`) Root-Cause Cure (`scripts/clean_room_acceptance.py`, `#4561`):** Fixed `_isolated_venv_path()` stripping POSIX directories like `/usr/bin` that co-locate system `python3` with `git` (which caused `fractalpus doctor` on `upgrade_case` to fail with `git: not found in PATH` in `release.yml` Run `52665908842`). `_isolated_venv_path()` now prepends the isolated venv `bin`/`Scripts` first, strips all host `python*` and `fractalpus*` directories (preventing Windows `python_version_split_brain` AND shim shadowing), re-exposes missing essential OS tools (`git`, plus `which`/`sh`/`env` on POSIX) via `temp_root/clean_tools_bin`, applies `env=venv_path_env` across `unborn_main`/`existing_repo`/`upgrade_case`, preserves strict `doctor_rc == 0` enforcement, and prints `failing_checks=[...]` on any future doctor failure.
+- **All 5/5 Downstream Production Friction Report Cures (`#4547`, `#4546`, `#4544`, `#4543`):** Shipped downstream CLI rough-edge fixes (`board`, `bus rebind`/`rotate`, `contradiction_scan`, `skill_config`), "Installed = Active" profile activation with boot dashboard, auto-memory ingest & human-first L0 (`#4546`), SmartScripts worktree hierarchy, adhoc default-ON, `worktree-forge` & cerebellum root publish (`#4544`), and external git worktree sniper edit support (`#4543`).
+- **Native Blood S0 Bus & Sub-10ms AST-Disjoint Wave Shatter (`#4446`):** Shipped native Blood S0 bus state, Merkle provenance verification, and sub-10ms AST-disjoint wave shattering (`#4530`).
+- **Strangler-Fig God-Files Phase 2 & Autopilot Safety (`#4476`, `#4545`):** Completed Strangler-Fig Phase 2 cellular decomposition (`#4555`) and hardened autopilot with fail-closed zero-CI-checks guard, `@cos` yield, GPU-safe eval, and bus-protected tidy (`#4558`).
+- **4-Layer `schedule()` Guard & RED-Staleness Fix (`#4541`, `#4556`):** Closed the native `schedule()` hook bypass to hard-block agent polling timers (`#4553`), allowed `send_message` under RED staleness, and resolved external `ops_dir` shift card levels (`#4559`).
+- **Full `v5.8.0` / `v5.8.1` Capabilities Included:** Auto-generated CLI command index in living docs (`sync_living_docs.py`), 418x CLI cold-start fastpath, Pure-Blood S0 hook cutover, continuous micro-release train, nightly RSI loop, cross-project epistemic federation, Ghost Hands 3-OS parity, Living MCP, 26 creative SmartScripts packaged in the wheel, and zero-shelfware wiring ratchet.
+
+## [5.8.1] - 2026-12-29
+
+Release-parity & living-docs root-cause cure **Fractalpus v5.8.1 — "Auto-Generated CLI Doc Parity, 418x CLI Cold-Start, Pure-Blood S0 Hooks, Continuous Micro-Release Train, Nightly RSI Loop & Epistemic Federation"**.
+
+### Added, Changed & Fixed (Since v5.6.2 / v5.8.0)
+- **Permanent `doc_missing_cli_command` Root-Cause Cure (`fractalpus/docs_sync/s0_facts.py`, `docs/LIVING_DOCS_MANIFEST.json`, `llms.txt`, `docs/AGENT-SETUP.md`):** Added the `cli_commands_index` autogen block to `scripts/sync_living_docs.py` (`--write` / `--check`) using the exact AST CLI discovery source of truth shared with `scripts/check_public_hygiene.py`, automatically keeping every registered `fractalpus <cmd>` subcommand synced across `llms.txt` and `docs/AGENT-SETUP.md`.
+- **418x CLI Cold-Start Fastpath & Pure-Blood S0 Hook Cutover:** Shipped lazy CLI dispatch, Pure-Blood S0 hook cutover, and native Blood bus-shatter S0 acceleration.
+- **Continuous Micro-Release Train, Nightly RSI Loop & Epistemic Federation:** Shipped autonomous continuous micro-release train (`fractalpus release-train`), nightly RSI loop (`fractalpus rsi-loop`), cross-project epistemic federation (`fractalpus federation`), Jev auto-tuner e-value (`fractalpus jev-tune`), Ghost Hands replay vault (`fractalpus replay-vault`), and zero-file-count semantic routing (`fractalpus routing`).
+- **Zero-Shelfware `0/1172` Wiring Ratchet & Downstream Mega-Swarm Friction Fixes:** Enforced zero-shelfware organ wiring, installed=active profile activation, boot dashboard, auto-memory ingest, human-first L0, and downstream CLI polish.
+
+## [5.8.0] - 2026-12-29
+
+Major feature & release-gate milestone **Fractalpus v5.8.0 — "Ghost Hands Awakened (3-OS Parity), Living MCP, Smartscript-Depot & 26 Creative Packs, `$0` Mission Control & Cost Meter, Official `fractalpus-action`, Living RSI & Autonomous Roadmap Track-Layer"**.
+
+### Added, Changed & Fixed (Since v5.7.2)
+- **Clean-Room Release Gate Unblock (`fractalpus/live_probes.py`, `scripts/clean_room_acceptance.py`):** Fixed `organ.runtime_activation` in `fractalpus capabilities --verify-live` to pass `strict_wiring=True` on clean downstream repos (enforcing L1/L2/L3 + AST wiring without failing on 0 prior `.ops/` wave receipts), isolated `PATH` in `clean_room_acceptance.py` so host `fractalpus` shims never pollute clean-room `doctor` split-brain checks, and added instant `stderr` diagnostics on `--strict-release-gate` failures.
+- **Ghost Hands Awakened & 3-OS Parity:** Full `windows_live` + macOS/Linux parity, `#unlimited` multi-desktop (`HDESK`/Xvfb/Spaces) fleet stress & AIMD backpressure, watchable mosaic PiP v2, spatial drift healer, universal app crucible, and trajectory-to-SmartScript distillation.
+- **Living MCP & Smartscript-Depot Ecosystem v2:** Multi-IDE Living MCP installer with Resources/Prompts and `core8` profile, plus 26 creative composable SmartScripts across 6 domains packaged directly in the wheel.
+- **`$0` Mission Control v2, Cost Meter & Fleet Coordinator:** Live cross-repo wave coordinator, fenced lease broker, chained CI, and real-time `$0` Mission Control cost/telemetry dashboard.
+- **Official `fractalpus-action`, Strangler-Fig Decomposition, Living RSI & Autonomous Roadmap Track-Layer:** Shipped official GitHub Action integration, god-file cellular decomposition, verified RSI scars, auto-upgrade canary rollback, and autonomous roadmap track-layer with reopen radar.
+
 ## [5.7.2] - 2026-12-29
 
 Forward-only release tag **Fractalpus v5.7.2** — updates the final two stale `cul` assertions in `fractalpus/downstream_transfer_gate.py` (`binary_installer_fail_closed_security` and `release_workflow_windows_binaries_parity`) to verify `build-ghost-hands-windows`, `fractalpus-ghost-hands-windows-x86_64.zip`, `ghost-hands-cli-windows-x86_64.exe`, and `ghost-handsd-windows-x86_64.exe` so the full `release.yml` pre-publish transfer gate passes end-to-end.

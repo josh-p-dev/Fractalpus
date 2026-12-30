@@ -18,11 +18,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-if __name__ == "__main__":
-    _repo_root = str(Path(__file__).resolve().parent.parent)
-    if _repo_root not in sys.path:
-        sys.path.insert(0, _repo_root)
-
 from fractalpus.incremental_ci import (
     PACKAGING_HYGIENE_TEST,
     PRE_PR_FAST_INVARIANT_TESTS,
@@ -2503,7 +2498,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    _repo_root = str(Path(__file__).resolve().parent.parent)
-    if _repo_root not in sys.path:
-        sys.path.insert(0, _repo_root)
     raise SystemExit(main())

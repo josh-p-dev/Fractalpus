@@ -8,24 +8,40 @@ atomic heartbeat status file (``.ops/autopilot_daemon.json``).
 from __future__ import annotations
 
 import atexit
-import ctypes
 import dataclasses
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-import errno
 import json
 import logging
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 from fractalpus.autopilot.ci_triage_v2 import CITriageSniperV2
+from fractalpus.autopilot.cross_os_proc import (
+    DEFAULT_AUTOPILOT_MARKERS,
+    WIN32_CREATE_BREAKAWAY_FROM_JOB,
+    WIN32_CREATE_NEW_PROCESS_GROUP,
+    WIN32_DETACHED_PROCESS,
+    CrashRestartPolicy,
+    SupervisorSelfHealer,
+    atomic_write_lockfile,
+    build_pid_lock_payload,
+    get_process_identity,
+    inspect_pid_lock,
+    is_pid_alive,
+    reclaim_stale_lockfile,
+    spawn_detached_process,
+    utc_iso,
+    win32_job_independent,
+)
 from fractalpus.autopilot.heartbeat_supervisor import (
     DynamicResourceGovernor,
     HeartbeatSupervisorDaemon,
@@ -33,18 +49,25 @@ from fractalpus.autopilot.heartbeat_supervisor import (
 )
 from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
 from fractalpus.autopilot.subsystems import discover_autopilot_subsystems
-from fractalpus.autopilot.subsystems.constitution_evolve import run_constitution_evolve_tick
+from fractalpus.autopilot.subsystems.constitution_evolve import (
+    run_constitution_evolve_tick,
+)
 from fractalpus.autopilot.subsystems.doctrine_capture import run_doctrine_capture_tick
 from fractalpus.autopilot.subsystems.rsi_living import run_rsi_living_tick
 from fractalpus.autopilot.ticks import run_autopilot_ticks
 from fractalpus.autopilot.ticks.speculative_tick import run_speculative_tick
 from fractalpus.hook_isolation_canary import run_hook_isolation_canary
-from fractalpus.plugin_recovery import backup_path, is_link, plugin_lock, quarantine_and_restore
-from fractalpus.subprocess_utils import WIN32_DETACHED_PROCESS, windows_silent_subprocess_kwargs
+from fractalpus.plugin_recovery import (
+    backup_path,
+    is_link,
+    plugin_lock,
+    quarantine_and_restore,
+)
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
     import psutil  # type: ignore[import-untyped]
-except Exception:  # pragma: no cover - optional dependency
+except ImportError:  # pragma: no cover - optional dependency
     psutil = None
 
 SUBSYSTEM_NAMES: tuple[str, ...] = (
@@ -63,6 +86,31 @@ SUBSYSTEM_NAMES: tuple[str, ...] = (
     "disk_worktree_watchdog",
     "restart_reviver",
 )
+
+AUTOPILOT_PRESETS: dict[str, tuple[str, ...] | None] = {
+    "watchdog": ("heartbeat", "cerebellum"),
+    "safe": ("heartbeat", "cerebellum", "merge_train"),
+    "full": None,
+}
+
+
+def resolve_preset_subsystems(
+    preset: str | None,
+    subsystems: Sequence[str] | None = None,
+) -> list[str] | None:
+    """Resolve ``--preset <watchdog|safe|full>`` and optional ``--subsystems`` into a subsystem list."""
+    if preset is not None and str(preset).strip():
+        key = str(preset).strip().lower()
+        if key not in AUTOPILOT_PRESETS:
+            valid = ", ".join(sorted(AUTOPILOT_PRESETS))
+            raise ValueError(f"Unknown autopilot preset: {preset!r}. Valid presets: {valid}.")
+        if subsystems is not None:
+            raise ValueError("Cannot specify both --preset and --subsystems.")
+        preset_val = AUTOPILOT_PRESETS[key]
+        return list(preset_val) if preset_val is not None else None
+    if subsystems is None:
+        return None
+    return [str(item).strip() for item in subsystems if str(item).strip()]
 
 DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
     "merge_train": 5.0,
@@ -98,6 +146,16 @@ DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()
 
 
+def current_cancel_event() -> threading.Event | None:
+    """Return the cooperative cancel_event for the currently executing in-flight worker, if any."""
+    state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
+    if isinstance(state, dict):
+        evt = state.get("cancel_event")
+        if isinstance(evt, threading.Event):
+            return evt
+    return None
+
+
 def _terminate_process_tree(proc: Any) -> bool:
     """Force-terminate a child subprocess (and its process tree on Windows) and reap it."""
     if proc is None:
@@ -117,8 +175,8 @@ def _terminate_process_tree(proc: Any) -> bool:
                     check=False,
                     **windows_silent_subprocess_kwargs(),
                 )
-            except Exception:
-                pass
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.getLogger(__name__).debug("taskkill failed for PID %s: %s", pid, exc)
         elif os.name != "nt" and isinstance(pid, int) and pid > 0:
             try:
                 pgid = os.getpgid(pid)
@@ -127,8 +185,8 @@ def _terminate_process_tree(proc: Any) -> bool:
                     time.sleep(0.1)
                     if callable(poll_fn) and poll_fn() is None:
                         os.killpg(pgid, signal.SIGKILL)
-            except Exception:
-                pass
+            except OSError as exc:
+                logging.getLogger(__name__).debug("killpg failed for PID %s: %s", pid, exc)
         if callable(poll_fn) and poll_fn() is None:
             kill_fn = getattr(proc, "kill", None)
             if callable(kill_fn):
@@ -137,30 +195,12 @@ def _terminate_process_tree(proc: Any) -> bool:
         if callable(wait_fn):
             wait_fn(timeout=3.0)
         return True
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         return False
-
-WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
-WIN32_CREATE_NEW_PROCESS_GROUP: int = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
-WIN32_ERROR_ACCESS_DENIED = 5
-
 
 def _win32_job_independent(proc: subprocess.Popen[Any]) -> bool | None:
     """Check for membership in *any* job, including an enclosing job. None means unknown."""
-    # Borrow Popen's live process handle to avoid reopening a recycled PID.
-    handle = getattr(proc, "_handle", None)
-    if not handle:
-        return None
-    try:
-        in_job = ctypes.c_int()
-        query = ctypes.WinDLL("kernel32").IsProcessInJob
-        query.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
-        query.restype = ctypes.c_int
-        if query(int(handle), None, ctypes.byref(in_job)):
-            return not in_job.value
-    except (AttributeError, OSError):
-        pass
-    return None
+    return win32_job_independent(proc)
 
 
 def _spawn_background_daemon(
@@ -171,78 +211,13 @@ def _spawn_background_daemon(
     platform: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Spawn the background daemon process with Win32 Job breakaway + graceful fallback."""
-    target_platform = platform if platform is not None else sys.platform
-    base_kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": stderr_fh if stderr_fh is not None else subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if target_platform == "win32":
-        fallback_kwargs = windows_silent_subprocess_kwargs(
-            creationflags=WIN32_CREATE_NEW_PROCESS_GROUP,
-            platform=target_platform,
-        )
-        primary_kwargs = windows_silent_subprocess_kwargs(
-            creationflags=WIN32_CREATE_NEW_PROCESS_GROUP | WIN32_CREATE_BREAKAWAY_FROM_JOB,
-            platform=target_platform,
-        )
-        spawn_kwargs = primary_kwargs
-        fallback_reason = None
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                **base_kwargs,
-                **windows_silent_subprocess_kwargs(
-                    creationflags=WIN32_CREATE_NEW_PROCESS_GROUP | WIN32_CREATE_BREAKAWAY_FROM_JOB,
-                    platform=target_platform,
-                ),
-            )
-        except OSError as exc:
-            # Prefer WinError since unrelated failures can also map to EACCES.
-            winerror = getattr(exc, "winerror", None)
-            if winerror != WIN32_ERROR_ACCESS_DENIED and not (
-                winerror is None and exc.errno == errno.EACCES
-            ):
-                raise
-            spawn_kwargs = fallback_kwargs
-            fallback_reason = f"{type(exc).__name__}: {exc}"
-            proc = subprocess.Popen(
-                cmd,
-                **base_kwargs,
-                **windows_silent_subprocess_kwargs(
-                    creationflags=WIN32_CREATE_NEW_PROCESS_GROUP,
-                    platform=target_platform,
-                ),
-            )
-
-        flags = int(spawn_kwargs.get("creationflags", 0))
-        independent = _win32_job_independent(proc)
-        return proc, {
-            "breakaway_requested": True,
-            "breakaway_applied": fallback_reason is None and independent is True,
-            "job_independent": independent,
-            "breakaway_fallback_used": fallback_reason is not None,
-            "breakaway_fallback_reason": fallback_reason,
-            "creationflags": flags,
-        }
-
-    proc = subprocess.Popen(
+    return spawn_detached_process(
         cmd,
-        **base_kwargs,
-        start_new_session=True,
-        creationflags=0,
-        **windows_silent_subprocess_kwargs(platform=target_platform),
+        cwd=cwd,
+        stderr_fh=stderr_fh,
+        platform=platform,
+        silent_no_window=True,
     )
-    return proc, {
-        "breakaway_requested": False,
-        "breakaway_applied": False,
-        "job_independent": None,
-        "breakaway_fallback_used": False,
-        "breakaway_fallback_reason": None,
-        "creationflags": 0,
-    }
 
 
 def _now_ts() -> float:
@@ -250,33 +225,12 @@ def _now_ts() -> float:
 
 
 def _utc_iso(ts: float | None = None) -> str:
-    dt = datetime.fromtimestamp(ts if ts is not None else _now_ts(), tz=timezone.utc)
-    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return utc_iso(ts if ts is not None else _now_ts())
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     """Atomically write JSON via temp file in same directory + fsync + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return path
+    return atomic_write_lockfile(path, payload)
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -284,7 +238,7 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError, TypeError):
         return default
 
 
@@ -293,61 +247,43 @@ def _resolve_default_shifts_dir(repo_dir: Path | str) -> Path:
     return resolve_default_shifts_dir(repo_dir)
 
 
-def is_pid_alive(pid: int) -> bool:
-    """Cross-platform live PID check (psutil -> Windows OpenProcess -> POSIX kill(0))."""
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    if psutil is not None:
-        try:
-            if not psutil.pid_exists(pid):
-                return False
-            proc = psutil.Process(pid)
-            return proc.status() != psutil.STATUS_ZOMBIE
-        except Exception:
-            pass
-    if os.name == "nt":
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        ERROR_ACCESS_DENIED = 5
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-        if not handle:
-            err = kernel32.GetLastError()
-            return err == ERROR_ACCESS_DENIED
-        try:
-            exit_code = ctypes.c_ulong()
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return exit_code.value == STILL_ACTIVE
-            return True
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+def _is_autopilot_process(pid: int) -> bool | None:
+    """Verify whether ``pid`` belongs to a Fractalpus autopilot process (PID reuse guard).
+
+    Returns ``True`` if cmdline matches, ``False`` if cmdline is readable and clearly
+    belongs to an unrelated process, or ``None`` if process inspection is unavailable.
+    """
+    identity = get_process_identity(pid)
+    if identity is None:
+        return None
+    cmdline = identity.cmdline_str.lower()
+    if not cmdline.strip():
+        return None
+    return all(marker in cmdline for marker in DEFAULT_AUTOPILOT_MARKERS)
 
 
 def _terminate_pid(pid: int) -> bool:
-    """Best-effort graceful termination of another process."""
+    """Best-effort graceful termination of another process with PID reuse guard."""
     if pid <= 0 or pid == os.getpid():
+        return False
+    if _is_autopilot_process(pid) is False:
+        logging.getLogger(__name__).warning(
+            "Refusing to terminate PID %d: process cmdline does not match fractalpus autopilot (PID reuse guard)",
+            pid,
+        )
         return False
     if psutil is not None:
         try:
             proc = psutil.Process(pid)
             proc.terminate()
             return True
-        except Exception:
-            pass
+        except (OSError, ValueError, getattr(psutil, "Error", OSError)) as exc:
+            logging.getLogger(__name__).debug("psutil terminate failed for PID %s: %s", pid, exc)
     try:
         sig = getattr(signal, "SIGTERM", signal.SIGINT)
         os.kill(pid, sig)
         return True
-    except Exception:
+    except OSError:
         return False
 
 
@@ -429,9 +365,12 @@ class AutopilotDaemonSupervisor:
         clock: Callable[[], float] = _now_ts,
         sleep_fn: Callable[[float], None] = time.sleep,
         pid_alive_checker: Callable[[int], bool] = is_pid_alive,
+        force_merge_train: bool = False,
+        crash_restart_policy: CrashRestartPolicy | None = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).expanduser().resolve() if repo_dir else Path.cwd().resolve()
         self.interval_seconds = max(0.05, float(interval_seconds))
+        self.force_merge_train = bool(force_merge_train)
         self.pid_path = Path(pid_path) if pid_path else (self.repo_dir / ".ops" / "autopilot_daemon.pid")
         self.status_path = (
             Path(status_path) if status_path else (self.repo_dir / ".ops" / "autopilot_daemon.json")
@@ -490,14 +429,21 @@ class AutopilotDaemonSupervisor:
                         **windows_silent_subprocess_kwargs(),
                         capture_output=True,
                         text=True,
-                        timeout=1.5,
+                        timeout=15.0,
                         check=False,
                     )
                     if proc.returncode == 0:
                         return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
-                except Exception:
-                    pass
-                return 0
+                except (OSError, subprocess.SubprocessError) as exc:
+                    logging.getLogger(__name__).debug("git worktree probe failed: %s", exc)
+                worktrees_dir = self.repo_dir / ".worktrees"
+                if worktrees_dir.is_dir():
+                    try:
+                        extra = sum(1 for p in worktrees_dir.iterdir() if p.is_dir())
+                        return 1 + extra
+                    except OSError:
+                        pass
+                return 1
 
             self.governor = DynamicResourceGovernor(
                 repo_root=self.repo_dir,
@@ -551,6 +497,11 @@ class AutopilotDaemonSupervisor:
         self._next_hook_check = 0.0
         self._live_cfg_cache_sig: tuple[int, int] | None = None
         self._live_cfg_cache_data: dict[str, Any] = {}
+        self._self_healer = SupervisorSelfHealer(
+            policy=crash_restart_policy,
+            clock=self._clock,
+            pid_alive_fn=self._pid_alive,
+        )
         atexit.register(self._terminate_all_in_flight_processes)
 
     def check_and_heal_plugin_hooks(
@@ -618,7 +569,7 @@ class AutopilotDaemonSupervisor:
                 self._last_hook_watchdog_event = dict(event)
                 return event
             event.update(status="error", error=f"{type(exc).__name__}: {exc}")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail-open watchdog boundary
             event.update(status="error", error=f"{type(exc).__name__}: {exc}")
 
         self._last_hook_watchdog_event = dict(event)
@@ -659,38 +610,33 @@ class AutopilotDaemonSupervisor:
         return None
 
     def acquire_pid_lock(self) -> PIDLockInfo:
-        """Acquire crash-safe PID lock; idempotent if live, recovers stale/corrupt PID locks."""
+        """Acquire crash-safe PID lock; idempotent if live, recovers stale/corrupt/reused PID locks."""
         now_iso = _utc_iso(self._clock())
-        existing = self._read_pid_lock()
-        stale_recovered = False
-        recovery_reason = "none"
-        if existing is not None:
-            existing_pid = int(existing["pid"])
-            if self._pid_alive(existing_pid):
-                return PIDLockInfo(
-                    pid=existing_pid,
-                    started_utc=str(existing.get("started_utc") or now_iso),
-                    path=str(self.pid_path),
-                    alive=True,
-                    stale_recovered=False,
-                    already_running=True,
-                    recovery_reason="none",
-                )
-            stale_recovered = True
-            recovery_reason = "dead_pid"
-        elif self.pid_path.is_file():
-            stale_recovered = True
-            recovery_reason = "corrupt_pid_lock"
+        reclaim = reclaim_stale_lockfile(self.pid_path, pid_alive_fn=self._pid_alive)
+        if reclaim["status"] == "active":
+            inspection_data = (reclaim.get("inspection") or {}).get("data") or {}
+            active_pid = int(reclaim["active_pid"])
+            return PIDLockInfo(
+                pid=active_pid,
+                started_utc=str(inspection_data.get("started_utc") or now_iso),
+                path=str(self.pid_path),
+                alive=True,
+                stale_recovered=False,
+                already_running=True,
+                recovery_reason="none",
+            )
 
+        stale_recovered = bool(reclaim["reclaimed"])
+        recovery_reason = str(reclaim["reason"]) if stale_recovered else "none"
         my_pid = os.getpid()
         self._started_utc = now_iso
         _atomic_write_json(
             self.pid_path,
-            {
-                "pid": my_pid,
-                "started_utc": self._started_utc,
-                "repo_dir": str(self.repo_dir),
-            },
+            build_pid_lock_payload(
+                my_pid,
+                repo_dir=self.repo_dir,
+                started_utc=self._started_utc,
+            ),
         )
         return PIDLockInfo(
             pid=my_pid,
@@ -703,21 +649,30 @@ class AutopilotDaemonSupervisor:
         )
 
     def release_pid_lock(self) -> None:
-        """Remove PID lock file if owned by this process, stale, or corrupt."""
-        existing = self._read_pid_lock()
-        if existing is None:
-            if self.pid_path.is_file():
-                try:
-                    self.pid_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            return
-        existing_pid = int(existing["pid"])
-        if existing_pid == os.getpid() or not self._pid_alive(existing_pid):
+        """Remove PID lock file if owned by this process, stale, corrupt, or PID-reused."""
+        inspection = inspect_pid_lock(self.pid_path, pid_alive_fn=self._pid_alive)
+        if inspection.is_stale or (inspection.is_active and inspection.pid == os.getpid()):
             try:
                 self.pid_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def self_heal_daemon(
+        self,
+        *,
+        spawn_fn: Callable[[], Any] | None = None,
+        expected_markers: Sequence[str] | None = None,
+        policy: CrashRestartPolicy | None = None,
+    ) -> dict[str, Any]:
+        """Run bounded exponential-backoff crash-restart self-healing for the daemon lock."""
+        if policy is not None and policy != self._self_healer.policy:
+            self._self_healer.policy = policy
+        launcher = spawn_fn if spawn_fn is not None else (lambda: self.start(background=True))
+        return self._self_healer.check_and_heal(
+            self.pid_path,
+            launcher,
+            expected_markers=expected_markers,
+        )
 
     # ------------------------------------------------------------------
     # Dynamic RAM / CPU / 429 Backpressure (ZERO static caps)
@@ -767,6 +722,9 @@ class AutopilotDaemonSupervisor:
     # Subsystem execution (fail-open, bounded, fast dry-run)
     # ------------------------------------------------------------------
     def _run_merge_train(self, *, dry_run: bool) -> dict[str, Any]:
+        cancel_evt = current_cancel_event()
+        if cancel_evt is not None and cancel_evt.is_set():
+            return {"status": "cancelled", "ok": True, "reason": "cancel_event_set"}
         if dry_run:
             return {
                 "dry_run": True,
@@ -779,11 +737,16 @@ class AutopilotDaemonSupervisor:
             repo_dir=self.repo_dir,
             dry_run=False,
             interval_seconds=self.cadences["merge_train"],
+            force_merge_train=self.force_merge_train,
+            shifts_dir=self.shifts_dir,
         )
         cycle = daemon.run_once()
         return cycle.to_dict()
 
     def _run_heartbeat(self, *, dry_run: bool) -> dict[str, Any]:
+        cancel_evt = current_cancel_event()
+        if cancel_evt is not None and cancel_evt.is_set():
+            return {"status": "cancelled", "ok": True, "reason": "cancel_event_set"}
         cached = getattr(self, "_heartbeat_daemon", None)
         if cached is None or type(cached) is not HeartbeatSupervisorDaemon:
             cached = HeartbeatSupervisorDaemon(
@@ -812,12 +775,21 @@ class AutopilotDaemonSupervisor:
                 "dispatched": [],
                 "reason": "dry_run_fast_path",
             }
-        sniper = CITriageSniperV2(
-            repo_root=self.repo_dir,
-            dry_run=False,
-            use_jev=True,
-            clock=self._clock,
-        )
+        try:
+            sniper = CITriageSniperV2(
+                repo_root=self.repo_dir,
+                dry_run=False,
+                use_jev=True,
+                governor=self.governor,
+                clock=self._clock,
+            )
+        except TypeError:
+            sniper = CITriageSniperV2(
+                repo_root=self.repo_dir,
+                dry_run=False,
+                use_jev=True,
+                clock=self._clock,
+            )
         return sniper.run_once()
 
     def _run_orphan_reaper(self, *, dry_run: bool) -> dict[str, Any]:
@@ -853,7 +825,7 @@ class AutopilotDaemonSupervisor:
                 )
                 if isinstance(result, dict):
                     result["untitled_orphan_sweep"] = untitled_receipt
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - fail-open periodic sweep boundary
                 if isinstance(result, dict):
                     result["untitled_orphan_sweep"] = {
                         "ok": False,
@@ -914,8 +886,8 @@ class AutopilotDaemonSupervisor:
                             if latest is None or ts_val > latest:
                                 latest = ts_val
                         break
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError) as exc:
+                logging.getLogger(__name__).debug("merge log parse skipped: %s", exc)
         return latest
 
     def _run_killable_subprocess(
@@ -1021,8 +993,8 @@ class AutopilotDaemonSupervisor:
                     "active_shifts": active_count,
                     "active_shift_ids": list(shift_state.get("active_shift_ids") or ()),
                 }
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - fail-open shift probe
+            logging.getLogger(__name__).debug("active shift probe skipped: %s", exc)
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
             code = (
@@ -1274,7 +1246,7 @@ class AutopilotDaemonSupervisor:
                             "registry_entry_id": res.registry_entry_id,
                         }
                     )
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - isolate per-family formation errors
                     formed.append(
                         {
                             "family": fam,
@@ -1309,9 +1281,19 @@ class AutopilotDaemonSupervisor:
                 "dry_run": dry_run,
             }
         try:
+            from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
+                HeartbeatWatchdogV2,
+            )
+
             watchdog = AutopilotWatchdog(self.repo_dir)
             health = watchdog.check()
             evicted = watchdog.reclaim_leases(persist=not dry_run)
+            hb_watchdog = HeartbeatWatchdogV2(
+                self.repo_dir,
+                pid_alive_fn=self._pid_alive,
+                clock=self._clock,
+            )
+            hb_age = hb_watchdog._heartbeat_age_sec(self._clock())
             return {
                 "schema_version": "DecisionEffectV1",
                 "organ": "immortality",
@@ -1321,10 +1303,14 @@ class AutopilotDaemonSupervisor:
                 "healthy": health.healthy,
                 "health_status": health.status,
                 "health": health.to_dict(),
+                "heartbeat_watchdog_v2": {
+                    "last_tick_age_sec": hb_age,
+                    "max_heartbeat_stale_sec": hb_watchdog.max_heartbeat_stale_sec,
+                },
                 "evicted_leases_count": len(evicted),
                 "evicted_leases": [item.to_dict() for item in evicted],
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail-open subsystem boundary
             return {
                 "schema_version": "DecisionEffectV1",
                 "organ": "immortality",
@@ -1336,7 +1322,10 @@ class AutopilotDaemonSupervisor:
 
     def _run_disk_worktree_watchdog(self, *, dry_run: bool) -> dict[str, Any]:
         try:
-            from fractalpus.autopilot.disk_worktree_watchdog import DiskWorktreeWatchdog
+            from fractalpus.autopilot.disk_worktree_watchdog import (
+                DiskWorktreeWatchdog,
+                collect_active_shift_worktree_info,
+            )
         except ImportError as exc:
             return {
                 "schema_version": "DecisionEffectV1",
@@ -1347,9 +1336,15 @@ class AutopilotDaemonSupervisor:
                 "dry_run": dry_run,
             }
         try:
+            active_shift_paths, _active_branches = collect_active_shift_worktree_info(
+                self.repo_dir,
+                shifts_dir=self.shifts_dir,
+            )
+            protected_paths = (self.repo_dir, *sorted(active_shift_paths))
             watchdog = DiskWorktreeWatchdog(
                 self.repo_dir,
-                active_worktree_paths=(self.repo_dir,),
+                active_worktree_paths=protected_paths,
+                shifts_dir=self.shifts_dir,
             )
             sweep_receipt = watchdog.sweep(dry_run=dry_run)
             return {
@@ -1363,7 +1358,7 @@ class AutopilotDaemonSupervisor:
                 "reclaimed_count": sweep_receipt.reclaimed_count,
                 "receipt": sweep_receipt.to_dict(),
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail-open subsystem boundary
             return {
                 "schema_version": "DecisionEffectV1",
                 "organ": "disk_worktree_watchdog",
@@ -1403,7 +1398,7 @@ class AutopilotDaemonSupervisor:
                 "pending_inbox": revival_receipt.inbox_delivery.pending_remaining,
                 "receipt": revival_receipt.to_dict(),
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail-open subsystem boundary
             return {
                 "schema_version": "DecisionEffectV1",
                 "organ": "restart_reviver",
@@ -1582,6 +1577,7 @@ class AutopilotDaemonSupervisor:
         now_mono = time.monotonic()
         now_ts = self._clock()
         evicted: list[str] = []
+        cooperative_joins: list[tuple[str, dict[str, Any], threading.Thread]] = []
         with self._in_flight_lock:
             keys = [name] if name is not None else list(self._in_flight.keys())
             for key in keys:
@@ -1599,6 +1595,22 @@ class AutopilotDaemonSupervisor:
                     continue
                 if self._evict_if_expired_locked(key, existing, now_mono=now_mono, now_ts=now_ts):
                     evicted.append(key)
+                elif (
+                    proc is None
+                    and isinstance(thread, threading.Thread)
+                    and thread.is_alive()
+                    and now_mono >= float(existing.get("lease_expires_mono", float("inf")))
+                ):
+                    cooperative_joins.append((key, existing, thread))
+
+        for key, existing, thread in cooperative_joins:
+            thread.join(timeout=0.05)
+            if not thread.is_alive():
+                with self._in_flight_lock:
+                    if self._in_flight.get(key) is existing and self._evict_if_expired_locked(
+                        key, existing, now_mono=time.monotonic(), now_ts=self._clock()
+                    ):
+                        evicted.append(key)
         return evicted
 
     def lease_health(self) -> dict[str, Any]:
@@ -1632,6 +1644,8 @@ class AutopilotDaemonSupervisor:
     def _check_stalled_in_flight(self, name: str, now_ts: float) -> SubsystemReceipt | None:
         cadence = self.cadences[name]
         now_mono = time.monotonic()
+        cooperative_thread: threading.Thread | None = None
+        cooperative_existing: dict[str, Any] | None = None
         with self._in_flight_lock:
             existing = self._in_flight.get(name)
             if existing is None:
@@ -1640,29 +1654,58 @@ class AutopilotDaemonSupervisor:
             if thread.is_alive():
                 if self._evict_if_expired_locked(name, existing, now_mono=now_mono, now_ts=now_ts):
                     return None
-                t0_mono = float(existing.get("t0_mono", now_mono))
-                lease_ttl_s = float(existing.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
-                lease_elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
-                lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
-                return SubsystemReceipt(
-                    name=name,
-                    ok=False,
-                    status="in_flight_timeout",
-                    ran_utc=_utc_iso(now_ts),
-                    duration_ms=0.0,
-                    cadence_sec=cadence,
-                    summary={
-                        "reason": "previous_execution_still_running",
-                        "lease_ttl_s": round(lease_ttl_s, 3),
-                        "lease_elapsed_s": lease_elapsed_s,
-                        "lease_remaining_s": lease_remaining_s,
-                        "evicted": False,
-                        "evicted_count": self._evicted_lease_count.get(name, 0),
-                    },
-                    error="previous_execution_still_running",
-                )
-            self._in_flight.pop(name, None)
-            return None
+                if (
+                    existing.get("process") is None
+                    and now_mono >= float(existing.get("lease_expires_mono", float("inf")))
+                ):
+                    cooperative_thread = thread
+                    cooperative_existing = existing
+            else:
+                self._in_flight.pop(name, None)
+                return None
+
+        if cooperative_thread is not None and cooperative_existing is not None:
+            cooperative_thread.join(timeout=0.05)
+            with self._in_flight_lock:
+                cur = self._in_flight.get(name)
+                if cur is None:
+                    return None
+                if not cooperative_thread.is_alive():
+                    if cur is cooperative_existing:
+                        self._evict_if_expired_locked(
+                            name, cooperative_existing, now_mono=time.monotonic(), now_ts=now_ts
+                        )
+                    return None
+
+        with self._in_flight_lock:
+            existing = self._in_flight.get(name)
+            if existing is None:
+                return None
+            thread = existing["thread"]
+            if not thread.is_alive():
+                self._in_flight.pop(name, None)
+                return None
+            t0_mono = float(existing.get("t0_mono", now_mono))
+            lease_ttl_s = float(existing.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
+            lease_elapsed_s = round(max(0.0, time.monotonic() - t0_mono), 3)
+            lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
+            return SubsystemReceipt(
+                name=name,
+                ok=False,
+                status="in_flight_timeout",
+                ran_utc=_utc_iso(now_ts),
+                duration_ms=0.0,
+                cadence_sec=cadence,
+                summary={
+                    "reason": "previous_execution_still_running",
+                    "lease_ttl_s": round(lease_ttl_s, 3),
+                    "lease_elapsed_s": lease_elapsed_s,
+                    "lease_remaining_s": lease_remaining_s,
+                    "evicted": False,
+                    "evicted_count": self._evicted_lease_count.get(name, 0),
+                },
+                error="previous_execution_still_running",
+            )
 
     def _start_isolated_subsystem(
         self,
@@ -1727,7 +1770,7 @@ class AutopilotDaemonSupervisor:
                 _CURRENT_IN_FLIGHT_STATE.state = state
                 try:
                     state["summary"] = handler(dry_run=dry_run)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - isolate subsystem worker failure
                     state["error"] = f"{type(exc).__name__}: {exc}"
                 finally:
                     _CURRENT_IN_FLIGHT_STATE.state = None
@@ -1813,16 +1856,17 @@ class AutopilotDaemonSupervisor:
         evicted_count = self._evicted_lease_count.get(name, 0)
         if evicted_count > 0:
             summary_dict.setdefault("recovered_after_lease_evictions", evicted_count)
-        if summary_dict.get("ok") is False:
+        summary_status = str(summary_dict.get("status") or "").strip().lower()
+        if summary_dict.get("ok") is False or summary_status in {"degraded", "error", "failed"}:
             err_msg = str(
                 summary_dict.get("error")
                 or summary_dict.get("skip_reason")
-                or "subsystem_reported_failure"
+                or (f"subsystem_reported_{summary_status}" if summary_status else "subsystem_reported_failure")
             )
             receipt = SubsystemReceipt(
                 name=name,
                 ok=False,
-                status=str(summary_dict.get("status") or "error"),
+                status=summary_status or "error",
                 ran_utc=_utc_iso(now_ts),
                 duration_ms=elapsed_ms,
                 cadence_sec=cadence,
@@ -2266,12 +2310,13 @@ class AutopilotDaemonSupervisor:
         max_ticks: int | None = None,
     ) -> dict[str, Any]:
         """Start the autopilot daemon (idempotent if a live PID already holds the lock)."""
-        existing = self._read_pid_lock()
-        if existing is not None and self._pid_alive(int(existing["pid"])):
+        inspection = inspect_pid_lock(self.pid_path, pid_alive_fn=self._pid_alive)
+        if inspection.is_active and inspection.pid is not None:
+            existing = inspection.data or {}
             return {
                 "ok": True,
                 "already_running": True,
-                "pid": int(existing["pid"]),
+                "pid": int(inspection.pid),
                 "started_utc": str(existing.get("started_utc") or ""),
                 "status": "running",
                 "pid_path": str(self.pid_path),
@@ -2302,6 +2347,8 @@ class AutopilotDaemonSupervisor:
             ]
             if self.active_subsystems != self._all_subsystem_names:
                 cmd.extend(["--subsystems", ",".join(self.active_subsystems)])
+            if self.force_merge_train:
+                cmd.append("--force-merge-train")
             if dry_run:
                 cmd.append("--dry-run")
             if max_ticks is not None:
@@ -2502,17 +2549,19 @@ class AutopilotDaemonSupervisor:
 
 
 __all__ = [
-    "AutopilotDaemonSupervisor",
+    "AUTOPILOT_PRESETS",
     "DEFAULT_SUBSYSTEM_CADENCES",
     "DEFAULT_SUBSYSTEM_LEASE_MULTIPLIER",
     "DEFAULT_SUBSYSTEM_TIMEOUTS",
-    "DaemonTickResult",
-    "PIDLockInfo",
     "SUBSYSTEM_NAMES",
-    "SubsystemReceipt",
     "WIN32_CREATE_BREAKAWAY_FROM_JOB",
     "WIN32_CREATE_NEW_PROCESS_GROUP",
     "WIN32_DETACHED_PROCESS",
+    "AutopilotDaemonSupervisor",
+    "DaemonTickResult",
+    "PIDLockInfo",
+    "SubsystemReceipt",
     "discover_autopilot_subsystems",
     "is_pid_alive",
+    "resolve_preset_subsystems",
 ]

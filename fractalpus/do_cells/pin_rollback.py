@@ -11,6 +11,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.do_cells.injection_fence import audit_smartscript_for_promotion
+from fractalpus.do_cells.stack_guard import DoCostLedger
+from fractalpus.do_cells.stack_guard import handle as check_stack_guard
+
 logger = logging.getLogger(__name__)
 
 CELL_META: dict[str, Any] = {
@@ -89,8 +93,20 @@ class PinRollbackManager:
         )
         return base
 
-    def pin_version(self, sha256: str) -> dict[str, Any]:
+    def pin_version(
+        self,
+        sha256: str,
+        *,
+        source_text: str | None = None,
+        pack_metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Pin a new active sha256, rotating the previous one."""
+        if source_text is not None or pack_metadata is not None:
+            audit_smartscript_for_promotion(
+                source_text or "",
+                pack_metadata=pack_metadata,
+                raise_on_deny=True,
+            )
         pin = self.load_pin()
         current = pin["active_sha256"]
         if current and current != sha256:
@@ -166,13 +182,63 @@ class PinRollbackManager:
 def handle(ctx: dict[str, Any]) -> dict[str, Any]:
     """DO cell entry point for post-route pin rollback checks."""
     pin_manager = ctx.get("pin_manager")
+    stack_res: dict[str, Any] | None = None
+    fence_res: dict[str, Any] | None = None
+
+    if (
+        ctx.get("stack_context") is not None
+        or ctx.get("frame_key") is not None
+        or ctx.get("verb_id") is not None
+        or isinstance(ctx.get("cost_ledger"), DoCostLedger)
+    ):
+        stack_res = check_stack_guard(ctx)
+        if not stack_res.get("ok", True):
+            if pin_manager is not None:
+                pin_manager.record_failure(
+                    str(stack_res.get("error") or stack_res.get("code") or "stack_guard_failed")
+                )
+            return {
+                "pin_checked": pin_manager is not None,
+                "ok": False,
+                "stack_guard": stack_res,
+                "code": stack_res.get("code"),
+            }
+
+    if ctx.get("source_text") or ctx.get("raw_input_text"):
+        fence_res = audit_smartscript_for_promotion(
+            str(ctx.get("source_text") or ""),
+            raw_input_text=str(ctx.get("raw_input_text") or ""),
+            pack_metadata=ctx.get("pack_metadata"),
+        )
+        if not fence_res.get("allowed", True):
+            if pin_manager is not None:
+                pin_manager.record_failure(
+                    str(fence_res.get("code") or "SECURITY_PROMOTION_DENIED")
+                )
+            failed: dict[str, Any] = {
+                "pin_checked": pin_manager is not None,
+                "ok": False,
+                "injection_fence": fence_res,
+                "code": fence_res.get("code"),
+            }
+            if stack_res is not None:
+                failed["stack_guard"] = stack_res
+            return failed
+
     if pin_manager is not None and ctx.get("route_outcome") is not None:
         pin = pin_manager.load_pin()
-        return {
+        out: dict[str, Any] = {
             "pin_checked": True,
             "circuit_open": bool(pin.get("circuit_open", False)),
         }
-    return {"pin_checked": False}
+    else:
+        out = {"pin_checked": False}
+
+    if stack_res is not None:
+        out["stack_guard"] = stack_res
+    if fence_res is not None:
+        out["injection_fence"] = fence_res
+    return out
 
 
 __all__ = [

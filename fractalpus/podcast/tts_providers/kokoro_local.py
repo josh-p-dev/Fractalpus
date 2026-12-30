@@ -7,6 +7,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from fractalpus.podcast.cuda_turbo_engine import (
+    TurboConfig,
+    detect_cuda_turbo_capabilities,
+    run_kokoro_turbo_batch,
+    select_acceleration_backend,
+)
 from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime, run_kokoro_batch
 
 __all__ = ["KokoroLocalProvider"]
@@ -19,12 +25,17 @@ class KokoroLocalProvider:
     kind: str = "local"
     supports_multispeaker: bool = True
 
-    def probe(self, *, deep_import: bool = False) -> dict[str, Any]:
+    def probe(
+        self,
+        *,
+        deep_import: bool = False,
+        prefer_onnx_cuda: bool = False,
+    ) -> dict[str, Any]:
         info = discover_kokoro_runtime(deep_import=deep_import)
         available = bool(info.get("available"))
         gpu_available = bool(info.get("gpu_available"))
         backend = str(info.get("selected_backend") or info.get("backend") or "unavailable")
-        return {
+        result: dict[str, Any] = {
             "provider_id": self.provider_id,
             "kind": self.kind,
             "cost_tier": "local_free",
@@ -35,6 +46,13 @@ class KokoroLocalProvider:
             "reason": "ready" if available else str(info.get("reason") or "kokoro_runtime_not_found"),
             "runtime": info,
         }
+        if deep_import and available and str(info.get("accelerator") or "") == "cuda":
+            caps = detect_cuda_turbo_capabilities(python_exe=info.get("python"))
+            turbo_cfg = TurboConfig(prefer_onnx_cuda=prefer_onnx_cuda)
+            selected = select_acceleration_backend(caps, turbo_cfg)
+            result["turbo_capabilities"] = caps.to_dict()
+            result["selected_acceleration_backend"] = selected
+        return result
 
     def synthesize_cues(
         self,
@@ -52,13 +70,32 @@ class KokoroLocalProvider:
             Path(cue_path).write_text(json.dumps(dict(cues), indent=2, sort_keys=True), encoding="utf-8")
         python_exe = kwargs.get("python_exe")
         workers = int(kwargs.get("workers", 3))
-        manifest = run_kokoro_batch(
-            cue_path,
-            out,
-            python_exe=python_exe,
-            speed=float(speed),
-            workers=workers,
-        )
+        use_turbo = bool(kwargs.get("use_turbo", False) or kwargs.get("turbo", False))
+        if use_turbo:
+            turbo_config = kwargs.get("turbo_config")
+            cfg = (
+                turbo_config
+                if isinstance(turbo_config, TurboConfig)
+                else (
+                    TurboConfig.from_dict({**dict(turbo_config), "speed": float(speed)})
+                    if isinstance(turbo_config, Mapping)
+                    else TurboConfig(speed=float(speed))
+                )
+            )
+            manifest = run_kokoro_turbo_batch(
+                cue_path,
+                out,
+                config=cfg,
+                python_exe=python_exe,
+            )
+        else:
+            manifest = run_kokoro_batch(
+                cue_path,
+                out,
+                python_exe=python_exe,
+                speed=float(speed),
+                workers=workers,
+            )
         manifest["provider_id"] = self.provider_id
         manifest["provider_kind"] = self.kind
         return manifest

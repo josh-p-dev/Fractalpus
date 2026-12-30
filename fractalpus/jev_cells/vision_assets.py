@@ -26,6 +26,15 @@ from .transport_retry import (
     _receipts_mod,
     compute_image_digest,
 )
+from .vision_precrop import (
+    CoverageReport,
+    NormalizedBox,
+    TileSpec,
+    generate_multiscale_tiles,
+    map_tile_box_to_frame,
+    plan_saliency_rois,
+    verify_target_coverage,
+)
 
 _VALID_IMAGE_FORMATS = frozenset({"png", "jpg", "jpeg", "bmp"})
 _BOX_COORD_KEYS = ("top", "bottom", "left", "right")
@@ -491,6 +500,77 @@ def estimate_vision_request_tokens(
     return int(total)
 
 
+def _to_normalized_box(box: Any) -> NormalizedBox:
+    """Coerce a NormalizedBox or 4-tuple/list ``(x1, y1, x2, y2)`` into NormalizedBox."""
+    if isinstance(box, NormalizedBox):
+        return box
+    if isinstance(box, Sequence) and not isinstance(box, (str, bytes)) and len(box) == 4:
+        return NormalizedBox(float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+    raise ValueError(f"Expected NormalizedBox or 4-element box sequence, got {box!r}")
+
+
+def plan_vision_roi_tiles(
+    saliency_boxes: Sequence[Any] | None = None,
+    *,
+    scales: Sequence[int] = (1, 2),
+    overlap: float = 0.25,
+    padding: float = 0.08,
+) -> tuple[list[TileSpec], CoverageReport]:
+    """Plan multi-scale grid tiles and optional saliency ROI crops with coverage verification.
+
+    Accepts saliency entries as ``(x1, y1, x2, y2, score)`` or ``((x1, y1, x2, y2), score)``
+    (where the inner box may also be a ``NormalizedBox``).
+    """
+    parsed: list[tuple[NormalizedBox, float]] = []
+    if saliency_boxes:
+        for entry in saliency_boxes:
+            if not isinstance(entry, Sequence) or isinstance(entry, (str, bytes)):
+                raise TypeError(f"Invalid saliency box entry: {entry!r}")
+            if len(entry) == 5:
+                box = NormalizedBox(
+                    float(entry[0]),
+                    float(entry[1]),
+                    float(entry[2]),
+                    float(entry[3]),
+                )
+                score = float(entry[4])
+            elif len(entry) == 2:
+                box = _to_normalized_box(entry[0])
+                score = float(entry[1])
+            else:
+                raise ValueError(
+                    "Saliency box entry must be (x1, y1, x2, y2, score) or ((x1, y1, x2, y2), score)"
+                )
+            parsed.append((box, score))
+
+    if parsed:
+        tiles = plan_saliency_rois(
+            parsed,
+            padding=padding,
+            scales=scales,
+            overlap=overlap,
+        )
+        targets = [box for box, _score in parsed]
+    else:
+        tiles = generate_multiscale_tiles(scales=scales, overlap=overlap)
+        targets = []
+
+    coverage_report = verify_target_coverage(targets, tiles)
+    return tiles, coverage_report
+
+
+def project_tile_box_to_frame(
+    tile_box: Any,
+    tile_bounds: Any,
+) -> dict[str, float]:
+    """Map a normalized box inside ``tile_bounds`` back to full-frame ``[0, 1]`` coordinates."""
+    projected = map_tile_box_to_frame(
+        _to_normalized_box(tile_box),
+        _to_normalized_box(tile_bounds),
+    )
+    return projected.to_dict()
+
+
 def plan_vision_question_batches(
     state: Mapping[str, Any],
     questions_map: Mapping[str, Mapping[str, Any]],
@@ -503,6 +583,19 @@ def plan_vision_question_batches(
     if len(questions_map) <= 1:
         return [copy.deepcopy({str(k): dict(v) for k, v in questions_map.items()})] if questions_map else [{}]
     effective_max_q = max(1, int(max_questions_per_batch))
+    effective_max_input_tokens = int(max_input_tokens)
+    if isinstance(state, Mapping):
+        raw_saliency = state.get("saliency_boxes")
+        if raw_saliency:
+            planned_tiles, coverage_report = plan_vision_roi_tiles(raw_saliency)
+            roi_count = sum(1 for tile in planned_tiles if tile.kind == "roi")
+            extra_overhead = max(0, len(planned_tiles) - 1)
+            if extra_overhead > 0 or coverage_report.coverage_ratio < 1.0:
+                tile_factor = 1.0 + 0.05 * extra_overhead + 0.1 * roi_count
+                effective_max_input_tokens = max(
+                    1,
+                    math.floor(effective_max_input_tokens / tile_factor),
+                )
     batches: list[dict[str, dict[str, Any]]] = []
     current: dict[str, dict[str, Any]] = {}
     for qid, q_body in questions_map.items():
@@ -513,7 +606,7 @@ def plan_vision_question_batches(
             candidate[qid_s] = q_copy
             if (
                 len(current) >= effective_max_q
-                or estimate_vision_request_tokens(state, candidate, image_digests) > max_input_tokens
+                or estimate_vision_request_tokens(state, candidate, image_digests) > effective_max_input_tokens
             ):
                 batches.append(current)
                 current = {}

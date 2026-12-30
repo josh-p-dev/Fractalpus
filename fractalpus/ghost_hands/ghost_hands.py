@@ -3841,3 +3841,24 @@ class GhostHands:
             "outcomes_log_path": str(self._outcomes_log_path),
             "platform": sys.platform,
         }
+
+    @property
+    def primitives(self) -> Any:
+        """Return a session-bound :class:`SemanticPrimitiveLibrary` wired to this instance."""
+        cached = getattr(self, "_primitives_library", None)
+        if cached is None:
+            from fractalpus.ghost_hands.primitives import SemanticPrimitiveLibrary
+
+            cached = SemanticPrimitiveLibrary(ghost_hands=self, policy=self.policy)
+            self._primitives_library = cached
+        return cached
+
+    def ground_target_hybrid(self, target_query: str, **kwargs: Any) -> dict[str, Any]:
+        """Ground a target via deterministic-first A11y + hosted Jev Vision fusion."""
+        from fractalpus.ghost_hands.grounding_fusion import GroundingFusionEngine
+
+        engine = GroundingFusionEngine(pyramid=getattr(self, "vision_pyramid", None))
+        receipt = engine.ground(target_query, **kwargs)
+        result = receipt.to_dict()
+        self._last_grounding_receipt = result
+        return result

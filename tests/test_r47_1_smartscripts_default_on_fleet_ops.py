@@ -163,6 +163,16 @@ def _make_boundary_runner(
             return _done(0, "", "")
         if cmd[:2] == ["git", "diff"]:
             return _done(0, "", "")
+        if len(cmd) >= 4 and cmd[:2] == ["git", "-C"]:
+            git_sub = cmd[3:]
+            if git_sub[:1] == ["show-ref"]:
+                return _done(1, "", "")
+            if git_sub[:2] in (["worktree", "add"], ["worktree", "lock"]):
+                return _done(0, "", "")
+            if git_sub[:2] == ["rev-parse", "--show-toplevel"]:
+                return _done(0, f"{cmd[2]}\n", "")
+            if git_sub[:2] == ["status", "--short"]:
+                return _done(0, "", "")
         # python -m fractalpus board audit --json
         if cmd == [sys.executable, "-m", "fractalpus", "board", "audit", "--json"]:
             return _done(
@@ -543,6 +553,23 @@ def test_all_six_fleet_smartscripts_execute_via_runtime_without_inventing_saving
             "new_shift_id": "cid-shift-2",
             "handoff_md_path": str(repo / "SHIFT_HANDOFF.md"),
             "handoff_json_path": str(repo / "SHIFT_HANDOFF.json"),
+            "dry_run": False,
+        },
+        "worktree-forge": {
+            "repo_root": str(repo),
+            "branch": "feat/wt-forge-e2e",
+            "worktree_path": str(tmp_path / "wt-forge-e2e"),
+            "base": "main",
+            "reason": "e2e-lock",
+            "dry_run": False,
+        },
+        "issue-and-link": {
+            "repo_root": str(repo),
+            "repo": "org/repo",
+            "title": "Issue E2E",
+            "body": "Body E2E",
+            "labels": ["level:L3"],
+            "parent_epic": "101",
             "dry_run": False,
         },
     }

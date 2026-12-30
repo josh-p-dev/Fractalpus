@@ -214,6 +214,32 @@ def _load_mission_handoff(
     )
 
 
+def _sealed_handoff_env(
+    harness_id: str,
+    request: ExecutiveDispatchRequest,
+) -> dict[str, str]:
+    """Build dispatch env overrides sealed with a verified MissionHandoff SHA-256."""
+    from fractalpus.sovereign.mission_handoff import (
+        build_checksummed_handoff,
+        verify_handoff_checksum,
+    )
+
+    packet = build_checksummed_handoff(
+        Path(request.repo_root),
+        source_substrate=harness_id,
+        target_substrate=harness_id,
+    )
+    ok, _reason = verify_handoff_checksum(packet)
+    env_overrides: dict[str, str] = {
+        "FRACTALPUS_EXECUTIVE_HARNESS": harness_id,
+        "FRACTALPUS_GOAL_MODE": "1" if request.goal_mode else "0",
+        "FRACTALPUS_HANDOFF_VERIFIED": "1" if ok else "0",
+    }
+    if ok and packet.sha256:
+        env_overrides["FRACTALPUS_HANDOFF_SHA256"] = packet.sha256
+    return env_overrides
+
+
 class AntigravityHarnessAdapter:
     """Executive harness adapter for Antigravity IDE / native agent bus."""
 
@@ -268,10 +294,7 @@ class AntigravityHarnessAdapter:
             harness_id=self.harness_id,
             transport="antigravity_bus",
             argv=tuple(argv),
-            env_overrides={
-                "FRACTALPUS_EXECUTIVE_HARNESS": self.harness_id,
-                "FRACTALPUS_GOAL_MODE": "1" if request.goal_mode else "0",
-            },
+            env_overrides=_sealed_handoff_env(self.harness_id, request),
             mission_handoff_path=str(Path(request.repo_root) / DEFAULT_MISSION_REL_PATH),
             notes="Routes L0/L1 via Antigravity bus while sub-layers run standalone.",
         )
@@ -334,10 +357,7 @@ class CodexCliHarnessAdapter:
             harness_id=self.harness_id,
             transport="codex_cli_exec",
             argv=tuple(argv),
-            env_overrides={
-                "FRACTALPUS_EXECUTIVE_HARNESS": self.harness_id,
-                "FRACTALPUS_GOAL_MODE": "1" if request.goal_mode else "0",
-            },
+            env_overrides=_sealed_handoff_env(self.harness_id, request),
             mission_handoff_path=str(Path(request.repo_root) / DEFAULT_MISSION_REL_PATH),
             notes="Dispatches L0/L1 executive turn via Codex CLI over shared .ops/ bus.",
         )
@@ -397,10 +417,7 @@ class ClaudeCodeHarnessAdapter:
             harness_id=self.harness_id,
             transport="claude_code_cli",
             argv=tuple(argv),
-            env_overrides={
-                "FRACTALPUS_EXECUTIVE_HARNESS": self.harness_id,
-                "FRACTALPUS_GOAL_MODE": "1" if request.goal_mode else "0",
-            },
+            env_overrides=_sealed_handoff_env(self.harness_id, request),
             mission_handoff_path=str(Path(request.repo_root) / DEFAULT_MISSION_REL_PATH),
             notes="Dispatches L0/L1 executive turn via Claude Code over shared .ops/ bus.",
         )
@@ -465,10 +482,7 @@ class SovereignStandaloneAdapter:
             harness_id=self.harness_id,
             transport="sovereign_standalone_cli",
             argv=tuple(argv),
-            env_overrides={
-                "FRACTALPUS_EXECUTIVE_HARNESS": self.harness_id,
-                "FRACTALPUS_GOAL_MODE": "1" if request.goal_mode else "0",
-            },
+            env_overrides=_sealed_handoff_env(self.harness_id, request),
             mission_handoff_path=str(Path(request.repo_root) / DEFAULT_MISSION_REL_PATH),
             notes="Runs completely outside any IDE harness via Sovereign CLI + OpenRouter S2.",
         )
@@ -529,3 +543,27 @@ def detect_active_harness(
         if adapter.detect(env=e, repo_root=repo_root):
             return adapter
     return _ADAPTER_REGISTRY[-1]
+
+
+def dispatch_with_substrate_failover(
+    request: ExecutiveDispatchRequest,
+    *,
+    preferred_order: tuple[str, ...] | None = None,
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+    telemetry_path: Path | None = None,
+) -> dict[str, Any]:
+    """Dispatch an executive request through SovereignExecutiveRuntime failover."""
+    from fractalpus.sovereign.substrate_runtime import SovereignExecutiveRuntime
+
+    runtime = SovereignExecutiveRuntime.default_runtime(
+        repo_root=Path(request.repo_root),
+        telemetry_path=telemetry_path,
+    )
+    result = runtime.dispatch_with_failover(
+        request,
+        preferred_order=preferred_order,
+        dry_run=dry_run,
+        env=env,
+    )
+    return result.to_dict()

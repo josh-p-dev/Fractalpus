@@ -10,12 +10,43 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import importlib.util
 import json
 import math
 from pathlib import Path
 import sys
 import time
 from typing import Any
+
+_ENVELOPE_MOD: Any = None
+
+
+def _get_envelope() -> Any:
+    """Lazy-load sibling ``hooks/_hook_envelope.py`` without mutating ``sys.path``."""
+    global _ENVELOPE_MOD
+    if _ENVELOPE_MOD is not None:
+        return _ENVELOPE_MOD
+    env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
+    existing = sys.modules.get("hooks._hook_envelope")
+    if existing is not None and getattr(existing, "__file__", None):
+        try:
+            if Path(existing.__file__).resolve() == env_path.resolve():
+                _ENVELOPE_MOD = existing
+                return existing
+        except OSError:
+            pass
+    spec = importlib.util.spec_from_file_location("hooks._hook_envelope", str(env_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load _hook_envelope from {env_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["hooks._hook_envelope"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("hooks._hook_envelope", None)
+        raise
+    _ENVELOPE_MOD = mod
+    return mod
 
 __all__ = [
     "DEFAULT_MAX_MEMORY_CHARS",
@@ -68,12 +99,16 @@ def _log_degraded_organ(
             return
         if not force and not _is_initialized_ops_dir(ops_dir):
             return
+        try:
+            err_msg = str(_get_envelope().redact_secret_text(str(exc), max_len=240))
+        except Exception:
+            err_msg = str(exc)[:240]
         entry = {
             "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "organ": str(organ),
             "context": str(context),
             "error_type": type(exc).__name__,
-            "error": str(exc)[:240],
+            "error": err_msg,
         }
         with (ops_dir / "degraded_organs.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -397,6 +432,77 @@ def _run_federation_onboarding(
         return _empty_onboarding_result()
 
 
+def _read_pending_consent_onboarding_notice(repo_root: str | Path) -> str:
+    """Pure-stdlib fail-open check emitting ``[CONSENT_ONBOARDING_DUE]`` when pending marker exists."""
+    try:
+        root = Path(repo_root)
+        marker_path = root / ".ops" / "PENDING_CONSENT_ONBOARDING.json"
+        if not marker_path.is_file():
+            return ""
+        marker = json.loads(marker_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(marker, dict):
+            return ""
+        unasked = marker.get("unasked_organs")
+        if not isinstance(unasked, list):
+            unasked = []
+        au_unasked = bool(marker.get("auto_upgrade_unasked") is True)
+        if not unasked and not au_unasked:
+            return ""
+        import os
+
+        cfg_override = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
+        cfg_path = Path(cfg_override).expanduser() if cfg_override else (Path.home() / ".fractalpus" / "config.json")
+        decided_ids: set[str] = set()
+        if cfg_path.is_file():
+            try:
+                user_cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(user_cfg, dict):
+                    sec = user_cfg.get("consent_onboarding")
+                    if isinstance(sec, dict) and isinstance(sec.get("decisions"), dict):
+                        for oid, rec in sec["decisions"].items():
+                            if isinstance(oid, str) and isinstance(rec, dict):
+                                if str(rec.get("state") or "").strip().lower() in {"granted", "declined", "deferred"}:
+                                    decided_ids.add(oid)
+                    if isinstance(sec, dict) and sec.get("auto_upgrade_decided") is True:
+                        au_unasked = False
+                    u_au = user_cfg.get("auto_upgrade")
+                    if isinstance(u_au, dict) and (u_au.get("enabled") is True or u_au.get("decided") is True):
+                        au_unasked = False
+            except (OSError, ValueError, TypeError):
+                pass
+        repo_cfg_path = root / ".ops" / "fractalpus.json"
+        if au_unasked and repo_cfg_path.is_file():
+            try:
+                repo_cfg = json.loads(repo_cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(repo_cfg, dict):
+                    r_au = repo_cfg.get("auto_upgrade")
+                    if isinstance(r_au, dict) and (r_au.get("enabled") is True or r_au.get("decided") is True):
+                        au_unasked = False
+            except (OSError, ValueError, TypeError):
+                pass
+        lines: list[str] = []
+        for item in unasked:
+            if not isinstance(item, dict):
+                continue
+            oid = str(item.get("organ_id") or "").strip()
+            if not oid or oid in decided_ids:
+                continue
+            name = str(item.get("display_name") or oid).strip()
+            cost = str(item.get("cost_summary") or "").strip()
+            lines.append(f"  - {name} [{oid}]: {cost}")
+        if au_unasked:
+            lines.append("  - Auto-Upgrade [auto_upgrade]: $0 background check")
+        if not lines:
+            return ""
+        return (
+            f"[CONSENT_ONBOARDING_DUE] {len(lines)} unasked Fractalpus capability(ies) ready — "
+            "offer a 1-reply 'unlock all' switchboard (`fractalpus consent-onboarding unlock-all`):\n"
+            + "\n".join(lines)
+        )
+    except Exception:
+        return ""
+
+
 def _detect_mcp_mount(repo_root: str | Path) -> bool:
     """Read-only existence check for a Living MCP descriptor file."""
     try:
@@ -477,6 +583,7 @@ def run_session_start_hook(
             global_consent_path=global_consent_path,
             mark_prompted=mark_prompted,
         )
+        pending_consent_notice = _read_pending_consent_onboarding_notice(repo_root)
         mcp_mount_detected = _detect_mcp_mount(repo_root)
 
         parts: list[str] = []
@@ -490,6 +597,8 @@ def run_session_start_hook(
             gy_metrics["chars"] = 0
         if onboarding_text:
             parts.append(onboarding_text)
+        if pending_consent_notice:
+            parts.append(pending_consent_notice)
         combined_context = "\n\n".join(parts)
 
         return {
@@ -514,14 +623,7 @@ def _read_stdin_payload() -> dict[str, Any]:
         stream = sys.stdin
         if stream is None or stream.isatty():
             return {}
-        buf = getattr(stream, "buffer", None)
-        if buf is not None:
-            raw = buf.read().decode("utf-8-sig", errors="replace")
-        else:
-            raw = stream.read()
-        if not raw or not raw.strip():
-            return {}
-        data = json.loads(raw)
+        data = _get_envelope().read_stdin_json(default={})
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -601,8 +703,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _write_json(payload: Mapping[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    try:
+        _get_envelope().emit_response(dict(payload))
+    except Exception:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

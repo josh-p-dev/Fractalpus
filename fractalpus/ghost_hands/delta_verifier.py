@@ -182,10 +182,11 @@ class DeltaVerificationResult:
     cost_usd: float = 0.0
     execution_kind: str = "local_zero_cost"  # "local_zero_cost" | "hosted_api"
     reason: str = ""
+    drift_heal_result: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
-        return {
+        payload = {
             "verified": bool(self.verified),
             "method": str(self.method),
             "before_hash": self.before_hash,
@@ -202,6 +203,9 @@ class DeltaVerificationResult:
             "execution_kind": str(self.execution_kind),
             "reason": str(self.reason),
         }
+        if self.drift_heal_result is not None:
+            payload["drift_heal_result"] = _json_safe(self.drift_heal_result)
+        return payload
 
 
 class DeltaVerifier:
@@ -222,6 +226,7 @@ class DeltaVerifier:
         ask_pack_fn: Callable[..., Any] | None = None,
         endpoint: str = HOSTED_JEV_ENDPOINT,
         model_id: str = HOSTED_JEV_MODEL_ID,
+        drift_healer: Any | None = None,
     ) -> None:
         self.channel_threshold = int(channel_threshold)
         self.min_pixel_delta_ratio = float(min_pixel_delta_ratio)
@@ -229,6 +234,7 @@ class DeltaVerifier:
         self._ask_pack_fn = ask_pack_fn
         self.endpoint = endpoint
         self.model_id = model_id
+        self.drift_healer = drift_healer
 
     # ------------------------------------------------------------------
     # (a) Target-ROI Pixel Diff ($0 local)
@@ -560,8 +566,10 @@ class DeltaVerifier:
         min_jev_score: float | None = None,
         ask_pack_fn: Callable[..., Any] | None = None,
         capture_provenance: str = "isolated_hdesk_hwnd",
+        drift_healer: Any | None = None,
+        drift_context: Mapping[str, Any] | None = None,
     ) -> DeltaVerificationResult:
-        """Evaluate ``$0`` local channels first; escalate to hosted Jev only if needed."""
+        """Evaluate ``$0`` local channels first; escalate to hosted Jev or drift healer if needed."""
         local_results: list[DeltaVerificationResult] = []
 
         if before_png is not None and after_png is not None:
@@ -607,44 +615,89 @@ class DeltaVerifier:
             )
 
         if len(all_results) == 1:
-            return all_results[0]
-
-        verified_any = any(r.verified for r in all_results)
-        verified_methods = [r.method for r in all_results if r.verified]
-        if len(verified_methods) == 1:
-            method = verified_methods[0]
-        elif len(verified_methods) > 1:
-            method = "combined"
+            base_result = all_results[0]
         else:
-            method = "combined"
+            verified_any = any(r.verified for r in all_results)
+            verified_methods = [r.method for r in all_results if r.verified]
+            if len(verified_methods) == 1:
+                method = verified_methods[0]
+            elif len(verified_methods) > 1:
+                method = "combined"
+            else:
+                method = "combined"
 
-        before_hash = next((r.before_hash for r in all_results if r.before_hash), None)
-        after_hash = next((r.after_hash for r in all_results if r.after_hash), None)
-        pixel_delta_ratio = max((r.pixel_delta_ratio for r in all_results), default=0.0)
-        uia_delta = next((r.uia_delta for r in all_results if r.uia_delta is not None), None)
-        artifact_receipt = next(
-            (r.artifact_receipt for r in all_results if r.artifact_receipt is not None),
-            None,
-        )
-        jev_score = next((r.jev_score for r in all_results if r.jev_score is not None), None)
-        total_cost = sum(r.cost_usd for r in all_results)
-        execution_kind = (
-            "hosted_api"
-            if any(r.execution_kind == "hosted_api" for r in all_results)
-            else "local_zero_cost"
-        )
-        reason = "; ".join(f"{r.method}:{r.reason}" for r in all_results if r.reason)
+            before_hash = next((r.before_hash for r in all_results if r.before_hash), None)
+            after_hash = next((r.after_hash for r in all_results if r.after_hash), None)
+            pixel_delta_ratio = max((r.pixel_delta_ratio for r in all_results), default=0.0)
+            uia_delta = next((r.uia_delta for r in all_results if r.uia_delta is not None), None)
+            artifact_receipt = next(
+                (r.artifact_receipt for r in all_results if r.artifact_receipt is not None),
+                None,
+            )
+            jev_score = next((r.jev_score for r in all_results if r.jev_score is not None), None)
+            total_cost = sum(r.cost_usd for r in all_results)
+            execution_kind = (
+                "hosted_api"
+                if any(r.execution_kind == "hosted_api" for r in all_results)
+                else "local_zero_cost"
+            )
+            reason = "; ".join(f"{r.method}:{r.reason}" for r in all_results if r.reason)
 
-        return DeltaVerificationResult(
-            verified=verified_any,
-            method=method,
-            before_hash=before_hash,
-            after_hash=after_hash,
-            pixel_delta_ratio=pixel_delta_ratio,
-            uia_delta=uia_delta,
-            artifact_receipt=artifact_receipt,
-            jev_score=jev_score,
-            cost_usd=total_cost,
-            execution_kind=execution_kind,
-            reason=reason,
-        )
+            base_result = DeltaVerificationResult(
+                verified=verified_any,
+                method=method,
+                before_hash=before_hash,
+                after_hash=after_hash,
+                pixel_delta_ratio=pixel_delta_ratio,
+                uia_delta=uia_delta,
+                artifact_receipt=artifact_receipt,
+                jev_score=jev_score,
+                cost_usd=total_cost,
+                execution_kind=execution_kind,
+                reason=reason,
+            )
+
+        active_healer = drift_healer or self.drift_healer
+        if not base_result.verified and active_healer is not None and drift_context:
+            from fractalpus.ghost_hands.layout_drift_healer import LayoutDriftHealer
+
+            _ = LayoutDriftHealer
+            heal_kwargs = dict(drift_context)
+            heal_kwargs.setdefault("zero_delta_triggered", True)
+            if "screenshot_png" not in heal_kwargs and after_png is not None:
+                heal_kwargs["screenshot_png"] = after_png
+            if "sensitive_regions" not in heal_kwargs and sensitive_regions is not None:
+                heal_kwargs["sensitive_regions"] = sensitive_regions
+            if "capture_provenance" not in heal_kwargs:
+                heal_kwargs["capture_provenance"] = capture_provenance
+            heal_outcome = active_healer.heal(**heal_kwargs)
+            heal_dict = (
+                heal_outcome.to_dict()
+                if hasattr(heal_outcome, "to_dict")
+                else dict(heal_outcome)
+            )
+            heal_cost = float(heal_dict.get("receipt", {}).get("cost_usd", 0.0) or 0.0)
+            heal_exec = str(
+                heal_dict.get("receipt", {}).get("execution_kind", "local_zero_cost")
+            )
+            return DeltaVerificationResult(
+                verified=base_result.verified,
+                method=base_result.method,
+                before_hash=base_result.before_hash,
+                after_hash=base_result.after_hash,
+                pixel_delta_ratio=base_result.pixel_delta_ratio,
+                uia_delta=base_result.uia_delta,
+                artifact_receipt=base_result.artifact_receipt,
+                jev_score=base_result.jev_score,
+                cost_usd=base_result.cost_usd + heal_cost,
+                execution_kind=(
+                    "hosted_api"
+                    if base_result.execution_kind == "hosted_api"
+                    or heal_exec == "hosted_api"
+                    else "local_zero_cost"
+                ),
+                reason=f"{base_result.reason}; drift_heal:{heal_dict.get('status', 'unknown')}",
+                drift_heal_result=heal_dict,
+            )
+
+        return base_result

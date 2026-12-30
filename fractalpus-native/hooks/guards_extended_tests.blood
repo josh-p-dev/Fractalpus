@@ -194,19 +194,29 @@ test "guards_extended: schedule_guard blocks polling timers and non-daemon crons
     }
 }
 
-test "guards_extended: schedule_guard allows standing daemon cron and L3 non-polling timer" {
+test "guards_extended: schedule_guard allows standing daemon cron and denies L3 and unknown level timers" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let ev = gxt_make_schedule_event()
         let p_standing = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"CronExpression\":\"0 3 * * *\",\"IsDaemon\":true,\"Prompt\":\"daily memory hygiene\"}}}"
         let p_once = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"CronExpression\":\"0 3 * * *\",\"IsDaemon\":false,\"Prompt\":\"daily memory hygiene\"}}}"
-        let levels = ["L0", "L1", "L2"]
+        let levels = ["L0", "L1", "L2", "L3", ""]
         for lvl in levels {
             assert gxt_eval(p_standing, ev, lvl).allow
             assert !gxt_eval(p_once, ev, lvl).allow
         }
 
         let p_l3_timer = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":300,\"Prompt\":\"remind local cleanup\"}}}"
-        assert gxt_eval(p_l3_timer, ev, "L3").allow
+        let p_zero_timer = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":0,\"Prompt\":\"remind local cleanup\"}}}"
+        let p_float_timer = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":1.5,\"Prompt\":\"remind local cleanup\"}}}"
+        let p_str_timer = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"DurationSeconds\":\"0\",\"Prompt\":\"remind local cleanup\"}}}"
+        let p_tc_only = "{\"toolCall\":{\"name\":\"schedule\",\"args\":{\"TimerCondition\":\"any\",\"Prompt\":\"remind local cleanup\"}}}"
+        for lvl in levels {
+            assert !gxt_eval(p_l3_timer, ev, lvl).allow
+            assert !gxt_eval(p_zero_timer, ev, lvl).allow
+            assert !gxt_eval(p_float_timer, ev, lvl).allow
+            assert !gxt_eval(p_str_timer, ev, lvl).allow
+            assert !gxt_eval(p_tc_only, ev, lvl).allow
+        }
     }
 }
 

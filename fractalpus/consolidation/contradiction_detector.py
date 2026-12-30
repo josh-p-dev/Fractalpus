@@ -22,17 +22,42 @@ Pipeline:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
-from typing import Any
+import sys
+import threading
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, TextIO
+
+from fractalpus.consolidation.auto_retraction_engine import (
+    BeliefDependencyGraph,
+    TransitiveAutoRetractionEngine,
+)
+from fractalpus.consolidation.belief_retraction import TTLBeliefRetractionManager
+from fractalpus.consolidation.belief_transaction import (
+    BeliefTransactionCoordinator,
+    sha256_bytes,
+    sha256_file,
+)
+from fractalpus.consolidation.invariant_extractor import (
+    extract_concepts,
+    extract_invariant,
+    normalize_polarity,
+)
+from fractalpus.consolidation.supersession_graph import (
+    BeliefSupersessionGraph,
+    format_utc_iso,
+    record_supersession,
+    resolve_active_belief,
+)
 
 SCHEMA_VERSION = "ContradictionReportV1"
 DEFAULT_REPORT_RELPATH = ".ops/contradiction_report.json"
@@ -91,6 +116,22 @@ _STOPWORDS: frozenset[str] = frozenset(
         "after", "before", "under", "over", "each", "every", "both", "all",
         "any", "not", "are", "was", "but", "can", "may", "might", "use",
         "used", "using", "via", "per", "its", "our", "your", "you", "new",
+        "run", "runs", "running", "make", "set", "get", "add", "check",
+        "ensure", "work", "code", "repo", "project", "system", "tool",
+        "command", "cli", "default", "mode", "state", "data", "value",
+        "path", "name", "line", "step", "task", "agent", "agents", "user",
+        "users", "output", "input", "json", "markdown", "true", "false",
+    }
+)
+
+# High-frequency engineering words that belong to multiple domains and must NOT
+# by themselves trigger a cross-domain contradiction match.
+_GENERIC_CLUSTER_TOKENS: frozenset[str] = frozenset(
+    {
+        "local", "auto", "automatic", "file", "files", "log", "logs",
+        "error", "errors", "keep", "direct", "directly", "single", "multiple",
+        "share", "shared", "max", "on", "off", "drop", "commit", "commits",
+        "config", "configured", "strict", "fallback", "status", "report",
     }
 )
 
@@ -395,6 +436,34 @@ _ANTONYM_AXES: tuple[tuple[frozenset[str], frozenset[str], str], ...] = (
     ),
 )
 
+# Map each antonym axis to the concept cluster(s) where it is semantically valid.
+# Prevents cross-domain false positives (e.g., "local fixtures" vs "public API"
+# or "log errors" vs "drop privileges").
+_ANTONYM_AXIS_CLUSTERS: dict[str, frozenset[str]] = {
+    "unbounded_vs_capped": frozenset({"concurrency_limits"}),
+    "push_vs_poll": frozenset({"polling_vs_push"}),
+    "fail_closed_vs_fail_open": frozenset({"failure_mode", "testing_verification"}),
+    "local_vs_external": frozenset({"captures_privacy", "secrets_hygiene"}),
+    "disjoint_vs_shared": frozenset({"file_ownership", "concurrency_limits"}),
+    "real_vs_mock": frozenset({"testing_verification"}),
+    "preserve_vs_delete": frozenset({"retention_deletion"}),
+    "enable_vs_disable": frozenset({"logging_telemetry", "caching_state", "failure_mode"}),
+    "allow_auto_vs_forbid_confirm": frozenset({"human_approval", "secrets_hygiene", "git_main_branch"}),
+    "sync_vs_async": frozenset({"execution_mode", "polling_vs_push"}),
+    "required_vs_optional": frozenset({"testing_verification", "failure_mode", "git_main_branch", "human_approval"}),
+    "persistent_vs_ephemeral": frozenset({"caching_state", "retention_deletion"}),
+    "direct_vs_indirect": frozenset({"git_main_branch", "execution_mode"}),
+}
+
+_ZERO_BENIGN_RE = re.compile(
+    r"\bzero[\s-]+(?:cost|latency|friction|downtime|overhead|config|touch|babysit\w*|slop|trust|copy|mock\w*)\b",
+    re.I,
+)
+_KEY_VALUE_RE = re.compile(
+    r"\b([a-z][a-z0-9_.-]{2,})\s*=\s*([a-z0-9_.-]+)\b",
+    re.I,
+)
+
 _SCOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("exception", re.compile(r"\b(?:except|unless|outside\s+of|excluding)\s+([a-z0-9_./ -]{2,40})", re.I)),
     ("only_in", re.compile(r"\bonly\s+(?:in|for|on|during|when|at)\s+([a-z0-9_./ -]{2,40})", re.I)),
@@ -496,6 +565,7 @@ class ContradictionReportV1:
     all_pairs: tuple[ContradictionPair, ...]
     warnings: tuple[str, ...] = ()
     philosophy_violations: tuple[dict[str, Any], ...] = ()
+    belief_engine: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -513,6 +583,7 @@ class ContradictionReportV1:
             "all_pairs": [p.to_dict() for p in self.all_pairs],
             "warnings": list(self.warnings),
             "philosophy_violations": list(self.philosophy_violations),
+            "belief_engine": dict(self.belief_engine),
         }
 
 
@@ -595,7 +666,8 @@ def _extract_clusters(tokens: frozenset[str]) -> frozenset[str]:
 
 def _detect_polarity(text: str) -> str:
     """Return ``'forbid'``, ``'require'``, or ``'neutral'``."""
-    lowered = f" {text.lower().replace('`', ' ')} "
+    scrubbed = _ZERO_BENIGN_RE.sub(" ", text)
+    lowered = f" {scrubbed.lower().replace('`', ' ')} "
     forbid_hits = sum(1 for phrase in _FORBID_PHRASES if phrase in lowered)
     require_hits = sum(1 for phrase in _REQUIRE_PHRASES if phrase in lowered)
 
@@ -643,6 +715,9 @@ def _detect_antonym_clashes(
     text_b: str,
     tokens_a: frozenset[str],
     tokens_b: frozenset[str],
+    *,
+    shared_clusters: frozenset[str] | None = None,
+    shared_specific_count: int = 0,
 ) -> list[str]:
     pref_a, rej_a = _split_contrastive_tokens(text_a)
     pref_b, rej_b = _split_contrastive_tokens(text_b)
@@ -651,6 +726,10 @@ def _detect_antonym_clashes(
 
     clashes: list[str] = []
     for pos, neg, axis in _ANTONYM_AXES:
+        if shared_clusters is not None:
+            allowed_clusters = _ANTONYM_AXIS_CLUSTERS.get(axis, frozenset())
+            if allowed_clusters and not (shared_clusters & allowed_clusters) and shared_specific_count < 2:
+                continue
         a_pos = bool(eff_a & pos)
         a_neg = bool(eff_a & neg)
         b_pos = bool(eff_b & pos)
@@ -666,6 +745,21 @@ def _detect_antonym_clashes(
         elif (eff_b & pos and rej_a & pos) or (eff_b & neg and rej_a & neg):
             clashes.append(axis)
     return clashes
+
+
+def _detect_value_contradictions(text_a: str, text_b: str) -> list[str]:
+    """Detect explicit key=value setting disagreements (e.g. mode=enforce vs mode=warn)."""
+    kv_a = {m.group(1).lower(): m.group(2).lower() for m in _KEY_VALUE_RE.finditer(text_a)}
+    if not kv_a:
+        return []
+    kv_b = {m.group(1).lower(): m.group(2).lower() for m in _KEY_VALUE_RE.finditer(text_b)}
+    if not kv_b:
+        return []
+    conflicts: list[str] = []
+    for key in sorted(set(kv_a) & set(kv_b)):
+        if kv_a[key] != kv_b[key]:
+            conflicts.append(f"{key}:{kv_a[key]}_vs_{kv_b[key]}")
+    return conflicts
 
 
 def _scope_relation(tags_a: tuple[str, ...], tags_b: tuple[str, ...]) -> str:
@@ -982,19 +1076,37 @@ def _score_topic_overlap(
     candidate: BeliefAnchor,
     existing: BeliefAnchor,
 ) -> tuple[bool, tuple[str, ...], frozenset[str], frozenset[str], frozenset[str]]:
-    """Deterministic S0 pre-filter returning whether two beliefs share a topic."""
+    """Deterministic S0 pre-filter returning whether two beliefs share a real topic."""
     cand_tokens = _extract_tokens(candidate.text)
     exist_tokens = _extract_tokens(existing.text)
     cand_clusters = _extract_clusters(cand_tokens)
     exist_clusters = _extract_clusters(exist_tokens)
 
-    shared_clusters = sorted(cand_clusters & exist_clusters)
+    shared_clusters_set = cand_clusters & exist_clusters
+    shared_clusters = sorted(shared_clusters_set)
     shared_tokens = sorted(cand_tokens & exist_tokens)
+    shared_specific = [t for t in shared_tokens if t not in _GENERIC_CLUSTER_TOKENS]
 
-    # Match if they share at least one canonical concept cluster OR >= 2 content tokens.
-    related = bool(shared_clusters) or len(shared_tokens) >= 2
-    shared_topics = tuple(shared_clusters if shared_clusters else shared_tokens[:6])
-    return related, shared_topics, cand_tokens, exist_tokens, frozenset(shared_clusters)
+    # Check if either side has substantive cluster grounding (not just a single
+    # generic cross-domain word like "local" or "log").
+    strong_cluster_match = False
+    for cname in shared_clusters:
+        ctokens = next((toks for name, toks in _CONCEPT_CLUSTERS if name == cname), frozenset())
+        c_hits = (cand_tokens & ctokens) - _GENERIC_CLUSTER_TOKENS
+        e_hits = (exist_tokens & ctokens) - _GENERIC_CLUSTER_TOKENS
+        if (len(c_hits) >= 2 and len(e_hits) >= 2) or (c_hits and e_hits and (c_hits & e_hits)):
+            strong_cluster_match = True
+            break
+
+    value_clashes = _detect_value_contradictions(candidate.text, existing.text)
+    related = (
+        bool(value_clashes)
+        or strong_cluster_match
+        or (bool(shared_clusters) and len(shared_specific) >= 2)
+        or len(shared_specific) >= 3
+    )
+    shared_topics = tuple(shared_clusters if shared_clusters else shared_specific[:6])
+    return related, shared_topics, cand_tokens, exist_tokens, frozenset(shared_clusters_set)
 
 
 def _classify_pair_s0(
@@ -1003,27 +1115,51 @@ def _classify_pair_s0(
     shared_topics: tuple[str, ...],
     cand_tokens: frozenset[str],
     exist_tokens: frozenset[str],
+    shared_clusters: frozenset[str] | None = None,
 ) -> tuple[str, float, str, str]:
-    """Deterministic S0 classifier.
+    """Deterministic S0 classifier requiring real semantic/negation/value conflict signals.
 
     Returns ``(classification, confidence, scope_overlap, reason)``.
     """
+    eff_clusters = (
+        shared_clusters
+        if shared_clusters is not None
+        else (_extract_clusters(cand_tokens) & _extract_clusters(exist_tokens))
+    )
+    shared_specific = [t for t in (cand_tokens & exist_tokens) if t not in _GENERIC_CLUSTER_TOKENS]
+
     cand_pol = _detect_polarity(candidate.text)
     exist_pol = _detect_polarity(existing.text)
-    antonym_clashes = _detect_antonym_clashes(candidate.text, existing.text, cand_tokens, exist_tokens)
+    antonym_clashes = _detect_antonym_clashes(
+        candidate.text,
+        existing.text,
+        cand_tokens,
+        exist_tokens,
+        shared_clusters=eff_clusters,
+        shared_specific_count=len(shared_specific),
+    )
+    value_clashes = _detect_value_contradictions(candidate.text, existing.text)
     scope_overlap = _scope_relation(candidate.scope_tags, existing.scope_tags)
 
     polarity_opposed = (cand_pol == "forbid" and exist_pol == "require") or (
         cand_pol == "require" and exist_pol == "forbid"
     )
-    has_conflict = polarity_opposed or bool(antonym_clashes)
+    # Require concrete subject grounding before flagging bare polarity opposition
+    # so unrelated sentences with "always X" vs "never Y" do not false-positive.
+    grounded_polarity_conflict = polarity_opposed and (
+        len(shared_specific) >= 2
+        or (bool(eff_clusters) and len(shared_specific) >= 1)
+    )
+    has_conflict = grounded_polarity_conflict or bool(antonym_clashes) or bool(value_clashes)
 
     if has_conflict:
         signals: list[str] = []
-        if polarity_opposed:
+        if grounded_polarity_conflict:
             signals.append(f"polarity_opposed({cand_pol}_vs_{exist_pol})")
         if antonym_clashes:
             signals.append(f"antonym_axis({','.join(antonym_clashes)})")
+        if value_clashes:
+            signals.append(f"value_conflict({','.join(value_clashes)})")
         if scope_overlap == "partial":
             return (
                 "partial_scope_conflict",
@@ -1031,7 +1167,7 @@ def _classify_pair_s0(
                 scope_overlap,
                 f"s0_conflict_narrowed_scope: {'; '.join(signals)} on {', '.join(shared_topics)}",
             )
-        confidence = 0.88 if (polarity_opposed and antonym_clashes) else 0.82
+        confidence = 0.88 if (grounded_polarity_conflict and (antonym_clashes or value_clashes)) else 0.82
         return (
             "direct_contradiction",
             confidence,
@@ -1039,7 +1175,7 @@ def _classify_pair_s0(
             f"s0_opposing_directive: {'; '.join(signals)} on {', '.join(shared_topics)}",
         )
 
-    # Same/neutral polarity without antonym clash -> compatible refinement.
+    # Same/neutral polarity without domain antonym or value clash -> compatible refinement.
     conf = 0.78 if cand_pol == exist_pol and cand_pol != "neutral" else 0.65
     return (
         "compatible_refinement",
@@ -1140,7 +1276,7 @@ def _default_s2_openrouter_client(payload: dict[str, Any]) -> Mapping[str, Any]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310
             parsed = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"openrouter_s2_error:{type(exc).__name__}") from exc
@@ -1176,6 +1312,265 @@ def _has_openrouter_key() -> bool:
     return bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
 
 
+def _extract_candidate_invariants(candidates: Sequence[BeliefAnchor]) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Extract normalized causal invariants and concept/polarity profiles for candidates."""
+    invariants: list[Any] = []
+    profiles: list[dict[str, Any]] = []
+    for cand in candidates:
+        polarity = normalize_polarity(None, cand.text)
+        concepts = extract_concepts(cand.text)
+        inv = extract_invariant(
+            {
+                "claim_id": cand.belief_id,
+                "statement": cand.text,
+                "scope": cand.surface,
+                "polarity": polarity,
+                "concepts": list(concepts),
+            }
+        )
+        invariants.append(inv)
+        profiles.append(
+            {
+                "claim_id": inv.claim_id,
+                "polarity": inv.polarity,
+                "scope": inv.scope,
+                "concepts": list(inv.concepts[:8]),
+                "evidence_hash": inv.evidence_hash,
+            }
+        )
+    return invariants, profiles
+
+
+def _run_semantic_fanout_summary(
+    invariants: Sequence[Any],
+    indexed: Sequence[BeliefAnchor],
+    *,
+    supersession_graph: BeliefSupersessionGraph | None = None,
+) -> dict[str, Any]:
+    """Discover cross-vocabulary applicability across indexed belief surfaces."""
+    from fractalpus.consolidation.semantic_fanout import (
+        SemanticFanoutEngine,
+        SurfaceEntry,
+        expand_concepts,
+    )
+
+    entries: list[SurfaceEntry] = []
+    for belief in indexed:
+        concepts = extract_concepts(belief.text)
+        if not concepts:
+            continue
+        expanded = tuple(sorted(expand_concepts(concepts, belief.text)))
+        entries.append(
+            SurfaceEntry(
+                entry_id=belief.belief_id,
+                surface_type=belief.surface,
+                file_path=belief.file,
+                line_number=belief.line,
+                excerpt=belief.text,
+                concepts=concepts,
+                expanded_concepts=expanded,
+            )
+        )
+
+    engine = SemanticFanoutEngine(entries, supersession_graph=supersession_graph)
+    total_matches = 0
+    matched_surfaces: set[str] = set()
+    plan_hashes: list[str] = []
+    for inv in invariants:
+        plan = engine.plan_fanout(inv, threshold=0.25)
+        total_matches += len(plan.matches)
+        for m in plan.matches:
+            matched_surfaces.add(m.entry.surface_type)
+        plan_hashes.append(plan.plan_hash)
+
+    return {
+        "entries_indexed": len(entries),
+        "total_matches": total_matches,
+        "matched_surfaces": sorted(matched_surfaces),
+        "plan_hashes": plan_hashes,
+    }
+
+
+def _resolve_supersession_and_ttl(
+    indexed: Sequence[BeliefAnchor],
+    conflicts: Sequence[ContradictionPair],
+    *,
+    repo_root: Path,
+    dry_run: bool,
+    record_supersessions: bool,
+) -> dict[str, Any]:
+    """Resolve active belief lineage and check TTL/supersession retraction status."""
+    dag_path = repo_root / ".ops" / "belief_supersession_dag.jsonl"
+    dag_exists = dag_path.is_file()
+    graph = BeliefSupersessionGraph(dag_path)
+    retraction_mgr = TTLBeliefRetractionManager(supersession_graph=graph)
+
+    superseded_ids: list[str] = []
+    for belief in indexed:
+        retraction_mgr.register_belief(belief.belief_id, belief.text)
+        if dag_exists:
+            resolved = resolve_active_belief(belief.belief_id, dag_path=dag_path)
+            if resolved != belief.belief_id:
+                superseded_ids.append(belief.belief_id)
+
+    sweep = retraction_mgr.retract_expired()
+    recorded_edges: list[str] = []
+    if record_supersessions and not dry_run:
+        expiry_iso = format_utc_iso(datetime.now(timezone.utc) + timedelta(days=30))
+        for pair in conflicts:
+            if (
+                pair.classification == "direct_contradiction"
+                and pair.recommended_action == "supersede_with_reason_and_expiry"
+            ):
+                edge = record_supersession(
+                    pair.existing.belief_id,
+                    pair.candidate.belief_id,
+                    reason=pair.reason,
+                    expiry_utc=expiry_iso,
+                    evidence_digest=sha256_bytes(pair.pair_id.encode("utf-8")),
+                    dag_path=dag_path,
+                )
+                recorded_edges.append(f"{edge.belief_id}->{edge.superseded_by}")
+
+    return {
+        "dag_exists": dag_exists,
+        "superseded_count": len(superseded_ids),
+        "expired_roots": list(sweep["expired_roots"]),
+        "superseded_roots": list(sweep["superseded_roots"]),
+        "transitively_retracted": list(sweep["transitively_retracted"]),
+        "active_survivors_count": len(sweep["active_survivors"]),
+        "recorded_edges": recorded_edges,
+    }
+
+
+def _compute_retraction_blast_radius(
+    indexed: Sequence[BeliefAnchor],
+    conflicts: Sequence[ContradictionPair],
+) -> dict[str, Any]:
+    """Compute in-memory transitive retraction blast radius for direct contradictions."""
+    dep_graph = BeliefDependencyGraph()
+    engine = TransitiveAutoRetractionEngine(graph=dep_graph)
+    for belief in indexed:
+        engine.register_claim(belief.belief_id, belief.text)
+
+    direct_pairs = [p for p in conflicts if p.classification == "direct_contradiction"]
+    for pair in direct_pairs:
+        if dep_graph.get_claim(pair.candidate.belief_id) is None:
+            engine.register_claim(
+                pair.candidate.belief_id,
+                pair.candidate.text,
+                premise_ids=(pair.existing.belief_id,),
+            )
+
+    impacted: set[str] = set()
+    cycles = 0
+    for pair in direct_pairs:
+        if dep_graph.get_claim(pair.existing.belief_id) is None:
+            continue
+        blast = engine.preview_blast_radius(pair.existing.belief_id)
+        impacted.update(blast["affected_claim_ids"])
+        cycles += int(blast["cycles_encountered"])
+
+    return {
+        "direct_contradictions_analyzed": len(direct_pairs),
+        "impacted_claims_count": len(impacted),
+        "cycles_encountered": cycles,
+    }
+
+
+def _compute_surface_provenance(
+    repo_root: Path,
+    indexed: Sequence[BeliefAnchor],
+) -> dict[str, Any]:
+    """Compute read-only SHA-256 snapshot provenance across scanned belief surfaces."""
+    unique_paths: list[Path] = []
+    seen: set[Path] = set()
+    for belief in indexed:
+        if belief.file == "<candidate>":
+            continue
+        candidate_path = (repo_root / belief.file).resolve()
+        if candidate_path not in seen and candidate_path.is_file():
+            seen.add(candidate_path)
+            unique_paths.append(candidate_path)
+
+    coordinator = BeliefTransactionCoordinator()
+    manifest = coordinator.capture_snapshot(unique_paths)
+    file_digests = {str(p.relative_to(repo_root).as_posix()): sha256_file(p) for p in unique_paths[:200]}
+    corpus_payload = "\n".join(f"{b.anchor}:{b.text}" for b in indexed).encode("utf-8", errors="replace")
+    return {
+        "manifest_sha256": manifest.manifest_sha256,
+        "corpus_sha256": sha256_bytes(corpus_payload),
+        "files_snapshotted": len(manifest.entries),
+        "file_digests_count": len(file_digests),
+    }
+
+
+def _run_zombie_gate_summary(
+    candidates: Sequence[BeliefAnchor],
+    conflicts: Sequence[ContradictionPair],
+) -> dict[str, Any]:
+    """Evaluate detected contradicted beliefs with the zombie-belief PR hygiene gate."""
+    from fractalpus.consolidation.belief_pr_gate import (
+        ZombieBeliefRecord,
+        evaluate_zombie_belief_gate,
+    )
+
+    registry: list[ZombieBeliefRecord] = []
+    for pair in conflicts:
+        if pair.classification == "direct_contradiction":
+            registry.append(
+                ZombieBeliefRecord(
+                    claim_id=pair.existing.belief_id,
+                    statement=pair.existing.text,
+                    status="superseded",
+                    replacement_claim_id=pair.candidate.belief_id,
+                    replacement_statement=pair.candidate.text,
+                )
+            )
+    file_contents = {
+        f"candidate_{idx}.md": cand.text for idx, cand in enumerate(candidates, start=1)
+    }
+    gate_report = evaluate_zombie_belief_gate(
+        registry=registry,
+        file_contents=file_contents,
+    )
+    return {
+        "ok": gate_report.ok,
+        "registry_size": gate_report.registry_size,
+        "violations_count": len(gate_report.violations),
+        "report_hash": gate_report.report_hash,
+    }
+
+
+def _run_with_timeout(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout_s: float,
+    label: str,
+    **kwargs: Any,
+) -> Any:
+    """Execute ``fn`` on a daemon thread with a hard wall-clock timeout."""
+    if timeout_s <= 0:
+        raise TimeoutError(f"{label}_timeout:{timeout_s:.2f}s")
+    result_box: list[Any] = []
+    error_box: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            result_box.append(fn(*args, **kwargs))
+        except BaseException as exc:  # noqa: BLE001
+            error_box.append(exc)
+
+    thread = threading.Thread(target=_target, daemon=True, name=f"contradiction-{label}")
+    thread.start()
+    thread.join(timeout=timeout_s)
+    if thread.is_alive():
+        raise TimeoutError(f"{label}_timeout:{timeout_s:.2f}s")
+    if error_box:
+        raise error_box[0]
+    return result_box[0] if result_box else None
+
+
 def detect_contradictions(
     candidates: Sequence[BeliefAnchor | Mapping[str, Any] | str],
     *,
@@ -1186,6 +1581,12 @@ def detect_contradictions(
     s1_client: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     s2_client: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
     include_philosophy_audit: bool = True,
+    dry_run: bool = True,
+    record_supersessions: bool = False,
+    stage_timeout_s: float = 30.0,
+    call_timeout_s: float = 10.0,
+    heartbeat_interval_s: float = 5.0,
+    progress_stream: TextIO | None = None,
 ) -> ContradictionReportV1:
     """Detect semantic contradictions between candidate invariants and active beliefs.
 
@@ -1193,7 +1594,8 @@ def detect_contradictions(
       - ``"offline"``: Pure deterministic S0 classification.
       - ``"live"``: Require S1/S2 calls (falling back per pair with warnings on error).
       - ``"auto"``: Use S1/S2 when API keys or injected clients are present; otherwise
-        run cleanly in deterministic offline mode.
+        run cleanly in deterministic offline mode. Enforces hard per-call and per-stage
+        timeouts with periodic progress heartbeats so scans never hang indefinitely.
     """
     norm_mode = str(mode or "auto").strip().lower()
     if norm_mode not in {"auto", "offline", "live"}:
@@ -1218,6 +1620,34 @@ def detect_contradictions(
     if norm_mode == "auto" and active_s1 is None and active_s2 is None:
         warnings.append("no_live_s1_s2_keys_detected: using deterministic S0 offline fallback")
 
+    eff_stage_timeout = max(0.05, float(stage_timeout_s))
+    eff_call_timeout = max(0.02, min(float(call_timeout_s), eff_stage_timeout))
+    eff_heartbeat = max(0.05, float(heartbeat_interval_s))
+    stage_start = time.monotonic()
+    stage_deadline = stage_start + eff_stage_timeout
+    last_heartbeat = stage_start
+    stage_timed_out = False
+
+    def _emit_heartbeat(stage_name: str, evaluated_count: int, total_hint: int | None = None) -> None:
+        nonlocal last_heartbeat
+        if progress_stream is None:
+            return
+        now = time.monotonic()
+        if (now - last_heartbeat) < eff_heartbeat:
+            return
+        last_heartbeat = now
+        elapsed = now - stage_start
+        total_str = f"/{total_hint}" if total_hint is not None else ""
+        try:
+            print(
+                f"[contradiction-scan] stage={stage_name} mode={norm_mode} "
+                f"elapsed={elapsed:.1f}s pairs={evaluated_count}{total_str}",
+                file=progress_stream,
+                flush=True,
+            )
+        except OSError:
+            pass
+
     s1_used = False
     s2_used = False
     pairs_pre_filtered = 0
@@ -1233,13 +1663,13 @@ def detect_contradictions(
             ):
                 continue
 
-            related, shared_topics, cand_tokens, exist_tokens, _ = _score_topic_overlap(cand, existing)
+            related, shared_topics, cand_tokens, exist_tokens, shared_clusters = _score_topic_overlap(cand, existing)
             if not related:
                 continue
             pairs_pre_filtered += 1
 
             cls_val, conf, scope_overlap, reason = _classify_pair_s0(
-                cand, existing, shared_topics, cand_tokens, exist_tokens
+                cand, existing, shared_topics, cand_tokens, exist_tokens, shared_clusters=shared_clusters
             )
             judge_tier = "s0_deterministic"
             model_name: str | None = None
@@ -1253,37 +1683,68 @@ def detect_contradictions(
                 "s0_hint": cls_val,
             }
 
-            escalate_to_s2 = conf < 0.72
-            if active_s1 is not None:
-                try:
-                    s1_res = active_s1(payload)
-                    s1_cls = str(s1_res.get("classification") or "").strip()
-                    if s1_cls in CLASSIFICATIONS:
-                        cls_val = s1_cls
-                        conf = float(s1_res.get("confidence", conf) or conf)
-                        reason = str(s1_res.get("reason") or f"jev_s1:{s1_cls}")
-                        model_name = str(s1_res.get("model") or "jev-1.16.0")
-                        judge_tier = "s1_jev"
-                        s1_used = True
-                        if bool(s1_res.get("ambiguous")) or conf < 0.75:
+            if (active_s1 is not None or active_s2 is not None) and not stage_timed_out:
+                remaining_stage = stage_deadline - time.monotonic()
+                if remaining_stage <= 0:
+                    stage_timed_out = True
+                    warnings.append(
+                        f"s1_s2_stage_timeout_fallback: exceeded {eff_stage_timeout:.1f}s "
+                        f"after {len(all_pairs)} pairs; remaining pairs classified via deterministic S0"
+                    )
+                else:
+                    escalate_to_s2 = conf < 0.72
+                    if active_s1 is not None:
+                        call_budget = min(eff_call_timeout, max(0.01, stage_deadline - time.monotonic()))
+                        try:
+                            s1_res = _run_with_timeout(
+                                active_s1,
+                                payload,
+                                timeout_s=call_budget,
+                                label="s1_jev",
+                            )
+                            s1_cls = str(s1_res.get("classification") or "").strip()
+                            if s1_cls in CLASSIFICATIONS:
+                                cls_val = s1_cls
+                                conf = float(s1_res.get("confidence", conf) or conf)
+                                reason = str(s1_res.get("reason") or f"jev_s1:{s1_cls}")
+                                model_name = str(s1_res.get("model") or "jev-1.16.0")
+                                judge_tier = "s1_jev"
+                                s1_used = True
+                                if bool(s1_res.get("ambiguous")) or conf < 0.75:
+                                    escalate_to_s2 = True
+                        except Exception as exc:
+                            warnings.append(f"s1_fallback:{type(exc).__name__}:{exc}")
                             escalate_to_s2 = True
-                except Exception as exc:
-                    warnings.append(f"s1_fallback:{type(exc).__name__}:{exc}")
-                    escalate_to_s2 = True
 
-            if active_s2 is not None and (escalate_to_s2 or active_s1 is None):
-                try:
-                    s2_res = active_s2(payload)
-                    s2_cls = str(s2_res.get("classification") or "").strip()
-                    if s2_cls in CLASSIFICATIONS:
-                        cls_val = s2_cls
-                        conf = float(s2_res.get("confidence", conf) or conf)
-                        reason = str(s2_res.get("reason") or f"openrouter_s2:{s2_cls}")
-                        model_name = str(s2_res.get("model") or DEFAULT_OPENROUTER_FLOOR_MODEL)
-                        judge_tier = "s1+s2" if judge_tier == "s1_jev" else "s2_openrouter"
-                        s2_used = True
-                except Exception as exc:
-                    warnings.append(f"s2_fallback:{type(exc).__name__}:{exc}")
+                    if active_s2 is not None and (escalate_to_s2 or active_s1 is None):
+                        remaining_for_s2 = stage_deadline - time.monotonic()
+                        if remaining_for_s2 <= 0:
+                            stage_timed_out = True
+                            warnings.append(
+                                f"s1_s2_stage_timeout_fallback: exceeded {eff_stage_timeout:.1f}s "
+                                f"after {len(all_pairs)} pairs; remaining pairs classified via deterministic S0"
+                            )
+                        else:
+                            call_budget = min(eff_call_timeout, remaining_for_s2)
+                            try:
+                                s2_res = _run_with_timeout(
+                                    active_s2,
+                                    payload,
+                                    timeout_s=call_budget,
+                                    label="s2_openrouter",
+                                )
+                                s2_cls = str(s2_res.get("classification") or "").strip()
+                                if s2_cls in CLASSIFICATIONS:
+                                    cls_val = s2_cls
+                                    conf = float(s2_res.get("confidence", conf) or conf)
+                                    reason = str(s2_res.get("reason") or f"openrouter_s2:{s2_cls}")
+                                    model_name = str(s2_res.get("model") or DEFAULT_OPENROUTER_FLOOR_MODEL)
+                                    judge_tier = "s1+s2" if judge_tier == "s1_jev" else "s2_openrouter"
+                                    s2_used = True
+                            except Exception as exc:
+                                warnings.append(f"s2_fallback:{type(exc).__name__}:{exc}")
+
+            _emit_heartbeat("judge", len(all_pairs) + 1)
 
             all_pairs.append(
                 ContradictionPair(
@@ -1323,12 +1784,52 @@ def detect_contradictions(
                 audit_philosophy_violations,
             )
 
-            phil_report = audit_philosophy_violations(root, mode=norm_mode)
+            phil_mode = "offline" if stage_timed_out else norm_mode
+            phil_report = _run_with_timeout(
+                audit_philosophy_violations,
+                root,
+                mode=phil_mode,
+                timeout_s=eff_stage_timeout,
+                label="philosophy_audit",
+            )
             philosophy_violations = tuple(v.to_dict() for v in phil_report.violations)
         except Exception as exc:
             warnings.append(f"philosophy_audit_fallback:{type(exc).__name__}:{exc}")
 
     summary["philosophy_violations"] = len(philosophy_violations)
+
+    invariants, invariant_profiles = _extract_candidate_invariants(norm_candidates)
+    dag_path = root / ".ops" / "belief_supersession_dag.jsonl"
+    fanout_graph = BeliefSupersessionGraph(dag_path) if dag_path.is_file() else None
+    fanout_summary = _run_semantic_fanout_summary(
+        invariants, indexed, supersession_graph=fanout_graph
+    )
+    supersession_ttl = _resolve_supersession_and_ttl(
+        indexed,
+        conflicts,
+        repo_root=root,
+        dry_run=dry_run,
+        record_supersessions=record_supersessions,
+    )
+    auto_retraction = _compute_retraction_blast_radius(indexed, conflicts)
+    provenance = _compute_surface_provenance(root, indexed)
+    zombie_gate = _run_zombie_gate_summary(norm_candidates, conflicts)
+
+    summary["fanout_matches"] = fanout_summary["total_matches"]
+    summary["superseded_or_expired"] = (
+        supersession_ttl["superseded_count"] + len(supersession_ttl["expired_roots"])
+    )
+    summary["blast_radius_claims"] = auto_retraction["impacted_claims_count"]
+    summary["zombie_gate_violations"] = zombie_gate["violations_count"]
+
+    belief_engine = {
+        "invariants": invariant_profiles,
+        "semantic_fanout": fanout_summary,
+        "supersession_ttl": supersession_ttl,
+        "auto_retraction": auto_retraction,
+        "provenance": provenance,
+        "zombie_pr_gate": zombie_gate,
+    }
 
     # Deduplicate warnings while preserving order.
     dedup_warnings = tuple(dict.fromkeys(warnings))
@@ -1348,6 +1849,7 @@ def detect_contradictions(
         all_pairs=tuple(all_pairs),
         warnings=dedup_warnings,
         philosophy_violations=philosophy_violations,
+        belief_engine=belief_engine,
     )
 
 

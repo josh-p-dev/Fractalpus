@@ -178,8 +178,44 @@ def _update_entry_telemetry(
     entry["last_reasons"] = list(reasons)
 
 
+def _add_configured_ops_dirs(od: Path, ops_dirs: list[Path]) -> None:
+    """Append external `ops_dir` / `paths.ops_dir` / `paths.shifts_dir` parent from `<od>/fractalpus.json`."""
+    cfg_path = od / "fractalpus.json"
+    if not cfg_path.is_file():
+        return
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict):
+        return
+    base_root = od.parent
+    candidates: list[str] = []
+    top_ops = raw.get("ops_dir")
+    if isinstance(top_ops, str) and top_ops.strip():
+        candidates.append(top_ops.strip())
+    paths_cfg = raw.get("paths")
+    if isinstance(paths_cfg, dict):
+        p_ops = paths_cfg.get("ops_dir")
+        if isinstance(p_ops, str) and p_ops.strip():
+            candidates.append(p_ops.strip())
+        p_shifts = paths_cfg.get("shifts_dir")
+        if isinstance(p_shifts, str) and p_shifts.strip():
+            s_path = Path(p_shifts.strip()).expanduser()
+            if not s_path.is_absolute():
+                s_path = (base_root / s_path).resolve()
+            if s_path.name.lower() == "shifts" and s_path.parent.is_dir() and s_path.parent not in ops_dirs:
+                ops_dirs.append(s_path.parent)
+    for raw_dir in candidates:
+        p = Path(raw_dir).expanduser()
+        if not p.is_absolute():
+            p = (base_root / p).resolve()
+        if p.is_dir() and p not in ops_dirs:
+            ops_dirs.append(p)
+
+
 def _iter_ops_dirs(payload: dict[str, Any]) -> list[Path]:
-    """Return candidate `.ops` directories, honoring `FRACTALPUS_OPS_DIR` before workspace/worktree discovery."""
+    """Return candidate `.ops` directories, honoring `FRACTALPUS_OPS_DIR`, configured `ops_dir`, and workspace/worktree discovery."""
     ops_dirs: list[Path] = []
     env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
     if env_ops:
@@ -208,8 +244,13 @@ def _iter_ops_dirs(payload: dict[str, Any]) -> list[Path]:
         # Walk upward so subdirectories inside a repo/worktree still resolve repo `.ops`.
         for anc in (resolved_c, *resolved_c.parents):
             od = anc / ".ops"
-            if od.is_dir() and od not in ops_dirs:
-                ops_dirs.append(od)
+            if od.is_dir():
+                if od not in ops_dirs:
+                    ops_dirs.append(od)
+                _add_configured_ops_dirs(od, ops_dirs)
+            sibling_ops = anc.parent / f"{anc.name}-ops"
+            if sibling_ops.is_dir() and sibling_ops not in ops_dirs:
+                ops_dirs.append(sibling_ops)
             git_marker = anc / ".git"
             if git_marker.is_file():
                 try:
@@ -219,14 +260,64 @@ def _iter_ops_dirs(payload: dict[str, Any]) -> list[Path]:
                         if not gd.is_absolute():
                             gd = (anc / gd).resolve()
                         if gd.parent.name.lower() == "worktrees" and gd.parent.parent.name.lower() == ".git":
-                            main_od = gd.parent.parent.parent / ".ops"
-                            if main_od.is_dir() and main_od not in ops_dirs:
-                                ops_dirs.append(main_od)
+                            main_root = gd.parent.parent.parent
+                            main_od = main_root / ".ops"
+                            if main_od.is_dir():
+                                if main_od not in ops_dirs:
+                                    ops_dirs.append(main_od)
+                                _add_configured_ops_dirs(main_od, ops_dirs)
+                            main_sibling_ops = main_root.parent / f"{main_root.name}-ops"
+                            if main_sibling_ops.is_dir() and main_sibling_ops not in ops_dirs:
+                                ops_dirs.append(main_sibling_ops)
                 except OSError:
                     pass
             if (anc / ".git").exists() or od.is_dir():
                 break
     return ops_dirs
+
+
+def _resolve_level_from_shift_cards(payload: dict[str, Any], conv_id: str) -> str | None:
+    """Resolve conversation tier directly from `<ops_dir>/shifts/<cid>.json` across all discovered ops dirs."""
+    target_cid = _hook_envelope._normalize_cid_for_cmp(conv_id)
+    if not target_cid or target_cid.lower() in ("default", "unknown"):
+        return None
+    for od in _iter_ops_dirs(payload):
+        shifts_dir = od / "shifts"
+        if not shifts_dir.is_dir():
+            continue
+        direct_candidates = [shifts_dir / f"{conv_id}.json"]
+        if target_cid != conv_id:
+            direct_candidates.append(shifts_dir / f"{target_cid}.json")
+        for card_path in direct_candidates:
+            if not card_path.is_file():
+                continue
+            try:
+                card = json.loads(card_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(card, dict) and card.get("level"):
+                norm = config_loader.normalize_shift_budget_level(card.get("level"))
+                if norm is not None:
+                    return norm
+        try:
+            card_files = list(shifts_dir.glob("*.json"))
+        except OSError:
+            continue
+        for card_path in card_files:
+            try:
+                card = json.loads(card_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(card, dict):
+                continue
+            card_cid = _hook_envelope._normalize_cid_for_cmp(
+                str(card.get("conversation_id") or card.get("cid") or "")
+            )
+            if card_cid and card_cid == target_cid and card.get("level"):
+                norm = config_loader.normalize_shift_budget_level(card.get("level"))
+                if norm is not None:
+                    return norm
+    return None
 
 
 def _resolve_level_from_bus_directory(payload: dict[str, Any], conv_id: str) -> str | None:
@@ -292,6 +383,9 @@ def _resolve_conversation_level(payload: dict[str, Any]) -> str:
                 return norm
     except Exception:
         pass
+    card_level = _resolve_level_from_shift_cards(payload, conv_id)
+    if card_level is not None:
+        return card_level
     dir_level = _resolve_level_from_bus_directory(payload, conv_id)
     if dir_level is not None:
         return dir_level
@@ -1311,11 +1405,21 @@ def get_live_staleness_status(
         return "unknown", []
 
 
+def _is_send_message_tool(tool_name_lower: str) -> bool:
+    """Return True for `send_message` and normalized/MCP `bus_send` variants."""
+    if not tool_name_lower:
+        return False
+    base = re.split(r"[:./]", tool_name_lower)[-1]
+    if base in ("send_message", "bus_send"):
+        return True
+    return base.endswith(("_bus_send", "_send_message"))
+
+
 def _is_allowed_diagnostic_or_handoff_action(tool_name_lower: str, tool_args: dict[str, Any]) -> bool:
     """Allow diagnostics, recovery, drain, and handoff operations when RED or UNKNOWN (managed)."""
     if tool_name_lower in ("read_file", "view_file"):
         return True
-    if tool_name_lower == "send_message":
+    if _is_send_message_tool(tool_name_lower):
         return True
     if tool_name_lower == "manage_task":
         action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()

@@ -190,7 +190,7 @@ def test_merge_train_daemon_executes_merge_cleanup_issue_close_and_receipts(tmp_
 
     assert ["gh", "pr", "merge", "101", "--squash", "--delete-branch"] in commands_seen
     assert ["git", "pull", "--ff-only", "origin", "main"] in commands_seen
-    assert ["git", "worktree", "remove", "--force", str(wt_to_remove)] in commands_seen
+    assert ["git", "worktree", "remove", str(wt_to_remove)] in commands_seen
     assert ["gh", "issue", "close", "2122"] in commands_seen
 
     audit_lines = (tmp_path / ".ops" / "autopilot" / "merge_train_v2.jsonl").read_text(encoding="utf-8").splitlines()

@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 PRESSURE_AMPLE = "ample"
 PRESSURE_ELEVATED = "elevated"
 PRESSURE_PRESSURED = "pressured"
@@ -223,6 +225,7 @@ def sample_os_ram_mb() -> tuple[float | None, float | None]:
                 text=True,
                 timeout=2.0,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if total_proc.returncode != 0 or not total_proc.stdout.strip():
                 return (None, None)
@@ -236,6 +239,7 @@ def sample_os_ram_mb() -> tuple[float | None, float | None]:
                 text=True,
                 timeout=2.0,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if vm_proc.returncode != 0 or not vm_proc.stdout:
                 return (total_mb, None)
@@ -342,6 +346,7 @@ def sample_gpu_vram_telemetry() -> dict[str, Any]:
             text=True,
             timeout=3.0,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return unavailable
@@ -773,6 +778,231 @@ class CrossRepoHeadroomBroker:
             "hardware": hw.to_dict(),
         }
 
+    def allocate_wave_headroom(
+        self,
+        repo_id: str,
+        requested_agents: int,
+        *,
+        repo_path: str = "",
+        active_demand_weight: float = 1.0,
+        process_rss_mb: float | None = None,
+        process_cpu_pct: float | None = None,
+        vram_claimed_mb: float | None = None,
+        ram_per_agent_mb: float = 128.0,
+        vram_per_agent_mb: float = 0.0,
+        cpu_cores_per_agent: float = 0.0,
+        retry_after_seconds: float = 0.0,
+        rate_limit_429_count: int = 0,
+        ram_headroom_reserve_ratio: float = 0.15,
+        vram_headroom_reserve_ratio: float = 0.10,
+    ) -> WaveConcurrencyRecommendation:
+        """Arbitrate tenant headroom and recommend telemetry-governed wave concurrency.
+
+        Scales dynamically to multi-hundred-agent waves based purely on live
+        RAM/CPU/VRAM/rate-limit headroom and weighted multi-tenant shares with
+        zero static slot caps.
+        """
+        arbitration = self.arbitrate(
+            repo_id,
+            repo_path=repo_path,
+            active_demand_weight=active_demand_weight,
+            process_rss_mb=process_rss_mb,
+            process_cpu_pct=process_cpu_pct,
+            vram_claimed_mb=vram_claimed_mb,
+        )
+        return recommend_wave_concurrency(
+            requested_agents,
+            snapshot=arbitration.snapshot,
+            fair_ram_share_mb=arbitration.fair_ram_share_mb,
+            fair_vram_share_mb=arbitration.fair_vram_share_mb,
+            fair_cpu_share_pct=arbitration.fair_cpu_share_pct,
+            active_tenants=arbitration.active_tenants,
+            ram_per_agent_mb=ram_per_agent_mb,
+            vram_per_agent_mb=vram_per_agent_mb,
+            cpu_cores_per_agent=cpu_cores_per_agent,
+            retry_after_seconds=retry_after_seconds,
+            rate_limit_429_count=rate_limit_429_count,
+            ram_headroom_reserve_ratio=ram_headroom_reserve_ratio,
+            vram_headroom_reserve_ratio=vram_headroom_reserve_ratio,
+        )
+
+
+@dataclass(frozen=True)
+class WaveConcurrencyRecommendation:
+    """Telemetry-governed wave concurrency decision with zero static slot caps."""
+
+    requested_agents: int
+    recommended_concurrency: int
+    batch_size: int
+    pressure_level: str
+    pressure_score: float
+    active_tenants: int
+    limiting_factor: str
+    pacing_multiplier: float
+    retry_after_seconds: float
+    should_backpressure: bool
+    fair_ram_share_mb: float | None
+    fair_vram_share_mb: float | None
+    fair_cpu_share_pct: float
+    ram_budget_agents: int | None
+    vram_budget_agents: int | None
+    cpu_budget_agents: int | None
+    rate_limit_budget_agents: int | None
+    snapshot: HardwareHeadroomSnapshot
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "requested_agents": self.requested_agents,
+            "recommended_concurrency": self.recommended_concurrency,
+            "batch_size": self.batch_size,
+            "pressure_level": self.pressure_level,
+            "pressure_score": self.pressure_score,
+            "active_tenants": self.active_tenants,
+            "limiting_factor": self.limiting_factor,
+            "pacing_multiplier": self.pacing_multiplier,
+            "retry_after_seconds": self.retry_after_seconds,
+            "should_backpressure": self.should_backpressure,
+            "fair_ram_share_mb": self.fair_ram_share_mb,
+            "fair_vram_share_mb": self.fair_vram_share_mb,
+            "fair_cpu_share_pct": self.fair_cpu_share_pct,
+            "ram_budget_agents": self.ram_budget_agents,
+            "vram_budget_agents": self.vram_budget_agents,
+            "cpu_budget_agents": self.cpu_budget_agents,
+            "rate_limit_budget_agents": self.rate_limit_budget_agents,
+            "snapshot": self.snapshot.to_dict(),
+        }
+
+
+def recommend_wave_concurrency(
+    requested_agents: int,
+    *,
+    snapshot: HardwareHeadroomSnapshot | None = None,
+    fair_ram_share_mb: float | None = None,
+    fair_vram_share_mb: float | None = None,
+    fair_cpu_share_pct: float = 100.0,
+    active_tenants: int = 1,
+    ram_per_agent_mb: float = 128.0,
+    vram_per_agent_mb: float = 0.0,
+    cpu_cores_per_agent: float = 0.0,
+    retry_after_seconds: float = 0.0,
+    rate_limit_429_count: int = 0,
+    ram_headroom_reserve_ratio: float = 0.15,
+    vram_headroom_reserve_ratio: float = 0.10,
+) -> WaveConcurrencyRecommendation:
+    """Compute telemetry-governed wave concurrency without any static slot caps.
+
+    Governs multi-hundred-agent waves strictly from live RAM, CPU, VRAM, and
+    API rate-limit (``retry_after_seconds`` / HTTP 429) telemetry.
+    """
+    hw = snapshot if snapshot is not None else sample_hardware_headroom()
+    req = max(0, int(requested_agents))
+    tenants = max(1, int(active_tenants))
+    retry_after = max(0.0, float(retry_after_seconds))
+    rl_429 = max(0, int(rate_limit_429_count))
+
+    pacing_multiplier, should_backpressure = _compute_pacing(
+        pressure_level=hw.pressure_level,
+        pressure_score=hw.pressure_score,
+        active_tenant_count=tenants,
+    )
+
+    if req == 0:
+        return WaveConcurrencyRecommendation(
+            requested_agents=0,
+            recommended_concurrency=0,
+            batch_size=0,
+            pressure_level=hw.pressure_level,
+            pressure_score=hw.pressure_score,
+            active_tenants=tenants,
+            limiting_factor="none",
+            pacing_multiplier=pacing_multiplier,
+            retry_after_seconds=retry_after,
+            should_backpressure=should_backpressure or retry_after > 0.0 or rl_429 > 0,
+            fair_ram_share_mb=fair_ram_share_mb,
+            fair_vram_share_mb=fair_vram_share_mb,
+            fair_cpu_share_pct=round(float(fair_cpu_share_pct), 2),
+            ram_budget_agents=None,
+            vram_budget_agents=None,
+            cpu_budget_agents=None,
+            rate_limit_budget_agents=None,
+            snapshot=hw,
+        )
+
+    effective_ram_mb = fair_ram_share_mb if fair_ram_share_mb is not None else hw.ram_available_mb
+    ram_budget_agents: int | None = None
+    if effective_ram_mb is not None and ram_per_agent_mb > 0.0:
+        reserve = max(0.0, min(0.95, float(ram_headroom_reserve_ratio)))
+        usable_ram = max(0.0, float(effective_ram_mb) * (1.0 - reserve))
+        ram_budget_agents = max(1, int(usable_ram // float(ram_per_agent_mb)))
+
+    effective_vram_mb = fair_vram_share_mb if fair_vram_share_mb is not None else hw.vram_free_mb
+    vram_budget_agents: int | None = None
+    if effective_vram_mb is not None and vram_per_agent_mb > 0.0:
+        reserve = max(0.0, min(0.95, float(vram_headroom_reserve_ratio)))
+        usable_vram = max(0.0, float(effective_vram_mb) * (1.0 - reserve))
+        vram_budget_agents = max(1, int(usable_vram // float(vram_per_agent_mb)))
+
+    cpu_budget_agents: int | None = None
+    if cpu_cores_per_agent > 0.0:
+        cpu_free_fraction = (
+            1.0
+            if hw.cpu_utilization_pct is None
+            else max(0.05, (100.0 - float(hw.cpu_utilization_pct)) / 100.0)
+        )
+        tenant_cores = max(
+            0.1,
+            float(hw.cpu_count) * (max(1.0, min(100.0, float(fair_cpu_share_pct))) / 100.0),
+        )
+        usable_cores = tenant_cores * cpu_free_fraction
+        cpu_budget_agents = max(1, int(usable_cores / float(cpu_cores_per_agent)))
+
+    rate_limit_budget_agents: int | None = None
+    if retry_after > 0.0 or rl_429 > 0:
+        rate_penalty = 1.0 + (retry_after / 5.0) + (rl_429 * 0.5)
+        rate_limit_budget_agents = max(1, int(req / rate_penalty))
+        pacing_multiplier = round(max(pacing_multiplier, rate_penalty), 4)
+        should_backpressure = True
+
+    pressure_budget_agents: int | None = None
+    if hw.pressure_level != PRESSURE_AMPLE and pacing_multiplier > 1.0:
+        pressure_budget_agents = max(1, int(req / pacing_multiplier))
+
+    recommended = req
+    limiting_factor = "none"
+    for factor_name, budget in (
+        ("rate_limit", rate_limit_budget_agents),
+        ("ram", ram_budget_agents),
+        ("vram", vram_budget_agents),
+        ("cpu", cpu_budget_agents),
+        ("pressure", pressure_budget_agents),
+    ):
+        if budget is not None and budget < recommended:
+            recommended = budget
+            limiting_factor = factor_name
+
+    recommended = max(1, min(req, recommended))
+
+    return WaveConcurrencyRecommendation(
+        requested_agents=req,
+        recommended_concurrency=recommended,
+        batch_size=recommended,
+        pressure_level=hw.pressure_level,
+        pressure_score=hw.pressure_score,
+        active_tenants=tenants,
+        limiting_factor=limiting_factor,
+        pacing_multiplier=pacing_multiplier,
+        retry_after_seconds=retry_after,
+        should_backpressure=should_backpressure,
+        fair_ram_share_mb=fair_ram_share_mb,
+        fair_vram_share_mb=fair_vram_share_mb,
+        fair_cpu_share_pct=round(float(fair_cpu_share_pct), 2),
+        ram_budget_agents=ram_budget_agents,
+        vram_budget_agents=vram_budget_agents,
+        cpu_budget_agents=cpu_budget_agents,
+        rate_limit_budget_agents=rate_limit_budget_agents,
+        snapshot=hw,
+    )
+
 
 def _compute_pacing(
     *,
@@ -810,7 +1040,9 @@ __all__ = [
     "HardwareHeadroomSnapshot",
     "HeadroomArbitration",
     "RepoTenantLease",
+    "WaveConcurrencyRecommendation",
     "compute_pressure_state",
+    "recommend_wave_concurrency",
     "sample_gpu_vram_telemetry",
     "sample_hardware_headroom",
     "sample_os_cpu_pct",

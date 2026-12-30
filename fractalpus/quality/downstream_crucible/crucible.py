@@ -8,6 +8,7 @@ import ntpath
 import os
 import platform as _platform
 import posixpath
+import re
 import shutil
 import stat
 import subprocess
@@ -20,6 +21,12 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from fractalpus.bus.merkle_s0 import verify_lanes_disjoint_s0
+from fractalpus.upgrade_cells.canary_rollback import (
+    apply_upgrade_with_canary_rollback,
+    verify_release_artifacts,
+)
+
 from .receipts import (
     DownstreamTransferCrucibleReceiptV1,
     StackCrucibleResult,
@@ -29,10 +36,13 @@ from .receipts import (
     scan_for_host_leaks,
 )
 from .starters import (
+    GIT_ENV_STRIP_KEYS,
     SUPPORTED_STACKS,
     create_starter_repo,
     normalize_stack_name,
+    sanitize_git_env,
     stage_change_for_stack,
+    verify_git_toplevel_inside,
 )
 
 _ENV_STRIP_KEYS: tuple[str, ...] = (
@@ -41,13 +51,79 @@ _ENV_STRIP_KEYS: tuple[str, ...] = (
 )
 
 _FORBIDDEN_SECRET_SUFFIXES: tuple[str, ...] = (".pem", ".key")
+_PYPROJECT_VERSION_RE = re.compile(r'^\s*version\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 
-def _clean_subprocess_env() -> dict[str, str]:
-    """Return a clean environment without Fractalpus host-repo overrides."""
+def _resolve_candidate_repo_root(candidate_root: Path | None = None) -> Path:
+    """Resolve the candidate Fractalpus repository root being verified."""
+    if candidate_root is not None:
+        return Path(candidate_root).resolve()
+    return Path(__file__).resolve().parents[3]
+
+
+def _read_candidate_version(candidate_root: Path) -> str:
+    """Read the declared package version from pyproject.toml or plugin.json."""
+    pyproject = candidate_root / "pyproject.toml"
+    if pyproject.is_file():
+        raw = pyproject.read_text(encoding="utf-8", errors="replace")
+        try:
+            import tomllib  # type: ignore[import-not-found]
+
+            data = tomllib.loads(raw)
+            ver = str(data.get("project", {}).get("version", "") or "").strip()
+            if ver:
+                return ver
+        except Exception:  # noqa: BLE001
+            section_match = re.search(r"(?ms)^\[project\]\s*(.*?)(?=^\[|\Z)", raw)
+            if section_match:
+                ver_match = _PYPROJECT_VERSION_RE.search(section_match.group(1))
+                if ver_match:
+                    return ver_match.group(1).strip()
+    plugin_json = candidate_root / "plugin.json"
+    if plugin_json.is_file():
+        try:
+            data = json.loads(plugin_json.read_text(encoding="utf-8", errors="replace"))
+            ver = str(data.get("version", "") or "").strip()
+            if ver:
+                return ver
+        except (OSError, json.JSONDecodeError):
+            return ""
+    return ""
+
+
+def _clean_subprocess_env(
+    *,
+    fleet_registry_path: Path | None = None,
+    config_dir: Path | None = None,
+    candidate_root: Path | None = None,
+) -> dict[str, str]:
+    """Return a clean environment isolated from host-repo, git, and fleet overrides."""
     env = dict(os.environ)
     for key in _ENV_STRIP_KEYS:
         env.pop(key, None)
+    for key in GIT_ENV_STRIP_KEYS:
+        env.pop(key, None)
+    env = sanitize_git_env(env)
+
+    cand_root = _resolve_candidate_repo_root(candidate_root)
+    cand_str = str(cand_root)
+    existing_py_path = env.get("PYTHONPATH", "")
+    parts = [p for p in existing_py_path.split(os.pathsep) if p] if existing_py_path else []
+    if not parts or parts[0] != cand_str:
+        parts = [cand_str] + [p for p in parts if p != cand_str]
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+
+    if config_dir is not None:
+        env["XDG_CONFIG_HOME"] = str(config_dir / "xdg")
+        if fleet_registry_path is None:
+            env["FRACTALPUS_FLEET_REGISTRY"] = str(config_dir / "repos.json")
+    if fleet_registry_path is not None:
+        env["FRACTALPUS_FLEET_REGISTRY"] = str(fleet_registry_path)
+    elif config_dir is None:
+        env["FRACTALPUS_FLEET_REGISTRY"] = str(
+            Path(tempfile.gettempdir()) / f"fractalpus-crucible-repos-{os.getpid()}.json"
+        )
+
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUTF8"] = "1"
     return env
@@ -223,20 +299,21 @@ def run_auto_upgrade_canary_rollback_drill(
         sums_path = drill_root / "SHA256SUMS.txt"
         sums_path.write_text(f"{expected_sha256}  {zip_path.name}\n", encoding="utf-8")
 
-        # 4. Validate SHA-256 FIRST (fail-closed)
-        recorded_line = sums_path.read_text(encoding="utf-8").strip()
-        recorded_sha256 = recorded_line.split()[0] if recorded_line else ""
-        if actual_sha256 != recorded_sha256:
+        # 4. Validate SHA-256 FIRST via production verifier (fail-closed)
+        sums_text = sums_path.read_text(encoding="utf-8")
+        verify_res = verify_release_artifacts([zip_path], sums_text)
+        if not verify_res.get("ok"):
             unchanged = _snapshot_directory(target_dir) == baseline_snapshot
             return StageResult(
                 stage=stage_name,
                 ok=False,
                 exit_code=1,
                 duration_ms=_elapsed_ms(start),
-                detail="checksum mismatch detected before extraction; target left untouched",
+                detail=f"checksum mismatch detected before extraction: {verify_res.get('error')}",
                 evidence={
-                    "expected_sha256": recorded_sha256,
+                    "expected_sha256": expected_sha256,
                     "actual_sha256": actual_sha256,
+                    "used_production_verifier": True,
                     "baseline_unchanged": unchanged,
                     "tamper_checksum": tamper_checksum,
                 },
@@ -258,6 +335,7 @@ def run_auto_upgrade_canary_rollback_drill(
                         detail=f"unsafe zip-slip archive entry rejected: {unsafe_reason}",
                         evidence={
                             "rejected_entry": member,
+                            "used_production_verifier": True,
                             "baseline_unchanged": unchanged,
                             "inject_zip_slip": inject_zip_slip,
                         },
@@ -273,43 +351,82 @@ def run_auto_upgrade_canary_rollback_drill(
                         detail=f"unsafe zip-slip archive entry escapes staging dir: {member!r}",
                         evidence={
                             "rejected_entry": member,
+                            "used_production_verifier": True,
                             "baseline_unchanged": unchanged,
                             "inject_zip_slip": inject_zip_slip,
                         },
                     )
 
-            # 6. Extract validated canary archive into sibling staging dir
+        # 6-10. Execute apply + failing canary + auto-rollback via production helper
+        seen_canary_version: str | None = None
+
+        def _apply_fn() -> dict[str, Any]:
+            if staging_dir.exists():
+                _remove_tree(staging_dir)
             staging_dir.mkdir(parents=True, exist_ok=True)
-            zf.extractall(staging_dir)
+            with zipfile.ZipFile(zip_path, mode="r") as zf:
+                zf.extractall(staging_dir)
+            for item in list(target_dir.iterdir()):
+                if item.is_dir():
+                    _remove_tree(item)
+                else:
+                    item.unlink()
+            for item in list(staging_dir.iterdir()):
+                shutil.move(str(item), str(target_dir / item.name))
+            return {"ok": True}
 
-        # 7. Swap baseline -> backup, staging -> target
-        target_dir.replace(backup_dir)
-        staging_dir.replace(target_dir)
-        swapped = True
+        def _canary_probe_and_rollback() -> dict[str, Any]:
+            nonlocal seen_canary_version
+            canary_data = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
+            seen_canary_version = canary_data.get("version")
+            if seen_canary_version != "1.0.1":
+                raise RuntimeError(
+                    f"canary health probe failed: expected 1.0.1, got {seen_canary_version!r}"
+                )
+            return {
+                "ok": False,
+                "passed_count": 4,
+                "total_count": 5,
+                "score": "4/5",
+                "failed_probes": ["drill_rollback_trigger"],
+            }
 
-        # 8. Canary health probe
-        canary_data = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
-        canary_version = canary_data.get("version")
-        if canary_version != "1.0.1":
-            raise RuntimeError(f"canary health probe failed: expected 1.0.1, got {canary_version!r}")
+        rb_result = apply_upgrade_with_canary_rollback(
+            live_dir=target_dir,
+            backup_dir=backup_dir,
+            apply_fn=_apply_fn,
+            canary_fn=_canary_probe_and_rollback,
+            prior_version="1.0.0",
+            target_version="1.0.1",
+            rollback_on_failure=True,
+        )
 
-        # 9. Atomic rollback to baseline backup
-        failed_canary_dir = drill_root / "canary_retired"
-        target_dir.replace(failed_canary_dir)
-        backup_dir.replace(target_dir)
-        swapped = False
-
-        # 10. Byte-exact baseline restoration verification
+        # Verify automatic rollback status and byte-exact baseline restoration
         restored_snapshot = _snapshot_directory(target_dir)
         restored_manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
-        if restored_snapshot != baseline_snapshot or restored_manifest.get("version") != "1.0.0":
+        rollback_contract_ok = (
+            rb_result.get("rolled_back") is True
+            and rb_result.get("rollback_ok") is True
+            and rb_result.get("status") == "rolled_back"
+            and seen_canary_version == "1.0.1"
+        )
+        byte_exact = (
+            restored_snapshot == baseline_snapshot and restored_manifest.get("version") == "1.0.0"
+        )
+        if not rollback_contract_ok or not byte_exact:
             return StageResult(
                 stage=stage_name,
                 ok=False,
                 exit_code=1,
                 duration_ms=_elapsed_ms(start),
-                detail="rollback failed byte-exact baseline restoration check",
+                detail="rollback failed production contract or byte-exact baseline restoration check",
                 evidence={
+                    "used_production_verifier": True,
+                    "used_production_rollback": True,
+                    "rollback_status": rb_result.get("status"),
+                    "rolled_back": rb_result.get("rolled_back"),
+                    "rollback_ok": rb_result.get("rollback_ok"),
+                    "canary_version": seen_canary_version,
                     "restored_version": restored_manifest.get("version"),
                     "baseline_files": sorted(baseline_snapshot.keys()),
                     "restored_files": sorted(restored_snapshot.keys()),
@@ -325,10 +442,15 @@ def run_auto_upgrade_canary_rollback_drill(
             evidence={
                 "sha256": actual_sha256,
                 "members_checked": len(members),
-                "canary_version": canary_version,
+                "canary_version": seen_canary_version,
                 "restored_version": restored_manifest.get("version"),
                 "baseline_files": sorted(baseline_snapshot.keys()),
                 "byte_exact_rollback": True,
+                "used_production_verifier": True,
+                "used_production_rollback": True,
+                "rollback_status": rb_result.get("status"),
+                "rolled_back": rb_result.get("rolled_back"),
+                "rollback_ok": rb_result.get("rollback_ok"),
             },
         )
     except Exception as exc:  # noqa: BLE001  # pragma: no cover - defensive cleanup path
@@ -355,9 +477,13 @@ def _stage_import_and_cli_smoke(
     *,
     timeout_seconds: int,
     env: dict[str, str],
+    candidate_root: Path | None = None,
 ) -> StageResult:
     stage_name = "import_and_cli_smoke"
     start = time.perf_counter()
+    cand_root = _resolve_candidate_repo_root(candidate_root)
+    expected_pkg_root = (cand_root / "fractalpus").resolve()
+    expected_version = _read_candidate_version(cand_root)
     try:
         ver = _run_cmd(
             [sys.executable, "-m", "fractalpus", "--version"],
@@ -371,6 +497,16 @@ def _stage_import_and_cli_smoke(
             timeout_seconds=timeout_seconds,
             env=env,
         )
+        origin_probe = _run_cmd(
+            [
+                sys.executable,
+                "-c",
+                "import json, fractalpus; print(json.dumps({'file': getattr(fractalpus, '__file__', ''), 'version': getattr(fractalpus, '__version__', '')}))",
+            ],
+            cwd=starter_root,
+            timeout_seconds=timeout_seconds,
+            env=env,
+        )
     except Exception as exc:  # noqa: BLE001
         return StageResult(
             stage=stage_name,
@@ -380,27 +516,97 @@ def _stage_import_and_cli_smoke(
             detail=f"CLI smoke invocation failed: {exc}",
         )
 
-    combined = f"{ver.stdout}\n{ver.stderr}\n{hlp.stdout}\n{hlp.stderr}"
+    imported_file_raw = ""
+    imported_version = ""
+    origin_matches = False
+    if origin_probe.returncode == 0:
+        try:
+            probe_data = json.loads(origin_probe.stdout.strip())
+            if isinstance(probe_data, dict):
+                imported_file_raw = str(probe_data.get("file", "") or "")
+                imported_version = str(probe_data.get("version", "") or "").strip()
+        except json.JSONDecodeError:
+            pass
+
+    imported_file_label = ""
+    if imported_file_raw:
+        try:
+            imported_path = Path(imported_file_raw).resolve()
+            origin_matches = imported_path.is_relative_to(expected_pkg_root)
+            if origin_matches:
+                imported_file_label = f"<candidate_root>/{imported_path.relative_to(cand_root).as_posix()}"
+            else:
+                imported_file_label = redact_host_paths(
+                    str(imported_path),
+                    replacements=((str(cand_root), "<candidate_root>"),),
+                )
+        except Exception:  # noqa: BLE001
+            origin_matches = False
+            imported_file_label = "<unresolved-origin>"
+
+    ver_stdout = ver.stdout.strip()
+    ver_tokens = ver_stdout.split()
+    ver_last_token = ver_tokens[-1] if ver_tokens else ""
+    if expected_version:
+        version_matches = (
+            imported_version == expected_version
+            and (ver_last_token == expected_version or expected_version in ver_stdout)
+        )
+    else:
+        version_matches = True
+
+    combined = f"{ver.stdout}\n{ver.stderr}\n{hlp.stdout}\n{hlp.stderr}\n{origin_probe.stderr}"
     leaks = scan_for_host_leaks(combined, allow_paths=())
-    exit_code = ver.returncode if ver.returncode != 0 else hlp.returncode
-    ok = ver.returncode == 0 and hlp.returncode == 0 and not leaks
-    detail = (
-        f"--version rc={ver.returncode} ({ver.stdout.strip() or 'empty'}), "
-        f"--help rc={hlp.returncode}"
+    ok = (
+        ver.returncode == 0
+        and hlp.returncode == 0
+        and origin_probe.returncode == 0
+        and origin_matches
+        and version_matches
+        and not leaks
     )
+    if ver.returncode != 0:
+        exit_code = ver.returncode
+    elif hlp.returncode != 0:
+        exit_code = hlp.returncode
+    elif origin_probe.returncode != 0:
+        exit_code = origin_probe.returncode
+    else:
+        exit_code = 0 if ok else 1
+
+    detail_parts = [
+        f"--version rc={ver.returncode} ({ver_stdout or 'empty'})",
+        f"--help rc={hlp.returncode}",
+        f"origin_matches={origin_matches}",
+        f"version_matches={version_matches}",
+    ]
+    if not origin_matches:
+        detail_parts.append("imported fractalpus outside candidate checkout")
+    if not version_matches:
+        detail_parts.append(
+            f"version mismatch: expected={expected_version}, imported={imported_version or 'empty'}"
+        )
     if leaks:
-        detail += f", host leaks={len(leaks)}"
+        detail_parts.append(f"host leaks={len(leaks)}")
+
     return StageResult(
         stage=stage_name,
         ok=ok,
         exit_code=exit_code,
         duration_ms=_elapsed_ms(start),
-        detail=detail,
+        detail=", ".join(detail_parts),
         leaks=leaks,
         evidence={
             "version_rc": ver.returncode,
-            "version_stdout": ver.stdout.strip(),
+            "version_stdout": ver_stdout,
             "help_rc": hlp.returncode,
+            "origin_probe_rc": origin_probe.returncode,
+            "candidate_root": "<candidate_root>",
+            "expected_version": expected_version,
+            "imported_file": imported_file_label,
+            "imported_version": imported_version,
+            "origin_matches_candidate": origin_matches,
+            "version_matches_candidate": version_matches,
         },
     )
 
@@ -537,14 +743,30 @@ def _stage_doctor_health(
             fail_checks.append(name)
 
     doctor_ok = bool(parsed.get("ok")) if isinstance(parsed, dict) and "ok" in parsed else None
-    has_crash = has_traceback or proc.returncode == 2
-    ok = valid_shape and not has_crash and not leaks
+    checks_nonempty = len(checks_list) > 0
+    all_checks_dicts = all(isinstance(item, dict) for item in checks_list)
+    ok = (
+        proc.returncode == 0
+        and valid_shape
+        and checks_nonempty
+        and all_checks_dicts
+        and doctor_ok is True
+        and not fail_checks
+        and not has_traceback
+        and not leaks
+    )
 
     detail_parts = [f"doctor rc={proc.returncode}", f"checks={len(checks_list)}"]
     if parse_error:
         detail_parts.append(f"invalid JSON: {parse_error}")
     elif not valid_shape:
         detail_parts.append("JSON missing checks list")
+    if valid_shape and not checks_nonempty:
+        detail_parts.append("empty checks list")
+    if valid_shape and not all_checks_dicts:
+        detail_parts.append("non-dict check entry detected")
+    if doctor_ok is not True:
+        detail_parts.append(f"doctor_ok={doctor_ok!r}")
     if has_traceback:
         detail_parts.append("unhandled traceback detected")
     if warn_checks:
@@ -594,6 +816,17 @@ def _stage_swarm_plan_and_pr_hygiene(
 
     branch_name = "feat/crucible-smoke"
     try:
+        try:
+            verify_git_toplevel_inside(starter_root, starter_root, env=env)
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            return StageResult(
+                stage=stage_name,
+                ok=False,
+                exit_code=1,
+                duration_ms=_elapsed_ms(start),
+                detail=f"git toplevel isolation check failed: {exc}",
+            )
+
         co = _run_cmd(
             ["git", "checkout", "-b", branch_name],
             cwd=starter_root,
@@ -617,6 +850,17 @@ def _stage_swarm_plan_and_pr_hygiene(
         cone_a = {p.replace("\\", "/") for p in disjoint_cones[0]} if cone_valid else set()
         cone_b = {p.replace("\\", "/") for p in disjoint_cones[1]} if cone_valid else set()
         overlap = sorted(cone_a & cone_b)
+
+        lanes = [
+            {"slot": f"crucible-{stack}-lane-{idx}", "owned_globs": list(cone)}
+            for idx, cone in enumerate(disjoint_cones, start=1)
+        ]
+        s0_result = verify_lanes_disjoint_s0(lanes)
+        s0_disjoint_ok = bool(
+            s0_result.get("ok") is True
+            and s0_result.get("disjoint_verified") is True
+            and s0_result.get("overlap_count", 1) == 0
+        )
 
         add = _run_cmd(
             ["git", "add", "--", rel_path],
@@ -689,6 +933,7 @@ def _stage_swarm_plan_and_pr_hygiene(
         and diff_check.returncode == 0
         and cone_valid
         and not overlap
+        and s0_disjoint_ok
         and not secret_files
         and not leaks
         and branch_ok
@@ -707,6 +952,7 @@ def _stage_swarm_plan_and_pr_hygiene(
         and diff_check.returncode == 0
         and cone_valid
         and not overlap
+        and s0_disjoint_ok
         and not secret_files
         and not leaks
         and branch_ok
@@ -718,6 +964,8 @@ def _stage_swarm_plan_and_pr_hygiene(
         detail_parts.append("invalid disjoint cones")
     if overlap:
         detail_parts.append(f"cone overlap={','.join(overlap)}")
+    if not s0_disjoint_ok:
+        detail_parts.append("s0 disjoint verification failed")
     if diff_check.returncode != 0:
         detail_parts.append("git diff --cached --check failed")
     if secret_files:
@@ -741,6 +989,8 @@ def _stage_swarm_plan_and_pr_hygiene(
             "staged_probe": rel_path,
             "disjoint_cones": disjoint_cones,
             "cone_overlap": overlap,
+            "disjoint_validator": "fractalpus.bus.merkle_s0.verify_lanes_disjoint_s0",
+            "s0_validation": s0_result,
             "staged_count": len(staged_files),
             "diff_check_rc": diff_check.returncode,
             "secret_files": secret_files,
@@ -758,11 +1008,20 @@ def run_stack_crucible(
     inject_leak: bool = False,
     tamper_checksum: bool = False,
     timeout_seconds: int = 120,
+    candidate_root: Path | None = None,
 ) -> StackCrucibleResult:
     """Run all 5 crucible stages against a fresh isolated starter repository."""
     norm = normalize_stack_name(stack)
     starter_label = f"crucible-{norm}-isolated"
-    env = _clean_subprocess_env()
+    if base_dir is not None:
+        Path(base_dir).mkdir(parents=True, exist_ok=True)
+    config_dir: Path | None = Path(
+        tempfile.mkdtemp(
+            prefix="fractalpus-crucible-cfg-",
+            dir=str(base_dir) if base_dir is not None else None,
+        )
+    )
+    env = _clean_subprocess_env(config_dir=config_dir, candidate_root=candidate_root)
     starter_root: Path | None = None
     stages: list[StageResult] = []
     all_leaks: set[str] = set()
@@ -774,6 +1033,8 @@ def run_stack_crucible(
         replacements: list[tuple[str, str]] = [
             (str(starter_root), f"<{starter_label}>"),
             (str(starter_root.resolve()), f"<{starter_label}>"),
+            (str(config_dir), "<crucible-config-isolated>"),
+            (str(config_dir.resolve()), "<crucible-config-isolated>"),
         ]
 
         if broken_starter:
@@ -790,6 +1051,7 @@ def run_stack_crucible(
                 starter_root,
                 timeout_seconds=timeout_seconds,
                 env=env,
+                candidate_root=candidate_root,
             ),
             lambda: _stage_init_onboarding(
                 starter_root,
@@ -827,22 +1089,28 @@ def run_stack_crucible(
             replacements.append((str(starter_root.resolve()), f"<{starter_label}>"))
             if keep_temp:
                 kept_temp_dir = str(starter_root)
+        if config_dir is not None:
+            replacements.append((str(config_dir), "<crucible-config-isolated>"))
+            replacements.append((str(config_dir.resolve()), "<crucible-config-isolated>"))
         error = redact_host_paths(str(exc), replacements=replacements)
     finally:
         if starter_root is not None and not keep_temp:
             _remove_tree(starter_root)
+        if config_dir is not None and not keep_temp:
+            _remove_tree(config_dir)
+
+    final_replacements: list[tuple[str, str]] = []
+    if starter_root is not None:
+        final_replacements.append((str(starter_root), f"<{starter_label}>"))
+        final_replacements.append((str(starter_root.resolve()), f"<{starter_label}>"))
+    if config_dir is not None:
+        final_replacements.append((str(config_dir), "<crucible-config-isolated>"))
+        final_replacements.append((str(config_dir.resolve()), "<crucible-config-isolated>"))
 
     redacted_leaks = sorted(
         redact_host_paths(
             list(all_leaks),
-            replacements=(
-                [
-                    (str(starter_root), f"<{starter_label}>"),
-                    (str(starter_root.resolve()), f"<{starter_label}>"),
-                ]
-                if starter_root is not None
-                else []
-            ),
+            replacements=final_replacements,
         )
     )
     ok = error is None and bool(stages) and all(stage.ok for stage in stages) and not redacted_leaks
@@ -866,6 +1134,7 @@ def run_downstream_transfer_crucible(
     inject_leak: bool = False,
     tamper_checksum: bool = False,
     timeout_seconds: int = 120,
+    candidate_root: Path | None = None,
 ) -> DownstreamTransferCrucibleReceiptV1:
     """Run the full downstream transfer crucible across the requested stacks."""
     overall_start = time.perf_counter()
@@ -882,6 +1151,7 @@ def run_downstream_transfer_crucible(
                 inject_leak=inject_leak,
                 tamper_checksum=tamper_checksum,
                 timeout_seconds=timeout_seconds,
+                candidate_root=candidate_root,
             )
         )
 

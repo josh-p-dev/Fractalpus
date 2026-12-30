@@ -1,0 +1,71 @@
+{
+  "schema": "smartscript.v2",
+  "id": "universal-studio-pipeline",
+  "name": "Universal App-Agnostic Multi-App Studio Pipeline",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "ghost_hands",
+    "vision_model": "jev-1.16.0",
+    "offline_fallback": "blood_s0_deterministic",
+    "lufs_target_window": [-14.0, -11.0],
+    "adapter_registry": "dynamic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_discovery",
+      "tier": "S0",
+      "kind": "capability_discovery",
+      "entrypoint": "fractalpus.ghost_hands.studio_pipeline:run_stage_1_discovery",
+      "depends_on": [],
+      "description": "App, GPU, and audio capability discovery."
+    },
+    {
+      "id": "stage_2_asset_staging",
+      "tier": "ghost_hands_tier_a",
+      "kind": "asset_acquisition_and_sha256",
+      "entrypoint": "fractalpus.ghost_hands.studio_pipeline:run_stage_2_asset_staging",
+      "depends_on": ["stage_1_discovery"],
+      "description": "Parallel private Chrome CC0 asset acquisition and SHA-256 staging."
+    },
+    {
+      "id": "stage_3_keyframe_render",
+      "tier": "visual_worker",
+      "kind": "keyframe_beauty_render",
+      "entrypoint": "fractalpus.ghost_hands.studio_pipeline:run_stage_3_keyframe_render",
+      "depends_on": ["stage_2_asset_staging"],
+      "description": "3D/Visual keyframe beauty render via registered visual adapter."
+    },
+    {
+      "id": "stage_4_visual_critique_gate",
+      "tier": "S1+S2_vision",
+      "kind": "multimodal_critique_gate",
+      "entrypoint": "fractalpus.ghost_hands.studio_pipeline:run_stage_4_visual_critique_gate",
+      "depends_on": ["stage_3_keyframe_render"],
+      "description": "Closed-loop Multimodal Visual Critique Gate (jev-1.16.0 + S2 vision) rejecting dark/plastic/primitive slop with bounded retry/refinement."
+    },
+    {
+      "id": "stage_5_sequence_render",
+      "tier": "visual_worker",
+      "kind": "full_sequence_render",
+      "entrypoint": "fractalpus.ghost_hands.studio_pipeline:run_stage_5_sequence_render",
+      "depends_on": ["stage_4_visual_critique_gate"],
+      "description": "Full visual sequence render after keyframe critique pass."
+    },
+    {
+      "id": "stage_6_audio_render_and_verify",
+      "tier": "audio_worker",
+      "kind": "daw_score_sfx_and_dsp_qa",
+      "entrypoint": "fractalpus.ghost_hands.studio_pipeline:run_stage_6_audio_render_and_verify",
+      "depends_on": ["stage_2_asset_staging"],
+      "description": "Parallel DAW/Audio score + frame-synced SFX render + audio DSP/LUFS/onset verification."
+    },
+    {
+      "id": "stage_7_mux_and_qa",
+      "tier": "S0+S1",
+      "kind": "ffmpeg_mux_and_qa_receipt",
+      "entrypoint": "fractalpus.ghost_hands.studio_pipeline:run_stage_7_mux_and_qa",
+      "depends_on": ["stage_5_sequence_render", "stage_6_audio_render_and_verify"],
+      "description": "Frame-accurate FFmpeg A/V muxing and final fail-closed DeliverableQAReceiptV1."
+    }
+  ]
+}

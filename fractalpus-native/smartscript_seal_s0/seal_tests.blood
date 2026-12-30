@@ -1,0 +1,167 @@
+namespace smartscript_seal_s0
+
+test "sha256_hex matches NIST empty and abc vectors" {
+    let empty_digest = sha256_hex("")
+    assert(empty_digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+    let abc_digest = sha256_hex("abc")
+    assert(abc_digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "is_valid_sha256_hex validates exact 64 lowercase hex" {
+    assert(is_valid_sha256_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    assert(!is_valid_sha256_hex(""))
+    assert(!is_valid_sha256_hex("ba7816bf"))
+    assert(!is_valid_sha256_hex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"))
+    assert(!is_valid_sha256_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015a "))
+    assert(!is_valid_sha256_hex("zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+}
+
+test "seal_pack seals payload and rejects empty payload" {
+    let ok_req = SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-1"
+        canonical_payload: "abc"
+        expected_sha256: ""
+        replay_nonce: ""
+    }
+    let ok_resp = seal_pack(ok_req)
+    assert(ok_resp.ok)
+    assert(ok_resp.verified)
+    assert(ok_resp.backend == "blood_native")
+    assert(ok_resp.action == "seal")
+    assert(ok_resp.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    let empty_req = SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-1"
+        canonical_payload: ""
+        expected_sha256: ""
+        replay_nonce: ""
+    }
+    let empty_resp = seal_pack(empty_req)
+    assert(!empty_resp.ok)
+    assert(!empty_resp.verified)
+    assert(empty_resp.error_code == "EMPTY_PAYLOAD")
+}
+
+test "verify_pack validates and fails closed on all error cases" {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    // Valid
+    let ok_resp = verify_pack(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-1"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        replay_nonce: ""
+    })
+    assert(ok_resp.ok)
+    assert(ok_resp.verified)
+    assert(ok_resp.backend == "blood_native")
+    assert(ok_resp.action == "verify")
+    assert(ok_resp.sha256 == valid_digest)
+
+    // Bit-flip mismatch
+    let flipped = "ca7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let mismatch_resp = verify_pack(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-1"
+        canonical_payload: "abc"
+        expected_sha256: flipped
+        replay_nonce: ""
+    })
+    assert(!mismatch_resp.ok)
+    assert(!mismatch_resp.verified)
+    assert(mismatch_resp.error_code == "DIGEST_MISMATCH")
+    assert(mismatch_resp.sha256 == valid_digest)
+
+    // Missing digest
+    let missing_resp = verify_pack(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-1"
+        canonical_payload: "abc"
+        expected_sha256: ""
+        replay_nonce: ""
+    })
+    assert(!missing_resp.ok)
+    assert(!missing_resp.verified)
+    assert(missing_resp.error_code == "MISSING_DIGEST")
+
+    // Malformed digest
+    let malformed_resp = verify_pack(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-1"
+        canonical_payload: "abc"
+        expected_sha256: "not-a-digest"
+        replay_nonce: ""
+    })
+    assert(!malformed_resp.ok)
+    assert(!malformed_resp.verified)
+    assert(malformed_resp.error_code == "MALFORMED_DIGEST")
+
+    // Uppercase rejected
+    let upper_resp = verify_pack(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-1"
+        canonical_payload: "abc"
+        expected_sha256: "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+        replay_nonce: ""
+    })
+    assert(!upper_resp.ok)
+    assert(!upper_resp.verified)
+    assert(upper_resp.error_code == "MALFORMED_DIGEST")
+
+    // Empty payload
+    let empty_resp = verify_pack(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-1"
+        canonical_payload: ""
+        expected_sha256: valid_digest.clone()
+        replay_nonce: ""
+    })
+    assert(!empty_resp.ok)
+    assert(!empty_resp.verified)
+    assert(empty_resp.error_code == "EMPTY_PAYLOAD")
+}
+
+test "replay_envelope is deterministic and rejects tampered payload" {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    // Valid deterministic replay
+    let r1 = replay_envelope(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-42"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        replay_nonce: "nonce-7"
+    })
+    let r2 = replay_envelope(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-42"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        replay_nonce: "nonce-7"
+    })
+    assert(r1.ok)
+    assert(r1.verified)
+    assert(r1.backend == "blood_native")
+    assert(r1.action == "replay")
+    assert(r1.sha256 == valid_digest)
+    assert(is_valid_sha256_hex(r1.replay_digest))
+    assert(r1.replay_digest == r2.replay_digest)
+
+    // Tampered rejected
+    let bad = replay_envelope(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-42"
+        canonical_payload: "abd"
+        expected_sha256: valid_digest.clone()
+        replay_nonce: "nonce-7"
+    })
+    assert(!bad.ok)
+    assert(!bad.verified)
+    assert(bad.action == "replay")
+    assert(bad.error_code == "DIGEST_MISMATCH")
+    assert(bad.replay_digest.is_empty())
+}

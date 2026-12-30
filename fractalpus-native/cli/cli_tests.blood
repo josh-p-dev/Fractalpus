@@ -30,6 +30,7 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"lifecycle\""))
     assert(std.text.contains(out, "\"dirty_tile_s0\""))
     assert(std.text.contains(out, "\"proc_hygiene_s0\""))
+    assert(std.text.contains(out, "\"smartscript_seal_s0\""))
     assert(std.text.contains(out, "\"disjoint_glob_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
@@ -91,6 +92,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"lifecycle\""))
     assert(std.text.contains(out, "\"dirty_tile_s0\""))
     assert(std.text.contains(out, "\"proc_hygiene_s0\""))
+    assert(std.text.contains(out, "\"smartscript_seal_s0\""))
     assert(std.text.contains(out, "\"disjoint_glob_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
@@ -324,6 +326,7 @@ test "stdio capture run_cli self-test json" {
                 assert(std.text.contains(out, "\"intel\""))
                 assert(std.text.contains(out, "\"dirty_tile_s0\""))
                 assert(std.text.contains(out, "\"proc_hygiene_s0\""))
+                assert(std.text.contains(out, "\"smartscript_seal_s0\""))
                 assert(std.text.contains(out, "\"disjoint_glob_s0\""))
                 assert(std.text.contains(out, "\"sys_ffi\""))
                 assert(std.text.contains(out, "\"cli\""))
@@ -455,6 +458,19 @@ test "bus_dispatch wired entrypoint health check" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
             let code = test_bus_dispatch_health()
+            assert(code == 0u8)
+        }
+    }
+}
+
+priv fn test_smartscript_seal_s0_version() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    smartscript_seal_s0.run_cli_args(["--version"])
+}
+
+test "smartscript_seal_s0 wired entrypoint version check" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = test_smartscript_seal_s0_version()
             assert(code == 0u8)
         }
     }

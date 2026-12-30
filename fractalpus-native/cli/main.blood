@@ -80,6 +80,13 @@ priv fn smoke_smartscript_dag_s0() -> bool needs { std.sys.Fs, std.sys.Random } 
     }
 }
 
+priv fn smoke_smartscript_seal_s0() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = smartscript_seal_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_architect() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = architect.run_cli_args(["--version"])
@@ -284,6 +291,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_smartscripts() { passed_crates.push("smartscripts") }
     if smoke_smartscript_runner() { passed_crates.push("smartscript_runner") }
     if smoke_smartscript_dag_s0() { passed_crates.push("smartscript_dag_s0") }
+    if smoke_smartscript_seal_s0() { passed_crates.push("smartscript_seal_s0") }
     if smoke_architect() { passed_crates.push("architect") }
     if smoke_memory() { passed_crates.push("memory") }
     if smoke_mcp() { passed_crates.push("mcp") }
@@ -403,6 +411,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "smartscripts" => smartscripts.run_cli_args(tail.view_of()),
         "smartscript-runner" => smartscript_runner.run_cli_args(tail.view_of()),
         "smartscript-dag-s0" => smartscript_dag_s0.run_cli_args(tail.view_of()),
+        "smartscript-seal-s0" | "smartscript_seal_s0" => smartscript_seal_s0.run_cli_args(tail.view_of()),
         "architect" => architect.run_cli_args(tail.view_of()),
         "memory" => memory.run_cli_args(tail.view_of()),
         "mcp" => fractalpus.mcp.run_cli_args(tail.view_of()),

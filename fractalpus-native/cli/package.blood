@@ -33,6 +33,7 @@ Package {
         Dep { name: "cli_doctor_fast", source: .Path { path: "../cli_doctor_fast" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "bus_status_fast", source: .Path { path: "../bus_status_fast" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "dirty_tile_s0", source: .Path { path: "../dirty_tile_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "proc_hygiene_s0", source: .Path { path: "../proc_hygiene_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

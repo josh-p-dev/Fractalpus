@@ -1,0 +1,339 @@
+namespace doctrine_gate_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool
+    pub package: str
+    pub engine: str
+    pub unsafe_used: bool
+}
+
+@derive(std.Json)
+pub struct RuleInput {
+    pub doctrine_id: str
+    pub slug: str
+    pub title: str
+    pub status: str
+    pub severity: str
+    pub reason: str
+    pub expires_epoch_s: i64
+    pub has_expiry: bool
+    pub constituent_channel: str
+    pub polarity: str
+    pub scope_key: str
+}
+
+@derive(std.Json)
+pub struct EvaluateRequest {
+    pub now_epoch_s: i64
+    pub rules: Vec<RuleInput>
+}
+
+@derive(std.Json)
+pub struct PrunedRule {
+    pub doctrine_id: str
+    pub reason: str
+    pub expires_epoch_s: i64
+}
+
+@derive(std.Json)
+pub struct ContradictionItem {
+    pub rule_a: str
+    pub rule_b: str
+    pub scope_key: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct EvaluateReceipt {
+    pub ok: bool
+    pub engine: str
+    pub total_rules: u64
+    pub active_count: u64
+    pub expired_count: u64
+    pub missing_reason_expiry_count: u64
+    pub contradiction_count: u64
+    pub active_ids: Vec<str>
+    pub expired_ids: Vec<str>
+    pub missing_reason_expiry_ids: Vec<str>
+    pub inactive_ids: Vec<str>
+    pub pruned_rules: Vec<PrunedRule>
+    pub contradictions: Vec<ContradictionItem>
+}
+
+@derive(std.Json)
+pub struct CandidateInput {
+    pub index: u64
+    pub doctrine_id: str
+    pub reason: str
+    pub expires_epoch_s: i64
+    pub has_expiry: bool
+    pub polarity: str
+    pub scope_key: str
+    pub has_generator_reasoning: bool
+    pub flattening_modes_count: u64
+    pub has_constituent_channel: bool
+    pub forbidden_fields_count: u64
+}
+
+@derive(std.Json)
+pub struct CaptureValidateRequest {
+    pub now_epoch_s: i64
+    pub existing_rules: Vec<RuleInput>
+    pub candidates: Vec<CandidateInput>
+}
+
+@derive(std.Json)
+pub struct CaptureValidateReceipt {
+    pub ok: bool
+    pub engine: str
+    pub valid_indices: Vec<u64>
+    pub rejected_indices: Vec<u64>
+    pub expired_indices: Vec<u64>
+    pub contradictions: Vec<ContradictionItem>
+    pub errors: Vec<str>
+}
+
+pub fn health_receipt() -> HealthReceipt {
+    HealthReceipt {
+        ok: true
+        package: "doctrine_gate_s0"
+        engine: "pure_blood_s0"
+        unsafe_used: false
+    }
+}
+
+priv fn is_opposing_polarity(a: str, b: str) -> bool {
+    (a == "require" && b == "forbid") || (a == "forbid" && b == "require")
+}
+
+pub fn evaluate_rules(req: EvaluateRequest) -> EvaluateReceipt {
+    let total_rules: u64 = req.rules.len()
+    let active_ids: Vec<str> = []
+    let expired_ids: Vec<str> = []
+    let missing_reason_expiry_ids: Vec<str> = []
+    let inactive_ids: Vec<str> = []
+    let pruned_rules: Vec<PrunedRule> = []
+    let contradictions: Vec<ContradictionItem> = []
+    let active_indices: Vec<u64> = []
+
+    let i: u64 = 0
+    while (i < total_rules) {
+        let rule = req.rules[i]
+        if (rule.status != "active" && rule.status != "candidate") {
+            inactive_ids.push(rule.doctrine_id.clone())
+        } else if (rule.has_expiry && rule.expires_epoch_s <= req.now_epoch_s) {
+            expired_ids.push(rule.doctrine_id.clone())
+            pruned_rules.push(PrunedRule {
+                doctrine_id: rule.doctrine_id.clone()
+                reason: "expired"
+                expires_epoch_s: rule.expires_epoch_s
+            })
+        } else if (rule.reason.trim().is_empty() && !rule.has_expiry) {
+            missing_reason_expiry_ids.push(rule.doctrine_id.clone())
+            pruned_rules.push(PrunedRule {
+                doctrine_id: rule.doctrine_id.clone()
+                reason: "missing_reason_and_expiry"
+                expires_epoch_s: 0
+            })
+        } else {
+            active_ids.push(rule.doctrine_id.clone())
+            active_indices.push(i)
+        }
+        i += 1
+    }
+
+    let n_active = active_indices.len()
+    let ai: u64 = 0
+    while (ai < n_active) {
+        let a = req.rules[active_indices[ai]]
+        let aj: u64 = ai + 1
+        while (aj < n_active) {
+            let b = req.rules[active_indices[aj]]
+            if (!a.doctrine_id.is_empty() && a.doctrine_id == b.doctrine_id) {
+                contradictions.push(ContradictionItem {
+                    rule_a: a.doctrine_id.clone()
+                    rule_b: b.doctrine_id.clone()
+                    scope_key: a.scope_key.clone()
+                    reason: "duplicate_doctrine_id"
+                })
+            } else if (!a.scope_key.trim().is_empty() && a.scope_key == b.scope_key) {
+                if (is_opposing_polarity(a.polarity, b.polarity)) {
+                    contradictions.push(ContradictionItem {
+                        rule_a: a.doctrine_id.clone()
+                        rule_b: b.doctrine_id.clone()
+                        scope_key: a.scope_key.clone()
+                        reason: "conflicting_polarity"
+                    })
+                }
+            }
+            aj += 1
+        }
+        ai += 1
+    }
+
+    EvaluateReceipt {
+        ok: true
+        engine: "pure_blood_s0"
+        total_rules: total_rules
+        active_count: active_ids.len()
+        expired_count: expired_ids.len()
+        missing_reason_expiry_count: missing_reason_expiry_ids.len()
+        contradiction_count: contradictions.len()
+        active_ids: active_ids
+        expired_ids: expired_ids
+        missing_reason_expiry_ids: missing_reason_expiry_ids
+        inactive_ids: inactive_ids
+        pruned_rules: pruned_rules
+        contradictions: contradictions
+    }
+}
+
+pub fn capture_validate(req: CaptureValidateRequest) -> CaptureValidateReceipt {
+    let valid_indices: Vec<u64> = []
+    let rejected_indices: Vec<u64> = []
+    let expired_indices: Vec<u64> = []
+    let contradictions: Vec<ContradictionItem> = []
+    let errors: Vec<str> = []
+
+    let i: u64 = 0
+    while (i < req.candidates.len()) {
+        let c = req.candidates[i]
+        let rejected = false
+
+        if (!c.has_generator_reasoning || c.flattening_modes_count == 0 || !c.has_constituent_channel) {
+            rejected = true
+            errors.push("missing_armor_fields")
+        }
+        if (c.forbidden_fields_count > 0) {
+            rejected = true
+            errors.push("forbidden_fields_present")
+        }
+        if (c.has_expiry && c.expires_epoch_s <= req.now_epoch_s) {
+            rejected = true
+            expired_indices.push(c.index)
+            errors.push("expired_candidate")
+        }
+        if (c.reason.trim().is_empty() && !c.has_expiry) {
+            rejected = true
+            errors.push("missing_reason_and_expiry")
+        }
+
+        let j: u64 = 0
+        while (j < req.existing_rules.len()) {
+            let er = req.existing_rules[j]
+            if (!c.doctrine_id.is_empty() && c.doctrine_id == er.doctrine_id) {
+                contradictions.push(ContradictionItem {
+                    rule_a: c.doctrine_id.clone()
+                    rule_b: er.doctrine_id.clone()
+                    scope_key: c.scope_key.clone()
+                    reason: "duplicate_doctrine_id"
+                })
+            } else if (!c.scope_key.trim().is_empty() && c.scope_key == er.scope_key) {
+                if (is_opposing_polarity(c.polarity, er.polarity)) {
+                    contradictions.push(ContradictionItem {
+                        rule_a: c.doctrine_id.clone()
+                        rule_b: er.doctrine_id.clone()
+                        scope_key: c.scope_key.clone()
+                        reason: "conflicting_polarity"
+                    })
+                }
+            }
+            j += 1
+        }
+
+        if (rejected) {
+            rejected_indices.push(c.index)
+        } else {
+            valid_indices.push(c.index)
+        }
+
+        i += 1
+    }
+
+    CaptureValidateReceipt {
+        ok: true
+        engine: "pure_blood_s0"
+        valid_indices: valid_indices
+        rejected_indices: rejected_indices
+        expired_indices: expired_indices
+        contradictions: contradictions
+        errors: errors
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf)?
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = if (args.len() > 0) { args[0].clone() } else { "health" }
+
+    if (cmd == "health") {
+        let out = std.json.encode(health_receipt())
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.write_out("\n")?
+        return 0
+    }
+
+    if (cmd == "evaluate") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<EvaluateRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"pure_blood_s0\",\"error\":\"invalid_json\"}\n")?
+                    return 1
+                }
+            }
+            let out = std.json.encode(evaluate_rules(req))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        } else {
+            std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"pure_blood_s0\",\"error\":\"invalid_utf8\"}\n")?
+            return 1
+        }
+    }
+
+    if (cmd == "capture-validate") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<CaptureValidateRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"pure_blood_s0\",\"error\":\"invalid_json\"}\n")?
+                    return 1
+                }
+            }
+            let out = std.json.encode(capture_validate(req))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        } else {
+            std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"pure_blood_s0\",\"error\":\"invalid_utf8\"}\n")?
+            return 1
+        }
+    }
+
+    std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"pure_blood_s0\",\"error\":\"unknown_subcommand\"}\n")?
+    1
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

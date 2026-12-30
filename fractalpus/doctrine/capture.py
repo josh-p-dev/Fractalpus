@@ -28,6 +28,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -799,8 +800,176 @@ def _extract_candidate_list(raw: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _validate_candidates(raw_candidates: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Validate every candidate against DoctrinePrincipleV1 schema & ARMOR fields."""
+def _validate_capture_candidates_python(
+    candidates_in: Sequence[Mapping[str, Any]],
+    existing_rules: Sequence[Mapping[str, Any]],
+    now_epoch_s: int,
+) -> dict[str, Any]:
+    """100%-parity pure-Python fallback for ``doctrine_gate_s0 capture-validate``."""
+    valid_indices: list[int] = []
+    rejected_indices: list[int] = []
+    expired_indices: list[int] = []
+    contradictions: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for cand in candidates_in:
+        idx = int(cand["index"])
+        if (
+            not bool(cand["has_generator_reasoning"])
+            or int(cand["flattening_modes_count"]) == 0
+            or not bool(cand["has_constituent_channel"])
+        ):
+            rejected_indices.append(idx)
+            errors.append("missing_armor_fields")
+            continue
+        c_id = str(cand["doctrine_id"])
+        c_scope = str(cand["scope_key"])
+        c_pol = str(cand["polarity"])
+        for ex in existing_rules:
+            ex_id = str(ex.get("doctrine_id") or "")
+            ex_scope = str(ex.get("scope_key") or "")
+            ex_pol = str(ex.get("polarity") or "")
+            if c_id and c_id == ex_id:
+                contradictions.append({
+                    "rule_a": c_id,
+                    "rule_b": ex_id,
+                    "scope_key": c_scope,
+                    "reason": "duplicate_doctrine_id",
+                })
+            elif c_scope.strip() and c_scope == ex_scope and (
+                (c_pol == "require" and ex_pol == "forbid")
+                or (c_pol == "forbid" and ex_pol == "require")
+            ):
+                contradictions.append({
+                    "rule_a": c_id,
+                    "rule_b": ex_id,
+                    "scope_key": c_scope,
+                    "reason": "conflicting_polarity",
+                })
+
+        if int(cand["forbidden_fields_count"]) > 0:
+            rejected_indices.append(idx)
+            errors.append("forbidden_fields_present")
+            continue
+        has_expiry = bool(cand["has_expiry"])
+        expires_epoch_s = int(cand["expires_epoch_s"])
+        if has_expiry and expires_epoch_s <= now_epoch_s:
+            expired_indices.append(idx)
+            rejected_indices.append(idx)
+            errors.append("expired_candidate")
+            continue
+        reason = str(cand["reason"]).strip()
+        if not reason and not has_expiry:
+            rejected_indices.append(idx)
+            errors.append("missing_reason_and_expiry")
+            continue
+
+        valid_indices.append(idx)
+
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "valid_indices": valid_indices,
+        "rejected_indices": rejected_indices,
+        "expired_indices": expired_indices,
+        "contradictions": contradictions,
+        "errors": errors,
+    }
+
+
+def validate_capture_candidates_s0(
+    candidates: Sequence[Mapping[str, Any]],
+    existing_principles: Sequence[Mapping[str, Any]] = (),
+    *,
+    now_epoch_s: int | None = None,
+    repo_root: Path | str = ".",
+    force_python_fallback: bool = False,
+) -> dict[str, Any]:
+    """Validate doctrine capture candidates via Pure-Blood S0 with 100%-parity Python fallback."""
+    from fractalpus.doctrine.gate import (
+        _normalize_rule_input,
+        _parse_expiry_epoch_s,
+        resolve_doctrine_gate_s0_binary,
+    )
+
+    now_s = int(time.time()) if now_epoch_s is None else int(now_epoch_s)
+    existing_rules = [_normalize_rule_input(p, idx) for idx, p in enumerate(existing_principles)]
+    candidates_in: list[dict[str, Any]] = []
+    for idx, item in enumerate(candidates):
+        expires_epoch_s, has_expiry = _parse_expiry_epoch_s(item)
+        raw_modes = item.get("known_flattening_modes")
+        modes_count = (
+            len([x for x in raw_modes if str(x).strip()])
+            if isinstance(raw_modes, list)
+            else 0
+        )
+        gen_reason = item.get("generator_reasoning")
+        const_chan = item.get("constituent_channel")
+        forbidden_count = sum(1 for k in ("regex_patterns", "keyword_blacklist", "keywords") if k in item)
+        candidates_in.append({
+            "index": idx,
+            "doctrine_id": str(item.get("doctrine_id") or item.get("id") or f"candidate-{idx}").strip(),
+            "reason": str(item.get("reason") or item.get("generator_reasoning") or "").strip(),
+            "expires_epoch_s": expires_epoch_s,
+            "has_expiry": has_expiry,
+            "polarity": str(item.get("polarity") or "").strip().lower(),
+            "scope_key": str(item.get("scope_key") or "").strip(),
+            "has_generator_reasoning": isinstance(gen_reason, str) and bool(gen_reason.strip()),
+            "flattening_modes_count": modes_count,
+            "has_constituent_channel": isinstance(const_chan, str) and bool(const_chan.strip()),
+            "forbidden_fields_count": forbidden_count,
+        })
+
+    if not force_python_fallback:
+        binary = resolve_doctrine_gate_s0_binary(repo_root)
+        if binary is not None:
+            payload = json.dumps(
+                {
+                    "now_epoch_s": now_s,
+                    "existing_rules": existing_rules,
+                    "candidates": candidates_in,
+                },
+                ensure_ascii=False,
+            )
+            try:
+                proc = subprocess.run(
+                    [str(binary), "capture-validate"],
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=5,
+                    check=False,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    if isinstance(data, dict) and data.get("ok") is True:
+                        return data
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+                pass
+    return _validate_capture_candidates_python(candidates_in, existing_rules, now_s)
+
+
+def _validate_candidates(
+    raw_candidates: Sequence[Mapping[str, Any]],
+    *,
+    existing_principles: Sequence[Mapping[str, Any]] = (),
+    now_epoch_s: int | None = None,
+    repo_root: Path | str = ".",
+    force_python_fallback: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Validate every candidate against DoctrinePrincipleV1 schema, ARMOR fields, and S0 expiry/contradictions."""
+    s0_receipt = validate_capture_candidates_s0(
+        raw_candidates,
+        existing_principles=existing_principles,
+        now_epoch_s=now_epoch_s,
+        repo_root=repo_root,
+        force_python_fallback=force_python_fallback,
+    )
+    s0_engine = str(s0_receipt.get("engine") or "python_fallback")
+    expired_indices = {int(i) for i in (s0_receipt.get("expired_indices") or ())}
+
     schema_validator: Callable[[Mapping[str, Any]], Any] | None = None
     principle_cls: Any = None
     validation_exc: tuple[type[BaseException], ...] = (ValueError, TypeError)
@@ -839,6 +1008,11 @@ def _validate_candidates(raw_candidates: Sequence[Mapping[str, Any]]) -> tuple[l
             errors.append(f"candidate[{idx}]: forbidden field(s) present: {', '.join(forbidden_hits)}")
             continue
 
+        # Reject expired candidates caught by S0 Reason+Expiry check.
+        if idx in expired_indices:
+            errors.append(f"candidate[{idx}]: candidate is expired (expires_epoch_s <= now)")
+            continue
+
         try:
             if callable(schema_validator):
                 schema_validator(cand)
@@ -851,6 +1025,7 @@ def _validate_candidates(raw_candidates: Sequence[Mapping[str, Any]]) -> tuple[l
             errors.append(f"candidate[{idx}]: {exc}")
             continue
 
+        cand["s0_engine"] = s0_engine
         valid.append(cand)
 
     return valid, errors
@@ -1137,7 +1312,11 @@ def run_doctrine_capture(
         )
         return _persist_receipt(root, res, dry_run=dry_run).to_dict()
 
-    valid_candidates, validation_errors = _validate_candidates(_dedupe_candidates(raw_candidates))
+    valid_candidates, validation_errors = _validate_candidates(
+        _dedupe_candidates(raw_candidates),
+        existing_principles=existing_principles,
+        repo_root=root,
+    )
 
     # 5. Fail-closed airgap gate BEFORE writing any candidates or advancing cursor.
     raw_prompt_texts = [p.text for p in new_prompts]
@@ -1231,4 +1410,5 @@ __all__ = [
     "OPENROUTER_FLOOR_PROVIDER",
     "DoctrineCaptureResult",
     "run_doctrine_capture",
+    "validate_capture_candidates_s0",
 ]

@@ -11,9 +11,13 @@ import fnmatch
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +28,7 @@ from fractalpus.budget.ledger import (
 from fractalpus.intent_archaeology.airgap import verify_public_plan_airgap
 from fractalpus.smartscripts.agentic.safety import is_forbidden_path, resolve_safe_path
 from fractalpus.smartscripts.base import ALIGNMENT_VERDICTS
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
     from scripts import config_loader as _config_loader
@@ -71,13 +76,208 @@ def _iter_safe_repo_files(root: Path, base: Path, *, max_depth: int | None = Non
             yield cur / fname, rel_posix
 
 
+def _parse_expiry_epoch_s(raw: Mapping[str, Any]) -> tuple[int, bool]:
+    """Extract ``(expires_epoch_s, has_expiry)`` from ISO-8601 or integer fields."""
+    raw_epoch = raw.get("expires_epoch_s")
+    if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+        if raw.get("has_expiry") is False:
+            return 0, False
+        if int(raw_epoch) > 0 or raw.get("has_expiry") is True:
+            return int(raw_epoch), True
+    for key in ("expires_utc", "expires_at"):
+        val = raw.get(key)
+        if val is None:
+            continue
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return int(val), True
+        if isinstance(val, str):
+            text = val.strip()
+            if not text:
+                continue
+            try:
+                return int(text), True
+            except ValueError:
+                pass
+            try:
+                iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+                dt = datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return int(dt.astimezone(timezone.utc).timestamp()), True
+            except ValueError:
+                continue
+    return 0, False
+
+
+def _normalize_rule_input(raw: Mapping[str, Any], index: int = 0) -> dict[str, Any]:
+    """Normalize a doctrine principle mapping into the Blood S0 ``RuleInput`` schema."""
+    did = str(raw.get("doctrine_id") or raw.get("id") or f"doctrine-{index + 1}").strip()
+    expires_epoch_s, has_expiry = _parse_expiry_epoch_s(raw)
+    return {
+        "doctrine_id": did,
+        "slug": str(raw.get("slug") or "").strip(),
+        "title": str(raw.get("title") or did).strip(),
+        "status": str(raw.get("status") or "active").strip().lower(),
+        "severity": str(raw.get("severity") or "medium").strip(),
+        "reason": str(raw.get("reason") or raw.get("generator_reasoning") or "").strip(),
+        "expires_epoch_s": expires_epoch_s,
+        "has_expiry": has_expiry,
+        "constituent_channel": str(raw.get("constituent_channel") or "").strip(),
+        "polarity": str(raw.get("polarity") or "").strip().lower(),
+        "scope_key": str(raw.get("scope_key") or "").strip(),
+    }
+
+
+def resolve_doctrine_gate_s0_binary(repo_root: Path | str = ".") -> Path | None:
+    """Locate the compiled Pure-Blood S0 ``doctrine_gate_s0`` binary if present."""
+    env_override = os.environ.get("FRACTALPUS_DOCTRINE_GATE_S0_BIN", "").strip()
+    if env_override:
+        env_path = Path(env_override)
+        if env_path.is_file():
+            return env_path
+
+    exe_names = ("doctrine_gate_s0.exe", "doctrine_gate_s0") if sys.platform == "win32" else ("doctrine_gate_s0",)
+    roots: list[Path] = []
+    for candidate_root in (Path(repo_root).resolve(), Path(__file__).resolve().parents[2]):
+        if candidate_root not in roots:
+            roots.append(candidate_root)
+
+    rel_dirs = (
+        Path("fractalpus-native") / "doctrine_gate_s0",
+        Path("fractalpus-native") / "doctrine_gate_s0" / "target",
+        Path("fractalpus-native") / "doctrine_gate_s0" / "target" / "release",
+        Path("fractalpus-native") / "doctrine_gate_s0" / "target" / "debug",
+        Path("fractalpus-native") / "target" / "release",
+        Path("fractalpus-native") / "target" / "debug",
+    )
+    for root in roots:
+        for rel_dir in rel_dirs:
+            for name in exe_names:
+                candidate = root / rel_dir / name
+                if candidate.is_file():
+                    return candidate
+
+    which_bin = shutil.which("doctrine_gate_s0")
+    return Path(which_bin) if which_bin else None
+
+
+def _evaluate_doctrine_rules_python(rules: Sequence[Mapping[str, Any]], now_epoch_s: int) -> dict[str, Any]:
+    """100%-parity pure-Python fallback for ``doctrine_gate_s0 evaluate``."""
+    active_rules: list[Mapping[str, Any]] = []
+    active_ids: list[str] = []
+    expired_ids: list[str] = []
+    missing_reason_expiry_ids: list[str] = []
+    inactive_ids: list[str] = []
+    pruned_rules: list[dict[str, Any]] = []
+    contradictions: list[dict[str, Any]] = []
+
+    for rule in rules:
+        did = str(rule.get("doctrine_id") or "")
+        status = str(rule.get("status") or "").strip().lower()
+        if status not in ("active", "candidate"):
+            inactive_ids.append(did)
+            continue
+        has_expiry = bool(rule.get("has_expiry", False))
+        expires_epoch_s = int(rule.get("expires_epoch_s", 0))
+        if has_expiry and expires_epoch_s <= now_epoch_s:
+            expired_ids.append(did)
+            pruned_rules.append({"doctrine_id": did, "reason": "expired", "expires_epoch_s": expires_epoch_s})
+            continue
+        reason = str(rule.get("reason") or "").strip()
+        if not reason and not has_expiry:
+            missing_reason_expiry_ids.append(did)
+            pruned_rules.append({"doctrine_id": did, "reason": "missing_reason_and_expiry", "expires_epoch_s": 0})
+            continue
+        active_rules.append(rule)
+        active_ids.append(did)
+
+    n = len(active_rules)
+    for i in range(n):
+        a = active_rules[i]
+        a_id = str(a.get("doctrine_id") or "")
+        a_scope = str(a.get("scope_key") or "")
+        a_pol = str(a.get("polarity") or "")
+        for j in range(i + 1, n):
+            b = active_rules[j]
+            b_id = str(b.get("doctrine_id") or "")
+            b_scope = str(b.get("scope_key") or "")
+            b_pol = str(b.get("polarity") or "")
+            if a_id and a_id == b_id:
+                contradictions.append({
+                    "rule_a": a_id,
+                    "rule_b": b_id,
+                    "scope_key": a_scope,
+                    "reason": "duplicate_doctrine_id",
+                })
+            elif a_scope.strip() and a_scope == b_scope and (
+                (a_pol == "require" and b_pol == "forbid")
+                or (a_pol == "forbid" and b_pol == "require")
+            ):
+                contradictions.append({
+                    "rule_a": a_id,
+                    "rule_b": b_id,
+                    "scope_key": a_scope,
+                    "reason": "conflicting_polarity",
+                })
+
+    return {
+        "ok": True,
+        "engine": "python_fallback",
+        "total_rules": len(rules),
+        "active_count": len(active_ids),
+        "expired_count": len(expired_ids),
+        "missing_reason_expiry_count": len(missing_reason_expiry_ids),
+        "contradiction_count": len(contradictions),
+        "active_ids": active_ids,
+        "expired_ids": expired_ids,
+        "missing_reason_expiry_ids": missing_reason_expiry_ids,
+        "inactive_ids": inactive_ids,
+        "pruned_rules": pruned_rules,
+        "contradictions": contradictions,
+    }
+
+
+def evaluate_doctrine_rules_s0(
+    principles: Sequence[Mapping[str, Any]],
+    *,
+    now_epoch_s: int | None = None,
+    repo_root: Path | str = ".",
+    force_python_fallback: bool = False,
+) -> dict[str, Any]:
+    """Evaluate doctrine rules via Pure-Blood S0 ``doctrine_gate_s0`` with 100%-parity Python fallback."""
+    now_s = int(time.time()) if now_epoch_s is None else int(now_epoch_s)
+    normalized = [_normalize_rule_input(p, idx) for idx, p in enumerate(principles)]
+    if not force_python_fallback:
+        binary = resolve_doctrine_gate_s0_binary(repo_root)
+        if binary is not None:
+            payload = json.dumps({"now_epoch_s": now_s, "rules": normalized}, ensure_ascii=False)
+            try:
+                proc = subprocess.run(
+                    [str(binary), "evaluate"],
+                    input=payload,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=5,
+                    check=False,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    if isinstance(data, dict) and data.get("ok") is True:
+                        return data
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+                pass
+    return _evaluate_doctrine_rules_python(normalized, now_s)
+
+
 def _normalize_principle(raw: Mapping[str, Any], fallback_id: str) -> dict[str, Any]:
     did = str(raw.get("doctrine_id") or raw.get("id") or fallback_id).strip()
     flat = raw.get("known_flattening_modes")
     modes = [flat] if isinstance(flat, str) and flat.strip() else (
         [str(x) for x in flat if str(x).strip()] if isinstance(flat, Sequence) and not isinstance(flat, str) else []
     )
-    return {
+    out: dict[str, Any] = {
         "doctrine_id": did,
         "title": str(raw.get("title") or did).strip(),
         "summary": str(raw.get("summary") or raw.get("statement") or "").strip(),
@@ -89,6 +289,10 @@ def _normalize_principle(raw: Mapping[str, Any], fallback_id: str) -> dict[str, 
         "known_flattening_modes": modes,
         "constituent_channel": str(raw.get("constituent_channel") or "").strip(),
     }
+    for opt_key in ("slug", "reason", "expires_utc", "expires_at", "expires_epoch_s", "has_expiry", "polarity", "scope_key"):
+        if opt_key in raw and raw[opt_key] is not None:
+            out[opt_key] = raw[opt_key]
+    return out
 
 
 def _extract_raw_doctrine_items(data: Any) -> list[tuple[str, Mapping[str, Any]]]:
@@ -134,7 +338,18 @@ def load_active_doctrine(repo_root: Path | str = ".", doctrine_path: Path | str 
             return missing(f"Failed to read doctrine registry: {exc}")
     raw_items = _extract_raw_doctrine_items(raw_data)
     active = [p for fid, item in raw_items if (p := _normalize_principle(item, fid))["status"] == "active"]
-    return {"status": "ok", "path": target.as_posix(), "principles": active, "total_count": len(raw_items), "active_count": len(active), "error": None}
+    s0_receipt = evaluate_doctrine_rules_s0(active, repo_root=root)
+    expired_set = set(s0_receipt.get("expired_ids") or ())
+    kept = [p for p in active if p["doctrine_id"] not in expired_set]
+    return {
+        "status": "ok",
+        "path": target.as_posix(),
+        "principles": kept,
+        "total_count": len(raw_items),
+        "active_count": len(kept),
+        "error": None,
+        "s0_gate_receipt": s0_receipt,
+    }
 
 
 def _normalize_verdict(raw_verdict: Any) -> str:
@@ -319,7 +534,7 @@ class DoctrineExplorationTools:
             return self._record("git_log", args, {"ok": False, "blocked": True, "path": path, "entries": [], "error": str(exc)})
         rel_arg = rel_posix or "."
         try:
-            proc = subprocess.run(["git", "log", f"-n{max(1, min(100, int(limit)))}", "--oneline", "--", rel_arg], cwd=str(self.repo_root), capture_output=True, text=True, timeout=10, check=False)
+            proc = subprocess.run(["git", "log", f"-n{max(1, min(100, int(limit)))}", "--oneline", "--", rel_arg], cwd=str(self.repo_root), capture_output=True, text=True, timeout=10, check=False, **windows_silent_subprocess_kwargs())
             res = {"ok": proc.returncode == 0, "blocked": False, "path": rel_arg, "entries": [ln for ln in proc.stdout.splitlines() if ln.strip()], "error": proc.stderr.strip() if proc.returncode != 0 else None}
         except (OSError, subprocess.SubprocessError) as exc:
             res = {"ok": False, "blocked": False, "path": rel_arg, "entries": [], "error": str(exc)}
@@ -361,7 +576,7 @@ class DoctrineExplorationTools:
 
 def _recent_git_log(root: Path, limit: int = 10) -> list[str]:
     try:
-        proc = subprocess.run(["git", "log", f"-n{limit}", "--oneline"], cwd=str(root), capture_output=True, text=True, timeout=10, check=False)
+        proc = subprocess.run(["git", "log", f"-n{limit}", "--oneline"], cwd=str(root), capture_output=True, text=True, timeout=10, check=False, **windows_silent_subprocess_kwargs())
         return [ln for ln in proc.stdout.splitlines() if ln.strip()] if proc.returncode == 0 else []
     except (OSError, subprocess.SubprocessError):
         return []
@@ -545,6 +760,8 @@ __all__ = [
     "DoctrineExplorationTools",
     "assemble_architectural_context",
     "audit_repo_against_doctrine",
+    "evaluate_doctrine_rules_s0",
     "evaluate_plan_or_diff_against_doctrine",
     "load_active_doctrine",
+    "resolve_doctrine_gate_s0_binary",
 ]

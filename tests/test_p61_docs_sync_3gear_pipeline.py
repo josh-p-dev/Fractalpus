@@ -15,8 +15,8 @@ from fractalpus.docs_sync import run_living_docs_pipeline
 from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 
-def _create_minimal_repo(tmp_path: Path, readme_text: str) -> Path:
-    """Create a minimal hermetic repo with pyproject.toml, manifest, and README.md."""
+def _create_minimal_repo(tmp_path: Path, doc_text: str) -> Path:
+    """Create a minimal hermetic repo with pyproject.toml, manifest, and guide.md."""
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "fractalpus-test-fixture"\nversion = "3.4.0"\n',
         encoding="utf-8",
@@ -31,7 +31,7 @@ def _create_minimal_repo(tmp_path: Path, readme_text: str) -> Path:
         "truth_invariants": {"forbidden_phrases": []},
         "docs": [
             {
-                "path": "README.md",
+                "path": "guide.md",
                 "required": True,
             }
         ],
@@ -40,7 +40,7 @@ def _create_minimal_repo(tmp_path: Path, readme_text: str) -> Path:
         json.dumps(manifest, indent=2),
         encoding="utf-8",
     )
-    (tmp_path / "README.md").write_text(readme_text, encoding="utf-8")
+    (tmp_path / "guide.md").write_text(doc_text, encoding="utf-8")
     return tmp_path
 
 
@@ -166,13 +166,13 @@ def test_s0_s1_s2_handoff_applies_surgical_repair_and_exposes_honest_receipts(
 
     # S2 repair applied to disk
     assert res["s2_status"] == "repaired"
-    assert "README.md" in res["updated_files"]
-    assert "README.md" in res["s2_applied_files"]
+    assert "guide.md" in res["updated_files"]
+    assert "guide.md" in res["s2_applied_files"]
     assert len(s2_client.calls) >= 1
 
-    readme_after = (repo_root / "README.md").read_text(encoding="utf-8")
-    assert repaired_line in readme_after
-    assert stale_line not in readme_after
+    doc_after = (repo_root / "guide.md").read_text(encoding="utf-8")
+    assert repaired_line in doc_after
+    assert stale_line not in doc_after
 
     # Honest hosted-Jev & DeepSeek receipt fields
     assert res["jev_endpoint"] == HOSTED_JEV_ENDPOINT
@@ -258,5 +258,5 @@ def test_live_docs_sync_entrypoint_dispatches_s0_s1_s2(tmp_path: Path) -> None:
     assert res["s0"] is not None
     assert res["s1"] is not None
     assert res["s2"] is not None
-    assert "README.md" in res["docs_checked"]
+    assert "guide.md" in res["docs_checked"]
     assert res["s0"]["facts"]["version"] == "3.4.0"

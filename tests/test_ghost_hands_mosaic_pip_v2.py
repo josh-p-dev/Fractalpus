@@ -203,18 +203,41 @@ def test_full_live_e2e_mosaic_pip_tier_b_take_control_resume_complete(tmp_path: 
         assert len(fired_notifications) == 1
         assert fired_notifications[0]["audio_cue_requested"] is True
 
-        # 6. Take-Control (tier_b_paused -> human_in_control).
+        # 6a. Take-Control before worker ack -> honest takeover_pending (202 Accepted).
         code_take, _, body_take = _http_request(
             f"{server.base_url}/api/v2/mosaic/tile/tile-a/take-control",
             method="POST",
             headers=csrf_headers,
             payload={"actor": "human", "reason": "Solving Turnstile"},
         )
-        assert code_take == 200
+        assert code_take == 202
         take_data = json.loads(body_take.decode("utf-8"))
-        assert take_data["tile"]["state"] == "human_in_control"
+        assert take_data["tile"]["state"] == "takeover_pending"
+        assert take_data["handoff_status"] == "pending_worker_ack"
+        assert take_data["worker_acknowledged"] is False
+        assert take_data["control_transfer_completed"] is False
         assert take_data["receipt"]["from_state"] == "tier_b_paused"
-        assert take_data["receipt"]["to_state"] == "human_in_control"
+        assert take_data["receipt"]["to_state"] == "takeover_pending"
+
+        # 6b. Worker acknowledges suspension -> completes transfer to human_in_control.
+        code_ack, _, body_ack = _http_request(
+            f"{server.base_url}/api/v2/mosaic/tile/tile-a/ack-suspension",
+            method="POST",
+            headers=csrf_headers,
+            payload={
+                "worker_id": "worker-tile-a",
+                "epoch": take_data["tile"]["handoff_epoch"],
+                "reason": "Suspended before next click",
+            },
+        )
+        assert code_ack == 200
+        ack_data = json.loads(body_ack.decode("utf-8"))
+        assert ack_data["tile"]["state"] == "human_in_control"
+        assert ack_data["handoff_status"] == "acknowledged"
+        assert ack_data["worker_acknowledged"] is True
+        assert ack_data["control_transfer_completed"] is True
+        assert ack_data["receipt"]["from_state"] == "takeover_pending"
+        assert ack_data["receipt"]["to_state"] == "human_in_control"
 
         # 7. Resume (human_in_control -> autonomous).
         code_resume, _, body_resume = _http_request(

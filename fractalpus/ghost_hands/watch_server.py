@@ -59,14 +59,44 @@ _RE_SURFACE_STREAM_MJPEG = re.compile(r"^/surfaces/([^/]+)/stream\.mjpeg$")
 _RE_SURFACE_STREAM_SSE = re.compile(r"^/surfaces/([^/]+)/stream\.sse$")
 _RE_SURFACE_PAUSE = re.compile(r"^/surfaces/([^/]+)/pause$")
 _RE_SURFACE_TAKE_CONTROL = re.compile(r"^/surfaces/([^/]+)/take-control$")
+_RE_SURFACE_ACK_SUSPENSION = re.compile(r"^/surfaces/([^/]+)/ack-suspension$")
 _RE_HANDOFF_RESUME = re.compile(r"^/handoffs/([^/]+)/resume$")
 _RE_HANDOFF_ABORT = re.compile(r"^/handoffs/([^/]+)/abort$")
 _RE_V2_TILE_MJPEG = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/mjpeg$")
 _RE_V2_TILE_PAUSE = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/pause$")
 _RE_V2_TILE_TAKE_CONTROL = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/take-control$")
+_RE_V2_TILE_ACK_SUSPENSION = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/ack-suspension$")
 _RE_V2_TILE_RESUME = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/resume$")
 _RE_V2_TILE_COMPLETE = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/complete$")
 _RE_V2_TILE_PIP = re.compile(r"^/api/v2/mosaic/tile/([^/]+)/pip$")
+
+_WALL_REASON_TO_V2_WALL_TYPE: dict[str, str] = {
+    "captcha_or_turnstile": "captcha_turnstile",
+    "captcha_turnstile": "captcha_turnstile",
+    "missing_login_or_mfa": "login_mfa",
+    "login_mfa": "login_mfa",
+    "kyc_identity_verification": "kyc",
+    "kyc": "kyc",
+    "outbound_financial_spend": "financial_spend",
+    "financial_spend": "financial_spend",
+    "secret_keystore_or_private_key_access": "keystore_secrets",
+    "keystore_secrets": "keystore_secrets",
+}
+
+
+def _map_wall_reason_to_v2_wall_type(wall_reason: str) -> str | None:
+    cleaned = str(wall_reason).strip().lower().replace("-", "_").replace(" ", "_")
+    return _WALL_REASON_TO_V2_WALL_TYPE.get(cleaned)
+
+
+def _status_to_mosaic_state(status: str) -> str:
+    if status == "VERIFIED":
+        return "completed"
+    if status == "ABORTED":
+        return "error"
+    if status.startswith(_PAUSED_STATUS_PREFIX):
+        return "tier_b_paused"
+    return "autonomous"
 
 
 def _utc_now_iso() -> str:
@@ -638,6 +668,26 @@ class WatchServer:
         self._kill_switch_engaged = False
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._sync_pending_handoffs_to_mosaic()
+
+    def _sync_pending_handoffs_to_mosaic(self) -> None:
+        """Mirror any pre-existing pending handoffs into surfaces and Mosaic v2 tiles at startup."""
+        try:
+            pending = self.handoff_queue.list_handoffs(status="pending")
+        except Exception:  # noqa: BLE001
+            return
+        for item in pending:
+            sid = str(item.get("surface_id") or "").strip()
+            if not sid:
+                continue
+            wall_reason = str(item.get("wall_reason") or DEFAULT_TAKE_CONTROL_REASON)
+            narration = str(item.get("step_narration") or "")
+            self.register_surface(
+                sid,
+                title=sid,
+                status=_format_paused_status(wall_reason),
+                step_narration=narration,
+            )
 
     @property
     def server_port(self) -> int:
@@ -710,6 +760,30 @@ class WatchServer:
     ) -> None:
         self.stop()
 
+    def _ensure_mosaic_tile(
+        self,
+        surface_id: str,
+        *,
+        lane_id: str = "",
+        label: str = "",
+        surface: str = "desktop",
+        state: str = "autonomous",
+    ) -> dict[str, Any]:
+        return self.mosaic.register_tile(
+            surface_id,
+            lane_id=lane_id or surface_id,
+            label=label or surface_id,
+            surface=surface,
+            state=state,
+        )
+
+    def _get_mosaic_tile_state(self, surface_id: str) -> str | None:
+        snap = self.mosaic.get_state_snapshot()
+        for tile in snap.get("tiles", []):
+            if tile.get("tile_id") == surface_id:
+                return str(tile.get("state") or "")
+        return None
+
     def register_surface(
         self,
         surface_id: str,
@@ -717,12 +791,17 @@ class WatchServer:
         title: str = "",
         status: str = "AUTONOMOUS",
         step_narration: str = "",
+        surface: str = "desktop",
+        lane_id: str = "",
     ) -> dict[str, Any]:
         if not isinstance(surface_id, str) or not surface_id.strip():
             raise ValueError("surface_id must be a non-empty string.")
         validated_status = _validate_surface_status(status)
         sid = surface_id.strip()
+        mosaic_state = _status_to_mosaic_state(validated_status)
         with self._cond:
+            tile_state = self._get_mosaic_tile_state(sid)
+            locked_in_mosaic = tile_state in {"tier_b_paused", "takeover_pending", "human_in_control"}
             state = self._surfaces.get(sid)
             if state is None:
                 state = _SurfaceState(
@@ -735,10 +814,31 @@ class WatchServer:
             else:
                 if title:
                     state.title = title
-                state.status = validated_status
+                # Fail-closed: re-registration cannot strip paused/human-controlled status.
+                if not (locked_in_mosaic and validated_status == "AUTONOMOUS"):
+                    state.status = validated_status
                 if step_narration:
                     state.step_narration = step_narration
                 state.updated_utc = _utc_now_iso()
+
+            self._ensure_mosaic_tile(
+                sid,
+                lane_id=lane_id or sid,
+                label=title or state.title or sid,
+                surface=surface,
+                state=mosaic_state if not locked_in_mosaic else tile_state,
+            )
+            if validated_status.startswith(_PAUSED_STATUS_PREFIX):
+                raw_wall = validated_status[len(_PAUSED_STATUS_PREFIX) :].strip()
+                v2_wall = _map_wall_reason_to_v2_wall_type(raw_wall)
+                if v2_wall is not None and self.mosaic.is_autonomous(sid):
+                    self.mosaic.trigger_tier_b_pause(
+                        sid,
+                        wall_type=v2_wall,
+                        reason=step_narration or f"Tier-B hard wall: {v2_wall}",
+                        actor="watch_server",
+                        notify=False,
+                    )
             self._cond.notify_all()
             return state.to_public_dict()
 
@@ -762,6 +862,14 @@ class WatchServer:
             if state is None:
                 state = _SurfaceState(surface_id=sid)
                 self._surfaces[sid] = state
+                self._ensure_mosaic_tile(sid, label=sid, surface="desktop", state="autonomous")
+            elif self._get_mosaic_tile_state(sid) is None:
+                self._ensure_mosaic_tile(
+                    sid,
+                    label=state.title or sid,
+                    surface="desktop",
+                    state=_status_to_mosaic_state(state.status),
+                )
 
             dirty = digest != state.frame_hash or state.frame_bytes is None
             if step_narration is not None:
@@ -781,6 +889,7 @@ class WatchServer:
                 else:
                     state.live_fps = self.target_fps
                 state.updated_utc = _utc_now_iso()
+                self.mosaic.push_frame(sid, raw, content_type=content_type)
                 self._cond.notify_all()
             elif step_narration is not None:
                 state.updated_utc = _utc_now_iso()
@@ -793,6 +902,8 @@ class WatchServer:
         status: str,
         *,
         step_narration: str | None = None,
+        actor: str = "ghost_hands",
+        explicit_resume: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(surface_id, str) or not surface_id.strip():
             raise ValueError("surface_id must be a non-empty string.")
@@ -803,6 +914,67 @@ class WatchServer:
             if state is None:
                 state = _SurfaceState(surface_id=sid)
                 self._surfaces[sid] = state
+                self._ensure_mosaic_tile(sid, label=sid, surface="desktop", state="autonomous")
+            elif self._get_mosaic_tile_state(sid) is None:
+                self._ensure_mosaic_tile(
+                    sid,
+                    label=state.title or sid,
+                    surface="desktop",
+                    state="autonomous",
+                )
+
+            tile_state = self._get_mosaic_tile_state(sid)
+            locked_control = tile_state in {"tier_b_paused", "takeover_pending", "human_in_control"}
+            if validated_status == "AUTONOMOUS":
+                if locked_control:
+                    if explicit_resume or actor == "human":
+                        self.mosaic.resume_tile(
+                            sid,
+                            actor=actor,
+                            reason=step_narration or "explicit_resume",
+                            csrf_token_verified=False,
+                        )
+                    else:
+                        # Fail-closed: background worker status updates cannot release
+                        # paused/takeover/human-control ownership.
+                        if step_narration is not None:
+                            state.step_narration = step_narration
+                        state.updated_utc = _utc_now_iso()
+                        self._cond.notify_all()
+                        return state.to_public_dict()
+            elif validated_status == "VERIFIED":
+                if locked_control:
+                    # Fail-closed: worker completion cannot overwrite HUMAN_CONTROL / paused state.
+                    state.updated_utc = _utc_now_iso()
+                    self._cond.notify_all()
+                    return state.to_public_dict()
+                if tile_state == "autonomous":
+                    self.mosaic.complete_tile(
+                        sid,
+                        actor=actor,
+                        reason=step_narration or "surface_verified",
+                        csrf_token_verified=False,
+                    )
+            elif validated_status == "ABORTED":
+                if tile_state != "error":
+                    self.mosaic.abort_tile(
+                        sid,
+                        actor=actor,
+                        reason=step_narration or "surface_aborted",
+                        csrf_token_verified=False,
+                    )
+            elif validated_status.startswith(_PAUSED_STATUS_PREFIX):
+                raw_wall = validated_status[len(_PAUSED_STATUS_PREFIX) :].strip()
+                v2_wall = _map_wall_reason_to_v2_wall_type(raw_wall)
+                if v2_wall is not None and tile_state == "autonomous":
+                    self.mosaic.trigger_tier_b_pause(
+                        sid,
+                        wall_type=v2_wall,
+                        reason=step_narration or f"Tier-B hard wall: {v2_wall}",
+                        actor=actor,
+                        notify=False,
+                    )
+
             state.status = validated_status
             if step_narration is not None:
                 state.step_narration = step_narration
@@ -810,8 +982,27 @@ class WatchServer:
             self._cond.notify_all()
             return state.to_public_dict()
 
+    def acknowledge_worker_suspension(
+        self,
+        surface_id: str,
+        *,
+        worker_id: str = "worker",
+        epoch: int | None = None,
+        reason: str = "worker_suspended_at_action_boundary",
+        csrf_token_verified: bool = False,
+    ) -> tuple[dict[str, Any], Any]:
+        """Forward a worker suspension acknowledgment to Mosaic v2."""
+        return self.mosaic.acknowledge_worker_suspension(
+            surface_id,
+            worker_id=worker_id,
+            epoch=epoch,
+            reason=reason,
+            csrf_token_verified=csrf_token_verified,
+        )
+
     def get_status_payload(self) -> dict[str, Any]:
         pending_handoffs = self.handoff_queue.list_handoffs(status="pending")
+        mosaic_snap = self.mosaic.get_state_snapshot()
         with self._lock:
             surfaces = {
                 sid: state.to_public_dict() for sid, state in self._surfaces.items()
@@ -824,15 +1015,30 @@ class WatchServer:
             "target_fps": self.target_fps,
             "surfaces": surfaces,
             "pending_handoffs_count": len(pending_handoffs),
+            "mosaic_tile_count": mosaic_snap["tile_count"],
         }
 
     def _engage_kill_switch(self) -> dict[str, Any]:
         with self._cond:
             self._kill_switch_engaged = True
             ts = _utc_now_iso()
-            for state in self._surfaces.values():
+            for sid, state in self._surfaces.items():
                 state.status = "ABORTED"
                 state.updated_utc = ts
+                if self._get_mosaic_tile_state(sid) is not None:
+                    self.mosaic.abort_tile(
+                        sid,
+                        actor="kill_switch",
+                        reason="watch_server_kill_switch",
+                    )
+            for tile in self.mosaic.get_state_snapshot().get("tiles", []):
+                tid = str(tile.get("tile_id") or "")
+                if tid and tile.get("state") != "error":
+                    self.mosaic.abort_tile(
+                        tid,
+                        actor="kill_switch",
+                        reason="watch_server_kill_switch",
+                    )
             self._cond.notify_all()
         payload = json.dumps(
             {
@@ -1268,6 +1474,15 @@ class WatchServer:
                     except InvalidTransitionError as exc:
                         self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
                         return
+                    with watch_server._cond:
+                        s_state = watch_server._surfaces.get(tile_id)
+                        if s_state is None:
+                            s_state = _SurfaceState(surface_id=tile_id, title=tile.get("label", tile_id))
+                            watch_server._surfaces[tile_id] = s_state
+                        s_state.status = _format_paused_status(wall_type)
+                        s_state.step_narration = reason or s_state.step_narration
+                        s_state.updated_utc = _utc_now_iso()
+                        watch_server._cond.notify_all()
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -1276,6 +1491,9 @@ class WatchServer:
                             "receipt": receipt.to_dict(),
                             "focus_stolen": False,
                             "cursor_stolen": False,
+                            "handoff_status": tile["handoff_status"],
+                            "worker_acknowledged": tile["worker_acknowledged"],
+                            "control_transfer_completed": tile["control_transfer_completed"],
                         },
                     )
                     return
@@ -1300,9 +1518,57 @@ class WatchServer:
                     except InvalidTransitionError as exc:
                         self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
                         return
+                    http_status = (
+                        HTTPStatus.OK
+                        if tile.get("control_transfer_completed")
+                        else HTTPStatus.ACCEPTED
+                    )
+                    self._send_json(
+                        http_status,
+                        {
+                            "ok": True,
+                            "tile": tile,
+                            "receipt": receipt.to_dict(),
+                            "handoff_status": tile["handoff_status"],
+                            "worker_acknowledged": tile["worker_acknowledged"],
+                            "control_transfer_completed": tile["control_transfer_completed"],
+                        },
+                    )
+                    return
+
+                m_v2_ack = _RE_V2_TILE_ACK_SUSPENSION.match(path)
+                if m_v2_ack:
+                    if not self._require_csrf(body):
+                        return
+                    tile_id = unquote(m_v2_ack.group(1))
+                    worker_id = str(body.get("worker_id", "worker"))
+                    raw_epoch = body.get("epoch")
+                    epoch = int(raw_epoch) if raw_epoch is not None else None
+                    reason = str(body.get("reason", "worker_suspended_at_action_boundary"))
+                    try:
+                        tile, receipt = watch_server.acknowledge_worker_suspension(
+                            tile_id,
+                            worker_id=worker_id,
+                            epoch=epoch,
+                            reason=reason,
+                            csrf_token_verified=True,
+                        )
+                    except UnknownTileError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                        return
+                    except InvalidTransitionError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        return
                     self._send_json(
                         HTTPStatus.OK,
-                        {"ok": True, "tile": tile, "receipt": receipt.to_dict()},
+                        {
+                            "ok": True,
+                            "tile": tile,
+                            "receipt": receipt.to_dict(),
+                            "handoff_status": tile["handoff_status"],
+                            "worker_acknowledged": tile["worker_acknowledged"],
+                            "control_transfer_completed": tile["control_transfer_completed"],
+                        },
                     )
                     return
 
@@ -1326,6 +1592,13 @@ class WatchServer:
                     except InvalidTransitionError as exc:
                         self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
                         return
+                    with watch_server._cond:
+                        s_state = watch_server._surfaces.get(tile_id)
+                        if s_state is not None:
+                            s_state.status = "AUTONOMOUS"
+                            s_state.step_narration = reason or s_state.step_narration
+                            s_state.updated_utc = _utc_now_iso()
+                            watch_server._cond.notify_all()
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "tile": tile, "receipt": receipt.to_dict()},
@@ -1352,6 +1625,13 @@ class WatchServer:
                     except InvalidTransitionError as exc:
                         self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
                         return
+                    with watch_server._cond:
+                        s_state = watch_server._surfaces.get(tile_id)
+                        if s_state is not None:
+                            s_state.status = "VERIFIED"
+                            s_state.step_narration = reason or s_state.step_narration
+                            s_state.updated_utc = _utc_now_iso()
+                            watch_server._cond.notify_all()
                     self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "tile": tile, "receipt": receipt.to_dict()},
@@ -1437,9 +1717,81 @@ class WatchServer:
                         _format_paused_status(handoff["wall_reason"]),
                         step_narration=step_narration if step_narration else None,
                     )
+                    mosaic_tile: dict[str, Any] | None = None
+                    try:
+                        mosaic_tile, _ = watch_server.mosaic.take_control(
+                            surface_id,
+                            actor=str(body.get("actor", "human")),
+                            reason=step_narration,
+                            csrf_token_verified=False,
+                        )
+                    except (UnknownTileError, InvalidTransitionError):
+                        snap = watch_server.mosaic.get_state_snapshot()
+                        for t in snap.get("tiles", []):
+                            if t.get("tile_id") == surface_id:
+                                mosaic_tile = t
+                                break
+                    handoff_status = (
+                        str(mosaic_tile.get("handoff_status", "pending_worker_ack"))
+                        if mosaic_tile is not None
+                        else "pending_worker_ack"
+                    )
+                    worker_acked = (
+                        bool(mosaic_tile.get("worker_acknowledged", False))
+                        if mosaic_tile is not None
+                        else False
+                    )
+                    transfer_done = (
+                        bool(mosaic_tile.get("control_transfer_completed", False))
+                        if mosaic_tile is not None
+                        else False
+                    )
+                    http_status = HTTPStatus.OK if transfer_done else HTTPStatus.ACCEPTED
+                    self._send_json(
+                        http_status,
+                        {
+                            "ok": True,
+                            "handoff": handoff,
+                            "surface": surface,
+                            "mosaic_tile": mosaic_tile,
+                            "handoff_status": handoff_status,
+                            "worker_acknowledged": worker_acked,
+                            "control_transfer_completed": transfer_done,
+                        },
+                    )
+                    return
+
+                m_ack = _RE_SURFACE_ACK_SUSPENSION.match(path)
+                if m_ack:
+                    surface_id = unquote(m_ack.group(1))
+                    worker_id = str(body.get("worker_id", "worker"))
+                    raw_epoch = body.get("epoch")
+                    epoch = int(raw_epoch) if raw_epoch is not None else None
+                    reason = str(body.get("reason", "worker_suspended_at_action_boundary"))
+                    try:
+                        tile, receipt = watch_server.acknowledge_worker_suspension(
+                            surface_id,
+                            worker_id=worker_id,
+                            epoch=epoch,
+                            reason=reason,
+                            csrf_token_verified=False,
+                        )
+                    except UnknownTileError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                        return
+                    except InvalidTransitionError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                        return
                     self._send_json(
                         HTTPStatus.OK,
-                        {"ok": True, "handoff": handoff, "surface": surface},
+                        {
+                            "ok": True,
+                            "tile": tile,
+                            "receipt": receipt.to_dict(),
+                            "handoff_status": tile["handoff_status"],
+                            "worker_acknowledged": tile["worker_acknowledged"],
+                            "control_transfer_completed": tile["control_transfer_completed"],
+                        },
                     )
                     return
 
@@ -1466,7 +1818,13 @@ class WatchServer:
                         return
                     sid = handoff["surface_id"]
                     if not watch_server.handoff_queue.is_surface_paused(sid):
-                        watch_server.set_surface_status(sid, "AUTONOMOUS")
+                        watch_server.set_surface_status(
+                            sid,
+                            "AUTONOMOUS",
+                            step_narration=note or None,
+                            actor=actor,
+                            explicit_resume=True,
+                        )
                     self._send_json(HTTPStatus.OK, {"ok": True, "handoff": handoff})
                     return
 

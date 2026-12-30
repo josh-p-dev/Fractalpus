@@ -40,7 +40,10 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
-from fractalpus.ghost_hands.app_crucible import run_universal_app_crucible
+from fractalpus.ghost_hands.app_crucible import (
+    PROVENANCE_SYNTHETIC,
+    run_universal_app_crucible,
+)
 from fractalpus.ghost_hands.cdp_channel import find_chromium_executable
 from fractalpus.ghost_hands.dogfood_loopback_server import DogfoodLoopbackServer
 
@@ -1328,6 +1331,20 @@ def run_prove_live(
 
     if crucible:
         kwargs = dict(crucible_kwargs or {})
+        has_custom_hooks = any(
+            kwargs.get(k) is not None
+            for k in (
+                "action_dispatcher",
+                "surface_observer",
+                "cli_resolver",
+                "display_probe",
+                "focus_probe",
+                "cursor_probe",
+            )
+        )
+        # run_universal_app_crucible verifies the real native CLI binary, opens the
+        # isolated-desktop native backend when no custom hooks are injected, and
+        # fails closed with UNAVAILABLE whenever any required native capability is absent.
         receipt = run_universal_app_crucible(
             repo_root=root,
             output_dir=output_dir,
@@ -1338,6 +1355,9 @@ def run_prove_live(
             "backend": "ghost_hands_app_crucible",
             "task_success": bool(receipt.get("ok")),
             "verification_status": str(receipt.get("verification_status", "FAILED")),
+            "execution_provenance": str(
+                receipt.get("execution_provenance", PROVENANCE_SYNTHETIC if has_custom_hooks else "unknown")
+            ),
             "action_latency_ms": float(receipt.get("duration_ms", 0.0)),
             "focus_stolen": bool(receipt.get("focus_stolen", False)),
             "cursor_stolen": bool(receipt.get("cursor_stolen", False)),

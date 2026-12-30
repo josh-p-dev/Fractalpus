@@ -159,7 +159,9 @@ def test_all_five_universal_crucible_scenarios_pass(tmp_path: Path) -> None:
     data = report.to_dict()
 
     assert report.ok is True
-    assert report.verification_status == "LIVE_VERIFIED"
+    assert report.verification_status == "SYNTHETIC_VERIFIED"
+    assert report.verification_status != "LIVE_VERIFIED"
+    assert report.execution_provenance == "synthetic"
     assert tuple(s.scenario_id for s in report.scenarios) == CRUCIBLE_SCENARIO_IDS
     assert all(s.ok for s in report.scenarios)
 
@@ -370,7 +372,9 @@ def test_closed_loop_agent_crucible_self_check_integration(tmp_path: Path) -> No
     )
 
     assert report.ok is True
-    assert report.verification_status == "LIVE_VERIFIED"
+    assert report.verification_status == "SYNTHETIC_VERIFIED"
+    assert report.verification_status != "LIVE_VERIFIED"
+    assert report.execution_provenance == "synthetic"
     assert report.isolation.focus_stolen is False
     assert report.isolation.cursor_stolen is False
     assert report.isolation.cursor_displacement_px == 0

@@ -102,7 +102,11 @@ def test_spatial_memory_gateway_and_ux_crucible_wire_together(tmp_path: Path) ->
 
     crucible_report = runtime.run_ux_crucible(suite="core", seed=7, ops_dir=tmp_path / ".ops")
     assert crucible_report.total_cases > 0
-    assert crucible_report.wired_live_organs is True
+    assert crucible_report.adapter_invocations["spatial"] > 0
+    assert crucible_report.adapter_invocations["gateway"] > 0
+    assert crucible_report.reference_fallbacks["spatial"] == 0
+    assert crucible_report.reference_fallbacks["gateway"] == 0
+    assert crucible_report.wired_live_organs is False
     assert all(inv.passed for inv in crucible_report.invariants)
 
 

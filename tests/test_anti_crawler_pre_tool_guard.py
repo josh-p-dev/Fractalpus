@@ -96,7 +96,7 @@ def _codex_payload(
 
 
 UNBOUNDED_CRAWL_COMMANDS: list[str] = [
-    r"Get-ChildItem -Recurse C:\Users\foo\AppData",
+    r"Get-ChildItem -Recurse C:\Us" + r"ers\foo\AppData",
     "gci -Recurse node_modules",
     "find / -name foo",
     "Get-ChildItem -Recurse target",

@@ -21,6 +21,7 @@ from fractalpus.rsi_nightly.models import (
     slugify_key,
     utc_now_iso,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _VOLATILE_TOKENS_RE = re.compile(
     r"(?:(?<![a-z0-9])[0-9a-f]{7,40}(?![a-z0-9])|"
@@ -131,7 +132,6 @@ def fetch_open_gh_items(
     gh_runner: Callable[..., Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fetch open GitHub PRs and issues for deduplication, failing open offline."""
-    runner = gh_runner or subprocess.run
     items: list[dict[str, Any]] = []
     errors: list[str] = []
 
@@ -141,16 +141,29 @@ def fetch_open_gh_items(
     )
     for kind, cmd in queries:
         try:
-            proc = runner(
-                cmd,
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15,
-                check=False,
-            )
+            if gh_runner is None:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=False,
+                    **windows_silent_subprocess_kwargs(),
+                )
+            else:
+                proc = gh_runner(
+                    cmd,
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=False,
+                )
         except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f"{kind}:{exc}")
             continue

@@ -1,0 +1,1408 @@
+namespace autopilot
+
+priv const WH_DEFAULT_MIN_AGE_SEC: f64 = 1800.0
+priv const WH_SCHEMA_VERSION: str = "1.0"
+priv const WH_BACKEND: str = "native_blood_s0"
+
+@derive(Eq, Show, std.Json)
+pub struct WorktreeHygieneRecord {
+    pub path: str,
+    pub head: str,
+    pub branch: str,
+    pub is_main: bool,
+    pub is_dirty: bool,
+    pub is_merged: bool,
+    pub exists: bool,
+    pub is_locked: bool,
+    pub age_seconds: f64,
+    pub protected_reason: Option<str>,
+}
+
+pub struct WorktreeScanResult {
+    pub ok: bool,
+    pub repo_path: str,
+    pub base_ref: str,
+    pub base_head: str,
+    pub total_worktrees: u64,
+    pub stale_merged_candidates: Vec<str>,
+    pub skipped_keys: Vec<str>,
+    pub skipped_vals: Vec<str>,
+    pub worktrees: Vec<WorktreeHygieneRecord>,
+    pub elapsed_ms: f64,
+    pub epoch_sec: i64,
+}
+
+priv struct RawWorktreeEntry {
+    path: str,
+    git_dir: str,
+    head: str,
+    branch: str,
+    is_main: bool,
+    is_locked: bool,
+}
+
+priv struct ShiftOwnershipInfo {
+    active_paths: std.SecureMap<str, bool>,
+    active_branches: std.SecureMap<str, bool>,
+    ownership_error: bool,
+}
+
+priv fn wh_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len)
+    for i in 0u64..b.len {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 {
+            out.push(c + 32u8)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn wh_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let kb: [u8] = prefix
+    if kb.len > sb.len { return false }
+    for i in 0u64..kb.len {
+        if sb[i] != kb[i] { return false }
+    }
+    true
+}
+
+priv fn wh_ends_with(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let kb: [u8] = suffix
+    if kb.len > sb.len { return false }
+    let off = sb.len - kb.len
+    for i in 0u64..kb.len {
+        if sb[off + i] != kb[i] { return false }
+    }
+    true
+}
+
+priv fn wh_strip_prefix(s: str, prefix: str) -> str {
+    if wh_starts_with(s, prefix) {
+        s[prefix.len()..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn wh_is_hex_sha(s: str) -> bool {
+    let b: [u8] = s
+    if b.len != 40u64 && b.len != 64u64 { return false }
+    for i in 0u64..b.len {
+        let c = b[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn wh_is_abs_path(p: str) -> bool {
+    let b: [u8] = p
+    if b.len == 0u64 { return false }
+    if b[0u64] == 47u8 || b[0u64] == 92u8 { return true }
+    if b.len >= 3u64 && b[1u64] == 58u8 && (b[2u64] == 47u8 || b[2u64] == 92u8) {
+        return true
+    }
+    false
+}
+
+priv fn wh_join_path(base: str, rel: str) -> str {
+    if rel.is_empty() { return base.clone() }
+    if wh_is_abs_path(rel) { return rel.clone() }
+    if base.is_empty() { return rel.clone() }
+    let sep = if wh_ends_with(base, "/") || wh_ends_with(base, "\\") { "" } else { "/" }
+    "${base}${sep}${rel}"
+}
+
+priv fn wh_parent_path(p: str) -> str {
+    let trimmed = p.replace("\\", "/")
+    while trimmed.len() > 1u64 && wh_ends_with(trimmed, "/") {
+        if trimmed.len() == 3u64 && trimmed.byte(1u64) == 58u8 {
+            break
+        }
+        trimmed = trimmed[0u64..trimmed.len() - 1u64].clone()
+    }
+    let last_slash: Option<u64> = .None
+    let b: [u8] = trimmed
+    for i in 0u64..b.len {
+        if b[i] == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            if idx == 0u64 {
+                "/"
+            } else if idx == 2u64 && b.len >= 3u64 && b[1u64] == 58u8 {
+                trimmed[0u64..3u64].clone()
+            } else {
+                trimmed[0u64..idx].clone()
+            }
+        },
+        .None => "",
+    }
+}
+
+priv fn wh_collapse_dots(p: str) -> str {
+    let slash = p.trim().replace("\\", "/")
+    if slash.is_empty() { return "" }
+    let has_drive = slash.len() >= 2u64 && slash.byte(1u64) == 58u8
+    let leading_slash = wh_starts_with(slash, "/")
+    let raw_parts = slash.split("/")
+    let stack: Vec<str> = []
+    for i in 0u64..raw_parts.len() {
+        let seg = raw_parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0u64 {
+                let top = stack[stack.len() - 1u64]
+                if top != ".." && !(has_drive && stack.len() == 1u64) {
+                    let _ = stack.pop() ?? ""
+                } else if !leading_slash && !has_drive {
+                    stack.push("..")
+                }
+            } else if !leading_slash && !has_drive {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    let joined = std.text.join(stack, "/")
+    let res = if leading_slash {
+        "/${joined}"
+    } else if has_drive && stack.len() == 1u64 {
+        "${joined}/"
+    } else {
+        joined
+    }
+    while res.len() > 1u64 && wh_ends_with(res, "/") {
+        if res.len() == 3u64 && res.byte(1u64) == 58u8 {
+            break
+        }
+        res = res[0u64..res.len() - 1u64].clone()
+    }
+    res
+}
+
+priv fn wh_normalize_path(p: str) -> str {
+    let res = wh_collapse_dots(p)
+    if res.is_empty() { return "" }
+    if std.os.target() is .Windows {
+        wh_ascii_lower(res)
+    } else {
+        res
+    }
+}
+
+priv fn wh_parse_f64_arg(s: str, fallback: f64) -> f64 {
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => {
+            try {
+                std.num.parse_i64(s)?.to_f64()
+            } catch {
+                std.Malformed { .. } => fallback,
+                std.Overflow { .. } => fallback,
+            }
+        },
+    }
+}
+
+priv fn wh_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn wh_exists_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn wh_is_dir_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn wh_is_file_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn wh_run_git(args: [str], cwd: str) -> Option<(i32, str)> needs { std.sys.Process } {
+    let cmd_args: Vec<str> = []
+    for i in 0u64..args.len() {
+        cmd_args.push(args[i].clone())
+    }
+    let cmd = std.sys.command("git")
+    cmd.args = cmd_args
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 10_000_000_000
+
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            let code = match output.status {
+                .Code { code } => code.to_i32(),
+                .Signal { number } => 128 + number.to_i32(),
+                .Unknown => -1,
+            }
+            return .Some((code, output.stdout))
+        },
+        std.sys.IoError { .. } => return .None,
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => -1,
+    }
+    .Some((code, out.stdout))
+}
+
+priv fn wh_resolve_packed_ref(common_dir: str, ref_name: str) -> str needs { std.sys.Fs } {
+    let packed_path = wh_join_path(common_dir, "packed-refs")
+    let .Some(text) = wh_read_text_opt(packed_path) else {
+        return ""
+    }
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || wh_starts_with(line, "#") || wh_starts_with(line, "^") {
+            continue
+        }
+        let sp = try { line.find(" ")? } catch { NotFound { .. } => { continue } }
+        let sha = line[0u64..sp].clone().trim()
+        let name = line[sp + 1u64..line.len()].clone().trim()
+        if name == ref_name && wh_is_hex_sha(sha) {
+            return sha
+        }
+    }
+    ""
+}
+
+priv fn wh_resolve_ref_fs(git_dir: str, common_dir: str, ref_name: str) -> str needs { std.sys.Fs } {
+    if ref_name.is_empty() { return "" }
+    if wh_is_hex_sha(ref_name) { return ref_name.clone() }
+    let candidates: Vec<str> = []
+    if wh_starts_with(ref_name, "refs/") {
+        candidates.push(wh_join_path(common_dir, ref_name))
+        if git_dir != common_dir {
+            candidates.push(wh_join_path(git_dir, ref_name))
+        }
+    } else {
+        candidates.push(wh_join_path(common_dir, ref_name))
+        candidates.push(wh_join_path(common_dir, "refs/heads/${ref_name}"))
+        candidates.push(wh_join_path(common_dir, "refs/remotes/${ref_name}"))
+        candidates.push(wh_join_path(common_dir, "refs/tags/${ref_name}"))
+    }
+    for i in 0u64..candidates.len() {
+        let .Some(val) = wh_read_text_opt(candidates[i]) else { continue }
+        let t = val.trim()
+        if wh_starts_with(t, "ref: ") {
+            let target = t[5u64..t.len()].clone().trim()
+            return wh_resolve_ref_fs(git_dir, common_dir, target)
+        }
+        if wh_is_hex_sha(t) {
+            return t
+        }
+    }
+    if wh_starts_with(ref_name, "refs/") {
+        return wh_resolve_packed_ref(common_dir, ref_name)
+    }
+    let packed_names: [str] = [
+        "refs/heads/${ref_name}",
+        "refs/remotes/${ref_name}",
+        "refs/tags/${ref_name}",
+        ref_name.clone(),
+    ]
+    for i in 0u64..packed_names.len() {
+        let found = wh_resolve_packed_ref(common_dir, packed_names[i])
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+priv fn wh_read_head_file(git_dir: str, common_dir: str) -> (str, str) needs { std.sys.Fs } {
+    let head_path = wh_join_path(git_dir, "HEAD")
+    let .Some(raw) = wh_read_text_opt(head_path) else {
+        return ("", "")
+    }
+    let trimmed = raw.trim()
+    if wh_starts_with(trimmed, "ref: ") {
+        let ref_name = trimmed[5u64..trimmed.len()].clone().trim()
+        let branch = if wh_starts_with(ref_name, "refs/heads/") {
+            wh_strip_prefix(ref_name, "refs/heads/")
+        } else {
+            ""
+        }
+        let sha = wh_resolve_ref_fs(git_dir, common_dir, ref_name)
+        return (sha, branch)
+    }
+    if wh_is_hex_sha(trimmed) {
+        return (trimmed, "")
+    }
+    ("", "")
+}
+
+priv fn wh_discover_git_dirs(repo_path: str) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    let dot_git = wh_join_path(repo_path, ".git")
+    if wh_is_dir_safe(dot_git) {
+        return .Some((dot_git.clone(), dot_git, repo_path.clone()))
+    }
+    if wh_is_file_safe(dot_git) {
+        let .Some(raw) = wh_read_text_opt(dot_git) else { return .None }
+        let trimmed = raw.trim()
+        if !wh_starts_with(trimmed, "gitdir:") { return .None }
+        let target = trimmed[7u64..trimmed.len()].clone().trim()
+        let git_dir = wh_collapse_dots(wh_join_path(repo_path, target))
+        let common_dir = git_dir.clone()
+        let commondir_file = wh_join_path(git_dir, "commondir")
+        if wh_is_file_safe(commondir_file) {
+            let .Some(cd_raw) = wh_read_text_opt(commondir_file) else { return .None }
+            let cd_trimmed = cd_raw.trim()
+            if !cd_trimmed.is_empty() {
+                common_dir = wh_collapse_dots(wh_join_path(git_dir, cd_trimmed))
+            }
+        }
+        let norm_common = wh_collapse_dots(common_dir)
+        let main_wt = if wh_ends_with(wh_ascii_lower(norm_common), "/.git") {
+            let p = wh_parent_path(norm_common)
+            if p.is_empty() { repo_path.clone() } else { p }
+        } else {
+            repo_path.clone()
+        }
+        return .Some((git_dir, common_dir, main_wt))
+    }
+    .None
+}
+
+priv fn wh_discover_worktrees_fs(repo_path: str, git_dir: str, common_dir: str, main_wt_path: str) -> Vec<RawWorktreeEntry> needs { std.sys.Fs } {
+    let out: Vec<RawWorktreeEntry> = []
+    let main_git_dir = if wh_is_dir_safe(wh_join_path(main_wt_path, ".git")) {
+        wh_join_path(main_wt_path, ".git")
+    } else {
+        common_dir.clone()
+    }
+    let (main_head, main_branch) = wh_read_head_file(main_git_dir, common_dir)
+    let main_locked = wh_exists_safe(wh_join_path(main_git_dir, "locked"))
+    out.push(RawWorktreeEntry {
+        path: main_wt_path.clone(),
+        git_dir: main_git_dir.clone(),
+        head: main_head,
+        branch: main_branch,
+        is_main: true,
+        is_locked: main_locked,
+    })
+
+    let wt_meta_root = wh_join_path(common_dir, "worktrees")
+    if !wh_is_dir_safe(wt_meta_root) {
+        return out
+    }
+    let entries = try {
+        std.sys.Fs.list(wt_meta_root)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    let names: Vec<str> = []
+    for i in 0u64..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    for i in 0u64..names.len() {
+        let meta_dir = wh_join_path(wt_meta_root, names[i])
+        if !wh_is_dir_safe(meta_dir) { continue }
+        let gitdir_file = wh_join_path(meta_dir, "gitdir")
+        let .Some(gd_raw) = wh_read_text_opt(gitdir_file) else { continue }
+        let gd_trimmed = gd_raw.trim()
+        if gd_trimmed.is_empty() { continue }
+        let gd_abs = wh_collapse_dots(wh_join_path(meta_dir, gd_trimmed))
+        let gd_slash = gd_abs
+        let wt_path = if wh_ends_with(wh_ascii_lower(gd_slash), "/.git") {
+            gd_slash[0u64..gd_slash.len() - 5u64].clone()
+        } else {
+            let p = wh_parent_path(gd_slash)
+            if p.is_empty() { gd_slash } else { p }
+        }
+        let (head, branch) = wh_read_head_file(meta_dir, common_dir)
+        let is_locked = wh_exists_safe(wh_join_path(meta_dir, "locked"))
+        out.push(RawWorktreeEntry {
+            path: wt_path,
+            git_dir: meta_dir,
+            head: head,
+            branch: branch,
+            is_main: false,
+            is_locked: is_locked,
+        })
+    }
+    let _ = git_dir
+    let _ = repo_path
+    out
+}
+
+priv fn wh_is_retired_status(status: str) -> bool {
+    let low = wh_ascii_lower(status.trim())
+    low == "retired" || low == "archived" || low == "completed" || low == "closed" || low == "done"
+}
+
+priv fn wh_json_get_str(m: std.SecureMap<str, std.json.Value>, key: str) -> str {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn wh_json_get_bool(m: std.SecureMap<str, std.json.Value>, key: str, fallback: bool) -> bool {
+    match m.get_view_str(key) {
+        .Some(v) => match v {
+            .Bool { value } => value,
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn wh_collect_active_shift_info(
+    repo_path: str,
+    shifts_dir: str,
+) -> ShiftOwnershipInfo needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let active_paths = std.SecureMap.new<str, bool>()?
+    let active_branches = std.SecureMap.new<str, bool>()?
+    let seen_dirs = std.SecureMap.new<str, bool>()?
+    let ownership_error = false
+
+    let candidate_dirs: Vec<str> = []
+    if !shifts_dir.trim().is_empty() {
+        let norm = wh_normalize_path(shifts_dir)
+        if !seen_dirs.contains_str(norm) {
+            seen_dirs.insert(norm, true)
+            candidate_dirs.push(shifts_dir.clone())
+        }
+    }
+    let repo_shifts = wh_join_path(repo_path, ".ops/shifts")
+    let repo_shifts_norm = wh_normalize_path(repo_shifts)
+    if !seen_dirs.contains_str(repo_shifts_norm) {
+        seen_dirs.insert(repo_shifts_norm, true)
+        candidate_dirs.push(repo_shifts)
+    }
+
+    let worktrees_root = wh_join_path(repo_path, ".worktrees")
+    let path_keys: [str] = ["worktree", "worktree_path", "workspace_root", "cwd", "workspace"]
+
+    for d in 0u64..candidate_dirs.len() {
+        let sdir = candidate_dirs[d]
+        if !wh_is_dir_safe(sdir) {
+            continue
+        }
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            Option.Some(std.sys.Fs.list(sdir)?)
+        } catch {
+            std.sys.IoError { .. } => {
+                ownership_error = true
+                Option.None
+            },
+        }
+        let .Some(entries) = entries_opt else { continue }
+        let card_files: Vec<str> = []
+        for i in 0u64..entries.len() {
+            let name = entries[i].name.clone()
+            if name == "archive" { continue }
+            let full = wh_join_path(sdir, name)
+            if name == "active" && wh_is_dir_safe(full) {
+                let act_entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+                    Option.Some(std.sys.Fs.list(full)?)
+                } catch {
+                    std.sys.IoError { .. } => {
+                        ownership_error = true
+                        Option.None
+                    },
+                }
+                match act_entries_opt {
+                    .Some(act_entries) => {
+                        for j in 0u64..act_entries.len() {
+                            let aname = act_entries[j].name.clone()
+                            let afull = wh_join_path(full, aname)
+                            if wh_ends_with(aname, ".json") && wh_is_file_safe(afull) {
+                                card_files.push(afull)
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            } else if wh_ends_with(name, ".json") && wh_is_file_safe(full) {
+                card_files.push(full)
+            } else if wh_is_dir_safe(full) {
+                let c1 = wh_join_path(full, "card.json")
+                let c2 = wh_join_path(full, "pcp_card.json")
+                if wh_is_file_safe(c1) {
+                    card_files.push(c1)
+                } else if wh_is_file_safe(c2) {
+                    card_files.push(c2)
+                }
+            }
+        }
+
+        for c in 0u64..card_files.len() {
+            let .Some(text) = wh_read_text_opt(card_files[c]) else { continue }
+            let data_opt: Option<std.SecureMap<str, std.json.Value>> = try {
+                Option.Some(std.json.decode_secure_map<std.json.Value>(text)?)
+            } catch {
+                std.json.Bad { .. } => Option.None,
+                std.sys.IoError { .. } => Option.None,
+            }
+            let .Some(data) = data_opt else { continue }
+            if wh_json_get_bool(data, "retired", false) || !wh_json_get_bool(data, "active", true) {
+                continue
+            }
+            let raw_status = wh_json_get_str(data, "status")
+            let status = if raw_status.is_empty() { "active" } else { raw_status }
+            if wh_is_retired_status(status) {
+                continue
+            }
+            for k in 0u64..path_keys.len() {
+                let val = wh_json_get_str(data, path_keys[k]).trim()
+                if !val.is_empty() {
+                    active_paths.insert(wh_normalize_path(val), true)
+                }
+            }
+            let slot = wh_json_get_str(data, "slot").trim()
+            if !slot.is_empty() {
+                active_paths.insert(wh_normalize_path(wh_join_path(worktrees_root, slot)), true)
+            }
+            let branch = wh_json_get_str(data, "branch").trim()
+            if !branch.is_empty() {
+                active_branches.insert(wh_strip_prefix(branch, "refs/heads/"), true)
+            }
+        }
+    }
+
+    ShiftOwnershipInfo {
+        active_paths,
+        active_branches,
+        ownership_error,
+    }
+}
+
+priv fn wh_worktree_age_seconds(wt_path: str, now_sec: i64) -> f64 needs { std.sys.Fs } {
+    let have_mtime = false
+    let newest_ns: i64 = 0
+    let cands: [str] = [wt_path.clone(), wh_join_path(wt_path, ".git")]
+    for i in 0u64..cands.len() {
+        let st_opt: Option<std.sys.Stat> = try {
+            Option.Some(std.sys.Fs.stat(cands[i])?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match st_opt {
+            .Some(st) => {
+                if !have_mtime || st.modified.ns > newest_ns {
+                    newest_ns = st.modified.ns
+                    have_mtime = true
+                }
+            },
+            .None => (),
+        }
+    }
+    if !have_mtime { return 0.0 }
+    let age_ns = now_sec * 1_000_000_000 - newest_ns
+    if age_ns <= 0 { 0.0 } else { age_ns.to_f64() / 1_000_000_000.0 }
+}
+
+priv fn wh_read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn wh_read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn wh_check_dirty_via_index(wt_path: str, wt_git_dir: str) -> Option<bool> needs { std.sys.Fs, std.sys.Random } {
+    if wt_git_dir.is_empty() { return .None }
+    let index_path = wh_join_path(wt_git_dir, "index")
+    let idx_stat = try {
+        std.sys.Fs.stat(index_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let index_mtime_sec: i64 = idx_stat.modified.ns / 1_000_000_000
+    wh_check_dirty_via_index_at(wt_path, wt_git_dir, index_mtime_sec)
+}
+
+priv fn wh_check_dirty_via_index_at(
+    wt_path: str,
+    wt_git_dir: str,
+    index_mtime_sec: i64,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Random } {
+    if wt_git_dir.is_empty() { return .None }
+    let index_path = wh_join_path(wt_git_dir, "index")
+
+    let raw_bytes = try {
+        std.sys.Fs.read(index_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let data = raw_bytes.view_of()
+    let data_len = data.len()
+    if data_len < 12u64 { return .None }
+    if data[0u64] != 0x44u8 || data[1u64] != 0x49u8 || data[2u64] != 0x52u8 || data[3u64] != 0x43u8 {
+        return .None
+    }
+    let version = wh_read_u32_be(data, 4u64)
+    if version != 2u32 && version != 3u32 {
+        return .None
+    }
+    let entry_count = wh_read_u32_be(data, 8u64).to_u64()
+
+    let tracked_paths = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let tracked_dirs = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+
+    let offset: u64 = 12u64
+    for _ in 0u64..entry_count {
+        let entry_start = offset
+        if entry_start + 62u64 > data_len { return .None }
+        let mtime_sec = wh_read_u32_be(data, entry_start + 8u64)
+        let _mtime_nsec = wh_read_u32_be(data, entry_start + 12u64)
+        let mode = wh_read_u32_be(data, entry_start + 24u64)
+        let file_size = wh_read_u32_be(data, entry_start + 36u64)
+        let flags = wh_read_u16_be(data, entry_start + 60u64)
+
+        // Non-zero stage bits indicate merge conflict.
+        if ((flags >> 12u16) & 3u16) != 0u16 {
+            return .None
+        }
+        // Let git handle symlinks (0120000 = 0xA000) and gitlinks/submodules (0160000 = 0xE000).
+        let mode_type = mode & 0xF000u32
+        if mode_type == 0xA000u32 || mode_type == 0xE000u32 {
+            return .None
+        }
+
+        let path_start = entry_start + 62u64
+        if version == 3u32 && (flags & 0x4000u16) != 0u16 {
+            if entry_start + 64u64 > data_len { return .None }
+            let ext_flags = wh_read_u16_be(data, entry_start + 62u64)
+            // skip-worktree (0x4000) or intent-to-add (0x2000)
+            if (ext_flags & 0x6000u16) != 0u16 {
+                return .None
+            }
+            path_start = entry_start + 64u64
+        }
+
+        let nul_pos = path_start
+        while nul_pos < data_len && data[nul_pos] != 0u8 {
+            nul_pos += 1u64
+        }
+        if nul_pos >= data_len || nul_pos == path_start {
+            return .None
+        }
+        let rel_path = std.text.from_utf8_lossy(data[path_start..nul_pos])
+        let padded_len = ((nul_pos - entry_start + 8u64) / 8u64) * 8u64
+        offset = entry_start + padded_len
+        if offset > data_len {
+            return .None
+        }
+
+        let full_path = wh_join_path(wt_path, rel_path)
+        let st = try {
+            std.sys.Fs.stat(full_path)?
+        } catch {
+            std.sys.IoError { .. } => return .Some(true),
+        }
+        let file_mtime_sec: i64 = st.modified.ns / 1_000_000_000
+        // Racy-git check: if file mtime >= index mtime, let git double-check.
+        if file_mtime_sec >= index_mtime_sec {
+            return .None
+        }
+        if st.len != file_size.to_u64() || file_mtime_sec != mtime_sec.to_i64() {
+            return .None
+        }
+
+        tracked_paths.insert(rel_path.clone(), true)
+        let rb: [u8] = rel_path
+        for k in 0u64..rb.len {
+            if rb[k] == 47u8 && k > 0u64 {
+                tracked_dirs.insert(rel_path[0u64..k].clone(), true)
+            }
+        }
+    }
+
+    // Walk worktree directory tree (skipping .git) to detect untracked files/dirs.
+    let stack_abs: Vec<str> = [wt_path.clone()]
+    let stack_rel: Vec<str> = [""]
+    let has_gitignore = false
+
+    while stack_abs.len() > 0u64 {
+        let abs_dir = stack_abs.pop() ?? ""
+        let rel_prefix = stack_rel.pop() ?? ""
+        if wh_exists_safe(wh_join_path(abs_dir, ".gitignore")) {
+            has_gitignore = true
+        }
+        let entries = try {
+            std.sys.Fs.list(abs_dir)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        for i in 0u64..entries.len() {
+            let name = entries[i].name.clone()
+            if name == ".git" { continue }
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                "${rel_prefix}/${name}"
+            }
+            let full = wh_join_path(abs_dir, name)
+            let st = try {
+                std.sys.Fs.stat(full)?
+            } catch {
+                std.sys.IoError { .. } => return .None,
+            }
+            if st.kind is .Dir {
+                if tracked_dirs.contains_str(rel) {
+                    stack_abs.push(full)
+                    stack_rel.push(rel)
+                } else if has_gitignore {
+                    return .None
+                } else {
+                    return .Some(true)
+                }
+            } else {
+                if !tracked_paths.contains_str(rel) {
+                    if has_gitignore {
+                        return .None
+                    }
+                    return .Some(true)
+                }
+            }
+        }
+    }
+
+    .Some(false)
+}
+
+priv fn wh_is_worktree_dirty(wt_path: str, wt_git_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    match wh_check_dirty_via_index(wt_path, wt_git_dir) {
+        .Some(dirty) => return dirty,
+        .None => (),
+    }
+    let args: [str] = ["status", "--porcelain"]
+    match wh_run_git(args, wt_path) {
+        .Some((code, stdout)) => {
+            if code != 0 {
+                // Fail closed: cannot prove clean.
+                true
+            } else {
+                !stdout.trim().is_empty()
+            }
+        },
+        .None => true,
+    }
+}
+
+priv fn wh_load_ancestry_cache(
+    cache_path: str,
+    mut cache: std.SecureMap<str, bool>,
+    mut lines_out: Vec<str>,
+) needs { std.sys.Fs } {
+    if cache_path.trim().is_empty() { return }
+    let .Some(text) = wh_read_text_opt(cache_path) else { return }
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let parts = line.split(" ")
+        if parts.len() != 3u64 { continue }
+        let base_sha = parts[0u64].trim()
+        let head_sha = parts[1u64].trim()
+        let flag = parts[2u64].trim()
+        if !wh_is_hex_sha(base_sha) || !wh_is_hex_sha(head_sha) { continue }
+        if flag != "0" && flag != "1" { continue }
+        let key = "${base_sha} ${head_sha}"
+        if !cache.contains_str(key) {
+            cache.insert(key, flag == "1")
+            lines_out.push("${base_sha} ${head_sha} ${flag}")
+        }
+    }
+}
+
+priv fn wh_save_ancestry_cache(cache_path: str, lines: Vec<str>) -> bool needs { std.sys.Fs } {
+    if cache_path.trim().is_empty() { return false }
+    let parent = wh_parent_path(cache_path)
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    let body = "${std.text.join(lines, "\n")}\n"
+    try {
+        std.sys.Fs.write_atomic(cache_path, std.bytes.of_str(body).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn wh_is_commit_merged(repo_path: str, head: str, base_ref: str, base_head: str) -> bool needs { std.sys.Process } {
+    if head.is_empty() || base_head.is_empty() {
+        // Fail closed: cannot prove merged without known commits.
+        return false
+    }
+    if head == base_head {
+        return true
+    }
+    let target = if base_head.is_empty() { base_ref.clone() } else { base_head.clone() }
+    let args: [str] = ["merge-base", "--is-ancestor", head.clone(), target]
+    match wh_run_git(args, repo_path) {
+        .Some((code, _)) => code == 0,
+        .None => false,
+    }
+}
+
+pub fn run_worktree_scan(
+    repo_path: str,
+    shifts_dir: str,
+    base_ref: str,
+    min_age_sec: f64,
+    protected_branches: [str],
+    active_paths: [str],
+    now_sec: i64,
+    ancestry_cache_path: str,
+) -> WorktreeScanResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    let start_ns = std.sys.Clock.wall().ns
+    let effective_base_ref = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() }
+    let effective_min_age = if min_age_sec < 0.0 { 0.0 } else { min_age_sec }
+
+    let protected_set = std.SecureMap.new<str, bool>()?
+    if protected_branches.len() == 0u64 {
+        protected_set.insert("main", true)
+        protected_set.insert("master", true)
+    } else {
+        for i in 0u64..protected_branches.len() {
+            let b = protected_branches[i].trim()
+            if !b.is_empty() {
+                protected_set.insert(b, true)
+            }
+        }
+    }
+
+    let ownership = wh_collect_active_shift_info(repo_path, shifts_dir)?
+    let all_active_paths = ownership.active_paths
+    for i in 0u64..active_paths.len() {
+        let p = active_paths[i].trim()
+        if !p.is_empty() {
+            all_active_paths.insert(wh_normalize_path(p), true)
+        }
+    }
+
+    let base_head = ""
+    let raw_entries: Vec<RawWorktreeEntry> = []
+    let git_dirs = wh_discover_git_dirs(repo_path)
+    match git_dirs {
+        .Some((git_dir, common_dir, main_wt_path)) => {
+            if effective_base_ref == "HEAD" {
+                let (h, _) = wh_read_head_file(git_dir, common_dir)
+                base_head = h
+            } else {
+                base_head = wh_resolve_ref_fs(git_dir, common_dir, effective_base_ref)
+            }
+            if base_head.is_empty() {
+                let rev_args: [str] = ["rev-parse", "--verify", effective_base_ref.clone()]
+                match wh_run_git(rev_args, repo_path) {
+                    .Some((code, stdout)) => {
+                        if code == 0 { base_head = stdout.trim() }
+                    },
+                    .None => (),
+                }
+            }
+            raw_entries = wh_discover_worktrees_fs(repo_path, git_dir, common_dir, main_wt_path)
+        },
+        .None => {
+            let end_ns = std.sys.Clock.wall().ns
+            let elapsed_ms = if end_ns > start_ns { (end_ns - start_ns).to_f64() / 1_000_000.0 } else { 0.0 }
+            return WorktreeScanResult {
+                ok: false,
+                repo_path: repo_path.clone(),
+                base_ref: effective_base_ref,
+                base_head: "",
+                total_worktrees: 0u64,
+                stale_merged_candidates: [],
+                skipped_keys: [],
+                skipped_vals: [],
+                worktrees: [],
+                elapsed_ms,
+                epoch_sec: now_sec,
+            }
+        },
+    }
+
+    let records: Vec<WorktreeHygieneRecord> = []
+    let stale_candidates: Vec<str> = []
+    let skipped_keys: Vec<str> = []
+    let skipped_vals: Vec<str> = []
+
+    let ancestry_cache = std.SecureMap.new<str, bool>()?
+    let ancestry_cache_lines: Vec<str> = []
+    let ancestry_cache_dirty = false
+    wh_load_ancestry_cache(ancestry_cache_path, mut ancestry_cache, mut ancestry_cache_lines)
+
+    let batch_merged_loaded = false
+    let batch_merged_shas = std.SecureMap.new<str, bool>()?
+
+    for i in 0u64..raw_entries.len() {
+        let entry = raw_entries[i]
+        let exists = wh_exists_safe(entry.path)
+        let age_seconds = if exists { wh_worktree_age_seconds(entry.path, now_sec) } else { 0.0 }
+        let norm_wt = wh_normalize_path(entry.path)
+
+        let is_dirty = false
+        let is_merged = false
+
+        // Lazy short-circuit guards FIRST: preserve exact protected_reason priority
+        // without spawning git or scanning indexes for already-protected worktrees.
+        let protected_reason: Option<str> = if entry.is_main {
+            .Some("main_worktree")
+        } else if ownership.ownership_error {
+            .Some("ownership_discovery_failed")
+        } else if entry.is_locked {
+            .Some("locked_worktree")
+        } else if !entry.branch.is_empty() && protected_set.contains_str(entry.branch) {
+            .Some("protected_branch:${entry.branch}")
+        } else if all_active_paths.contains_str(norm_wt)
+            || (!entry.branch.is_empty() && ownership.active_branches.contains_str(entry.branch)) {
+            .Some("active_worktree")
+        } else if !exists {
+            .Some("missing_directory")
+        } else {
+            is_dirty = wh_is_worktree_dirty(entry.path, entry.git_dir)
+            if is_dirty {
+                .Some("dirty_worktree")
+            } else {
+                // Fast path 1: exact HEAD match
+                if !entry.head.is_empty() && !base_head.is_empty() && entry.head == base_head {
+                    is_merged = true
+                } else if !entry.head.is_empty() && !base_head.is_empty() {
+                    let cache_key = "${base_head} ${entry.head}"
+                    match ancestry_cache.get_cloned_str(cache_key) {
+                        .Some(cached) => {
+                            is_merged = cached
+                        },
+                        .None => {
+                            // Fast path 3: single-call batch merged check on first cold miss
+                            if !batch_merged_loaded {
+                                batch_merged_loaded = true
+                                let batch_args: [str] = [
+                                    "for-each-ref",
+                                    "--format=%(objectname)",
+                                    "--merged",
+                                    base_head.clone(),
+                                ]
+                                match wh_run_git(batch_args, repo_path) {
+                                    .Some((code, stdout)) => {
+                                        if code == 0 {
+                                            let shas = stdout.lines()
+                                            for s in 0u64..shas.len() {
+                                                let sha = shas[s].trim()
+                                                if wh_is_hex_sha(sha) {
+                                                    batch_merged_shas.insert(sha, true)
+                                                }
+                                            }
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                            if batch_merged_shas.contains_str(entry.head) {
+                                is_merged = true
+                            } else {
+                                is_merged = wh_is_commit_merged(repo_path, entry.head, effective_base_ref, base_head)
+                            }
+                            ancestry_cache.insert(cache_key.clone(), is_merged)
+                            let flag_str = if is_merged { "1" } else { "0" }
+                            ancestry_cache_lines.push("${cache_key} ${flag_str}")
+                            ancestry_cache_dirty = true
+                        },
+                    }
+                } else {
+                    is_merged = false
+                }
+
+                if !is_merged {
+                    .Some("unmerged_worktree")
+                } else if effective_min_age > 0.0 && age_seconds < effective_min_age {
+                    .Some("recent_worktree")
+                } else if !entry.branch.is_empty() && !base_head.is_empty() && entry.head == base_head {
+                    .Some("fresh_branch_no_commits")
+                } else {
+                    .None
+                }
+            }
+        }
+
+        match protected_reason {
+            .Some(reason) => {
+                skipped_keys.push(entry.path.clone())
+                skipped_vals.push(reason.clone())
+            },
+            .None => {
+                stale_candidates.push(entry.path.clone())
+            },
+        }
+
+        records.push(WorktreeHygieneRecord {
+            path: entry.path.clone(),
+            head: entry.head.clone(),
+            branch: entry.branch.clone(),
+            is_main: entry.is_main,
+            is_dirty,
+            is_merged,
+            exists,
+            is_locked: entry.is_locked,
+            age_seconds,
+            protected_reason,
+        })
+    }
+
+    if ancestry_cache_dirty && !ancestry_cache_path.trim().is_empty() {
+        let _ = wh_save_ancestry_cache(ancestry_cache_path, ancestry_cache_lines)
+    }
+
+    let end_ns = std.sys.Clock.wall().ns
+    let elapsed_ms = if end_ns > start_ns { (end_ns - start_ns).to_f64() / 1_000_000.0 } else { 0.0 }
+
+    WorktreeScanResult {
+        ok: true,
+        repo_path: repo_path.clone(),
+        base_ref: effective_base_ref,
+        base_head,
+        total_worktrees: records.len(),
+        stale_merged_candidates: stale_candidates,
+        skipped_keys,
+        skipped_vals,
+        worktrees: records,
+        elapsed_ms,
+        epoch_sec: now_sec,
+    }
+}
+
+priv fn wh_push_json_str(mut buf: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut buf, s, opts)
+}
+
+pub fn encode_worktree_scan_json(res: WorktreeScanResult) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"ok\":")
+    buf.push_str(if res.ok { "true" } else { "false" })
+    buf.push_str(",\"schema_version\":")
+    wh_push_json_str(mut buf, WH_SCHEMA_VERSION)
+    buf.push_str(",\"backend\":")
+    wh_push_json_str(mut buf, WH_BACKEND)
+    buf.push_str(",\"repo_path\":")
+    wh_push_json_str(mut buf, res.repo_path)
+    buf.push_str(",\"base_ref\":")
+    wh_push_json_str(mut buf, res.base_ref)
+    buf.push_str(",\"base_head\":")
+    wh_push_json_str(mut buf, res.base_head)
+    buf.push_str(",\"total_worktrees\":")
+    buf.push_u64(res.total_worktrees)
+    buf.push_str(",\"stale_merged_candidates\":[")
+    for i in 0u64..res.stale_merged_candidates.len() {
+        if i > 0u64 { buf.push_str(",") }
+        wh_push_json_str(mut buf, res.stale_merged_candidates[i])
+    }
+    buf.push_str("],\"skipped_protected\":{")
+    for i in 0u64..res.skipped_keys.len() {
+        if i > 0u64 { buf.push_str(",") }
+        wh_push_json_str(mut buf, res.skipped_keys[i])
+        buf.push_str(":")
+        wh_push_json_str(mut buf, res.skipped_vals[i])
+    }
+    buf.push_str("},\"worktrees\":[")
+    for i in 0u64..res.worktrees.len() {
+        if i > 0u64 { buf.push_str(",") }
+        let w = res.worktrees[i]
+        buf.push_str("{\"path\":")
+        wh_push_json_str(mut buf, w.path)
+        buf.push_str(",\"head\":")
+        wh_push_json_str(mut buf, w.head)
+        buf.push_str(",\"branch\":")
+        wh_push_json_str(mut buf, w.branch)
+        buf.push_str(",\"is_main\":")
+        buf.push_str(if w.is_main { "true" } else { "false" })
+        buf.push_str(",\"is_dirty\":")
+        buf.push_str(if w.is_dirty { "true" } else { "false" })
+        buf.push_str(",\"is_merged\":")
+        buf.push_str(if w.is_merged { "true" } else { "false" })
+        buf.push_str(",\"exists\":")
+        buf.push_str(if w.exists { "true" } else { "false" })
+        buf.push_str(",\"is_locked\":")
+        buf.push_str(if w.is_locked { "true" } else { "false" })
+        buf.push_str(",\"age_seconds\":")
+        buf.push_str("${w.age_seconds}")
+        buf.push_str(",\"protected_reason\":")
+        match w.protected_reason {
+            .Some(r) => wh_push_json_str(mut buf, r),
+            .None => buf.push_str("null"),
+        }
+        buf.push_str("}")
+    }
+    buf.push_str("],\"elapsed_ms\":")
+    buf.push_str("${res.elapsed_ms}")
+    buf.push_str(",\"epoch_sec\":")
+    buf.push_i64(res.epoch_sec)
+    buf.push_str("}")
+    try { std.bytes.Bytes.into_str(move buf)? } catch { std.Malformed { .. } => "{}" }
+}
+
+// Read-only heartbeat shift scan for `autopilot-tick --dry-run`.
+// Never mutates inbox or state files.
+pub fn scan_shifts_dry_run(
+    shifts_dir: str,
+    now_sec: i64,
+    nudge_sec: i64,
+    rescue_sec: i64,
+) -> ScanReceipt needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let actions: Vec<ScanAction> = []
+    if !is_safe_no_symlink_path(shifts_dir) || !wh_is_dir_safe(shifts_dir) {
+        return ScanReceipt {
+            ok: true,
+            scanned_cards: 0u64,
+            waiting_parents_protected: 0u64,
+            post_child_done_grace_protected: 0u64,
+            standing_by_protected: 0u64,
+            nudged_120s: 0u64,
+            alerted_240s: 0u64,
+            false_reaps: 0u64,
+            actions,
+        }
+    }
+
+    let entries = std.sys.Fs.list(shifts_dir)?
+    let scanned_cards: u64 = 0u64
+    let waiting_parents_protected: u64 = 0u64
+    let standing_by_protected: u64 = 0u64
+    let nudged_120s: u64 = 0u64
+    let alerted_240s: u64 = 0u64
+
+    let cids: Vec<str> = []
+    let parent_cids: Vec<str> = []
+    let roles: Vec<str> = []
+    let levels: Vec<str> = []
+    let statuses: Vec<str> = []
+    let silences: Vec<i64> = []
+    let canceleds: Vec<bool> = []
+    let standings: Vec<bool> = []
+    let actives: Vec<bool> = []
+    let child_counts = std.SecureMap.new<str, u64>()?
+
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if !wh_ends_with(name, ".json") { continue }
+        let full = wh_join_path(shifts_dir, name)
+        if !ensure_no_symlink_ancestors(shifts_dir, full) { continue }
+        let .Some(text) = wh_read_text_opt(full) else { continue }
+        let data_opt: Option<std.SecureMap<str, std.json.Value>> = try {
+            Option.Some(std.json.decode_secure_map<std.json.Value>(text)?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(data) = data_opt else { continue }
+        let cid = wh_json_get_str(data, "cid")
+        if cid.is_empty() { cid = wh_json_get_str(data, "conversation_id") }
+        if cid.is_empty() { continue }
+        let retired = wh_json_get_bool(data, "retired", false)
+        let active_flag = wh_json_get_bool(data, "active", true)
+        let status = wh_json_get_str(data, "status")
+        let is_active = !retired && active_flag && !wh_is_retired_status(status)
+        let parent_cid = wh_json_get_str(data, "parent_cid")
+        if is_active && !parent_cid.is_empty() {
+            let prev = child_counts.get_cloned_str(parent_cid) ?? 0u64
+            child_counts.insert(parent_cid.clone(), prev + 1u64)
+        }
+        let silence: i64 = match data.get_view_str("silence_age_sec") {
+            .Some(v) => match v {
+                .Number { value } => try { std.num.parse_i64(value.text)? } catch {
+                    std.Malformed { .. } => 0,
+                    std.Overflow { .. } => 0,
+                },
+                _ => 0,
+            },
+            .None => 0,
+        }
+        let is_standing = wh_json_get_bool(data, "standing_by", false)
+            || wh_ascii_lower(status.trim()) == "standing_by"
+        let is_canceled = wh_json_get_bool(data, "canceled", false)
+
+        cids.push(cid)
+        parent_cids.push(parent_cid)
+        roles.push(wh_json_get_str(data, "role"))
+        levels.push(wh_json_get_str(data, "level"))
+        statuses.push(status)
+        silences.push(silence)
+        canceleds.push(is_canceled)
+        standings.push(is_standing)
+        actives.push(is_active)
+    }
+
+    for i in 0u64..cids.len() {
+        if !actives[i] { continue }
+        let level_low = wh_ascii_lower(levels[i].trim())
+        if level_low == "l0" { continue }
+        scanned_cards += 1u64
+        let cid = cids[i]
+        let silence = silences[i]
+        if silence < nudge_sec { continue }
+        if standings[i] {
+            standing_by_protected += 1u64
+            actions.push(ScanAction {
+                cid: cid.clone(),
+                parent_cid: parent_cids[i].clone(),
+                role: roles[i].clone(),
+                level: levels[i].clone(),
+                status: "standing_by",
+                action: "would_skip_standing_by",
+                silence_age_sec: silence,
+                effective_silence_sec: silence,
+                latest_child_done_ts: 0,
+                canceled: canceleds[i],
+                active_child_cids: [],
+                alert_path: "",
+            })
+            continue
+        }
+        let active_kids = child_counts.get_cloned_str(cid) ?? 0u64
+        if active_kids > 0u64 {
+            waiting_parents_protected += 1u64
+            actions.push(ScanAction {
+                cid: cid.clone(),
+                parent_cid: parent_cids[i].clone(),
+                role: roles[i].clone(),
+                level: levels[i].clone(),
+                status: "waiting_on_active_child",
+                action: "would_skip_waiting_on_active_child",
+                silence_age_sec: silence,
+                effective_silence_sec: silence,
+                latest_child_done_ts: 0,
+                canceled: canceleds[i],
+                active_child_cids: [],
+                alert_path: "",
+            })
+            continue
+        }
+        if silence >= rescue_sec {
+            alerted_240s += 1u64
+            actions.push(ScanAction {
+                cid: cid.clone(),
+                parent_cid: parent_cids[i].clone(),
+                role: roles[i].clone(),
+                level: levels[i].clone(),
+                status: statuses[i].clone(),
+                action: "would_alert_parent_240s",
+                silence_age_sec: silence,
+                effective_silence_sec: silence,
+                latest_child_done_ts: 0,
+                canceled: canceleds[i],
+                active_child_cids: [],
+                alert_path: "",
+            })
+        } else {
+            nudged_120s += 1u64
+            actions.push(ScanAction {
+                cid: cid.clone(),
+                parent_cid: parent_cids[i].clone(),
+                role: roles[i].clone(),
+                level: levels[i].clone(),
+                status: statuses[i].clone(),
+                action: "would_nudge",
+                silence_age_sec: silence,
+                effective_silence_sec: silence,
+                latest_child_done_ts: 0,
+                canceled: canceleds[i],
+                active_child_cids: [],
+                alert_path: "",
+            })
+        }
+    }
+
+    let _ = now_sec
+    ScanReceipt {
+        ok: true,
+        scanned_cards,
+        waiting_parents_protected,
+        post_child_done_grace_protected: 0u64,
+        standing_by_protected,
+        nudged_120s,
+        alerted_240s,
+        false_reaps: 0u64,
+        actions,
+    }
+}
+
+priv fn encode_autopilot_tick_json(
+    dry_run: bool,
+    heartbeat_json: str,
+    hygiene_json: str,
+    ok: bool,
+    elapsed_ms: f64,
+    epoch_sec: i64,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"ok\":")
+    buf.push_str(if ok { "true" } else { "false" })
+    buf.push_str(",\"schema_version\":")
+    wh_push_json_str(mut buf, WH_SCHEMA_VERSION)
+    buf.push_str(",\"backend\":")
+    wh_push_json_str(mut buf, WH_BACKEND)
+    buf.push_str(",\"dry_run\":")
+    buf.push_str(if dry_run { "true" } else { "false" })
+    buf.push_str(",\"heartbeat\":")
+    buf.push_str(heartbeat_json)
+    buf.push_str(",\"worktree_hygiene\":")
+    buf.push_str(hygiene_json)
+    buf.push_str(",\"elapsed_ms\":")
+    buf.push_str("${elapsed_ms}")
+    buf.push_str(",\"epoch_sec\":")
+    buf.push_i64(epoch_sec)
+    buf.push_str("}")
+    try { std.bytes.Bytes.into_str(move buf)? } catch { std.Malformed { .. } => "{}" }
+}

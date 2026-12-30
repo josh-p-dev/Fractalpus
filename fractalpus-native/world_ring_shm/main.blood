@@ -2,7 +2,7 @@
 /// Zero `std.Unsafe`, zero unaudited crypto, HashDoS-safe `std.SecureMap` on untrusted JSON.
 namespace world_ring_shm
 
-priv const VERSION_STR: str = "fractalpus-world-ring-shm 0.1.0 (blood 0.0.23)"
+priv const VERSION_STR: str = "fractalpus-world-ring-shm"
 
 priv fn usage_str() -> str {
     "usage: world_ring_shm <command> [args]\ncommands:\n  hash-tile <seat_id> <x> <y> <w> <h> <delta_digest>\n  layout <available_ram_bytes> [ram_budget_fraction_bps]\n  verify-epoch <capacity> <e1,e2,...>\n  push [<seat_id> <x> <y> <w> <h> <delta_digest> [payload_bytes] [timestamp_us] [perception_only] [capacity]] (or JSON on stdin)\n  read [<slot_index> [capacity]] (or JSON on stdin)\n  bench [seats] [ops_per_seat]\n  self-test\n  stdin (dispatch JSON op on stdin)\n  version | --version | -V | --help | -h"

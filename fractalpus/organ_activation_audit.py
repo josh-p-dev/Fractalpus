@@ -608,18 +608,31 @@ def run_organ_activation_audit(
         config_override,
         shipped_config_override,
     )
-    has_prior_waves = _has_prior_wave_receipts(root)
 
     records = _select_organ_records(organ_ids)
     selected_organ_ids = [rec["id"] for rec in records]
 
-    # Pre-activate core organ bridges before L4 probes run so live receipts exist on first run.
+    is_fractalpus_source_repo = (
+        (root / "pyproject.toml").is_file()
+        and (root / "fractalpus" / "__init__.py").is_file()
+    )
+    should_activate_bridges = (
+        not strict_wiring
+        and is_fractalpus_source_repo
+        and organ_ids is None
+        and config_override is None
+        and shipped_config_override is None
+    )
+
+    # Pre-activate core organ bridges on the Fractalpus source repo before L4 probes run.
     bridge_activation_report: dict[str, Any] | None = None
-    if not strict_wiring:
+    if should_activate_bridges:
         bridge_activation_report = activate_core_organ_bridges(
             root,
             organ_ids=selected_organ_ids,
         )
+
+    has_prior_waves = _has_prior_wave_receipts(root)
 
     init_res: dict[str, Any] | None = None
     if include_downstream_init:
@@ -666,7 +679,7 @@ def run_organ_activation_audit(
         for oid in selected_organ_ids
         if effective_work_summary["per_organ"].get(oid, {}).get("invoked", 0) == 0
     ]
-    if missing_live_organs and not strict_wiring:
+    if missing_live_organs and should_activate_bridges:
         bridge_activation_report = activate_core_organ_bridges(
             root,
             organ_ids=missing_live_organs,

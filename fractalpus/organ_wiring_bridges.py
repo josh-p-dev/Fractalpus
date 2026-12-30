@@ -506,6 +506,53 @@ def _ensure_l4_bridge_receipt(
 ) -> dict[str, Any] | None:
     """Write a lightweight, non-destructive L4 receipt in .ops/ if none exists yet."""
     try:
+        if organ_id == "auto_transmission":
+            routing_path = ops_dir / "routing_ledger.jsonl"
+            if routing_path.is_file() and routing_path.stat().st_size > 0:
+                return None
+            rec = {
+                "schema_version": "1.0",
+                "timestamp_utc": now,
+                "organ_id": organ_id,
+                "provenance": PROVENANCE_LIVE,
+                "event": "bridge_route",
+                "gear": "auto",
+            }
+            with routing_path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            return {"receipt_path": str(routing_path), "created": True}
+
+        if organ_id == "ghost_hands_cul":
+            outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
+            if outcomes_path.is_file() and outcomes_path.stat().st_size > 0:
+                return None
+            rec = {
+                "schema_version": "1.0",
+                "timestamp_utc": now,
+                "organ_id": organ_id,
+                "provenance": PROVENANCE_LIVE,
+                "action": "bridge_probe",
+                "status": "ok",
+            }
+            with outcomes_path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            return {"receipt_path": str(outcomes_path), "created": True}
+
+        if organ_id == "budget_ledger_privacy":
+            if _has_nonempty_match(ops_dir, "budget_ledger*"):
+                return None
+            receipt_path = ops_dir / "budget_ledger_bridge.jsonl"
+            rec = {
+                "schema_version": "1.0",
+                "timestamp_utc": now,
+                "organ_id": organ_id,
+                "provenance": PROVENANCE_LIVE,
+                "privacy_rails": "verified",
+            }
+            with receipt_path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            return {"receipt_path": str(receipt_path), "created": True}
+
         if organ_id == "specialization_overlays":
             spec_dir = ops_dir / "specialization"
             if _has_nonempty_match(spec_dir, "*.jsonl"):

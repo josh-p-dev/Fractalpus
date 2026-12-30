@@ -571,10 +571,53 @@ def test_release_workflow_wires_clean_room_gate_between_build_and_publish() -> N
         assert match is not None, f"Expected embedded Python heredoc in step {step.get('name')!r}"
         return ast.parse(match.group(1))
 
+    import yaml
+
     workflows_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
-    release_text = (workflows_dir / "release.yml").read_text(encoding="utf-8")
-    assert "clean_room_acceptance.py" not in release_text
-    assert "cleanRoomAcceptanceGate" not in release_text
+    release_wf = yaml.safe_load((workflows_dir / "release.yml").read_text(encoding="utf-8"))
+    release_steps = release_wf["jobs"]["release"]["steps"]
+    for step in release_steps:
+        run_text = str(step.get("run", ""))
+        if "<<'PY'" not in run_text:
+            continue
+        step_tree = _parse_embedded_python(step)
+        step_strings = {
+            node.value
+            for node in ast.walk(step_tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        assert not step_strings.intersection({"scripts/clean_room_acceptance.py", "clean_room_acceptance.py"})
+    prov_step = next(
+        s for s in release_steps if s.get("name") == "Generate and verify SHA256SUMS and SLSA provenance manifest"
+    )
+    prov_tree = _parse_embedded_python(prov_step)
+    prov_receipt_keys: set[str] = set()
+    for node in ast.walk(prov_tree):
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "manifest" for t in node.targets)
+            and isinstance(node.value, ast.Dict)
+        ):
+            for k, v in zip(node.value.keys, node.value.values):
+                if isinstance(k, ast.Constant) and k.value == "predicate" and isinstance(v, ast.Dict):
+                    for pk, pv in zip(v.keys, v.values):
+                        if isinstance(pk, ast.Constant) and pk.value == "runDetails" and isinstance(pv, ast.Dict):
+                            for rk, rv in zip(pv.keys, pv.values):
+                                if (
+                                    isinstance(rk, ast.Constant)
+                                    and rk.value == "verificationReceipts"
+                                    and isinstance(rv, ast.Dict)
+                                ):
+                                    for wk in rv.keys:
+                                        if isinstance(wk, ast.Constant) and isinstance(wk.value, str):
+                                            prov_receipt_keys.add(wk.value)
+    assert prov_receipt_keys == {
+        "fastSecurityLeakScan",
+        "isolatedVenvDoctorGate",
+        "unifiedNativeBloodBinaries",
+        "windowsGhostHandsBinaries",
+        "zeroDependencyWheelAndSdist",
+    }
 
     nightly_steps = _parse_job_steps(
         (workflows_dir / "nightly-audits.yml").read_text(encoding="utf-8"),

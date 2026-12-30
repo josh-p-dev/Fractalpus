@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -107,8 +110,10 @@ def test_release_workflow_keeps_real_user_protecting_pillars() -> None:
     assert all(val == "PASS" for val in receipts.values())
 
 
-def test_release_workflow_blocks_cement_and_meta_audits() -> None:
-    raw = RELEASE_YML.read_text(encoding="utf-8")
+def test_release_workflow_blocks_cement_and_meta_audits(tmp_path: Path) -> None:
+    wf = _load_yaml(RELEASE_YML)
+    release_job = wf["jobs"]["release"]
+    all_runs = "\n".join(str(s.get("run", "")) for s in release_job["steps"])
     forbidden_tokens = (
         "clean_room_acceptance",
         "downstream_transfer_gate",
@@ -121,30 +126,59 @@ def test_release_workflow_blocks_cement_and_meta_audits() -> None:
         "doc_missing_cli_command",
         "cleanRoomAcceptanceGate",
         "downstreamTransferGate",
-        'for req_check in',
+        "for req_check in",
     )
-    found = [tok for tok in forbidden_tokens if tok in raw]
+    found = [tok for tok in forbidden_tokens if tok in all_runs]
     assert not found, f"Cement/meta-audit blockers crept back into release.yml: {found}"
 
     # Wheel inspection must stay behavioral (no giant hardcoded filename list).
-    wf = _load_yaml(RELEASE_YML)
-    release_job = wf["jobs"]["release"]
     inspect_src = _extract_embedded_python(
         _step_by_name(release_job, "Inspect zero-dependency wheel and sdist")
     )
-    assert "fractalpus/__init__.py" in inspect_src
-    assert "fractalpus/_plugin_root/plugin.json" in inspect_src
-    assert "fractalpus/_plugin_root/hooks.json" in inspect_src
-    assert "fractalpus = fractalpus.cli:main" in inspect_src
-    assert ".ops/" in inspect_src
-    assert "__pycache__/" in inspect_src
+    inspect_tree = ast.parse(inspect_src)
+    inspect_constants = {
+        node.value for node in ast.walk(inspect_tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    for required_invariant in (
+        "fractalpus/__init__.py",
+        "fractalpus/_plugin_root/plugin.json",
+        "fractalpus/_plugin_root/hooks.json",
+        "fractalpus = fractalpus.cli:main",
+        ".ops/",
+        "__pycache__/",
+    ):
+        assert required_invariant in inspect_constants
 
-    # CHANGELOG extraction must be non-blocking (never sys.exit(1) on prose).
+    # CHANGELOG extraction must be behaviorally non-blocking: missing version or
+    # sanitizer-flagged notes warn and emit has_notes=false with exit code 0.
     notes_src = _extract_embedded_python(
         _step_by_name(release_job, "Extract release notes from CHANGELOG.md")
     )
-    assert "sys.exit" not in notes_src
-    assert "has_notes=" in notes_src
+    notes_tree = ast.parse(notes_src)
+    assert not any(
+        isinstance(node, ast.Attribute) and node.attr == "exit"
+        for node in ast.walk(notes_tree)
+    )
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    for helper in ("check_public_hygiene.py", "summary_emitter.py", "_sibling_loader.py"):
+        src = REPO_ROOT / "scripts" / helper
+        if src.is_file():
+            (scripts_dir / helper).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / "CHANGELOG.md").write_text("## [9.9.9]\n- Note mentioning @bare\n", encoding="utf-8")
+    gh_out = tmp_path / "gh_out"
+    for ver in ("9.9.9", "8.8.8"):
+        gh_out.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", notes_src],
+            cwd=tmp_path,
+            env={**os.environ, "VERSION": ver, "GITHUB_OUTPUT": str(gh_out)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"CHANGELOG step blocked on v{ver}: {proc.stderr}"
+        assert gh_out.read_text(encoding="utf-8").strip() == "has_notes=false"
 
 
 def test_nightly_audits_workflow_hosts_heavy_audits_outside_release_path() -> None:

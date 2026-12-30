@@ -76,6 +76,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "input_lease_arbiter",
         "memory_cone_s0",
         "disjoint_glob_s0",
+        "multi_repo_hub_s0",
         "sys_ffi",
         "cli",
     ]
@@ -157,6 +158,7 @@ priv fn capabilities_json() -> str needs {} {
             "smartscript-seal-s0",
             "input-lease-arbiter",
             "memory-cone-s0",
+            "multi-repo-hub-s0",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),

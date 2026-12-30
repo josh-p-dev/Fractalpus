@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -368,6 +369,137 @@ def list_enrolled_repos(
     return [dict(v) for v in repos.values() if isinstance(v, dict)]
 
 
+def resolve_multi_repo_hub_s0_bin(
+    repo_root: Path | str | None = None,
+) -> tuple[Path, bool] | None:
+    """Locate the compiled ``multi_repo_hub_s0`` Blood binary or unified CLI.
+
+    Returns ``(binary_path, is_unified_cli)`` or ``None`` if no binary is built.
+    """
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path(__file__).resolve().parents[2]
+    suffix = ".exe" if os.name == "nt" else ""
+    candidates: tuple[tuple[Path, bool], ...] = (
+        (root / "fractalpus-native" / "multi_repo_hub_s0" / f"multi_repo_hub_s0{suffix}", False),
+        (root / "fractalpus-native" / "cli" / f"fractalpus_cli{suffix}", True),
+        (root / "fractalpus-native" / "multi_repo_hub_s0" / "target" / "release" / f"multi_repo_hub_s0{suffix}", False),
+        (root / "fractalpus-native" / "target" / "release" / f"multi_repo_hub_s0{suffix}", False),
+        (root / "fractalpus-native" / "target" / "release" / f"fractalpus-native{suffix}", True),
+        (root / "fractalpus-native" / "multi_repo_hub_s0" / "target" / "debug" / f"multi_repo_hub_s0{suffix}", False),
+        (root / "fractalpus-native" / "target" / "debug" / f"multi_repo_hub_s0{suffix}", False),
+        (root / "fractalpus-native" / "target" / "debug" / f"fractalpus-native{suffix}", True),
+    )
+    for path, is_unified in candidates:
+        if path.is_file():
+            return (path, is_unified)
+    return None
+
+
+def _aggregate_hub_state_python(state_path: Path) -> dict[str, Any]:
+    """Pure-Python fallback aggregator for multi-repo hub state (zero invented caps)."""
+    registry = _load_registry(state_path)
+    repos = registry.get("repos") or {}
+    enrolled = 0
+    active = 0
+    degraded = 0
+    total_ticks = 0
+    total_errors = 0
+
+    for entry in repos.values():
+        if not isinstance(entry, dict):
+            continue
+        enrolled += 1
+        status = str(entry.get("status") or "").strip().lower()
+        errors = entry.get("last_errors")
+        err_count = len(errors) if isinstance(errors, list) else 0
+        total_errors += err_count
+        try:
+            total_ticks += int(entry.get("tick_count") or 0)
+        except (TypeError, ValueError):
+            pass
+
+        if status in ("degraded", "error", "failed") or err_count > 0:
+            degraded += 1
+        else:
+            active += 1
+
+    hud_status = "degraded" if degraded > 0 else "healthy"
+    return {
+        "ok": True,
+        "crate": "multi_repo_hub_s0",
+        "zero_gil": False,
+        "enrolled_repos_count": enrolled,
+        "active_repos_count": active,
+        "degraded_repos_count": degraded,
+        "total_tick_count": total_ticks,
+        "total_error_count": total_errors,
+        "hud_status": hud_status,
+        "used_native": False,
+        "backend": "python_fallback",
+    }
+
+
+def aggregate_hub_state_s0(
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Aggregate multi-repo hub state via native Blood ``multi_repo_hub_s0`` or Python fallback.
+
+    Zero invented caps: aggregates over all enrolled repositories in ``state_path``.
+    """
+    t0 = time.perf_counter()
+    paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+    resolved_state = paths["state"]
+
+    if prefer_native:
+        resolved_bin = resolve_multi_repo_hub_s0_bin(repo_root=repo_root)
+        if resolved_bin is not None:
+            bin_path, is_unified = resolved_bin
+            cmd = (
+                [str(bin_path), "multi-repo-hub-s0", "aggregate", str(resolved_state)]
+                if is_unified
+                else [str(bin_path), "aggregate", str(resolved_state)]
+            )
+            kwargs: dict[str, Any] = {}
+            if os.name == "nt":
+                kwargs["creationflags"] = 0x08000000
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                    **kwargs,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    if isinstance(data, dict) and data.get("ok") is True:
+                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                        return {
+                            "ok": True,
+                            "crate": str(data.get("crate") or "multi_repo_hub_s0"),
+                            "zero_gil": bool(data.get("zero_gil", True)),
+                            "enrolled_repos_count": int(data.get("enrolled_repos_count") or 0),
+                            "active_repos_count": int(data.get("active_repos_count") or 0),
+                            "degraded_repos_count": int(data.get("degraded_repos_count") or 0),
+                            "total_tick_count": int(data.get("total_tick_count") or 0),
+                            "total_error_count": int(data.get("total_error_count") or 0),
+                            "hud_status": str(data.get("hud_status") or "healthy"),
+                            "used_native": True,
+                            "backend": "blood_s0",
+                            "elapsed_ms": elapsed_ms,
+                        }
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+                LOGGER.debug("multi_repo_hub_s0 native fallback triggered: %s", exc)
+
+    result = _aggregate_hub_state_python(resolved_state)
+    result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+    return result
+
+
 def inspect_hub_status(
     repo_dir: Path | str | None = None,
     *,
@@ -393,6 +525,10 @@ def inspect_hub_status(
         "log_path": str(paths["log"]),
         "enrolled_repos_count": len(repos),
         "enrolled_repos": repos,
+        "hub_telemetry": aggregate_hub_state_s0(
+            state_path=paths["state"],
+            hub_dir=paths["dir"],
+        ),
     }
     if repo_dir is not None:
         key = _normalize_repo_key(repo_dir)

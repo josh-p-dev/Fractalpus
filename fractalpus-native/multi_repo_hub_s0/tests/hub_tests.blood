@@ -1,0 +1,50 @@
+namespace multi_repo_hub_s0
+
+test "health_json returns expected receipt" {
+    let h = health_json()
+    assert std.text.contains(h, "\"ok\":true")
+    assert std.text.contains(h, "\"crate\":\"multi_repo_hub_s0\"")
+    assert std.text.contains(h, "\"version\":\"0.1.0\"")
+    assert std.text.contains(h, "\"zero_gil\":true")
+}
+
+test "aggregate_registry_json handles 12 enrolled healthy repos" {
+    let raw = "{\"schema_version\":1,\"repos\":{\"r1\":{\"status\":\"active\",\"tick_count\":10,\"error_count\":0},\"r2\":{\"status\":\"active\",\"tick_count\":20,\"error_count\":0},\"r3\":{\"status\":\"healthy\",\"tick_count\":30,\"error_count\":0},\"r4\":{\"status\":\"active\",\"tick_count\":40,\"error_count\":0},\"r5\":{\"status\":\"active\",\"tick_count\":50,\"error_count\":0},\"r6\":{\"status\":\"active\",\"tick_count\":60,\"error_count\":0},\"r7\":{\"status\":\"active\",\"tick_count\":70,\"error_count\":0},\"r8\":{\"status\":\"active\",\"tick_count\":80,\"error_count\":0},\"r9\":{\"status\":\"active\",\"tick_count\":90,\"error_count\":0},\"r10\":{\"status\":\"active\",\"tick_count\":100,\"error_count\":0},\"r11\":{\"status\":\"active\",\"tick_count\":110,\"error_count\":0},\"r12\":{\"status\":\"active\",\"tick_count\":120,\"error_count\":0}}}"
+    let out = aggregate_registry_json(raw)
+    assert std.text.contains(out, "\"enrolled_repos_count\":12")
+    assert std.text.contains(out, "\"active_repos_count\":12")
+    assert std.text.contains(out, "\"degraded_repos_count\":0")
+    assert std.text.contains(out, "\"total_tick_count\":780")
+    assert std.text.contains(out, "\"total_error_count\":0")
+    assert std.text.contains(out, "\"hud_status\":\"healthy\"")
+}
+
+test "aggregate_registry_json reports degraded when errors or degraded status present" {
+    let raw = "{\"schema_version\":1,\"repos\":{\"a\":{\"status\":\"active\",\"tick_count\":5,\"error_count\":0},\"b\":{\"status\":\"degraded\",\"tick_count\":15,\"error_count\":2},\"c\":{\"status\":\"active\",\"tick_count\":10,\"error_count\":1}}}"
+    let out = aggregate_registry_json(raw)
+    assert std.text.contains(out, "\"enrolled_repos_count\":3")
+    assert std.text.contains(out, "\"active_repos_count\":1")
+    assert std.text.contains(out, "\"degraded_repos_count\":2")
+    assert std.text.contains(out, "\"total_tick_count\":30")
+    assert std.text.contains(out, "\"total_error_count\":3")
+    assert std.text.contains(out, "\"hud_status\":\"degraded\"")
+}
+
+test "aggregate_registry_json handles empty and malformed inputs gracefully" {
+    let empty = aggregate_registry_json("")
+    assert std.text.contains(empty, "\"enrolled_repos_count\":0")
+    assert std.text.contains(empty, "\"hud_status\":\"healthy\"")
+
+    let malformed = aggregate_registry_json("not json {{{")
+    assert std.text.contains(malformed, "\"enrolled_repos_count\":0")
+    assert std.text.contains(malformed, "\"hud_status\":\"healthy\"")
+}
+
+test "run_cli_args health entrypoint returns exit 0" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = multi_repo_hub_s0.run_cli_args(["health"])
+            assert code == 0u8
+        }
+    }
+}

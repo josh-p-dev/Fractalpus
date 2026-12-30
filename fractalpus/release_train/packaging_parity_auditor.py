@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=packaging_parity_auditor is invoked by precut_hard_gate and release_train CLI commands; runner seam wiring tracked separately expiry=2027-06-30
 """Zero-Drift Release Packaging Parity Auditor.
 
 Audits 100% file-list, version, SHA-256 content hash, and clean-room import
@@ -159,6 +160,211 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+_S0_DISABLED_ENV_VALUES: frozenset[str] = frozenset({"0", "off", "false", "disabled"})
+
+
+def resolve_release_verify_s0_binary(repo_root: Path | None = None) -> Path | None:
+    """Resolve the optional native ``release_verify_s0`` binary path."""
+    env_val = os.environ.get("FRACTALPUS_RELEASE_VERIFY_S0_BIN")
+    if env_val is not None:
+        stripped = env_val.strip()
+        if stripped.lower() in _S0_DISABLED_ENV_VALUES:
+            return None
+        if stripped:
+            candidate = Path(stripped)
+            if candidate.is_file():
+                return candidate
+
+    exe_name = "release_verify_s0.exe" if os.name == "nt" else "release_verify_s0"
+    roots: list[Path] = []
+    if repo_root is not None:
+        roots.append(Path(repo_root).resolve())
+    module_root = Path(__file__).resolve().parents[2]
+    if module_root not in roots:
+        roots.append(module_root)
+
+    for root in roots:
+        crate_dir = root / "fractalpus-native" / "release_verify_s0"
+        direct_candidate = crate_dir / exe_name
+        if direct_candidate.is_file():
+            return direct_candidate
+        for profile in ("release", "debug"):
+            candidate = crate_dir / "target" / profile / exe_name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _run_release_verify_s0(
+    subcommand: str,
+    payload: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+    force_python_fallback: bool = False,
+) -> tuple[dict[str, Any] | None, str]:
+    """Invoke ``release_verify_s0 <subcommand>`` via stdin/stdout JSON."""
+    if force_python_fallback:
+        return None, "forced_python_fallback"
+    binary = resolve_release_verify_s0_binary(repo_root)
+    if binary is None:
+        return None, "binary_not_available"
+    try:
+        proc = subprocess.run(
+            [str(binary), subcommand],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"native_exec_error:{type(exc).__name__}"
+    if proc.returncode not in (0, 1):
+        return None, f"native_exit_{proc.returncode}"
+    try:
+        parsed = json.loads((proc.stdout or "").strip())
+    except json.JSONDecodeError:
+        return None, "native_invalid_json"
+    if not isinstance(parsed, dict):
+        return None, "native_non_object_json"
+    return parsed, ""
+
+
+def compute_manifest_sha256_s0(
+    entries: list[dict[str, str]],
+    *,
+    repo_root: Path | None = None,
+    force_python_fallback: bool = False,
+) -> dict[str, Any]:
+    """Compute a deterministic manifest SHA-256 via S0 native binary or Python fallback."""
+    native_res, reason = _run_release_verify_s0(
+        "manifest-hash",
+        {"entries": entries},
+        repo_root=repo_root,
+        force_python_fallback=force_python_fallback,
+    )
+    if native_res is not None:
+        native_res["used_native"] = True
+        native_res["fallback_reason"] = ""
+        return native_res
+
+    computed: list[dict[str, str]] = []
+    errors: list[str] = []
+    for raw in entries:
+        rel_path = str(raw.get("path") or "")
+        file_path = str(raw.get("file_path") or "")
+        digest = str(raw.get("sha256") or "").strip().lower()
+        if not digest:
+            if not file_path:
+                errors.append(f"missing_file_path:{rel_path}")
+                continue
+            target = Path(file_path)
+            if not target.is_file():
+                errors.append(f"file_not_found:{file_path}")
+                continue
+            try:
+                digest = _sha256_file(target).lower()
+            except OSError as exc:
+                errors.append(f"read_error:{file_path}:{exc}")
+                continue
+        computed.append({"path": rel_path, "sha256": digest})
+
+    computed.sort(key=lambda item: item["path"])
+    canonical = "".join(f"{item['path']}:{item['sha256']}\n" for item in computed)
+    manifest_sha256 = _sha256_bytes(canonical.encode("utf-8"))
+    return {
+        "ok": len(errors) == 0,
+        "entry_count": len(computed),
+        "manifest_sha256": manifest_sha256,
+        "entries": computed,
+        "errors": errors,
+        "used_native": False,
+        "fallback_reason": reason,
+    }
+
+
+def verify_packaging_parity_s0(
+    surface: str,
+    expected_version: str,
+    actual_version: str,
+    expected_files: list[dict[str, str]],
+    actual_files: list[dict[str, str]],
+    *,
+    repo_root: Path | None = None,
+    force_python_fallback: bool = False,
+) -> dict[str, Any]:
+    """Verify packaging surface parity via S0 native binary or deterministic Python fallback."""
+    payload = {
+        "surface": surface,
+        "expected_version": expected_version,
+        "actual_version": actual_version,
+        "expected_files": expected_files,
+        "actual_files": actual_files,
+    }
+    native_res, reason = _run_release_verify_s0(
+        "parity-verify",
+        payload,
+        repo_root=repo_root,
+        force_python_fallback=force_python_fallback,
+    )
+    if native_res is not None:
+        native_res["used_native"] = True
+        native_res["fallback_reason"] = ""
+        return native_res
+
+    exp_map: dict[str, str] = {}
+    for entry in expected_files:
+        p = str(entry.get("path") or "")
+        h = str(entry.get("sha256") or "").strip().lower()
+        exp_map[p] = h
+
+    act_map: dict[str, str] = {}
+    for entry in actual_files:
+        p = str(entry.get("path") or "")
+        h = str(entry.get("sha256") or "").strip().lower()
+        act_map[p] = h
+
+    missing_files = sorted(k for k in exp_map if k not in act_map)
+    extra_files = sorted(k for k in act_map if k not in exp_map)
+    drift_details: list[str] = []
+
+    if expected_version and actual_version and expected_version != actual_version:
+        drift_details.append(
+            f"version_mismatch:expected={expected_version},actual={actual_version}"
+        )
+
+    for rel_path in sorted(set(exp_map) & set(act_map)):
+        if exp_map[rel_path] != act_map[rel_path]:
+            drift_details.append(
+                f"sha256_mismatch:{rel_path}:expected={exp_map[rel_path]},actual={act_map[rel_path]}"
+            )
+
+    drift_details.sort()
+
+    canonical_lines = [f"{surface}\n{expected_version}\n{actual_version}\n"]
+    for rel_path in sorted(exp_map):
+        canonical_lines.append(f"E:{rel_path}:{exp_map[rel_path]}\n")
+    for rel_path in sorted(act_map):
+        canonical_lines.append(f"A:{rel_path}:{act_map[rel_path]}\n")
+    receipt_sha256 = _sha256_bytes("".join(canonical_lines).encode("utf-8"))
+
+    ok = not (missing_files or extra_files or drift_details)
+    return {
+        "ok": ok,
+        "surface": surface,
+        "expected_version": expected_version,
+        "actual_version": actual_version,
+        "missing_files": missing_files,
+        "extra_files": extra_files,
+        "drift_details": drift_details,
+        "receipt_sha256": receipt_sha256,
+        "used_native": False,
+        "fallback_reason": reason,
+    }
 
 
 def _load_pyproject(pyproject_path: Path) -> dict[str, Any]:
@@ -461,6 +667,22 @@ def audit_wheel_surface(
 
     repo_keys = set(repo_files.keys())
     wheel_keys = set(wheel_py_entries.keys())
+    expected_digests = [
+        {"path": rel_posix, "sha256": _sha256_file(repo_files[rel_posix])}
+        for rel_posix in sorted(repo_keys)
+    ]
+    actual_digests = [
+        {"path": rel_posix, "sha256": _sha256_bytes(wheel_py_entries[rel_posix])}
+        for rel_posix in sorted(wheel_keys)
+    ]
+    s0_res = verify_packaging_parity_s0(
+        "wheel",
+        exp_version,
+        actual_version,
+        expected_digests,
+        actual_digests,
+        repo_root=root,
+    )
     missing_files = sorted(repo_keys - wheel_keys)
     extra_files = sorted(wheel_keys - repo_keys)
     drift_details: list[str] = []
@@ -477,6 +699,9 @@ def audit_wheel_surface(
             drift_details.append(
                 f"sha256_mismatch:{rel_posix}:repo={repo_hash[:12]},wheel={wheel_hash[:12]}"
             )
+
+    if not s0_res.get("ok", True) and not (missing_files or extra_files or drift_details):
+        drift_details.extend(str(d) for d in s0_res.get("drift_details", []))
 
     clean_room_findings = audit_wheel_clean_room_imports(wheel)
     drift_details.extend(clean_room_findings)
@@ -564,9 +789,13 @@ def audit_plugin_mirror_surface(
     extra_files = sorted(mirror_keys - repo_keys)
     drift_details: list[str] = []
 
+    expected_digests: list[dict[str, str]] = []
+    actual_digests: list[dict[str, str]] = []
     for rel_posix in sorted(repo_keys & mirror_keys):
         repo_hash = _sha256_file(repo_files[rel_posix])
         mirror_hash = _sha256_file(mirror_files[rel_posix])
+        expected_digests.append({"path": rel_posix, "sha256": repo_hash})
+        actual_digests.append({"path": rel_posix, "sha256": mirror_hash})
         if repo_hash != mirror_hash:
             drift_details.append(
                 f"sha256_mismatch:{rel_posix}:repo={repo_hash[:12]},mirror={mirror_hash[:12]}"
@@ -588,6 +817,17 @@ def audit_plugin_mirror_surface(
         drift_details.append(f"version_mismatch:expected={exp_version},actual={actual_version}")
     elif not actual_version and mirror_plugin_json.is_file():
         drift_details.append("plugin_json_version_missing")
+
+    s0_res = verify_packaging_parity_s0(
+        "plugin_mirror",
+        exp_version,
+        actual_version,
+        expected_digests,
+        actual_digests,
+        repo_root=root,
+    )
+    if not s0_res.get("ok", True) and not (missing_files or extra_files or drift_details):
+        drift_details.extend(str(d) for d in s0_res.get("drift_details", []))
 
     drift_details = sorted(set(drift_details))
     ok = not (missing_files or extra_files or drift_details)
@@ -692,6 +932,8 @@ def audit_native_manifest_surface(
 
     manifest_dir = manifest_path.resolve().parent
     entries_checked = 0
+    expected_digests: list[dict[str, str]] = []
+    actual_digests: list[dict[str, str]] = []
 
     artifacts = payload.get("artifacts")
     if isinstance(artifacts, dict):
@@ -708,6 +950,8 @@ def audit_native_manifest_surface(
                 continue
             if expected_hash:
                 actual_hash = _sha256_file(artifact_file).lower()
+                expected_digests.append({"path": name, "sha256": expected_hash})
+                actual_digests.append({"path": name, "sha256": actual_hash})
                 if actual_hash != expected_hash:
                     drift_details.append(
                         f"sha256_mismatch:{name}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
@@ -728,10 +972,23 @@ def audit_native_manifest_surface(
                 continue
             if expected_hash:
                 actual_hash = _sha256_file(artifact_file).lower()
+                expected_digests.append({"path": str(rel_path), "sha256": expected_hash})
+                actual_digests.append({"path": str(rel_path), "sha256": actual_hash})
                 if actual_hash != expected_hash:
                     drift_details.append(
                         f"sha256_mismatch:{rel_path}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
                     )
+
+    s0_res = verify_packaging_parity_s0(
+        "native_manifest",
+        exp_version,
+        actual_version,
+        expected_digests,
+        actual_digests,
+        repo_root=root,
+    )
+    if not s0_res.get("ok", True) and not (missing_files or drift_details):
+        drift_details.extend(str(d) for d in s0_res.get("drift_details", []))
 
     if entries_checked == 0:
         drift_details.append("native_manifest_no_artifacts")
@@ -840,6 +1097,8 @@ def audit_lockfile_surface(
     if isinstance(payload.get("hashes"), dict):
         hashes_map.update(payload["hashes"])
 
+    expected_digests: list[dict[str, str]] = []
+    actual_digests: list[dict[str, str]] = []
     for rel_path, spec in sorted(hashes_map.items()):
         expected_hash = (
             str(spec.get("sha256") or "").strip().lower()
@@ -852,10 +1111,23 @@ def audit_lockfile_surface(
             continue
         if expected_hash:
             actual_hash = _sha256_file(file_path).lower()
+            expected_digests.append({"path": str(rel_path), "sha256": expected_hash})
+            actual_digests.append({"path": str(rel_path), "sha256": actual_hash})
             if actual_hash != expected_hash:
                 drift_details.append(
                     f"sha256_mismatch:{rel_path}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
                 )
+
+    s0_res = verify_packaging_parity_s0(
+        "lockfile",
+        exp_version,
+        actual_version,
+        expected_digests,
+        actual_digests,
+        repo_root=root,
+    )
+    if not s0_res.get("ok", True) and not (missing_files or drift_details):
+        drift_details.extend(str(d) for d in s0_res.get("drift_details", []))
 
     lock_commit = str(payload.get("commit") or payload.get("git_sha") or "").strip()
     if lock_commit:
@@ -959,6 +1231,9 @@ __all__ = [
     "audit_plugin_mirror_surface",
     "audit_wheel_clean_room_imports",
     "audit_wheel_surface",
+    "compute_manifest_sha256_s0",
     "format_parity_report",
     "read_expected_version",
+    "resolve_release_verify_s0_binary",
+    "verify_packaging_parity_s0",
 ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from fractalpus.cli import main as cli_main
+from fractalpus.commands import discover_commands, register_all_commands
 from fractalpus.ghost_hands.continuous_purity_monitor import (
     GENESIS_PREV_HASH,
     INPUT_PURITY_EXIT_CODE,
@@ -359,3 +361,45 @@ def test_organ_wiring_gate_live_cli_entrypoint(tmp_path: Path, capsys: pytest.Ca
     assert rc_bad == INPUT_PURITY_EXIT_CODE
     assert out_bad["ok"] is False
     assert "seat-bad-99" in out_bad["quarantined_seats"]
+
+
+def test_organ_wiring_gate_commands_discovery_and_dispatch(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    specs = discover_commands()
+    assert "gh-purity-mon" in specs
+    assert specs["gh-purity-mon"].group == "ghost-hands"
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    register_all_commands(subparsers)
+
+    stream_file = _write_jsonl(
+        tmp_path / "discover_stream.jsonl",
+        [
+            {
+                "event_kind": "focus_sample",
+                "seat_id": "seat-disc-1",
+                "session_id": "sess-disc-1",
+                "hwnd": 3001,
+                "pid": 9001,
+                "title": "Workspace",
+                "is_baseline": True,
+            },
+            {
+                "event_kind": "action",
+                "seat_id": "seat-disc-1",
+                "session_id": "sess-disc-1",
+                "action": "key_press",
+                "backend": "sendinput",
+                "capture_ref": ".ops/captures/seat-disc-1.png",
+            },
+        ],
+    )
+    args = parser.parse_args(["gh-purity-mon", "--stream", str(stream_file), "--json"])
+    rc = args.func(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["ok"] is True
+    assert payload["total_receipts"] == 2
+

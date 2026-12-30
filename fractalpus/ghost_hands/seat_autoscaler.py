@@ -75,8 +75,8 @@ SEAT_PROFILES: dict[str, SeatProfile] = {
         gpu_vram_mb_per_seat=0.0,
         uses_gpu_when_available=False,
     ),
-    "blender": SeatProfile(
-        name="blender",
+    "creative_3d": SeatProfile(
+        name="creative_3d",
         ram_mb_per_seat=4096.0,
         cpu_cores_per_seat=2.0,
         gpu_vram_mb_per_seat=2048.0,

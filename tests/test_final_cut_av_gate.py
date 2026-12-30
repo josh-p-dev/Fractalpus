@@ -1,4 +1,4 @@
-"""Behavioral tests for the Unified Final Cut Audio-Video & Purity Gate."""
+﻿"""Behavioral tests for the Unified Final Cut Audio-Video & Purity Gate."""
 
 from __future__ import annotations
 
@@ -24,11 +24,8 @@ from fractalpus.ghost_hands.crucibles.final_cut_av_gate import (
     FinalCutAVConfig,
     FinalCutAVGate,
     FinalCutAVVerdict,
-    evaluate_final_cut,
-)
-from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
     PurityReceiptChain,
-    input_purity_gate,
+    evaluate_final_cut,
 )
 
 
@@ -135,17 +132,11 @@ def _clipped_wav_samples(duration_s: float = 1.0, sample_rate: int = 16000) -> l
 
 
 def _build_valid_purity_chain() -> PurityReceiptChain:
-    before_png = _make_gradient_frame(0)
-    after_png = _make_gradient_frame(1)
-    check = input_purity_gate(
-        input_backend="win32_sendinput",
-        action_kind="mouse_click",
-        before_png=before_png,
-        after_png=after_png,
-    )
-    assert check.passed is True
     chain = PurityReceiptChain()
-    chain.append(app_id="blender", purity_result=check)
+    chain.append(
+        app_id="generic_app",
+        purity_result={"passed": True, "input_backend": "win32_sendinput"},
+    )
     return chain
 
 
@@ -330,6 +321,7 @@ def test_cli_gh_final_cut_gate_exit_codes_and_json(tmp_path: Path, case: str) ->
         capture_output=True,
         text=True,
         check=False,
+        creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
     )
 
     expected_code = {

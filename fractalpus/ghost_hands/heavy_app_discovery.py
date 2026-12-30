@@ -1,6 +1,6 @@
-"""Universal, zero-hardcode heavy-app binary discovery for Ghost Hands (#4877).
+﻿"""Universal, zero-hardcode heavy-app binary discovery for Ghost Hands (#4877).
 
-Discovers Chrome, Blender, REAPER, and arbitrary registered desktop apps across:
+Discovers Chrome and arbitrary registered desktop apps across:
 1. Explicit env override (``FRACTALPUS_<APP>_BIN``)
 2. ``PATH`` (via ``which_fn``)
 3. Repo-local ``.ops/tools/``
@@ -12,7 +12,7 @@ Discovers Chrome, Blender, REAPER, and arbitrary registered desktop apps across:
 9. Linux ``/usr/bin``, ``/usr/local/bin``, ``/snap/bin``, and Flatpak exports
 
 Never hardcodes machine-local usernames and strictly verifies ``candidate.is_file()``
-so cache directories (e.g. ``%LOCALAPPDATA%\\Blender Foundation\\Blender\\Cache``)
+so cache directories (e.g. ``%LOCALAPPDATA%\\Vendor\\App\\Cache``)
 never produce false positives.
 """
 
@@ -42,7 +42,7 @@ __all__ = [
     "is_tkinter_or_stub_binary",
 ]
 
-SUPPORTED_HEAVY_APPS: tuple[str, ...] = ("chrome", "blender", "reaper")
+SUPPORTED_HEAVY_APPS: tuple[str, ...] = ("chrome",)
 
 _VERSION_RE = re.compile(r"(\d+(?:\.\d+)+)")
 _TKINTER_WISH_RE = re.compile(r"^wish(?:\d+(?:\.\d+)?)?$")
@@ -95,55 +95,6 @@ DEFAULT_APP_SPECS: dict[str, AppDiscoverySpec] = {
         flatpak_ids=("com.google.Chrome", "org.chromium.Chromium"),
         version_args=("--version",),
     ),
-    "blender": AppDiscoverySpec(
-        app_id="blender",
-        env_var="FRACTALPUS_BLENDER_BIN",
-        which_aliases=("blender", "blender.exe"),
-        exe_names_win=("blender.exe",),
-        localappdata_subdirs=(
-            r"Blender Foundation",
-            r"Programs\Blender Foundation",
-        ),
-        program_files_subdirs=(
-            r"Blender Foundation",
-            r"Blender",
-        ),
-        scoop_app_names=("blender",),
-        winget_glob_hints=("*Blender*",),
-        registry_app_paths=("blender.exe",),
-        registry_display_names=("Blender",),
-        macos_app_paths=("/Applications/Blender.app/Contents/MacOS/Blender",),
-        linux_bin_names=("blender",),
-        flatpak_ids=("org.blender.Blender",),
-        version_args=("--version",),
-    ),
-    "reaper": AppDiscoverySpec(
-        app_id="reaper",
-        env_var="FRACTALPUS_REAPER_BIN",
-        which_aliases=("reaper", "reaper.exe"),
-        exe_names_win=("reaper.exe",),
-        localappdata_subdirs=(
-            r"REAPER (x64)",
-            r"REAPER",
-            r"Programs\REAPER (x64)",
-            r"Programs\REAPER",
-        ),
-        program_files_subdirs=(
-            r"REAPER (x64)",
-            r"REAPER",
-        ),
-        scoop_app_names=("reaper",),
-        winget_glob_hints=("*REAPER*", "*Cockos*"),
-        registry_app_paths=("reaper.exe",),
-        registry_display_names=("REAPER",),
-        macos_app_paths=(
-            "/Applications/REAPER.app/Contents/MacOS/REAPER",
-            "/Applications/REAPER64.app/Contents/MacOS/REAPER",
-        ),
-        linux_bin_names=("reaper",),
-        flatpak_ids=(),
-        version_args=("-version",),
-    ),
 }
 
 
@@ -193,7 +144,7 @@ def _default_spec_for(app_id: str) -> AppDiscoverySpec:
 
 
 def _version_sort_key(path: Path) -> tuple[tuple[int, ...], str]:
-    """Numeric version tuple sort key so Blender 5.3 > Blender 4.2 > Blender 4.10."""
+    """Numeric version tuple sort key so App 5.3 > App 4.2 > App 4.10."""
     match = _VERSION_RE.search(path.name)
     if match:
         parts = tuple(int(p) for p in match.group(1).split("."))
@@ -219,6 +170,7 @@ def _probe_binary_version(binary_path: Path, version_args: tuple[str, ...]) -> s
             text=True,
             timeout=3,
             check=False,
+            creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
     except (OSError, subprocess.SubprocessError):
         return None

@@ -731,9 +731,6 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
 def _ghost_hands_organ_catalog() -> list[dict[str, Any]]:
     """Return availability catalog for extended Ghost Hands organ modules."""
     from fractalpus.ghost_hands.crucible_leaderboard import LeaderboardEntry
-    from fractalpus.ghost_hands.crucibles.creative_canvas_mission import (
-        ParallelChromeCDPMissionReceipt,
-    )
     from fractalpus.ghost_hands.crucibles.productivity_mission import (
         ProductivityMissionConfig,
     )
@@ -745,32 +742,27 @@ def _ghost_hands_organ_catalog() -> list[dict[str, Any]]:
     )
     from fractalpus.ghost_hands.hardware_seat_broker import SeatPlane
     from fractalpus.ghost_hands.optical_sieve import ContactSheetBuilder
-    from fractalpus.ghost_hands.parallel_asset_browser import AssetRequest
     from fractalpus.ghost_hands.selector_migrator import SelectorDriftFinding
     from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
     from fractalpus.ghost_hands.smartscript_compiler import (
         GhostHandsSmartScriptCompiler,
     )
     from fractalpus.ghost_hands.speculative_executor import ConflictDecision
-    from fractalpus.ghost_hands.studio_pipeline import PipelineCycleError
     from fractalpus.ghost_hands.tier_b_ux import TierBApprovalPrompt
     from fractalpus.ghost_hands.universal_apps import UniversalAppRegistry
     from fractalpus.ghost_hands.window_isolation_guard import WindowIsolationError
 
     symbols: tuple[tuple[str, Any], ...] = (
         ("crucible_leaderboard", LeaderboardEntry),
-        ("crucibles.creative_canvas_mission", ParallelChromeCDPMissionReceipt),
         ("crucibles.productivity_mission", ProductivityMissionConfig),
         ("crucibles.superlinear_100x_crucible", SuperlinearCrucibleConfig),
         ("crucibles.visual_drift_recovery", VisualDriftCrucibleReceipt),
         ("hardware_seat_broker", SeatPlane),
         ("optical_sieve", ContactSheetBuilder),
-        ("parallel_asset_browser", AssetRequest),
         ("selector_migrator", SelectorDriftFinding),
         ("shared_world_state", SharedWorldStateFabric),
         ("smartscript_compiler", GhostHandsSmartScriptCompiler),
         ("speculative_executor", ConflictDecision),
-        ("studio_pipeline", PipelineCycleError),
         ("tier_b_ux", TierBApprovalPrompt),
         ("universal_apps", UniversalAppRegistry),
         ("window_isolation_guard", WindowIsolationError),
@@ -2002,23 +1994,8 @@ def cmd_hands(args: argparse.Namespace) -> int:
 
     if subcmd in WATCH_SUBCOMMANDS:
         return dispatch_hands_watch(args)
-    if subcmd in ("gauntlet", "chaos-probes", "facade"):
-        if subcmd == "gauntlet":
-            from fractalpus.ghost_hands.axis_b_gauntlet import run_axis_b_gauntlet
-
-            payload = run_axis_b_gauntlet(
-                args.output_dir,
-                repo_root=args.repo,
-                chrome_tabs=args.chrome_tabs,
-                culd_bin=args.daemon_bin,
-                run_live_chrome=not args.no_live_chrome,
-                live_jev=bool(args.live_jev),
-            )
-            if not isinstance(payload, dict):
-                payload = {"ok": bool(payload), "result": payload}
-            payload = _normalize_hands_status_keys(payload)
-            exit_code = 0 if payload.get("ok") else 1
-        elif subcmd == "chaos-probes":
+    if subcmd in ("chaos-probes", "facade"):
+        if subcmd == "chaos-probes":
             from fractalpus.ghost_hands.dogfood_chaos_probes import (
                 probe_copilot_preemption,
                 probe_culd_crash_recovery,
@@ -2288,19 +2265,6 @@ def _register_hands_subparser(
     p_hands_policy.add_argument("--json", action="store_true")
     p_hands_policy.set_defaults(func=cmd_hands)
 
-    p_hands_gauntlet = hands_sub.add_parser(
-        "gauntlet",
-        help="Run the Ghost Hands Axis-B gauntlet verification harness.",
-    )
-    p_hands_gauntlet.add_argument("--output-dir", required=True)
-    p_hands_gauntlet.add_argument("--chrome-tabs", type=int, default=6)
-    p_hands_gauntlet.add_argument("--no-live-chrome", action="store_true")
-    p_hands_gauntlet.add_argument("--daemon-bin", default=None)
-    p_hands_gauntlet.add_argument("--live-jev", action="store_true")
-    p_hands_gauntlet.add_argument("--repo", default=".")
-    p_hands_gauntlet.add_argument("--json", action="store_true")
-    p_hands_gauntlet.set_defaults(func=cmd_hands)
-
     p_hands_chaos = hands_sub.add_parser(
         "chaos-probes",
         help="Run Ghost Hands dogfood chaos probes (preemption, UIA timeout, opaque black, optional daemon crash recovery).",
@@ -2347,10 +2311,6 @@ def _register_hands_subparser(
     from fractalpus.commands.hands_prove_cmd import register_prove_live_subparser
 
     register_prove_live_subparser(hands_sub)
-
-    from fractalpus.commands.hands_studio_cmd import register_studio_subparser
-
-    register_studio_subparser(hands_sub)
 
     # Mount extended Ghost Hands subcommands (visual-gate, review-ux, topology,
     # operator, probe, replay, auth, kill-switch, etc.) from register_extended_hands_parser

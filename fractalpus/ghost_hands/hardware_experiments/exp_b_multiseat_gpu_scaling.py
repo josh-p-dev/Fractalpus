@@ -1,4 +1,4 @@
-"""Exp B — Multi-Seat Concurrent WSL2/Docker GPU X11/Wayland + ``uinput``.
+﻿"""Exp B â€” Multi-Seat Concurrent WSL2/Docker GPU X11/Wayland + ``uinput``.
 
 Governs seat scaling dynamically from real available RAM and CPU headroom
 (zero invented caps). Probes WSL2 Ubuntu for GPU/input/display prerequisites,
@@ -123,6 +123,7 @@ def _probe_docker() -> dict[str, Any]:
             text=True,
             timeout=10,
             check=False,
+            creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
         return {
             "available": proc.returncode == 0,
@@ -147,15 +148,13 @@ def _probe_wsl2_environment() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         "echo xvfb=$(command -v Xvfb >/dev/null 2>&1 && echo 1 || echo 0); "
         "echo xdotool=$(command -v xdotool >/dev/null 2>&1 && echo 1 || echo 0); "
         "echo chromium=$( (command -v chromium || command -v google-chrome || command -v chromium-browser) >/dev/null 2>&1 && echo 1 || echo 0); "
-        "echo blender=$(command -v blender >/dev/null 2>&1 && echo 1 || echo 0); "
-        "echo reaper=$(command -v reaper >/dev/null 2>&1 && echo 1 || echo 0); "
         "echo python3=$(command -v python3 >/dev/null 2>&1 && echo 1 || echo 0); "
         "echo nproc=$(nproc 2>/dev/null || echo 1); "
         "echo mem_avail_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
     )
     cmd = [wsl_path, "-d", WSL_DISTRO, "--", "bash", "-c", probe_script]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False, creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0))
         receipts.append(
             {
                 "cmd": " ".join(cmd[:5]) + " -- bash -c <probe>",
@@ -184,8 +183,6 @@ def _probe_wsl2_environment() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             "xvfb_available": parsed.get("xvfb") == "1",
             "xdotool_available": parsed.get("xdotool") == "1",
             "chromium_available": parsed.get("chromium") == "1",
-            "blender_available": parsed.get("blender") == "1",
-            "reaper_available": parsed.get("reaper") == "1",
             "python3_available": parsed.get("python3") == "1",
             "wsl_cpu_count": int(parsed.get("nproc", "1") or 1),
             "wsl_available_ram_mb": round(mem_avail_kb / 1024.0, 2),
@@ -242,7 +239,7 @@ def _run_wsl2_concurrent_seat_benchmark(
     )
     cmd = [wsl_path, "-d", WSL_DISTRO, "--", "python3", "-c", bench_code]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False, creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0))
         receipt = {
             "cmd": f"wsl -d {WSL_DISTRO} -- python3 -c <seat_bench_{seat_count}>",
             "returncode": proc.returncode,

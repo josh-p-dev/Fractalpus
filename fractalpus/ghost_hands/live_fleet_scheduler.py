@@ -40,7 +40,6 @@ _BANNED_HOLLOWING_TOKENS: tuple[str, ...] = (
     "bpy",
     "--background",
     "fluidsynth",
-    "reaper -renderproject",
     "-renderproject",
     "urllib",
     "curl",

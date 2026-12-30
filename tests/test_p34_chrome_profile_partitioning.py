@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import http.server
 import json
 import re
@@ -12,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from fractalpus.ghost_hands import browser_farm_v2, parallel_asset_browser
+from fractalpus.ghost_hands import browser_farm_v2
 from fractalpus.ghost_hands.browser_farm_v2 import (
     DynamicFarmGovernor,
     LoopbackHTTPFarmBackend,
@@ -20,10 +19,6 @@ from fractalpus.ghost_hands.browser_farm_v2 import (
     SeatProfilePartition,
     TabJob,
     run_browser_farm_v2,
-)
-from fractalpus.ghost_hands.parallel_asset_browser import (
-    AssetRequest,
-    ParallelAssetBrowser,
 )
 
 
@@ -180,46 +175,6 @@ def test_dynamic_ram_cpu_headroom_governance(tmp_path: Path) -> None:
     assert info_low["admissible_concurrency"] == admissible_low
 
 
-def test_parallel_asset_browser_integration(tmp_path: Path) -> None:
-    """ParallelAssetBrowser downloads assets with SHA-256 receipts and cleans up all seats."""
-    routes = {
-        f"/asset_{i}.bin": (f"binary-payload-{i}".encode(), "application/octet-stream")
-        for i in range(4)
-    }
-    server, base_url, _ = _start_loopback_server(routes)
-    try:
-        mgr = PrivateProfilePartitionManager(base_root=tmp_path / "seats")
-        browser = ParallelAssetBrowser(
-            output_dir=tmp_path / "out",
-            use_chrome=False,
-            profile_manager=mgr,
-        )
-        requests = [
-            AssetRequest(
-                asset_id=f"asset_{i}",
-                name=f"Asset {i}",
-                category="test",
-                page_url=f"{base_url}/asset_{i}.bin",
-                download_url=f"{base_url}/asset_{i}.bin",
-                source="loopback",
-                expected_license="CC0",
-                filename=f"asset_{i}.bin",
-            )
-            for i in range(4)
-        ]
-        result = browser.acquire(requests)
-        assert len(result.receipts) == 4
-        for i, receipt in enumerate(result.receipts):
-            assert receipt.status == "downloaded"
-            expected_bytes = f"binary-payload-{i}".encode()
-            assert receipt.sha256 == hashlib.sha256(expected_bytes).hexdigest()
-            assert Path(receipt.local_path).read_bytes() == expected_bytes
-        assert len(mgr.active_seats()) == 0
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
 def test_hyper_parallel_browser_farm_v2_integration(tmp_path: Path) -> None:
     """run_browser_farm_v2 executes jobs against loopback server and cleans up all seat partitions."""
     routes = {
@@ -251,7 +206,6 @@ def test_hyper_parallel_browser_farm_v2_integration(tmp_path: Path) -> None:
 def test_canon_law_1_and_zero_invented_caps() -> None:
     """Verify forbidden static cap constants and Runtime.evaluate restrictions."""
     farm_src = Path(browser_farm_v2.__file__).read_text(encoding="utf-8")
-    asset_src = Path(parallel_asset_browser.__file__).read_text(encoding="utf-8")
 
     forbidden_cap_patterns = (
         r"\bHARD_CAP_[A-Z0-9_]*\b",
@@ -262,10 +216,6 @@ def test_canon_law_1_and_zero_invented_caps() -> None:
     )
     for pattern in forbidden_cap_patterns:
         assert re.search(pattern, farm_src) is None, f"Forbidden cap pattern {pattern} found in browser_farm_v2.py"
-        assert re.search(pattern, asset_src) is None, f"Forbidden cap pattern {pattern} found in parallel_asset_browser.py"
-
-    # Zero Runtime.evaluate in parallel_asset_browser.py.
-    assert "Runtime.evaluate" not in asset_src
 
     # Zero Runtime.evaluate in SeatProfilePartition / PrivateProfilePartitionManager.
     import inspect

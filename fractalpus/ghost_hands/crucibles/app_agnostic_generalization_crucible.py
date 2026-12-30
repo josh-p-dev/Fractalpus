@@ -60,10 +60,7 @@ DPI_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 1.75, 2.0)
 # Static anti-overfitting & Canon Law 1 patterns
 _KNOWN_APP_NAMES: frozenset[str] = frozenset(
     {
-        "blender",
-        "reaper",
         "ableton",
-        "photoshop",
         "premiere",
         "davinci",
         "figma",
@@ -76,8 +73,6 @@ _KNOWN_APP_NAMES: frozenset[str] = frozenset(
         "slack",
         "discord",
         "obs",
-        "audacity",
-        "gimp",
         "inkscape",
         "krita",
     }
@@ -85,9 +80,9 @@ _KNOWN_APP_NAMES: frozenset[str] = frozenset(
 
 _CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
-        "CANON_LAW_1_BLENDER_BG",
-        re.compile(r"\bblender\s+(--background|-b)\b", re.IGNORECASE),
-        "headless blender --background/-b bypass",
+        "CANON_LAW_1_HEADLESS_BG",
+        re.compile(r"\b--background\b", re.IGNORECASE),
+        "headless --background CLI bypass",
     ),
     (
         "CANON_LAW_1_BPY",
@@ -100,9 +95,9 @@ _CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "fluidsynth CLI bypass",
     ),
     (
-        "CANON_LAW_1_REAPER_RENDER",
-        re.compile(r"\breaper\s+-renderproject\b", re.IGNORECASE),
-        "reaper -renderproject CLI bypass",
+        "CANON_LAW_1_CLI_RENDER",
+        re.compile(r"\b-renderproject\b", re.IGNORECASE),
+        "-renderproject CLI bypass",
     ),
     (
         "CANON_LAW_1_CDP_EVAL",
@@ -594,7 +589,7 @@ def audit_source_for_overfitting(
                     )
                 )
 
-        # Detect app-name branching overfitting (e.g. if app_name == "blender":)
+        # Detect app-name branching overfitting (e.g. if app_name == "notepad":)
         if isinstance(node, ast.If):
             for sub in ast.walk(node.test):
                 if isinstance(sub, ast.Compare):

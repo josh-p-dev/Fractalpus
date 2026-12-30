@@ -3,7 +3,7 @@
 Probes the native Win32 synthetic pointer APIs in ``user32.dll``
 (``CreateSyntheticPointerDevice``, ``InjectSyntheticPointerInput``,
 ``DestroySyntheticPointerDevice``) and installed target applications
-(``blender``, ``reaper``, ``chrome``).
+(``chrome``).
 
 Canon Law 1: strictly OS/hardware-level pointer APIs only. No message
 spoofing, no script-eval bridges, no shortcut bypasses.
@@ -51,16 +51,6 @@ _SYNTHETIC_POINTER_SYMBOLS = (
 )
 
 _WINDOWS_APP_CANDIDATES: dict[str, tuple[str, ...]] = {
-    "blender": (
-        r"C:\Program Files\Blender Foundation\Blender\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.2\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.1\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 4.0\blender.exe",
-    ),
-    "reaper": (
-        r"C:\Program Files\REAPER (x64)\reaper.exe",
-        r"C:\Program Files (x86)\REAPER\reaper.exe",
-    ),
     "chrome": (
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",

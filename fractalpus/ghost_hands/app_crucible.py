@@ -1,20 +1,20 @@
-"""Universal Desktop App Live Crucible for Ghost Hands.
+﻿"""Universal Desktop App Live Crucible for Ghost Hands.
 
 Proves that Ghost Hands' closed-loop ``observe -> ground -> act -> verify``
 engine operates generically on arbitrary native GUI applications with zero
 app-specific hardcoding, scripts, or window-title conditionals.
 
 Five universal crucible scenarios:
-1. ``menu_hotkey_discovery`` — Dynamic menu & shortcut discovery + execution
+1. ``menu_hotkey_discovery`` â€” Dynamic menu & shortcut discovery + execution
    via :class:`~fractalpus.ghost_hands.menu_hotkey_discovery.MenuHotkeyDiscovery`.
-2. ``text_entry_delta`` — Text entry + objective before/after visual or UI-state
+2. ``text_entry_delta`` â€” Text entry + objective before/after visual or UI-state
    delta verification via :class:`~fractalpus.ghost_hands.delta_verifier.DeltaVerifier`.
-3. ``drag_gesture_delta`` — Pointer drag / slider / canvas gesture execution +
+3. ``drag_gesture_delta`` â€” Pointer drag / slider / canvas gesture execution +
    delta confirmation.
-4. ``multi_window_isolation`` — Multi-window background isolation asserting
+4. ``multi_window_isolation`` â€” Multi-window background isolation asserting
    ``focus_stolen == False``, ``cursor_stolen == False``, and
    ``cursor_displacement_px == 0`` via :class:`~fractalpus.ghost_hands.hdesk_barrier.ForegroundFocusGuard`.
-5. ``fail_closed_unavailability`` — Fail-closed reporting (``ok: False`` with
+5. ``fail_closed_unavailability`` â€” Fail-closed reporting (``ok: False`` with
    explicit ``reason``, ``error_code``, and ``unavailable_reason``) whenever
    native ``ghost-hands-cli`` or the display server is unavailable.
 
@@ -179,7 +179,7 @@ def _default_cursor_pos() -> tuple[int, int]:
         pt = _POINT()
         if user32.GetCursorPos(ctypes.byref(pt)):
             return (int(pt.x), int(pt.y))
-    except Exception:  # noqa: S110, BLE001 — best-effort host cursor probe
+    except Exception:  # noqa: S110, BLE001 â€” best-effort host cursor probe
         pass
     return (0, 0)
 
@@ -243,6 +243,7 @@ def _probe_cli_binary(cli_path: Path, *, timeout_sec: float = 5.0) -> tuple[bool
             text=True,
             timeout=timeout_sec,
             check=False,
+            creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
     except OSError as exc:
         return (False, None, f"ghost-hands-cli failed to execute ({type(exc).__name__}: {exc})")
@@ -1771,7 +1772,7 @@ class UniversalAppCrucible:
                         t0=t0,
                         timestamp_utc=timestamp_utc,
                     )
-            except Exception as exc:  # noqa: BLE001 — fail closed when native backend unavailable
+            except Exception as exc:  # noqa: BLE001 â€” fail closed when native backend unavailable
                 msg = str(exc)
                 err_code = (
                     "NATIVE_BACKEND_UNSUPPORTED_PLATFORM"
@@ -1921,33 +1922,12 @@ def run_heavy_app_crucible(
     ``live_verified=True`` without an observed ``live_os_app`` state delta.
     """
     if hardware_live:
-        from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
-            run_hardware_heavy_app_crucible,
-        )
-
-        kwargs: dict[str, Any] = {
-            "repo_root": repo_root,
-            "output_dir": output_dir,
-            "require_all_apps": require_all_apps,
-        }
-        if drivers is not None:
-            kwargs["apps"] = tuple(drivers)
-        report = run_hardware_heavy_app_crucible(**kwargs)
-        if claim_live_verified:
-            enforce_honesty_ladder(
-                report["execution_mode"],
-                live_verified=True,
-                os_app_state_delta=bool(report.get("os_app_state_delta")),
-            )
-        return report
+        raise RuntimeError("hardware_heavy_app_crucible removed in W1-1 Exorcism")
 
     t0 = time.perf_counter()
     timestamp_utc = _utc_now_iso()
-
-    from fractalpus.ghost_hands import heavy_app_drivers as _had
-
-    raw_rows = _had.run_heavy_app_crucible_checks(drivers=drivers)
-    results = [HeavyAppCrucibleResult(**row) for row in raw_rows]
+    results: list[HeavyAppCrucibleResult] = []
+    raise RuntimeError("heavy_app_drivers removed in W1-1 Exorcism")
 
     execution_mode = EXECUTION_MODE_PROTOCOL_LOOPBACK
     os_app_state_delta = False

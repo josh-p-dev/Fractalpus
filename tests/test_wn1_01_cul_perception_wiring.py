@@ -31,7 +31,6 @@ from fractalpus.ghost_hands import (  # noqa: E402
     ab_diff_runner,
     auto_pr_visual_reflex,
     autonomic_bootstrap,
-    axis_b_gauntlet,
     binary_installer,
     blood_browser_adapter,
     blood_browser_installer,
@@ -47,7 +46,6 @@ from fractalpus.ghost_hands import (  # noqa: E402
     desktop_matrix,
     dogfood_browser_swarm,
     dogfood_chaos_probes,
-    dogfood_loopback_server,
     dogfood_native_gui,
     dogfood_rate_limiter,
     dogfood_redactor,
@@ -61,7 +59,6 @@ from fractalpus.ghost_hands import (  # noqa: E402
     modality_router,
 )
 from fractalpus.ghost_hands.native_bridge import NativeBridge  # noqa: E402
-from fractalpus.ghost_hands import pool_scheduler  # noqa: E402
 from fractalpus.ghost_hands.pool_scheduler import PoolScheduler  # noqa: E402
 from fractalpus.octopus_ledger.emitter import read_ledger_events  # noqa: E402
 
@@ -231,27 +228,6 @@ def test_autonomic_bootstrap_wiring(ops_dir: Path, tmp_path: Path) -> None:
     assert isinstance(result, dict)
     assert "windows" in result
     _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.autonomic_bootstrap")
-
-
-# ---------------------------------------------------------------------------
-# 4. axis_b_gauntlet
-# ---------------------------------------------------------------------------
-
-
-def test_axis_b_gauntlet_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    fake_repo = tmp_path / "fake_repo"
-    fake_repo.mkdir(parents=True, exist_ok=True)
-    out_dir = tmp_path / "private_axis_b_out"
-    report = axis_b_gauntlet.run_axis_b_gauntlet(
-        out_dir,
-        repo_root=fake_repo,
-        chrome_tabs=1,
-        run_live_chrome=False,
-        live_jev=False,
-    )
-    assert isinstance(report, dict)
-    assert out_dir.exists()
-    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.axis_b_gauntlet")
 
 
 # ---------------------------------------------------------------------------
@@ -576,48 +552,41 @@ def test_desktop_matrix_wiring(ops_dir: Path, tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 18 & 20 & 22. dogfood_loopback_server + dogfood_rate_limiter + dogfood_browser_swarm
+# 20 & 22. dogfood_rate_limiter + dogfood_browser_swarm
 # (Live downstream consumer consumption for dogfood_browser_swarm)
 # ---------------------------------------------------------------------------
 
 
-def test_dogfood_browser_swarm_loopback_and_rate_limiter_wiring(
+def test_dogfood_browser_swarm_and_rate_limiter_wiring(
     ops_dir: Path,
     tmp_path: Path,
 ) -> None:
-    srv = dogfood_loopback_server.DogfoodLoopbackServer()
-    srv.start()
-    try:
-        assert srv.port > 0
-        limiter = dogfood_rate_limiter.DomainRateLimiter()
-        wait_s = asyncio.run(limiter.acquire("127.0.0.1"))
-        assert wait_s >= 0.0
-        limiter.record_http_status("127.0.0.1", 200)
-        _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_rate_limiter")
+    limiter = dogfood_rate_limiter.DomainRateLimiter()
+    wait_s = asyncio.run(limiter.acquire("127.0.0.1"))
+    assert wait_s >= 0.0
+    limiter.record_http_status("127.0.0.1", 200)
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_rate_limiter")
 
-        captcha_hit = dogfood_browser_swarm.detect_captcha_gate(
-            "Please complete the reCAPTCHA verification to continue",
-        )
-        assert captcha_hit is not None
+    captcha_hit = dogfood_browser_swarm.detect_captcha_gate(
+        "Please complete the reCAPTCHA verification to continue",
+    )
+    assert captcha_hit is not None
 
-        defects_out = tmp_path / "swarm_defects.jsonl"
-        written = dogfood_browser_swarm.write_redacted_defects_jsonl(
-            defects_out,
-            [
-                {
-                    "defect_class": "captcha_gate",
-                    "severity": "P2",
-                    "title": "CAPTCHA gate encountered on loopback login",
-                    "url": f"http://127.0.0.1:{srv.port}/login",
-                }
-            ],
-        )
-        assert defects_out.is_file()
-        assert written is not None
-        _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_browser_swarm")
-    finally:
-        srv.stop()
-    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_loopback_server")
+    defects_out = tmp_path / "swarm_defects.jsonl"
+    written = dogfood_browser_swarm.write_redacted_defects_jsonl(
+        defects_out,
+        [
+            {
+                "defect_class": "captcha_gate",
+                "severity": "P2",
+                "title": "CAPTCHA gate encountered on loopback login",
+                "url": "http://127.0.0.1:8765/login",
+            }
+        ],
+    )
+    assert defects_out.is_file()
+    assert written is not None
+    _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.dogfood_browser_swarm")
 
 
 # ---------------------------------------------------------------------------
@@ -1348,54 +1317,6 @@ def _fetch_bloated_content_length(port: int, path: str) -> int:
         return int(raw_len)
     finally:
         conn.close()
-
-
-@pytest.mark.parametrize(
-    "probe_result",
-    [
-        RuntimeError("headroom probe failed"),
-        {},
-        {"ram_available_bytes": None},
-        {"ram_available_bytes": 0},
-    ],
-)
-def test_finding6_dogfood_loopback_size_mb_fails_closed_when_headroom_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-    probe_result: Any,
-) -> None:
-    def _fake_probe() -> dict[str, Any]:
-        if isinstance(probe_result, Exception):
-            raise probe_result
-        return dict(probe_result)
-
-    monkeypatch.setattr(pool_scheduler, "probe_live_host_headroom", _fake_probe)
-    srv = dogfood_loopback_server.DogfoodLoopbackServer()
-    srv.start()
-    try:
-        content_len = _fetch_bloated_content_length(srv.port, "/bloated-dom?size_mb=1000000")
-        max_expected_bytes = 128 * 1024 * 1024 + 4096
-        assert 0 < content_len <= max_expected_bytes
-    finally:
-        srv.stop()
-
-
-def test_finding6_dogfood_loopback_size_mb_clamps_default_and_invalid_to_small_headroom(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        pool_scheduler,
-        "probe_live_host_headroom",
-        lambda: {"ram_available_bytes": 20 * 1024 * 1024},
-    )
-    srv = dogfood_loopback_server.DogfoodLoopbackServer()
-    srv.start()
-    try:
-        ceiling_bytes = 5 * 1024 * 1024
-        for path in ("/bloated-dom", "/bloated-dom?size_mb=invalid", "/bloated-dom?size_mb=999"):
-            content_len = _fetch_bloated_content_length(srv.port, path)
-            assert ceiling_bytes <= content_len <= ceiling_bytes + 4096
-    finally:
-        srv.stop()
 
 
 def test_finding7_element_store_record_failure_missing_vs_existing(

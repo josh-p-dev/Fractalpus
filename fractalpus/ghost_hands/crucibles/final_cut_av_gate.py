@@ -4,8 +4,7 @@ Combines four fail-closed verification pillars into a single deterministic verdi
   1. ``av_sync``: Video vs WAV duration drift check (no invented duration/frame caps).
   2. ``visual_coherence``: Frame-by-frame visual continuity via ``video_coherence_gate``.
   3. ``spectral_audio``: Read-only WAV spectral & structural gate via ``audio_quality_gate``.
-  4. ``purity_receipt``: Cryptographic SHA-256 chain & banned-shortcut scan via
-     ``hardware_heavy_app_crucible``.
+  4. ``purity_receipt``: Cryptographic SHA-256 chain & banned-shortcut scan.
 
 Hard Privacy Rail: verdicts never embed raw pixels, raw audio bytes, or local
 absolute filesystem paths.
@@ -14,6 +13,7 @@ absolute filesystem paths.
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import math
 from collections.abc import Mapping
@@ -26,18 +26,84 @@ from fractalpus.ghost_hands.audio_quality_gate import (
     AudioGateThresholds,
     evaluate_wav_file,
 )
-from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
-    InputPurityViolationError,
-    PurityReceiptChain,
-    PurityReceiptEntry,
-    _detect_banned_shortcuts,
-    verify_purity_receipt_chain,
-)
 from fractalpus.ghost_hands.video_coherence_gate import (
     VideoCoherenceConfig,
     VideoCoherenceReceipt,
     analyze_video_coherence,
 )
+
+
+class InputPurityViolationError(RuntimeError):
+    """Raised when an input-purity receipt chain fails verification."""
+
+
+class PurityReceiptChain:
+    """Cryptographic SHA-256 chain of verified hardware-input purity receipts."""
+
+    def __init__(self, genesis_hash: str = "0" * 64) -> None:
+        self.genesis_hash = genesis_hash
+        self.entries: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _hash_entry(entry: Mapping[str, Any]) -> str:
+        body = {k: v for k, v in entry.items() if k != "entry_hash"}
+        raw = json.dumps(body, sort_keys=True, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def append(self, *, app_id: str, purity_result: Any) -> dict[str, Any]:
+        prev_hash = self.entries[-1]["entry_hash"] if self.entries else self.genesis_hash
+        entry: dict[str, Any] = {
+            "app_id": app_id,
+            "prev_hash": prev_hash,
+            "passed": (
+                purity_result.get("passed", True)
+                if isinstance(purity_result, Mapping)
+                else getattr(purity_result, "passed", True)
+            ),
+            "backend": (
+                purity_result.get("input_backend", "unknown")
+                if isinstance(purity_result, Mapping)
+                else getattr(purity_result, "input_backend", "unknown")
+            ),
+        }
+        entry["entry_hash"] = self._hash_entry(entry)
+        self.entries.append(entry)
+        return entry
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "genesis_hash": self.genesis_hash,
+            "entries": list(self.entries),
+        }
+
+
+def _verify_purity_receipt_chain(payload: Mapping[str, Any]) -> tuple[bool, str]:
+    """Verify structural integrity and SHA-256 hashes of a purity receipt chain."""
+    entries = payload.get("entries")
+    if not isinstance(entries, list):
+        return False, "entries_not_a_list"
+    prev_hash = payload.get("genesis_hash", "")
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            return False, f"entry_{idx}_not_a_mapping"
+        entry_hash = entry.get("entry_hash")
+        if not isinstance(entry_hash, str) or not entry_hash:
+            return False, f"entry_{idx}_missing_hash"
+        entry_prev = entry.get("prev_hash")
+        if prev_hash and isinstance(entry_prev, str) and entry_prev != prev_hash:
+            return False, f"entry_{idx}_broken_chain"
+        expected_hash = PurityReceiptChain._hash_entry(entry)
+        if entry_hash != expected_hash:
+            return False, f"entry_{idx}_hash_mismatch"
+        prev_hash = entry_hash
+    return True, "ok"
+
+
+def _detect_banned_shortcuts(*, payload: Mapping[str, Any]) -> list[str]:
+    """Scan serialized purity payload for banned non-GUI shortcut markers."""
+    serialized = json.dumps(payload, sort_keys=True, default=str).lower()
+    markers = ("runtime.evaluate", "wm_settext", "osc_bypass", "rpc_bypass", "--background")
+    return [marker for marker in markers if marker in serialized]
 
 FINAL_CUT_AV_SCHEMA = "fractalpus.final_cut_av_gate.v1"
 EXIT_CODE_PASS = 0
@@ -144,7 +210,7 @@ class FinalCutAVVerdict:
 
 
 def _evaluate_purity_pillar(
-    purity_receipt: PurityReceiptChain | Mapping[str, Any] | Path | str | None,
+    purity_receipt: Mapping[str, Any] | Path | str | Any | None,
     *,
     require_non_empty_chain: bool,
 ) -> tuple[PillarResult, dict[str, Any]]:
@@ -155,8 +221,12 @@ def _evaluate_purity_pillar(
 
     if purity_receipt is None:
         violations.append("purity_receipt_missing")
-    elif isinstance(purity_receipt, PurityReceiptChain):
-        payload = purity_receipt.to_dict()
+    elif hasattr(purity_receipt, "to_dict") and callable(purity_receipt.to_dict):
+        candidate = purity_receipt.to_dict()
+        if isinstance(candidate, Mapping):
+            payload = candidate
+        else:
+            violations.append("purity_receipt_not_a_mapping")
     elif isinstance(purity_receipt, Mapping):
         payload = purity_receipt
     elif isinstance(purity_receipt, (Path, str)):
@@ -178,7 +248,7 @@ def _evaluate_purity_pillar(
 
     if payload is not None:
         try:
-            chain_ok, chain_reason = verify_purity_receipt_chain(payload)
+            chain_ok, chain_reason = _verify_purity_receipt_chain(payload)
         except (InputPurityViolationError, ValueError, TypeError) as exc:
             chain_ok = False
             chain_reason = str(exc) or "purity_chain_verification_error"
@@ -193,7 +263,7 @@ def _evaluate_purity_pillar(
                 violations.append("purity_chain_empty")
             if entry_count > 0:
                 last_entry = entries[-1]
-                if isinstance(last_entry, PurityReceiptEntry):
+                if hasattr(last_entry, "entry_hash") and isinstance(last_entry.entry_hash, str):
                     head_sha256 = last_entry.entry_hash
                 elif isinstance(last_entry, Mapping):
                     raw_head = last_entry.get("entry_hash")
@@ -404,7 +474,7 @@ class FinalCutAVGate:
         *,
         video_path: Path | str,
         audio_path: Path | str,
-        purity_receipt: PurityReceiptChain | Mapping[str, Any] | Path | str | None,
+        purity_receipt: Mapping[str, Any] | Path | str | Any | None,
         fps: float | None = None,
         verification_tier: str = "unit_verified",
         provenance: AudioCaptureProvenance | None = None,
@@ -483,7 +553,7 @@ class FinalCutAVGate:
 def evaluate_final_cut(
     video_path: Path | str,
     audio_path: Path | str,
-    purity_receipt: PurityReceiptChain | Mapping[str, Any] | Path | str | None,
+    purity_receipt: Mapping[str, Any] | Path | str | Any | None,
     *,
     fps: float | None = None,
     max_drift_ms: float = 100.0,

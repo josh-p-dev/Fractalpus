@@ -29,9 +29,11 @@ overwrites unless ``overwrite=True``, and writes atomically under
 from __future__ import annotations
 
 import graphlib
+import importlib
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -75,12 +77,15 @@ __all__ = [
     "HOSTED_JEV_MODEL_ID",
     "OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL",
     "_validate_save_slug",
+    "build_plan_depot_expr",
     "compose_goal",
     "compose_multimodal_s0_s1_s2_dag",
     "crystallize_composition",
+    "execute_plan_via_ssdepot",
     "infer_goal_ports",
     "load_crystallized_composition",
     "synthesize_jev_question_pack",
+    "validate_manifest_via_ssdepot",
 ]
 
 AUTO_COMPOSER_SCHEMA_VERSION = PLAN_SCHEMA_VERSION
@@ -689,7 +694,7 @@ def infer_goal_ports(
 def _validate_save_slug(save_as: str) -> str:
     """Validate a composition save slug, rejecting empty, path traversal, and invalid chars."""
     if not isinstance(save_as, str):
-        raise ValueError("save_as must be a string")
+        raise ValueError("save_as must be a string")  # noqa: TRY004
     raw = save_as.strip()
     if not raw:
         raise ValueError("save_as must not be empty")
@@ -704,10 +709,447 @@ def _validate_save_slug(save_as: str) -> str:
     return raw
 
 
+_SSDEPOT_SYMBOL_NAMES: tuple[str, ...] = (
+    "Compose",
+    "Pipe",
+    "Branch",
+    "FanOut",
+    "Judge",
+    "Fallback",
+    "Fence",
+    "Comb",
+    "Invoke",
+    "DagExecutor",
+    "DagManifest",
+    "ExecContext",
+    "AlgebraicResult",
+    "PackRegistry",
+    "compile_expr",
+    "verify_manifest_static",
+)
+
+
+def _get_ssdepot_symbols() -> dict[str, Any] | None:
+    """Lazily resolve ``smartscript_depot`` v0.4.0 Cognitive Algebra symbols.
+
+    Checks ``sys.modules`` / ``importlib`` dynamically on every call so tests
+    can cleanly simulate ``smartscript_depot`` absence via
+    ``monkeypatch.setitem(sys.modules, "smartscript_depot", None)``.
+    First tries ``fractalpus.bridges.ssdepot_v040_adapter``, then falls back
+    to importing ``smartscript_depot`` directly. Returns ``None`` when absent.
+    """
+    # Respect explicit None sentinel in sys.modules for test simulation.
+    if "smartscript_depot" in sys.modules and sys.modules["smartscript_depot"] is None:
+        return None
+
+    try:
+        adapter_mod = sys.modules.get("fractalpus.bridges.ssdepot_v040_adapter")
+        if adapter_mod is None:
+            adapter_mod = importlib.import_module("fractalpus.bridges.ssdepot_v040_adapter")
+        is_avail = getattr(adapter_mod, "is_depot_available", None)
+        get_syms = getattr(adapter_mod, "get_depot_symbols", None)
+        if callable(is_avail) and callable(get_syms):
+            if not is_avail():
+                return None
+            syms = get_syms()
+            if isinstance(syms, Mapping):
+                return dict(syms)
+    except ImportError:
+        pass
+
+    try:
+        depot_mod = importlib.import_module("smartscript_depot")
+    except ImportError:
+        return None
+    if depot_mod is None:
+        return None
+
+    symbols: dict[str, Any] = {}
+    for name in _SSDEPOT_SYMBOL_NAMES:
+        val = getattr(depot_mod, name, None)
+        if val is not None:
+            symbols[name] = val
+    return symbols if "compile_expr" in symbols else None
+
+
+def _is_ssdepot_available() -> bool:
+    return _get_ssdepot_symbols() is not None
+
+
+def _lower_step_to_depot_expr(node: Mapping[str, Any]) -> dict[str, Any]:
+    """Lower a single step/node mapping into a canonical ``smartscript_depot`` expr."""
+    kind = str(node.get("kind") or "").strip().lower()
+    spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
+    nid = str(node.get("id") or node.get("node_id") or node.get("pack_id") or "step").strip()
+    pack_id = str(node.get("pack_id") or nid).strip()
+
+    if kind == "jev_s1":
+        expr: dict[str, Any] = {
+            "op": "judge",
+            "wire_type": str(spec.get("wire_type") or "choice"),
+            "prompt": str(spec.get("prompt") or f"Verify {nid}"),
+        }
+        if spec.get("sanitizes_taint"):
+            return {
+                "op": "pipe",
+                "steps": [
+                    {"op": "fence", "variant": "airlock", "label": "untrusted_external"},
+                    expr,
+                ],
+            }
+        return expr
+
+    base_expr: dict[str, Any] = {
+        "op": "compose",
+        "variant": "call",
+        "ref": pack_id,
+    }
+    if str(spec.get("taint") or node.get("taint") or "") == "untrusted_external":
+        return {
+            "op": "pipe",
+            "steps": [
+                base_expr,
+                {"op": "fence", "variant": "airlock", "label": "untrusted_external"},
+            ],
+        }
+    return base_expr
+
+
+def _topo_layers_from_nodes(nodes: Sequence[Mapping[str, Any]]) -> list[list[Mapping[str, Any]]]:
+    """Compute topological layers from a sequence of node/step mappings."""
+    by_id: dict[str, Mapping[str, Any]] = {}
+    deps_by_id: dict[str, list[str]] = {}
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        nid = str(node.get("id") or node.get("node_id") or node.get("pack_id") or "").strip()
+        if not nid:
+            continue
+        by_id[nid] = node
+        deps_raw = node.get("depends_on") or ()
+        deps_by_id[nid] = [str(d).strip() for d in deps_raw if str(d).strip()]
+
+    if not by_id:
+        return []
+
+    in_degree: dict[str, int] = {nid: 0 for nid in by_id}
+    children: dict[str, list[str]] = {nid: [] for nid in by_id}
+    for nid, deps in deps_by_id.items():
+        for dep in deps:
+            if dep in by_id:
+                in_degree[nid] += 1
+                children[dep].append(nid)
+
+    frontier = sorted(nid for nid, deg in in_degree.items() if deg == 0)
+    layers: list[list[Mapping[str, Any]]] = []
+    visited: set[str] = set()
+    while frontier:
+        layers.append([by_id[nid] for nid in frontier])
+        next_frontier: list[str] = []
+        for nid in frontier:
+            visited.add(nid)
+            for child in children[nid]:
+                in_degree[child] -= 1
+                if in_degree[child] == 0:
+                    next_frontier.append(child)
+        frontier = sorted(next_frontier)
+
+    # Fallback if any nodes were not reached (e.g. cyclic draft being validated).
+    remaining = [by_id[nid] for nid in by_id if nid not in visited]
+    if remaining:
+        layers.append(remaining)
+    return layers
+
+
+def build_plan_depot_expr(plan_or_manifest: CompositionPlan | Mapping[str, Any]) -> dict[str, Any]:
+    """Lower a :class:`CompositionPlan` or manifest dict into canonical ``smartscript_depot`` expr.
+
+    Produces a dict accepted by ``smartscript_depot.compile_expr(...)``:
+    - ``pipe`` with ``steps`` across topological layers
+    - ``fanout`` with ``branches`` for parallel multi-node layers
+    - ``compose`` for pack steps, ``judge`` for ``jev_s1`` nodes, and ``fence`` for taint boundaries
+    """
+    layer_exprs: list[dict[str, Any]] = []
+
+    if isinstance(plan_or_manifest, CompositionPlan):
+        node_map = {n.node_id: n for n in plan_or_manifest.nodes}
+        for layer in plan_or_manifest.layers:
+            present = [node_map[nid] for nid in layer if nid in node_map]
+            if not present:
+                continue
+            step_exprs = [
+                {"op": "compose", "variant": "call", "ref": n.pack_id}
+                for n in present
+            ]
+            if len(step_exprs) == 1:
+                layer_exprs.append(step_exprs[0])
+            else:
+                layer_exprs.append({"op": "fanout", "branches": step_exprs})
+    elif isinstance(plan_or_manifest, Mapping):
+        if isinstance(plan_or_manifest.get("expr"), Mapping):
+            return dict(plan_or_manifest["expr"])
+        nodes_raw = plan_or_manifest.get("nodes") or plan_or_manifest.get("steps") or []
+        nodes = [n for n in nodes_raw if isinstance(n, Mapping)]
+        layers_raw = plan_or_manifest.get("layers")
+        if isinstance(layers_raw, list) and layers_raw and nodes:
+            by_id = {
+                str(n.get("id") or n.get("node_id") or n.get("pack_id") or "").strip(): n
+                for n in nodes
+            }
+            for layer in layers_raw:
+                if not isinstance(layer, (list, tuple)):
+                    continue
+                present = [by_id[str(nid)] for nid in layer if str(nid) in by_id]
+                if not present:
+                    continue
+                step_exprs = [_lower_step_to_depot_expr(n) for n in present]
+                if len(step_exprs) == 1:
+                    layer_exprs.append(step_exprs[0])
+                else:
+                    layer_exprs.append({"op": "fanout", "branches": step_exprs})
+        else:
+            for layer_nodes in _topo_layers_from_nodes(nodes):
+                step_exprs = [_lower_step_to_depot_expr(n) for n in layer_nodes]
+                if len(step_exprs) == 1:
+                    layer_exprs.append(step_exprs[0])
+                else:
+                    layer_exprs.append({"op": "fanout", "branches": step_exprs})
+    else:
+        raise ValueError("plan_or_manifest must be a CompositionPlan or mapping")  # noqa: TRY004
+
+    if not layer_exprs:
+        return {"op": "compose", "variant": "call", "ref": "noop"}
+    if len(layer_exprs) == 1:
+        return layer_exprs[0]
+    return {"op": "pipe", "steps": layer_exprs}
+
+
+def validate_manifest_via_ssdepot(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a ``smartscript.v2`` manifest via ``smartscript_depot`` when installed.
+
+    Falls back cleanly to sterile validation (``calls_ssdepot: False``) ONLY
+    when ``smartscript_depot`` is absent.
+    """
+    errors: list[str] = []
+    if not isinstance(manifest, Mapping):
+        return {
+            "ok": False,
+            "calls_ssdepot": False,
+            "errors": ["manifest must be a mapping"],
+            "expr_compiled": False,
+            "static_verified": False,
+        }
+
+    symbols = _get_ssdepot_symbols()
+    if symbols is None:
+        return {
+            "ok": True,
+            "calls_ssdepot": False,
+            "errors": [],
+            "expr_compiled": False,
+            "static_verified": False,
+            "reason": "smartscript_depot_unavailable",
+        }
+
+    expr_compiled = False
+    static_verified = False
+    dag_manifest_cls = symbols.get("DagManifest")
+    compile_expr_fn = symbols.get("compile_expr")
+    verify_static_fn = symbols.get("verify_manifest_static")
+
+    depot_manifest: Any = dict(manifest)
+    if dag_manifest_cls is not None and hasattr(dag_manifest_cls, "from_dict"):
+        try:
+            depot_manifest = dag_manifest_cls.from_dict(dict(manifest))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"DagManifest.from_dict failed: {type(exc).__name__}: {exc}")
+
+    expr = manifest.get("expr")
+    if expr is None:
+        try:
+            expr = build_plan_depot_expr(manifest)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"build_plan_depot_expr failed: {type(exc).__name__}: {exc}")
+            expr = None
+
+    if isinstance(expr, Mapping) and callable(compile_expr_fn):
+        try:
+            compile_expr_fn(dict(expr))
+            expr_compiled = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"compile_expr failed: {type(exc).__name__}: {exc}")
+
+    if callable(verify_static_fn):
+        try:
+            report = verify_static_fn(depot_manifest)
+            static_verified = bool(getattr(report, "ok", True))
+            if not static_verified:
+                rep_errors = getattr(report, "errors", None) or getattr(report, "violations", None)
+                if isinstance(rep_errors, (list, tuple)):
+                    errors.extend(str(e) for e in rep_errors)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"verify_manifest_static failed: {type(exc).__name__}: {exc}")
+
+    return {
+        "ok": len(errors) == 0,
+        "calls_ssdepot": True,
+        "errors": errors,
+        "expr_compiled": expr_compiled,
+        "static_verified": static_verified,
+    }
+
+
+def execute_plan_via_ssdepot(
+    plan: CompositionPlan,
+    *,
+    pack_registry: Mapping[str, Any] | None = None,
+    initial_inputs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute a :class:`CompositionPlan` through ``smartscript_depot`` when installed.
+
+    Builds a ``Pipe`` / ``FanOut`` / ``Invoke`` combinator DAG executed against
+    an ``ExecContext`` when ``smartscript_depot`` is available
+    (``calls_ssdepot: True``). Falls back cleanly to :func:`_run_plan_local`
+    (``calls_ssdepot: False``) ONLY when ``smartscript_depot`` is absent.
+    """
+    symbols = _get_ssdepot_symbols()
+    if symbols is None:
+        local_res = _run_plan_local(
+            plan,
+            pack_registry=pack_registry,
+            initial_inputs=initial_inputs,
+        )
+        local_res["calls_ssdepot"] = False
+        return local_res
+
+    invoke_cls = symbols.get("Invoke")
+    pipe_fn = symbols.get("Pipe")
+    fanout_fn = symbols.get("FanOut")
+    exec_ctx_cls = symbols.get("ExecContext")
+
+    if not all(callable(x) for x in (invoke_cls, pipe_fn, fanout_fn, exec_ctx_cls)):
+        local_res = _run_plan_local(
+            plan,
+            pack_registry=pack_registry,
+            initial_inputs=initial_inputs,
+        )
+        local_res["calls_ssdepot"] = False
+        return local_res
+
+    t0 = time.perf_counter()
+    registry = dict(pack_registry or {})
+    inputs = dict(initial_inputs or {})
+    node_map = {n.node_id: n for n in plan.nodes}
+    outputs_by_node: dict[str, Any] = {}
+    node_receipts: list[dict[str, Any]] = []
+    overall_ok = True
+
+    def _resolve_bindings(bindings: Mapping[str, Any]) -> dict[str, Any]:
+        resolved: dict[str, Any] = {}
+        for port, ref in bindings.items():
+            if isinstance(ref, str) and ref.startswith("$input."):
+                resolved[port] = inputs.get(ref[len("$input.") :])
+            elif isinstance(ref, str) and ref.startswith("$"):
+                src_spec = ref[1:]
+                if "." in src_spec:
+                    src_node, src_port = src_spec.split(".", 1)
+                    src_out = outputs_by_node.get(src_node)
+                    resolved[port] = (
+                        src_out[src_port]
+                        if isinstance(src_out, Mapping) and src_port in src_out
+                        else src_out
+                    )
+                else:
+                    resolved[port] = outputs_by_node.get(src_spec)
+            else:
+                resolved[port] = ref
+        return resolved
+
+    def _make_node_comb(node_id: str) -> Any:
+        node = node_map[node_id]
+
+        def _run_node(payload: Any = None, *_args: Any, **_kwargs: Any) -> Any:
+            nonlocal overall_ok
+            handler = registry.get(node.pack_id) or registry.get(node.node_id)
+            if not callable(handler):
+                overall_ok = False
+                node_receipts.append(
+                    {
+                        "node_id": node_id,
+                        "pack_id": node.pack_id,
+                        "status": "error",
+                        "error": f"No callable registered for pack {node.pack_id!r}",
+                        "latency_ms": 0.0,
+                    }
+                )
+                return None
+            bound = _resolve_bindings(node.input_bindings)
+            ns = time.perf_counter()
+            try:
+                try:
+                    out = handler(bound)
+                except TypeError:
+                    out = handler(**bound)
+                elapsed_ms = round((time.perf_counter() - ns) * 1000.0, 3)
+                outputs_by_node[node_id] = out
+                node_receipts.append(
+                    {
+                        "node_id": node_id,
+                        "pack_id": node.pack_id,
+                        "status": "ok",
+                        "latency_ms": elapsed_ms,
+                    }
+                )
+                return out
+            except Exception as exc:  # noqa: BLE001
+                overall_ok = False
+                elapsed_ms = round((time.perf_counter() - ns) * 1000.0, 3)
+                node_receipts.append(
+                    {
+                        "node_id": node_id,
+                        "pack_id": node.pack_id,
+                        "status": "error",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "latency_ms": elapsed_ms,
+                    }
+                )
+                return None
+
+        return invoke_cls("local", fn=_run_node)
+
+    layer_combs: list[Any] = []
+    for layer in plan.layers:
+        present = [nid for nid in layer if nid in node_map]
+        if not present:
+            continue
+        comb = _make_node_comb(present[0])
+        for nid in present[1:]:
+            comb = fanout_fn(comb, _make_node_comb(nid))
+        layer_combs.append(comb)
+
+    ctx = exec_ctx_cls(inputs=inputs)
+    if layer_combs:
+        pipeline = layer_combs[0]
+        for next_comb in layer_combs[1:]:
+            pipeline = pipe_fn(pipeline, next_comb)
+        pipeline.fn(inputs, ctx)
+
+    total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "ok": overall_ok,
+        "calls_ssdepot": True,
+        "plan_id": plan.plan_id,
+        "layers_executed": len(plan.layers),
+        "node_receipts": node_receipts,
+        "outputs": outputs_by_node,
+        "total_latency_ms": total_ms,
+    }
+
+
 def _validate_manifest_dag(manifest: Mapping[str, Any]) -> None:
     """Validate ``smartscript.v2`` manifest schema and acyclicity via ``TopologicalSorter``."""
     if not isinstance(manifest, Mapping):
-        raise ValueError("Composition manifest must be a mapping")
+        raise ValueError("Composition manifest must be a mapping")  # noqa: TRY004
     schema_version = manifest.get("schema_version")
     if schema_version != PLAN_SCHEMA_VERSION:
         raise ValueError(
@@ -715,13 +1157,13 @@ def _validate_manifest_dag(manifest: Mapping[str, Any]) -> None:
         )
     steps = manifest.get("steps")
     if not isinstance(steps, list):
-        raise ValueError("Composition manifest must contain a 'steps' list")
+        raise ValueError("Composition manifest must contain a 'steps' list")  # noqa: TRY004
 
     step_ids: set[str] = set()
     sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
     for idx, step in enumerate(steps):
         if not isinstance(step, Mapping):
-            raise ValueError(f"steps[{idx}] must be a mapping")
+            raise ValueError(f"steps[{idx}] must be a mapping")  # noqa: TRY004
         sid = str(step.get("id") or step.get("node_id") or "").strip()
         if not sid:
             raise ValueError(f"steps[{idx}] is missing a non-empty 'id'")
@@ -733,7 +1175,7 @@ def _validate_manifest_dag(manifest: Mapping[str, Any]) -> None:
         sid = str(step.get("id") or step.get("node_id") or "").strip()
         deps_raw = step.get("depends_on") or ()
         if not isinstance(deps_raw, (list, tuple)):
-            raise ValueError(f"step {sid!r} 'depends_on' must be a list")
+            raise ValueError(f"step {sid!r} 'depends_on' must be a list")  # noqa: TRY004
         deps = [str(d).strip() for d in deps_raw if str(d).strip()]
         unknown = [d for d in deps if d not in step_ids]
         if unknown:
@@ -827,9 +1269,11 @@ def crystallize_composition(
                 },
             }
     else:
-        raise ValueError("plan must be a CompositionPlan or mapping")
+        raise ValueError("plan must be a CompositionPlan or mapping")  # noqa: TRY004
 
     _validate_manifest_dag(manifest)
+    manifest.setdefault("expr", build_plan_depot_expr(manifest))
+    validate_manifest_via_ssdepot(manifest)
 
     target = _composition_manifest_path(slug, store_dir)
     if target.exists() and not overwrite:
@@ -874,8 +1318,9 @@ def load_crystallized_composition(
         raise FileNotFoundError(f"Crystallized composition not found: {target}")
     data = json.loads(target.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"Crystallized composition must be a JSON object: {target}")
+        raise ValueError(f"Crystallized composition must be a JSON object: {target}")  # noqa: TRY004
     _validate_manifest_dag(data)
+    validate_manifest_via_ssdepot(data)
     return data
 
 
@@ -960,7 +1405,7 @@ def _run_plan_local(
                 },
                 result,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             elapsed_ms = round((time.perf_counter() - ns) * 1000.0, 3)
             return (
                 node_id,
@@ -1067,7 +1512,7 @@ def _maybe_run_jev_s1(
             pool_size=len(plans) if len(plans) > 1 else 2,
             conformal_gate=gate,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return plans, {
             "jev_used": False,
             "jev_model": None,
@@ -1219,7 +1664,7 @@ def _maybe_run_openrouter_s2(
                 "s2_model": None,
                 "s2_reason": "error_fallback:unsupported_s2_client",
             }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return None, {
             "s2_used": False,
             "s2_model": None,
@@ -1385,9 +1830,16 @@ def compose_goal(
     s0_elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     tier_used = _compute_tier_used(bool(jev_prov["jev_used"]), bool(s2_prov["s2_used"]))
 
+    calls_ssdepot = _is_ssdepot_available()
+    algebra_expr = build_plan_depot_expr(best_plan) if best_plan is not None else None
+    plan_dict = best_plan.to_dict() if best_plan is not None else None
+    if plan_dict is not None and algebra_expr is not None:
+        plan_dict["expr"] = algebra_expr
+
     provenance: dict[str, Any] = {
         "s0_used": True,
         "s0_latency_ms": s0_elapsed_ms,
+        "calls_ssdepot": calls_ssdepot,
         **jev_prov,
         **s2_prov,
     }
@@ -1403,7 +1855,8 @@ def compose_goal(
         "provenance": provenance,
         "inferred_goals": list(inferred_goals),
         "inferred_inputs": list(inferred_inputs),
-        "plan": best_plan.to_dict() if best_plan is not None else None,
+        "plan": plan_dict,
+        "algebra_expr": algebra_expr,
         "alternatives": [p.to_dict() for p in plans[1:]],
         "cost_estimate_usd": round(best_plan.estimated_cost_usd, 6) if best_plan else 0.0,
         "latency_estimate_ms": round(best_plan.estimated_latency_ms, 3) if best_plan else 0.0,
@@ -1421,7 +1874,7 @@ def compose_goal(
                 description=clean_goal,
             )
             result["saved_manifest_path"] = str(saved_path)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             result["ok"] = False
             result["error"] = f"{type(exc).__name__}: {exc}"
             return result
@@ -1440,7 +1893,7 @@ def compose_goal(
                     repo_root=repo_root,
                 )
             else:
-                receipt = _run_plan_local(
+                receipt = execute_plan_via_ssdepot(
                     best_plan,
                     pack_registry=pack_registry,
                     initial_inputs=initial_inputs,
@@ -1448,13 +1901,14 @@ def compose_goal(
             if not isinstance(receipt, dict):
                 to_dict = getattr(receipt, "to_dict", None)
                 receipt = to_dict() if callable(to_dict) else {"result": receipt}
+            receipt.setdefault("calls_ssdepot", calls_ssdepot)
             result["executed"] = True
             result["execution_receipt"] = receipt
             if receipt.get("ok") is False:
                 result["ok"] = False
                 if "error" not in result:
                     result["error"] = "One or more composition steps failed during execution"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             result["ok"] = False
             result["executed"] = False
             result["error"] = f"{type(exc).__name__}: {exc}"
@@ -1940,6 +2394,10 @@ def compose_multimodal_s0_s1_s2_dag(
         ],
     }
 
+    manifest["expr"] = build_plan_depot_expr(manifest)
+    depot_validation = validate_manifest_via_ssdepot(manifest)
+    calls_ssdepot = bool(depot_validation.get("calls_ssdepot", False))
+
     dag_valid = False
     try:
         lift_plan(manifest)
@@ -1966,8 +2424,11 @@ def compose_multimodal_s0_s1_s2_dag(
     return {
         "manifest": manifest,
         "jev_pack": jev_pack,
+        "calls_ssdepot": calls_ssdepot,
         "validation": {
             "dag_valid": dag_valid,
+            "calls_ssdepot": calls_ssdepot,
+            "ssdepot": depot_validation,
             "safety_checks": safety_checks,
             "ifc_ok": len(ifc_violations) == 0,
             "deopt_policy_ok": len(deopt_violations) == 0,

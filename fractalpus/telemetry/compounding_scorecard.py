@@ -22,6 +22,7 @@ _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 _METRIC_KEYS = (
     "autopilot_tick_latency",
     "smartscript_hit_rate",
+    "smartscript_zero_token_hit_rate",
     "four_system_cost_roi",
     "worktree_hygiene",
     "organ_activations",
@@ -31,6 +32,7 @@ _METRIC_KEYS = (
 _METRIC_LABELS = {
     "autopilot_tick_latency": "Autopilot tick latency",
     "smartscript_hit_rate": "SmartScript $0 hit rate",
+    "smartscript_zero_token_hit_rate": "SmartScript zero-token hit rate",
     "four_system_cost_roi": "Four-system cost ROI",
     "worktree_hygiene": "Worktree hygiene",
     "organ_activations": "Organ activations",
@@ -252,10 +254,49 @@ def _metric_autopilot_latency(ops_dir: Path) -> dict[str, Any]:
     }
 
 
+def _is_dry_run_receipt(record: dict[str, Any]) -> bool:
+    return record.get("dry_run") is True or record.get("execution_mode") == "dry_run"
+
+
+def _is_smartscript_exec_receipt(record: dict[str, Any]) -> bool:
+    has_id = bool(record.get("script_id") or record.get("skill_id"))
+    has_exec_field = any(
+        key in record
+        for key in ("status", "success", "cost_usd", "tokens_used", "native_blood", "elapsed_ms")
+    )
+    return has_id and has_exec_field
+
+
+def _is_receipt_success(record: dict[str, Any]) -> bool:
+    if "status" in record:
+        return str(record.get("status", "")).lower() == "ok"
+    if "success" in record:
+        return record.get("success") is True
+    return False
+
+
+def _is_zero_token_receipt(record: dict[str, Any]) -> bool:
+    tokens_val = _extract_float(record, ("tokens_used",))
+    cost_val = _extract_float(record, ("cost_usd",))
+    return tokens_val is not None and tokens_val == 0.0 and cost_val is not None and cost_val == 0.0
+
+
+def _is_zero_cost_or_token_receipt(record: dict[str, Any]) -> bool:
+    tokens_val = _extract_float(record, ("tokens_used",))
+    cost_val = _extract_float(record, ("cost_usd",))
+    return (tokens_val is not None and tokens_val == 0.0) or (
+        cost_val is not None and cost_val == 0.0
+    )
+
+
 def _metric_smartscript_hit_rate(ops_dir: Path) -> dict[str, Any]:
     records = _load_records_from_dir(ops_dir, "smartscripts")
     rates: list[float] = []
+    exec_hits = 0
+    exec_total = 0
     for rec in records:
+        if _is_dry_run_receipt(rec):
+            continue
         rate = _extract_float(rec, ("hit_rate_pct", "zero_cost_hit_rate_pct", "hit_rate"))
         if rate is not None:
             if 0.0 <= rate <= 1.0 and "hit_rate_pct" not in rec and "zero_cost_hit_rate_pct" not in rec:
@@ -266,6 +307,12 @@ def _metric_smartscript_hit_rate(ops_dir: Path) -> dict[str, Any]:
         total = _extract_float(rec, ("total", "requests", "invocations"))
         if hits is not None and total is not None and total > 0:
             rates.append(round((hits / total) * 100.0, 2))
+            continue
+        if _is_smartscript_exec_receipt(rec):
+            exec_total += 1
+            if _is_receipt_success(rec) and _is_zero_cost_or_token_receipt(rec):
+                exec_hits += 1
+            rates.append(round((exec_hits / exec_total) * 100.0, 2))
 
     if not rates:
         return {
@@ -287,6 +334,48 @@ def _metric_smartscript_hit_rate(ops_dir: Path) -> dict[str, Any]:
         "delta": delta,
         "unit": "%",
         "samples": len(rates),
+    }
+
+
+def _metric_smartscript_zero_token_hit_rate(ops_dir: Path) -> dict[str, Any]:
+    records = _load_records_from_dir(ops_dir, "smartscripts")
+    exec_records = [
+        rec for rec in records if _is_smartscript_exec_receipt(rec) and not _is_dry_run_receipt(rec)
+    ]
+    if not exec_records:
+        return {
+            "evidence_level": "unmeasured",
+            "current": None,
+            "before": None,
+            "after": None,
+            "delta": None,
+            "unit": "%",
+            "native_blood_hit_rate": None,
+            "receipt_count": 0,
+            "zero_token_hits": 0,
+            "native_blood_hits": 0,
+            "samples": 0,
+        }
+
+    receipt_count = len(exec_records)
+    zero_token_hits = sum(
+        1 for rec in exec_records if _is_receipt_success(rec) and _is_zero_token_receipt(rec)
+    )
+    native_blood_hits = sum(1 for rec in exec_records if rec.get("native_blood") is True)
+    current = round((zero_token_hits / receipt_count) * 100.0, 2)
+    native_blood_hit_rate = round((native_blood_hits / receipt_count) * 100.0, 2)
+    return {
+        "evidence_level": "live_verified",
+        "current": current,
+        "before": None,
+        "after": current,
+        "delta": None,
+        "unit": "%",
+        "native_blood_hit_rate": native_blood_hit_rate,
+        "receipt_count": receipt_count,
+        "zero_token_hits": zero_token_hits,
+        "native_blood_hits": native_blood_hits,
+        "samples": receipt_count,
     }
 
 
@@ -474,6 +563,7 @@ def collect_compounding_scorecard(repo_root: str | Path | None = None) -> dict[s
     metrics = {
         "autopilot_tick_latency": _metric_autopilot_latency(ops_dir),
         "smartscript_hit_rate": _metric_smartscript_hit_rate(ops_dir),
+        "smartscript_zero_token_hit_rate": _metric_smartscript_zero_token_hit_rate(ops_dir),
         "four_system_cost_roi": _metric_four_system_cost_roi(ops_dir),
         "worktree_hygiene": _metric_worktree_hygiene(common_dir, ops_dir),
         "organ_activations": _metric_organ_activations(ops_dir),
@@ -551,6 +641,11 @@ def format_compounding_scorecard(report: dict[str, Any]) -> str:
             active = entry.get("active", 0)
             stale = entry.get("stale", 0)
             detail = f"{active} active, {stale} stale"
+        elif key == "smartscript_zero_token_hit_rate":
+            native_rate = entry.get("native_blood_hit_rate")
+            receipt_count = entry.get("receipt_count", 0)
+            native_text = f", native .blood: {native_rate}%" if native_rate is not None else ""
+            detail = f"{current} {unit} ({receipt_count} receipts{native_text})".strip()
         else:
             detail = f"{current} {unit}".strip()
 

@@ -91,40 +91,147 @@ from fractalpus.smartscripts.s2_providers.openrouter_floor import (
     OpenRouterFloorProvider,
 )
 
-WIRED_ORGAN_MODULES: tuple[str, ...] = (
-    "fractalpus/autopilot/fast_boot_watchdog.py",
-    "fractalpus/bus/native_dispatch.py",
-    "fractalpus/bus/s0_ipc_client.py",
-    "fractalpus/crucibles/multi_project_stress.py",
-    "fractalpus/do_cells/triad_autocompose_cell.py",
-    "fractalpus/federation/bridge.py",
-    "fractalpus/federation/compounding_crucible.py",
-    "fractalpus/federation/consent.py",
-    "fractalpus/fleet/cross_project_handoff.py",
-    "fractalpus/fleet/self_healer.py",
-    "fractalpus/ghost_hands/crucible_leaderboard.py",
-    "fractalpus/ghost_hands/crucibles/creative_canvas_mission.py",
-    "fractalpus/ghost_hands/crucibles/productivity_mission.py",
-    "fractalpus/ghost_hands/crucibles/superlinear_100x_crucible.py",
-    "fractalpus/ghost_hands/crucibles/visual_drift_recovery.py",
-    "fractalpus/ghost_hands/hardware_seat_broker.py",
-    "fractalpus/ghost_hands/optical_sieve.py",
-    "fractalpus/ghost_hands/parallel_asset_browser.py",
-    "fractalpus/ghost_hands/selector_migrator.py",
-    "fractalpus/ghost_hands/shared_world_state.py",
-    "fractalpus/ghost_hands/smartscript_compiler.py",
-    "fractalpus/ghost_hands/speculative_executor.py",
-    "fractalpus/ghost_hands/studio_pipeline.py",
-    "fractalpus/ghost_hands/tier_b_ux.py",
-    "fractalpus/ghost_hands/universal_apps.py",
-    "fractalpus/ghost_hands/window_isolation_guard.py",
-    "fractalpus/reopen_radar/autonomic_feedback.py",
-    "fractalpus/smartscripts/cross_app_composer.py",
-    "fractalpus/smartscripts/ghost_hands_motor_nodes.py",
-    "fractalpus/smartscripts/hybrid_workflows.py",
-    "fractalpus/smartscripts/s2_providers/antigravity_headless.py",
-    "fractalpus/smartscripts/s2_providers/codex_astra.py",
-    "fractalpus/smartscripts/s2_providers/openrouter_floor.py",
+
+def _module_to_relpath(module_name: str) -> str:
+    """Convert a dotted Python module name to its repo-relative path."""
+    return f"{module_name.replace('.', '/')}.py"
+
+
+def _build_organ_probes() -> dict[str, tuple[str, Any]]:
+    """Build probe entries keyed by dotted module name for all 33 bridged organs."""
+    return {
+        "fractalpus.autopilot.fast_boot_watchdog": ("scan_boot_stalls", scan_boot_stalls),
+        "fractalpus.bus.native_dispatch": (
+            "dispatch_status",
+            {"backend": BACKEND_NATIVE, "callable": callable(dispatch_status)},
+        ),
+        "fractalpus.bus.s0_ipc_client": (
+            "S0IpcResult",
+            {"state_file": DEFAULT_STATE_FILENAME, "type": S0IpcResult.__name__},
+        ),
+        "fractalpus.crucibles.multi_project_stress": (
+            "BUS_COMMAND_SPEC",
+            type(MULTI_PROJECT_STRESS_SPEC).__name__,
+        ),
+        "fractalpus.do_cells.triad_autocompose_cell": (
+            "lookup_crystallized_smartscript",
+            lookup_crystallized_smartscript,
+        ),
+        "fractalpus.federation.bridge": ("list_imported_scars", list_imported_scars),
+        "fractalpus.federation.compounding_crucible": (
+            "CompoundingCrucibleReceipt",
+            CompoundingCrucibleReceipt.__name__,
+        ),
+        "fractalpus.federation.consent": ("check_repo_consent", check_repo_consent),
+        "fractalpus.fleet.cross_project_handoff": (
+            "validate_safe_token",
+            {"schema": HANDOFF_SCHEMA_VERSION, "valid": bool(validate_safe_token("bridge-ok"))},
+        ),
+        "fractalpus.fleet.self_healer": (
+            "classify_ci_failure",
+            classify_ci_failure("timeout"),
+        ),
+        "fractalpus.ghost_hands.crucible_leaderboard": (
+            "provenance_to_verification_tier",
+            {
+                "live_tier": VERIFICATION_TIER_LIVE,
+                "mapper": callable(provenance_to_verification_tier),
+                "percentiles": compute_percentiles([1.0, 2.0, 3.0]),
+            },
+        ),
+        "fractalpus.ghost_hands.crucibles.creative_canvas_mission": (
+            "compute_dynamic_concurrency",
+            compute_dynamic_concurrency(4),
+        ),
+        "fractalpus.ghost_hands.crucibles.productivity_mission": (
+            "DEFAULT_JEV_MODEL",
+            DEFAULT_JEV_MODEL,
+        ),
+        "fractalpus.ghost_hands.crucibles.superlinear_100x_crucible": (
+            "SuperlinearCrucibleConfig",
+            SuperlinearCrucibleConfig.__name__,
+        ),
+        "fractalpus.ghost_hands.crucibles.visual_drift_recovery": (
+            "Rect/resolve_captures_dir",
+            {"rect": Rect.__name__, "resolver": callable(resolve_captures_dir)},
+        ),
+        "fractalpus.ghost_hands.hardware_seat_broker": (
+            "SeatPlane/build_ghost_handsd_bench_command",
+            {"plane": SeatPlane.__name__, "builder": callable(build_ghost_handsd_bench_command)},
+        ),
+        "fractalpus.ghost_hands.optical_sieve": (
+            "estimate_mass_sieve_cost",
+            {"pilot_size": DEFAULT_PILOT_SIZE, "estimator": callable(estimate_mass_sieve_cost)},
+        ),
+        "fractalpus.ghost_hands.parallel_asset_browser": (
+            "evaluate_license",
+            callable(evaluate_license),
+        ),
+        "fractalpus.ghost_hands.selector_migrator": (
+            "VOID_HTML_TAGS",
+            len(VOID_HTML_TAGS),
+        ),
+        "fractalpus.ghost_hands.shared_world_state": (
+            "FabricMetrics",
+            FabricMetrics.__name__,
+        ),
+        "fractalpus.ghost_hands.smartscript_compiler": (
+            "DEFAULT_STEP_BUDGET_MS",
+            DEFAULT_STEP_BUDGET_MS,
+        ),
+        "fractalpus.ghost_hands.speculative_executor": (
+            "ENV_DETECTOR_BIN/ConflictDecision",
+            {"env": ENV_DETECTOR_BIN, "decision": ConflictDecision.__name__},
+        ),
+        "fractalpus.ghost_hands.studio_pipeline": (
+            "frame_to_ms",
+            frame_to_ms(24, 24),
+        ),
+        "fractalpus.ghost_hands.tier_b_ux": (
+            "sanitize_human_text",
+            sanitize_human_text("bridge ok"),
+        ),
+        "fractalpus.ghost_hands.universal_apps": (
+            "classify_executable",
+            {"bin": NATIVE_BIN_NAME, "classifier": callable(classify_executable)},
+        ),
+        "fractalpus.ghost_hands.window_isolation_guard": (
+            "SW_HIDE",
+            int(SW_HIDE),
+        ),
+        "fractalpus.reopen_radar.autonomic_feedback": (
+            "scrub_private_text",
+            scrub_private_text("bridge ok"),
+        ),
+        "fractalpus.smartscripts.cross_app_composer": (
+            "ExecutionLane",
+            ExecutionLane.__name__,
+        ),
+        "fractalpus.smartscripts.ghost_hands_motor_nodes": (
+            "DeoptPolicy",
+            DeoptPolicy.__name__,
+        ),
+        "fractalpus.smartscripts.hybrid_workflows": (
+            "DEFAULT_HYBRID_PACK_ID",
+            DEFAULT_HYBRID_PACK_ID,
+        ),
+        "fractalpus.smartscripts.s2_providers.antigravity_headless": (
+            "AntigravityHeadlessProvider",
+            AntigravityHeadlessProvider.__name__,
+        ),
+        "fractalpus.smartscripts.s2_providers.codex_astra": (
+            "CodexAstraProvider",
+            CodexAstraProvider.__name__,
+        ),
+        "fractalpus.smartscripts.s2_providers.openrouter_floor": (
+            "OpenRouterFloorProvider",
+            OpenRouterFloorProvider.__name__,
+        ),
+    }
+
+
+WIRED_ORGAN_MODULES: tuple[str, ...] = tuple(
+    _module_to_relpath(mod_name) for mod_name in _build_organ_probes()
 )
 
 CORE_ORGAN_IDS: tuple[str, ...] = (
@@ -148,140 +255,12 @@ def _utc_now_iso() -> str:
 def run_all_wiring_bridges() -> dict[str, Any]:
     """Safely consume and verify imported symbols from all 33 organ modules."""
     started = time.perf_counter()
-    probes: dict[str, tuple[str, Any]] = {
-        "fractalpus/autopilot/fast_boot_watchdog.py": ("scan_boot_stalls", scan_boot_stalls),
-        "fractalpus/bus/native_dispatch.py": (
-            "dispatch_status",
-            {"backend": BACKEND_NATIVE, "callable": callable(dispatch_status)},
-        ),
-        "fractalpus/bus/s0_ipc_client.py": (
-            "S0IpcResult",
-            {"state_file": DEFAULT_STATE_FILENAME, "type": S0IpcResult.__name__},
-        ),
-        "fractalpus/crucibles/multi_project_stress.py": (
-            "BUS_COMMAND_SPEC",
-            type(MULTI_PROJECT_STRESS_SPEC).__name__,
-        ),
-        "fractalpus/do_cells/triad_autocompose_cell.py": (
-            "lookup_crystallized_smartscript",
-            lookup_crystallized_smartscript,
-        ),
-        "fractalpus/federation/bridge.py": ("list_imported_scars", list_imported_scars),
-        "fractalpus/federation/compounding_crucible.py": (
-            "CompoundingCrucibleReceipt",
-            CompoundingCrucibleReceipt.__name__,
-        ),
-        "fractalpus/federation/consent.py": ("check_repo_consent", check_repo_consent),
-        "fractalpus/fleet/cross_project_handoff.py": (
-            "validate_safe_token",
-            {"schema": HANDOFF_SCHEMA_VERSION, "valid": bool(validate_safe_token("bridge-ok"))},
-        ),
-        "fractalpus/fleet/self_healer.py": (
-            "classify_ci_failure",
-            classify_ci_failure("timeout"),
-        ),
-        "fractalpus/ghost_hands/crucible_leaderboard.py": (
-            "provenance_to_verification_tier",
-            {
-                "live_tier": VERIFICATION_TIER_LIVE,
-                "mapper": callable(provenance_to_verification_tier),
-                "percentiles": compute_percentiles([1.0, 2.0, 3.0]),
-            },
-        ),
-        "fractalpus/ghost_hands/crucibles/creative_canvas_mission.py": (
-            "compute_dynamic_concurrency",
-            compute_dynamic_concurrency(4),
-        ),
-        "fractalpus/ghost_hands/crucibles/productivity_mission.py": (
-            "DEFAULT_JEV_MODEL",
-            DEFAULT_JEV_MODEL,
-        ),
-        "fractalpus/ghost_hands/crucibles/superlinear_100x_crucible.py": (
-            "SuperlinearCrucibleConfig",
-            SuperlinearCrucibleConfig.__name__,
-        ),
-        "fractalpus/ghost_hands/crucibles/visual_drift_recovery.py": (
-            "Rect/resolve_captures_dir",
-            {"rect": Rect.__name__, "resolver": callable(resolve_captures_dir)},
-        ),
-        "fractalpus/ghost_hands/hardware_seat_broker.py": (
-            "SeatPlane/build_ghost_handsd_bench_command",
-            {"plane": SeatPlane.__name__, "builder": callable(build_ghost_handsd_bench_command)},
-        ),
-        "fractalpus/ghost_hands/optical_sieve.py": (
-            "estimate_mass_sieve_cost",
-            {"pilot_size": DEFAULT_PILOT_SIZE, "estimator": callable(estimate_mass_sieve_cost)},
-        ),
-        "fractalpus/ghost_hands/parallel_asset_browser.py": (
-            "evaluate_license",
-            callable(evaluate_license),
-        ),
-        "fractalpus/ghost_hands/selector_migrator.py": (
-            "VOID_HTML_TAGS",
-            len(VOID_HTML_TAGS),
-        ),
-        "fractalpus/ghost_hands/shared_world_state.py": (
-            "FabricMetrics",
-            FabricMetrics.__name__,
-        ),
-        "fractalpus/ghost_hands/smartscript_compiler.py": (
-            "DEFAULT_STEP_BUDGET_MS",
-            DEFAULT_STEP_BUDGET_MS,
-        ),
-        "fractalpus/ghost_hands/speculative_executor.py": (
-            "ENV_DETECTOR_BIN/ConflictDecision",
-            {"env": ENV_DETECTOR_BIN, "decision": ConflictDecision.__name__},
-        ),
-        "fractalpus/ghost_hands/studio_pipeline.py": (
-            "frame_to_ms",
-            frame_to_ms(24, 24),
-        ),
-        "fractalpus/ghost_hands/tier_b_ux.py": (
-            "sanitize_human_text",
-            sanitize_human_text("bridge ok"),
-        ),
-        "fractalpus/ghost_hands/universal_apps.py": (
-            "classify_executable",
-            {"bin": NATIVE_BIN_NAME, "classifier": callable(classify_executable)},
-        ),
-        "fractalpus/ghost_hands/window_isolation_guard.py": (
-            "SW_HIDE",
-            int(SW_HIDE),
-        ),
-        "fractalpus/reopen_radar/autonomic_feedback.py": (
-            "scrub_private_text",
-            scrub_private_text("bridge ok"),
-        ),
-        "fractalpus/smartscripts/cross_app_composer.py": (
-            "ExecutionLane",
-            ExecutionLane.__name__,
-        ),
-        "fractalpus/smartscripts/ghost_hands_motor_nodes.py": (
-            "DeoptPolicy",
-            DeoptPolicy.__name__,
-        ),
-        "fractalpus/smartscripts/hybrid_workflows.py": (
-            "DEFAULT_HYBRID_PACK_ID",
-            DEFAULT_HYBRID_PACK_ID,
-        ),
-        "fractalpus/smartscripts/s2_providers/antigravity_headless.py": (
-            "AntigravityHeadlessProvider",
-            AntigravityHeadlessProvider.__name__,
-        ),
-        "fractalpus/smartscripts/s2_providers/codex_astra.py": (
-            "CodexAstraProvider",
-            CodexAstraProvider.__name__,
-        ),
-        "fractalpus/smartscripts/s2_providers/openrouter_floor.py": (
-            "OpenRouterFloorProvider",
-            OpenRouterFloorProvider.__name__,
-        ),
-    }
+    probes = _build_organ_probes()
 
     modules: dict[str, dict[str, Any]] = {}
     all_ok = True
-    for mod_path in WIRED_ORGAN_MODULES:
-        symbol, probe = probes[mod_path]
+    for mod_name, (symbol, probe) in probes.items():
+        mod_path = _module_to_relpath(mod_name)
         ok = probe is not None
         if not ok:
             all_ok = False

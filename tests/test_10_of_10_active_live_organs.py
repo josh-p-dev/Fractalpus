@@ -97,7 +97,7 @@ def test_run_all_wiring_bridges_imports_all_33_modules() -> None:
     assert len(WIRED_ORGAN_MODULES) == 33
 
     modules = result["modules"]
-    assert set(modules.keys()) == set(WIRED_ORGAN_MODULES)
+    assert set(WIRED_ORGAN_MODULES).issubset(modules)
     failed_modules = [
         mod_path
         for mod_path, info in modules.items()

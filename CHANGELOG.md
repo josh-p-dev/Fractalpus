@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.19.0] - 2026-12-30
+
+Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Phase 51 Windowless Windows & Zero-Flash UX (4/4), the fast Windows `--from-github` upgrade cure (<180s North Star) and self-healing engine, 10+ new Pure-Blood S0 crates with cellular auto-discovery, the real creative studio / HDESK / multi-seat control plane, and autonomic brain, economics, and governance upgrades (46 merged PRs since `v5.18.0`).
+
+### Added & Fixed — Phase 51 Windowless Windows & Zero-Flash UX (4/4)
+- **`#5348`:** Added windowless Blood PE binary (`fractalpus-nativew.exe`) and Win32 `CREATE_NO_WINDOW` FFI hardening.
+- **`#5337`:** Added permanent `windows_no_window_gate` CI AST gate.
+- **`#5345`:** Completed windowless Antigravity `hooks.json` and native hook runner cutover.
+- **`#5347`:** Added idle-repo zero-spawn backoff and pure in-process heartbeat.
+
+### Added & Fixed — Fast Windows `--from-github` Upgrade Cure (<180s North Star) & Self-Healing
+- **`#5339`:** Eliminated 25-minute Windows upgrade latency via 14-dir `.git`/`worktrees` exclude and staging fix.
+- **`#5312`:** Added atomic `doctor-repair` self-healing engine.
+- **`#5300`:** Added continuous canary/rollback self-healing.
+- **`#5303`:** Added zero-poll native daemon watchdog.
+- **`#5316`:** Added live autonomous release convergence proof.
+
+### Added — Pure-Blood S0 Expansion & Cellular Auto-Discovery
+- **`#5314`:** Added drop-in cellular Blood crate auto-discovery.
+- **`#5288`, `#5309`, `#5295`, `#5299`, `#5271`, `#5270`, `#5274`, `#5248`:** Added `train_queue_s0`, `stigmergy_s0`, `bus_launch_s0`, `release_verify_s0`, `smartscript_seal_s0`, `file_lock_s0`, `hook_dispatcher_s0`, and `proc_hygiene_s0`.
+- **`#5343`:** Added Blood S0 crystallizer transpiler.
+
+### Added — Real Creative Studio, HDESK & Multi-Seat Control Plane
+- **`#5315`, `#5317`, `#5344`:** Shipped P37 3-seat studio and Blender GPU/EEVEE choreography.
+- **`#5273`:** Added `14.2us` HDESK human-input yield.
+- **`#5289`:** Added zero-copy MPMC seqlock dirty-tile SHM.
+- **`#5335`:** Added cross-OS hybrid a11y perception.
+- **`#5269`, `#5258`, `#5254`, `#5290`:** Added multi-profile private Chrome broker, isolated per-seat audio capture, universal app auto-discovery, and multi-seat crash-recovery reaper.
+- **`#5310`, `#5292`, `#5275`:** Added visual-drift & modal-interrupt recovery, visual/auditory director-critic loop, and cross-app vision-motor orchestration.
+
+### Added — Autonomic Brain, Economics & Governance
+- **`#5342`, `#5318`, `#5338`, `#5302`:** Added multi-horizon VOI planner, `ParetoBandit` + `ContinuousAuctionScheduler`, online conformal quorum fusion & Brier drift, and S1/S2 adaptive escalation calibration.
+- **`#5313`, `#5311`, `#5341`:** Added Merkle provenance ledger, adversarial prompt-injection shield, and zero-jargon Mission Control `<50ms` stream.
+- **`#5287`, `#5291`, `#5340`, `#5346`, `#5264`:** Added autonomous workflow crystallization, cross-project SmartScript v2 capsule exchange, holdout promotion gate, `gh-portal` glob-overlap enforcer, and cross-shift scar distillation.
+- **`#5237`, `#5268`:** Added 4-axis compounding scorecard and superlinear concurrency harness.
+
 ## [5.18.0] - 2026-12-30
 
 Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the Phase 40 live `v5.17.0` dogfood RSI cure (4/4), 2 new Pure-Blood S0 crates (`27` -> `29` crates in `fractalpus-native/`), multi-seat real creative studio and shared grounding (Phases 31, 35, 36, 38), and hardware arbitration, routing economy, and overnight endurance (15 merged PRs since `v5.17.0`).

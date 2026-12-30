@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 SUPPORTED_STACKS: tuple[str, ...] = ("python", "typescript", "rust")
+
+GIT_ENV_STRIP_KEYS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_PREFIX",
+)
 
 _STACK_FILES: dict[str, dict[str, str]] = {
     "python": {
@@ -225,10 +238,45 @@ def _is_same_or_inside(path: Path, root: Path) -> bool:
     return resolved_path == resolved_root or resolved_path.is_relative_to(resolved_root)
 
 
-def _run_git(cwd: Path, *args: str) -> None:
-    subprocess.run(
+def sanitize_git_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of *env* with git location/override variables stripped."""
+    source = os.environ if env is None else env
+    strip_keys = {k.upper() for k in GIT_ENV_STRIP_KEYS}
+    return {k: v for k, v in source.items() if k.upper() not in strip_keys}
+
+
+def verify_git_toplevel_inside(
+    cwd: Path, expected_root: Path, *, env: Mapping[str, str] | None = None
+) -> Path:
+    """Verify git's resolved toplevel for *cwd* stays inside *expected_root*."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(cwd),
+        env=sanitize_git_env(env),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    raw = result.stdout.strip()
+    if not raw:
+        raise RuntimeError(
+            f"Git toplevel {raw!r} escaped expected starter root {expected_root.resolve()}"
+        )
+    toplevel = Path(raw).resolve()
+    if not _is_same_or_inside(toplevel, expected_root):
+        raise RuntimeError(
+            f"Git toplevel {toplevel} escaped expected starter root {expected_root.resolve()}"
+        )
+    return toplevel
+
+
+def _run_git(
+    cwd: Path, *args: str, env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
+        env=sanitize_git_env(env),
         check=True,
         capture_output=True,
         text=True,
@@ -273,12 +321,14 @@ def create_starter_repo(
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text(content, encoding="utf-8", newline="\n")
 
-        _run_git(starter_root, "init", "-b", "main")
-        _run_git(starter_root, "config", "core.autocrlf", "false")
-        _run_git(starter_root, "config", "user.name", "Crucible Bot")
-        _run_git(starter_root, "config", "user.email", "crucible@example.invalid")
-        _run_git(starter_root, "add", "-A")
-        _run_git(starter_root, "commit", "-m", "chore: initial starter repo")
+        git_env = sanitize_git_env()
+        _run_git(starter_root, "init", "-b", "main", env=git_env)
+        verify_git_toplevel_inside(starter_root, starter_root, env=git_env)
+        _run_git(starter_root, "config", "core.autocrlf", "false", env=git_env)
+        _run_git(starter_root, "config", "user.name", "Crucible Bot", env=git_env)
+        _run_git(starter_root, "config", "user.email", "crucible@example.invalid", env=git_env)
+        _run_git(starter_root, "add", "-A", env=git_env)
+        _run_git(starter_root, "commit", "-m", "chore: initial starter repo", env=git_env)
     except Exception:
         shutil.rmtree(starter_root, ignore_errors=True)
         raise

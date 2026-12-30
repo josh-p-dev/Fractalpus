@@ -13,6 +13,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 SCHEMA_VERSION = "cockpit.snapshot.v1"
 _MAX_READ_BYTES = 1024 * 1024  # 1 MiB safety bound per state file
@@ -47,6 +48,57 @@ def _read_json_safe(path: Path) -> Any | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
+
+
+def _read_jsonl_safe(path: Path, *, max_lines: int = 500) -> list[dict[str, Any]]:
+    """Read JSONL rows safely (read-only, bounded size, skips malformed lines)."""
+    rows: list[dict[str, Any]] = []
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_READ_BYTES * 2:
+            return rows
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return rows
+    for raw_line in lines[-max_lines:]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _prefer_local_ops_dir(repo_root: Path) -> Path:
+    """Prefer ``repo_root / '.ops'`` when present, else resolve via config_loader."""
+    local_ops = repo_root / ".ops"
+    if local_ops.is_dir():
+        return local_ops
+    return _resolve_ops_dir(repo_root)
+
+
+def _validate_loopback_watch_url(raw_url: Any) -> tuple[str, bool]:
+    """Validate a Ghost Hands watch URL as strictly loopback HTTP.
+
+    Returns ``(url, True)`` only when scheme is ``http`` and hostname is in
+    ``{"127.0.0.1", "localhost", "::1"}``. Any non-loopback or malformed URL
+    is stripped to ``("", False)``.
+    """
+    text = str(raw_url or "").strip()
+    if not text:
+        return "", False
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return "", False
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme != "http" or host not in {"127.0.0.1", "localhost", "::1"}:
+        return "", False
+    return text, True
 
 
 def _normalize_level(raw: Any) -> str:
@@ -386,9 +438,13 @@ def collect_smartscripts_catalog(repo_root: Path | str | None = None) -> dict[st
 
 
 def collect_ghost_hands_status(repo_root: Path | str | None = None) -> dict[str, Any]:
-    """Collect privacy-safe Ghost Hands status (never exposes capture contents)."""
+    """Collect privacy-safe Ghost Hands status and PiP Mosaic leases.
+
+    Never reads, embeds, or exposes screenshot/capture image bytes.
+    Watch URLs are strictly validated to loopback HTTP only.
+    """
     root = _resolve_repo_root(repo_root)
-    ops_dir = _resolve_ops_dir(root)
+    ops_dir = _prefer_local_ops_dir(root)
     kill_switch = (ops_dir / "cul_kill_switch").exists()
     enabled: bool | None = None
     cfg = _read_json_safe(ops_dir / "fractalpus.json")
@@ -405,12 +461,291 @@ def collect_ghost_hands_status(repo_root: Path | str | None = None) -> dict[str,
     state = "paused (kill switch)" if kill_switch else ("enabled" if enabled is True else ("disabled" if enabled is False else "unknown"))
     if isinstance(status_file, dict) and status_file.get("state"):
         state = str(status_file["state"])
+
+    # Read-only scan for active Ghost Hands leases (metadata only; never capture bytes)
+    leases: list[dict[str, Any]] = []
+    seen_lease_ids: set[str] = set()
+    lease_dirs = (
+        ops_dir / "leases",
+        ops_dir / "ghost_hands" / "leases",
+        ops_dir / "ghost_hands",
+    )
+    for ldir in lease_dirs:
+        if not ldir.is_dir():
+            continue
+        try:
+            candidates = sorted(p for p in ldir.glob("*.json") if p.is_file())[:64]
+        except OSError:
+            continue
+        for candidate in candidates:
+            data = _read_json_safe(candidate)
+            if not isinstance(data, dict):
+                continue
+            entries: list[dict[str, Any]]
+            if isinstance(data.get("leases"), list):
+                entries = [item for item in data["leases"] if isinstance(item, dict)]
+            else:
+                entries = [data]
+            for entry in entries:
+                # Ignore unrelated config/summary files without lease identifiers
+                lease_id = str(
+                    entry.get("lease_id")
+                    or entry.get("id")
+                    or (candidate.stem if any(k in entry for k in ("hdesk_name", "tab_group_id", "surface", "watch_url", "tier_b_paused")) else "")
+                ).strip()
+                if not lease_id or lease_id in seen_lease_ids:
+                    continue
+                seen_lease_ids.add(lease_id)
+                tier_b_paused = bool(
+                    entry.get("tier_b_paused")
+                    or entry.get("paused_for_tier_b")
+                    or str(entry.get("status") or "").lower() in {"tier_b_paused", "paused"}
+                )
+                take_control_status = str(
+                    entry.get("take_control_status")
+                    or entry.get("control_state")
+                    or ("human_control" if tier_b_paused else "autonomous")
+                )
+                raw_watch = entry.get("watch_url") or entry.get("pip_url") or ""
+                watch_url, watch_url_safe = _validate_loopback_watch_url(raw_watch)
+                leases.append(
+                    {
+                        "lease_id": lease_id,
+                        "hdesk_name": str(entry.get("hdesk_name") or entry.get("desktop") or ""),
+                        "tab_group_id": str(entry.get("tab_group_id") or entry.get("tab_group") or ""),
+                        "surface": str(entry.get("surface") or entry.get("backend") or "browser"),
+                        "tier_b_paused": tier_b_paused,
+                        "take_control_status": take_control_status,
+                        "watch_url": watch_url,
+                        "watch_url_safe": watch_url_safe,
+                    }
+                )
+
     return {
-        "observed": (enabled is not None) or kill_switch or isinstance(status_file, dict) or captures_dir.is_dir(),
+        "observed": (
+            (enabled is not None)
+            or kill_switch
+            or isinstance(status_file, dict)
+            or captures_dir.is_dir()
+            or bool(leases)
+        ),
         "enabled": enabled,
         "kill_switch": kill_switch,
         "state": state,
         "local_capture_count": capture_count,
+        "leases": leases,
+        "active_lease_count": len(leases),
+    }
+
+
+def collect_substrates_status(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect unified 3-substrate topology: Antigravity, Codex Astra, OpenRouter Squad."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _prefer_local_ops_dir(root)
+
+    # 1. Antigravity (L0 -> L1 -> L2 -> L3)
+    swarm = collect_swarm_status(root)
+    antigravity = {
+        "observed": bool(swarm.get("observed")),
+        "total_agents": int(swarm.get("total_agents") or 0),
+        "counts": dict(swarm.get("counts") or {"L0": 0, "L1": 0, "L2": 0, "L3": 0}),
+        "hierarchy": swarm.get("hierarchy") or {"L0": [], "L1": [], "L2": [], "L3": []},
+    }
+
+    # 2. Codex Astra Sniper Pool
+    snipers: list[dict[str, Any]] = []
+    seen_snipers: set[str] = set()
+    astra_observed = False
+
+    def _add_sniper(data: dict[str, Any], source_label: str, fallback_id: str) -> None:
+        sid = str(
+            data.get("sniper_id")
+            or data.get("id")
+            or data.get("slot")
+            or data.get("run_id")
+            or fallback_id
+        ).strip()
+        if not sid or sid in seen_snipers:
+            return
+        seen_snipers.add(sid)
+        snipers.append(
+            {
+                "id": sid,
+                "status": str(data.get("status") or data.get("state") or "unknown"),
+                "verdict": str(data.get("verdict") or data.get("result") or ""),
+                "model": str(data.get("model") or data.get("model_id") or ""),
+                "source": source_label,
+            }
+        )
+
+    for rel_dir in ("astra_pool", "astra_runs"):
+        sdir = ops_dir / rel_dir
+        if not sdir.is_dir():
+            continue
+        astra_observed = True
+        try:
+            files = sorted(
+                (p for p in sdir.glob("*.json") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:32]
+        except OSError:
+            continue
+        for fpath in files:
+            payload = _read_json_safe(fpath)
+            if isinstance(payload, dict):
+                _add_sniper(payload, f".ops/{rel_dir}/{fpath.name}", fpath.stem)
+            elif isinstance(payload, list):
+                for idx, item in enumerate(payload):
+                    if isinstance(item, dict):
+                        _add_sniper(item, f".ops/{rel_dir}/{fpath.name}", f"{fpath.stem}-{idx}")
+
+    try:
+        done_files = sorted(
+            (p for p in ops_dir.glob("sniper_*_DONE.json") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:32]
+    except OSError:
+        done_files = []
+    for fpath in done_files:
+        astra_observed = True
+        payload = _read_json_safe(fpath)
+        if isinstance(payload, dict):
+            _add_sniper(payload, f".ops/{fpath.name}", fpath.stem.removesuffix("_DONE"))
+
+    active_states = {"active", "running", "in_progress", "pending", "dispatched", "queued"}
+    active_count = sum(1 for s in snipers if str(s.get("status") or "").lower() in active_states)
+    codex_astra = {
+        "observed": astra_observed or bool(snipers),
+        "active_count": active_count,
+        "recent_count": len(snipers),
+        "snipers": snipers[:20],
+    }
+
+    # 3. OpenRouter :floor Squad telemetry
+    runs: list[dict[str, Any]] = []
+    models_set: set[str] = set()
+    mind_count = 0
+    spend_usd = 0.0
+    cache_hits = 0
+    cache_total = 0
+    or_observed = False
+
+    def _ingest_or_row(row: dict[str, Any], source_label: str) -> None:
+        nonlocal mind_count, spend_usd, cache_hits, cache_total, or_observed
+        or_observed = True
+        model = str(row.get("model") or row.get("model_id") or "").strip()
+        if model:
+            models_set.add(model)
+        if isinstance(row.get("models"), list):
+            for m in row["models"]:
+                ms = str(m or "").strip()
+                if ms:
+                    models_set.add(ms)
+        cost_val = row.get("cost_usd")
+        if cost_val is None:
+            cost_val = row.get("spend_usd")
+        if cost_val is None:
+            cost_val = row.get("cost_usd_est")
+        if isinstance(cost_val, (int, float)):
+            spend_usd += float(cost_val)
+        if "cache_hit" in row:
+            cache_total += 1
+            if bool(row.get("cache_hit")):
+                cache_hits += 1
+        elif isinstance(row.get("cache_hit_rate"), (int, float)):
+            cache_total += 1
+            cache_hits += float(row["cache_hit_rate"])
+        if isinstance(row.get("mind_count"), int):
+            mind_count += row["mind_count"]
+        elif isinstance(row.get("minds"), list):
+            mind_count += len(row["minds"])
+        runs.append(
+            {
+                "id": str(row.get("run_id") or row.get("id") or row.get("squad_id") or ""),
+                "model": model,
+                "status": str(row.get("status") or row.get("state") or "recorded"),
+                "cost_usd": round(float(cost_val), 6) if isinstance(cost_val, (int, float)) else 0.0,
+                "source": source_label,
+                "timestamp": str(row.get("ts_utc") or row.get("timestamp") or row.get("created_utc") or ""),
+            }
+        )
+
+    for rel_dir in ("openrouter", "squads", "squad"):
+        odir = ops_dir / rel_dir
+        if not odir.is_dir():
+            continue
+        or_observed = True
+        try:
+            json_files = sorted(
+                (p for p in odir.glob("*.json") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:24]
+            jsonl_files = sorted(
+                (p for p in odir.glob("*.jsonl") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:12]
+        except OSError:
+            continue
+        for fpath in json_files:
+            payload = _read_json_safe(fpath)
+            if isinstance(payload, dict):
+                _ingest_or_row(payload, f".ops/{rel_dir}/{fpath.name}")
+            elif isinstance(payload, list):
+                for item in payload:
+                    if isinstance(item, dict):
+                        _ingest_or_row(item, f".ops/{rel_dir}/{fpath.name}")
+        for fpath in jsonl_files:
+            for row in _read_jsonl_safe(fpath):
+                _ingest_or_row(row, f".ops/{rel_dir}/{fpath.name}")
+
+    telemetry_dir = ops_dir / "telemetry"
+    if telemetry_dir.is_dir():
+        try:
+            tel_files = sorted(
+                (p for p in telemetry_dir.glob("openrouter*") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:12]
+        except OSError:
+            tel_files = []
+        for fpath in tel_files:
+            if fpath.suffix == ".jsonl":
+                for row in _read_jsonl_safe(fpath):
+                    _ingest_or_row(row, f".ops/telemetry/{fpath.name}")
+            elif fpath.suffix == ".json":
+                payload = _read_json_safe(fpath)
+                if isinstance(payload, dict):
+                    _ingest_or_row(payload, f".ops/telemetry/{fpath.name}")
+
+    routing_ledger = ops_dir / "routing_ledger.jsonl"
+    if routing_ledger.is_file():
+        for row in _read_jsonl_safe(routing_ledger):
+            provider = str(row.get("provider") or row.get("substrate") or row.get("backend") or "").lower()
+            model_str = str(row.get("model") or row.get("model_id") or "").lower()
+            if "openrouter" in provider or ":floor" in model_str or "openrouter" in model_str:
+                _ingest_or_row(row, ".ops/routing_ledger.jsonl")
+
+    cache_hit_rate = round(cache_hits / cache_total, 4) if cache_total > 0 else 0.0
+    if mind_count == 0 and runs:
+        mind_count = len(models_set) if models_set else len(runs)
+    openrouter_squad = {
+        "observed": or_observed,
+        "run_count": len(runs),
+        "mind_count": mind_count,
+        "cache_hit_rate": cache_hit_rate,
+        "spend_usd": round(spend_usd, 6),
+        "models": sorted(models_set),
+        "runs": runs[-10:],
+    }
+
+    return {
+        "antigravity": antigravity,
+        "codex_astra": codex_astra,
+        "openrouter_squad": openrouter_squad,
     }
 
 
@@ -479,6 +814,7 @@ def collect_snapshot(
         "generated_utc": _utc_now_iso(),
         "repo_root": str(root),
         "swarm": collect_swarm_status(root),
+        "substrates": collect_substrates_status(root),
         "prs_ci": handoffs_bundle["prs_ci"],
         "smartscripts": collect_smartscripts_catalog(root),
         "ghost_hands": collect_ghost_hands_status(root),

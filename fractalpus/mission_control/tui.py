@@ -54,6 +54,37 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
         if shown == 0:
             lines.append(_paint("  no active agents registered", _DIM, use_color=use_color))
 
+    # 1b. 3-Substrate Topology
+    substrates = snapshot.get("substrates") or {}
+    if substrates:
+        lines.append("")
+        lines.append(_paint("[3-Substrate Topology]", f"{_BOLD}{_CYAN}", use_color=use_color))
+        ag = substrates.get("antigravity") or {}
+        ag_counts = ag.get("counts") or {}
+        ag_tiers = " ".join(f"{lvl}:{ag_counts.get(lvl, 0)}" for lvl in ("L0", "L1", "L2", "L3"))
+        lines.append(
+            f"  Antigravity: observed={bool(ag.get('observed'))}  "
+            f"total={ag.get('total_agents', 0)}  ({ag_tiers})"
+        )
+        ca = substrates.get("codex_astra") or {}
+        lines.append(
+            f"  Codex Astra Sniper Pool: observed={bool(ca.get('observed'))}  "
+            f"active={ca.get('active_count', 0)}  recent={ca.get('recent_count', 0)}"
+        )
+        for sniper in (ca.get("snipers") or [])[:4]:
+            st = str(sniper.get("status") or "unknown")
+            verdict = f" verdict={sniper['verdict']}" if sniper.get("verdict") else ""
+            lines.append(f"    - {sniper.get('id')} [{st}]{verdict}")
+        or_sq = substrates.get("openrouter_squad") or {}
+        models_list = or_sq.get("models") or []
+        models_str = ", ".join(str(m) for m in models_list[:3]) if models_list else "none"
+        lines.append(
+            f"  OpenRouter :floor Squad: observed={bool(or_sq.get('observed'))}  "
+            f"runs={or_sq.get('run_count', 0)}  minds={or_sq.get('mind_count', 0)}  "
+            f"cache_hit_rate={or_sq.get('cache_hit_rate', 0.0)}  "
+            f"spend_usd={or_sq.get('spend_usd', 0.0)}  models={models_str}"
+        )
+
     # 2. Cost Arbitrage Meter
     cost = snapshot.get("cost") or {}
     lines.append("")
@@ -63,10 +94,31 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
         lines.append(_paint(f"  not observed: {reason}", _YELLOW, use_color=use_color))
     else:
         totals = cost.get("totals") or {}
+        featured_keys = (
+            "usd_saved",
+            "cache_hit_rate",
+            "jev_calls",
+            "s0_blood_zero_cost_calls",
+        )
+        shown_cost = False
+        for k in featured_keys:
+            if k in totals:
+                lines.append(f"  {k}: {totals[k]}")
+                shown_cost = True
+        jev_chain = cost.get("jev_chain") or totals.get("jev_chain")
+        if jev_chain is not None:
+            if isinstance(jev_chain, dict):
+                chain_status = jev_chain.get("status") or ("valid" if jev_chain.get("valid") else "unknown")
+                lines.append(f"  jev_chain: {chain_status}")
+            else:
+                lines.append(f"  jev_chain: {jev_chain}")
+            shown_cost = True
         if totals:
-            for k, v in list(totals.items())[:6]:
-                lines.append(f"  {k}: {v}")
-        else:
+            for k, v in list(totals.items())[:8]:
+                if k not in featured_keys and k != "jev_chain":
+                    lines.append(f"  {k}: {v}")
+                    shown_cost = True
+        if not shown_cost:
             lines.append(_paint("  observed (no records yet)", _DIM, use_color=use_color))
 
     # 3. Open PRs & CI
@@ -113,17 +165,30 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
         suffix = f" (+{len(packs) - 8} more)" if len(packs) > 8 else ""
         lines.append(f"  {names}{suffix}")
 
-    # 6. Ghost Hands Status
+    # 6. Ghost Hands Status & PiP Mosaic Leases
     gh = snapshot.get("ghost_hands") or {}
     gh_state = str(gh.get("state") or "unknown")
     gh_col = _RED if gh.get("kill_switch") else (_GREEN if gh.get("enabled") else _YELLOW)
+    leases = gh.get("leases") or []
     lines.append("")
     lines.append(
         f"{_paint('[Ghost Hands]', f'{_BOLD}{_CYAN}', use_color=use_color)}  "
         f"state={_paint(gh_state, gh_col, use_color=use_color)}  "
         f"kill_switch={bool(gh.get('kill_switch'))}  "
+        f"leases={gh.get('active_lease_count', len(leases))}  "
         f"captures={gh.get('local_capture_count', 0)}"
     )
+    if leases:
+        for lease in leases[:6]:
+            tier_b = "TIER-B-PAUSED" if lease.get("tier_b_paused") else "autonomous"
+            ctrl = str(lease.get("take_control_status") or tier_b)
+            watch = str(lease.get("watch_url") or "") if lease.get("watch_url_safe") else ""
+            watch_part = f"  watch={watch}" if watch else ""
+            lines.append(
+                f"  - {lease.get('lease_id')}  surface={lease.get('surface') or 'browser'}  "
+                f"hdesk={lease.get('hdesk_name') or '-'}  tab={lease.get('tab_group_id') or '-'}  "
+                f"[{tier_b} | {ctrl}]{watch_part}"
+            )
 
     # 7. Worktrees
     wt = snapshot.get("worktrees") or {}

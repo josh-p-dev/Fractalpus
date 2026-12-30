@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Pure-stdlib PNG pixel-delta assertion gate for Ghost Hands visual recovery.
 
 Reuses the PNG decoding, cropping, 64-bit dHash, and ``#000000`` privacy

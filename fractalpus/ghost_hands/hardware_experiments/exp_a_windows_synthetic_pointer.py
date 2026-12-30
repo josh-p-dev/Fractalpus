@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Exp A: Windows Kernel Synthetic Pointer / Virtual-HID / Isolated Seat.
 
 Probes the native Win32 synthetic pointer APIs in ``user32.dll``

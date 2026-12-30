@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Exp B — Multi-Seat Concurrent WSL2/Docker GPU X11/Wayland + ``uinput``.
 
 Governs seat scaling dynamically from real available RAM and CPU headroom

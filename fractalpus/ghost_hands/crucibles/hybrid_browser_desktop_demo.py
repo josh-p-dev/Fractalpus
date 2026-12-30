@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Hybrid Browser + Native Desktop Proof-Bundle Demo Crucible.
 
 Drives a real isolated Chromium/Edge browser via CDP across two tabs on a local

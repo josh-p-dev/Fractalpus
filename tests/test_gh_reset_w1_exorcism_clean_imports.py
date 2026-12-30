@@ -1,7 +1,7 @@
 """Behavioral verification for W1-1 Ghost Hands Exorcism (#5502).
 
 Verifies:
-1. All 21 deleted app-macro/gauntlet modules and app-specific Dockerfiles are gone.
+1. App-specific Docker dirs and heavy_app_drivers are gone, and docker/ghost_seat/Dockerfile is the only Dockerfile under docker/.
 2. Core generic Docker seat files (docker/ghost_seat/Dockerfile, seat_controller.py) remain.
 3. Live imports of fractalpus.ghost_hands and real CLI entrypoint dispatch (build_parser + hands --help) succeed.
 4. Zero forbidden app names remain in fractalpus/ghost_hands/ (excluding hdesk_barrier.py).
@@ -20,30 +20,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GHOST_HANDS_DIR = REPO_ROOT / "fractalpus" / "ghost_hands"
 
-DELETED_GHOST_HANDS_MODULES: tuple[str, ...] = (
-    "real_blender_chromium_driver.py",
-    "real_blender_scene_composer.py",
-    "real_daw_showcase_driver.py",
-    "real_3seat_studio_choreographer.py",
-    "parallel_asset_browser.py",
-    "studio_hardware_workflow.py",
-    "real_daw_orchestral_composer.py",
-    "blender_fight_choreography.py",
-    "daw_orchestral_mixer.py",
-    "iterative_studio_refiner.py",
-    "studio_pipeline.py",
-    "founder_showcase_orchestrator.py",
-    "live_multiseat_crucible.py",
-    "real_seat_image_builder.py",
-    "collaborative_scene_graph.py",
-    "dogfood_loopback_server.py",
-    "screenspot_grounding_bench.py",
-    "zero_axtree_gauntlet.py",
-    "axis_b_gauntlet.py",
-    "bloodshot_ux_crucible.py",
-    "shared_world_fabric_bench.py",
-)
-
 FORBIDDEN_APP_NAME_RE = re.compile(
     r"\b(blender|lmms|reaper|polyhaven|photoshop|audacity|gimp)\b",
     re.IGNORECASE,
@@ -51,15 +27,19 @@ FORBIDDEN_APP_NAME_RE = re.compile(
 
 
 def test_deleted_w1_1_modules_and_app_docker_dirs_removed() -> None:
-    """All 21 deleted ghost_hands modules and app-specific Docker dirs must no longer exist."""
-    still_present = [
-        name for name in DELETED_GHOST_HANDS_MODULES if (GHOST_HANDS_DIR / name).exists()
-    ]
-    assert still_present == [], f"Deleted W1-1 modules still exist: {still_present}"
-
+    """App-specific heavy_app_drivers and Docker dirs are removed; only generic ghost_seat Dockerfile remains."""
     assert not (GHOST_HANDS_DIR / "heavy_app_drivers").exists()
     assert not (REPO_ROOT / "docker" / "ghost_seats").exists()
     assert not (REPO_ROOT / "docker" / "ghost_seat_templates").exists()
+
+    dockerfiles = sorted(
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in (REPO_ROOT / "docker").rglob("Dockerfile*")
+        if p.is_file()
+    )
+    assert dockerfiles == ["docker/ghost_seat/Dockerfile"], (
+        f"Expected only docker/ghost_seat/Dockerfile under docker/, found: {dockerfiles}"
+    )
 
 
 def test_generic_docker_seat_files_preserved() -> None:

@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Universal App-Agnostic Zero-Overfitting Generalization Crucible.
 
 Proves that Fractalpus Vision-Motor primitives, the Visual Landmark Graph, and

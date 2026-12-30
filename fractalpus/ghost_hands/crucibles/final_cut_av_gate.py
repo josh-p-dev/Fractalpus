@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Unified Final Cut Audio-Video & Purity Gate for Ghost Hands.
 
 Combines four fail-closed verification pillars into a single deterministic verdict:

@@ -513,7 +513,9 @@ def validate_hosted_jev_receipt(
                     f"fabricated local-only Jev claim: {field}={raw_val!r} while live_hosted=True"
                 )
         if data.get("zero_cost") is True:
-            reasons.append("fabricated zero-cost Jev claim: zero_cost=True while live_hosted=True")
+            reasons.append(
+                "fabricated unbilled hosted-API claim: zero_cost=True while live_hosted=True"
+            )
         if "cost_usd" in data and data["cost_usd"] is not None:
             raw_cost = data["cost_usd"]
             try:
@@ -523,7 +525,7 @@ def validate_hosted_jev_receipt(
             else:
                 if cost == 0.0:
                     reasons.append(
-                        "fabricated zero-cost Jev claim: cost_usd==0.0 while live_hosted=True"
+                        "fabricated non-positive cost_usd claim: cost_usd==0.0 while live_hosted=True"
                     )
                 elif cost < 0.0:
                     reasons.append(f"invalid negative cost_usd: {cost!r}")

@@ -18,7 +18,7 @@ _LOCK_NAME_HINTS = ("autopilot", "hook_daemon", "mcp", "upgrade", "daemon", "ser
 
 def is_pid_alive(pid: int) -> bool:
     """Return True iff ``pid`` refers to a currently running OS process."""
-    if not isinstance(pid, int) or pid <= 0:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if pid == os.getpid():
         return True
@@ -47,36 +47,46 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
-def _extract_pid_from_file(path: Path) -> tuple[int | None, dict[str, Any]]:
-    """Extract a numeric PID from a plain-text, key=value, or JSON lockfile."""
+def _inspect_lockfile(path: Path) -> tuple[int | None, dict[str, Any], bool]:
+    """Inspect a lockfile and return ``(pid, meta, was_torn_json)``."""
     try:
         raw = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        return None, {}
+        return None, {}, False
     if not raw:
-        return None, {}
-    if raw.startswith("{"):
+        return None, {}, False
+    is_json_file = path.suffix.lower() == ".json"
+    is_json_shaped = raw.startswith(("{", "["))
+    was_torn_json = False
+    if is_json_shaped or is_json_file:
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
             obj = None
+            was_torn_json = True
         if isinstance(obj, dict):
             for key in ("pid", "owner_pid", "holder_pid", "process_id"):
                 val = obj.get(key)
                 if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                    return val, obj
+                    return val, obj, False
                 if isinstance(val, str) and val.strip().isdigit():
-                    return int(val.strip()), obj
-            return None, obj
+                    return int(val.strip()), obj, False
+            return None, obj, False
     if raw.isdigit():
-        return int(raw), {}
+        return int(raw), {}, was_torn_json
     m = _PID_RE.search(raw)
     if m:
         try:
-            return int(m.group(1)), {}
+            return int(m.group(1)), {}, was_torn_json
         except ValueError:
-            return None, {}
-    return None, {}
+            return None, {}, was_torn_json
+    return None, {}, was_torn_json
+
+
+def _extract_pid_from_file(path: Path) -> tuple[int | None, dict[str, Any]]:
+    """Extract a numeric PID from a plain-text, key=value, or JSON lockfile."""
+    pid, meta, _ = _inspect_lockfile(path)
+    return pid, meta
 
 
 def _is_candidate_lockfile(path: Path, ops_dir: Path) -> bool:
@@ -91,6 +101,8 @@ def _is_candidate_lockfile(path: Path, ops_dir: Path) -> bool:
         return False
     name = path.name.lower()
     if name == "fractalpus.lock.json":
+        return False
+    if name.startswith(".reclaiming.") and name.endswith(".tmp"):
         return False
     if path.suffix.lower() in _LOCK_SUFFIXES:
         return True
@@ -125,7 +137,7 @@ def scan_and_repair_pid_locks(
         p for p in ops_dir.rglob("*") if _is_candidate_lockfile(p, ops_dir)
     )
     for lock_path in candidates:
-        pid, meta = _extract_pid_from_file(lock_path)
+        pid, meta, was_torn_json = _inspect_lockfile(lock_path)
         rel_str = str(lock_path.relative_to(repo_root)).replace("\\", "/")
         if pid is not None and is_pid_alive(pid):
             skips.append(
@@ -139,26 +151,83 @@ def scan_and_repair_pid_locks(
             )
             continue
 
-        if pid is not None:
+        if was_torn_json and pid is not None:
+            detail = f"Torn/corrupt JSON lockfile (PID {pid} is not running)."
+        elif was_torn_json:
+            detail = "Torn/corrupt JSON lockfile with no live PID."
+        elif pid is not None:
             detail = f"Stale PID lockfile (PID {pid} is not running)."
         else:
             detail = "Stale/empty lockfile with no live PID."
 
-        findings.append(
-            FaultFinding(
-                category="pid_lock",
-                code="stale_pid_lock",
-                path=rel_str,
-                detail=detail,
-                severity="error",
-                safe_to_repair=True,
-                metadata={"pid": pid, "has_json_meta": bool(meta)},
-            )
+        finding = FaultFinding(
+            category="pid_lock",
+            code="stale_pid_lock",
+            path=rel_str,
+            detail=detail,
+            severity="error",
+            safe_to_repair=True,
+            metadata={
+                "pid": pid,
+                "has_json_meta": bool(meta),
+                "was_torn_json": was_torn_json,
+            },
         )
         applied = False
         if not dry_run:
+            # TOCTOU race guard: re-read before atomic rename reclamation.
+            pre_pid, _pre_meta, pre_torn = _inspect_lockfile(lock_path)
+            if pre_pid is not None and is_pid_alive(pre_pid):
+                skips.append(
+                    SafetySkip(
+                        category="pid_lock",
+                        code="live_pid_lock_protected",
+                        path=rel_str,
+                        reason=f"PID {pre_pid} became alive before reclamation; lockfile preserved.",
+                        metadata={"pid": pre_pid},
+                    )
+                )
+                continue
+            pid = pre_pid
+            was_torn_json = pre_torn or was_torn_json
+            temp_path = lock_path.with_name(
+                f".reclaiming.{os.getpid()}.{lock_path.name}.tmp"
+            )
             try:
-                lock_path.unlink(missing_ok=True)
+                lock_path.replace(temp_path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                skips.append(
+                    SafetySkip(
+                        category="pid_lock",
+                        code="lock_unlink_failed",
+                        path=rel_str,
+                        reason=f"Could not atomically reclaim stale lockfile: {exc}",
+                        metadata={"pid": pid, "was_torn_json": was_torn_json},
+                    )
+                )
+                continue
+
+            recheck_pid, _recheck_meta, _recheck_torn = _inspect_lockfile(temp_path)
+            if recheck_pid is not None and is_pid_alive(recheck_pid):
+                try:
+                    temp_path.replace(lock_path)
+                except OSError:
+                    pass
+                skips.append(
+                    SafetySkip(
+                        category="pid_lock",
+                        code="live_pid_lock_protected",
+                        path=rel_str,
+                        reason=f"PID {recheck_pid} is alive in reclaimed lockfile; restored.",
+                        metadata={"pid": recheck_pid},
+                    )
+                )
+                continue
+
+            try:
+                temp_path.unlink(missing_ok=True)
                 applied = True
             except OSError as exc:
                 skips.append(
@@ -166,11 +235,13 @@ def scan_and_repair_pid_locks(
                         category="pid_lock",
                         code="lock_unlink_failed",
                         path=rel_str,
-                        reason=f"Could not remove stale lockfile: {exc}",
-                        metadata={"pid": pid},
+                        reason=f"Could not remove reclaimed temp lockfile: {exc}",
+                        metadata={"pid": pid, "was_torn_json": was_torn_json},
                     )
                 )
                 continue
+
+        findings.append(finding)
         repairs.append(
             RepairAction(
                 category="pid_lock",
@@ -179,7 +250,11 @@ def scan_and_repair_pid_locks(
                 action="remove_stale_lockfile",
                 detail=detail,
                 applied=applied,
-                metadata={"pid": pid},
+                metadata={
+                    "pid": pid,
+                    "reclaimed_atomically": True,
+                    "was_torn_json": was_torn_json,
+                },
             )
         )
 

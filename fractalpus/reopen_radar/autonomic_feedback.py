@@ -39,9 +39,18 @@ from fractalpus.graveyard_cells.scar_store import (
     record_graveyard_scar,
     resolve_graveyard_path,
 )
+from fractalpus.reopen_radar.graveyard_wisdom_pipeline import (
+    DEFAULT_WISDOM_CARDS_REL,
+    GraveyardWisdomCard,
+    format_wisdom_cards_for_cone,
+    load_wisdom_cards,
+    save_wisdom_cards,
+    synthesize_wisdom_cards,
+)
 from fractalpus.reopen_radar.models import DEFAULT_STORE_REL, utc_now_iso
 from fractalpus.reopen_radar.registry import ReopenRadarRegistry
 from fractalpus.reopen_radar.trigger_evaluator import evaluate_wave_telemetry
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 VALID_PROVENANCES: frozenset[str] = frozenset({"live_verified", "unit_verified"})
 VALID_TRENDS: frozenset[str] = frozenset(
@@ -550,6 +559,8 @@ class AutonomicFeedbackReport:
     compounding_metrics: WaveCompoundingMetrics
     source_paths: tuple[str, ...]
     mutated_files: tuple[str, ...]
+    wisdom_cards: tuple[GraveyardWisdomCard, ...] = ()
+    cone_wisdom_block: str = ""
 
     def __post_init__(self) -> None:
         if self.provenance not in VALID_PROVENANCES:
@@ -564,6 +575,8 @@ class AutonomicFeedbackReport:
         object.__setattr__(self, "emitted_scars", tuple(self.emitted_scars))
         object.__setattr__(self, "source_paths", tuple(str(x) for x in self.source_paths))
         object.__setattr__(self, "mutated_files", tuple(str(x) for x in self.mutated_files))
+        object.__setattr__(self, "wisdom_cards", tuple(self.wisdom_cards))
+        object.__setattr__(self, "cone_wisdom_block", str(self.cone_wisdom_block or ""))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -582,6 +595,8 @@ class AutonomicFeedbackReport:
             "compounding_metrics": self.compounding_metrics.to_dict(),
             "source_paths": list(self.source_paths),
             "mutated_files": list(self.mutated_files),
+            "wisdom_cards": [c.to_dict() for c in self.wisdom_cards],
+            "cone_wisdom_block": self.cone_wisdom_block,
         }
 
     @classmethod
@@ -596,6 +611,11 @@ class AutonomicFeedbackReport:
             raw_metrics
             if isinstance(raw_metrics, WaveCompoundingMetrics)
             else WaveCompoundingMetrics.from_dict(raw_metrics)
+        )
+        raw_cards = data.get("wisdom_cards") or ()
+        wisdom_cards = tuple(
+            c if isinstance(c, GraveyardWisdomCard) else GraveyardWisdomCard.from_dict(c)
+            for c in raw_cards
         )
         return cls(
             repo_root=str(data["repo_root"]),
@@ -613,7 +633,31 @@ class AutonomicFeedbackReport:
             compounding_metrics=metrics,
             source_paths=tuple(str(x) for x in (data.get("source_paths") or ())),
             mutated_files=tuple(str(x) for x in (data.get("mutated_files") or ())),
+            wisdom_cards=wisdom_cards,
+            cone_wisdom_block=str(data.get("cone_wisdom_block", "")),
         )
+
+
+def _load_graveyard_records(graveyard_path: Path) -> list[dict[str, Any]]:
+    """Read raw JSONL records from `.ops/graveyard.jsonl` (read-only)."""
+    records: list[dict[str, Any]] = []
+    if not graveyard_path.is_file():
+        return records
+    try:
+        text = graveyard_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return records
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+    return records
 
 
 def _load_existing_graveyard_keys(graveyard_path: Path) -> tuple[set[str], set[str]]:
@@ -781,6 +825,7 @@ def _collect_git_revert_fix_signals(repo_root: Path, *, timeout_s: float = 5.0) 
             text=True,
             timeout=timeout_s,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -948,6 +993,7 @@ class AutonomicFeedbackLoop:
         *,
         store_path: str | Path | None = None,
         graveyard_path: str | Path | None = None,
+        cards_path: str | Path | None = None,
         default_ttl_days: int = 30,
     ) -> None:
         if isinstance(default_ttl_days, bool) or not isinstance(default_ttl_days, int) or default_ttl_days < 1:
@@ -957,6 +1003,11 @@ class AutonomicFeedbackLoop:
         self.graveyard_path = resolve_graveyard_path(
             self.repo_root, graveyard_path=graveyard_path
         )
+        if cards_path is None:
+            self.cards_path = self.repo_root / DEFAULT_WISDOM_CARDS_REL
+        else:
+            cp = Path(cards_path)
+            self.cards_path = cp if cp.is_absolute() else (self.repo_root / cp).resolve()
         self.default_ttl_days = default_ttl_days
 
     def _discover_live_friction_files(self) -> list[Path]:
@@ -1039,7 +1090,8 @@ class AutonomicFeedbackLoop:
         reopened_ids = wave_eval.reopened_ids
         radar_findings_count = len(post_registry.list_all())
 
-        # 2. Load existing graveyard scars for deduplication
+        # 2. Load existing graveyard scars and pre-existing records for deduplication & wisdom synthesis
+        pre_graveyard_records = _load_graveyard_records(self.graveyard_path)
         existing_scar_ids, existing_fingerprints = _load_existing_graveyard_keys(
             self.graveyard_path
         )
@@ -1203,6 +1255,72 @@ class AutonomicFeedbackLoop:
         if persisted_any_scar and not read_only:
             mutated_files_list.append(str(self.graveyard_path))
 
+        # 6. Synthesize & persist Graveyard Wisdom Cards and render cone wisdom block
+        existing_cards = load_wisdom_cards(self.cards_path)
+        wisdom_records: list[dict[str, Any]] = []
+        emitted_scar_ids = {s.scar_id for s in emitted_scars}
+        emitted_scar_fps = {s.fingerprint for s in emitted_scars}
+
+        for scar in emitted_scars:
+            prov_links: list[str] = []
+            if scar.command_receipt.evidence_path:
+                prov_links.append(scar.command_receipt.evidence_path)
+            if scar.command_receipt.sha256:
+                prov_links.append(f"receipt:sha256:{scar.command_receipt.sha256[:16]}")
+            wisdom_records.append(
+                {
+                    "title": scar.symptom_pattern,
+                    "summary": scar.symptom_pattern,
+                    "source_kind": scar.source,
+                    "source_ref": scar.scar_id,
+                    "reason": scar.reason,
+                    "expiry_utc": scar.expiry_utc,
+                    "severity": scar.severity,
+                    "provenance_links": tuple(prov_links),
+                    "tags": scar.tags,
+                }
+            )
+
+        for hid in reopened_ids:
+            hyp = post_registry.get(hid)
+            if hyp is not None:
+                wisdom_records.append(
+                    {
+                        "title": hyp.title,
+                        "summary": hyp.description or hyp.title,
+                        "source_kind": "reopen_radar",
+                        "source_ref": hyp.hypothesis_id,
+                        "reason": hyp.reason_deferred or hyp.description or hyp.title,
+                        "expiry_utc": expiry_utc,
+                        "severity": "P1",
+                        "provenance_links": (f"reopen_radar:{hyp.hypothesis_id}",),
+                        "tags": tuple(hyp.tags) + ("reopened",),
+                    }
+                )
+
+        for g_rec in pre_graveyard_records:
+            g_sid = str(g_rec.get("scar_id") or g_rec.get("id") or "").strip()
+            g_fp = str(g_rec.get("fingerprint") or "").strip()
+            if (g_sid and g_sid in emitted_scar_ids) or (g_fp and g_fp in emitted_scar_fps):
+                continue
+            wisdom_records.append(g_rec)
+
+        wisdom_cards = tuple(
+            synthesize_wisdom_cards(
+                wisdom_records,
+                existing_cards=existing_cards,
+                now_utc=evaluated_at,
+                default_ttl_days=self.default_ttl_days,
+            )
+        )
+        cone_wisdom_block = format_wisdom_cards_for_cone(
+            wisdom_cards,
+            now_utc=evaluated_at,
+        )
+        if not read_only and wisdom_cards:
+            save_wisdom_cards(self.cards_path, wisdom_cards)
+            mutated_files_list.append(str(self.cards_path))
+
         new_scars_count = sum(1 for s in emitted_scars if not s.deduplicated)
         deduplicated_scars_count = sum(1 for s in emitted_scars if s.deduplicated)
 
@@ -1231,7 +1349,31 @@ class AutonomicFeedbackLoop:
             compounding_metrics=compounding_metrics,
             source_paths=tuple(sorted(source_paths_set)),
             mutated_files=() if read_only else tuple(dict.fromkeys(mutated_files_list)),
+            wisdom_cards=wisdom_cards,
+            cone_wisdom_block=cone_wisdom_block,
         )
+
+
+def render_autonomic_wisdom_cone(
+    repo_root: Path | str,
+    *,
+    cards_path: str | Path | None = None,
+    char_budget: int = 2400,
+    now_utc: str | None = None,
+) -> str:
+    """Load persisted graveyard wisdom cards and render an anti-bloat cone block."""
+    root = Path(repo_root).resolve()
+    if cards_path is None:
+        resolved_cards_path = root / DEFAULT_WISDOM_CARDS_REL
+    else:
+        cp = Path(cards_path)
+        resolved_cards_path = cp if cp.is_absolute() else (root / cp).resolve()
+    cards = load_wisdom_cards(resolved_cards_path)
+    return format_wisdom_cards_for_cone(
+        cards,
+        char_budget=char_budget,
+        now_utc=now_utc,
+    )
 
 
 def run_autonomic_feedback(
@@ -1240,6 +1382,7 @@ def run_autonomic_feedback(
     read_only: bool = True,
     store_path: str | Path | None = None,
     graveyard_path: str | Path | None = None,
+    cards_path: str | Path | None = None,
     friction_receipts: Sequence[FrictionReceipt | Mapping[str, Any]] | None = None,
     friction_log_paths: Sequence[str | Path] | None = None,
     wave_telemetry: Mapping[str, Any] | None = None,
@@ -1253,6 +1396,7 @@ def run_autonomic_feedback(
         repo_root,
         store_path=store_path,
         graveyard_path=graveyard_path,
+        cards_path=cards_path,
         default_ttl_days=default_ttl_days,
     )
     return loop.run(
@@ -1328,6 +1472,7 @@ __all__ = [
     "FrictionReceipt",
     "WaveCompoundingMetrics",
     "main",
+    "render_autonomic_wisdom_cone",
     "run_autonomic_feedback",
     "scrub_private_text",
 ]

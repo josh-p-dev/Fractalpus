@@ -258,7 +258,7 @@ def _decode_ed25519_bytes(raw: bytes | str, *, expected_len: int) -> bytes:
             return decoded_hex
     except ValueError:
         pass
-    decoded_b64 = base64.b64decode(text, validate=False)
+    decoded_b64 = base64.b64decode(text, validate=True)
     if len(decoded_b64) == expected_len:
         return decoded_b64
     raise ValueError(f"Expected {expected_len}-byte Ed25519 value")
@@ -639,7 +639,8 @@ def verify_pack(
     norm_expected = _normalize_sha256(expected_sha256)
 
     # 1. Fail-closed SHA-256 verification.
-    if norm_expected is None:
+    source_label = pack_id or "depot_pack"
+    if expected_sha256 is None or (str(expected_sha256).strip() == "" and require_hash):
         if require_hash:
             return VerificationResult(
                 ok=False,
@@ -647,9 +648,39 @@ def verify_pack(
                 reason="missing_sha256",
                 sha256=actual_sha256,
                 expected_sha256=None,
-                findings=[],
+                findings=[
+                    {
+                        "category": "sha256",
+                        "rule_id": "DEPOT-SHA256-MISSING",
+                        "severity": "BLOCK",
+                        "source": source_label,
+                        "line": None,
+                        "excerpt": "",
+                        "message": f"Expected SHA-256 digest is required for {source_label}",
+                    }
+                ],
                 pack_id=pack_id,
             )
+    elif norm_expected is None or not _HEX64_RE.fullmatch(norm_expected):
+        return VerificationResult(
+            ok=False,
+            verdict="BLOCK",
+            reason="malformed_sha256",
+            sha256=actual_sha256,
+            expected_sha256=norm_expected,
+            findings=[
+                {
+                    "category": "sha256",
+                    "rule_id": "DEPOT-SHA256-MALFORMED",
+                    "severity": "BLOCK",
+                    "source": source_label,
+                    "line": None,
+                    "excerpt": str(expected_sha256)[:64],
+                    "message": f"Malformed expected SHA-256 digest (expected 64 hex chars): {expected_sha256!r}",
+                }
+            ],
+            pack_id=pack_id,
+        )
     elif not hmac.compare_digest(actual_sha256, norm_expected):
         return VerificationResult(
             ok=False,
@@ -657,7 +688,17 @@ def verify_pack(
             reason="sha256_mismatch",
             sha256=actual_sha256,
             expected_sha256=norm_expected,
-            findings=[],
+            findings=[
+                {
+                    "category": "sha256",
+                    "rule_id": "DEPOT-SHA256-MISMATCH",
+                    "severity": "BLOCK",
+                    "source": source_label,
+                    "line": None,
+                    "excerpt": norm_expected[:64],
+                    "message": f"SHA-256 digest mismatch for {source_label}",
+                }
+            ],
             pack_id=pack_id,
         )
 

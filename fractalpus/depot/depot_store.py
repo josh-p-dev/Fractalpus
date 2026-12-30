@@ -131,6 +131,7 @@ class DepotStore:
         self.root = Path(root) if root is not None else Path.home() / ".fractalpus" / "depot"
         self.pins_path = self.root / "pins.json"
         self.packs_dir = self.root / "packs"
+        self.blobs_dir = self.root / "blobs" / "sha256"
 
     def _pack_dir(self, pack_id: str) -> Path:
         return self.packs_dir / _safe_pack_dir_name(pack_id)
@@ -156,16 +157,174 @@ class DepotStore:
         pins[cleaned_id] = norm_sha
         self._save_pins(pins)
 
+    def put_blob(self, data: bytes, expected_sha256: str | None = None) -> str:
+        """Store *data* under ``<root>/blobs/sha256/<digest>`` with idempotent deduplication."""
+        actual = compute_sha256(data)
+        if expected_sha256 is not None:
+            norm_expected = _normalize_sha256(expected_sha256)
+            if not hmac.compare_digest(actual, norm_expected):
+                result = VerificationResult(
+                    ok=False,
+                    verdict="BLOCK",
+                    reason="sha256_mismatch",
+                    sha256=actual,
+                    expected_sha256=norm_expected,
+                    findings=[
+                        {
+                            "category": "sha256",
+                            "rule_id": "DEPOT-BLOB-SHA256-MISMATCH",
+                            "severity": "BLOCK",
+                            "source": "depot_blob",
+                            "line": None,
+                            "excerpt": "",
+                            "message": "Blob SHA-256 mismatch on put_blob",
+                        }
+                    ],
+                    pack_id="",
+                )
+                raise DepotVerificationError(
+                    f"Blob SHA-256 mismatch on put_blob: expected {norm_expected}, got {actual}",
+                    result,
+                )
+
+        blob_path = self.blobs_dir / actual
+        if blob_path.is_file():
+            try:
+                existing = blob_path.read_bytes()
+                if hmac.compare_digest(compute_sha256(existing), actual):
+                    return actual
+            except OSError:
+                pass
+        _atomic_write_bytes(blob_path, data)
+        return actual
+
+    def has_blob(self, sha256: str) -> bool:
+        """Return ``True`` if a blob with valid digest *sha256* exists on disk."""
+        try:
+            norm = _normalize_sha256(sha256)
+        except ValueError:
+            return False
+        return (self.blobs_dir / norm).is_file()
+
+    def verify_blob(self, sha256: str) -> VerificationResult:
+        """Verify presence and SHA-256 integrity of a stored content-addressed blob."""
+        try:
+            norm = _normalize_sha256(sha256)
+        except ValueError:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="malformed_sha256",
+                sha256="",
+                expected_sha256=None,
+                findings=[
+                    {
+                        "category": "sha256",
+                        "rule_id": "DEPOT-BLOB-MALFORMED-SHA256",
+                        "severity": "BLOCK",
+                        "source": "depot_blob",
+                        "line": None,
+                        "excerpt": "",
+                        "message": f"Malformed SHA-256 digest: {sha256!r}",
+                    }
+                ],
+                pack_id="",
+            )
+
+        blob_path = self.blobs_dir / norm
+        if not blob_path.is_file():
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="missing_blob",
+                sha256="",
+                expected_sha256=norm,
+                findings=[
+                    {
+                        "category": "sha256",
+                        "rule_id": "DEPOT-BLOB-MISSING",
+                        "severity": "BLOCK",
+                        "source": "depot_blob",
+                        "line": None,
+                        "excerpt": "",
+                        "message": f"Missing blob for SHA-256 {norm}",
+                    }
+                ],
+                pack_id="",
+            )
+
+        try:
+            data = blob_path.read_bytes()
+        except OSError as exc:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="sha256_mismatch",
+                sha256="",
+                expected_sha256=norm,
+                findings=[
+                    {
+                        "category": "sha256",
+                        "rule_id": "DEPOT-BLOB-READ-ERROR",
+                        "severity": "BLOCK",
+                        "source": "depot_blob",
+                        "line": None,
+                        "excerpt": "",
+                        "message": f"Unable to read blob {norm}: {exc}",
+                    }
+                ],
+                pack_id="",
+            )
+
+        actual = compute_sha256(data)
+        if not hmac.compare_digest(actual, norm):
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="sha256_mismatch",
+                sha256=actual,
+                expected_sha256=norm,
+                findings=[
+                    {
+                        "category": "sha256",
+                        "rule_id": "DEPOT-BLOB-SHA256-MISMATCH",
+                        "severity": "BLOCK",
+                        "source": "depot_blob",
+                        "line": None,
+                        "excerpt": "",
+                        "message": f"Blob SHA-256 mismatch for {norm}",
+                    }
+                ],
+                pack_id="",
+            )
+
+        return VerificationResult(
+            ok=True,
+            verdict="ALLOW",
+            reason="ok",
+            sha256=actual,
+            expected_sha256=norm,
+            findings=[],
+            pack_id="",
+        )
+
+    def get_blob(self, sha256: str) -> bytes:
+        """Verify and return the raw bytes for the content-addressed blob *sha256*."""
+        res = self.verify_blob(sha256)
+        if not res.ok:
+            raise DepotVerificationError(
+                f"Blob verification failed for {sha256}: {res.reason}",
+                res,
+            )
+        return (self.blobs_dir / res.sha256).read_bytes()
+
     def get_pin(self, pack_id: str) -> str | None:
         """Return the pinned lowercase SHA-256 digest for *pack_id*, or ``None``."""
         pins = self._load_pins()
         raw = pins.get(pack_id)
         if raw is None:
             return None
-        cleaned = str(raw).strip().lower()
-        if cleaned.startswith("sha256:"):
-            cleaned = cleaned[len("sha256:") :].strip()
-        return cleaned or None
+        return _normalize_sha256(raw)
 
     def install(
         self,
@@ -367,6 +526,38 @@ class DepotStore:
                 sha256="",
                 expected_sha256=pinned_sha,
                 findings=[{"severity": "BLOCK", "message": f"Corrupt record.json for {pack_id}: {exc}"}],
+                pack_id=pack_id,
+            )
+
+        if record.pack_id != pack_id:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="tampered",
+                sha256="",
+                expected_sha256=pinned_sha,
+                findings=[
+                    {
+                        "severity": "BLOCK",
+                        "message": f"record.json pack_id mismatch for {pack_id}: got {record.pack_id!r}",
+                    }
+                ],
+                pack_id=pack_id,
+            )
+
+        if not Path(record.payload_path).resolve().is_relative_to(pack_dir.resolve()):
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="tampered",
+                sha256="",
+                expected_sha256=pinned_sha,
+                findings=[
+                    {
+                        "severity": "BLOCK",
+                        "message": f"record.json payload_path escapes pack directory for {pack_id}",
+                    }
+                ],
                 pack_id=pack_id,
             )
 

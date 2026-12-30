@@ -382,7 +382,7 @@ class DepotRegistry:
             except (OSError, ValueError) as exc:
                 raise DepotRegistryError(f"Failed to read pack manifest {json_file}: {exc}") from exc
             if not isinstance(data, Mapping):
-                continue
+                raise DepotRegistryError(f"Pack manifest must be a JSON object: {json_file}")
             if "packs" in data and isinstance(data["packs"], (list, tuple)):
                 sub_manifest = DepotManifest.from_dict(data, source=str(json_file), base_dir=dir_path)
                 entries.extend(sub_manifest.packs)
@@ -404,12 +404,36 @@ class DepotRegistry:
         return cls(manifest=manifest, base_dir=base_dir)
 
     def add_entry(self, entry: DepotPackEntry) -> None:
-        self._entries.append(entry)
+        entry_id = entry.pack_id.lower()
+        entry_sha = entry.sha256.lower() if entry.sha256 else ""
+        filtered: list[DepotPackEntry] = []
+        replaced = False
+        for existing in self._entries:
+            same_version = (
+                existing.pack_id.lower() == entry_id and existing.version == entry.version
+            )
+            same_sha = bool(
+                entry_sha
+                and existing.pack_id.lower() == entry_id
+                and existing.sha256.lower() == entry_sha
+            )
+            if same_version or same_sha:
+                if not replaced:
+                    filtered.append(entry)
+                    replaced = True
+                continue
+            filtered.append(existing)
+        if not replaced:
+            filtered.append(entry)
+        self._entries = filtered
         self.manifest = DepotManifest(
             schema_version=self.manifest.schema_version,
             name=self.manifest.name,
             packs=tuple(self._entries),
             source=self.manifest.source,
+            signature=self.manifest.signature,
+            signature_alg=self.manifest.signature_alg,
+            signer=self.manifest.signer,
         )
 
     def resolve(self, ref_str: str) -> DepotPackEntry:
@@ -427,8 +451,19 @@ class DepotRegistry:
     def load_payload(self, entry: DepotPackEntry) -> bytes:
         if entry.payload_path:
             path = Path(entry.payload_path)
-            if not path.is_absolute() and self.base_dir is not None:
-                path = self.base_dir / path
+            if self.base_dir is not None:
+                if not path.is_absolute():
+                    path = self.base_dir / path
+                base_resolved = self.base_dir.resolve()
+                target_resolved = path.resolve()
+                if not target_resolved.is_relative_to(base_resolved):
+                    raise DepotRegistryError(
+                        f"Pack payload path escapes registry base_dir for {entry.pack_id}: {entry.payload_path}"
+                    )
+            elif ".." in path.parts:
+                raise DepotRegistryError(
+                    f"Pack payload path escapes registry base_dir for {entry.pack_id}: {entry.payload_path}"
+                )
             if not path.is_file():
                 raise DepotRegistryError(f"Pack payload file not found for {entry.pack_id}: {path}")
             try:

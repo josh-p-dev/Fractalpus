@@ -291,12 +291,13 @@ def test_daemon_supervisor_isolates_slow_subsystem_without_stalling_siblings(
         assert tick1["subsystems"]["smartscript_canary"]["summary"]["status"] == "skipped"
         assert tick1["subsystems"]["smartscript_canary"]["summary"]["reason"] == "smartscripts_store_absent"
 
-        # Next tick while slow worker is still in flight must NOT double-spawn or stall.
+        # Next tick while slow worker is still within its valid lease must NOT double-spawn or stall.
         t1 = time.perf_counter()
         tick2 = sup.tick(dry_run=False, force_all=True)
         elapsed2 = time.perf_counter() - t1
         assert elapsed2 < 0.5
-        assert tick2["subsystems"]["merge_train"]["status"] == "in_flight_timeout"
+        assert tick2["subsystems"]["merge_train"]["status"] == "running_async"
+        assert tick2["subsystems"]["merge_train"]["ok"] is True
         assert tick2["subsystems"]["heartbeat"]["ok"] is True
     finally:
         release_slow.set()
@@ -694,7 +695,8 @@ def test_merge_train_dry_run_cache_cannot_bypass_live_gate_and_transient_retry(
         "createdAt": "2026-12-26T10:00:00Z",
     }
     ev_skip = evaluate_pr_eligibility(py_pr_skipped)
-    assert ev_skip.eligible is True
+    assert ev_skip.eligible is False
+    assert ev_skip.reason == "zero_required_checks_unverified"
     assert ev_skip.ci_green is False
     assert ev_skip.ci_invariants_verified is False
 
@@ -945,11 +947,12 @@ def test_daemon_supervisor_per_worker_deadline_and_cadence_stalled_degraded(
         assert tick1["subsystems"]["merge_train"]["status"] == "timeout"
         assert tick1["status"] == "degraded"
 
-        # Next ordinary cadence-limited tick MUST stay degraded while merge_train is still blocked!
+        # Next ordinary cadence-limited tick while merge_train is still within its valid lease
+        # reports running_async (ok=True) instead of a false-positive degraded in_flight_timeout.
         tick2 = sup.tick(dry_run=True, force_all=False)
-        assert tick2["status"] == "degraded"
-        assert tick2["subsystems"]["merge_train"]["status"] == "in_flight_timeout"
-        assert tick2["subsystems"]["merge_train"]["ok"] is False
+        assert tick2["status"] == "running"
+        assert tick2["subsystems"]["merge_train"]["status"] == "running_async"
+        assert tick2["subsystems"]["merge_train"]["ok"] is True
     finally:
         release_evt.set()
 

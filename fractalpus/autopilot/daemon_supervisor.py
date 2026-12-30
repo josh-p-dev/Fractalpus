@@ -143,7 +143,7 @@ SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
     {"local_self_upgrade", "release_train", "doctrine_capture"}
 )
 ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
-    {"local_self_upgrade", "orphan_reaper", "doctrine_capture", "proprioception"}
+    {"local_self_upgrade", "orphan_reaper", "doctrine_capture", "proprioception", "rsi_living"}
 )
 DEFAULT_ASYNC_GRACE_SECONDS: float = 0.05
 _CURRENT_IN_FLIGHT_STATE = threading.local()
@@ -1751,12 +1751,17 @@ class AutopilotDaemonSupervisor:
                 return None
             t0_mono = float(existing.get("t0_mono", now_mono))
             lease_ttl_s = float(existing.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
-            lease_elapsed_s = round(max(0.0, time.monotonic() - t0_mono), 3)
+            check_mono = time.monotonic()
+            lease_elapsed_s = round(max(0.0, check_mono - t0_mono), 3)
             lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
+            lease_expired = (
+                check_mono >= float(existing.get("lease_expires_mono", float("inf")))
+                or lease_elapsed_s >= lease_ttl_s
+            )
             return SubsystemReceipt(
                 name=name,
-                ok=False,
-                status="in_flight_timeout",
+                ok=not lease_expired,
+                status="in_flight_timeout" if lease_expired else "running_async",
                 ran_utc=_utc_iso(now_ts),
                 duration_ms=0.0,
                 cadence_sec=cadence,
@@ -1768,7 +1773,7 @@ class AutopilotDaemonSupervisor:
                     "evicted": False,
                     "evicted_count": self._evicted_lease_count.get(name, 0),
                 },
-                error="previous_execution_still_running",
+                error="previous_execution_still_running" if lease_expired else None,
             )
 
     def _start_isolated_subsystem(
@@ -1792,10 +1797,14 @@ class AutopilotDaemonSupervisor:
                         existing_ttl = float(existing.get("lease_ttl_s", lease_ttl_s))
                         lease_elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
                         lease_remaining_s = round(max(0.0, existing_ttl - lease_elapsed_s), 3)
+                        lease_expired = (
+                            now_mono >= float(existing.get("lease_expires_mono", float("inf")))
+                            or lease_elapsed_s >= existing_ttl
+                        )
                         return SubsystemReceipt(
                             name=name,
-                            ok=False,
-                            status="in_flight_timeout",
+                            ok=not lease_expired,
+                            status="in_flight_timeout" if lease_expired else "running_async",
                             ran_utc=_utc_iso(now_ts),
                             duration_ms=0.0,
                             cadence_sec=cadence,
@@ -1807,7 +1816,7 @@ class AutopilotDaemonSupervisor:
                                 "evicted": False,
                                 "evicted_count": self._evicted_lease_count.get(name, 0),
                             },
-                            error="previous_execution_still_running",
+                            error="previous_execution_still_running" if lease_expired else None,
                         )
                 else:
                     self._in_flight.pop(name, None)

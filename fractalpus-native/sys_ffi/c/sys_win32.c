@@ -127,6 +127,19 @@ static void to_hex_lower(const uint8_t digest[32], uint8_t *out_hex) {
     }
 }
 
+static DWORD fp_win32_sanitize_creation_flags(DWORD flags) {
+    flags &= ~(DWORD)(DETACHED_PROCESS | CREATE_NEW_CONSOLE);
+    flags |= CREATE_NO_WINDOW;
+    return flags;
+}
+
+static void fp_win32_init_hidden_startupinfo(STARTUPINFOW *si) {
+    ZeroMemory(si, sizeof(*si));
+    si->cb = sizeof(*si);
+    si->dwFlags |= STARTF_USESHOWWINDOW;
+    si->wShowWindow = SW_HIDE;
+}
+
 int32_t fp_sys_spawn_breakaway(
     const uint8_t *prog_ptr, size_t prog_len,
     const uint8_t *args_ptr, size_t args_len, uint32_t argc,
@@ -173,13 +186,14 @@ int32_t fp_sys_spawn_breakaway(
     }
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
+    fp_win32_init_hidden_startupinfo(&si);
     ZeroMemory(&pi, sizeof(pi));
-    si.cb = sizeof(si);
     /* Request CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED, verify
        complete detachment from any enclosing Job Object (including nested outer jobs)
        before resuming, and terminate cleanly on partial breakaway. */
-    DWORD flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED;
+    DWORD flags = fp_win32_sanitize_creation_flags(
+        CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED
+    );
     BOOL spawned = CreateProcessW(NULL, cmd.buf, NULL, NULL, FALSE, flags, NULL, wcwd, &si, &pi);
     if (!spawned) {
         *out_err = (int64_t)GetLastError();

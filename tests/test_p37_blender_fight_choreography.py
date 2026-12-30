@@ -53,7 +53,9 @@ from fractalpus.ghost_hands.real_3seat_studio_choreographer import (
 )
 from fractalpus.ghost_hands.real_blender_chromium_driver import (
     AntiTkinterViolationError,
+    _discover_downloaded_files,
     build_blender_camera_and_lighting_steps,
+    build_blender_splash_dismiss_steps,
     build_blender_workflow_steps,
     is_temp_download_file,
     plan_real_blender_chromium_run,
@@ -474,3 +476,67 @@ def test_3seat_multiframe_mux_uses_fps_24(tmp_path: Path) -> None:
     assert captured_mux_kwargs["fps"] == 24
     assert captured_mux_kwargs["frames_dir"] is not None
     assert captured_mux_kwargs["video_path"] is None
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 37 live studio proof polish regressions (Bugs #1-#4)
+# ---------------------------------------------------------------------------
+
+
+def test_3seat_audit_fn_receives_purity_receipts_json_path(tmp_path: Path) -> None:
+    seen_paths: list[Path] = []
+
+    def _recording_audit(path: Path) -> dict[str, Any]:
+        seen_paths.append(Path(path))
+        return {"ok": True}
+
+    out_dir = tmp_path / "audit_path_check"
+    manifest, _ = run_real_3seat_studio_choreography(
+        output_dir=out_dir,
+        live=False,
+        seat_runners=_make_p37_runners(),
+        cursor_probe=lambda: (300, 300),
+        audit_fn=_recording_audit,
+    )
+
+    assert manifest.passed is True
+    assert seen_paths == [out_dir / "purity_receipts.json"]
+
+
+def test_discover_downloaded_files_skips_hidden_dotfiles_and_screenshots(
+    tmp_path: Path,
+) -> None:
+    hidden_dot = tmp_path / ".org.chromium.Chromium.deadbeef"
+    hidden_img = tmp_path / ".hidden_preview.png"
+    before_shot = tmp_path / "browser_before.png"
+    after_shot = tmp_path / "browser_after.png"
+    real_asset = tmp_path / "rusty_metal_02_diff_1k.jpg"
+
+    for p in (hidden_dot, hidden_img, before_shot, after_shot, real_asset):
+        p.write_bytes(b"data")
+
+    found = _discover_downloaded_files(
+        tmp_path,
+        baseline_names={"browser_before.png", "browser_after.png"},
+    )
+    assert found == [real_asset]
+
+
+def test_blender_splash_dismiss_steps_are_pure_and_wired_first() -> None:
+    steps = build_blender_splash_dismiss_steps(backend="xdotool_xtest")
+    assert steps
+    keys = [s.get("key") for s in steps if s.get("action") == "key_press"]
+    assert "Escape" in keys
+    assert "Return" in keys
+    assert any(s.get("action") == "mouse_click" for s in steps)
+
+    # Wired at the start of the full Blender workflow
+    workflow_steps = build_blender_workflow_steps(
+        frames=16,
+        render_engine="EEVEE",
+        backend="xdotool_xtest",
+    )
+    assert workflow_steps[0].get("key") == "Escape"
+    assert workflow_steps[1].get("key") == "Return"
+    assert workflow_steps[2].get("key") == "Escape"
+

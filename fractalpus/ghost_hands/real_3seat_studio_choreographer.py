@@ -991,7 +991,7 @@ def run_real_3seat_studio_choreography(
     purity_audit: dict[str, Any] | None = None
     active_audit = audit_fn or audit_capture_bundle
     try:
-        audit_res = active_audit(validated_dir)
+        audit_res = active_audit(audit_receipts_path)
         if hasattr(audit_res, "to_dict"):
             purity_audit = audit_res.to_dict()
         elif isinstance(audit_res, Mapping):

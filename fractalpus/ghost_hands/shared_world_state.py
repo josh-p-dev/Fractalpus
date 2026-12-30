@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 import random
+import shutil
 import sqlite3
 import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self, TypeVar
+
+from fractalpus.ghost_hands.world_merkle_bridge import fnv1a_64_hex
 
 _T = TypeVar("_T")
 
@@ -37,6 +41,7 @@ def _sqlite_retry(fn: Callable[[], _T], *, max_attempts: int = _SQLITE_LOCK_MAX_
     raise RuntimeError("unreachable")
 
 __all__ = [
+    "WORLD_STATE_DELTA_S0_ENV_VAR",
     "AtlasEntry",
     "AtlasLookupResult",
     "FabricMetrics",
@@ -46,17 +51,326 @@ __all__ = [
     "LeaseResult",
     "ResourceLease",
     "SharedWorldStateFabric",
+    "compute_dynamic_cache_budget",
+    "diff_dirty_tiles",
+    "discover_delta_s0_binary",
+    "lookup_frame_delta",
 ]
+
+WORLD_STATE_DELTA_S0_ENV_VAR: str = "FRACTALPUS_WORLD_STATE_DELTA_S0_BIN"
 
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
 def _default_binary_path() -> Path:
-    repo_root = Path(__file__).resolve().parents[2]
     exe = "world_state_s0.exe" if os.name == "nt" else "world_state_s0"
-    return repo_root / "native" / "world_state_s0" / "target" / "release" / exe
+    return _repo_root() / "native" / "world_state_s0" / "target" / "release" / exe
+
+
+def discover_delta_s0_binary() -> Path | None:
+    """Dynamically locate the compiled ``world_state_delta_s0`` native binary if available.
+
+    Search order:
+    1. ``FRACTALPUS_WORLD_STATE_DELTA_S0_BIN`` environment variable
+    2. ``fractalpus-native/world_state_delta_s0/{target/release,target/debug,target,build/release,build/debug,build,.}``
+    3. ``shutil.which("world_state_delta_s0")``
+    """
+    env_override = os.environ.get(WORLD_STATE_DELTA_S0_ENV_VAR, "").strip()
+    if env_override:
+        cand = Path(env_override)
+        if cand.is_file():
+            return cand
+
+    exe_names = (
+        ("world_state_delta_s0.exe", "world_state_delta_s0")
+        if os.name == "nt"
+        else ("world_state_delta_s0",)
+    )
+    base = _repo_root() / "fractalpus-native" / "world_state_delta_s0"
+    subdirs = (
+        Path("target") / "release",
+        Path("target") / "debug",
+        Path("target"),
+        Path("build") / "release",
+        Path("build") / "debug",
+        Path("build"),
+        Path("."),
+    )
+    for subdir in subdirs:
+        for exe in exe_names:
+            cand = base / subdir / exe
+            if cand.is_file():
+                return cand
+
+    which_hit = shutil.which("world_state_delta_s0")
+    if which_hit:
+        cand = Path(which_hit)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _invoke_delta_s0(payload: dict[str, Any], *, timeout_s: float = 10.0) -> dict[str, Any] | None:
+    binary = discover_delta_s0_binary()
+    if binary is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [str(binary)],
+            input=json.dumps(payload, separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        data = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+    data.setdefault("backend", "blood_s0")
+    return data
+
+
+def _normalize_delta_tiles(raw_tiles: Any) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    if isinstance(raw_tiles, Mapping):
+        for tile_id, tile_hash in raw_tiles.items():
+            items.append({"tile_id": str(tile_id), "hash": str(tile_hash)})
+    elif isinstance(raw_tiles, Sequence) and not isinstance(raw_tiles, (str, bytes)):
+        for tile in raw_tiles:
+            if isinstance(tile, Mapping):
+                items.append(
+                    {
+                        "tile_id": str(tile.get("tile_id", "")),
+                        "hash": str(tile.get("hash", "")),
+                    }
+                )
+    items.sort(key=lambda t: t["tile_id"])
+    return items
+
+
+def diff_dirty_tiles(
+    prev_tiles: Any,
+    curr_tiles: Any,
+    *,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Diff two tile snapshots via ``world_state_delta_s0`` (op ``diff_tiles``) with <1ms Python fallback."""
+    norm_prev = _normalize_delta_tiles(prev_tiles)
+    norm_curr = _normalize_delta_tiles(curr_tiles)
+    if prefer_native:
+        native = _invoke_delta_s0(
+            {"op": "diff_tiles", "prev_tiles": norm_prev, "curr_tiles": norm_curr}
+        )
+        if native is not None:
+            return native
+
+    start_ns = time.perf_counter_ns()
+    prev_map = {t["tile_id"]: t["hash"] for t in norm_prev}
+    curr_map = {t["tile_id"]: t["hash"] for t in norm_curr}
+
+    dirty_tiles: list[str] = []
+    unchanged_count = 0
+    for tid in sorted(curr_map):
+        if tid in prev_map and prev_map[tid] == curr_map[tid]:
+            unchanged_count += 1
+        else:
+            dirty_tiles.append(tid)
+
+    removed_tiles = [tid for tid in sorted(prev_map) if tid not in curr_map]
+    total_tiles = len(curr_map)
+    dirty_count = len(dirty_tiles)
+    dirty_ratio = 0.0 if total_tiles == 0 else dirty_count / total_tiles
+
+    dirty_part = ",".join(f"{tid}={curr_map[tid]}" for tid in dirty_tiles)
+    removed_part = ",".join(removed_tiles)
+    delta_hash = fnv1a_64_hex(f"dirty:{dirty_part}|removed:{removed_part}")
+
+    return {
+        "ok": True,
+        "op": "diff_tiles",
+        "backend": "python_fallback",
+        "dirty_tiles": dirty_tiles,
+        "removed_tiles": removed_tiles,
+        "unchanged_count": unchanged_count,
+        "dirty_count": dirty_count,
+        "total_tiles": total_tiles,
+        "dirty_ratio": dirty_ratio,
+        "delta_hash": delta_hash,
+        "elapsed_ms": round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 4),
+    }
+
+
+def _normalize_frame_delta_entry(entry: Any) -> dict[str, Any]:
+    if isinstance(entry, Mapping):
+        return {
+            "content_key": str(entry.get("content_key", "")),
+            "dirty_hash": str(entry.get("dirty_hash", "")),
+            "payload_json": str(entry.get("payload_json", "")),
+            "updated_at_ms": int(entry.get("updated_at_ms", 0)),
+            "ttl_ms": int(entry.get("ttl_ms", 0)),
+        }
+    return {
+        "content_key": str(getattr(entry, "content_key", "")),
+        "dirty_hash": str(getattr(entry, "dirty_hash", "")),
+        "payload_json": str(getattr(entry, "payload_json", "")),
+        "updated_at_ms": int(getattr(entry, "updated_at_ms", 0)),
+        "ttl_ms": int(getattr(entry, "ttl_ms", 0)),
+    }
+
+
+def lookup_frame_delta(
+    entries: Sequence[Any],
+    content_key: str,
+    dirty_hash: str,
+    now_ms: int | None = None,
+    *,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Lookup cached frame delta via ``world_state_delta_s0`` (op ``frame_delta_lookup``) with <1ms Python fallback."""
+    key = str(content_key)
+    expected_hash = str(dirty_hash)
+    ts = _now_ms() if now_ms is None else int(now_ms)
+    norm_entries = [_normalize_frame_delta_entry(e) for e in entries]
+
+    if prefer_native:
+        native = _invoke_delta_s0(
+            {
+                "op": "frame_delta_lookup",
+                "entries": norm_entries,
+                "content_key": key,
+                "dirty_hash": expected_hash,
+                "now_ms": ts,
+            }
+        )
+        if native is not None:
+            return native
+
+    start_ns = time.perf_counter_ns()
+    by_key: dict[str, dict[str, Any]] = {}
+    for item in norm_entries:
+        by_key[item["content_key"]] = item
+
+    found = by_key.get(key)
+    if found is None:
+        return {
+            "ok": True,
+            "op": "frame_delta_lookup",
+            "backend": "python_fallback",
+            "status": "miss",
+            "hit": False,
+            "payload_json": "",
+            "age_ms": 0,
+            "elapsed_ms": round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 4),
+        }
+
+    age_ms = ts - found["updated_at_ms"] if ts >= found["updated_at_ms"] else 0
+    if found["dirty_hash"] != expected_hash:
+        status = "stale_dirty_hash"
+        hit = False
+        payload_json = ""
+    elif found["ttl_ms"] > 0 and age_ms >= found["ttl_ms"]:
+        status = "expired"
+        hit = False
+        payload_json = ""
+    else:
+        status = "hit"
+        hit = True
+        payload_json = found["payload_json"]
+
+    return {
+        "ok": True,
+        "op": "frame_delta_lookup",
+        "backend": "python_fallback",
+        "status": status,
+        "hit": hit,
+        "payload_json": payload_json,
+        "age_ms": age_ms,
+        "elapsed_ms": round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 4),
+    }
+
+
+def _read_os_memory_bytes() -> tuple[int, int, str]:
+    """Return ``(total_bytes, available_bytes, source)`` from live OS telemetry."""
+    if os.name == "nt":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return int(stat.ullTotalPhys), int(stat.ullAvailPhys), "windows_global_memory_status_ex"
+        except (AttributeError, OSError, ValueError):
+            pass
+    else:
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            total_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            total_bytes = page_size * total_pages
+            try:
+                avail_pages = int(os.sysconf("SC_AVPHYS_PAGES"))
+                avail_bytes = page_size * avail_pages
+            except (OSError, ValueError):
+                avail_bytes = total_bytes // 2
+            if total_bytes > 0:
+                return total_bytes, max(0, avail_bytes), "posix_sysconf"
+        except (AttributeError, OSError, ValueError):
+            pass
+    return 0, 0, "unavailable"
+
+
+def compute_dynamic_cache_budget(
+    *,
+    memory_fraction: float = 0.15,
+    avg_entry_bytes: int = 4096,
+) -> dict[str, Any]:
+    """Advise world-state cache budget from live OS RAM and CPU headroom (no static caps)."""
+    if memory_fraction <= 0.0 or memory_fraction > 1.0:
+        raise ValueError("memory_fraction must be in (0.0, 1.0]")
+    if avg_entry_bytes <= 0:
+        raise ValueError("avg_entry_bytes must be positive")
+
+    cpu_count = int(os.cpu_count() or 1)
+    total_ram_bytes, available_ram_bytes, source = _read_os_memory_bytes()
+    headroom_bytes = available_ram_bytes if available_ram_bytes > 0 else total_ram_bytes
+    budget_bytes = int(headroom_bytes * memory_fraction) if headroom_bytes > 0 else 0
+    recommended_entries = (budget_bytes // avg_entry_bytes) if budget_bytes > 0 else 0
+    return {
+        "cpu_count": cpu_count,
+        "total_ram_bytes": total_ram_bytes,
+        "available_ram_bytes": available_ram_bytes,
+        "memory_fraction": memory_fraction,
+        "avg_entry_bytes": avg_entry_bytes,
+        "budget_bytes": budget_bytes,
+        "recommended_entries": recommended_entries,
+        "telemetry_source": source,
+    }
 
 
 def _compute_sha256(path: Path) -> str:

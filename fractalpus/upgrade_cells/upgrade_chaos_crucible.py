@@ -221,12 +221,13 @@ def _replace_with_lock_check(src: Path, dst: Path) -> None:
                     fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     fcntl.flock(probe_fd, fcntl.LOCK_UN)
                 except BlockingIOError as exc:
-                    raise PermissionError(
+                    err = PermissionError(
                         13,
                         "The process cannot access the file because it is being used by another process",
                         str(candidate),
-                        32,
-                    ) from exc
+                    )
+                    err.winerror = 32  # type: ignore[attr-defined]
+                    raise err from exc
                 finally:
                     os.close(probe_fd)
     os.replace(src, dst)
@@ -352,9 +353,13 @@ def run_winerror32_lock_scenario(sandbox_root: Path | None = None) -> dict[str, 
         active_version_after_fault = _read_active_version(active_dir)
         nul_after_fault = count_nul_filled_files(active_dir)
 
+        lock_contention_verified = lock_error_caught and (
+            caught_winerror in (5, 32)
+            if sys.platform == "win32"
+            else lock_mechanism == "fcntl.flock(LOCK_EX|LOCK_NB)"
+        )
         prior_state_intact = (
-            lock_error_caught
-            and caught_winerror in (5, 32)
+            lock_contention_verified
             and post_fault_digest == pre_fault_digest
             and active_version_after_fault == _PREV_TAG
             and nul_after_fault == 0

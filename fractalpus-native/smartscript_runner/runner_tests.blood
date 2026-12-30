@@ -1,0 +1,125 @@
+namespace smartscript_runner
+
+priv fn make_step(id: str, kind: str, deps: Vec<str>, command: str, payload: str) -> StepSpec {
+    StepSpec {
+        id: id.clone()
+        kind: kind.clone()
+        depends_on: deps.clone()
+        command: command.clone()
+        payload: payload.clone()
+    }
+}
+
+priv fn sample_workflow() -> WorkflowSpec {
+    WorkflowSpec {
+        schema_version: "smartscript.v2"
+        workflow_id: "wf-test"
+        dry_run: true
+        iterations: 10
+        steps: [
+            make_step("a", "noop", [], "", "")
+            make_step("b", "echo", ["a"], "", "hello")
+            make_step("c", "pure_transform", ["a"], "", "  trimmed  ")
+            make_step("d", "command", ["b", "c"], "echo ok", "")
+        ]
+    }
+}
+
+test "valid dag produces topological waves" {
+    provide { std.sys.Host } {
+        let wf = sample_workflow()
+        let dag = validate_dag(wf.steps.view_of())
+        assert(dag.ok)
+        assert(dag.error_code == "")
+        assert(dag.execution_order.len() == 4)
+        assert(dag.waves.len() == 3)
+        assert(dag.waves[0].len() == 1)
+        assert(dag.waves[0][0] == "a")
+        assert(dag.waves[1].len() == 2)
+        assert(dag.waves[1][0] == "b")
+        assert(dag.waves[1][1] == "c")
+        assert(dag.waves[2].len() == 1)
+        assert(dag.waves[2][0] == "d")
+    }
+}
+
+test "cycle detection rejects cyclic dag" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("a", "noop", ["b"], "", "")
+            make_step("b", "noop", ["a"], "", "")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(!dag.ok)
+        assert(dag.error_code == "CYCLE_DETECTED")
+    }
+}
+
+test "missing dependency is rejected" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("a", "noop", ["ghost"], "", "")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(!dag.ok)
+        assert(dag.error_code == "MISSING_DEPENDENCY")
+    }
+}
+
+test "duplicate step id is rejected" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("a", "noop", [], "", "")
+            make_step("a", "noop", [], "", "")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(!dag.ok)
+        assert(dag.error_code == "DUPLICATE_STEP_ID")
+    }
+}
+
+test "empty step id is rejected" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("   ", "noop", [], "", "")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(!dag.ok)
+        assert(dag.error_code == "EMPTY_STEP_ID")
+    }
+}
+
+test "canon law 1 rejects hollow gui bypasses" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("bad", "command", [], "BLENDER --BACKGROUND scene.blend", "")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(!dag.ok)
+        assert(dag.error_code == "CANON_LAW_1_VIOLATION")
+    }
+}
+
+test "execute workflow runs steps in order" {
+    provide { std.sys.Host } {
+        let wf = sample_workflow()
+        let resp = execute_workflow(wf, true)
+        assert(resp.ok)
+        assert(resp.backend == "blood_native")
+        assert(resp.steps.len() == 4)
+        assert(resp.steps[1].output == "hello")
+        assert(resp.steps[2].output == "trimmed")
+        assert(resp.steps[3].output == "dry_run:echo ok")
+    }
+}
+
+test "bench workflow returns sub-millisecond metrics" {
+    provide { std.sys.Host } {
+        let wf = sample_workflow()
+        let resp = bench_workflow(wf, 5, true)
+        assert(resp.ok)
+        assert(resp.iterations == 5)
+        assert(resp.step_count == 4)
+        assert(resp.sub_millisecond)
+    }
+}

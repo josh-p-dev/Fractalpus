@@ -1,0 +1,6 @@
+Package {
+    name: "smartscript_runner"
+    version: "0.1.0"
+    entry: "smartscript_runner.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

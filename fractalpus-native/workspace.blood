@@ -16,6 +16,7 @@ Workspace {
     "smartscripts/packs",
     "smartscripts/miner",
     "smartscripts/verify_proofs",
+    "smartscript_runner",
     "architect",
     "memory",
     "memory/verify",

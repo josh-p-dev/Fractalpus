@@ -35,13 +35,19 @@ mod input;
 mod protocol;
 #[path = "ghost_handsd_cells/server.rs"]
 mod server;
+#[path = "ghost_handsd_cells/shm_ipc.rs"]
+mod shm_ipc;
 #[path = "ghost_handsd_cells/state.rs"]
 mod state;
 #[cfg(test)]
 #[path = "ghost_handsd_cells/tests.rs"]
 mod tests;
 
-pub use bench::{run_bench, run_ws_bench, BenchResult, WsBenchResult};
+pub use bench::{
+    bench_dxgi_4k_dirty_tiles_hz, bench_human_preempt_us, bench_input_batch_hz, run_bench,
+    run_ws_bench, BenchResult, LiveDxgiBenchResult, LiveInputBatchBenchResult,
+    LivePreemptBenchResult, WsBenchResult,
+};
 #[cfg(all(windows, feature = "windows_live"))]
 use server::run_pipe_server;
 use server::run_server;
@@ -51,6 +57,9 @@ pub use state::{CuldActionBackend, DaemonState, DynamicSurfaceAllowlist};
 const IPC_VERSION: u64 = 1;
 const DEFAULT_BIND: &str = "127.0.0.1:0";
 const DEFAULT_BENCH_ITERS: usize = 10_000;
+const DEFAULT_BENCH_INPUT_BATCH_ITERS: usize = 1_000;
+const DEFAULT_BENCH_DXGI_4K_ITERS: usize = 120;
+const DEFAULT_BENCH_HUMAN_PREEMPT_ITERS: usize = 500;
 const DEFAULT_TILE_SIZE: u32 = 64;
 const BM_CLICK: u32 = 0x00F5;
 const WM_CHAR: u32 = 0x0102;
@@ -67,6 +76,10 @@ fn main() {
     let mut ws_writers: usize = 2;
     let mut ws_readers: usize = 4;
     let mut ws_iters: usize = 2_000;
+    let mut bench_input_batch_iters: Option<usize> = None;
+    let mut bench_dxgi_4k_iters: Option<usize> = None;
+    let mut bench_human_preempt_iters: Option<usize> = None;
+    let mut bench_all_live = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -149,6 +162,47 @@ fn main() {
                 eprintln!("error: --ws-iters requires a positive integer");
                 std::process::exit(2);
             }
+            "--bench-input-batch" => {
+                if let Some(next) = args.get(i + 1) {
+                    if let Ok(n) = next.parse::<usize>() {
+                        bench_input_batch_iters = Some(n);
+                        i += 2;
+                        continue;
+                    }
+                }
+                bench_input_batch_iters = Some(DEFAULT_BENCH_INPUT_BATCH_ITERS);
+                i += 1;
+                continue;
+            }
+            "--bench-dxgi-4k" => {
+                if let Some(next) = args.get(i + 1) {
+                    if let Ok(n) = next.parse::<usize>() {
+                        bench_dxgi_4k_iters = Some(n);
+                        i += 2;
+                        continue;
+                    }
+                }
+                bench_dxgi_4k_iters = Some(DEFAULT_BENCH_DXGI_4K_ITERS);
+                i += 1;
+                continue;
+            }
+            "--bench-human-preempt" => {
+                if let Some(next) = args.get(i + 1) {
+                    if let Ok(n) = next.parse::<usize>() {
+                        bench_human_preempt_iters = Some(n);
+                        i += 2;
+                        continue;
+                    }
+                }
+                bench_human_preempt_iters = Some(DEFAULT_BENCH_HUMAN_PREEMPT_ITERS);
+                i += 1;
+                continue;
+            }
+            "--bench-all-live" => {
+                bench_all_live = true;
+                i += 1;
+                continue;
+            }
             "--version" | "-V" => {
                 let want_json = args.iter().any(|a| a == "--json");
                 let windows_live = cfg!(all(windows, feature = "windows_live"));
@@ -160,6 +214,9 @@ fn main() {
                             "version": "0.1.0",
                             "windows_live": windows_live,
                             "rpc_version": IPC_VERSION,
+                            "ipc_version": IPC_VERSION,
+                            "pipe_overlapped": true,
+                            "shm_ring": true,
                         })
                     );
                 } else {
@@ -173,7 +230,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: ghost-handsd [--version|-V [--json]] [--bind <addr>] [--pipe \\\\.\\pipe\\<name>] [--kill-switch-path <path>] [--dry-run] [--bench [N]] [--ws-bench [--ws-writers N] [--ws-readers N] [--ws-iters N]]"
+                    "Usage: ghost-handsd [--version|-V [--json]] [--bind <addr>] [--pipe \\\\.\\pipe\\<name>] [--kill-switch-path <path>] [--dry-run] [--bench [N]] [--ws-bench [--ws-writers N] [--ws-readers N] [--ws-iters N]] [--bench-input-batch [N]] [--bench-dxgi-4k [N]] [--bench-human-preempt [N]] [--bench-all-live]"
                 );
                 return;
             }
@@ -182,6 +239,104 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if bench_all_live {
+        let ib = bench_input_batch_hz(bench_input_batch_iters.unwrap_or(DEFAULT_BENCH_INPUT_BATCH_ITERS));
+        let dx = bench_dxgi_4k_dirty_tiles_hz(bench_dxgi_4k_iters.unwrap_or(DEFAULT_BENCH_DXGI_4K_ITERS));
+        let hp = bench_human_preempt_us(bench_human_preempt_iters.unwrap_or(DEFAULT_BENCH_HUMAN_PREEMPT_ITERS));
+        let mut all_passed = true;
+        let ib_val = match ib {
+            Ok(r) => {
+                all_passed &= r.passed;
+                json!(r)
+            }
+            Err(e) => {
+                all_passed = false;
+                json!({ "passed": false, "error": e.to_string() })
+            }
+        };
+        let dx_val = match dx {
+            Ok(r) => {
+                all_passed &= r.passed;
+                json!(r)
+            }
+            Err(e) => {
+                all_passed = false;
+                json!({ "passed": false, "error": e.to_string() })
+            }
+        };
+        let hp_val = match hp {
+            Ok(r) => {
+                all_passed &= r.passed;
+                json!(r)
+            }
+            Err(e) => {
+                all_passed = false;
+                json!({ "passed": false, "error": e.to_string() })
+            }
+        };
+        println!(
+            "{}",
+            json!({
+                "input_batch": ib_val,
+                "dxgi_4k": dx_val,
+                "human_preempt": hp_val,
+                "passed": all_passed,
+            })
+        );
+        if !all_passed {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(iters) = bench_input_batch_iters {
+        match bench_input_batch_hz(iters) {
+            Ok(res) => {
+                println!("{}", json!(res));
+                if !res.passed {
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("bench-input-batch failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(iters) = bench_dxgi_4k_iters {
+        match bench_dxgi_4k_dirty_tiles_hz(iters) {
+            Ok(res) => {
+                println!("{}", json!(res));
+                if !res.passed {
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("bench-dxgi-4k failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(iters) = bench_human_preempt_iters {
+        match bench_human_preempt_us(iters) {
+            Ok(res) => {
+                println!("{}", json!(res));
+                if !res.passed {
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("bench-human-preempt failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
 
     if ws_bench {

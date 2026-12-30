@@ -21,6 +21,7 @@ pub const TIER_CONTRACT_OPS: &[&str] = &[
     "tier_b_revoke",
     "perception_batch_diff",
     "axtree_delta",
+    "input_batch",
 ];
 
 const ANTI_BOT_PATTERNS: &[&str] = &[
@@ -70,6 +71,7 @@ const TIER_A_ALLOWLIST: &[&str] = &[
     "select",
     "copy",
     "paste",
+    "input_batch",
     "noop",
     "ping_surface",
 ];
@@ -667,6 +669,24 @@ impl TierContractEngine {
             Ok(json!({ "revoked": false }))
         }
     }
+
+    pub fn validate_input_batch(
+        &mut self,
+        items: &[Value],
+        kill_switch_engaged: bool,
+    ) -> Result<(), String> {
+        if kill_switch_engaged {
+            return Err("kill_switch_engaged".into());
+        }
+        if items.is_empty() {
+            return Err("bad_args:empty_input_batch".into());
+        }
+        for item in items {
+            self.tier_a_actuate(item, kill_switch_engaged, true)
+                .map(|_| ())?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -704,7 +724,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(ops.len(), 7);
+        assert_eq!(ops.len(), TIER_CONTRACT_OPS.len());
         assert_eq!(ops.as_slice(), TIER_CONTRACT_OPS);
     }
 
@@ -1229,5 +1249,67 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_input_batch_fails_closed_on_empty_kill_switch_or_bad_item() {
+        let mut engine = TierContractEngine::new();
+
+        // Valid batch passes.
+        assert!(engine
+            .validate_input_batch(
+                &[
+                    json!({"action": "click", "target": "ok_button"}),
+                    json!({"action": "type", "target": "search_box"}),
+                ],
+                false
+            )
+            .is_ok());
+
+        // Empty batch fails closed.
+        assert_eq!(
+            engine.validate_input_batch(&[], false).unwrap_err(),
+            "bad_args:empty_input_batch"
+        );
+
+        // Kill switch fails closed.
+        assert_eq!(
+            engine
+                .validate_input_batch(&[json!({"action": "click", "target": "ok_button"})], true)
+                .unwrap_err(),
+            "kill_switch_engaged"
+        );
+
+        // Single bad item fails the entire batch.
+        for (bad_item, expected_err) in [
+            (
+                json!({"action": "click", "target": "recaptcha_checkbox"}),
+                "anti_bot_bypass_forbidden",
+            ),
+            (
+                json!({"action": "click", "target": "checkout_pay_button"}),
+                "tier_b_required:payment_or_transfer",
+            ),
+            (
+                json!({"action": "type", "target": "password_field"}),
+                "tier_b_required:auth_or_mfa",
+            ),
+            (
+                json!({"action": "force_push", "target": "main"}),
+                "tier_b_required:destructive_mutation",
+            ),
+            (
+                json!({"action": "screenshot", "output_path": "relative/out.png"}),
+                "privacy_violation:relative_blocked",
+            ),
+        ] {
+            let err = engine
+                .validate_input_batch(
+                    &[json!({"action": "click", "target": "safe_btn"}), bad_item],
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(err, expected_err);
+        }
     }
 }

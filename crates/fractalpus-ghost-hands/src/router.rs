@@ -9,6 +9,8 @@ pub enum ActionChannelKind {
     PostMessageW,
     /// UI Automation `InvokePattern` fallback (may steal foreground focus).
     UiaInvokePattern,
+    /// Active-desktop foreground `SendInput` lease fallback (strictly gated).
+    SendInputLease,
 }
 
 /// Policy controlling whether `ActionChannelRouter` may fall back to
@@ -114,10 +116,14 @@ impl fmt::Display for RouteError {
 
 impl std::error::Error for RouteError {}
 
-/// Backend abstraction for dispatching actions via `PostMessageW` or `UIA InvokePattern`.
+/// Backend abstraction for dispatching actions via `PostMessageW`,
+/// `UIA InvokePattern`, or a gated active-desktop `SendInputLease`.
 pub trait ActionChannelBackend: Send + Sync {
     fn post_message(&self, req: &RouteRequest) -> Result<String, String>;
     fn uia_invoke(&self, req: &RouteRequest) -> Result<String, String>;
+    fn send_input_lease(&self, _req: &RouteRequest) -> Result<String, String> {
+        Err("send_input_lease_not_configured".to_string())
+    }
 }
 
 /// Smart action channel router preferring non-activating `PostMessageW` and gating
@@ -171,12 +177,178 @@ impl<B: ActionChannelBackend> ActionChannelRouter<B> {
                         fallback_used: true,
                         post_message_error: Some(post_message_error),
                     }),
-                    Err(uia_error) => Err(RouteError::BothChannelsFailed {
-                        post_message_error,
-                        uia_error,
-                    }),
+                    Err(uia_error) => match self.backend.send_input_lease(req) {
+                        Ok(detail) => Ok(RouteOutcome {
+                            channel: ActionChannelKind::SendInputLease,
+                            detail,
+                            fallback_used: true,
+                            post_message_error: Some(post_message_error),
+                        }),
+                        Err(_) => Err(RouteError::BothChannelsFailed {
+                            post_message_error,
+                            uia_error,
+                        }),
+                    },
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockBackend {
+        post_result: Result<&'static str, &'static str>,
+        uia_result: Result<&'static str, &'static str>,
+        lease_result: Option<Result<&'static str, &'static str>>,
+    }
+
+    impl ActionChannelBackend for MockBackend {
+        fn post_message(&self, _req: &RouteRequest) -> Result<String, String> {
+            self.post_result.map(str::to_string).map_err(str::to_string)
+        }
+
+        fn uia_invoke(&self, _req: &RouteRequest) -> Result<String, String> {
+            self.uia_result.map(str::to_string).map_err(str::to_string)
+        }
+
+        fn send_input_lease(&self, _req: &RouteRequest) -> Result<String, String> {
+            match self.lease_result {
+                Some(res) => res.map(str::to_string).map_err(str::to_string),
+                None => Err("send_input_lease_not_configured".to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn post_message_primary_path_succeeds_without_fallback() {
+        let router = ActionChannelRouter::with_default_policy(MockBackend {
+            post_result: Ok("posted"),
+            uia_result: Err("unused"),
+            lease_result: Some(Err("unused")),
+        });
+        let outcome = router.route(&RouteRequest::new(10, "click")).unwrap();
+        assert_eq!(outcome.channel, ActionChannelKind::PostMessageW);
+        assert_eq!(outcome.detail, "posted");
+        assert!(!outcome.fallback_used);
+        assert_eq!(outcome.post_message_error, None);
+    }
+
+    #[test]
+    fn fallback_denied_when_policy_deny_or_opt_in_false() {
+        let deny_router = ActionChannelRouter::new(
+            MockBackend {
+                post_result: Err("pm_fail"),
+                uia_result: Ok("uia_ok"),
+                lease_result: Some(Ok("lease_ok")),
+            },
+            ForegroundStealPolicy::Deny,
+        );
+        let err = deny_router
+            .route(&RouteRequest::new(10, "click").with_foreground_steal_opt_in())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RouteError::PostMessageFailedAndUiaDenied {
+                post_message_error: "pm_fail".to_string(),
+                policy: ForegroundStealPolicy::Deny,
+                request_opt_in: true,
+            }
+        );
+
+        let allow_router = ActionChannelRouter::new(
+            MockBackend {
+                post_result: Err("pm_fail"),
+                uia_result: Ok("uia_ok"),
+                lease_result: Some(Ok("lease_ok")),
+            },
+            ForegroundStealPolicy::AllowExplicitOptIn,
+        );
+        let err_no_opt_in = allow_router
+            .route(&RouteRequest::new(10, "click"))
+            .unwrap_err();
+        assert_eq!(
+            err_no_opt_in,
+            RouteError::PostMessageFailedAndUiaDenied {
+                post_message_error: "pm_fail".to_string(),
+                policy: ForegroundStealPolicy::AllowExplicitOptIn,
+                request_opt_in: false,
+            }
+        );
+    }
+
+    #[test]
+    fn uia_fallback_succeeds_when_opted_in_and_post_message_fails() {
+        let router = ActionChannelRouter::new(
+            MockBackend {
+                post_result: Err("pm_fail"),
+                uia_result: Ok("uia_ok"),
+                lease_result: Some(Ok("lease_ok")),
+            },
+            ForegroundStealPolicy::AllowExplicitOptIn,
+        );
+        let outcome = router
+            .route(&RouteRequest::new(10, "click").with_foreground_steal_opt_in())
+            .unwrap();
+        assert_eq!(outcome.channel, ActionChannelKind::UiaInvokePattern);
+        assert_eq!(outcome.detail, "uia_ok");
+        assert!(outcome.fallback_used);
+        assert_eq!(outcome.post_message_error.as_deref(), Some("pm_fail"));
+    }
+
+    #[test]
+    fn send_input_lease_third_tier_succeeds_when_opted_in() {
+        let router = ActionChannelRouter::new(
+            MockBackend {
+                post_result: Err("pm_fail"),
+                uia_result: Err("uia_fail"),
+                lease_result: Some(Ok("lease_ok")),
+            },
+            ForegroundStealPolicy::AllowExplicitOptIn,
+        );
+        let outcome = router
+            .route(&RouteRequest::new(10, "click").with_foreground_steal_opt_in())
+            .unwrap();
+        assert_eq!(outcome.channel, ActionChannelKind::SendInputLease);
+        assert_eq!(outcome.detail, "lease_ok");
+        assert!(outcome.fallback_used);
+        assert_eq!(outcome.post_message_error.as_deref(), Some("pm_fail"));
+
+        let deny_router = ActionChannelRouter::new(
+            MockBackend {
+                post_result: Err("pm_fail"),
+                uia_result: Err("uia_fail"),
+                lease_result: Some(Ok("lease_ok")),
+            },
+            ForegroundStealPolicy::Deny,
+        );
+        assert!(matches!(
+            deny_router.route(&RouteRequest::new(10, "click").with_foreground_steal_opt_in()),
+            Err(RouteError::PostMessageFailedAndUiaDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn both_channels_failed_when_all_three_fail() {
+        let router = ActionChannelRouter::new(
+            MockBackend {
+                post_result: Err("pm_fail"),
+                uia_result: Err("uia_fail"),
+                lease_result: Some(Err("lease_fail")),
+            },
+            ForegroundStealPolicy::AllowExplicitOptIn,
+        );
+        let err = router
+            .route(&RouteRequest::new(10, "click").with_foreground_steal_opt_in())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RouteError::BothChannelsFailed {
+                post_message_error: "pm_fail".to_string(),
+                uia_error: "uia_fail".to_string(),
+            }
+        );
     }
 }

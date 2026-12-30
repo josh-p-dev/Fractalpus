@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(all(windows, feature = "windows_live"))]
-use fractalpus_ghost_hands::platform::uia_win::{run_uia_op_bounded, WinUiaBackend};
+use fractalpus_ghost_hands::platform::uia_win::{run_uia_op_bounded, with_persistent_uia};
 #[cfg(all(windows, feature = "windows_live"))]
 use fractalpus_ghost_hands::platform::virtual_desktop_win::{
     enum_active_desktop_windows_with_allowed_pids, probe_desktop_matrix_capabilities,
@@ -661,29 +661,30 @@ impl DaemonState {
                     Some(ref live) => Some(live.desktop.attach_current_thread()?),
                     None => None,
                 };
-                let backend = WinUiaBackend::new()?;
-                let hwnd_isize = hwnd as isize;
-                match op_owned.as_str() {
-                    "uia_invoke" => backend.invoke_target(
-                        hwnd_isize,
-                        _automation_id.as_deref(),
-                        _name.as_deref(),
-                    ),
-                    "uia_set_value" => backend.set_value_target(
-                        hwnd_isize,
-                        _value.as_deref().unwrap_or(""),
-                        _automation_id.as_deref(),
-                        _name.as_deref(),
-                    ),
-                    "uia_toggle" => backend.toggle_target(
-                        hwnd_isize,
-                        _automation_id.as_deref(),
-                        _name.as_deref(),
-                    ),
-                    _ => Err(fractalpus_ghost_hands::platform::PlatformError::PermissionDenied(
-                        "unsupported_uia_op",
-                    )),
-                }
+                with_persistent_uia(|backend| {
+                    let hwnd_isize = hwnd as isize;
+                    match op_owned.as_str() {
+                        "uia_invoke" => backend.invoke_target(
+                            hwnd_isize,
+                            _automation_id.as_deref(),
+                            _name.as_deref(),
+                        ),
+                        "uia_set_value" => backend.set_value_target(
+                            hwnd_isize,
+                            _value.as_deref().unwrap_or(""),
+                            _automation_id.as_deref(),
+                            _name.as_deref(),
+                        ),
+                        "uia_toggle" => backend.toggle_target(
+                            hwnd_isize,
+                            _automation_id.as_deref(),
+                            _name.as_deref(),
+                        ),
+                        _ => Err(fractalpus_ghost_hands::platform::PlatformError::PermissionDenied(
+                            "unsupported_uia_op",
+                        )),
+                    }
+                })
             };
             run_uia_op_bounded(timeout_ms, exec).map_err(|e| format!("{op}_failed:{e}"))?;
             self.router_backend

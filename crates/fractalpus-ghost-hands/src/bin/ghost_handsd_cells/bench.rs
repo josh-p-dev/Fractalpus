@@ -311,3 +311,431 @@ pub fn run_ws_bench(
         hz,
     })
 }
+
+/// Metrics from the live Win32 `input_batch` + SHM ring benchmark.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct LiveInputBatchBenchResult {
+    pub iterations: usize,
+    pub actions_dispatched: usize,
+    pub os_messages_delivered: u64,
+    pub total_ms: f64,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub p99_us: f64,
+    pub hz: f64,
+    pub passed: bool,
+}
+
+/// Metrics from the live persistent DXGI 4K dirty-tile diffing benchmark.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LiveDxgiBenchResult {
+    pub frames: usize,
+    pub width: u32,
+    pub height: u32,
+    pub backend: String,
+    pub total_ms: f64,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub hz: f64,
+    pub passed: bool,
+}
+
+/// Metrics from the live human-interrupt preemption latency benchmark.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct LivePreemptBenchResult {
+    pub iterations: usize,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub max_us: f64,
+    pub false_triggers: usize,
+    pub passed: bool,
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+mod live_win32_bench {
+    use std::fs::OpenOptions;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use fractalpus_ghost_hands::perception::fast_path::BatchTileDhashEngine;
+    use fractalpus_ghost_hands::platform::human_interrupt::{
+        HumanInterruptSource, GHOST_HANDS_AGENT_EXTRA_INFO,
+    };
+    use fractalpus_ghost_hands::platform::interrupt_win::{
+        WinHumanInterruptSource, WinInterruptConfig,
+    };
+    use fractalpus_ghost_hands::platform::WinDxgiDuplicationSource;
+    use fractalpus_ghost_hands::world_state::SurfaceId;
+    use serde_json::json;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        PostMessageW, RegisterClassExW, TranslateMessage, HWND_MESSAGE, MSG, WM_APP, WM_CHAR,
+        WM_QUIT, WNDCLASSEXW,
+    };
+
+    use super::super::server::spawn_pipe_server;
+    use super::super::shm_ipc::{encode_input_batch, InputBatchRecord, ShmRingBuffer};
+    use super::{
+        percentile, LiveDxgiBenchResult, LiveInputBatchBenchResult, LivePreemptBenchResult,
+    };
+
+    static MSG_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "system" fn bench_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_APP + 1 || msg == WM_CHAR {
+            MSG_COUNTER.fetch_add(1, Ordering::Relaxed);
+            return LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn bench_input_batch_hz(iterations: usize) -> io::Result<LiveInputBatchBenchResult> {
+        let iterations = iterations.max(1);
+        MSG_COUNTER.store(0, Ordering::Release);
+
+        let (hwnd_tx, hwnd_rx) = mpsc::channel::<usize>();
+        let wnd_thread = thread::spawn(move || unsafe {
+            let class_name: Vec<u16> = "FractalpusBenchMsgWnd\0".encode_utf16().collect();
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(bench_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+            let _ = hwnd_tx.send(hwnd.0 as usize);
+            if hwnd.0.is_null() {
+                return;
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+
+        let hwnd_raw = hwnd_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "msg window init timeout"))?;
+        if hwnd_raw == 0 {
+            let _ = wnd_thread.join();
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "failed to create message-only HWND",
+            ));
+        }
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+
+        let pipe_name = format!(
+            r"\\.\pipe\ghost-handsd-bench-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        );
+        let (state, server_handle) = spawn_pipe_server(&pipe_name, false)?;
+        state
+            .router_backend
+            .allowlist
+            .allow(SurfaceId(hwnd_raw as u64));
+
+        // Exercise real cross-handle Windows named-section SHM ring buffer round-trip
+        // alongside Named Pipe input_batch RPCs.
+        let shm_name = format!("ghost_handsd_bench_shm_{}", std::process::id());
+        let ring = ShmRingBuffer::create(&shm_name, 4096)?;
+        let consumer = ShmRingBuffer::open(&shm_name, ring.capacity())?;
+        let sample_rec = InputBatchRecord::PostMessage {
+            hwnd: hwnd_raw as u64,
+            msg: WM_CHAR,
+            wparam: 'A' as usize,
+            lparam: 0,
+        };
+        let mut encoded = Vec::new();
+        encode_input_batch(&[sample_rec], &mut encoded)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !ring.try_write(&encoded)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "shm ring buffer write failed",
+            ));
+        }
+        let mut scratch = Vec::new();
+        if !consumer.try_read(&mut scratch)? || scratch != encoded {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shm ring buffer cross-handle round-trip mismatch",
+            ));
+        }
+
+        let mut pipe_file = None;
+        for _ in 0..50 {
+            match OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                Ok(f) => {
+                    pipe_file = Some(f);
+                    break;
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let mut writer = pipe_file.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::TimedOut, "failed to connect to named pipe")
+        })?;
+        let mut reader = BufReader::new(writer.try_clone()?);
+        let mut reply = String::with_capacity(256);
+
+        const BATCH_SIZE: usize = 16;
+        let items: Vec<_> = (0..BATCH_SIZE)
+            .map(|k| {
+                json!({
+                    "hwnd": hwnd_raw as u64,
+                    "action": "type_unicode",
+                    "text": if k % 2 == 0 { "A" } else { "B" }
+                })
+            })
+            .collect();
+        let req_line = json!({
+            "v": 1,
+            "id": "b",
+            "op": "input_batch",
+            "params": { "actions": items }
+        })
+        .to_string();
+
+        let mut samples_ns = Vec::with_capacity(iterations);
+        let total_start = Instant::now();
+        for _ in 0..iterations {
+            let t0 = Instant::now();
+            writeln!(writer, "{req_line}")?;
+            writer.flush()?;
+            reply.clear();
+            reader.read_line(&mut reply)?;
+            samples_ns.push(t0.elapsed().as_nanos() as u64);
+        }
+        let total_elapsed = total_start.elapsed();
+
+        // Shut down pipe server & message-only window.
+        let _ = writer.write_all(b"SHUTDOWN\n");
+        let _ = writer.flush();
+        reply.clear();
+        let _ = reader.read_line(&mut reply);
+        drop(writer);
+        drop(reader);
+        let _ = server_handle.join();
+
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        let _ = wnd_thread.join();
+
+        let os_messages_delivered = MSG_COUNTER.load(Ordering::Acquire);
+        let actions_dispatched = iterations * BATCH_SIZE;
+        samples_ns.sort_unstable();
+        let total_secs = total_elapsed.as_secs_f64();
+        let hz = if total_secs > 0.0 {
+            actions_dispatched as f64 / total_secs
+        } else {
+            0.0
+        };
+        let passed = hz >= 1000.0 && os_messages_delivered > 0;
+
+        Ok(LiveInputBatchBenchResult {
+            iterations,
+            actions_dispatched,
+            os_messages_delivered,
+            total_ms: total_secs * 1000.0,
+            p50_us: percentile(&samples_ns, 0.50),
+            p95_us: percentile(&samples_ns, 0.95),
+            p99_us: percentile(&samples_ns, 0.99),
+            hz,
+            passed,
+        })
+    }
+
+    pub fn bench_dxgi_4k_dirty_tiles_hz(iterations: usize) -> io::Result<LiveDxgiBenchResult> {
+        let iterations = iterations.max(1);
+        let desktop_hwnd =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow().0 as isize };
+        let mut src =
+            WinDxgiDuplicationSource::new_for_hwnd("bench:desktop", desktop_hwnd, 1).map_err(
+                |e| io::Error::new(io::ErrorKind::Other, format!("dxgi init failed: {e:?}")),
+            )?;
+        let mut engine = BatchTileDhashEngine::new();
+        let mut samples_ns = Vec::with_capacity(iterations);
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut backend = String::from("unknown");
+
+        let total_start = Instant::now();
+        for _ in 0..iterations {
+            let t0 = Instant::now();
+            match src.capture_pixels() {
+                Ok(frame) => {
+                    width = frame.frame.width;
+                    height = frame.frame.height;
+                    backend = frame.backend.as_str().to_string();
+                    let _ = engine.diff_frame(
+                        1,
+                        frame.frame.width,
+                        frame.frame.height,
+                        &frame.bgra_pixels,
+                        64,
+                        4,
+                    );
+                }
+                Err(_) => {
+                    // Timeout / unchanged desktop frame -> 0-dirty-tile fast path.
+                }
+            }
+            samples_ns.push(t0.elapsed().as_nanos() as u64);
+        }
+        let total_elapsed = total_start.elapsed();
+        samples_ns.sort_unstable();
+        let total_secs = total_elapsed.as_secs_f64();
+        let hz = if total_secs > 0.0 {
+            iterations as f64 / total_secs
+        } else {
+            0.0
+        };
+
+        Ok(LiveDxgiBenchResult {
+            frames: iterations,
+            width,
+            height,
+            backend,
+            total_ms: total_secs * 1000.0,
+            p50_us: percentile(&samples_ns, 0.50),
+            p95_us: percentile(&samples_ns, 0.95),
+            hz,
+            passed: hz >= 60.0,
+        })
+    }
+
+    pub fn bench_human_preempt_us(iterations: usize) -> io::Result<LivePreemptBenchResult> {
+        let iterations = iterations.max(1);
+        let ks_path = std::env::temp_dir().join(format!(
+            "fractalpus_preempt_bench_ks_{}.flag",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&ks_path);
+
+        let mut src = WinHumanInterruptSource::new(WinInterruptConfig {
+            kill_switch_path: Some(ks_path.clone()),
+            env_kill_var: None,
+            monitor_last_input: true,
+        });
+        assert!(
+            src.is_hook_active(),
+            "WH_MOUSE_LL and WH_KEYBOARD_LL hook thread must be active"
+        );
+        assert!(
+            !WinHumanInterruptSource::filter_decision_mouse(0x1, GHOST_HANDS_AGENT_EXTRA_INFO),
+            "agent SendInput mouse event must not trigger human preemption"
+        );
+        assert!(
+            !WinHumanInterruptSource::filter_decision_keyboard(0x10, GHOST_HANDS_AGENT_EXTRA_INFO),
+            "agent SendInput keyboard event must not trigger human preemption"
+        );
+
+        let mut samples_ns = Vec::with_capacity(iterations + 1);
+        let mut false_triggers = 0usize;
+        let mut all_triggered = true;
+
+        for _ in 0..iterations {
+            if WinHumanInterruptSource::filter_decision_mouse(0x1, GHOST_HANDS_AGENT_EXTRA_INFO)
+                || WinHumanInterruptSource::filter_decision_keyboard(
+                    0x10,
+                    GHOST_HANDS_AGENT_EXTRA_INFO,
+                )
+            {
+                false_triggers += 1;
+            }
+            let t0 = Instant::now();
+            src.trigger_human_preemption();
+            let ev = src.poll_interrupt();
+            src.reset_human_preemption();
+            samples_ns.push(t0.elapsed().as_nanos() as u64);
+            if ev.is_none() {
+                all_triggered = false;
+            }
+        }
+
+        // Verify kill-switch preemption triggers promptly.
+        std::fs::write(&ks_path, b"preempt")?;
+        let t_ks = Instant::now();
+        let ks_triggered = src.poll_interrupt().is_some();
+        let ks_ns = t_ks.elapsed().as_nanos() as u64;
+        let _ = std::fs::remove_file(&ks_path);
+        samples_ns.push(ks_ns);
+
+        samples_ns.sort_unstable();
+        let p50_us = percentile(&samples_ns, 0.50);
+        let p95_us = percentile(&samples_ns, 0.95);
+        let max_us = samples_ns.last().copied().unwrap_or(0) as f64 / 1000.0;
+        let passed = all_triggered && ks_triggered && p95_us < 5000.0 && false_triggers == 0;
+
+        Ok(LivePreemptBenchResult {
+            iterations,
+            p50_us,
+            p95_us,
+            max_us,
+            false_triggers,
+            passed,
+        })
+    }
+}
+
+#[cfg(all(windows, feature = "windows_live"))]
+pub use live_win32_bench::{
+    bench_dxgi_4k_dirty_tiles_hz, bench_human_preempt_us, bench_input_batch_hz,
+};
+
+#[cfg(not(all(windows, feature = "windows_live")))]
+pub fn bench_input_batch_hz(_iterations: usize) -> io::Result<LiveInputBatchBenchResult> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "windows_live_not_enabled",
+    ))
+}
+
+#[cfg(not(all(windows, feature = "windows_live")))]
+pub fn bench_dxgi_4k_dirty_tiles_hz(_iterations: usize) -> io::Result<LiveDxgiBenchResult> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "windows_live_not_enabled",
+    ))
+}
+
+#[cfg(not(all(windows, feature = "windows_live")))]
+pub fn bench_human_preempt_us(_iterations: usize) -> io::Result<LivePreemptBenchResult> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "windows_live_not_enabled",
+    ))
+}

@@ -1,0 +1,476 @@
+"""Behavioral tests for Phase 37-1: Blender fight choreography & Phase 31 defect cures.
+
+Covers:
+1. ``fractalpus.ghost_hands.blender_fight_choreography``:
+   - Multi-shot camera-cut timelines, camera setup (``Shift_L+a`` / ``Control_L+Alt_L+KP_0``),
+     PBR lighting rig, combat keyframes (``i``), animation render (``Control_L+F12``),
+     ``jev_model_slug == MODEL_SLUG_JEV_1_16_0``, Hard Privacy Rail rejection, and
+     Canon Law 1 / anti-Tkinter rejection.
+2. ``fractalpus.ghost_hands.studio_hardware_workflow`` wiring:
+   - ``build_studio_workflow_plan(apps=("blender",), plane="docker_seat", isolated=True)``
+     and ``run_studio_hardware_workflow(...)`` attach ``fight_choreography_plan``.
+3. ``fractalpus.ghost_hands.real_blender_chromium_driver`` Defects #1, #2, #3:
+   - Camera & lighting steps, multi-frame animation steps, ``Control_L+F12`` render,
+     ``plan_real_blender_chromium_run``, ``is_temp_download_file``, and
+     ``wait_for_finalized_downloads``.
+4. ``fractalpus.ghost_hands.real_3seat_studio_choreographer`` Defects #2, #4:
+   - Hard non-bypassable ``purity_audit.ok == True`` gate, complete 3-seat telemetry
+     with valid ``prev_hash`` chain links, ``verify_3seat_studio_manifest`` rejection
+     when ``purity_audit.ok`` is False, and multi-frame (>=12 frames) mux ``fps=24`` /
+     ``video_path`` handling.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fractalpus.ghost_hands.blender_fight_choreography import (
+    FightChoreographyPlan,
+    build_fight_choreography_plan,
+    enforce_fight_choreography_purity,
+)
+from fractalpus.ghost_hands.heavy_app_discovery import DiscoveredAppBinary
+from fractalpus.ghost_hands.input_purity_gate import (
+    INPUT_PURITY_EXIT_CODE,
+    InputPurityViolation,
+)
+from fractalpus.ghost_hands.privacy_rail import PrivatePathViolationError
+from fractalpus.ghost_hands.real_3seat_studio_choreographer import (
+    POLYHAVEN_ATLAS_KEY,
+    SEAT_AUDIO,
+    SEAT_BLENDER,
+    SEAT_BROWSER,
+    SHARED_GROUNDING_KEY,
+    STUDIO_SEATS,
+    run_real_3seat_studio_choreography,
+    verify_3seat_studio_manifest,
+)
+from fractalpus.ghost_hands.real_blender_chromium_driver import (
+    AntiTkinterViolationError,
+    build_blender_camera_and_lighting_steps,
+    build_blender_workflow_steps,
+    is_temp_download_file,
+    plan_real_blender_chromium_run,
+    wait_for_finalized_downloads,
+)
+from fractalpus.ghost_hands.studio_hardware_workflow import (
+    build_studio_workflow_plan,
+    run_studio_hardware_workflow,
+)
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except (ImportError, ModuleNotFoundError):  # pragma: no cover
+    MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
+
+
+# ---------------------------------------------------------------------------
+# 1. blender_fight_choreography
+# ---------------------------------------------------------------------------
+
+
+def test_build_fight_choreography_plan_full_pipeline(tmp_path: Path) -> None:
+    plan = build_fight_choreography_plan(
+        output_dir=tmp_path / "fight_out",
+        render_engine="EEVEE",
+        fps=24,
+        duration_seconds=2.0,
+        backend="xdotool_xtest",
+    )
+
+    assert isinstance(plan, FightChoreographyPlan)
+    assert plan.render_engine == "EEVEE"
+    assert plan.fps == 24
+    assert plan.total_frames == 48
+    assert plan.backend == "xdotool_xtest"
+    assert plan.jev_model_slug == MODEL_SLUG_JEV_1_16_0
+
+    # Multi-shot camera-cut timeline
+    assert len(plan.shots) == 4
+    framings = [s.framing for s in plan.shots]
+    assert "wide_establishing" in framings
+    assert "hero_clash_closeup" in framings
+    assert "dynamic_orbit" in framings
+    assert "victory_slow_mo" in framings
+    assert len(plan.keyframes) == len(plan.shots)
+
+    # Lighting rig
+    assert plan.lighting_rig.key_light_type == "AREA"
+    assert plan.lighting_rig.rim_light_type == "SUN"
+
+    # Steps cover camera setup, lighting, keyframes, and animation render
+    step_keys = [step.get("key") for step in plan.all_steps if step.get("action") == "key_press"]
+    step_texts = [step.get("text") for step in plan.all_steps if step.get("action") == "key_type"]
+
+    assert any(k in {"Shift_L+a", "Shift+a"} for k in step_keys)
+    assert "Control_L+Alt_L+KP_0" in step_keys
+    assert "i" in step_keys
+    assert "Control_L+F12" in step_keys
+    assert "Camera" in step_texts
+    assert "Area" in step_texts
+    assert "Sun" in step_texts
+
+    payload = plan.to_dict()
+    assert payload["jev_model_slug"] == MODEL_SLUG_JEV_1_16_0
+    assert payload["total_frames"] == 48
+    assert len(payload["all_steps"]) == len(plan.all_steps)
+
+
+def test_build_fight_choreography_plan_rejects_tracked_repo_path() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    tracked_dir = repo_root / "fractalpus" / "ghost_hands"
+    with pytest.raises(PrivatePathViolationError):
+        build_fight_choreography_plan(output_dir=tracked_dir, repo_root=repo_root)
+
+
+@pytest.mark.parametrize(
+    "bad_step",
+    [
+        {"action": "key_type", "backend": "xdotool_xtest", "text": "import bpy"},
+        {"action": "key_type", "backend": "xdotool_xtest", "text": "blender --background"},
+    ],
+)
+def test_enforce_fight_choreography_purity_rejects_canon_violations(
+    bad_step: dict[str, Any],
+) -> None:
+    with pytest.raises(InputPurityViolation):
+        enforce_fight_choreography_purity([bad_step])
+
+
+def test_enforce_fight_choreography_purity_rejects_tkinter_wm_class() -> None:
+    clean_step = {"action": "key_press", "backend": "xdotool_xtest", "key": "Return"}
+    with pytest.raises(AntiTkinterViolationError):
+        enforce_fight_choreography_purity([clean_step], wm_class="tkinter")
+
+
+# ---------------------------------------------------------------------------
+# 2. studio_hardware_workflow wiring
+# ---------------------------------------------------------------------------
+
+
+def test_studio_workflow_plan_attaches_fight_choreography() -> None:
+    plan = build_studio_workflow_plan(
+        apps=("blender",),
+        plane="docker_seat",
+        isolated=True,
+    )
+    assert plan.fight_choreography_plan is not None
+    assert plan.fight_choreography_plan.jev_model_slug == MODEL_SLUG_JEV_1_16_0
+    plan_dict = plan.to_dict()
+    assert "fight_choreography_plan" in plan_dict
+    assert plan_dict["fight_choreography_plan"]["render_engine"] == "EEVEE"
+
+
+def test_run_studio_hardware_workflow_with_fight_choreography(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo"
+    (repo_root / ".git").mkdir(parents=True)
+    output_dir = repo_root / ".ops" / "captures" / "p37_studio_hw"
+
+    def _detector(apps: Any) -> dict[str, DiscoveredAppBinary]:
+        return {
+            app_id: DiscoveredAppBinary(
+                app_id=app_id,
+                installed=True,
+                binary_path="/usr/bin/blender",
+                version="4.2.0",
+                discovery_source="mock",
+                searched_roots_count=1,
+                status="installed",
+            )
+            for app_id in apps
+        }
+
+    result = run_studio_hardware_workflow(
+        apps=("blender",),
+        plane="docker_seat",
+        isolated=True,
+        live=False,
+        repo_root=repo_root,
+        output_dir=output_dir,
+        binary_detector=_detector,
+    )
+
+    assert result["ok"] is True
+    assert result["fight_choreography_plan"]["jev_model_slug"] == MODEL_SLUG_JEV_1_16_0
+
+
+# ---------------------------------------------------------------------------
+# 3. real_blender_chromium_driver Defects #1, #2, #3
+# ---------------------------------------------------------------------------
+
+
+def test_driver_camera_lighting_and_animation_steps(tmp_path: Path) -> None:
+    cam_light_steps = build_blender_camera_and_lighting_steps(backend="xdotool_xtest")
+    cam_keys = [s.get("key") for s in cam_light_steps if s.get("action") == "key_press"]
+    assert "Shift+a" in cam_keys
+    assert "Control_L+Alt_L+KP_0" in cam_keys
+
+    workflow_steps = build_blender_workflow_steps(
+        frames=48,
+        render_engine="EEVEE",
+        backend="xdotool_xtest",
+    )
+    wf_keys = [s.get("key") for s in workflow_steps if s.get("action") == "key_press"]
+    assert "Control_L+Alt_L+KP_0" in wf_keys
+    assert "i" in wf_keys
+    assert "Control_L+F12" in wf_keys
+
+    plan = plan_real_blender_chromium_run(
+        output_dir=tmp_path / "driver_out",
+        render_engine="EEVEE",
+        frames=48,
+    )
+    blender_cmds = plan.get("xdotool_commands") or []
+    assert blender_cmds
+    assert all(cmd[0] == "xdotool" for cmd in blender_cmds)
+    joined = " ".join(" ".join(cmd) for cmd in blender_cmds)
+    assert "Control_L+Alt_L+KP_0" in joined
+    assert "Control_L+F12" in joined
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        (".org.chromium.Chromium.abc123", True),
+        ("texture.jpg.crdownload", True),
+        ("file.part", True),
+        ("file.tmp", True),
+        ("rusty_metal_02_diff_1k.jpg", False),
+    ],
+)
+def test_is_temp_download_file(filename: str, expected: bool) -> None:
+    assert is_temp_download_file(Path(filename)) is expected
+
+
+def test_wait_for_finalized_downloads_waits_for_atomic_rename(tmp_path: Path) -> None:
+    temp_file = tmp_path / ".org.chromium.Chromium.abc123"
+    final_file = tmp_path / "rusty_metal_02_diff_1k.jpg"
+    temp_file.write_bytes(b"partial-image-bytes")
+
+    def _rename_later() -> None:
+        time.sleep(0.15)
+        temp_file.rename(final_file)
+
+    worker = threading.Thread(target=_rename_later, daemon=True)
+    worker.start()
+
+    finalized = wait_for_finalized_downloads(
+        tmp_path,
+        baseline_names=set(),
+        timeout_s=5.0,
+        poll_interval_s=0.05,
+    )
+    worker.join(timeout=2.0)
+
+    assert final_file in finalized
+    assert temp_file not in finalized
+
+
+# ---------------------------------------------------------------------------
+# 4. real_3seat_studio_choreographer Defects #2 & #4
+# ---------------------------------------------------------------------------
+
+
+def _make_p37_runners(
+    *,
+    blender_frames: list[Path] | None = None,
+    wav_file: Path | None = None,
+    video_path: Path | None = None,
+) -> dict[str, Any]:
+    def browser_runner(
+        *,
+        seat_id: str,
+        output_dir: Path,
+        fabric: Any,
+        polyhaven_ready: Any,
+        **_: Any,
+    ) -> dict[str, Any]:
+        fabric.put_atlas(
+            POLYHAVEN_ATLAS_KEY,
+            "texture_asset",
+            json.dumps({"asset_id": "rusty_metal_02", "format": "jpg"}),
+            "hash-p37-1",
+            SEAT_BROWSER,
+            60_000,
+        )
+        fabric.put_grounding(
+            SHARED_GROUNDING_KEY,
+            "grounding-p37-1",
+            json.dumps({"target": "download_btn"}),
+            SEAT_BROWSER,
+            60_000,
+            model_slug=MODEL_SLUG_JEV_1_16_0,
+        )
+        polyhaven_ready.set()
+        return {
+            "passed": True,
+            "wm_class": "Chromium",
+            "actions_executed": [{"action": "mouse_click", "x": 100, "y": 80}],
+            "artifacts": {"download": "rusty_metal_02_diff_1k.jpg"},
+        }
+
+    def blender_runner(
+        *,
+        seat_id: str,
+        output_dir: Path,
+        fabric: Any,
+        polyhaven_ready: Any,
+        **_: Any,
+    ) -> dict[str, Any]:
+        polyhaven_ready.wait(timeout=2.0)
+        atlas = fabric.get_atlas(POLYHAVEN_ATLAS_KEY)
+        grounding = fabric.get_grounding(SHARED_GROUNDING_KEY)
+        artifacts: dict[str, Any] = {"atlas_loaded": bool(atlas)}
+        if blender_frames:
+            artifacts["frames"] = [str(p) for p in blender_frames]
+        if video_path is not None:
+            artifacts["video_path"] = str(video_path)
+        return {
+            "passed": atlas is not None and grounding is not None,
+            "wm_class": "Blender",
+            "actions_executed": [{"action": "key_press", "key": "Control_L+F12"}],
+            "artifacts": artifacts,
+        }
+
+    def audio_runner(
+        *,
+        seat_id: str,
+        output_dir: Path,
+        fabric: Any,
+        polyhaven_ready: Any,
+        **_: Any,
+    ) -> dict[str, Any]:
+        artifacts: dict[str, Any] = {}
+        if wav_file is not None:
+            artifacts["wav_path"] = str(wav_file)
+        return {
+            "passed": True,
+            "wm_class": "Lmms",
+            "actions_executed": [{"action": "mouse_move", "x": 120, "y": 90}],
+            "artifacts": artifacts,
+        }
+
+    return {
+        SEAT_BROWSER: browser_runner,
+        SEAT_BLENDER: blender_runner,
+        SEAT_AUDIO: audio_runner,
+    }
+
+
+def test_3seat_purity_audit_gate_is_non_bypassable(tmp_path: Path) -> None:
+    manifest, _ = run_real_3seat_studio_choreography(
+        output_dir=tmp_path / "tampered_audit",
+        live=False,
+        seat_runners=_make_p37_runners(),
+        cursor_probe=lambda: (300, 300),
+        audit_fn=lambda _: {"ok": False, "reason": "tampered"},
+    )
+
+    assert manifest.passed is False
+    assert manifest.exit_code == INPUT_PURITY_EXIT_CODE
+    assert any("PURITY_AUDIT_FAILED" in v for v in manifest.violations)
+
+
+def test_3seat_complete_telemetry_and_receipt_chain(tmp_path: Path) -> None:
+    out_dir = tmp_path / "telemetry_out"
+    manifest, _ = run_real_3seat_studio_choreography(
+        output_dir=out_dir,
+        live=False,
+        seat_runners=_make_p37_runners(),
+        cursor_probe=lambda: (300, 300),
+        audit_fn=lambda _: {"ok": True},
+    )
+
+    assert manifest.passed is True
+    assert manifest.exit_code == 0
+    assert {s.seat_id for s in manifest.seats} == set(STUDIO_SEATS)
+
+    receipts_file = out_dir / "purity_receipts.json"
+    assert receipts_file.is_file()
+    receipts_data = json.loads(receipts_file.read_text(encoding="utf-8"))
+    receipts = receipts_data["receipts"]
+    assert len(receipts) == 3
+
+    for idx, entry in enumerate(receipts):
+        assert entry["before_sha256"] != entry["after_sha256"]
+        assert entry["pixel_delta"] > 0
+        assert isinstance(entry["hardware_telemetry"], dict)
+        assert "prev_hash" in entry
+        if idx > 0:
+            assert entry["prev_hash"] == receipts[idx - 1]["chain_hash"]
+
+
+def test_verify_3seat_manifest_rejects_passed_true_with_audit_false(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "verify_reject"
+    manifest, manifest_path = run_real_3seat_studio_choreography(
+        output_dir=out_dir,
+        live=False,
+        seat_runners=_make_p37_runners(),
+        cursor_probe=lambda: (300, 300),
+        audit_fn=lambda _: {"ok": True},
+    )
+    assert manifest.passed is True
+
+    # Forge passed=True with purity_audit.ok=False
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["passed"] = True
+    data["purity_audit"] = {"ok": False, "reason": "forged"}
+    manifest_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+
+    ok, code, violations, _ = verify_3seat_studio_manifest(manifest_path)
+    assert ok is False
+    assert code == INPUT_PURITY_EXIT_CODE
+    assert "PURITY_AUDIT_NOT_OK" in violations
+
+
+def test_3seat_multiframe_mux_uses_fps_24(tmp_path: Path) -> None:
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    frames = []
+    for i in range(12):
+        p = frames_dir / f"frame_{i:04d}.png"
+        p.write_bytes(f"png-frame-{i}".encode())
+        frames.append(p)
+    wav_file = tmp_path / "score.wav"
+    wav_file.write_bytes(b"RIFF-fake-wav")
+
+    captured_mux_kwargs: dict[str, Any] = {}
+
+    def _fake_mux(
+        *,
+        audio_path: Any,
+        output_dir: Any,
+        frames_dir: Any = None,
+        fps: int = 1,
+        video_path: Any = None,
+        repo_root: Any = None,
+    ) -> dict[str, Any]:
+        captured_mux_kwargs["audio_path"] = audio_path
+        captured_mux_kwargs["frames_dir"] = frames_dir
+        captured_mux_kwargs["fps"] = fps
+        captured_mux_kwargs["video_path"] = video_path
+        out_mp4 = Path(output_dir) / "final_3seat_showcase.mp4"
+        out_mp4.write_bytes(b"mp4-bytes")
+        return {"ok": True, "output_path": str(out_mp4)}
+
+    manifest, _ = run_real_3seat_studio_choreography(
+        output_dir=tmp_path / "mux_24fps",
+        live=False,
+        seat_runners=_make_p37_runners(blender_frames=frames, wav_file=wav_file),
+        cursor_probe=lambda: (300, 300),
+        mux_fn=_fake_mux,
+        audit_fn=lambda _: {"ok": True},
+    )
+
+    assert manifest.passed is True
+    assert captured_mux_kwargs["fps"] == 24
+    assert captured_mux_kwargs["frames_dir"] is not None
+    assert captured_mux_kwargs["video_path"] is None

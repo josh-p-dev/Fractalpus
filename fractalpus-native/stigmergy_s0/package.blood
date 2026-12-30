@@ -1,0 +1,6 @@
+Package {
+    name: "stigmergy_s0"
+    version: "0.1.0"
+    entry: "stigmergy_s0.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+}

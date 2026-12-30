@@ -77,6 +77,9 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "memory_cone_s0",
         "disjoint_glob_s0",
         "multi_repo_hub_s0",
+        "stigmergy_s0",
+        "release_verify_s0",
+        "bus_router_s0",
         "sys_ffi",
         "cli",
     ]
@@ -159,6 +162,7 @@ priv fn capabilities_json() -> str needs {} {
             "input-lease-arbiter",
             "memory-cone-s0",
             "multi-repo-hub-s0",
+            "stigmergy-s0",
             "sys-ffi",
         ],
         linked_crates: canonical_crates(),

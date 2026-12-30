@@ -39,6 +39,64 @@ def _load_incremental_build() -> Callable[..., Any]:
         return incremental_build
 
 
+def _load_cellular_registry_helpers() -> tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]:
+    try:
+        from fractalpus.native_cutover.manifest import (
+            check_blood_registry_drift,
+            discover_blood_crates,
+            synthesize_blood_registries,
+        )
+
+        return (
+            check_blood_registry_drift,
+            discover_blood_crates,
+            synthesize_blood_registries,
+        )
+    except ImportError:
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        module_path = repo_root / "fractalpus" / "native_cutover" / "manifest.py"
+        if module_path.is_file():
+            module_name = "_fractalpus_native_cutover_manifest"
+            existing = sys.modules.get(module_name)
+            if existing is not None:
+                return (
+                    existing.check_blood_registry_drift,
+                    existing.discover_blood_crates,
+                    existing.synthesize_blood_registries,
+                )
+            spec = importlib.util.spec_from_file_location(module_name, module_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = mod
+                spec.loader.exec_module(mod)
+                return (
+                    mod.check_blood_registry_drift,
+                    mod.discover_blood_crates,
+                    mod.synthesize_blood_registries,
+                )
+        repo_root_str = str(repo_root)
+        if repo_root_str not in sys.path:
+            sys.path.insert(0, repo_root_str)
+        from fractalpus.native_cutover.manifest import (
+            check_blood_registry_drift,
+            discover_blood_crates,
+            synthesize_blood_registries,
+        )
+
+        return (
+            check_blood_registry_drift,
+            discover_blood_crates,
+            synthesize_blood_registries,
+        )
+
+
+def _resolve_native_root(workspace_root: Path | None) -> Path:
+    if workspace_root is not None:
+        candidate = workspace_root / "fractalpus-native"
+        return candidate if candidate.is_dir() else workspace_root
+    return Path(__file__).resolve().parent.parent
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run incremental cached builds for native Blood targets"
@@ -85,6 +143,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Clear cached entries before evaluating targets",
     )
     parser.add_argument(
+        "--sync-registry",
+        action="store_true",
+        help="Run deterministic Blood crate registry synthesis before building (or standalone with --registry-only)",
+    )
+    parser.add_argument(
+        "--check",
+        "--check-registry",
+        action="store_true",
+        dest="check_registry",
+        help="Run build-time Blood registry drift detection and exit non-zero if out of sync",
+    )
+    parser.add_argument(
+        "--registry-only",
+        action="store_true",
+        help="Run registry sync/check without invoking the Blood compiler",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -119,9 +194,62 @@ def _format_summary(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_registry_summary(payload: dict[str, Any]) -> str:
+    reg = payload.get("cellular_registry") or {}
+    in_sync = bool(reg.get("in_sync", payload.get("ok", False)))
+    mode = payload.get("mode", "check")
+    status = "ok" if payload.get("ok") else "failed"
+    parts = [f"cellular_registry {mode} {status}", f"in_sync={in_sync}"]
+    drifted = reg.get("drifted_files") or reg.get("out_of_sync") or []
+    if isinstance(drifted, list) and drifted:
+        parts.append(f"drifted={len(drifted)}")
+    lines = ["  ".join(parts)]
+    if isinstance(drifted, list):
+        for item in drifted:
+            lines.append(f"  drift: {item}")
+    if payload.get("error"):
+        lines.append(f"  error: {payload['error']}")
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    check_blood_registry_drift, _discover_blood_crates, synthesize_blood_registries = (
+        _load_cellular_registry_helpers()
+    )
+    native_root = _resolve_native_root(args.workspace_root)
+    if args.sync_registry:
+        reg_result = synthesize_blood_registries(native_root, write=True)
+    else:
+        reg_result = check_blood_registry_drift(native_root)
+
+    if args.registry_only:
+        ok = bool(reg_result.in_sync)
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "mode": "sync" if args.sync_registry else "check",
+            "cellular_registry": reg_result.to_dict(),
+        }
+        if args.as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(_format_registry_summary(payload))
+        return 0 if ok else 1
+
+    if args.check_registry and not reg_result.in_sync:
+        payload = {
+            "ok": False,
+            "mode": "check",
+            "error": "cellular_registry_drift",
+            "cellular_registry": reg_result.to_dict(),
+        }
+        if args.as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(_format_registry_summary(payload))
+        return 1
+
     incremental_build = _load_incremental_build()
     receipt = incremental_build(
         workspace_root=args.workspace_root,
@@ -133,6 +261,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         clean=args.clean,
     )
     payload = receipt.to_dict()
+    payload["cellular_registry"] = reg_result.to_dict()
     if args.as_json:
         print(json.dumps(payload, indent=2))
     else:

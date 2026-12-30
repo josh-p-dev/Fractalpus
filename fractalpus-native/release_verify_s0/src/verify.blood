@@ -1,0 +1,500 @@
+namespace release_verify_s0
+
+@derive(std.Json)
+pub struct CorruptedFile {
+    pub path: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct PrecutVerifyRequest {
+    pub expected_version: str
+    pub actual_version: str
+    pub nul_scan_paths: Vec<str>
+}
+
+@derive(std.Json)
+pub struct PrecutVerifyResponse {
+    pub ok: bool
+    pub verdict: str
+    pub version_ok: bool
+    pub scanned_files: u64
+    pub corrupted_count: u64
+    pub corrupted_files: Vec<CorruptedFile>
+    pub manifest_sha256: str
+    pub errors: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ManifestInputEntry {
+    pub path: str
+    pub file_path: str
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct ManifestHashRequest {
+    pub entries: Vec<ManifestInputEntry>
+}
+
+@derive(std.Json)
+pub struct ManifestHashEntry {
+    pub path: str
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct ManifestHashResponse {
+    pub ok: bool
+    pub entry_count: u64
+    pub manifest_sha256: str
+    pub entries: Vec<ManifestHashEntry>
+    pub errors: Vec<str>
+}
+
+@derive(std.Json)
+pub struct FileDigest {
+    pub path: str
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct ParityVerifyRequest {
+    pub surface: str
+    pub expected_version: str
+    pub actual_version: str
+    pub expected_files: Vec<FileDigest>
+    pub actual_files: Vec<FileDigest>
+}
+
+@derive(std.Json)
+pub struct ParityVerifyResponse {
+    pub ok: bool
+    pub surface: str
+    pub expected_version: str
+    pub actual_version: str
+    pub missing_files: Vec<str>
+    pub extra_files: Vec<str>
+    pub drift_details: Vec<str>
+    pub receipt_sha256: str
+}
+
+priv fn utf8_bytes_lt(a: str, b: str) -> bool needs {} {
+    let alen = a.len()
+    let blen = b.len()
+    let limit = if alen < blen { alen } else { blen }
+    loop (i: u64 = 0u64) {
+        if i >= limit {
+            break
+        }
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+        continue(i + 1u64)
+    }
+    alen < blen
+}
+
+priv fn sort_str_vec(mut xs: Vec<str>) needs {} {
+    let n = xs.len()
+    loop (i: u64 = 1u64) {
+        if i >= n {
+            break
+        }
+        loop (j: u64 = i) {
+            if j == 0u64 {
+                break
+            }
+            if utf8_bytes_lt(xs[j], xs[j - 1u64]) {
+                let tmp = xs[j].clone()
+                xs[j] = xs[j - 1u64].clone()
+                xs[j - 1u64] = tmp
+                continue(j - 1u64)
+            }
+            break
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn sort_manifest_entries(mut xs: Vec<ManifestHashEntry>) needs {} {
+    let n = xs.len()
+    loop (i: u64 = 1u64) {
+        if i >= n {
+            break
+        }
+        loop (j: u64 = i) {
+            if j == 0u64 {
+                break
+            }
+            if utf8_bytes_lt(xs[j].path, xs[j - 1u64].path) {
+                let tmp_p = xs[j].path.clone()
+                let tmp_h = xs[j].sha256.clone()
+                xs[j] = ManifestHashEntry { path: xs[j - 1u64].path.clone(), sha256: xs[j - 1u64].sha256.clone() }
+                xs[j - 1u64] = ManifestHashEntry { path: tmp_p, sha256: tmp_h }
+                continue(j - 1u64)
+            }
+            break
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn sort_file_digests(mut xs: Vec<FileDigest>) needs {} {
+    let n = xs.len()
+    loop (i: u64 = 1u64) {
+        if i >= n {
+            break
+        }
+        loop (j: u64 = i) {
+            if j == 0u64 {
+                break
+            }
+            if utf8_bytes_lt(xs[j].path, xs[j - 1u64].path) {
+                let tmp_p = xs[j].path.clone()
+                let tmp_h = xs[j].sha256.clone()
+                xs[j] = FileDigest { path: xs[j - 1u64].path.clone(), sha256: xs[j - 1u64].sha256.clone() }
+                xs[j - 1u64] = FileDigest { path: tmp_p, sha256: tmp_h }
+                continue(j - 1u64)
+            }
+            break
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn compute_manifest_digest(entries: Vec<ManifestHashEntry>) -> str needs {} {
+    let buf = std.bytes.Bytes.new()
+    let n = entries.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        buf.push_str(entries[i].path)
+        buf.push_byte(58u8)
+        buf.push_str(entries[i].sha256)
+        buf.push_byte(10u8)
+        continue(i + 1u64)
+    }
+    sha256_bytes(buf.view_of())
+}
+
+priv fn scan_file_corruption(data: [u8]) -> Option<str> needs {} {
+    let n = data.len()
+    if n == 0u64 {
+        return .None
+    }
+    let has_nul = false
+    let all_zero = true
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = data[i]
+        if b == 0u8 {
+            has_nul = true
+        } else {
+            all_zero = false
+        }
+        continue(i + 1u64)
+    }
+    if all_zero {
+        .Some("zero_fill_corrupted")
+    } else if has_nul {
+        .Some("nul_byte_detected")
+    } else {
+        .None
+    }
+}
+
+pub fn precut_verify_json(raw: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<PrecutVerifyRequest>(raw) catch {
+        std.json.Bad { .. } => {
+            let errs: Vec<str> = ["invalid_json"]
+            let empty_cf: Vec<CorruptedFile> = []
+            return std.json.encode(PrecutVerifyResponse {
+                ok: false,
+                verdict: "FAIL",
+                version_ok: false,
+                scanned_files: 0u64,
+                corrupted_count: 0u64,
+                corrupted_files: empty_cf,
+                manifest_sha256: "",
+                errors: errs,
+            })
+        }
+    }
+
+    let version_ok = !req.expected_version.is_empty() && req.expected_version == req.actual_version
+    let errors: Vec<str> = []
+    if !version_ok {
+        errors.push("version_mismatch:expected=${req.expected_version},actual=${req.actual_version}")
+    }
+
+    let corrupted: Vec<CorruptedFile> = []
+    let entries: Vec<ManifestHashEntry> = []
+    let scanned: u64 = 0u64
+
+    let n = req.nul_scan_paths.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let p = req.nul_scan_paths[i].clone()
+        let raw_bytes_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(p)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if raw_bytes_opt is .Some(raw_bytes) {
+            scanned = scanned + 1u64
+            let bv = raw_bytes.view_of()
+            if scan_file_corruption(bv) is .Some(reason) {
+                corrupted.push(CorruptedFile {
+                    path: p.clone(),
+                    reason: reason,
+                })
+            }
+            let digest = sha256_bytes(bv)
+            entries.push(ManifestHashEntry {
+                path: p,
+                sha256: digest,
+            })
+        } else {
+            errors.push("read_failed:$p")
+        }
+        continue(i + 1u64)
+    }
+
+    sort_manifest_entries(mut entries)
+    let manifest_sha256 = compute_manifest_digest(entries)
+    let corrupted_count = corrupted.len()
+    let ok = version_ok && corrupted_count == 0u64 && errors.is_empty()
+    let verdict = if ok { "PASS" } else { "FAIL" }
+
+    std.json.encode(PrecutVerifyResponse {
+        ok: ok,
+        verdict: verdict,
+        version_ok: version_ok,
+        scanned_files: scanned,
+        corrupted_count: corrupted_count,
+        corrupted_files: corrupted,
+        manifest_sha256: manifest_sha256,
+        errors: errors,
+    })
+}
+
+pub fn manifest_hash_json(raw: str) -> str needs { std.sys.Fs } {
+    let req = std.json.decode<ManifestHashRequest>(raw) catch {
+        std.json.Bad { .. } => {
+            let errs: Vec<str> = ["invalid_json"]
+            let empty_e: Vec<ManifestHashEntry> = []
+            return std.json.encode(ManifestHashResponse {
+                ok: false,
+                entry_count: 0u64,
+                manifest_sha256: "",
+                entries: empty_e,
+                errors: errs,
+            })
+        }
+    }
+
+    let errors: Vec<str> = []
+    let out_entries: Vec<ManifestHashEntry> = []
+    let n = req.entries.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let e = req.entries[i]
+        let p = e.path.clone()
+        let digest = if !e.sha256.is_empty() {
+            e.sha256.clone()
+        } else {
+            let fp = e.file_path.clone()
+            let read_opt: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(fp)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if read_opt is .Some(raw_bytes) {
+                sha256_bytes(raw_bytes.view_of())
+            } else {
+                errors.push("read_failed:$fp")
+                continue(i + 1u64)
+            }
+        }
+        out_entries.push(ManifestHashEntry {
+            path: p,
+            sha256: digest,
+        })
+        continue(i + 1u64)
+    }
+
+    sort_manifest_entries(mut out_entries)
+    let manifest_sha256 = compute_manifest_digest(out_entries)
+    let count = out_entries.len()
+    let ok = errors.is_empty()
+
+    std.json.encode(ManifestHashResponse {
+        ok: ok,
+        entry_count: count,
+        manifest_sha256: manifest_sha256,
+        entries: out_entries,
+        errors: errors,
+    })
+}
+
+pub fn parity_verify_json(raw: str) -> str needs { std.sys.Random } {
+    let req = std.json.decode<ParityVerifyRequest>(raw) catch {
+        std.json.Bad { .. } => {
+            let empty_s: Vec<str> = []
+            let drift: Vec<str> = ["invalid_json"]
+            return std.json.encode(ParityVerifyResponse {
+                ok: false,
+                surface: "",
+                expected_version: "",
+                actual_version: "",
+                missing_files: empty_s,
+                extra_files: [],
+                drift_details: drift,
+                receipt_sha256: "",
+            })
+        }
+    }
+
+    let expected_map_opt: Option<std.SecureMap<str, str>> = try {
+        .Some(std.SecureMap.new<str, str>()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let actual_map_opt: Option<std.SecureMap<str, str>> = try {
+        .Some(std.SecureMap.new<str, str>()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if expected_map_opt is .Some(expected_map) && actual_map_opt is .Some(actual_map) {
+        let en = req.expected_files.len()
+        loop (i: u64 = 0u64) {
+            if i >= en {
+                break
+            }
+            expected_map.insert(req.expected_files[i].path.clone(), req.expected_files[i].sha256.clone())
+            continue(i + 1u64)
+        }
+        let an = req.actual_files.len()
+        loop (i: u64 = 0u64) {
+            if i >= an {
+                break
+            }
+            actual_map.insert(req.actual_files[i].path.clone(), req.actual_files[i].sha256.clone())
+            continue(i + 1u64)
+        }
+
+        let missing_files: Vec<str> = []
+        let extra_files: Vec<str> = []
+        let drift_details: Vec<str> = []
+
+        if req.expected_version != req.actual_version {
+            drift_details.push("version_mismatch:expected=${req.expected_version},actual=${req.actual_version}")
+        }
+
+        let exp_sorted: Vec<FileDigest> = []
+        let act_sorted: Vec<FileDigest> = []
+        loop (i: u64 = 0u64) {
+            if i >= en {
+                break
+            }
+            let p = req.expected_files[i].path.clone()
+            let eh = req.expected_files[i].sha256.clone()
+            exp_sorted.push(FileDigest { path: p.clone(), sha256: eh.clone() })
+            if actual_map.get_view_str(p) is .Some(ah_view) {
+                let ah = ah_view.to_owned()
+                if eh != ah {
+                    drift_details.push("sha256_mismatch:$p:expected=$eh,actual=$ah")
+                }
+            } else {
+                missing_files.push(p)
+            }
+            continue(i + 1u64)
+        }
+
+        loop (i: u64 = 0u64) {
+            if i >= an {
+                break
+            }
+            let p = req.actual_files[i].path.clone()
+            let ah = req.actual_files[i].sha256.clone()
+            act_sorted.push(FileDigest { path: p.clone(), sha256: ah })
+            if !expected_map.contains_str(p) {
+                extra_files.push(p)
+            }
+            continue(i + 1u64)
+        }
+
+        sort_str_vec(mut missing_files)
+        sort_str_vec(mut extra_files)
+        sort_str_vec(mut drift_details)
+        sort_file_digests(mut exp_sorted)
+        sort_file_digests(mut act_sorted)
+
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(req.surface)
+        buf.push_byte(10u8)
+        buf.push_str(req.expected_version)
+        buf.push_byte(10u8)
+        buf.push_str(req.actual_version)
+        buf.push_byte(10u8)
+        let esn = exp_sorted.len()
+        loop (i: u64 = 0u64) {
+            if i >= esn {
+                break
+            }
+            buf.push_str("E:")
+            buf.push_str(exp_sorted[i].path)
+            buf.push_byte(58u8)
+            buf.push_str(exp_sorted[i].sha256)
+            buf.push_byte(10u8)
+            continue(i + 1u64)
+        }
+        let asn = act_sorted.len()
+        loop (i: u64 = 0u64) {
+            if i >= asn {
+                break
+            }
+            buf.push_str("A:")
+            buf.push_str(act_sorted[i].path)
+            buf.push_byte(58u8)
+            buf.push_str(act_sorted[i].sha256)
+            buf.push_byte(10u8)
+            continue(i + 1u64)
+        }
+        let receipt_sha256 = sha256_bytes(buf.view_of())
+        let ok = missing_files.is_empty() && extra_files.is_empty() && drift_details.is_empty()
+
+        std.json.encode(ParityVerifyResponse {
+            ok: ok,
+            surface: req.surface,
+            expected_version: req.expected_version,
+            actual_version: req.actual_version,
+            missing_files: missing_files,
+            extra_files: extra_files,
+            drift_details: drift_details,
+            receipt_sha256: receipt_sha256,
+        })
+    } else {
+        let drift: Vec<str> = ["rng_unavailable"]
+        std.json.encode(ParityVerifyResponse {
+            ok: false,
+            surface: req.surface,
+            expected_version: req.expected_version,
+            actual_version: req.actual_version,
+            missing_files: [],
+            extra_files: [],
+            drift_details: drift,
+            receipt_sha256: "",
+        })
+    }
+}

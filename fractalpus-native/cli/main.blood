@@ -248,6 +248,27 @@ priv fn smoke_multi_repo_hub_s0() -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn smoke_stigmergy_s0() -> bool needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = stigmergy_s0.run_cli(["health"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_release_verify_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = release_verify_s0.run_cli_args(["self-test"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_bus_router_s0() -> bool needs { std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bus_router_s0.run_cli_args(["health"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -322,6 +343,9 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_memory_cone_s0() { passed_crates.push("memory_cone_s0") }
     if smoke_disjoint_glob_s0() { passed_crates.push("disjoint_glob_s0") }
     if smoke_multi_repo_hub_s0() { passed_crates.push("multi_repo_hub_s0") }
+    if smoke_stigmergy_s0() { passed_crates.push("stigmergy_s0") }
+    if smoke_release_verify_s0() { passed_crates.push("release_verify_s0") }
+    if smoke_bus_router_s0() { passed_crates.push("bus_router_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -433,6 +457,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "proc-hygiene-s0" | "proc_hygiene_s0" => proc_hygiene_s0.run_cli_args(tail.view_of()),
         "disjoint-glob-s0" | "disjoint_glob_s0" => disjoint_glob_s0.run_cli_args(tail.view_of()),
         "multi-repo-hub-s0" | "multi_repo_hub_s0" => multi_repo_hub_s0.run_cli_args(tail.view_of()),
+        "stigmergy-s0" | "stigmergy_s0" => stigmergy_s0.run_cli(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

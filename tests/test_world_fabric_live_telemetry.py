@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from fractalpus.commands import discover_commands
 from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
 from fractalpus.ghost_hands.visual_delta_bridge import VisualDeltaCache
 from fractalpus.ghost_hands.world_fabric_telemetry import (
@@ -168,3 +172,46 @@ def test_cli_world_fabric_live_help_json_and_human(tmp_path: Path) -> None:
     assert human_proc.returncode == 0, human_proc.stderr
     assert human_proc.stdout.strip()
     assert not human_proc.stdout.lstrip().startswith("{")
+
+
+def test_commands_entrypoint_discovers_and_executes_world_fabric_live(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Live fractalpus.commands entrypoint discovers and runs world-fabric-live."""
+    specs = discover_commands()
+    assert "world-fabric-live" in specs
+    spec = specs["world-fabric-live"]
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    spec.register_parser(subparsers)
+
+    out_path = tmp_path / "entrypoint_receipt.json"
+    args = parser.parse_args(
+        [
+            "world-fabric-live",
+            "--tiers",
+            "1,4",
+            "--ticks",
+            "1",
+            "--interval-ms",
+            "0",
+            "--json",
+            "--output",
+            str(out_path),
+        ]
+    )
+    rc = args.func(args)
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["snapshot_sha256"]
+    assert compute_snapshot_sha256(payload) == payload["snapshot_sha256"]
+    assert payload["snapshot_compute_latency_ms"] < 50.0
+    assert len(payload["tiers"]) == 2
+
+    assert out_path.is_file()
+    persisted = json.loads(out_path.read_text(encoding="utf-8"))
+    assert persisted["snapshot_sha256"] == payload["snapshot_sha256"]
+    assert compute_snapshot_sha256(persisted) == persisted["snapshot_sha256"]

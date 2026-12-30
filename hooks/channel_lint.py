@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# fractalpus: hook-helper
 """Static AST/source linter for Antigravity hook delivery channels.
 
 Ensures no model-facing PostToolUse advisory hook emits ONLY to Antigravity's
@@ -9,6 +10,8 @@ drained by ``PreInvocation``.
 Pure Python 3.10+ stdlib only. Safe under ``python -I`` and ``PYTHONPATH=""``.
 """
 from __future__ import annotations
+
+FRACTALPUS_HOOK_HELPER = True
 
 import argparse
 import ast

@@ -1,0 +1,153 @@
+namespace train_queue_s0
+
+@derive(std.Json)
+pub struct OrderPrInput {
+    pub pr_number: i64
+    pub created_at: str
+    pub priority: i64
+    pub files: Vec<str>
+}
+
+@derive(std.Json)
+pub struct OrderRequest {
+    pub prs: Vec<OrderPrInput>
+}
+
+@derive(std.Json)
+pub struct DeferredPr {
+    pub pr_number: i64
+    pub overlap: Vec<str>
+}
+
+@derive(std.Json)
+pub struct OrderResponse {
+    pub ok: bool
+    pub backend: str
+    pub selected: Vec<i64>
+    pub deferred: Vec<DeferredPr>
+    pub waves: Vec<Vec<i64>>
+    pub error: str
+    pub error_code: str
+}
+
+priv fn pr_comes_before(a: OrderPrInput, b: OrderPrInput) -> bool {
+    if (a.priority != b.priority) {
+        return a.priority > b.priority
+    }
+    if (a.created_at != b.created_at) {
+        return a.created_at < b.created_at
+    }
+    a.pr_number < b.pr_number
+}
+
+priv fn files_conflict(a_files: Vec<str>, b_files: Vec<str>) -> bool {
+    for af in a_files {
+        for bf in b_files {
+            if (globs_overlap(af, bf)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn order_train_queue(req: OrderRequest) -> OrderResponse {
+    let n = req.prs.len()
+    let sorted_idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        sorted_idx.push(i)
+    }
+
+    // Insertion sort indices by (-priority, created_at asc, pr_number asc)
+    let i: u64 = 1
+    while (i < n) {
+        let key_idx = sorted_idx[i]
+        let j = i
+        while (j > 0 && pr_comes_before(req.prs[key_idx], req.prs[sorted_idx[j - 1]])) {
+            sorted_idx[j] = sorted_idx[j - 1]
+            j -= 1
+        }
+        sorted_idx[j] = key_idx
+        i += 1
+    }
+
+    let waves: Vec<Vec<i64>> = []
+    let wave_files: Vec<Vec<str>> = []
+    let deferred_indices: Vec<u64> = []
+
+    for idx in sorted_idx {
+        let pr = req.prs[idx]
+        let placed_wave: i64 = -1
+        let w: u64 = 0
+        while (w < waves.len()) {
+            if (!files_conflict(pr.files, wave_files[w])) {
+                placed_wave = w.to_i64()
+                break
+            }
+            w += 1
+        }
+        if (placed_wave >= 0) {
+            let pw = placed_wave.to_u64()
+            waves[pw].push(pr.pr_number)
+            for f in pr.files {
+                wave_files[pw].push(f.clone())
+            }
+            if (pw > 0) {
+                deferred_indices.push(idx)
+            }
+        } else {
+            let new_wave: Vec<i64> = [pr.pr_number]
+            waves.push(new_wave)
+            let new_files: Vec<str> = Vec.with_capacity(pr.files.len())
+            for f in pr.files {
+                new_files.push(f.clone())
+            }
+            wave_files.push(new_files)
+            if (waves.len() > 1) {
+                deferred_indices.push(idx)
+            }
+        }
+    }
+
+    let selected: Vec<i64> = []
+    if (waves.len() > 0) {
+        for pr_num in waves[0] {
+            selected.push(pr_num)
+        }
+    }
+
+    let deferred: Vec<DeferredPr> = []
+    if (wave_files.len() > 0) {
+        let wave0_files = wave_files[0]
+        for idx in deferred_indices {
+            let pr = req.prs[idx]
+            let raw_overlaps: Vec<str> = []
+            for f in pr.files {
+                let hit = for wf in wave0_files {
+                    if (globs_overlap(f, wf)) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if (hit) {
+                    raw_overlaps.push(f.clone())
+                }
+            }
+            deferred.push(DeferredPr {
+                pr_number: pr.pr_number
+                overlap: sort_unique_strings(raw_overlaps)
+            })
+        }
+    }
+
+    OrderResponse {
+        ok: true
+        backend: "blood_s0"
+        selected: selected
+        deferred: deferred
+        waves: waves
+        error: ""
+        error_code: ""
+    }
+}

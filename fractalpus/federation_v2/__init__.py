@@ -1,0 +1,73 @@
+"""Cross-Project Epistemic Memory Federation v2 (Bucket-A airlock)."""
+
+from __future__ import annotations
+
+from fractalpus.federation_v2.hub import (
+    canonical_json_bytes,
+    check_airgap_mode,
+    compute_content_hash,
+    compute_repo_hash,
+    hub_status,
+    is_repo_opted_in,
+    opt_in_federation,
+    publish_item,
+    pull_items,
+    query_local_memory,
+    resolve_hub_dir,
+)
+from fractalpus.federation_v2.sanitizer import (
+    assert_bucket_a_clean,
+    collect_auto_forbidden_identifiers,
+    sanitize_item,
+)
+from fractalpus.federation_v2.types import (
+    AIRGAP_ENV,
+    DEFAULT_HUB_DIR,
+    HUB_DIR_ENV,
+    SCHEMA_VERSION,
+    VALID_KINDS,
+    AirgapBlockedError,
+    BucketAViolationError,
+    ConsentRequiredError,
+    FederatedItem,
+    FederationV2Error,
+    HubStatus,
+    IntegrityError,
+    PublishReceipt,
+    PullReport,
+    SanitizerReport,
+    SanitizerViolation,
+)
+
+__all__ = [
+    "AIRGAP_ENV",
+    "DEFAULT_HUB_DIR",
+    "HUB_DIR_ENV",
+    "SCHEMA_VERSION",
+    "VALID_KINDS",
+    "AirgapBlockedError",
+    "BucketAViolationError",
+    "ConsentRequiredError",
+    "FederatedItem",
+    "FederationV2Error",
+    "HubStatus",
+    "IntegrityError",
+    "PublishReceipt",
+    "PullReport",
+    "SanitizerReport",
+    "SanitizerViolation",
+    "assert_bucket_a_clean",
+    "canonical_json_bytes",
+    "check_airgap_mode",
+    "collect_auto_forbidden_identifiers",
+    "compute_content_hash",
+    "compute_repo_hash",
+    "hub_status",
+    "is_repo_opted_in",
+    "opt_in_federation",
+    "publish_item",
+    "pull_items",
+    "query_local_memory",
+    "resolve_hub_dir",
+    "sanitize_item",
+]

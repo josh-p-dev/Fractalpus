@@ -481,11 +481,12 @@ def test_s0_ipc_mutations_hook_eval_and_auth_fail_closed(tmp_path: Path) -> None
             assert deny_env.data["decision"] == "deny"
 
             # Hook eval deny: secret-like token in content.
+            synthetic_key = "sk-" + "1234567890" + "abcdef1234567890"
             deny_secret = disp.hook_eval(
                 hook="pre_write",
                 target_path="src/app.py",
                 owned_globs=["src/*.py"],
-                content="TOKEN = 'sk-1234567890abcdef1234567890'\n",
+                content=f"TOKEN = '{synthetic_key}'\n",
             )
             assert deny_secret.transport == "ipc"
             assert deny_secret.data["decision"] == "deny"

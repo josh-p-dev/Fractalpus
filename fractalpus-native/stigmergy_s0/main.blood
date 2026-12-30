@@ -1,0 +1,492 @@
+namespace stigmergy_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub engine: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+    pub secure_map_enforced: bool,
+}
+
+@derive(std.Json)
+pub struct DecayReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub effective_strength: f64,
+    pub reason: str,
+}
+
+pub struct SignalInput {
+    pub pheromone_id: str,
+    pub kind: str,
+    pub scope: str,
+    pub created_at: f64,
+    pub ttl_seconds: f64,
+    pub strength: f64,
+    pub access_count: u64,
+    pub superseded: bool,
+}
+
+pub struct ScoredSignal {
+    pub pheromone_id: str,
+    pub effective_strength: f64,
+    pub created_at: f64,
+    pub cone_match: u64,
+}
+
+pub struct ScopeArbitration {
+    pub scope: str,
+    pub attract_score: f64,
+    pub repel_score: f64,
+    pub claim_score: f64,
+    pub net_score: f64,
+    pub verdict: str,
+}
+
+pub struct ScoreSignalsReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub ranked_ids: Vec<str>,
+    pub scores: Vec<ScoredSignal>,
+    pub scope_arbitration: Vec<ScopeArbitration>,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if std.f64.is_nan(x) {
+        return 0.0
+    }
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    x
+}
+
+priv fn parse_bool_flag(raw: str) -> bool {
+    let s = raw.trim()
+    s == "1" || s == "true" || s == "TRUE" || s == "True"
+}
+
+pub fn compute_decay(
+    strength: f64,
+    created_at: f64,
+    ttl_seconds: f64,
+    access_count: u64,
+    now: f64,
+    decay_lambda: f64,
+    reinforce_alpha: f64,
+    superseded: bool,
+) -> DecayReceipt {
+    if superseded {
+        return DecayReceipt {
+            ok: true,
+            engine: "blood_s0",
+            effective_strength: 0.0,
+            reason: "superseded",
+        }
+    }
+    if now >= created_at + ttl_seconds {
+        return DecayReceipt {
+            ok: true,
+            engine: "blood_s0",
+            effective_strength: 0.0,
+            reason: "expired",
+        }
+    }
+    let dt = std.f64.max(0.0, now - created_at)
+    if dt == 0.0 {
+        return DecayReceipt {
+            ok: true,
+            engine: "blood_s0",
+            effective_strength: clamp01(strength),
+            reason: "zero_dt",
+        }
+    }
+    let alpha = std.f64.max(0.0, reinforce_alpha)
+    let lam = std.f64.max(0.0, decay_lambda)
+    let denom = 1.0 + alpha * std.f64.ln(1.0 + access_count.to_f64())
+    let exponent = -(lam * dt) / denom
+    let decayed = strength * std.f64.exp(exponent)
+    DecayReceipt {
+        ok: true,
+        engine: "blood_s0",
+        effective_strength: clamp01(decayed),
+        reason: "decayed",
+    }
+}
+
+priv fn normalize_scope(raw: str) -> str {
+    let s = raw.trim().replace("\\", "/")
+    while s.starts_with("./") {
+        s = s[2u64..s.len()].clone()
+    }
+    while s.starts_with("/") {
+        s = s[1u64..s.len()].clone()
+    }
+    while s.ends_with("/") {
+        s = s[0u64..s.len() - 1u64].clone()
+    }
+    s
+}
+
+pub fn compute_cone_match(scope_raw: str, prefix_raw: str) -> u64 {
+    let scope = normalize_scope(scope_raw)
+    let prefix = normalize_scope(prefix_raw)
+    if prefix.is_empty() {
+        return 1u64
+    }
+    if scope == prefix {
+        return 3u64
+    }
+    let prefix_slash = "$prefix/"
+    if scope.starts_with(prefix_slash) {
+        return 2u64
+    }
+    if !scope.is_empty() {
+        let scope_slash = "$scope/"
+        if prefix.starts_with(scope_slash) {
+            return 1u64
+        }
+    }
+    0u64
+}
+
+priv fn should_come_before(a: ScoredSignal, b: ScoredSignal) -> bool {
+    if a.effective_strength > b.effective_strength {
+        return true
+    }
+    if a.effective_strength < b.effective_strength {
+        return false
+    }
+    a.created_at > b.created_at
+}
+
+priv fn clone_scored_signal(s: ScoredSignal) -> ScoredSignal {
+    ScoredSignal {
+        pheromone_id: s.pheromone_id.clone(),
+        effective_strength: s.effective_strength,
+        created_at: s.created_at,
+        cone_match: s.cone_match,
+    }
+}
+
+priv fn sort_scored_signals(mut items: Vec<ScoredSignal>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = clone_scored_signal(items[i])
+        let j = i
+        while j > 0u64 && should_come_before(key, items[j - 1u64]) {
+            let prev = clone_scored_signal(items[j - 1u64])
+            items[j] = prev
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+priv fn verdict_for_net(net: f64) -> str {
+    if net > 0.0 {
+        "attract"
+    } else if net < 0.0 {
+        "repel"
+    } else {
+        "neutral"
+    }
+}
+
+pub fn score_signals(
+    now: f64,
+    min_strength: f64,
+    decay_lambda: f64,
+    reinforce_alpha: f64,
+    prefix: str,
+    signals: [SignalInput],
+) -> ScoreSignalsReceipt {
+    let scored: Vec<ScoredSignal> = []
+    let scopes: Vec<ScopeArbitration> = []
+
+    for sig in signals {
+        let decay = compute_decay(
+            sig.strength,
+            sig.created_at,
+            sig.ttl_seconds,
+            sig.access_count,
+            now,
+            decay_lambda,
+            reinforce_alpha,
+            sig.superseded,
+        )
+        let eff = decay.effective_strength
+        if eff < min_strength {
+            continue
+        }
+        let cm = compute_cone_match(sig.scope, prefix)
+        scored.push(ScoredSignal {
+            pheromone_id: sig.pheromone_id.clone(),
+            effective_strength: eff,
+            created_at: sig.created_at,
+            cone_match: cm,
+        })
+
+        let found = false
+        let idx: u64 = 0u64
+        while idx < scopes.len() {
+            if scopes[idx].scope == sig.scope {
+                found = true
+                break
+            }
+            idx += 1u64
+        }
+        if !found {
+            scopes.push(ScopeArbitration {
+                scope: sig.scope.clone(),
+                attract_score: 0.0,
+                repel_score: 0.0,
+                claim_score: 0.0,
+                net_score: 0.0,
+                verdict: "neutral",
+            })
+            idx = scopes.len() - 1u64
+        }
+        if sig.kind == "attract" {
+            scopes[idx].attract_score += eff
+        } else if sig.kind == "repel" {
+            scopes[idx].repel_score += eff
+        } else if sig.kind == "claim" {
+            scopes[idx].claim_score += eff
+        }
+    }
+
+    sort_scored_signals(mut scored)
+    let ranked_ids: Vec<str> = []
+    for item in scored.view_of() {
+        ranked_ids.push(item.pheromone_id.clone())
+    }
+
+    let i: u64 = 0u64
+    while i < scopes.len() {
+        let net = scopes[i].attract_score + 0.5 * scopes[i].claim_score - scopes[i].repel_score
+        scopes[i].net_score = net
+        scopes[i].verdict = verdict_for_net(net)
+        i += 1u64
+    }
+
+    ScoreSignalsReceipt {
+        ok: true,
+        engine: "blood_s0",
+        ranked_ids: ranked_ids,
+        scores: scored,
+        scope_arbitration: scopes,
+    }
+}
+
+priv fn encode_score_receipt(r: ScoreSignalsReceipt) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", r.ok)
+    w.field_str("engine", r.engine)
+    w.key("ranked_ids")
+    w.begin_array()
+    for id in r.ranked_ids.view_of() {
+        w.str(id)
+    }
+    w.end_array()
+    w.key("scores")
+    w.begin_array()
+    for s in r.scores.view_of() {
+        w.begin_object()
+        w.field_str("pheromone_id", s.pheromone_id)
+        w.field_f64("effective_strength", s.effective_strength)
+        w.field_u64("cone_match", s.cone_match)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("scope_arbitration")
+    w.begin_array()
+    for a in r.scope_arbitration.view_of() {
+        w.begin_object()
+        w.field_str("scope", a.scope)
+        w.field_f64("attract_score", a.attract_score)
+        w.field_f64("repel_score", a.repel_score)
+        w.field_f64("claim_score", a.claim_score)
+        w.field_f64("net_score", a.net_score)
+        w.field_str("verdict", a.verdict)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_decay_receipt(r: DecayReceipt) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", r.ok)
+    w.field_str("engine", r.engine)
+    w.field_f64("effective_strength", r.effective_strength)
+    w.field_str("reason", r.reason)
+    w.end_object()
+    w.finish()
+}
+
+priv fn cursor_f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let res: Option<f64> = try c.f64_or(key, fallback)
+    res ?? fallback
+}
+
+priv fn cursor_u64_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    let res: Option<u64> = try c.u64_or(key, fallback)
+    res ?? fallback
+}
+
+priv fn cursor_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let res: Option<bool> = try c.bool_or(key, fallback)
+    res ?? fallback
+}
+
+priv fn cursor_str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    let res: Option<str> = try c.str_or(key, fallback)
+    res ?? fallback
+}
+
+priv fn handle_score_signals_json(payload: str) -> u8 needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(payload)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = try root.kind()
+    match kind_opt {
+        .Some(std.json.Kind.Object) => {}
+        _ => {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_json\"}")
+            return 1u8
+        }
+    }
+
+    let now = cursor_f64_or(root, "now", 0.0)
+    let min_strength = cursor_f64_or(root, "min_strength", 0.0)
+    let decay_lambda = cursor_f64_or(root, "decay_lambda", 0.0)
+    let reinforce_alpha = cursor_f64_or(root, "reinforce_alpha", 0.0)
+    let prefix = cursor_str_or(root, "prefix", "")
+
+    let signals: Vec<SignalInput> = []
+    let sig_field: Option<Option<std.json.Cursor>> = try root.opt_field("signals")
+    match sig_field {
+        .Some(.Some(arr_init)) => {
+            let arr = arr_init
+            let elem_opt: Option<Option<std.json.Cursor>> = try arr.next_elem()
+            while elem_opt is .Some(.Some(item)) {
+                signals.push(SignalInput {
+                    pheromone_id: cursor_str_or(item, "pheromone_id", ""),
+                    kind: cursor_str_or(item, "kind", ""),
+                    scope: cursor_str_or(item, "scope", ""),
+                    created_at: cursor_f64_or(item, "created_at", 0.0),
+                    ttl_seconds: cursor_f64_or(item, "ttl_seconds", 0.0),
+                    strength: cursor_f64_or(item, "strength", 0.0),
+                    access_count: cursor_u64_or(item, "access_count", 0u64),
+                    superseded: cursor_bool_or(item, "superseded", false),
+                })
+                elem_opt = try arr.next_elem()
+            }
+        }
+        _ => {}
+    }
+
+    let receipt = score_signals(now, min_strength, decay_lambda, reinforce_alpha, prefix, signals.view_of())
+    write_stdout_line(encode_score_receipt(receipt))
+    0u8
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0u64 {
+        write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"missing_subcommand\"}")
+        return 1u8
+    }
+
+    let cmd = args[0]
+
+    if cmd == "health" {
+        write_stdout_line(std.json.encode(HealthReceipt {
+            ok: true,
+            package: "stigmergy_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+            secure_map_enforced: true,
+        }))
+        return 0u8
+    }
+
+    if cmd == "decay" {
+        if args.len() < 9u64 {
+            write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"missing_decay_args\"}")
+            return 1u8
+        }
+        let s_opt: Option<f64> = try std.num.parse_f64(args[1])
+        let c_opt: Option<f64> = try std.num.parse_f64(args[2])
+        let ttl_opt: Option<f64> = try std.num.parse_f64(args[3])
+        let acc_opt: Option<u64> = try std.num.parse_u64(args[4])
+        let now_opt: Option<f64> = try std.num.parse_f64(args[5])
+        let lam_opt: Option<f64> = try std.num.parse_f64(args[6])
+        let alpha_opt: Option<f64> = try std.num.parse_f64(args[7])
+        let strength = s_opt ?? 0.0
+        let created_at = c_opt ?? 0.0
+        let ttl_seconds = ttl_opt ?? 0.0
+        let access_count = acc_opt ?? 0u64
+        let now = now_opt ?? 0.0
+        let decay_lambda = lam_opt ?? 0.0
+        let reinforce_alpha = alpha_opt ?? 0.0
+        let superseded = parse_bool_flag(args[8])
+        let receipt = compute_decay(
+            strength,
+            created_at,
+            ttl_seconds,
+            access_count,
+            now,
+            decay_lambda,
+            reinforce_alpha,
+            superseded,
+        )
+        write_stdout_line(encode_decay_receipt(receipt))
+        return 0u8
+    }
+
+    if cmd == "score-signals" {
+        let payload = if args.len() >= 2u64 {
+            args[1].clone()
+        } else {
+            let res: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
+            match res {
+                .Some(b) => {
+                    let s_res: Option<str> = try b.to_str()
+                    s_res ?? ""
+                }
+                .None => "",
+            }
+        }
+        return handle_score_signals_json(payload)
+    }
+
+    write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"unknown_subcommand\"}")
+    1u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

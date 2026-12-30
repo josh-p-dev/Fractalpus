@@ -5,16 +5,20 @@ Pure Python stdlib implementation for cross-worktree stigmergic discovery.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+import json
 import math
+import os
+import subprocess
 import time
-from typing import Any, Literal
 import uuid
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Literal
 
 from fractalpus.stigmergic_board.privacy import (
+    SECRET_PATTERNS,
     LeakageError,
     PrivacyViolationError,
-    SECRET_PATTERNS,
     _emit_stigmergy_decision_effect,
     sanitize_public_text,
     validate_no_secrets,
@@ -26,13 +30,15 @@ __all__ = [
     "DEFAULT_DECAY_LAMBDA",
     "DEFAULT_REINFORCE_ALPHA",
     "DEFAULT_TTL_SECONDS",
+    "SECRET_PATTERNS",
+    "VALID_PHEROMONE_KINDS",
     "LeakageError",
     "Pheromone",
     "PheromoneKind",
     "PrivacyViolationError",
-    "SECRET_PATTERNS",
-    "VALID_PHEROMONE_KINDS",
+    "compute_decay_s0",
     "normalize_scope",
+    "resolve_stigmergy_s0_binary",
     "sanitize_public_text",
     "validate_no_secrets",
 ]
@@ -43,6 +49,153 @@ VALID_PHEROMONE_KINDS: frozenset[str] = frozenset({"repel", "attract", "claim"})
 DEFAULT_TTL_SECONDS: float = 3600.0
 DEFAULT_DECAY_LAMBDA: float = 0.0005
 DEFAULT_REINFORCE_ALPHA: float = 1.0
+
+_STIGMERGY_S0_BIN_ENV: str = "FRACTALPUS_STIGMERGY_S0_BIN"
+_NATIVE_OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_STIGMERGY_S0_REL_CANDIDATES: tuple[str, ...] = (
+    "fractalpus-native/stigmergy_s0/target/release",
+    "fractalpus-native/stigmergy_s0/target/debug",
+)
+_PLUGIN_ROOT: Path = Path(__file__).resolve().parents[2]
+_WIN32_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _stigmergy_s0_filenames() -> tuple[str, ...]:
+    if os.name == "nt":
+        return ("stigmergy_s0.exe", "stigmergy_s0")
+    return ("stigmergy_s0", "stigmergy_s0.exe")
+
+
+def resolve_stigmergy_s0_binary(repo_root: str | Path | None = None) -> Path | None:
+    """Resolve the compiled Pure-Blood S0 ``stigmergy_s0`` binary, or return ``None``."""
+    if (
+        os.environ.get("FRACTALPUS_DISABLE_NATIVE_BLOOD", "").strip().lower()
+        in _NATIVE_OPT_OUT_TRUTHY
+    ):
+        return None
+
+    env_override = os.environ.get(_STIGMERGY_S0_BIN_ENV)
+    if env_override is not None:
+        stripped = env_override.strip()
+        if not stripped:
+            return None
+        candidate = Path(stripped).expanduser()
+        if candidate.is_file():
+            try:
+                return candidate.resolve()
+            except OSError:
+                return candidate
+        return None
+
+    roots: list[Path] = []
+    if repo_root is not None:
+        roots.append(Path(repo_root))
+    if _PLUGIN_ROOT not in roots:
+        roots.append(_PLUGIN_ROOT)
+
+    for root in roots:
+        for rel_dir in _STIGMERGY_S0_REL_CANDIDATES:
+            for filename in _stigmergy_s0_filenames():
+                candidate = root / rel_dir / filename
+                if candidate.is_file():
+                    try:
+                        return candidate.resolve()
+                    except OSError:
+                        return candidate
+
+    return None
+
+
+def _compute_decay_python(
+    strength: float,
+    created_at: float,
+    ttl_seconds: float,
+    access_count: int,
+    now: float,
+    decay_lambda: float = DEFAULT_DECAY_LAMBDA,
+    reinforce_alpha: float = DEFAULT_REINFORCE_ALPHA,
+    superseded: bool = False,
+) -> tuple[float, str]:
+    """Pure-Python FadeMem access-reinforced exponential decay calculation."""
+    if superseded:
+        return 0.0, "superseded"
+    if now >= created_at + ttl_seconds:
+        return 0.0, "expired"
+    dt = max(0.0, now - created_at)
+    if dt == 0.0:
+        return _clamp_strength(strength), "zero_dt"
+    denom = 1.0 + max(0.0, reinforce_alpha) * math.log(1.0 + max(0, access_count))
+    decayed = strength * math.exp(-(max(0.0, decay_lambda) * dt) / denom)
+    return _clamp_strength(decayed), "decayed"
+
+
+def compute_decay_s0(
+    strength: float,
+    created_at: float,
+    ttl_seconds: float,
+    access_count: int,
+    now: float,
+    decay_lambda: float = DEFAULT_DECAY_LAMBDA,
+    reinforce_alpha: float = DEFAULT_REINFORCE_ALPHA,
+    superseded: bool = False,
+    *,
+    repo_root: str | Path | None = None,
+    timeout_s: float = 2.0,
+) -> tuple[float, str, str]:
+    """Compute FadeMem decay via Blood S0 binary when available, else Python fallback.
+
+    Returns ``(effective_strength, reason, engine)`` where ``engine`` is
+    ``"blood_s0"`` or ``"python_fallback"``.
+    """
+    bin_path = resolve_stigmergy_s0_binary(repo_root=repo_root)
+    if bin_path is not None:
+        cmd = [
+            str(bin_path),
+            "decay",
+            repr(float(strength)),
+            repr(float(created_at)),
+            repr(float(ttl_seconds)),
+            str(max(0, int(access_count))),
+            repr(float(now)),
+            repr(float(decay_lambda)),
+            repr(float(reinforce_alpha)),
+            "true" if superseded else "false",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                shell=False,
+                check=False,
+                timeout=timeout_s,
+                creationflags=_WIN32_NO_WINDOW,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout.strip())
+                if (
+                    isinstance(data, dict)
+                    and data.get("ok") is True
+                    and "effective_strength" in data
+                    and isinstance(data.get("reason"), str)
+                    and data["reason"]
+                ):
+                    eff = _clamp_strength(float(data["effective_strength"]))
+                    return eff, data["reason"], "blood_s0"
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            pass
+
+    eff, reason = _compute_decay_python(
+        strength=float(strength),
+        created_at=float(created_at),
+        ttl_seconds=float(ttl_seconds),
+        access_count=int(access_count),
+        now=float(now),
+        decay_lambda=float(decay_lambda),
+        reinforce_alpha=float(reinforce_alpha),
+        superseded=bool(superseded),
+    )
+    return eff, reason, "python_fallback"
 
 
 def normalize_scope(scope: str) -> str:
@@ -179,28 +332,18 @@ class Pheromone:
 
         Returns 0.0 when superseded or expired.
         """
-        if self.superseded_by is not None:
-            val = 0.0
-            changed = True
-            reason = "superseded"
-        else:
-            ts = time.time() if now is None else float(now)
-            if ts >= self.expires_at:
-                val = 0.0
-                changed = True
-                reason = "expired"
-            else:
-                dt = max(0.0, ts - self.created_at)
-                if dt == 0.0:
-                    val = self.strength
-                    changed = False
-                    reason = "zero_dt"
-                else:
-                    denom = 1.0 + max(0.0, reinforce_alpha) * math.log(1.0 + self.access_count)
-                    decayed = self.strength * math.exp(-(max(0.0, decay_lambda) * dt) / denom)
-                    val = _clamp_strength(decayed)
-                    changed = True
-                    reason = "decayed"
+        ts = time.time() if now is None else float(now)
+        val, reason, engine = compute_decay_s0(
+            strength=self.strength,
+            created_at=self.created_at,
+            ttl_seconds=self.ttl_seconds,
+            access_count=self.access_count,
+            now=ts,
+            decay_lambda=decay_lambda,
+            reinforce_alpha=reinforce_alpha,
+            superseded=self.superseded_by is not None,
+        )
+        changed = reason != "zero_dt"
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,
             action="effective_strength",
@@ -210,7 +353,7 @@ class Pheromone:
             after=f"{val:.6f}",
             receipt_id=f"decay:{self.pheromone_id}:{val:.6f}",
             effective=changed,
-            detail={"reason": reason},
+            detail={"reason": reason, "engine": engine},
         )
         return val
 

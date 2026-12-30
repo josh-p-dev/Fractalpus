@@ -1,0 +1,129 @@
+namespace stigmergy_s0
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "compute_decay_superseded_expired_zero_dt_and_decayed" {
+    let r_sup = compute_decay(0.9, 10.0, 100.0, 5u64, 20.0, 0.1, 0.5, true)
+    assert(r_sup.ok)
+    assert(r_sup.engine == "blood_s0")
+    assert(r_sup.effective_strength == 0.0)
+    assert(r_sup.reason == "superseded")
+
+    let r_exp = compute_decay(0.9, 10.0, 100.0, 5u64, 110.0, 0.1, 0.5, false)
+    assert(r_exp.effective_strength == 0.0)
+    assert(r_exp.reason == "expired")
+
+    let r_zero = compute_decay(1.5, 10.0, 100.0, 0u64, 10.0, 0.1, 0.5, false)
+    assert(r_zero.effective_strength == 1.0)
+    assert(r_zero.reason == "zero_dt")
+
+    let r_dec = compute_decay(1.0, 0.0, 100.0, 0u64, 10.0, 0.1, 0.5, false)
+    let expected = std.f64.exp(-1.0)
+    assert(r_dec.reason == "decayed")
+    assert(approx_eq(r_dec.effective_strength, expected, 1e-12))
+
+    let r_reinf = compute_decay(1.0, 0.0, 100.0, 9u64, 10.0, 0.1, 1.0, false)
+    let expected_reinf = std.f64.exp(-1.0 / (1.0 + std.f64.ln(10.0)))
+    assert(r_reinf.reason == "decayed")
+    assert(approx_eq(r_reinf.effective_strength, expected_reinf, 1e-12))
+    assert(r_reinf.effective_strength > r_dec.effective_strength)
+}
+
+test "compute_cone_match_levels" {
+    assert(compute_cone_match("a/b", "") == 1u64)
+    assert(compute_cone_match("a/b", "a/b") == 3u64)
+    assert(compute_cone_match("a/b/c", "a/b") == 2u64)
+    assert(compute_cone_match("a", "a/b") == 1u64)
+    assert(compute_cone_match("a/bc", "a/b") == 0u64)
+    assert(compute_cone_match("x/y", "a/b") == 0u64)
+}
+
+test "score_signals_ranking_filtering_and_arbitration" {
+    let sigs: Vec<SignalInput> = [
+        SignalInput {
+            pheromone_id: "p1",
+            kind: "attract",
+            scope: "src/a",
+            created_at: 90.0,
+            ttl_seconds: 100.0,
+            strength: 0.9,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "p2",
+            kind: "repel",
+            scope: "src/a/sub",
+            created_at: 95.0,
+            ttl_seconds: 100.0,
+            strength: 0.8,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "p3",
+            kind: "claim",
+            scope: "src/a/sub",
+            created_at: 100.0,
+            ttl_seconds: 100.0,
+            strength: 1.0,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "p_sup",
+            kind: "attract",
+            scope: "src/a",
+            created_at: 100.0,
+            ttl_seconds: 100.0,
+            strength: 1.0,
+            access_count: 0u64,
+            superseded: true,
+        },
+    ]
+
+    let receipt = score_signals(100.0, 0.1, 0.0, 0.0, "src/a", sigs.view_of())
+    assert(receipt.ok)
+    assert(receipt.engine == "blood_s0")
+    assert(receipt.ranked_ids.len() == 3u64)
+    assert(receipt.ranked_ids[0] == "p3")
+    assert(receipt.ranked_ids[1] == "p1")
+    assert(receipt.ranked_ids[2] == "p2")
+    assert(receipt.scores[0].cone_match == 2u64)
+    assert(receipt.scores[1].cone_match == 3u64)
+    assert(receipt.scope_arbitration.len() == 2u64)
+    assert(receipt.scope_arbitration[0].scope == "src/a")
+    assert(receipt.scope_arbitration[0].verdict == "attract")
+    assert(receipt.scope_arbitration[1].scope == "src/a/sub")
+    assert(approx_eq(receipt.scope_arbitration[1].net_score, -0.3, 1e-12))
+    assert(receipt.scope_arbitration[1].verdict == "repel")
+}
+
+priv fn test_cli_capture(args: [str]) -> (u8, str) needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli(args)
+        let out_opt: Option<str> = try std.sys.Stdio.Capture.stdout_text()
+        (code, out_opt ?? "")
+    }
+}
+
+test "cli_health_decay_and_score_signals" {
+    provide { std.sys.Host } {
+        let (c_health, o_health) = test_cli_capture(["health"])
+        assert(c_health == 0u8)
+        assert(std.text.contains(o_health, "\"package\":\"stigmergy_s0\""))
+        assert(std.text.contains(o_health, "\"secure_map_enforced\":true"))
+
+        let (c_decay, o_decay) = test_cli_capture(["decay", "1.0", "0.0", "100.0", "0", "10.0", "0.1", "0.5", "false"])
+        assert(c_decay == 0u8)
+        assert(std.text.contains(o_decay, "\"reason\":\"decayed\""))
+
+        let payload = "{\"now\":100,\"min_strength\":0.1,\"decay_lambda\":0,\"reinforce_alpha\":0,\"prefix\":\"src/a\",\"signals\":[{\"pheromone_id\":\"s1\",\"kind\":\"attract\",\"scope\":\"src/a\",\"created_at\":100,\"ttl_seconds\":60,\"strength\":0.7,\"access_count\":1,\"superseded\":false}]}"
+        let (c_score, o_score) = test_cli_capture(["score-signals", payload])
+        assert(c_score == 0u8)
+        assert(std.text.contains(o_score, "\"ranked_ids\":[\"s1\"]"))
+        assert(std.text.contains(o_score, "\"verdict\":\"attract\""))
+    }
+}

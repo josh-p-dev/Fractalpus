@@ -302,6 +302,25 @@ def normalize_release_status(
     return token
 
 
+def build_transition_receipt(
+    payload: Any,
+    *,
+    exit_code: int = 0,
+) -> dict[str, Any]:
+    """Build a deterministic SHA-256 receipt for a watcher transition or cycle."""
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    ).encode("utf-8", errors="replace")
+    return {
+        "receipt_sha256": hashlib.sha256(canonical).hexdigest(),
+        "exit_code": int(exit_code),
+        "generated_utc": _utc_now_iso(),
+    }
+
+
 def diff_pr_ci_transitions(
     observations: Sequence[Mapping[str, Any]],
     state: dict[str, Any],
@@ -387,6 +406,7 @@ def diff_pr_ci_transitions(
         for opt_key in ("url", "repo", "title"):
             if _is_nonempty_str(obs.get(opt_key)):
                 envelope[opt_key] = obs[opt_key]
+        envelope["receipt_sha256"] = build_transition_receipt(envelope)["receipt_sha256"]
         envelopes.append(envelope)
 
     return envelopes
@@ -455,6 +475,7 @@ def diff_release_workflow_transitions(
         for opt_key in ("workflow_name", "url", "repo"):
             if _is_nonempty_str(obs.get(opt_key)):
                 envelope[opt_key] = obs[opt_key]
+        envelope["receipt_sha256"] = build_transition_receipt(envelope)["receipt_sha256"]
         envelopes.append(envelope)
 
     return envelopes
@@ -580,6 +601,29 @@ def _extract_etag_case_insensitive(headers: Mapping[str, Any] | None) -> str:
     return ""
 
 
+def _parse_retry_after_seconds(
+    headers: Mapping[str, Any] | None,
+    *,
+    ceiling_seconds: float,
+) -> float | None:
+    if not isinstance(headers, Mapping):
+        return None
+    for key, val in headers.items():
+        if str(key).strip().lower() == "retry-after":
+            raw = str(val or "").strip()
+            if not raw:
+                return None
+            try:
+                parsed = float(raw)
+            except ValueError:
+                return None
+            if not math.isfinite(parsed) or parsed < 0.0:
+                return None
+            ceiling = max(0.0, float(ceiling_seconds))
+            return round(min(ceiling, parsed), 6) if ceiling > 0.0 else 0.0
+    return None
+
+
 def _default_urllib_fetcher(
     url: str,
     headers: Mapping[str, str],
@@ -619,12 +663,36 @@ def poll_conditional_endpoint(
 ) -> dict[str, Any]:
     """Perform a conditional HTTP poll using stored ETag and update backoff state."""
     req_headers = build_conditional_headers(state, resource_key)
-    if fetcher is not None:
-        status_code, resp_headers, body = fetcher(url, req_headers)
-    else:
-        status_code, resp_headers, body = _default_urllib_fetcher(
-            url, req_headers, timeout_s=timeout_s
+    try:
+        if fetcher is not None:
+            status_code, resp_headers, body = fetcher(url, req_headers)
+        else:
+            status_code, resp_headers, body = _default_urllib_fetcher(
+                url, req_headers, timeout_s=timeout_s
+            )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        record = record_etag_poll_result(
+            state,
+            resource_key,
+            status_code=0,
+            etag=None,
+            transitioned=False,
+            base_seconds=base_seconds,
+            ceiling_seconds=ceiling_seconds,
+            jitter_ratio=jitter_ratio,
+            rng=rng,
         )
+        return {
+            "resource_key": resource_key,
+            "status_code": 0,
+            "not_modified": False,
+            "etag": record["etag"],
+            "transitions": [],
+            "next_delay_s": record["next_delay_s"],
+            "unchanged_streak": record["unchanged_streak"],
+            "error": type(exc).__name__,
+            "zero_llm_tokens": True,
+        }
 
     status_int = int(status_code)
     etag = _extract_etag_case_insensitive(resp_headers)
@@ -655,14 +723,129 @@ def poll_conditional_endpoint(
         jitter_ratio=jitter_ratio,
         rng=rng,
     )
-    return {
+    next_delay_s = record["next_delay_s"]
+    retry_after_s: float | None = None
+    if status_int in (429, 503):
+        retry_after_s = _parse_retry_after_seconds(
+            resp_headers, ceiling_seconds=ceiling_seconds
+        )
+        if retry_after_s is not None:
+            next_delay_s = retry_after_s
+            etags = state.get("etags")
+            if isinstance(etags, dict) and isinstance(etags.get(resource_key), dict):
+                etags[resource_key]["next_delay_s"] = next_delay_s
+
+    result: dict[str, Any] = {
         "resource_key": resource_key,
         "status_code": status_int,
         "not_modified": not_modified,
         "etag": record["etag"],
         "transitions": transitions,
-        "next_delay_s": record["next_delay_s"],
+        "next_delay_s": next_delay_s,
         "unchanged_streak": record["unchanged_streak"],
+        "zero_llm_tokens": True,
+    }
+    if retry_after_s is not None:
+        result["retry_after_s"] = retry_after_s
+    return result
+
+
+def run_reactive_watch_cycle(
+    url: str,
+    *,
+    resource_key: str,
+    state: dict[str, Any] | None = None,
+    state_path: Path | str | None = None,
+    fetcher: Callable[[str, dict[str, str]], tuple[int, Mapping[str, Any], bytes | str]] | None = None,
+    transition_fn: Callable[[Any], Sequence[dict[str, Any]]] | None = None,
+    on_transition: Callable[[dict[str, Any]], Any] | None = None,
+    max_cycles: int = 1,
+    max_consecutive_errors: int = 3,
+    base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
+    ceiling_seconds: float = DEFAULT_BACKOFF_CEILING_SECONDS,
+    jitter_ratio: float = DEFAULT_BACKOFF_JITTER_RATIO,
+    rng: random.Random | None = None,
+    timeout_s: float = 15.0,
+    sleep_fn: Callable[[float], Any] | None = None,
+) -> dict[str, Any]:
+    """Execute bounded conditional ETag polling with reactive callbacks and circuit breaker."""
+    bounded_cycles = max(1, int(max_cycles))
+    bounded_errors = max(1, int(max_consecutive_errors))
+
+    active_state: dict[str, Any]
+    if state is not None:
+        active_state = state
+    elif state_path is not None:
+        active_state = load_watcher_state(state_path)
+    else:
+        active_state = empty_watcher_state()
+
+    all_transitions: list[dict[str, Any]] = []
+    cycles_run = 0
+    consecutive_errors = 0
+    halted_reason = "max_cycles_reached"
+    last_delay_s = float(base_seconds)
+
+    for cycle_idx in range(bounded_cycles):
+        cycles_run += 1
+        poll_res = poll_conditional_endpoint(
+            url,
+            resource_key=resource_key,
+            state=active_state,
+            fetcher=fetcher,
+            transition_fn=transition_fn,
+            base_seconds=base_seconds,
+            ceiling_seconds=ceiling_seconds,
+            jitter_ratio=jitter_ratio,
+            rng=rng,
+            timeout_s=timeout_s,
+        )
+        last_delay_s = float(poll_res["next_delay_s"])
+        status_code = int(poll_res["status_code"])
+        is_error = bool(poll_res.get("error")) or status_code == 0 or status_code == 429 or status_code >= 500
+        if is_error:
+            consecutive_errors += 1
+            if consecutive_errors >= bounded_errors:
+                halted_reason = "error_circuit_breaker"
+                break
+        else:
+            consecutive_errors = 0
+
+        for tx in poll_res.get("transitions") or ():
+            envelope = dict(tx)
+            if "receipt_sha256" not in envelope:
+                envelope["receipt_sha256"] = build_transition_receipt(envelope)["receipt_sha256"]
+            all_transitions.append(envelope)
+            if on_transition is not None:
+                on_transition(envelope)
+
+        if sleep_fn is not None and (cycle_idx + 1) < bounded_cycles:
+            sleep_fn(last_delay_s)
+
+    if state_path is not None:
+        save_watcher_state(state_path, active_state)
+
+    exit_code = 1 if halted_reason == "error_circuit_breaker" else 0
+    receipt_payload = {
+        "resource_key": resource_key,
+        "cycles_run": cycles_run,
+        "transitions": all_transitions,
+        "halted_reason": halted_reason,
+        "next_delay_s": last_delay_s,
+        "exit_code": exit_code,
+    }
+    receipt = build_transition_receipt(receipt_payload, exit_code=exit_code)
+    return {
+        "schema_version": "1.0",
+        "resource_key": resource_key,
+        "cycles_run": cycles_run,
+        "transitions": all_transitions,
+        "halted_reason": halted_reason,
+        "next_delay_s": last_delay_s,
+        "consecutive_errors": consecutive_errors,
+        "exit_code": exit_code,
+        "receipt_sha256": receipt["receipt_sha256"],
+        "generated_utc": receipt["generated_utc"],
         "zero_llm_tokens": True,
     }
 
@@ -1276,6 +1459,16 @@ def run_diff_transitions(
         ops_dir=ops_dir,
     )
 
+    diff_receipt = build_transition_receipt(
+        {
+            "checked_utc": checked_utc,
+            "dry_run": bool(dry_run),
+            "pr_transitions": pr_transitions,
+            "release_transitions": release_transitions,
+        },
+        exit_code=0,
+    )
+
     return {
         "schema_version": "1.0",
         "checked_utc": checked_utc,
@@ -1284,6 +1477,8 @@ def run_diff_transitions(
         "pr_transitions": pr_transitions,
         "release_transitions": release_transitions,
         "transitions": transitions,
+        "exit_code": diff_receipt["exit_code"],
+        "receipt_sha256": diff_receipt["receipt_sha256"],
         "zero_llm_tokens": True,
         "decision_contract": decision_contract,
         "decision_effect": decision_effect,
@@ -1567,6 +1762,7 @@ __all__ = [
     "ZONE_YELLOW",
     "build_conditional_headers",
     "build_decision_records",
+    "build_transition_receipt",
     "classify_shift_zone",
     "compute_backoff_delay",
     "diff_pr_ci_transitions",
@@ -1580,6 +1776,7 @@ __all__ = [
     "record_etag_poll_result",
     "resolve_level_shift_budgets",
     "run_diff_transitions",
+    "run_reactive_watch_cycle",
     "run_self_test",
     "save_watcher_state",
     "scan_recipient_staleness",

@@ -7,12 +7,14 @@ Covers Lane P11-2 (#4941):
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
 
 import pytest
-from smartscript_depot import PackRegistry
+
+_HAS_SSDEPOT = importlib.util.find_spec("smartscript_depot") is not None
 
 from fractalpus.autopilot.subsystems.smartscript_crystallizer import (
     run_smartscript_crystallizer_tick,
@@ -59,7 +61,10 @@ def _seed_crystallizer_repo(repo: Path) -> None:
     )
 
 
+@pytest.mark.skipif(not _HAS_SSDEPOT, reason="optional smartscript-depot not installed")
 def test_project_bootstrap_live_ssdepot_delegation_and_cached_noop(tmp_path: Path) -> None:
+    from smartscript_depot import PackRegistry
+
     repo = tmp_path / "repo_bootstrap_live"
     _seed_sterile_python_repo(repo)
 
@@ -95,7 +100,10 @@ def test_project_bootstrap_live_ssdepot_delegation_and_cached_noop(tmp_path: Pat
     assert len(second["proof_certificates"]) == len(certs)
 
 
+@pytest.mark.skipif(not _HAS_SSDEPOT, reason="optional smartscript-depot not installed")
 def test_crystallizer_live_ssdepot_delegation_and_pack_registry(tmp_path: Path) -> None:
+    from smartscript_depot import PackRegistry
+
     repo = tmp_path / "repo_crystallizer_live"
     depot_dir = tmp_path / "depot_packs"
     _seed_crystallizer_repo(repo)

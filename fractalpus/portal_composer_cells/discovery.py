@@ -30,9 +30,9 @@ from fractalpus.portal_composer_cells.io_utils import (
 from fractalpus.portal_composer_cells.models import OrganGraph, OrganNode
 from fractalpus.portal_composer_cells.organ_probes import (
     _check_jev_configured,
-    _classify_cul_outcome_row,
+    _classify_gh_outcome_row,
     _discover_browser_binary,
-    _discover_cul_binaries,
+    _discover_gh_binaries,
     _read_specialization_snapshot,
     _resolve_shift_dirs,
     _scan_recent_json_files,
@@ -64,16 +64,16 @@ def discover_live_organs(
     probe = _read_json_safe(resolved_ops / "ghost_hands_probe.json")
     shift_dirs = _resolve_shift_dirs(resolved_ops, shifts_dir, fractalpus_cfg)
 
-    # Read ghost_hands_outcomes.jsonl (with legacy cul_outcomes.jsonl fallback) once and partition into browser vs desktop receipts.
+    # Read ghost_hands_outcomes.jsonl (with legacy ghost_hands_outcomes.jsonl fallback) once and partition into browser vs desktop receipts.
     _gh_outcomes = resolved_ops / "ghost_hands_outcomes.jsonl"
-    _outcomes_path = _gh_outcomes if _gh_outcomes.is_file() else (resolved_ops / "cul_outcomes.jsonl")
-    cul_rows, cul_truncated = _read_jsonl_tail(_outcomes_path)
+    _outcomes_path = _gh_outcomes if _gh_outcomes.is_file() else (resolved_ops / "ghost_hands_outcomes.jsonl")
+    gh_rows, gh_truncated = _read_jsonl_tail(_outcomes_path)
     browser_count = 0
     browser_latest: datetime | None = None
     desktop_count = 0
     desktop_latest: datetime | None = None
-    for row in cul_rows:
-        kind = _classify_cul_outcome_row(row)
+    for row in gh_rows:
+        kind = _classify_gh_outcome_row(row)
         dt = _resolve_timestamp_from_row(row)
         if kind == "browser":
             browser_count += 1
@@ -86,11 +86,11 @@ def discover_live_organs(
 
     # 1. ghost_hands_desktop
     _flat_desk_keys = (
-        "cul_cli_available",
-        "culd_available",
+        "gh_cli_available",
+        "gh_daemon_available",
         "native_backend_available",
-        "cul_cli_path",
-        "culd_path",
+        "gh_cli_path",
+        "gh_daemon_path",
     )
     desk_probe: Mapping[str, Any] | None = None
     if probe is not None and isinstance(probe.get("desktop"), Mapping):
@@ -99,30 +99,30 @@ def discover_live_organs(
         desk_probe = probe
 
     if desk_probe is not None:
-        cul_cli_avail = bool(desk_probe.get("cul_cli_available"))
-        culd_avail = bool(desk_probe.get("culd_available"))
+        gh_cli_avail = bool(desk_probe.get("gh_cli_available"))
+        gh_daemon_avail = bool(desk_probe.get("gh_daemon_available"))
         native_backend_avail = bool(desk_probe.get("native_backend_available"))
-        desk_available = cul_cli_avail or culd_avail or native_backend_avail
-        cul_cli_label = (
-            _sanitize_path_text(str(desk_probe.get("cul_cli_path")), repo_root=root, ops_dir=resolved_ops)
-            if desk_probe.get("cul_cli_path")
+        desk_available = gh_cli_avail or gh_daemon_avail or native_backend_avail
+        gh_cli_label = (
+            _sanitize_path_text(str(desk_probe.get("gh_cli_path")), repo_root=root, ops_dir=resolved_ops)
+            if desk_probe.get("gh_cli_path")
             else None
         )
-        culd_label = (
-            _sanitize_path_text(str(desk_probe.get("culd_path")), repo_root=root, ops_dir=resolved_ops)
-            if desk_probe.get("culd_path")
+        gh_daemon_label = (
+            _sanitize_path_text(str(desk_probe.get("gh_daemon_path")), repo_root=root, ops_dir=resolved_ops)
+            if desk_probe.get("gh_daemon_path")
             else None
         )
         probe_source = "ghost_hands_probe.json"
         probe_tiers = list(desk_probe.get("tiers") or []) if isinstance(desk_probe.get("tiers"), list) else []
     else:
-        bins = _discover_cul_binaries(root, resolved_ops)
-        cul_cli_avail = bool(bins["cul_cli_available"])
-        culd_avail = bool(bins["culd_available"])
-        native_backend_avail = cul_cli_avail and culd_avail
-        desk_available = cul_cli_avail or culd_avail
-        cul_cli_label = bins["cul_cli_label"]
-        culd_label = bins["culd_label"]
+        bins = _discover_gh_binaries(root, resolved_ops)
+        gh_cli_avail = bool(bins["gh_cli_available"])
+        gh_daemon_avail = bool(bins["gh_daemon_available"])
+        native_backend_avail = gh_cli_avail and gh_daemon_avail
+        desk_available = gh_cli_avail or gh_daemon_avail
+        gh_cli_label = bins["gh_cli_label"]
+        gh_daemon_label = bins["gh_daemon_label"]
         probe_source = "filesystem_fallback"
         probe_tiers = []
 
@@ -146,15 +146,15 @@ def discover_live_organs(
         cost_usd_est=None,
         evidence={
             "probe_source": probe_source,
-            "cul_cli_available": cul_cli_avail,
-            "culd_available": culd_avail,
+            "gh_cli_available": gh_cli_avail,
+            "gh_daemon_available": gh_daemon_avail,
             "native_backend_available": native_backend_avail,
-            "cul_cli_path": cul_cli_label,
-            "culd_path": culd_label,
+            "gh_cli_path": gh_cli_label,
+            "gh_daemon_path": gh_daemon_label,
             "tiers": probe_tiers,
             "module_desktop_matrix": _module_available("fractalpus.ghost_hands.desktop_matrix"),
             "module_ghost_hands": _module_available("fractalpus.ghost_hands.ghost_hands"),
-            "cul_outcomes_tail_truncated": cul_truncated,
+            "gh_outcomes_tail_truncated": gh_truncated,
         },
         activation_command="fractalpus hands status",
         evidence_class="live_local_os_or_fs",
@@ -215,7 +215,7 @@ def discover_live_organs(
             "binary_path": br_binary_label,
             "module_real_browser_bridge": _module_available("fractalpus.ghost_hands.real_browser_bridge"),
             "module_web_swarm": _module_available("fractalpus.ghost_hands.web_swarm"),
-            "cul_outcomes_tail_truncated": cul_truncated,
+            "gh_outcomes_tail_truncated": gh_truncated,
         },
         activation_command="fractalpus hands browse",
         evidence_class="live_local_os_or_fs",

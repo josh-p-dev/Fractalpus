@@ -136,7 +136,7 @@ class SmartScriptRuntime:
         self,
         store_dir: Path | str = ".ops/smartscripts",
         callable_registry: dict[str, Callable[..., Any]] | None = None,
-        cul_adapter: Callable[[SmartScriptStep, dict[str, Any]], dict[str, Any]] | None = None,
+        gh_adapter: Callable[[SmartScriptStep, dict[str, Any]], dict[str, Any]] | None = None,
         healer: SelfHealingEngine | None = None,
         receipt_log_path: Path | str | None = None,
         ledger_path: Path | str | None = None,
@@ -155,7 +155,7 @@ class SmartScriptRuntime:
             **fleet_callables,
             **(callable_registry or {}),
         }
-        self.cul_adapter = cul_adapter
+        self.gh_adapter = gh_adapter
         self.healer = healer
         self.receipt_log_path = (
             Path(receipt_log_path)

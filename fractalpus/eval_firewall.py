@@ -1821,7 +1821,7 @@ def scan_holdout_leakage(
 
 _SYNTHETIC_PRIVACY_MODE = "synthetic_local_only"
 _FORBIDDEN_CAPTURE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\.cul-capture\.(?:png|mp4)", re.IGNORECASE),
+    re.compile(r"\.gh-capture\.(?:png|mp4)", re.IGNORECASE),
     re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"']+", re.IGNORECASE),
     re.compile(r"/(?:Users|home)/[^/\s\"']+"),
 )

@@ -257,8 +257,8 @@ _OPS_EXCLUDE_ALIASES: frozenset[str] = frozenset({".ops/", ".ops", "/.ops/", "/.
 RUNTIME_GIT_EXCLUDE_ENTRIES: tuple[str, ...] = (
     ".ops/",
     ".ops/captures/",
-    "*.cul-capture.png",
-    "*.cul-capture.mp4",
+    "*.gh-capture.png",
+    "*.gh-capture.mp4",
     "*.local.json",
 )
 ARRIVAL_TABLET_MAX_BYTES = 4096

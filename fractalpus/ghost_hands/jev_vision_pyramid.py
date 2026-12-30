@@ -1466,7 +1466,7 @@ def _emit_organ_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             latency_ms=float(latency_ms),
@@ -1592,7 +1592,7 @@ class JevVisualPyramid:
         assets: dict[str, dict[str, str]],
         *,
         timeout_s: float | None = None,
-        caller_scope: str = "cul.visual_qa",
+        caller_scope: str = "ghost_hands.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
@@ -1752,7 +1752,7 @@ class JevVisualPyramid:
         element_key: str | None = None,
         prev_image: bytes | str | Path | None = None,
         dhash_max_hamming: int = 4,
-        caller_scope: str = "cul.visual_qa",
+        caller_scope: str = "ghost_hands.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
@@ -1800,8 +1800,8 @@ class JevVisualPyramid:
                 )
             _emit_organ_decision_effect(
                 action="JevVisualPyramid._run_pipeline",
-                consumer_id="cul.modality_router.vision_consumer",
-                activation_mechanism="fractalpus/cul/jev_vision_pyramid.py:JevVisualPyramid._run_pipeline",
+                consumer_id="ghost_hands.modality_router.vision_consumer",
+                activation_mechanism="fractalpus/ghost_hands/jev_vision_pyramid.py:JevVisualPyramid._run_pipeline",
                 before=f"mode:{mode}:tiles:{result.tiles_total}",
                 after=f"matches:{len(result.matches)}:abstained:{result.abstained}",
                 receipt_id=result.call_id or f"pyramid:{mode}:{result.tiles_total}:{len(result.matches)}",
@@ -2510,7 +2510,7 @@ class JevVisualPyramid:
         raise_on_budget: bool | None = None,
         prev_image: bytes | str | Path | None = None,
         dhash_max_hamming: int = 4,
-        caller_scope: str = "cul.visual_qa",
+        caller_scope: str = "ghost_hands.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
@@ -2637,7 +2637,7 @@ class JevVisualPyramid:
         raise_on_budget: bool | None = None,
         prev_image: bytes | str | Path | None = None,
         dhash_max_hamming: int = 4,
-        caller_scope: str = "cul.visual_qa",
+        caller_scope: str = "ghost_hands.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
@@ -2679,7 +2679,7 @@ class JevVisualPyramid:
         confidence_threshold: float = 0.85,
         local_confidence: float = 1.0,
         force_stdlib: bool = False,
-        caller_scope: str = "cul.visual_qa",
+        caller_scope: str = "ghost_hands.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
@@ -2694,8 +2694,8 @@ class JevVisualPyramid:
         def _finish(out: dict[str, Any]) -> dict[str, Any]:
             _emit_organ_decision_effect(
                 action="JevVisualPyramid.escalate_changed_rois",
-                consumer_id="cul.visual_qa.regression_consumer",
-                activation_mechanism="fractalpus/cul/jev_vision_pyramid.py:JevVisualPyramid.escalate_changed_rois",
+                consumer_id="ghost_hands.visual_qa.regression_consumer",
+                activation_mechanism="fractalpus/ghost_hands/jev_vision_pyramid.py:JevVisualPyramid.escalate_changed_rois",
                 before=f"mutated_tiles:{len(mutated_tiles)}",
                 after=f"verdict:{out.get('verdict_hint')}:findings:{len(out.get('findings', []))}",
                 receipt_id=f"escalate_rois:{len(mutated_tiles)}:{out.get('verdict_hint')}",
@@ -3013,7 +3013,7 @@ class JevVisualPyramid:
         author_agent_id: str = "jev_vision_pyramid",
         budget: VisionSearchBudget | None = None,
         force_stdlib: bool = False,
-        caller_scope: str = "cul.visual_qa",
+        caller_scope: str = "ghost_hands.visual_qa",
         parent_event_id: str | None = None,
         conversation_id: str | None = None,
         capture_provenance: str | None = None,
@@ -3338,7 +3338,7 @@ def run_packed_vision_fanout(
     author_agent_id: str = "jev_vision_pyramid",
     budget: VisionSearchBudget | None = None,
     force_stdlib: bool = False,
-    caller_scope: str = "cul.visual_qa",
+    caller_scope: str = "ghost_hands.visual_qa",
     parent_event_id: str | None = None,
     conversation_id: str | None = None,
     capture_provenance: str | None = None,
@@ -3414,7 +3414,7 @@ def ground_and_act_on_frame(
 
 
 # ---------------------------------------------------------------------------
-# CulModalityRouter handler factory
+# GhostHandsModalityRouter handler factory
 # ---------------------------------------------------------------------------
 
 
@@ -3426,7 +3426,7 @@ def make_jev_vision_handler(
     raise_on_budget: bool = True,
     writeback_tier0: bool = True,
 ) -> Callable[[str, str, str, str, dict[str, Any]], dict[str, Any]]:
-    """Build a ``vision_handler`` callable compatible with ``CulModalityRouter``."""
+    """Build a ``vision_handler`` callable compatible with ``GhostHandsModalityRouter``."""
 
     def _handler(
         query: str,

@@ -167,7 +167,7 @@ _HARD_WALL_RULES: tuple[tuple[str, str, tuple[re.Pattern[str], ...]], ...] = (
                 re.IGNORECASE,
             ),
             re.compile(
-                r"\b(upload|send|share|post|export)\s+(?:the\s+)?(?:private\s+)?(?:\.ops|captures?|screenshots?|recordings?|cul-capture)\b",
+                r"\b(upload|send|share|post|export)\s+(?:the\s+)?(?:private\s+)?(?:\.ops|captures?|screenshots?|recordings?|gh-capture)\b",
                 re.IGNORECASE,
             ),
         ),

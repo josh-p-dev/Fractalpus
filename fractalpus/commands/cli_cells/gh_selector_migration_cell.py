@@ -8,14 +8,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fractalpus.cul.selector_migration.migrator import apply_migration
-from fractalpus.cul.selector_migration.registry import (
+from fractalpus.ghost_hands.selector_migration.migrator import apply_migration
+from fractalpus.ghost_hands.selector_migration.registry import (
     DEFAULT_STORE_DIR,
     SelectorMigrationError,
     list_migrations,
     verify_store,
 )
-from fractalpus.cul.selector_migration.rollback import (
+from fractalpus.ghost_hands.selector_migration.rollback import (
     rollback_migration,
     verify_backup_snapshot,
 )

@@ -288,7 +288,7 @@ def _kill_switch_path(root: Path) -> Path:
 
 
 def _is_kill_switch_engaged(root: Path) -> bool:
-    for rel in (".ops/ghost_hands_kill_switch", ".ops/cul_kill_switch"):
+    for rel in (".ops/ghost_hands_kill_switch", ".ops/ghost_hands_kill_switch"):
         try:
             if (root / rel).exists():
                 return True
@@ -372,7 +372,7 @@ def _emit_bootstrap_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=is_effective,
             provenance=provenance,
@@ -508,37 +508,37 @@ def _default_persistent_profile_dir() -> str:
     return str(Path.home() / ".local" / "share" / "fractalpus" / "browser-profile")
 
 
-def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
+def _discover_ghost_hands_binaries(root: Path) -> tuple[str | None, str | None]:
     import shutil
 
     is_win = sys.platform == "win32" or os.name == "nt"
     modern_map: dict[str, tuple[str, ...]] = (
         {
-            "cul_cli": ("ghost-hands.exe", "ghost-hands", "ghost-hands-cli.exe", "ghost-hands-cli"),
-            "culd": ("ghost-handsd.exe", "ghost-handsd"),
+            "ghost_hands_cli": ("ghost-hands.exe", "ghost-hands", "ghost-hands-cli.exe", "ghost-hands-cli"),
+            "daemon": ("ghost-handsd.exe", "ghost-handsd"),
         }
         if is_win
         else {
-            "cul_cli": ("ghost-hands", "ghost-hands-cli"),
-            "culd": ("ghost-handsd",),
+            "ghost_hands_cli": ("ghost-hands", "ghost-hands-cli"),
+            "daemon": ("ghost-handsd",),
         }
     )
     legacy_map: dict[str, tuple[str, ...]] = (
         {
-            "cul_cli": ("cul_cli.exe", "cul_cli"),
-            "culd": ("culd.exe", "culd"),
+            "ghost_hands_cli": ("ghost_hands_cli.exe", "ghost_hands_cli"),
+            "daemon": ("ghost-hands-daemon.exe", "daemon"),
         }
         if is_win
         else {
-            "cul_cli": ("cul_cli",),
-            "culd": ("culd",),
+            "ghost_hands_cli": ("ghost_hands_cli",),
+            "daemon": ("daemon",),
         }
     )
-    found: dict[str, str | None] = {"cul_cli": None, "culd": None}
+    found: dict[str, str | None] = {"ghost_hands_cli": None, "daemon": None}
 
     env_val = (
         os.environ.get("FRACTALPUS_GHOST_HANDS_BIN", "").strip()
-        or os.environ.get("FRACTALPUS_CUL_BIN", "").strip()
+        or os.environ.get("FRACTALPUS_GHOST_HANDS_BIN", "").strip()
     )
     search_dirs: list[Path] = []
     if env_val:
@@ -547,22 +547,22 @@ def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
             if env_path.is_file():
                 low_name = env_path.name.lower()
                 stem = env_path.stem.lower()
-                if stem in {"ghost-hands", "ghost-hands-cli", "cul_cli"} or low_name in {
+                if stem in {"ghost-hands", "ghost-hands-cli", "ghost_hands_cli"} or low_name in {
                     "ghost-hands",
                     "ghost-hands.exe",
                     "ghost-hands-cli",
                     "ghost-hands-cli.exe",
-                    "cul_cli",
-                    "cul_cli.exe",
+                    "ghost_hands_cli",
+                    "ghost_hands_cli.exe",
                 }:
-                    found["cul_cli"] = str(env_path)
-                elif stem in {"ghost-handsd", "culd"} or low_name in {
+                    found["ghost_hands_cli"] = str(env_path)
+                elif stem in {"ghost-handsd", "daemon"} or low_name in {
                     "ghost-handsd",
                     "ghost-handsd.exe",
-                    "culd",
-                    "culd.exe",
+                    "daemon",
+                    "ghost-hands-daemon.exe",
                 }:
-                    found["culd"] = str(env_path)
+                    found["daemon"] = str(env_path)
             elif env_path.is_dir():
                 search_dirs.append(env_path)
         except OSError:
@@ -581,14 +581,14 @@ def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
             root / "target" / "debug",
             root / "crates" / "fractalpus-ghost-hands" / "target" / "release",
             root / "crates" / "fractalpus-ghost-hands" / "target" / "debug",
-            root / "crates" / "fractalpus-cul" / "target" / "release",
-            root / "crates" / "fractalpus-cul" / "target" / "debug",
+            root / "crates" / "fractalpus-ghost_hands" / "target" / "release",
+            root / "crates" / "fractalpus-ghost_hands" / "target" / "debug",
         ]
     )
 
     def _scan_pass(name_map: dict[str, tuple[str, ...]], which_map: tuple[tuple[str, tuple[str, ...]], ...]) -> None:
         for directory in search_dirs:
-            if found["cul_cli"] is not None and found["culd"] is not None:
+            if found["ghost_hands_cli"] is not None and found["daemon"] is not None:
                 return
             for key, names in name_map.items():
                 if found[key] is not None:
@@ -614,20 +614,20 @@ def _discover_cul_binaries(root: Path) -> tuple[str | None, str | None]:
     _scan_pass(
         modern_map,
         (
-            ("cul_cli", ("ghost-hands", "ghost-hands-cli")),
-            ("culd", ("ghost-handsd",)),
+            ("ghost_hands_cli", ("ghost-hands", "ghost-hands-cli")),
+            ("daemon", ("ghost-handsd",)),
         ),
     )
-    # Pass 2: Fall back to deprecated legacy cul_cli / culd only when modern binaries are absent.
+    # Pass 2: Fall back to deprecated legacy ghost_hands_cli / daemon only when modern binaries are absent.
     _scan_pass(
         legacy_map,
         (
-            ("cul_cli", ("cul_cli",)),
-            ("culd", ("culd",)),
+            ("ghost_hands_cli", ("ghost_hands_cli",)),
+            ("daemon", ("daemon",)),
         ),
     )
 
-    return found["cul_cli"], found["culd"]
+    return found["ghost_hands_cli"], found["daemon"]
 
 
 def _discover_browser_binary() -> tuple[str | None, str | None]:
@@ -854,8 +854,8 @@ def probe_ghost_hands_readiness(
             browser_info["persistent_profile_dir"] = mask_home_path(browser_info.get("persistent_profile_dir"))
             browser_info["attach_launch_hint"] = mask_home_path(browser_info.get("attach_launch_hint"))
             desktop_info = dict(cached["desktop"])
-            desktop_info["cul_cli_path"] = mask_home_path(desktop_info.get("cul_cli_path"))
-            desktop_info["culd_path"] = mask_home_path(desktop_info.get("culd_path"))
+            desktop_info["ghost_hands_cli_path"] = mask_home_path(desktop_info.get("ghost_hands_cli_path"))
+            desktop_info["daemon_path"] = mask_home_path(desktop_info.get("daemon_path"))
             desktop_info["tiers"] = list(VALID_DESKTOP_TIERS)
 
             payload = dict(cached)
@@ -877,14 +877,14 @@ def probe_ghost_hands_readiness(
             payload["probe_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
             return payload
 
-    cul_cli_path, culd_path = _discover_cul_binaries(root)
+    ghost_hands_cli_path, daemon_path = _discover_ghost_hands_binaries(root)
     browser_path, browser_name = _discover_browser_binary()
     profile_dir = _default_persistent_profile_dir()
     modules = _discover_modules()
     cdp_live = _probe_loopback_tcp(cdp_host, cdp_port) if probe_cdp_socket else False
     endpoint_host = _format_host_for_url(cdp_host)
-    masked_cul_cli = mask_home_path(cul_cli_path)
-    masked_culd = mask_home_path(culd_path)
+    masked_ghost_hands_cli = mask_home_path(ghost_hands_cli_path)
+    masked_daemon = mask_home_path(daemon_path)
     masked_browser_path = mask_home_path(browser_path)
     masked_profile_dir = mask_home_path(profile_dir)
     masked_attach_hint = mask_home_path(
@@ -898,7 +898,7 @@ def probe_ghost_hands_readiness(
 
     from datetime import datetime, timezone
 
-    native_ready = (cul_cli_path is not None) or (culd_path is not None)
+    native_ready = (ghost_hands_cli_path is not None) or (daemon_path is not None)
     ready = (not kill_switch_engaged) and (native_ready or bool(cdp_live))
 
     payload = {
@@ -915,10 +915,10 @@ def probe_ghost_hands_readiness(
             else (GHOST_HANDS_READY_HINT if ready else GHOST_HANDS_NOT_READY_HINT)
         ),
         "desktop": {
-            "cul_cli_path": masked_cul_cli,
-            "culd_path": masked_culd,
-            "cul_cli_available": cul_cli_path is not None,
-            "culd_available": culd_path is not None,
+            "ghost_hands_cli_path": masked_ghost_hands_cli,
+            "daemon_path": masked_daemon,
+            "ghost_hands_cli_available": ghost_hands_cli_path is not None,
+            "daemon_available": daemon_path is not None,
             "native_backend_available": native_ready,
             "tiers": list(VALID_DESKTOP_TIERS),
             "platform": sys.platform,
@@ -960,8 +960,8 @@ def probe_ghost_hands_readiness(
     if os.environ.get("FRACTALPUS_OPS_DIR"):
         _emit_bootstrap_decision_effect(
             action="probe_ghost_hands_readiness",
-            consumer_id="cul.bootstrap.readiness_consumer",
-            activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:probe_ghost_hands_readiness",
+            consumer_id="ghost_hands.bootstrap.readiness_consumer",
+            activation_mechanism="fractalpus/ghost_hands/autonomic_bootstrap.py:probe_ghost_hands_readiness",
             before="unprobed",
             after="ready" if payload["ready"] else "paused",
             receipt_id=f"probe:{payload['desktop']['platform']}:{payload['browser']['cdp_port']}:{int(payload['ready'])}",
@@ -1298,8 +1298,8 @@ def evaluate_hands_policy(
     )
     _emit_bootstrap_decision_effect(
         action="evaluate_hands_policy",
-        consumer_id="cul.bootstrap.policy_gate_consumer",
-        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:evaluate_hands_policy",
+        consumer_id="ghost_hands.bootstrap.policy_gate_consumer",
+        activation_mechanism="fractalpus/ghost_hands/autonomic_bootstrap.py:evaluate_hands_policy",
         before="policy_pending",
         after=f"{decision.get('tier')}:{decision.get('rule_id')}",
         receipt_id=f"policy:{norm_action or 'unknown'}:{decision.get('rule_id')}",
@@ -1550,8 +1550,8 @@ def discover_desktop_windows(
     win_count = len(res.get("windows") or []) if isinstance(res.get("windows"), list) else 0
     _emit_bootstrap_decision_effect(
         action="discover_desktop_windows",
-        consumer_id="cul.bootstrap.window_discovery_consumer",
-        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:discover_desktop_windows",
+        consumer_id="ghost_hands.bootstrap.window_discovery_consumer",
+        activation_mechanism="fractalpus/ghost_hands/autonomic_bootstrap.py:discover_desktop_windows",
         before="windows_unknown",
         after=f"ok={bool(res.get('ok'))}:count={win_count}:{res.get('backend')}",
         receipt_id=f"windows:{res.get('desktop_tier')}:{win_count}",
@@ -1582,7 +1582,7 @@ def _discover_desktop_windows_impl(
             "backend": "validation",
             "windows": [],
             "query": query,
-            "cul_cli_available": False,
+            "ghost_hands_cli_available": False,
             "error": f"Invalid desktop_tier '{desktop_tier}'. Expected one of {VALID_DESKTOP_TIERS}.",
             "valid_tiers": list(VALID_DESKTOP_TIERS),
         }
@@ -1596,7 +1596,7 @@ def _discover_desktop_windows_impl(
         repo_root=root,
     )
     probe = probe_ghost_hands_readiness(root, probe_cdp_socket=False)
-    cul_cli_available = bool(probe["desktop"]["cul_cli_available"])
+    ghost_hands_cli_available = bool(probe["desktop"]["ghost_hands_cli_available"])
 
     if not policy["allowed"]:
         return {
@@ -1606,7 +1606,7 @@ def _discover_desktop_windows_impl(
             "backend": "policy_gate",
             "windows": [],
             "query": query,
-            "cul_cli_available": cul_cli_available,
+            "ghost_hands_cli_available": ghost_hands_cli_available,
             "paused_tier_b": True,
             "kill_switch_engaged": bool(policy.get("kill_switch_engaged")),
             "policy": policy,
@@ -1634,7 +1634,7 @@ def _discover_desktop_windows_impl(
                         found.setdefault("desktop_tier", desktop_tier)
                         found.setdefault("backend", mod_name)
                         found.setdefault("query", query)
-                        found.setdefault("cul_cli_available", cul_cli_available)
+                        found.setdefault("ghost_hands_cli_available", ghost_hands_cli_available)
                         found.setdefault("policy", policy)
                         return found
                     if isinstance(found, list):
@@ -1645,7 +1645,7 @@ def _discover_desktop_windows_impl(
                             "backend": mod_name,
                             "windows": found,
                             "query": query,
-                            "cul_cli_available": cul_cli_available,
+                            "ghost_hands_cli_available": ghost_hands_cli_available,
                             "policy": policy,
                             "guidance": f"Enumerated {len(found)} window(s) via {mod_name}.{fn_name}.",
                         }
@@ -1684,7 +1684,7 @@ def _discover_desktop_windows_impl(
                             "backend": f"{mod_name}.DesktopMatrix",
                             "windows": windows,
                             "query": query,
-                            "cul_cli_available": cul_cli_available,
+                            "ghost_hands_cli_available": ghost_hands_cli_available,
                             "policy": policy,
                             "guidance": f"Enumerated {len(windows)} window(s) via DesktopMatrix.{method_name}.",
                         }
@@ -1694,7 +1694,7 @@ def _discover_desktop_windows_impl(
 
     guidance = (
         "Native Ghost Hands binary detected; use fractalpus.ghost_hands.desktop_matrix for live window handles."
-        if cul_cli_available
+        if ghost_hands_cli_available
         else "Install prebuilt ghost-hands-cli or ghost-handsd and enable fractalpus.ghost_hands.desktop_matrix for live window discovery."
     )
     error_msg = f"{guidance} Backend errors: {'; '.join(errors)}" if errors else guidance
@@ -1706,7 +1706,7 @@ def _discover_desktop_windows_impl(
         "backend": "autonomic_bootstrap",
         "windows": [],
         "query": query,
-        "cul_cli_available": cul_cli_available,
+        "ghost_hands_cli_available": ghost_hands_cli_available,
         "policy": policy,
         "error": error_msg,
         "errors": errors,
@@ -1733,8 +1733,8 @@ def capture_desktop_surface(
     )
     _emit_bootstrap_decision_effect(
         action="capture_desktop_surface",
-        consumer_id="cul.bootstrap.surface_capture_consumer",
-        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:capture_desktop_surface",
+        consumer_id="ghost_hands.bootstrap.surface_capture_consumer",
+        activation_mechanism="fractalpus/ghost_hands/autonomic_bootstrap.py:capture_desktop_surface",
         before="surface_uncaptured",
         after=f"ok={bool(res.get('ok'))}:captured={bool(res.get('captured'))}:{res.get('backend')}",
         receipt_id=f"capture:{res.get('desktop_tier')}:{int(bool(res.get('captured')))}",
@@ -1906,8 +1906,8 @@ def dispatch_hands_desktop(
     provenance, effective, is_dry_run = _classify_dispatch_effect(res, dry_run=dry_run)
     _emit_bootstrap_decision_effect(
         action="dispatch_hands_desktop",
-        consumer_id="cul.bootstrap.desktop_dispatch_consumer",
-        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:dispatch_hands_desktop",
+        consumer_id="ghost_hands.bootstrap.desktop_dispatch_consumer",
+        activation_mechanism="fractalpus/ghost_hands/autonomic_bootstrap.py:dispatch_hands_desktop",
         before="desktop_idle",
         after=f"ok={bool(res.get('ok'))}:backend={res.get('backend')}",
         receipt_id=f"desktop:{res.get('desktop_tier')}:{act_count}",
@@ -2144,8 +2144,8 @@ def dispatch_hands_browse(
     provenance, effective, is_dry_run = _classify_dispatch_effect(res, dry_run=dry_run)
     _emit_bootstrap_decision_effect(
         action="dispatch_hands_browse",
-        consumer_id="cul.bootstrap.browser_dispatch_consumer",
-        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:dispatch_hands_browse",
+        consumer_id="ghost_hands.bootstrap.browser_dispatch_consumer",
+        activation_mechanism="fractalpus/ghost_hands/autonomic_bootstrap.py:dispatch_hands_browse",
         before="browser_idle",
         after=f"ok={bool(res.get('ok'))}:allowed={allowed_count}:paused={paused_count}",
         receipt_id=f"browse:{res.get('mode')}:{allowed_count}",
@@ -2491,8 +2491,8 @@ def dispatch_hands_act(
     provenance, effective, is_dry_run = _classify_dispatch_effect(res, dry_run=dry_run)
     _emit_bootstrap_decision_effect(
         action="dispatch_hands_act",
-        consumer_id="cul.bootstrap.universal_act_consumer",
-        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:dispatch_hands_act",
+        consumer_id="ghost_hands.bootstrap.universal_act_consumer",
+        activation_mechanism="fractalpus/ghost_hands/autonomic_bootstrap.py:dispatch_hands_act",
         before="goal_unrouted",
         after=f"ok={bool(res.get('ok'))}:surface={resolved_surface}:{res.get('backend')}",
         receipt_id=f"act:{resolved_surface}:{int(bool(res.get('ok')))}",
@@ -2677,8 +2677,8 @@ def dispatch_hands_attach(
     res = _dispatch_hands_attach_impl(port=port, host=host)
     _emit_bootstrap_decision_effect(
         action="dispatch_hands_attach",
-        consumer_id="cul.bootstrap.cdp_attach_consumer",
-        activation_mechanism="fractalpus/cul/autonomic_bootstrap.py:dispatch_hands_attach",
+        consumer_id="ghost_hands.bootstrap.cdp_attach_consumer",
+        activation_mechanism="fractalpus/ghost_hands/autonomic_bootstrap.py:dispatch_hands_attach",
         before="cdp_unprobed",
         after=f"cdp_live={bool(res.get('cdp_live'))}",
         receipt_id=f"attach:{port}:{int(bool(res.get('cdp_live')))}",

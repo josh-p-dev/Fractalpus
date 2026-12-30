@@ -471,10 +471,10 @@ _SCAN_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
         "Forbidden .ops/captures/ private capture path detected",
     ),
     (
-        "AIRGAP_CUL_CAPTURE",
+        "AIRGAP_GH_CAPTURE",
         "airgap",
-        re.compile(r"\.cul-capture\.(?:png|mp4)\b", re.IGNORECASE),
-        "Forbidden local capture media (*.cul-capture.png/*.cul-capture.mp4) detected",
+        re.compile(r"\.gh-capture\.(?:png|mp4)\b", re.IGNORECASE),
+        "Forbidden local capture media (*.gh-capture.png/*.gh-capture.mp4) detected",
     ),
 )
 

@@ -20,12 +20,12 @@ from typing import Any, Self
 
 import pytest
 
-from fractalpus.ghost_hands import culd_client, daemon_supervisor, desktop_matrix
-from fractalpus.ghost_hands.culd_client import (
+from fractalpus.ghost_hands import daemon_client, daemon_supervisor, desktop_matrix
+from fractalpus.ghost_hands.daemon_client import (
     INPUT_BATCH_MAGIC,
     INPUT_BATCH_VERSION,
     SHM_HEADER_SIZE,
-    CuldClient,
+    DaemonClient,
     ShmRingReader,
     _emit_decision_effect,
     decode_input_batch,
@@ -48,7 +48,7 @@ from fractalpus.ghost_hands.desktop_matrix import (
     InputActionSpec,
     _subprocess_creation_kwargs,
 )
-from fractalpus.ghost_hands.errors import CulError, PermissionDeniedError
+from fractalpus.ghost_hands.errors import GhostHandsError, PermissionDeniedError
 from fractalpus.mcp_server import ghost_hands_tools
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -188,7 +188,7 @@ def test_cleanup_stale_legacy_binaries_only_when_primary_exists(tmp_path: Path) 
     d_absent = tmp_path / "absent_primary"
     d_absent.mkdir()
     culd_absent = d_absent / "culd.exe"
-    cli_absent = d_absent / "cul_cli.exe"
+    cli_absent = d_absent / "ghost_hands_cli.exe"
     culd_absent.write_bytes(b"legacy-culd")
     cli_absent.write_bytes(b"legacy-cli")
 
@@ -201,7 +201,7 @@ def test_cleanup_stale_legacy_binaries_only_when_primary_exists(tmp_path: Path) 
     d_present.mkdir()
     primary = d_present / "ghost-handsd.exe"
     culd_present = d_present / "culd.exe"
-    cli_present = d_present / "cul_cli.exe"
+    cli_present = d_present / "ghost_hands_cli.exe"
     primary.write_bytes(b"primary")
     culd_present.write_bytes(b"legacy-culd")
     cli_present.write_bytes(b"legacy-cli")
@@ -322,7 +322,7 @@ def test_daemon_transport_selection_pipe_first_and_tcp_fallback(
     monkeypatch.setattr(daemon_supervisor, "probe_daemon_version", lambda *a, **kw: dict(version_info))
     monkeypatch.setattr(daemon_supervisor, "cleanup_stale_legacy_binaries", lambda **kw: [])
     monkeypatch.setattr(daemon_supervisor.subprocess, "Popen", _FakeProc)
-    monkeypatch.setattr(daemon_supervisor, "CuldClient", _FakeClient)
+    monkeypatch.setattr(daemon_supervisor, "DaemonClient", _FakeClient)
     monkeypatch.setattr(daemon_supervisor, "_Win32JobObject", lambda: SimpleNamespace(is_active=False, close=lambda: None))
 
     sup = GhostHandsDaemonSupervisor(
@@ -374,7 +374,7 @@ def test_ensure_persistent_daemon_rejects_non_loopback_bind_addr() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. culd_client.py (B2, B4, B12)
+# 2. daemon_client.py (B2, B4, B12)
 # ---------------------------------------------------------------------------
 
 
@@ -423,7 +423,7 @@ def test_input_batch_over_real_loopback_tcp_binary_and_json() -> None:
         return {"accepted": True, "op": req["op"]}
 
     with _LoopbackJsonRpcServer(_handler) as srv:
-        with CuldClient(host=srv.host, port=srv.port, timeout=2.0) as client:
+        with DaemonClient(host=srv.host, port=srv.port, timeout=2.0) as client:
             res_bin = client.input_batch(actions, channel="post_message", binary=True)
             res_json = client.input_batch(actions, channel="post_message", binary=False)
 
@@ -489,7 +489,7 @@ def test_async_decision_effect_does_not_block_and_flushes(
             recorded.append(item["phase"])
         return len(items)
 
-    monkeypatch.setattr(culd_client, "_write_effect_batch", _slow_write)
+    monkeypatch.setattr(daemon_client, "_write_effect_batch", _slow_write)
 
     t0 = time.monotonic()
     res = _emit_decision_effect(
@@ -505,7 +505,7 @@ def test_async_decision_effect_does_not_block_and_flushes(
     assert elapsed < 0.08, f"hot path blocked for {elapsed:.3f}s"
 
     flush_decision_effects(timeout=2.0)
-    assert "cul:test_nonblock" in recorded
+    assert "ghost_hands:test_nonblock" in recorded
 
 
 # ---------------------------------------------------------------------------
@@ -513,7 +513,7 @@ def test_async_decision_effect_does_not_block_and_flushes(
 # ---------------------------------------------------------------------------
 
 
-def test_desktop_matrix_routes_via_culd_client_without_subprocess(
+def test_desktop_matrix_routes_via_daemon_client_without_subprocess(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -568,12 +568,12 @@ def test_desktop_matrix_routes_via_culd_client_without_subprocess(
             return {"ok": True, "count": len(actions), "channel": channel, "binary": binary}
 
     def _forbid_subprocess(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("subprocess.run must not be called when CuldClient is attached")
+        raise AssertionError("subprocess.run must not be called when DaemonClient is attached")
 
     monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
 
     dm = DesktopMatrix(
-        culd_client=_FakeCuld(),  # type: ignore[arg-type]
+        daemon_client=_FakeCuld(),  # type: ignore[arg-type]
         kill_switch_path=tmp_path / "no_kill_switch",
         auto_start_daemon=False,
     )
@@ -629,7 +629,7 @@ def test_dispatch_input_batch_fail_closed_guards(tmp_path: Path) -> None:
     with pytest.raises(PermissionDeniedError):
         dm_no_client.dispatch_input_batch([fg_spec], arm_foreground_copilot=False)
 
-    with pytest.raises(CulError, match="persistent culd connection"):
+    with pytest.raises(GhostHandsError, match="persistent daemon connection"):
         dm_no_client.dispatch_input_batch([normal_spec])
 
 

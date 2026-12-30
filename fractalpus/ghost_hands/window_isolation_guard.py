@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Self
 
-from fractalpus.ghost_hands.errors import CulError
+from fractalpus.ghost_hands.errors import GhostHandsError
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -59,7 +59,7 @@ _PRIVATE_OSC_RPC_BYPASS_RE = re.compile(
 # ---------------------------------------------------------------------------
 
 
-class WindowIsolationError(CulError):
+class WindowIsolationError(GhostHandsError):
     """Base error for window/desktop isolation guard failures."""
 
     code: str = "window_isolation_error"

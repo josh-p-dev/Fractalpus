@@ -400,7 +400,7 @@ def _render_hook_injection_text(
 def _reflex_cache_key(root: Path, resolved_ops: Path) -> tuple[Any, ...]:
     watched = (
         resolved_ops / "ghost_hands_probe.json",
-        resolved_ops / "cul_outcomes.jsonl",
+        resolved_ops / "ghost_hands_outcomes.jsonl",
         resolved_ops / "jev_receipts.jsonl",
         resolved_ops / "cognitive_traces.jsonl",
         resolved_ops / "fractalpus.json",
@@ -583,9 +583,9 @@ def _apply_triage_signals_to_portal(
         extra_skills.append(
             SkillReflexEntry(
                 skill_id="experiential-ui-oracle",
-                trigger_reason="Changed surface requires synthetic/local-only CUL + eval_firewall TDD_THEATER check.",
+                trigger_reason="Changed surface requires synthetic/local-only Ghost Hands + eval_firewall TDD_THEATER check.",
                 priority=96 if requires_ui else 90,
-                micro_instruction="Route UI/runtime checks through CulSessionPool.run_experiential_tdd_theater_check (Hard Privacy Rail).",
+                micro_instruction="Route UI/runtime checks through GhostHandsSessionPool.run_experiential_tdd_theater_check (Hard Privacy Rail).",
                 backing_organs=("ghost_hands_browser", "patch_tournament"),
                 source="jev_triage_reflex",
             )
@@ -815,7 +815,7 @@ def compose_portal_with_triage_and_oracle(
     force_experiential: bool = False,
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Compose portal reflexes from Jev System-1 triage and run CUL + eval_firewall oracle when triggered."""
+    """Compose portal reflexes from Jev System-1 triage and run Ghost Hands + eval_firewall oracle when triggered."""
     from fractalpus.jev_triage_reflex import (
         build_portal_triage_signals,
         run_jev_triage_reflex,
@@ -832,10 +832,10 @@ def compose_portal_with_triage_and_oracle(
 
     def _run_oracle(sig: Mapping[str, Any]) -> dict[str, Any]:
         nonlocal oracle_receipt_dict
-        from fractalpus.cul_pool import CulSessionPool
+        from fractalpus.ghost_hands_pool import GhostHandsSessionPool
 
         owns_pool = pool is None
-        active_pool = pool if pool is not None else CulSessionPool(
+        active_pool = pool if pool is not None else GhostHandsSessionPool(
             kill_switch_path=root / ".ops" / "ghost_hands_kill_switch",
             telemetry_path=None,
             allow_simulated=False,

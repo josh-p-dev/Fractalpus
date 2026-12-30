@@ -77,7 +77,7 @@ _TEXT_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
-    ("capture_file_ref", re.compile(r"\.cul-capture\.", re.IGNORECASE)),
+    ("capture_file_ref", re.compile(r"\.gh-capture\.", re.IGNORECASE)),
     ("capture_dir_ref", re.compile(r"\.ops[\\/]+captures[\\/]", re.IGNORECASE)),
 )
 

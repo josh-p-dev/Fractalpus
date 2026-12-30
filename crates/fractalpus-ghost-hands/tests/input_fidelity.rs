@@ -992,7 +992,7 @@ mod windows_live_tests {
     impl OwnedTestWindow {
         fn new(title: &str, x: i32, y: i32, width: i32, height: i32) -> Self {
             let id = CLASS_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let class_name = format!("FractalpusCulFidelity_{id}");
+            let class_name = format!("FractalpusGhostHandsFidelity_{id}");
             let class_name_w = wide(&class_name);
             let title_w = wide(title);
             let state = Arc::new(WindowState {
@@ -1293,7 +1293,7 @@ mod windows_live_tests {
     #[test]
     fn live_sendinput_mouse_variants_and_drag() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let win = OwnedTestWindow::new("Fractalpus CUL Fidelity Mouse", 120, 120, 360, 280);
+        let win = OwnedTestWindow::new("Fractalpus Ghost Hands Fidelity Mouse", 120, 120, 360, 280);
         win.focus();
 
         let mut adapter = make_adapter(win.hwnd());
@@ -1464,7 +1464,7 @@ mod windows_live_tests {
     #[test]
     fn live_sendinput_key_chord_and_type_unicode_throughput() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let win = OwnedTestWindow::new("Fractalpus CUL Fidelity Keys", 120, 120, 360, 280);
+        let win = OwnedTestWindow::new("Fractalpus Ghost Hands Fidelity Keys", 120, 120, 360, 280);
         win.focus();
 
         let mut adapter = make_adapter(win.hwnd());
@@ -1568,8 +1568,8 @@ mod windows_live_tests {
     #[test]
     fn live_dispatch_in_isolated_desktop_skips_fg_and_preemption() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let target = OwnedTestWindow::new("Fractalpus CUL Isolated Target", 120, 120, 320, 240);
-        let other = OwnedTestWindow::new("Fractalpus CUL Other FG", 480, 120, 240, 180);
+        let target = OwnedTestWindow::new("Fractalpus Ghost Hands Isolated Target", 120, 120, 320, 240);
+        let other = OwnedTestWindow::new("Fractalpus Ghost Hands Other FG", 480, 120, 240, 180);
         other.focus();
 
         let mut adapter = make_adapter(target.hwnd());
@@ -1590,8 +1590,8 @@ mod windows_live_tests {
     #[test]
     fn live_window_message_background_delivery_zero_focus_steal() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let bg_win = OwnedTestWindow::new("Fractalpus CUL BG Window", 80, 80, 300, 220);
-        let fg_win = OwnedTestWindow::new("Fractalpus CUL FG Window", 420, 80, 300, 220);
+        let bg_win = OwnedTestWindow::new("Fractalpus Ghost Hands BG Window", 80, 80, 300, 220);
+        let fg_win = OwnedTestWindow::new("Fractalpus Ghost Hands FG Window", 420, 80, 300, 220);
         fg_win.focus();
 
         let fg_before = unsafe { GetForegroundWindow() };
@@ -1696,7 +1696,7 @@ mod windows_live_tests {
     #[test]
     fn live_sendinput_fail_closed_safety_gates() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let win = OwnedTestWindow::new("Fractalpus CUL Fidelity Safety", 120, 120, 320, 240);
+        let win = OwnedTestWindow::new("Fractalpus Ghost Hands Fidelity Safety", 120, 120, 320, 240);
         win.focus();
 
         let live_mods = WinSendInputAdapter::current_modifier_state();
@@ -1772,7 +1772,7 @@ mod windows_live_tests {
     #[test]
     fn live_sendinput_sustained_hold_and_bg_key_edges() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let win = OwnedTestWindow::new("Fractalpus CUL Fidelity Hold", 120, 120, 360, 280);
+        let win = OwnedTestWindow::new("Fractalpus Ghost Hands Fidelity Hold", 120, 120, 360, 280);
         win.focus();
 
         let mut adapter = make_adapter(win.hwnd());
@@ -1900,7 +1900,7 @@ mod windows_live_tests {
         assert!(!key_is_down(0x43), "key 0x43 must not remain stuck");
 
         // 6. WindowMessageAdapter::new_live background KeyDown + KeyUp with zero focus steal.
-        let bg_win = OwnedTestWindow::new("Fractalpus CUL BG Key Edges", 480, 120, 300, 220);
+        let bg_win = OwnedTestWindow::new("Fractalpus Ghost Hands BG Key Edges", 480, 120, 300, 220);
         win.focus();
         let fg_before = unsafe { GetForegroundWindow() };
         assert_eq!(fg_before, win.hwnd(), "fg window must hold focus");

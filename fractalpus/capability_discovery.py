@@ -1383,13 +1383,13 @@ def analyze_primitive_gaps(
             "fractalpus discover --export-bridges",
         )
 
-    # 9. cul_visual_qa (Ghost Hands)
-    gh_ops = _resolve_ops_dir(root, filename="cul.json")
-    gh_cfg = cfg.get("ghost_hands") or cfg.get("cul") or {}
-    if gh_cfg.get("enabled") or (gh_ops / "cul.json").is_file():
+    # 9. gh_visual_qa (Ghost Hands)
+    gh_ops = _resolve_ops_dir(root, filename="ghost_hands.json")
+    gh_cfg = cfg.get("ghost_hands") or cfg.get("ghost_hands") or {}
+    if gh_cfg.get("enabled") or (gh_ops / "ghost_hands.json").is_file():
         _add(
             "p2",
-            "cul_visual_qa",
+            "gh_visual_qa",
             "configured",
             "Ghost Hands visual QA is configured for desktop/window verification.",
             "ghost_hands config present",
@@ -1398,7 +1398,7 @@ def analyze_primitive_gaps(
     else:
         _add(
             "p2",
-            "cul_visual_qa",
+            "gh_visual_qa",
             "under_utilized",
             "Ghost Hands visual QA is not configured (optional unless verifying desktop/GUI apps).",
             "no ghost_hands config in .ops/fractalpus.json",

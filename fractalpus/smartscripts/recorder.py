@@ -7,7 +7,7 @@ Pure Python 3.10+ stdlib implementation providing:
   ``fractalpus.skill_compiler`` (``VerificationReceipt``, ``TrajectoryStep``,
   ``WorkflowTrajectory``).
 - ``TrajectoryRecorder`` context manager for recording shell commands, Python
-  callables, CUL actions, and deterministic assertions.
+  callables, Ghost Hands actions, and deterministic assertions.
 - Multi-step CLI session helpers (``start_session``, ``append_session_step``,
   ``finish_session``) backed by JSON session state files.
 """
@@ -69,7 +69,7 @@ __all__ = [
 ]
 
 VALID_STEP_KINDS: frozenset[str] = frozenset(
-    {"shell", "python_callable", "cul_action", "assertion"}
+    {"shell", "python_callable", "gh_action", "assertion"}
 )
 PROVENANCE_LIVE: str = "live_execution"
 PROVENANCE_SYNTHETIC: str = "synthetic_test"
@@ -1001,7 +1001,7 @@ class RecordedTrajectory:
                         metadata=step_metadata,
                     )
                 )
-            elif step.step_kind == "cul_action":
+            elif step.step_kind == "gh_action":
                 is_browser = (
                     step.modality == "browser"
                     or any(k in step.params for k in browser_param_keys)
@@ -1330,7 +1330,7 @@ class TrajectoryRecorder:
         self.steps.append(step)
         return step
 
-    def record_cul_action(
+    def record_gh_action(
         self,
         action: str,
         params: dict[str, Any],
@@ -1345,8 +1345,8 @@ class TrajectoryRecorder:
         stdout = json.dumps(out, sort_keys=True, default=str) if out else ""
         step = RecordedStep(
             step_index=self._next_step_index(),
-            step_kind="cul_action",
-            modality="cul",
+            step_kind="gh_action",
+            modality="ghost_hands",
             action=str(action),
             params=copy.deepcopy(params),
             exit_code=int(exit_code),
@@ -1445,7 +1445,7 @@ class TrajectoryRecorder:
         now = _utc_now_iso()
         step = RecordedStep(
             step_index=self._next_step_index(),
-            step_kind="cul_action",
+            step_kind="gh_action",
             modality="desktop",
             action=action_name,
             params=step_params,
@@ -1537,7 +1537,7 @@ class TrajectoryRecorder:
         now = _utc_now_iso()
         step = RecordedStep(
             step_index=self._next_step_index(),
-            step_kind="cul_action",
+            step_kind="gh_action",
             modality="browser",
             action=action_name,
             params=step_params,
@@ -1714,7 +1714,7 @@ class TrajectoryRecorder:
         now = _utc_now_iso()
         step = RecordedStep(
             step_index=self._next_step_index(),
-            step_kind="cul_action",
+            step_kind="gh_action",
             modality="smartscript",
             action=f"smartscript:{clean_action}",
             params=step_params,
@@ -1822,7 +1822,7 @@ class TrajectoryRecorder:
         now = _utc_now_iso()
         step = RecordedStep(
             step_index=self._next_step_index(),
-            step_kind="cul_action",
+            step_kind="gh_action",
             modality=modality,
             action=clean_action,
             params=step_params,

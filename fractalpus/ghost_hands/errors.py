@@ -1,4 +1,4 @@
-"""Typed exception hierarchy and predicates for the Computer Use Layer (CUL)."""
+"""Typed exception hierarchy and predicates for the Computer Use Layer (Ghost Hands)."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ def _emit_error_decision_effect(
         }
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             latency_ms=float(latency_ms),
@@ -70,10 +70,10 @@ def _emit_error_decision_effect(
         _EMIT_GUARD.active = False
 
 
-class CulError(RuntimeError):
+class GhostHandsError(RuntimeError):
     """Base exception for all Computer Use Layer errors."""
 
-    code: str = "cul_error"
+    code: str = "ghost_hands_error"
     retryable: bool = False
     terminal: bool = False
 
@@ -88,17 +88,17 @@ class CulError(RuntimeError):
         self.code: str = code if code is not None else self.__class__.code
         self.details: dict[str, Any] = dict(details) if details is not None else {}
         _emit_error_decision_effect(
-            action="CulError.__init__",
-            consumer_id="cul.error_handler.exception_consumer",
-            activation_mechanism="fractalpus/cul/errors.py:CulError.__init__",
+            action="GhostHandsError.__init__",
+            consumer_id="ghost_hands.error_handler.exception_consumer",
+            activation_mechanism="fractalpus/ghost_hands/errors.py:GhostHandsError.__init__",
             before="unclassified_failure",
             after=f"classified:{self.code}",
-            receipt_id=f"cul_err:{self.code}",
+            receipt_id=f"ghost_hands_err:{self.code}",
             effective=True,
         )
 
 
-class RetryableUIError(CulError):
+class RetryableUIError(GhostHandsError):
     """UI error that may succeed if the observation or action is retried."""
 
     code: str = "retryable_ui_error"
@@ -118,7 +118,7 @@ class TransientUIError(RetryableUIError):
     code: str = "transient_ui_error"
 
 
-class TerminalUIError(CulError):
+class TerminalUIError(GhostHandsError):
     """UI error that cannot be resolved by retrying the same action."""
 
     code: str = "terminal_ui_error"
@@ -145,12 +145,12 @@ class PermissionDeniedError(TerminalUIError):
 
 
 class KillSwitchError(TerminalUIError):
-    """Raised when the CUL kill switch is engaged and halts execution."""
+    """Raised when the Ghost Hands kill switch is engaged and halts execution."""
 
     code: str = "kill_switch"
 
 
-class BudgetExhaustedError(CulError):
+class BudgetExhaustedError(GhostHandsError):
     """Raised when an execution or paid-tier budget has been exhausted."""
 
     code: str = "budget_exhausted"
@@ -159,8 +159,8 @@ class BudgetExhaustedError(CulError):
     blocks_paid_tier_only: bool = True
 
 
-class BridgeError(CulError):
-    """Base exception for transport and framing errors in the CUL bridge."""
+class BridgeError(GhostHandsError):
+    """Base exception for transport and framing errors in the Ghost Hands bridge."""
 
     code: str = "bridge_error"
 
@@ -178,13 +178,13 @@ class BridgeBackpressureError(BridgeError):
 
 
 def is_terminal_error(exc: BaseException) -> bool:
-    """Return True if *exc* is a terminal CUL error."""
+    """Return True if *exc* is a terminal Ghost Hands error."""
     t0 = time.perf_counter()
-    matched = isinstance(exc, CulError) and bool(exc.terminal)
+    matched = isinstance(exc, GhostHandsError) and bool(exc.terminal)
     _emit_error_decision_effect(
         action="is_terminal_error",
-        consumer_id="cul.error_handler.retry_policy_consumer",
-        activation_mechanism="fractalpus/cul/errors.py:is_terminal_error",
+        consumer_id="ghost_hands.error_handler.retry_policy_consumer",
+        activation_mechanism="fractalpus/ghost_hands/errors.py:is_terminal_error",
         before="exception_received",
         after=f"terminal:{matched}:{getattr(exc, 'code', type(exc).__name__)}",
         receipt_id=f"is_terminal_error:{type(exc).__name__}:{matched}",
@@ -195,13 +195,13 @@ def is_terminal_error(exc: BaseException) -> bool:
 
 
 def is_retryable_error(exc: BaseException) -> bool:
-    """Return True if *exc* is a retryable CUL error."""
+    """Return True if *exc* is a retryable Ghost Hands error."""
     t0 = time.perf_counter()
-    matched = isinstance(exc, CulError) and bool(exc.retryable)
+    matched = isinstance(exc, GhostHandsError) and bool(exc.retryable)
     _emit_error_decision_effect(
         action="is_retryable_error",
-        consumer_id="cul.error_handler.retry_policy_consumer",
-        activation_mechanism="fractalpus/cul/errors.py:is_retryable_error",
+        consumer_id="ghost_hands.error_handler.retry_policy_consumer",
+        activation_mechanism="fractalpus/ghost_hands/errors.py:is_retryable_error",
         before="exception_received",
         after=f"retryable:{matched}:{getattr(exc, 'code', type(exc).__name__)}",
         receipt_id=f"is_retryable_error:{type(exc).__name__}:{matched}",
@@ -217,8 +217,8 @@ def is_budget_error(exc: BaseException) -> bool:
     matched = isinstance(exc, BudgetExhaustedError)
     _emit_error_decision_effect(
         action="is_budget_error",
-        consumer_id="cul.error_handler.retry_policy_consumer",
-        activation_mechanism="fractalpus/cul/errors.py:is_budget_error",
+        consumer_id="ghost_hands.error_handler.retry_policy_consumer",
+        activation_mechanism="fractalpus/ghost_hands/errors.py:is_budget_error",
         before="exception_received",
         after=f"budget:{matched}:{getattr(exc, 'code', type(exc).__name__)}",
         receipt_id=f"is_budget_error:{type(exc).__name__}:{matched}",
@@ -229,7 +229,7 @@ def is_budget_error(exc: BaseException) -> bool:
 
 
 __all__ = [
-    "CulError",
+    "GhostHandsError",
     "RetryableUIError",
     "StaleLocatorError",
     "TransientUIError",

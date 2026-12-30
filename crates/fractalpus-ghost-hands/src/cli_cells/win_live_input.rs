@@ -18,7 +18,7 @@ pub(crate) fn run_input(args: &InputCliArgs, universal: UniversalInputAction) ->
     let _owned_guard: Option<OwnedDemoWindow>;
     let target_hwnd_isize: isize;
     match args.hwnd {
-        HwndArg::OwnedDemo => match OwnedDemoWindow::create(COLOR_BLUE, "Fractalpus CUL Input Demo")
+        HwndArg::OwnedDemo => match OwnedDemoWindow::create(COLOR_BLUE, "Fractalpus Ghost Hands Input Demo")
         {
             Ok(w) => {
                 target_hwnd_isize = w.hwnd_isize();

@@ -8,21 +8,21 @@ from typing import Any
 import pytest
 
 from fractalpus.cli import main as cli_main
-from fractalpus.cul.selector_migration.migrator import (
+from fractalpus.ghost_hands.selector_migration.migrator import (
     RecoveryProposal,
     SelectorDriftError,
     ShadowReplayResult,
     heal_and_migrate_selector,
     run_smartscript_with_migrations,
 )
-from fractalpus.cul.selector_migration.registry import (
+from fractalpus.ghost_hands.selector_migration.registry import (
     MigrationNotFoundError,
     MigrationStateError,
     SelectorMigrationRegistry,
     StoreIntegrityError,
     verify_store,
 )
-from fractalpus.cul.selector_migration.rollback import (
+from fractalpus.ghost_hands.selector_migration.rollback import (
     rollback_migration,
     verify_backup_snapshot,
 )

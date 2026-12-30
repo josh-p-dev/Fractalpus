@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from fractalpus.cli import main as cli_main
-from fractalpus.cul.tier_b_policy import (
+from fractalpus.ghost_hands.tier_b_policy import (
     ActionClass,
     ActionContext,
     ApprovalRequest,
@@ -657,7 +657,7 @@ def test_cli_cul_policy_end_to_end(
     # evaluate
     rc = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "evaluate",
             "--url",
             "https://checkout.stripe.com/pay",
@@ -676,7 +676,7 @@ def test_cli_cul_policy_end_to_end(
     # approve (tui)
     rc = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "approve",
             "--channel",
             "tui",
@@ -698,7 +698,7 @@ def test_cli_cul_policy_end_to_end(
     # reject (tui)
     rc = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "approve",
             "--channel",
             "tui",
@@ -719,7 +719,7 @@ def test_cli_cul_policy_end_to_end(
     # take_control (tui)
     rc = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "approve",
             "--channel",
             "tui",
@@ -740,7 +740,7 @@ def test_cli_cul_policy_end_to_end(
     # approve (voice)
     rc = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "approve",
             "--channel",
             "voice",
@@ -761,7 +761,7 @@ def test_cli_cul_policy_end_to_end(
     # ambiguous (voice)
     rc = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "approve",
             "--channel",
             "voice",
@@ -783,7 +783,7 @@ def test_cli_cul_policy_end_to_end(
     # status
     rc = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "status",
             "--audit-log",
             str(audit_path),
@@ -802,7 +802,7 @@ def test_cli_subprocess_discovery() -> None:
             sys.executable,
             "-m",
             "fractalpus",
-            "cul-policy",
+            "gh-policy",
             "evaluate",
             "--url",
             "https://example.com",

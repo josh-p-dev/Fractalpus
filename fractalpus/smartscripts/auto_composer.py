@@ -421,7 +421,7 @@ _PORT_SYNONYMS: dict[str, tuple[str, ...]] = {
         "automation",
         "click",
         "ui",
-        "cul",
+        "ghost_hands",
     ),
 }
 

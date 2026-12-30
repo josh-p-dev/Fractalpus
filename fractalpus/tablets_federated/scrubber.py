@@ -174,8 +174,8 @@ _LINK_LOCAL_IPV4_RE = re.compile(
     + r")(?![0-9.])"
 )
 
-_CUL_CAPTURE_RE = re.compile(
-    r"\." + "cul" + "-" + "cap" + "ture" + r"\.[A-Za-z0-9]{1,10}\b",
+_GH_CAPTURE_RE = re.compile(
+    r"\." + "ghost_hands" + "-" + "cap" + "ture" + r"\.[A-Za-z0-9]{1,10}\b",
     re.IGNORECASE,
 )
 _OPS_CAPTURES_PATH_RE = re.compile(
@@ -370,7 +370,7 @@ def _scan_text_extra(
             )
             break
 
-    if _CUL_CAPTURE_RE.search(text):
+    if _GH_CAPTURE_RE.search(text):
         violations.append(
             TabletHygieneViolation(
                 source="tablet_scrubber",
@@ -501,7 +501,7 @@ def _redact_text(text: str, compiled_custom: list[re.Pattern[str]]) -> str:
     for code, pattern, _ in _SECRET_PATTERNS:
         result = pattern.sub(f"[REDACTED:{code}]", result)
 
-    result = _CUL_CAPTURE_RE.sub("[REDACTED:hard_privacy_rail_capture_file]", result)
+    result = _GH_CAPTURE_RE.sub("[REDACTED:hard_privacy_rail_capture_file]", result)
     result = _OPS_CAPTURES_PATH_RE.sub(
         lambda m: (
             (m.group(0)[0] if m.group(0) and m.group(0)[0] not in (".", "/", "\\") else "")

@@ -1,4 +1,4 @@
-"""Deterministic-first 4-tier CUL modality router and ModalityRouter adapters."""
+"""Deterministic-first 4-tier Ghost Hands modality router and ModalityRouter adapters."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from fractalpus.ghost_hands.element_store import ElementSearchHit, ElementStore
 from fractalpus.ghost_hands.errors import (
     AuthGateError,
     BudgetExhaustedError,
-    CulError,
+    GhostHandsError,
     PermissionDeniedError,
     RetryableUIError,
     TerminalUIError,
@@ -68,10 +68,10 @@ __all__ = [
     "JEV_PYRAMID_7TILE_COST_USD",
     "estimate_jev_cost_usd",
     "is_hosted_jev_configured",
-    "CulTier",
-    "CulRouteStats",
+    "GhostHandsTier",
+    "GhostHandsRouteStats",
     "CulRouteResult",
-    "CulModalityRouter",
+    "GhostHandsModalityRouter",
     "make_modality_router_adapters",
     "build_ghost_hands_facade",
 ]
@@ -167,7 +167,7 @@ def _emit_modality_router_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul_modality:{action}",
+            phase=f"ghost_hands_modality:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -362,7 +362,7 @@ def _extract_engine_escalation(res: Any) -> tuple[bool, str]:
     return False, ""
 
 
-class CulTier(IntEnum):
+class GhostHandsTier(IntEnum):
     """Ordered Computer Use Layer tiers from cached locator to vision fallback."""
 
     CACHED_LOCATOR = 0
@@ -372,10 +372,10 @@ class CulTier(IntEnum):
 
 
 @dataclass
-class CulRouteStats:
-    """Telemetry snapshot recorded for a single CUL routing invocation."""
+class GhostHandsRouteStats:
+    """Telemetry snapshot recorded for a single Ghost Hands routing invocation."""
 
-    selected_tier: CulTier | None = None
+    selected_tier: GhostHandsTier | None = None
     attempts: int = 0
     tier0_calls: int = 0
     tier1_calls: int = 0
@@ -433,11 +433,11 @@ class CulRouteStats:
 
 @dataclass
 class CulRouteResult:
-    """Result returned by :meth:`CulModalityRouter.route`."""
+    """Result returned by :meth:`GhostHandsModalityRouter.route`."""
 
-    selected_tier: CulTier | None
+    selected_tier: GhostHandsTier | None
     value: Any
-    stats: CulRouteStats
+    stats: GhostHandsRouteStats
     element_hit: ElementSearchHit | None = None
     error: Exception | None = None
 
@@ -480,9 +480,9 @@ class CulRouteResult:
         return self.stats.escalations
 
 
-def _attach_route_stats(exc: BaseException, stats: CulRouteStats) -> None:
-    """Attach route telemetry to CulError.details without overwriting existing data."""
-    if isinstance(exc, CulError):
+def _attach_route_stats(exc: BaseException, stats: GhostHandsRouteStats) -> None:
+    """Attach route telemetry to GhostHandsError.details without overwriting existing data."""
+    if isinstance(exc, GhostHandsError):
         exc.details.setdefault("route_stats", stats.to_dict())
 
 
@@ -493,7 +493,7 @@ def _has_bridge_transport(bridge: NativeBridge) -> bool:
     )
 
 
-class CulModalityRouter:
+class GhostHandsModalityRouter:
     """Routes UI queries across Tier 0-3 with origin pinning, leases, and budgets."""
 
     def __init__(
@@ -516,7 +516,7 @@ class CulModalityRouter:
         enable_tier0_writeback: bool = True,
         default_min_confidence: float = 0.80,
         tier3_estimated_cost_usd: float = JEV_VISION_CALL_COST_USD,
-        worker_id_default: str = "cul-worker",
+        worker_id_default: str = "ghost_hands-worker",
         prefer_vision_s1: bool | None = None,
     ) -> None:
         self.element_store = element_store
@@ -555,10 +555,10 @@ class CulModalityRouter:
         self.prefer_vision_s1 = prefer_vision_s1
 
         self._stats_lock = threading.Lock()
-        self._last_stats: CulRouteStats | None = None
+        self._last_stats: GhostHandsRouteStats | None = None
 
     @property
-    def last_stats(self) -> CulRouteStats | None:
+    def last_stats(self) -> GhostHandsRouteStats | None:
         """Return the telemetry object from the most recent route() call."""
         with self._stats_lock:
             return self._last_stats
@@ -575,7 +575,7 @@ class CulModalityRouter:
         """Alias for :attr:`last_route_summary`."""
         return self.last_route_summary
 
-    def _set_last_stats(self, stats: CulRouteStats) -> None:
+    def _set_last_stats(self, stats: GhostHandsRouteStats) -> None:
         with self._stats_lock:
             self._last_stats = stats
 
@@ -600,7 +600,7 @@ class CulModalityRouter:
     ) -> CulRouteResult:
         """Route *query* across deterministic Tiers 0-2 and optional paid Tier 3."""
         consumer_id = "fractalpus.ghost_hands.ghost_hands.modality_consumer"
-        activation_mechanism = "fractalpus/cul/ghost_hands.py:act_universal"
+        activation_mechanism = "fractalpus/ghost_hands/ghost_hands.py:act_universal"
         norm_surface = surface or "browser"
         raw_q = "" if query is None else str(query)
         q_hash = hashlib.sha256(raw_q.encode("utf-8", errors="replace")).hexdigest()[:12]
@@ -702,7 +702,7 @@ class CulModalityRouter:
         _prechecked_policy: bool = False,
     ) -> CulRouteResult:
         """Internal routing implementation wrapped by :meth:`route`."""
-        stats = CulRouteStats()
+        stats = GhostHandsRouteStats()
         self._set_last_stats(stats)
 
         wid = worker_id if worker_id is not None else self.worker_id_default
@@ -824,15 +824,15 @@ class CulModalityRouter:
                         pending_dom_url = target_url
                     elif not _completed_fetch(engine_res, target_url):
                         return CulRouteResult(
-                            None, None, stats, error=CulError("Unverified Blood browser response")
+                            None, None, stats, error=GhostHandsError("Unverified Blood browser response")
                         )
                     else:
                         self.affinity_cache.record(target_url, "/", tier="blood_tier0")
                         stats.engine_tier = "blood_tier0"
                         stats.tier01_engine_calls += 1
                         stats.attempts += 1
-                        stats.selected_tier = CulTier.CACHED_LOCATOR
-                        return CulRouteResult(CulTier.CACHED_LOCATOR, engine_res, stats)
+                        stats.selected_tier = GhostHandsTier.CACHED_LOCATOR
+                        return CulRouteResult(GhostHandsTier.CACHED_LOCATOR, engine_res, stats)
 
         min_conf = (
             self.default_min_confidence
@@ -875,7 +875,7 @@ class CulModalityRouter:
                 value = self.pool_scheduler.execute(
                     wid,
                     normalized_origin,
-                    int(CulTier.VISION_FALLBACK),
+                    int(GhostHandsTier.VISION_FALLBACK),
                     _run_t3,
                     estimated_cost_usd=cost,
                     lease_ttl_sec=lease_ttl_sec,
@@ -904,7 +904,7 @@ class CulModalityRouter:
             explicit_ok_false = isinstance(value, dict) and value.get("ok") is False
             vision_unsuccessful = abstained or explicit_ok_false
             if not vision_unsuccessful:
-                stats.selected_tier = CulTier.VISION_FALLBACK
+                stats.selected_tier = GhostHandsTier.VISION_FALLBACK
             reported_cost = cost
             if isinstance(value, dict):
                 raw_cost = value.get("estimated_cost_usd")
@@ -983,7 +983,7 @@ class CulModalityRouter:
 
             stats.estimated_cost_usd = reported_cost
             return CulRouteResult(
-                selected_tier=None if vision_unsuccessful else CulTier.VISION_FALLBACK,
+                selected_tier=None if vision_unsuccessful else GhostHandsTier.VISION_FALLBACK,
                 value=value,
                 stats=stats,
                 element_hit=None,
@@ -1035,7 +1035,7 @@ class CulModalityRouter:
                     demoted_value = self.pool_scheduler.execute(
                         wid,
                         normalized_origin,
-                        int(CulTier.CACHED_LOCATOR),
+                        int(GhostHandsTier.CACHED_LOCATOR),
                         _run_demoted,
                         estimated_cost_usd=0.0,
                         lease_ttl_sec=lease_ttl_sec,
@@ -1073,9 +1073,9 @@ class CulModalityRouter:
                         stats.estimated_cost_usd = 0.0
                         stats.demoted_to_cli_fs = True
                         stats.cerebellum_playbook_id = playbook_id
-                        stats.selected_tier = CulTier.CACHED_LOCATOR
+                        stats.selected_tier = GhostHandsTier.CACHED_LOCATOR
                         return CulRouteResult(
-                            selected_tier=CulTier.CACHED_LOCATOR,
+                            selected_tier=GhostHandsTier.CACHED_LOCATOR,
                             value=demoted_value,
                             stats=stats,
                             element_hit=None,
@@ -1121,7 +1121,7 @@ class CulModalityRouter:
                     value = self.pool_scheduler.execute(
                         wid,
                         normalized_origin,
-                        int(CulTier.CACHED_LOCATOR),
+                        int(GhostHandsTier.CACHED_LOCATOR),
                         _run_t0,
                         estimated_cost_usd=0.0,
                         lease_ttl_sec=lease_ttl_sec,
@@ -1151,10 +1151,10 @@ class CulModalityRouter:
                         hit.record.route_pattern,
                         hit.record.element_key,
                     )
-                    stats.selected_tier = CulTier.CACHED_LOCATOR
+                    stats.selected_tier = GhostHandsTier.CACHED_LOCATOR
                     stats.element_hit = True
                     return CulRouteResult(
-                        selected_tier=CulTier.CACHED_LOCATOR,
+                        selected_tier=GhostHandsTier.CACHED_LOCATOR,
                         value=value,
                         stats=stats,
                         element_hit=hit,
@@ -1180,7 +1180,7 @@ class CulModalityRouter:
                     value = self.pool_scheduler.execute(
                         wid,
                         normalized_origin,
-                        int(CulTier.A11Y_TREE),
+                        int(GhostHandsTier.A11Y_TREE),
                         _run_t1,
                         estimated_cost_usd=0.0,
                         lease_ttl_sec=lease_ttl_sec,
@@ -1200,9 +1200,9 @@ class CulModalityRouter:
                     else:
                         raise
                 else:
-                    stats.selected_tier = CulTier.A11Y_TREE
+                    stats.selected_tier = GhostHandsTier.A11Y_TREE
                     return CulRouteResult(
-                        selected_tier=CulTier.A11Y_TREE,
+                        selected_tier=GhostHandsTier.A11Y_TREE,
                         value=value,
                         stats=stats,
                         element_hit=None,
@@ -1236,7 +1236,7 @@ class CulModalityRouter:
                     value = self.pool_scheduler.execute(
                         wid,
                         normalized_origin,
-                        int(CulTier.STRUCTURED_DOM),
+                        int(GhostHandsTier.STRUCTURED_DOM),
                         _run_t2,
                         estimated_cost_usd=0.0,
                         lease_ttl_sec=lease_ttl_sec,
@@ -1269,7 +1269,7 @@ class CulModalityRouter:
                         escalate, _ = _extract_engine_escalation(value)
                         if escalate or not _completed_fetch(value, pending_dom_url):
                             return CulRouteResult(
-                                None, None, stats, error=CulError("Unverified Tier-2 browser response")
+                                None, None, stats, error=GhostHandsError("Unverified Tier-2 browser response")
                             )
                         if not stats.tier_affinity_hit and getattr(
                             _normalize_escalation_reason(stats.escalation_reason), "permits_tier2", False
@@ -1280,9 +1280,9 @@ class CulModalityRouter:
                             )
                         stats.engine_tier = "chrome_tier2"
                         stats.tier2_engine_calls += 1
-                    stats.selected_tier = CulTier.STRUCTURED_DOM
+                    stats.selected_tier = GhostHandsTier.STRUCTURED_DOM
                     return CulRouteResult(
-                        selected_tier=CulTier.STRUCTURED_DOM,
+                        selected_tier=GhostHandsTier.STRUCTURED_DOM,
                         value=value,
                         stats=stats,
                         element_hit=None,
@@ -1309,7 +1309,7 @@ class CulModalityRouter:
                     value = self.pool_scheduler.execute(
                         wid,
                         normalized_origin,
-                        int(CulTier.STRUCTURED_DOM),
+                        int(GhostHandsTier.STRUCTURED_DOM),
                         _run_t2_bridge,
                         estimated_cost_usd=0.0,
                         lease_ttl_sec=lease_ttl_sec,
@@ -1338,9 +1338,9 @@ class CulModalityRouter:
                     else:
                         raise
                 else:
-                    stats.selected_tier = CulTier.STRUCTURED_DOM
+                    stats.selected_tier = GhostHandsTier.STRUCTURED_DOM
                     return CulRouteResult(
-                        selected_tier=CulTier.STRUCTURED_DOM,
+                        selected_tier=GhostHandsTier.STRUCTURED_DOM,
                         value=value,
                         stats=stats,
                         element_hit=None,
@@ -1399,14 +1399,14 @@ class CulModalityRouter:
 
 
 def make_modality_router_adapters(
-    cul_router: CulModalityRouter,
+    ghost_hands_router: GhostHandsModalityRouter,
     *,
     default_origin: str | None = None,
     default_route_pattern: str = "/",
     default_viewport_hash: str = "",
     max_latched_tasks: int = 1024,
 ) -> dict[ModalityTier, ModalityAdapter]:
-    """Build ModalityRouter adapters for BROWSER_DOM_UIA and CUL_DIRTY_TILE_VISION."""
+    """Build ModalityRouter adapters for BROWSER_DOM_UIA and GHOST_HANDS_DIRTY_TILE_VISION."""
     if max_latched_tasks < 1:
         raise ValueError(f"max_latched_tasks must be >= 1, got {max_latched_tasks}")
 
@@ -1463,16 +1463,16 @@ def make_modality_router_adapters(
         }
         return query, kwargs
 
-    def _wrap_payload(value: Any, selected_tier: CulTier) -> dict[str, Any]:
+    def _wrap_payload(value: Any, selected_tier: GhostHandsTier) -> dict[str, Any]:
         if isinstance(value, dict):
             return dict(value)
-        return {"value": value, "cul_tier": int(selected_tier)}
+        return {"value": value, "ghost_hands_tier": int(selected_tier)}
 
     def _free_tiers_adapter(request: ModalityRouteRequest) -> ModalityAttemptResult:
         t0 = time.perf_counter()
         query, kwargs = _extract_route_kwargs(request)
         try:
-            res = cul_router.route(
+            res = ghost_hands_router.route(
                 query,
                 allow_free_tiers=True,
                 allow_vision=False,
@@ -1504,7 +1504,7 @@ def make_modality_router_adapters(
             return ModalityAttemptResult(
                 tier=ModalityTier.BROWSER_DOM_UIA,
                 outcome=ModalityOutcome.ERROR,
-                reason=f"cul_route_error:{type(exc).__name__}",
+                reason=f"ghost_hands_route_error:{type(exc).__name__}",
                 error_type=type(exc).__name__,
                 error_message=str(exc),
                 latency_ms=elapsed_ms,
@@ -1517,7 +1517,7 @@ def make_modality_router_adapters(
                 tier=ModalityTier.BROWSER_DOM_UIA,
                 outcome=ModalityOutcome.SUCCESS,
                 payload=_wrap_payload(res.value, res.selected_tier),
-                reason=f"cul_tier_{int(res.selected_tier)}_{res.selected_tier.name.lower()}",
+                reason=f"ghost_hands_tier_{int(res.selected_tier)}_{res.selected_tier.name.lower()}",
                 latency_ms=elapsed_ms,
                 cost_units=0.0,
             )
@@ -1536,7 +1536,7 @@ def make_modality_router_adapters(
         if latched is not None:
             err_type, err_msg = latched
             return ModalityAttemptResult(
-                tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                tier=ModalityTier.GHOST_HANDS_DIRTY_TILE_VISION,
                 outcome=ModalityOutcome.DECLINED,
                 reason="halted_by_terminal_ui_error",
                 error_type=err_type,
@@ -1548,7 +1548,7 @@ def make_modality_router_adapters(
         t0 = time.perf_counter()
         query, kwargs = _extract_route_kwargs(request)
         try:
-            res = cul_router.route(
+            res = ghost_hands_router.route(
                 query,
                 allow_free_tiers=False,
                 allow_vision=True,
@@ -1558,7 +1558,7 @@ def make_modality_router_adapters(
             elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
             if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
                 return ModalityAttemptResult(
-                    tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                    tier=ModalityTier.GHOST_HANDS_DIRTY_TILE_VISION,
                     outcome=ModalityOutcome.BUDGET_EXCEEDED,
                     reason="budget_exhausted",
                     error_type=type(exc).__name__,
@@ -1568,7 +1568,7 @@ def make_modality_router_adapters(
                 )
             if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
                 return ModalityAttemptResult(
-                    tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                    tier=ModalityTier.GHOST_HANDS_DIRTY_TILE_VISION,
                     outcome=ModalityOutcome.ERROR,
                     reason="terminal_ui_error",
                     error_type=type(exc).__name__,
@@ -1577,9 +1577,9 @@ def make_modality_router_adapters(
                     cost_units=0.0,
                 )
             return ModalityAttemptResult(
-                tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                tier=ModalityTier.GHOST_HANDS_DIRTY_TILE_VISION,
                 outcome=ModalityOutcome.ERROR,
-                reason=f"cul_route_error:{type(exc).__name__}",
+                reason=f"ghost_hands_route_error:{type(exc).__name__}",
                 error_type=type(exc).__name__,
                 error_message=str(exc),
                 latency_ms=elapsed_ms,
@@ -1589,16 +1589,16 @@ def make_modality_router_adapters(
         elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
         if res.success and res.selected_tier is not None:
             return ModalityAttemptResult(
-                tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                tier=ModalityTier.GHOST_HANDS_DIRTY_TILE_VISION,
                 outcome=ModalityOutcome.SUCCESS,
                 payload=_wrap_payload(res.value, res.selected_tier),
-                reason=f"cul_tier_{int(res.selected_tier)}_{res.selected_tier.name.lower()}",
+                reason=f"ghost_hands_tier_{int(res.selected_tier)}_{res.selected_tier.name.lower()}",
                 latency_ms=elapsed_ms,
                 cost_units=float(res.stats.estimated_cost_usd),
             )
         if isinstance(res.value, dict) and bool(res.value.get("abstained", False)):
             return ModalityAttemptResult(
-                tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                tier=ModalityTier.GHOST_HANDS_DIRTY_TILE_VISION,
                 outcome=ModalityOutcome.DECLINED,
                 reason=str(res.value.get("abstain_reason") or "vision_abstained"),
                 error_type=type(res.error).__name__ if res.error is not None else None,
@@ -1607,7 +1607,7 @@ def make_modality_router_adapters(
                 cost_units=float(res.stats.estimated_cost_usd),
             )
         return ModalityAttemptResult(
-            tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+            tier=ModalityTier.GHOST_HANDS_DIRTY_TILE_VISION,
             outcome=ModalityOutcome.DECLINED,
             reason="vision_tier_unavailable_or_failed",
             error_type=type(res.error).__name__ if res.error is not None else None,
@@ -1618,7 +1618,7 @@ def make_modality_router_adapters(
 
     return {
         ModalityTier.BROWSER_DOM_UIA: _free_tiers_adapter,
-        ModalityTier.CUL_DIRTY_TILE_VISION: _vision_tier_adapter,
+        ModalityTier.GHOST_HANDS_DIRTY_TILE_VISION: _vision_tier_adapter,
     }
 
 
@@ -1626,13 +1626,13 @@ def build_ghost_hands_facade(
     *,
     config: Any | None = None,
     tier_policy: TierPolicy | None = None,
-    modality_router: CulModalityRouter | None = None,
+    modality_router: GhostHandsModalityRouter | None = None,
     vision_pyramid: Any | None = None,
     native_bridge: NativeBridge | None = None,
     cdp_manager: Any | None = None,
     hybrid_dispatcher: Any | None = None,
 ) -> Any:
-    """Construct a live :class:`GhostHands` facade wired to CUL router components."""
+    """Construct a live :class:`GhostHands` facade wired to Ghost Hands router components."""
     from fractalpus.ghost_hands.ghost_hands import GhostHands, GhostHandsConfig
 
     effective_config = config if config is not None else GhostHandsConfig()

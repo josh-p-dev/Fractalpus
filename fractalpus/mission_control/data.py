@@ -662,7 +662,7 @@ def collect_ghost_hands_status(repo_root: Path | str | None = None) -> dict[str,
     """
     root = _resolve_repo_root(repo_root)
     ops_dir = _prefer_local_ops_dir(root)
-    kill_switch = (ops_dir / "cul_kill_switch").exists()
+    kill_switch = (ops_dir / "ghost_hands_kill_switch").exists()
     enabled: bool | None = None
     cfg = _read_json_safe(ops_dir / "fractalpus.json")
     if isinstance(cfg, dict) and isinstance(cfg.get("ghost_hands"), dict):

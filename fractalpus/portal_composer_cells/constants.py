@@ -105,8 +105,8 @@ _BROWSER_TOKENS: tuple[str, ...] = (
     "edge",
 )
 _DESKTOP_TOKENS: tuple[str, ...] = (
-    "cul_cli",
-    "culd",
+    "gh_cli",
+    "gh_daemon",
     "native_bridge",
     "desktop",
     "hdesk",

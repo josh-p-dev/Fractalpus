@@ -14,7 +14,7 @@ from typing import Any
 __all__ = ["build_modal_bleed_spec", "run_modal_bleed", "main"]
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -56,7 +56,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -72,9 +72,9 @@ def _emit_cul_decision_effect(
 def build_modal_bleed_spec(mode: str = "dual") -> dict[str, Any]:
     """Build deterministic modal bleed fixture spec without launching Tk."""
     if mode not in ("dual", "modal"):
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="build_modal_bleed_spec",
-            consumer_id="cul.dogfood_fixtures_consumer",
+            consumer_id="ghost_hands.dogfood_fixtures_consumer",
             activation_mechanism="win32_modal_bleed.build_modal_bleed_spec",
             before=f"mode:{mode!r}:unvalidated",
             after="rejected:invalid_mode",
@@ -105,9 +105,9 @@ def build_modal_bleed_spec(mode: str = "dual") -> dict[str, Any]:
             },
         ],
     }
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="build_modal_bleed_spec",
-        consumer_id="cul.dogfood_fixtures_consumer",
+        consumer_id="ghost_hands.dogfood_fixtures_consumer",
         activation_mechanism="win32_modal_bleed.build_modal_bleed_spec",
         before=f"mode:{mode}:unvalidated",
         after=f"modal_bleed_spec:{mode}:windows=2",
@@ -196,9 +196,9 @@ def run_modal_bleed(
 
         root.mainloop()
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run_modal_bleed",
-            consumer_id="cul.dogfood_fixtures_consumer",
+            consumer_id="ghost_hands.dogfood_fixtures_consumer",
             activation_mechanism="win32_modal_bleed.run_modal_bleed",
             before=f"mode:{mode}:starting",
             after=f"mode:{mode}:failed",
@@ -209,9 +209,9 @@ def run_modal_bleed(
         )
         raise
 
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="run_modal_bleed",
-        consumer_id="cul.dogfood_fixtures_consumer",
+        consumer_id="ghost_hands.dogfood_fixtures_consumer",
         activation_mechanism="win32_modal_bleed.run_modal_bleed",
         before=f"mode:{mode}:starting",
         after=f"mode:{mode}:completed",

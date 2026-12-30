@@ -255,10 +255,10 @@ def _build_scrub_rules() -> tuple[_ScrubRule, ...]:
             preserve_assignment_prefix=True,
         ),
         _ScrubRule(
-            rule_id="cul_capture_filename",
+            rule_id="gh_capture_filename",
             category="capture",
             pattern=re.compile(
-                r"(?i)(?:[^\s\"'<>|*?]*)?\." + "cul" + "-" + "capture" + r"\.[A-Za-z0-9]{1,8}\b"
+                r"(?i)(?:[^\s\"'<>|*?]*)?\." + "ghost_hands" + "-" + "capture" + r"\.[A-Za-z0-9]{1,8}\b"
             ),
             replacement=redacted_capture,
         ),

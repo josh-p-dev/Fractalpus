@@ -192,7 +192,7 @@ def _is_privacy_protected_path(rel_path: str) -> bool:
     if low == ".ops/captures" or low.startswith(".ops/captures/"):
         return True
     base = posixpath.basename(low)
-    if fnmatchcase(low, "*.cul-capture.*") or fnmatchcase(base, "*.cul-capture.*"):
+    if fnmatchcase(low, "*.gh-capture.*") or fnmatchcase(base, "*.gh-capture.*"):
         return True
     if base == ".env" or base.startswith(".env.") or fnmatchcase(low, "**/.env*"):
         return True

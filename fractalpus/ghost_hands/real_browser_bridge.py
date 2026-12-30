@@ -111,10 +111,10 @@ def _platform_key(platform: str | None = None) -> str:
     return "mac" if (plat == "darwin" or plat.startswith("mac")) else "linux"
 
 
-def _emit_cul_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
-    from fractalpus.ghost_hands.browser_executor import emit_cul_decision_effect
+def _emit_ghost_hands_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
+    from fractalpus.ghost_hands.browser_executor import emit_ghost_hands_decision_effect
 
-    return emit_cul_decision_effect("fractalpus.ghost_hands.real_browser_bridge", **kwargs)
+    return emit_ghost_hands_decision_effect("fractalpus.ghost_hands.real_browser_bridge", **kwargs)
 
 
 def _emit_effect(
@@ -130,7 +130,7 @@ def _emit_effect(
         kwargs["crash_count"] = crash_count
     if detail is not None:
         kwargs["detail"] = detail
-    return _emit_cul_decision_effect(**kwargs)
+    return _emit_ghost_hands_decision_effect(**kwargs)
 
 
 @dataclass(frozen=True)

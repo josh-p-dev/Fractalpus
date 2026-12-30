@@ -64,7 +64,7 @@ _DESKTOP_MATRIX_ALLOWED_OPS: frozenset[str] = frozenset(
 )
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -106,7 +106,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -203,9 +203,9 @@ def _read_exact(stream: BinaryIO, n: int) -> bytes:
 def encode_frame(payload: dict[str, Any], *, max_msg_bytes: int = MAX_MSG_BYTES) -> bytes:
     """Encode a dict payload as a 4-byte little-endian length-prefixed UTF-8 JSON frame."""
     if max_msg_bytes <= 0:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="encode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.encode_frame",
             before="frame_payload",
             after="rejected:invalid_max_msg_bytes",
@@ -214,9 +214,9 @@ def encode_frame(payload: dict[str, Any], *, max_msg_bytes: int = MAX_MSG_BYTES)
         )
         raise ValueError("max_msg_bytes must be > 0")
     if not isinstance(payload, dict):
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="encode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.encode_frame",
             before="frame_payload",
             after="rejected:non_dict_payload",
@@ -236,9 +236,9 @@ def encode_frame(payload: dict[str, Any], *, max_msg_bytes: int = MAX_MSG_BYTES)
             allow_nan=False,
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="encode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.encode_frame",
             before="frame_payload",
             after="rejected:serialization_error",
@@ -248,9 +248,9 @@ def encode_frame(payload: dict[str, Any], *, max_msg_bytes: int = MAX_MSG_BYTES)
         raise BridgeError(f"Failed to serialize frame payload: {exc}") from exc
 
     if len(body) > max_msg_bytes:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="encode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.encode_frame",
             before="frame_payload",
             after="rejected:frame_size_exceeded",
@@ -263,9 +263,9 @@ def encode_frame(payload: dict[str, Any], *, max_msg_bytes: int = MAX_MSG_BYTES)
         )
 
     frame = FRAME_HEADER_STRUCT.pack(len(body)) + body
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="encode_frame",
-        consumer_id="cul.native_bridge_consumer",
+        consumer_id="ghost_hands.native_bridge_consumer",
         activation_mechanism="native_bridge.encode_frame",
         before="dict_payload",
         after=f"encoded_frame:{len(frame)}B",
@@ -279,9 +279,9 @@ def encode_frame(payload: dict[str, Any], *, max_msg_bytes: int = MAX_MSG_BYTES)
 def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dict[str, Any]:
     """Decode a 4-byte little-endian length-prefixed UTF-8 JSON frame from stream."""
     if max_msg_bytes <= 0:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="decode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.decode_frame",
             before="wire_stream",
             after="rejected:invalid_max_msg_bytes",
@@ -292,9 +292,9 @@ def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dic
 
     header = _read_exact(stream, FRAME_HEADER_STRUCT.size)
     if len(header) < FRAME_HEADER_STRUCT.size:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="decode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.decode_frame",
             before="wire_stream",
             after="rejected:incomplete_header",
@@ -305,9 +305,9 @@ def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dic
 
     length = FRAME_HEADER_STRUCT.unpack(header)[0]
     if length > max_msg_bytes:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="decode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.decode_frame",
             before="wire_stream",
             after="rejected:frame_size_exceeded",
@@ -319,9 +319,9 @@ def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dic
             details={"size_bytes": length, "max_msg_bytes": max_msg_bytes},
         )
     if length == 0:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="decode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.decode_frame",
             before="wire_stream",
             after="rejected:empty_payload",
@@ -332,9 +332,9 @@ def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dic
 
     body = _read_exact(stream, length)
     if len(body) < length:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="decode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.decode_frame",
             before="wire_stream",
             after="rejected:truncated_body",
@@ -346,9 +346,9 @@ def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dic
     try:
         decoded = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="decode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.decode_frame",
             before="wire_stream",
             after="rejected:invalid_json",
@@ -358,9 +358,9 @@ def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dic
         raise BridgeError(f"Invalid frame JSON: {exc}") from exc
 
     if not isinstance(decoded, dict):
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="decode_frame",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.decode_frame",
             before="wire_stream",
             after="rejected:non_dict_payload",
@@ -371,9 +371,9 @@ def decode_frame(stream: BinaryIO, *, max_msg_bytes: int = MAX_MSG_BYTES) -> dic
             "Decoded frame payload must be a dict",
             details={"payload_type": type(decoded).__name__},
         )
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="decode_frame",
-        consumer_id="cul.native_bridge_consumer",
+        consumer_id="ghost_hands.native_bridge_consumer",
         activation_mechanism="native_bridge.decode_frame",
         before=f"wire_frame:{length}B",
         after=f"decoded_dict:{len(decoded)}_keys",
@@ -507,9 +507,9 @@ class NativeBridge:
             finally:
                 self._release_slot()
         except Exception as exc:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="bridge_call",
-                consumer_id="cul.native_bridge_consumer",
+                consumer_id="ghost_hands.native_bridge_consumer",
                 activation_mechanism="native_bridge.call",
                 before=f"request:{method_label}",
                 after=f"failed:{type(exc).__name__}",
@@ -519,9 +519,9 @@ class NativeBridge:
                 detail={"method": str(method_label)},
             )
             raise
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="bridge_call",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.call",
             before=f"request:{method_label}",
             after="response_decoded",
@@ -542,9 +542,9 @@ class NativeBridge:
             finally:
                 self._release_slot()
         except Exception as exc:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="bridge_acall",
-                consumer_id="cul.native_bridge_consumer",
+                consumer_id="ghost_hands.native_bridge_consumer",
                 activation_mechanism="native_bridge.acall",
                 before=f"request:{method_label}",
                 after=f"failed:{type(exc).__name__}",
@@ -554,9 +554,9 @@ class NativeBridge:
                 detail={"method": str(method_label)},
             )
             raise
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="bridge_acall",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.acall",
             before=f"request:{method_label}",
             after="response_decoded",
@@ -683,9 +683,9 @@ class NativeBridge:
                 finally:
                     self._release_slot()
         except Exception as exc:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="call_desktop_matrix",
-                consumer_id="cul.native_bridge_consumer",
+                consumer_id="ghost_hands.native_bridge_consumer",
                 activation_mechanism="native_bridge.call_desktop_matrix",
                 before=f"request:{op_label}",
                 after=f"failed:{type(exc).__name__}",
@@ -695,9 +695,9 @@ class NativeBridge:
                 detail={"method": str(op_label)},
             )
             raise
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="call_desktop_matrix",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.call_desktop_matrix",
             before=f"request:{op_label}",
             after="response_decoded",
@@ -713,9 +713,9 @@ class NativeBridge:
             self._transport_handler = None
             self._stdin_stream = None
             self._stdout_stream = None
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="bridge_close",
-            consumer_id="cul.native_bridge_consumer",
+            consumer_id="ghost_hands.native_bridge_consumer",
             activation_mechanism="native_bridge.close",
             before="bridge_open",
             after="bridge_closed",

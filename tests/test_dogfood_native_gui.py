@@ -194,7 +194,7 @@ def test_ring_buffer_fails_closed_below_disk_floor(tmp_path: Path) -> None:
 
 
 def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
-    cli_exe = tmp_path / "cul_cli.exe"
+    cli_exe = tmp_path / "ghost_hands_cli.exe"
     daemon_exe = tmp_path / "culd.exe"
     cli_exe.write_bytes(b"MZ")
     daemon_exe.write_bytes(b"MZ")
@@ -206,8 +206,8 @@ def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
         hdesk_count=1,
         artifact_root=art_root,
         kill_switch_path=missing_ks,
-        cul_cli_exe=cli_exe,
-        culd_exe=daemon_exe,
+        ghost_hands_cli_exe=cli_exe,
+        daemon_exe=daemon_exe,
         disk_usage_fn=_healthy_disk_usage,
         fixture_names=("charmap",),
     )
@@ -219,8 +219,8 @@ def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
     res_ks = run_native_gui_gauntlet(
         artifact_root=art_root,
         kill_switch_path=ks_file,
-        cul_cli_exe=cli_exe,
-        culd_exe=daemon_exe,
+        ghost_hands_cli_exe=cli_exe,
+        daemon_exe=daemon_exe,
         disk_usage_fn=_healthy_disk_usage,
     )
     assert res_ks["exit_code"] == EXIT_KILL_SWITCH_OR_POLICY_PAUSE == 2
@@ -235,8 +235,8 @@ def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
             hdesk_count=1,
             artifact_root=art_root,
             kill_switch_path=missing_ks,
-            cul_cli_exe=cli_exe,
-            culd_exe=daemon_exe,
+            ghost_hands_cli_exe=cli_exe,
+            daemon_exe=daemon_exe,
             disk_usage_fn=_healthy_disk_usage,
             fixture_names=("charmap",),
         )
@@ -246,8 +246,8 @@ def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
     res_disk = run_native_gui_gauntlet(
         artifact_root=art_root,
         kill_switch_path=missing_ks,
-        cul_cli_exe=cli_exe,
-        culd_exe=daemon_exe,
+        ghost_hands_cli_exe=cli_exe,
+        daemon_exe=daemon_exe,
         disk_usage_fn=lambda _p: _low_disk_usage(10.0),
     )
     assert res_disk["exit_code"] == EXIT_DISK_GUARD_FAIL_CLOSED == 4
@@ -256,8 +256,8 @@ def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
     res_missing = run_native_gui_gauntlet(
         artifact_root=art_root,
         kill_switch_path=missing_ks,
-        cul_cli_exe=tmp_path / "missing_cli.exe",
-        culd_exe=tmp_path / "missing_culd.exe",
+        ghost_hands_cli_exe=tmp_path / "missing_cli.exe",
+        daemon_exe=tmp_path / "missing_culd.exe",
         disk_usage_fn=_healthy_disk_usage,
     )
     assert res_missing["exit_code"] == EXIT_MISSING_BINARY_OR_PREREQ == 5
@@ -268,8 +268,8 @@ def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
         hdesk_count=1,
         artifact_root=art_root,
         kill_switch_path=missing_ks,
-        cul_cli_exe=cli_exe,
-        culd_exe=daemon_exe,
+        ghost_hands_cli_exe=cli_exe,
+        daemon_exe=daemon_exe,
         disk_usage_fn=_healthy_disk_usage,
         fixture_names=("charmap",),
         budget_ledger=exhausted_ledger,
@@ -278,7 +278,7 @@ def test_gauntlet_exit_codes_0_2_3_4_5_6(tmp_path: Path) -> None:
 
 
 def test_dynamic_hdesk_honors_above_six_when_headroom_permits(tmp_path: Path) -> None:
-    cli_exe = tmp_path / "cul_cli.exe"
+    cli_exe = tmp_path / "ghost_hands_cli.exe"
     daemon_exe = tmp_path / "culd.exe"
     cli_exe.write_bytes(b"MZ")
     daemon_exe.write_bytes(b"MZ")
@@ -290,8 +290,8 @@ def test_dynamic_hdesk_honors_above_six_when_headroom_permits(tmp_path: Path) ->
         hdesk_count=requested_count,
         artifact_root=art_root,
         kill_switch_path=missing_ks,
-        cul_cli_exe=cli_exe,
-        culd_exe=daemon_exe,
+        ghost_hands_cli_exe=cli_exe,
+        daemon_exe=daemon_exe,
         disk_usage_fn=_healthy_disk_usage,
         fixture_names=("charmap",),
         available_ram_mb=16384.0,
@@ -306,7 +306,7 @@ def test_dynamic_hdesk_honors_above_six_when_headroom_permits(tmp_path: Path) ->
 
 
 def test_dynamic_hdesk_scales_down_under_low_ram_and_low_heap(tmp_path: Path) -> None:
-    cli_exe = tmp_path / "cul_cli.exe"
+    cli_exe = tmp_path / "ghost_hands_cli.exe"
     daemon_exe = tmp_path / "culd.exe"
     cli_exe.write_bytes(b"MZ")
     daemon_exe.write_bytes(b"MZ")
@@ -317,8 +317,8 @@ def test_dynamic_hdesk_scales_down_under_low_ram_and_low_heap(tmp_path: Path) ->
         hdesk_count=10,
         artifact_root=tmp_path / "artifacts_low_ram",
         kill_switch_path=missing_ks,
-        cul_cli_exe=cli_exe,
-        culd_exe=daemon_exe,
+        ghost_hands_cli_exe=cli_exe,
+        daemon_exe=daemon_exe,
         disk_usage_fn=_healthy_disk_usage,
         fixture_names=("charmap",),
         headroom_probe=lambda: {"ram_available_bytes": int(1800 * 1024 * 1024)},

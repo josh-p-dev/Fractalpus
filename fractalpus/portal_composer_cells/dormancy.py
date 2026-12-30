@@ -129,9 +129,9 @@ def detect_dormant_portals(
                 code="DOWNSTREAM_BINARIES_MISSING",
                 severity="P1",
                 organ_id="ghost_hands_desktop",
-                title="Native Ghost Hands desktop binaries (cul_cli/culd) not detected",
+                title="Native Ghost Hands desktop binaries (gh_cli/gh_daemon) not detected",
                 detail=(
-                    "Neither cul_cli nor culd is available in ghost_hands_probe.json, "
+                    "Neither gh_cli nor gh_daemon is available in ghost_hands_probe.json, "
                     "<localappdata>/fractalpus/bin, PATH, or target/release."
                 ),
                 evidence={

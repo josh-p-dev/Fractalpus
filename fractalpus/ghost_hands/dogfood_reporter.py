@@ -59,7 +59,7 @@ def _emit_organ_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -151,7 +151,7 @@ def render_public_issue_markdown(payload: Mapping[str, Any]) -> tuple[str, str]:
     _emit_organ_decision_effect(
         action="render_public_issue_markdown",
         consumer_id="fractalpus.ghost_hands.defect_board_filer",
-        activation_mechanism="fractalpus/cul/dogfood_reporter.py:render_public_issue_markdown",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_reporter.py:render_public_issue_markdown",
         before="raw_payload",
         after=f"markdown_len={len(body)}",
         receipt_id=f"issue_md:{fp16}",
@@ -191,7 +191,7 @@ def write_draft_or_blocked(
         _emit_organ_decision_effect(
             action="write_draft_or_blocked",
             consumer_id="fractalpus.ghost_hands.defect_board_filer",
-            activation_mechanism="fractalpus/cul/dogfood_reporter.py:write_draft_or_blocked",
+            activation_mechanism="fractalpus/ghost_hands/dogfood_reporter.py:write_draft_or_blocked",
             before="redaction_result",
             after="drafted",
             receipt_id=f"draft:{fp16}:{md_path.name}",
@@ -222,7 +222,7 @@ def write_draft_or_blocked(
     _emit_organ_decision_effect(
         action="write_draft_or_blocked",
         consumer_id="fractalpus.ghost_hands.defect_board_filer",
-        activation_mechanism="fractalpus/cul/dogfood_reporter.py:write_draft_or_blocked",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_reporter.py:write_draft_or_blocked",
         before="redaction_result",
         after="blocked",
         receipt_id=f"blocked:{fp16}:{blocked_path.name}",
@@ -273,7 +273,7 @@ def summarize_triage_queue(records: Sequence[Mapping[str, Any]]) -> dict[str, An
     _emit_organ_decision_effect(
         action="summarize_triage_queue",
         consumer_id="fractalpus.ghost_hands.dogfood_redactor",
-        activation_mechanism="fractalpus/cul/dogfood_reporter.py:summarize_triage_queue",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_reporter.py:summarize_triage_queue",
         before=f"records={total_input}",
         after=f"unique={unique_fingerprints},drafted={drafted_count},blocked={blocked_count}",
         receipt_id=f"triage_summary:{total_input}:{unique_fingerprints}",

@@ -1,4 +1,4 @@
-"""Zero-ceremony Auto-CUL Visual PR Gate with optional Jev-1.16.0 vision reflex.
+"""Zero-ceremony Auto-Ghost Hands Visual PR Gate with optional Jev-1.16.0 vision reflex.
 
 Detects changed visual/UI files (SVG, HTML, CSS, TSX/JSX/Vue/Svelte, README.md),
 runs Tier-0 structural checks and optional VisualPrGate pair diffing, renders
@@ -60,7 +60,7 @@ __all__ = [
     "DEFAULT_JEV_MODEL",
     "is_visual_file",
     "detect_changed_visual_files",
-    "append_cul_outcome",
+    "append_ghost_hands_outcome",
     "format_pr_comment_markdown",
     "run_auto_pr_visual_reflex",
     "main",
@@ -315,12 +315,12 @@ def _emit_organ_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
     return _emit_shared_organ_decision_effect(**kwargs)
 
 
-def append_cul_outcome(
+def append_ghost_hands_outcome(
     record: dict[str, Any],
     *,
     outcomes_path: str | Path = ".ops/ghost_hands_outcomes.jsonl",
 ) -> Path:
-    """Safely append a JSONL CUL outcome record with cross-platform file locking."""
+    """Safely append a JSONL Ghost Hands outcome record with cross-platform file locking."""
     target = Path(outcomes_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(target.name + ".lock")
@@ -350,12 +350,12 @@ def append_cul_outcome(
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     _emit_organ_decision_effect(
-        action="append_cul_outcome",
+        action="append_ghost_hands_outcome",
         consumer_id="fractalpus.ghost_hands.outcomes_ledger",
-        activation_mechanism="fractalpus.ghost_hands.auto_pr_visual_reflex:append_cul_outcome",
+        activation_mechanism="fractalpus.ghost_hands.auto_pr_visual_reflex:append_ghost_hands_outcome",
         before="outcome_record",
         after=f"appended:{target.name}",
-        receipt_id=str(record.get("jev_call_id") or record.get("target") or "cul_outcome"),
+        receipt_id=str(record.get("jev_call_id") or record.get("target") or "ghost_hands_outcome"),
         effective=True,
         ops_dir=None,
         detail={"filename": target.name, "verdict": str(record.get("verdict") or "")},
@@ -920,7 +920,7 @@ def _safe_file_stem(rel_posix: str) -> str:
 
 
 def format_pr_comment_markdown(report: dict[str, Any]) -> str:
-    """Format an Auto-CUL Visual PR Reflex report as GitHub PR comment Markdown."""
+    """Format an Auto-Ghost Hands Visual PR Reflex report as GitHub PR comment Markdown."""
     verdict = str(report.get("verdict", "PASS")).upper()
     activated = bool(report.get("activated", False))
     evidence_class = str(report.get("evidence_class", "not_activated"))
@@ -930,7 +930,7 @@ def format_pr_comment_markdown(report: dict[str, Any]) -> str:
     live_verified = bool(report.get("live_verified", False))
 
     lines = [
-        f"## Auto-CUL Visual PR Reflex — **{verdict}**",
+        f"## Auto-Ghost Hands Visual PR Reflex — **{verdict}**",
         "",
         f"- **Activated:** `{activated}` ({report.get('reason', 'ok')})",
         f"- **Renderer:** `{renderer}`",
@@ -1041,7 +1041,7 @@ def run_auto_pr_visual_reflex(
     strict: bool = False,
     ask_pack_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Run the Auto-CUL Visual PR Gate and optional Jev-1.16.0 vision reflex."""
+    """Run the Auto-Ghost Hands Visual PR Gate and optional Jev-1.16.0 vision reflex."""
     _assert_kill_switch_clear(ops_dir=None)
     t_start = time.perf_counter()
     root = Path(repo_root).resolve()
@@ -1197,7 +1197,7 @@ def run_auto_pr_visual_reflex(
                 )
                 if eff_outcomes_path is not None:
                     for theme_name in ("dark", "light"):
-                        append_cul_outcome({
+                        append_ghost_hands_outcome({
                             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                             "command": "auto_pr_visual_reflex", "backend": "none",
                             "task_success": False, "action_latency_ms": file_elapsed_ms,
@@ -1372,7 +1372,7 @@ def run_auto_pr_visual_reflex(
             if eff_outcomes_path is not None:
                 jev_live_flag = bool(jev_result.get("jev_vision_live"))
                 for theme_name in ("dark", "light"):
-                    append_cul_outcome({
+                    append_ghost_hands_outcome({
                         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                         "command": "auto_pr_visual_reflex", "backend": file_renderer,
                         "task_success": file_verdict != "BLOCK", "action_latency_ms": file_elapsed_ms,
@@ -1454,7 +1454,7 @@ def run_auto_pr_visual_reflex(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="auto_pr_visual_reflex",
-        description="Zero-ceremony Auto-CUL Visual PR Gate with optional Jev-1.16.0 vision reflex.",
+        description="Zero-ceremony Auto-Ghost Hands Visual PR Gate with optional Jev-1.16.0 vision reflex.",
     )
     parser.add_argument("--repo-root", default=".", help="Repository root path (default: .)")
     parser.add_argument("--base", default="origin/main", help="Git base ref (default: origin/main)")
@@ -1465,7 +1465,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
     parser.add_argument("--markdown-out", default=None, help="Write PR comment Markdown to path")
     parser.add_argument("--screenshots-dir", default=None, help="Directory to save dark/light PNGs")
-    parser.add_argument("--outcomes-path", default=None, help="JSONL path for CUL outcome telemetry")
+    parser.add_argument("--outcomes-path", default=None, help="JSONL path for Ghost Hands outcome telemetry")
     parser.add_argument("--receipts-path", default=None, help="JSONL path for Jev receipt ledger")
     parser.add_argument("--model", default=DEFAULT_JEV_MODEL, help=f"Jev model (default: {DEFAULT_JEV_MODEL})")
     parser.add_argument("--strict", action="store_true", help="Return exit code 1 on WARN as well as BLOCK")
@@ -1473,7 +1473,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for Auto-CUL Visual PR Reflex."""
+    """CLI entry point for Auto-Ghost Hands Visual PR Reflex."""
     args = _build_parser().parse_args(argv)
     report = run_auto_pr_visual_reflex(
         repo_root=args.repo_root,

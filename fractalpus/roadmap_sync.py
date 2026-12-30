@@ -1126,7 +1126,7 @@ LIVING_ROADMAP_MILESTONES: tuple[dict[str, str], ...] = (
         "default_status": "shipped/current",
         "scope": (
             "Sleep Consolidation & Living Brain, RepoGraph Co-Change Disjoint Wave Planner "
-            "& Box-A/Box-Z Patch Tournament, Auto-CUL Visual PR Gate, Unlimited Parallelism "
+            "& Box-A/Box-Z Patch Tournament, Auto-Ghost Hands Visual PR Gate, Unlimited Parallelism "
             "(#unlimited / null default), Living Docs Auto-Sync & Fail-Closed Parity"
         ),
         "epic": "Living Docs Auto-Sync & Fail-Closed Parity",

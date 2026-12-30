@@ -17,7 +17,7 @@ _BUILTIN_COMBO_SPECS: tuple[dict[str, Any], ...] = (
         "why_impossible_alone": "DOM checks miss native GPU/OS rendering, single-agent patches skip competing hypotheses, and telemetry without live overlays cannot steer specialist QA roles.",
         "first_action_command": "fractalpus hands status",
         "activation_steps": (
-            "Confirm cul_cli/culd and browser binaries via ghost_hands_probe.json.",
+            "Confirm gh_cli/gh_daemon and browser binaries via ghost_hands_probe.json.",
             "Promote verified QA overlays into .ops/specialization/overlays.jsonl.",
             "Run competing UI fixes through patch_tournament before merge.",
         ),
@@ -226,7 +226,7 @@ _DOMAIN_BLUEPRINTS: dict[str, dict[str, Any]] = {
         "roles": ("architect", "systems_engineer", "unsafe_auditor", "bench_verifier"),
         "rationale": "Domain-native squad focused on ownership safety, zero-copy hot paths, and deterministic native binaries.",
         "activation_hint": "fractalpus status",
-        "keywords": ("rust", "cargo", "crate", "win32", "dxgi", "native", "binary", "culd", "cul_cli"),
+        "keywords": ("rust", "cargo", "crate", "win32", "dxgi", "native", "binary", "gh_daemon", "gh_cli"),
     },
     "game_graphics": {
         "squad_id": "blueprint-game-graphics",

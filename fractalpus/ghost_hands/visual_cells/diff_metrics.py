@@ -28,7 +28,7 @@ from fractalpus.ghost_hands.jev_vision_pyramid import (
     encode_png_rgb,
     generate_overlapping_tiles,
 )
-from fractalpus.ghost_hands.visual_cells.effects import _emit_cul_decision_effect
+from fractalpus.ghost_hands.visual_cells.effects import _emit_ghost_hands_decision_effect
 from fractalpus.ghost_hands.visual_cells.image_decode import (
     _decode_image_rgb_fast,
     _is_uniform_rgb,
@@ -70,7 +70,7 @@ def compute_image_diff_metrics(
         else:
             w_c, h_c, rgb_c = _decode_image_rgb_fast(raw_c)
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="compute_image_diff_metrics",
             consumer_id="fractalpus.ghost_hands.visual_pr_gate.verify_r7_before_after",
             activation_mechanism="compute_image_diff_metrics",
@@ -151,7 +151,7 @@ def compute_image_diff_metrics(
             "min_ssim_proxy": round(min_ssim, 6),
             "min_ncc_score": round(min_ncc, 6),
         }
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="compute_image_diff_metrics",
             consumer_id="fractalpus.ghost_hands.visual_pr_gate.verify_r7_before_after",
             activation_mechanism="compute_image_diff_metrics",

@@ -80,7 +80,7 @@ def _which_ghost_tool(name: str) -> str | None:
     return shutil.which(name, path=path)
 
 
-_GHOST_TOOLS = frozenset((*_BROWSER_EXECUTABLES, "cul_cli", "culd"))
+_GHOST_TOOLS = frozenset((*_BROWSER_EXECUTABLES, "gh_cli", "gh_daemon"))
 
 
 def _find_ghost_hands_binary(name: str) -> str | None:
@@ -217,15 +217,15 @@ def _inspect_ghost_hands(root: Path) -> dict[str, Any]:
     }
     find_bin_fn = _resolve_attr("_find_ghost_hands_binary", _find_ghost_hands_binary)
     probe_cdp_fn = _resolve_attr("_probe_browser_cdp", _probe_browser_cdp)
-    cul_cli_path = find_bin_fn("cul_cli")
-    culd_path = find_bin_fn("culd")
+    gh_cli_path = find_bin_fn("gh_cli")
+    gh_daemon_path = find_bin_fn("gh_daemon")
     browser_cdp = probe_cdp_fn()
     hard_privacy_gitignore = _lazy_audit_hard_privacy_gitignore(root)
     return {
         "config": config_info,
-        "cul_cli_path": cul_cli_path,
-        "culd_path": culd_path,
-        "binaries_available": bool(cul_cli_path and culd_path),
+        "gh_cli_path": gh_cli_path,
+        "gh_daemon_path": gh_daemon_path,
+        "binaries_available": bool(gh_cli_path and gh_daemon_path),
         "browser_cdp": browser_cdp,
         "hard_privacy_gitignore": hard_privacy_gitignore,
         "headless_ci_safe": True,

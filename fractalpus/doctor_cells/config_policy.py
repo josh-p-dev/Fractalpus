@@ -56,10 +56,10 @@ _CAPTURE_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
         "/.ops/captures/*",
         ".ops/captures/**",
         "/.ops/captures/**",
-        "*.cul-capture.png",
-        "*.cul-capture.mp4",
-        "*.cul-capture.*",
-        "cul-capture.*",
+        "*.gh-capture.png",
+        "*.gh-capture.mp4",
+        "*.gh-capture.*",
+        "gh-capture.*",
     }
 )
 _TOPOLOGY_PARALLELISM_KEYS: tuple[tuple[str, str, str], ...] = (

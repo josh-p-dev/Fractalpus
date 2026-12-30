@@ -151,10 +151,10 @@ def test_kill_switch_and_privacy_rail_fail_closed(tmp_path: Path, monkeypatch: p
         engine.assert_kill_switch_clear()
 
     ks_file.unlink()
-    monkeypatch.setenv("CUL_KILL_SWITCH", "true")
+    monkeypatch.setenv("GHOST_HANDS_KILL_SWITCH", "true")
     with pytest.raises(KillSwitchError):
         engine.assert_kill_switch_clear()
-    monkeypatch.delenv("CUL_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("GHOST_HANDS_KILL_SWITCH", raising=False)
 
     # Repo-contained capture path must fail closed with CaptureContainmentError.
     repo_root = Path(__file__).resolve().parents[1]
@@ -235,20 +235,20 @@ def test_assert_kill_switch_clear_signals_and_sentinels(
 ) -> None:
     from fractalpus.ghost_hands.visual_engine import _assert_kill_switch_clear
 
-    monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
-    monkeypatch.delenv("CUL_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("GHOST_HANDS_KILL_SWITCH", raising=False)
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(tmp_path / "default_ops"))
 
     # Env vars
-    monkeypatch.setenv("FRACTALPUS_CUL_KILL_SWITCH", "1")
-    with pytest.raises(KillSwitchError, match="FRACTALPUS_CUL_KILL_SWITCH"):
+    monkeypatch.setenv("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", "1")
+    with pytest.raises(KillSwitchError, match="FRACTALPUS_GHOST_HANDS_KILL_SWITCH"):
         _assert_kill_switch_clear()
-    monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", raising=False)
 
-    monkeypatch.setenv("CUL_KILL_SWITCH", "1")
-    with pytest.raises(KillSwitchError, match="CUL_KILL_SWITCH"):
+    monkeypatch.setenv("GHOST_HANDS_KILL_SWITCH", "1")
+    with pytest.raises(KillSwitchError, match="GHOST_HANDS_KILL_SWITCH"):
         _assert_kill_switch_clear()
-    monkeypatch.delenv("CUL_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("GHOST_HANDS_KILL_SWITCH", raising=False)
 
     # Explicit kill_switch_path file sentinel
     ks_explicit = tmp_path / "explicit_ks"
@@ -256,7 +256,7 @@ def test_assert_kill_switch_clear_signals_and_sentinels(
     with pytest.raises(KillSwitchError):
         _assert_kill_switch_clear(kill_switch_path=ks_explicit)
 
-    # ops_dir directory sentinel containing cul_kill_switch
+    # ops_dir directory sentinel containing ghost_hands_kill_switch
     ops_dir = tmp_path / "ops_dir"
     ops_dir.mkdir()
     ops_ks = ops_dir / "ghost_hands_kill_switch"
@@ -382,8 +382,8 @@ def test_facade_consumes_ops_dir_and_enforces_kill_switch(
 
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir()
-    monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
-    monkeypatch.delenv("CUL_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", raising=False)
+    monkeypatch.delenv("GHOST_HANDS_KILL_SWITCH", raising=False)
 
     seen_kwargs: dict[str, dict] = {}
     for name, fn_name in (

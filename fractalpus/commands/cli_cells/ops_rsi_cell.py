@@ -200,7 +200,7 @@ def cmd_dogfood_run(args: argparse.Namespace) -> int:
     repo_root = (
         Path(args.repo_root).expanduser().resolve()
         if args.repo_root
-        else __import__("fractalpus.commands.hands_cmd", fromlist=["_cul_discover_repo_root"])._cul_discover_repo_root(Path.cwd().resolve())
+        else __import__("fractalpus.commands.hands_cmd", fromlist=["_gh_discover_repo_root"])._gh_discover_repo_root(Path.cwd().resolve())
     )
     ops_dir = Path(args.ops_dir).expanduser().resolve() if args.ops_dir else (repo_root / ".ops" / "dogfood")
     unit_only = bool(getattr(args, "unit_only", False))

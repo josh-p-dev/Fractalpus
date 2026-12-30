@@ -10,14 +10,14 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from fractalpus.cul.tier_b_policy.approval_channel import (
+from fractalpus.ghost_hands.tier_b_policy.approval_channel import (
     ApprovalRequest,
     TierBApprovalBroker,
     TUIApprovalAdapter,
     VoiceApprovalAdapter,
 )
-from fractalpus.cul.tier_b_policy.audit_log import TierBAuditLog
-from fractalpus.cul.tier_b_policy.policy_engine import ActionContext, TierBPolicyEngine
+from fractalpus.ghost_hands.tier_b_policy.audit_log import TierBAuditLog
+from fractalpus.ghost_hands.tier_b_policy.policy_engine import ActionContext, TierBPolicyEngine
 
 
 def _emit(payload: Any, *, as_json: bool, text_lines: list[str]) -> None:
@@ -55,9 +55,9 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def cmd_cul_policy(args: argparse.Namespace) -> int:
+def cmd_gh_policy(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    subcmd = str(getattr(args, "cul_policy_command", ""))
+    subcmd = str(getattr(args, "gh_policy_command", ""))
     policy_file = getattr(args, "policy_file", None)
     audit_log_path = getattr(args, "audit_log", None)
 
@@ -181,14 +181,14 @@ def cmd_cul_policy(args: argparse.Namespace) -> int:
     except (OSError, RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:
         err_payload = {
             "ok": False,
-            "command": f"cul-policy {subcmd}".strip(),
+            "command": f"gh-policy {subcmd}".strip(),
             "error_type": type(exc).__name__,
             "error": str(exc),
         }
         if as_json:
             print(json.dumps(err_payload, indent=2, sort_keys=True))
         else:
-            sys.stderr.write(f"error (cul-policy {subcmd}): {type(exc).__name__}: {exc}\n")
+            sys.stderr.write(f"error (gh-policy {subcmd}): {type(exc).__name__}: {exc}\n")
         return 1
 
 
@@ -220,19 +220,19 @@ def _add_context_flags(parser: argparse.ArgumentParser) -> None:
 def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None) -> None:
     """Register ``fractalpus ghost-hands policy`` subparser."""
     skip = set(skip_cmds or ())
-    if "cul-policy" in skip:
+    if "gh-policy" in skip:
         return
 
     p_cp = subparsers.add_parser(
-        "cul-policy",
+        "gh-policy",
         help="Evaluate Tier B standing-rule policies, run human approval gates, and inspect audit logs.",
     )
-    cp_sub = p_cp.add_subparsers(dest="cul_policy_command", required=True)
+    cp_sub = p_cp.add_subparsers(dest="gh_policy_command", required=True)
 
     p_eval = cp_sub.add_parser("evaluate", help="Evaluate an action context against Tier B standing rules.")
     _add_context_flags(p_eval)
     _add_common_flags(p_eval)
-    p_eval.set_defaults(func=cmd_cul_policy)
+    p_eval.set_defaults(func=cmd_gh_policy)
 
     p_approve = cp_sub.add_parser("approve", help="Run a Tier B approval request via TUI or voice channel.")
     p_approve.add_argument("--request-id", dest="request_id", default=None, help="Optional explicit request ID.")
@@ -258,14 +258,14 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
     )
     _add_context_flags(p_approve)
     _add_common_flags(p_approve)
-    p_approve.set_defaults(func=cmd_cul_policy)
+    p_approve.set_defaults(func=cmd_gh_policy)
 
     p_status = cp_sub.add_parser("status", help="Inspect Tier B policy rules and verify the audit log hash chain.")
     _add_common_flags(p_status)
-    p_status.set_defaults(func=cmd_cul_policy)
+    p_status.set_defaults(func=cmd_gh_policy)
 
 
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
-    "cmd_cul_policy",
+    "cmd_gh_policy",
     "register_parser",
 )

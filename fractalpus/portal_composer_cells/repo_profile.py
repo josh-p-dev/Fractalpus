@@ -38,7 +38,7 @@ def _detect_repo_profile(repo_root: Path, ops_dir: Path) -> RepoProfileFacts:
     if has_python:
         stacks.append("python")
 
-    has_rust = "cargo.toml" in top_names or (repo_root / "rust" / "cul" / "Cargo.toml").is_file()
+    has_rust = "cargo.toml" in top_names or (repo_root / "rust" / "ghost_hands" / "Cargo.toml").is_file()
     if has_rust:
         stacks.append("rust")
 

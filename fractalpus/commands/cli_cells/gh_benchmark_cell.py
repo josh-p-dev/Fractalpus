@@ -8,13 +8,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fractalpus.cul.benchmark_crucible.runner import (
+from fractalpus.ghost_hands.benchmark_crucible.runner import (
     PrivacyRailError,
     resolve_repo_root,
     run_benchmark,
 )
-from fractalpus.cul.benchmark_crucible.scenarios import get_scenario, list_scenarios
-from fractalpus.cul.benchmark_crucible.scorecard import (
+from fractalpus.ghost_hands.benchmark_crucible.scenarios import get_scenario, list_scenarios
+from fractalpus.ghost_hands.benchmark_crucible.scorecard import (
     build_scorecard,
     load_scorecard,
     render_markdown_scorecard,
@@ -55,20 +55,20 @@ def _find_latest_scorecard(repo_root: Path) -> Path:
     if not base_dir.is_dir():
         raise FileNotFoundError(
             f"No benchmark_crucible output directory found at {base_dir}. "
-            "Run `fractalpus cul-benchmark run` first or pass --input."
+            "Run `fractalpus gh-benchmark run` first or pass --input."
         )
     candidates = [p for p in base_dir.rglob("scorecard.json") if p.is_file()]
     if not candidates:
         raise FileNotFoundError(
             f"No scorecard.json found under {base_dir}. "
-            "Run `fractalpus cul-benchmark run` first or pass --input."
+            "Run `fractalpus gh-benchmark run` first or pass --input."
         )
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
-def cmd_cul_benchmark(args: argparse.Namespace) -> int:
+def cmd_gh_benchmark(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    subcmd = str(getattr(args, "cul_benchmark_command", ""))
+    subcmd = str(getattr(args, "gh_benchmark_command", ""))
 
     try:
         repo_root = resolve_repo_root()
@@ -127,28 +127,28 @@ def cmd_cul_benchmark(args: argparse.Namespace) -> int:
     except (PrivacyRailError, KeyError, FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         err_payload = {
             "ok": False,
-            "command": f"cul-benchmark {subcmd}".strip(),
+            "command": f"gh-benchmark {subcmd}".strip(),
             "error_type": type(exc).__name__,
             "error": str(exc),
         }
         if as_json:
             _emit_json(err_payload)
         else:
-            sys.stderr.write(f"error (cul-benchmark {subcmd}): {type(exc).__name__}: {exc}\n")
+            sys.stderr.write(f"error (gh-benchmark {subcmd}): {type(exc).__name__}: {exc}\n")
         return 1
 
 
 def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None) -> None:
     """Register ``fractalpus ghost-hands benchmark`` subparser."""
     skip = set(skip_cmds or ())
-    if "cul-benchmark" in skip:
+    if "gh-benchmark" in skip:
         return
 
     p_cb = subparsers.add_parser(
-        "cul-benchmark",
+        "gh-benchmark",
         help="Run the Ghost Hands Benchmark Crucible suite and inspect anonymized scorecards.",
     )
-    cb_sub = p_cb.add_subparsers(dest="cul_benchmark_command", required=True)
+    cb_sub = p_cb.add_subparsers(dest="gh_benchmark_command", required=True)
 
     p_run = cb_sub.add_parser("run", help="Execute Ghost Hands benchmark scenarios and write scorecards.")
     p_run.add_argument(
@@ -170,7 +170,7 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         help="Override private captures directory inside .ops/.",
     )
     p_run.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_run.set_defaults(func=cmd_cul_benchmark)
+    p_run.set_defaults(func=cmd_gh_benchmark)
 
     p_sc = cb_sub.add_parser("scorecard", help="Display a previously generated benchmark scorecard.")
     p_sc.add_argument(
@@ -186,10 +186,10 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         help="Output format for the scorecard (default: json).",
     )
     p_sc.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_sc.set_defaults(func=cmd_cul_benchmark)
+    p_sc.set_defaults(func=cmd_gh_benchmark)
 
 
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
-    "cmd_cul_benchmark",
+    "cmd_gh_benchmark",
     "register_parser",
 )

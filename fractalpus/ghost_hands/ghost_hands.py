@@ -38,7 +38,7 @@ from fractalpus.ghost_hands.browser_farm_v2 import (
 from fractalpus.ghost_hands.cdp_channel import CDPChannelManager
 from fractalpus.ghost_hands.cerebellum_daemon import (
     LiveTrajectoryRecorder,
-    build_cul_trajectory_record,
+    build_ghost_hands_trajectory_record,
     redact_sensitive_payload,
     resolve_outcomes_log_path,
 )
@@ -61,9 +61,9 @@ from fractalpus.ghost_hands.hdesk_barrier import (
 )
 from fractalpus.ghost_hands.hybrid_dispatch import HybridDispatcher
 from fractalpus.ghost_hands.jev_vision_pyramid import JevVisualPyramid
-from fractalpus.ghost_hands.modality_router import CulModalityRouter, CulTier
+from fractalpus.ghost_hands.modality_router import GhostHandsModalityRouter, GhostHandsTier
 from fractalpus.ghost_hands.native_bridge import NativeBridge
-from fractalpus.ghost_hands.native_probe import resolve_cul_cli_binary
+from fractalpus.ghost_hands.native_probe import resolve_ghost_hands_cli_binary
 from fractalpus.ghost_hands.swarm_choreographer import (
     RollbackReceipt,
     VisualAssertionError,
@@ -131,7 +131,7 @@ def _emit_ghost_hands_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul_ghost_hands:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -919,7 +919,7 @@ class GhostHands:
         policy: TierPolicy | None = None,
         cdp_manager: CDPChannelManager | None = None,
         hybrid_dispatcher: HybridDispatcher | None = None,
-        modality_router: CulModalityRouter | None = None,
+        modality_router: GhostHandsModalityRouter | None = None,
         vision_pyramid: JevVisualPyramid | None = None,
         native_bridge: NativeBridge | None = None,
         focus_guard: ForegroundFocusGuard | None = None,
@@ -935,7 +935,7 @@ class GhostHands:
         )
         if (
             str(self.config.outcomes_log_path)
-            in {".ops/ghost_hands_outcomes.jsonl", ".ops/cul_outcomes.jsonl"}
+            in {".ops/ghost_hands_outcomes.jsonl", ".ops/ghost_hands_outcomes.jsonl"}
             and os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
         ):
             self._outcomes_log_path = resolve_outcomes_log_path(
@@ -1232,7 +1232,7 @@ class GhostHands:
                     fh.write(line)
             except OSError as exc:
                 logger.warning(
-                    "Failed to append CUL outcome receipt to %s: %s",
+                    "Failed to append Ghost Hands outcome receipt to %s: %s",
                     self._outcomes_log_path,
                     exc,
                 )
@@ -1527,8 +1527,8 @@ class GhostHands:
                 )
             _emit_ghost_hands_decision_effect(
                 action="browse_swarm",
-                consumer_id="cul.outcomes_log.browse_swarm_consumer",
-                activation_mechanism="fractalpus/cul/ghost_hands.py:browse_swarm",
+                consumer_id="ghost_hands.outcomes_log.browse_swarm_consumer",
+                activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:browse_swarm",
                 before=f"queued:{len(normalized_tabs)}",
                 after="executed:0:paused:0:backend:kill_switch",
                 receipt_id=f"browse_swarm:kill_switch:0:{time.time_ns()}",
@@ -1930,7 +1930,7 @@ class GhostHands:
                     and not traj_meta.get("requires_human_handoff")
                 ):
                     traj_meta["is_local_or_staging"] = True
-                traj_record = build_cul_trajectory_record(
+                traj_record = build_ghost_hands_trajectory_record(
                     surface="browser",
                     action_sequence=traj_steps,
                     dom_or_ax_anchors=dom_or_ax_anchors,
@@ -1972,8 +1972,8 @@ class GhostHands:
             result["reason"] = reason
         _emit_ghost_hands_decision_effect(
             action="browse_swarm",
-            consumer_id="cul.outcomes_log.browse_swarm_consumer",
-            activation_mechanism="fractalpus/cul/ghost_hands.py:browse_swarm",
+            consumer_id="ghost_hands.outcomes_log.browse_swarm_consumer",
+            activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:browse_swarm",
             before=f"queued:{len(final_tabs)}",
             after=f"executed:{executed_count}:paused:{paused_tier_b_count}:backend:{backend_used}",
             receipt_id=f"browse_swarm:{trajectory_id or backend_used}:{executed_count}:{time.time_ns()}",
@@ -2018,7 +2018,7 @@ class GhostHands:
         _emit_ghost_hands_decision_effect(
             action="run_browser_farm_v2",
             consumer_id="fractalpus.ghost_hands.browser_farm_v2.report_consumer",
-            activation_mechanism="fractalpus/cul/ghost_hands.py:run_browser_farm_v2",
+            activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:run_browser_farm_v2",
             before=f"jobs:{len(jobs)}",
             after=f"completed:{completed}",
             receipt_id=f"farm_v2:{len(jobs)}:{time.time_ns()}",
@@ -3201,7 +3201,7 @@ class GhostHands:
                     paused_tier_b_count=paused_tier_b_count,
                     extra_contexts=desktop_extra_contexts,
                 )
-                traj_record = build_cul_trajectory_record(
+                traj_record = build_ghost_hands_trajectory_record(
                     surface="desktop",
                     action_sequence=traj_steps,
                     dom_or_ax_anchors=desktop_anchors
@@ -3251,8 +3251,8 @@ class GhostHands:
             out["reason"] = reason
         _emit_ghost_hands_decision_effect(
             action=_method_name,
-            consumer_id="cul.outcomes_log.computer_consumer",
-            activation_mechanism=f"fractalpus/cul/ghost_hands.py:{_method_name}",
+            consumer_id="ghost_hands.outcomes_log.computer_consumer",
+            activation_mechanism=f"fractalpus/ghost_hands/ghost_hands.py:{_method_name}",
             before=f"pending:{len(actions)}:{effective_tier}",
             after=f"executed:{executed_count}:modality:{modality_selected}:backend:{backend_used}",
             receipt_id=f"{_method_name}:{trajectory_id or backend_used}:{executed_count}:{time.time_ns()}",
@@ -3565,7 +3565,7 @@ class GhostHands:
             if (
                 self.modality_router is not None
                 and (
-                    isinstance(self.modality_router, CulModalityRouter)
+                    isinstance(self.modality_router, GhostHandsModalityRouter)
                     or hasattr(self.modality_router, "route")
                 )
                 and surface in {"browser", "universal"}
@@ -3682,7 +3682,7 @@ class GhostHands:
                 if route_res.success and route_res.selected_tier is not None:
                     routed_via_modality_router = True
                     backend_used = "modality_router"
-                    if int(route_res.selected_tier) == int(CulTier.VISION_FALLBACK):
+                    if int(route_res.selected_tier) == int(GhostHandsTier.VISION_FALLBACK):
                         modality_selected = "jev_vision_pyramid"
                         modality_cascade_attempted = ["dom_axtree", "jev_vision_pyramid"]
                     else:
@@ -3771,8 +3771,8 @@ class GhostHands:
             out["tiered_browser_backend"] = self._tiered_backend_readiness()
         _emit_ghost_hands_decision_effect(
             action="act_universal",
-            consumer_id="cul.outcomes_log.universal_consumer",
-            activation_mechanism="fractalpus/cul/ghost_hands.py:act_universal",
+            consumer_id="ghost_hands.outcomes_log.universal_consumer",
+            activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:act_universal",
             before=f"goal:{surface}:{action}",
             after=f"ok:{ok}:modality:{modality_selected}:tier:{decision.tier}",
             receipt_id=f"act_universal:{surface}:{modality_selected}:{time.time_ns()}",
@@ -3793,7 +3793,7 @@ class GhostHands:
             if probe_cdp
             else False
         )
-        cul_cli_path = resolve_cul_cli_binary(repo_root=self.repo_root)
+        ghost_hands_cli_path = resolve_ghost_hands_cli_binary(repo_root=self.repo_root)
         daemon_available = False
         daemon_path: str | None = None
         try:
@@ -3816,9 +3816,9 @@ class GhostHands:
             daemon_available = False
             daemon_path = None
         kill_switch_engaged = self.policy.is_kill_switch_engaged()
-        cul_cli_available = cul_cli_path is not None
+        ghost_hands_cli_available = ghost_hands_cli_path is not None
         ready = (not kill_switch_engaged) and (
-            chrome_cdp_available or daemon_available or cul_cli_available
+            chrome_cdp_available or daemon_available or ghost_hands_cli_available
         )
         sibling_bridges = {
             name: _load_sibling_module(f"fractalpus.ghost_hands.{name}") is not None
@@ -3833,8 +3833,8 @@ class GhostHands:
             "chrome_cdp_endpoint": f"http://{self.config.cdp_host}:{self.config.cdp_port}",
             "daemon_available": daemon_available,
             "daemon_path": daemon_path,
-            "ghost_hands_cli_available": cul_cli_available,
-            "ghost_hands_cli_path": str(cul_cli_path) if cul_cli_path is not None else None,
+            "ghost_hands_cli_available": ghost_hands_cli_available,
+            "ghost_hands_cli_path": str(ghost_hands_cli_path) if ghost_hands_cli_path is not None else None,
             "ready": ready,
             "sibling_bridges": sibling_bridges,
             "tier_policy_counts": self.policy.get_counts(),

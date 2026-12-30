@@ -30,7 +30,7 @@ ELIGIBLE_NATIVE_QUALITY_GATES: frozenset[str] = frozenset(
     {"anti-sandbag", "elegance", "oss-shield", "conformal-holdout", "proof-causal", "all"}
 )
 _CORE_RISK_TIERS: frozenset[str] = frozenset({"core_bus_hooks_security"})
-_HIGH_RISK_TIERS: frozenset[str] = frozenset({"cul_ui", "core_bus_hooks_security"})
+_HIGH_RISK_TIERS: frozenset[str] = frozenset({"gh_ui", "core_bus_hooks_security"})
 _HOLDOUT_LEAK_MARKERS: tuple[str, ...] = (
     ".ops/eval_holdout/",
     "holdout_secret_canary",
@@ -42,7 +42,7 @@ _HOLDOUT_LEAK_MARKERS: tuple[str, ...] = (
 RISK_TIERS: tuple[str, ...] = (
     "docs_lint",
     "unit_fix",
-    "cul_ui",
+    "gh_ui",
     "core_bus_hooks_security",
 )
 
@@ -558,7 +558,7 @@ class ConformalGate:
             if isinstance(raw_tier, str) and raw_tier in self._tiers:
                 tier = raw_tier
             elif row.get("modality") == "vision":
-                tier = "cul_ui"
+                tier = "gh_ui"
             else:
                 tier = default_risk_tier
 

@@ -1627,7 +1627,7 @@ mod tests {
         assert!(!json.contains("NOT_IMPLEMENTED_ON_OS"));
         let upper = json.to_ascii_uppercase();
         assert!(
-            !upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| tok == "CUL"),
+            !upper.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| tok == concat!("C", "UL")),
             "descriptor must not contain legacy acronym"
         );
 

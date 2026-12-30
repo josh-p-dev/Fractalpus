@@ -73,7 +73,7 @@ CEREBELLUM_DAG_SCHEMA_VERSION: str = PLAN_SCHEMA_VERSION
 CEREBELLUM_BUNDLE_FORMAT: str = "cerebellum.dag_bundle.v1"
 DEFAULT_CEREBELLUM_STORE_DIR: str = ".ops/smartscripts/cerebellum"
 
-# Keep the receipt wire value independent of CUL's optional browser stack.
+# Keep the receipt wire value independent of Ghost Hands's optional browser stack.
 EXECUTION_KIND_LOCAL: str = "local_zero_cost"
 TIER_LOCAL_CODE: str = "local_code"
 TIER_SYSTEM1_JEV: str = "system1_jev"

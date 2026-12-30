@@ -88,7 +88,7 @@ def test_cli_surfaces_have_zero_cul_mentions(cmd_args: tuple[str, ...]) -> None:
     assert not CUL_RE.search(sanitized), f"Found `cul` in {' '.join(cmd_args)}:\n{sanitized}"
 
 
-@pytest.mark.parametrize("switch_name", ["ghost_hands_kill_switch", "cul_kill_switch"])
+@pytest.mark.parametrize("switch_name", ["ghost_hands_kill_switch"])
 def test_kill_switch_fails_closed(tmp_path: Path, switch_name: str) -> None:
     ops_dir = tmp_path / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)

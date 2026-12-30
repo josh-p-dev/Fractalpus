@@ -47,9 +47,9 @@ DEFAULT_FORBIDDEN_PATH_PATTERNS: tuple[str, ...] = (
     "*/secrets/*",
     "*credentials*.json",
     ".ops/captures/*",
-    "*.cul-capture.*",
-    "*.cul-capture.png",
-    "*.cul-capture.mp4",
+    "*.gh-capture.*",
+    "*.gh-capture.png",
+    "*.gh-capture.mp4",
 )
 
 SAFETY_CHECK_KEYWORDS: tuple[str, ...] = (

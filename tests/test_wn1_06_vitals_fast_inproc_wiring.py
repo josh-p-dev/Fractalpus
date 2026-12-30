@@ -272,7 +272,7 @@ def _seed_repo_for_full_vitals(tmp_path: Path) -> tuple[Path, Path, Path]:
         [{"source": "jev", "event": "jev_route", "status": "ok", "ts_utc": now_iso}],
     )
     _write_jsonl(
-        ops_dir / "cul_outcomes.jsonl",
+        ops_dir / "ghost_hands_outcomes.jsonl",
         [{"task_success": True, "action_latency_ms": 12.5, "abstained": False}],
     )
     _write_json(

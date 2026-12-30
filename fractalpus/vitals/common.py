@@ -147,7 +147,7 @@ _FEAT_FIX_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?:", re.IGNORECASE)
 _TOP_LEVEL_SECTIONS: tuple[str, ...] = (
     "jev",
     "ghost_hands",
-    "cul",
+    "ghost_hands",
     "gear_state",
     "github",
     "paths",
@@ -222,10 +222,10 @@ ALARM_REMEDIATION_HINTS: dict[str, str] = {
         "Run a scoped peer sniper pass (`scripts/invoke_astra_portable.py`) on high-risk PRs "
         "and persist the receipt under `.ops/`."
     ),
-    "CUL_ALL_ABSTAINED": (
+    "GH_ALL_ABSTAINED": (
         "Inspect Ghost Hands preconditions/policy thresholds and verify an owned target window is visible."
     ),
-    "CUL_NO_LIVE_SUCCESS": (
+    "GH_NO_LIVE_SUCCESS": (
         "Check recent Ghost Hands outcome logs under `.ops/` for action errors and rerun the live probe."
     ),
     "PLUGIN_VERSION_DRIFT": (

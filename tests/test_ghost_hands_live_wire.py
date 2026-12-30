@@ -331,7 +331,7 @@ def test_status_honest_readiness_when_no_backend_available(tmp_path: Path) -> No
                 side_effect=GhostHandsDaemonError("not found"),
             ),
             patch(
-                "fractalpus.ghost_hands.ghost_hands.resolve_cul_cli_binary",
+                "fractalpus.ghost_hands.ghost_hands.resolve_ghost_hands_cli_binary",
                 return_value=None,
             ),
         ):

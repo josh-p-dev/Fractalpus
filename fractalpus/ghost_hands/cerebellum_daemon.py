@@ -11,7 +11,7 @@ Composes:
 Hard Privacy Rail:
 - All logs, daemon state, and compiled playbooks live under ``.ops/cerebellum/``
   (or caller-supplied private temp directory).
-- Raw screenshot bytes, ``data:image/`` URIs, ``*.cul-capture.*`` paths, host user
+- Raw screenshot bytes, ``data:image/`` URIs, ``*.ghost-hands-capture.*`` paths, host user
   paths, and secrets (passwords/API keys/tokens) are redacted BEFORE persistence.
 """
 
@@ -80,7 +80,7 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
 )
 
 __all__ = [
-    "CUL_OUTCOMES_FILENAME",
+    "GHOST_HANDS_OUTCOMES_FILENAME",
     "DEFAULT_CEREBELLUM_DIR",
     "DEFAULT_LOCAL_REPLAY_SLA_MS",
     "EXECUTION_KIND_LOCAL",
@@ -95,14 +95,14 @@ __all__ = [
     "HostedJevDriftResolverAdapter",
     "CerebellumDistillerDaemon",
     "SelfHealingReplayRunner",
-    "append_cul_outcome_record",
-    "build_cul_trajectory_record",
+    "append_ghost_hands_outcome_record",
+    "build_ghost_hands_trajectory_record",
     "outcome_record_to_trajectory",
     "redact_sensitive_payload",
     "resolve_outcomes_log_path",
 ]
 
-CUL_OUTCOMES_FILENAME = "ghost_hands_outcomes.jsonl"
+GHOST_HANDS_OUTCOMES_FILENAME = "ghost_hands_outcomes.jsonl"
 DEFAULT_CEREBELLUM_DIR = Path(".ops") / "cerebellum"
 TRAJECTORIES_FILENAME = "trajectories.jsonl"
 DAEMON_STATE_FILENAME = "daemon_state.json"
@@ -198,7 +198,7 @@ _WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:[/\\]Users[/\\][^/\\\s'\"]+")
 _MAC_USER_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/Users/[^/\s'\"]+")
 _LINUX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/home/[^/\s'\"]+")
 _DATA_IMAGE_RE = re.compile(r"data\s*:\s*image/", re.IGNORECASE)
-_CUL_CAPTURE_RE = re.compile(r"\.cul-capture\.(?:png|jpe?g|webp|mp4|bmp)", re.IGNORECASE)
+_GHOST_HANDS_CAPTURE_RE = re.compile(r"\.ghost-hands-capture\.(?:png|jpe?g|webp|mp4|bmp)", re.IGNORECASE)
 
 _JEV_KEY_ENV_VARS: tuple[str, ...] = (
     "TYPESAFE_API_KEY",
@@ -291,7 +291,7 @@ def _redact_string(text: str) -> str:
     out = _WIN_USER_PATH_RE.sub("<USER_HOME>", text)
     out = _MAC_USER_PATH_RE.sub("<USER_HOME>", out)
     out = _LINUX_HOME_PATH_RE.sub("<USER_HOME>", out)
-    if _CUL_CAPTURE_RE.search(out):
+    if _GHOST_HANDS_CAPTURE_RE.search(out):
         out = "<REDACTED_PRIVATE_CAPTURE>"
     out = _redact_url_params_in_text(out)
     for pattern, repl in _SECRET_TEXT_PATTERNS:
@@ -351,7 +351,7 @@ def _resolve_state_dir(state_dir: Path | str | None, repo_root: Path | str | Non
     return root / DEFAULT_CEREBELLUM_DIR
 
 
-_VALID_CUL_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
+_VALID_GHOST_HANDS_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
 _TIER_B_QUARANTINE_VALUES: frozenset[str] = frozenset(
     {"TIER_B_HUMAN_CONFIRM", "TIER_B", "TIER_B_QUARANTINED", "BLOCKED"}
 )
@@ -439,27 +439,27 @@ def resolve_outcomes_log_path(
     state_dir: Path | str | None = None,
     repo_root: Path | str | None = None,
 ) -> Path:
-    """Resolve the canonical ``cul_outcomes.jsonl`` path."""
+    """Resolve the canonical ``ghost_hands_outcomes.jsonl`` path."""
     if outcomes_log_path is not None:
         return Path(outcomes_log_path)
     if ops_dir is not None:
-        return Path(ops_dir) / CUL_OUTCOMES_FILENAME
+        return Path(ops_dir) / GHOST_HANDS_OUTCOMES_FILENAME
     env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
     if env_ops:
-        return Path(env_ops) / CUL_OUTCOMES_FILENAME
+        return Path(env_ops) / GHOST_HANDS_OUTCOMES_FILENAME
     if state_dir is not None:
         s = Path(state_dir)
         if s.name == "cerebellum":
-            return s.parent / CUL_OUTCOMES_FILENAME
-        return s / CUL_OUTCOMES_FILENAME
+            return s.parent / GHOST_HANDS_OUTCOMES_FILENAME
+        return s / GHOST_HANDS_OUTCOMES_FILENAME
     root = Path(repo_root) if repo_root is not None else Path.cwd()
-    return root / ".ops" / CUL_OUTCOMES_FILENAME
+    return root / ".ops" / GHOST_HANDS_OUTCOMES_FILENAME
 
 
-def _derive_cul_record_id(payload: Mapping[str, Any]) -> str:
+def _derive_ghost_hands_record_id(payload: Mapping[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-    return f"cul-{digest}"
+    return f"ghost_hands-{digest}"
 
 
 _INGEST_PATH_LOCKS_GUARD = threading.Lock()
@@ -533,7 +533,7 @@ def _file_lock(lock_path: Path, timeout_sec: float = 30.0, stale_sec: float = 30
             pass
 
 
-def build_cul_trajectory_record(
+def build_ghost_hands_trajectory_record(
     *,
     surface: str,
     action_sequence: Sequence[Mapping[str, Any]],
@@ -550,7 +550,7 @@ def build_cul_trajectory_record(
     latency_ms: float = 0.0,
     timestamp_utc: str | None = None,
 ) -> dict[str, Any]:
-    """Build a redacted ``cul_trajectory.v1`` record for ``cul_outcomes.jsonl``."""
+    """Build a redacted ``ghost_hands_trajectory.v1`` record for ``ghost_hands_outcomes.jsonl``."""
     if type(outcome_verified) is not bool:
         raise ValueError(
             f"outcome_verified must be a bool, got {outcome_verified!r} ({type(outcome_verified).__name__})"
@@ -654,10 +654,10 @@ def build_cul_trajectory_record(
     if supplied_id:
         tid = supplied_id
     else:
-        tid = f"cul-{uuid.uuid4().hex[:16]}"
+        tid = f"ghost_hands-{uuid.uuid4().hex[:16]}"
 
     record: dict[str, Any] = {
-        "schema_version": "cul_trajectory.v1",
+        "schema_version": "ghost_hands_trajectory.v1",
         "trajectory_id": tid,
         "record_id": tid,
         "surface": surface_norm,
@@ -677,7 +677,7 @@ def build_cul_trajectory_record(
     return redact_sensitive_payload(record)
 
 
-def append_cul_outcome_record(path: Path | str, record: Mapping[str, Any]) -> dict[str, Any]:
+def append_ghost_hands_outcome_record(path: Path | str, record: Mapping[str, Any]) -> dict[str, Any]:
     """Redact, ensure deterministic ID, and durably append one JSONL record."""
     target = Path(path)
     redacted = redact_sensitive_payload(dict(record))
@@ -685,7 +685,7 @@ def append_cul_outcome_record(path: Path | str, record: Mapping[str, Any]) -> di
         redacted = {}
     rid = str(redacted.get("trajectory_id") or redacted.get("record_id") or "").strip()
     if not rid:
-        rid = f"cul-{uuid.uuid4().hex[:16]}"
+        rid = f"ghost_hands-{uuid.uuid4().hex[:16]}"
     redacted["trajectory_id"] = rid
     redacted["record_id"] = rid
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -825,7 +825,7 @@ def _build_anchor_for_step(
 
 
 def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory | None:
-    """Convert a ``cul_outcomes.jsonl`` record into a normalized ``ActionTrajectory``."""
+    """Convert a ``ghost_hands_outcomes.jsonl`` record into a normalized ``ActionTrajectory``."""
     if not isinstance(record, Mapping):
         return None
 
@@ -903,14 +903,14 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
         if record["verified"] is not raw_outcome_verified:
             return None
 
-    from fractalpus.ghost_hands.trace_validator import validate_cul_trajectory_record
+    from fractalpus.ghost_hands.trace_validator import validate_ghost_hands_trajectory_record
 
-    validation = validate_cul_trajectory_record(record)
+    validation = validate_ghost_hands_trajectory_record(record)
     if not validation.get("valid"):
         return None
 
     raw_surface = str(record.get("surface") or "").strip().lower()
-    if raw_surface in _VALID_CUL_SURFACES:
+    if raw_surface in _VALID_GHOST_HANDS_SURFACES:
         surface = raw_surface
     elif _has_url_hint(record):
         surface = "browser"
@@ -945,7 +945,7 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
             return None
         step_succeeded = raw_step["succeeded"] if "succeeded" in raw_step else True
         raw_mod = str(raw_step.get("modality") or surface).strip().lower()
-        modality = raw_mod if raw_mod in _VALID_CUL_SURFACES else surface
+        modality = raw_mod if raw_mod in _VALID_GHOST_HANDS_SURFACES else surface
         raw_action = str(raw_step.get("action") or "").strip()
         try:
             action = _normalize_step_action(modality, raw_action)
@@ -1008,7 +1008,7 @@ def outcome_record_to_trajectory(record: Mapping[str, Any]) -> ActionTrajectory 
 
     tid = str(record.get("trajectory_id") or record.get("record_id") or "").strip()
     if not tid:
-        tid = _derive_cul_record_id(dict(record))
+        tid = _derive_ghost_hands_record_id(dict(record))
     source_tier = str(record.get("source_tier") or "ghost_hands")
     workflow_name = str(record.get("workflow_name") or f"{source_tier}.{surface}")
     provenance = str(record.get("provenance") or "live_execution")
@@ -1139,7 +1139,7 @@ def _emit_cerebellum_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -1417,8 +1417,8 @@ class PlaybookStore:
             self._playbooks[playbook.playbook_id] = copy.deepcopy(playbook)
         _emit_cerebellum_decision_effect(
             action="playbook_register",
-            consumer_id="cul.cerebellum.playbook_store_consumer",
-            activation_mechanism="fractalpus/cul/cerebellum_daemon.py:PlaybookStore.register",
+            consumer_id="ghost_hands.cerebellum.playbook_store_consumer",
+            activation_mechanism="fractalpus/ghost_hands/cerebellum_daemon.py:PlaybookStore.register",
             before=f"v{prev_version}" if prev_version else "absent",
             after=f"v{playbook.version}:{str(playbook.playbook_sha256)[:12]}",
             receipt_id=f"{playbook.playbook_id}:v{playbook.version}",
@@ -1637,8 +1637,8 @@ class LiveTrajectoryRecorder:
                 os.fsync(handle.fileno())
         _emit_cerebellum_decision_effect(
             action="record_trajectory",
-            consumer_id="cul.cerebellum.trajectory_log_consumer",
-            activation_mechanism="fractalpus/cul/cerebellum_daemon.py:LiveTrajectoryRecorder.record_trajectory",
+            consumer_id="ghost_hands.cerebellum.trajectory_log_consumer",
+            activation_mechanism="fractalpus/ghost_hands/cerebellum_daemon.py:LiveTrajectoryRecorder.record_trajectory",
             before="unrecorded",
             after="quarantined" if quarantined_reasons else "recorded",
             receipt_id=str(norm.trajectory_id),
@@ -2494,8 +2494,8 @@ class CerebellumDistillerDaemon:
                 self._persist_state()
         _emit_cerebellum_decision_effect(
             action="run_distillation_cycle",
-            consumer_id="cul.cerebellum.distiller_consumer",
-            activation_mechanism="fractalpus/cul/cerebellum_daemon.py:CerebellumDistillerDaemon.run_distillation_cycle",
+            consumer_id="ghost_hands.cerebellum.distiller_consumer",
+            activation_mechanism="fractalpus/ghost_hands/cerebellum_daemon.py:CerebellumDistillerDaemon.run_distillation_cycle",
             before=f"cycle:{cycle_index - 1}:trajs:{len(all_trajectories)}",
             after=f"cycle:{cycle_index}:compiled:{len(compiled_ids)}:skipped:{len(skipped_ids)}",
             receipt_id=f"distill_cycle:{cycle_index}",
@@ -2718,8 +2718,8 @@ class SelfHealingReplayRunner:
         )
         _emit_cerebellum_decision_effect(
             action="replay",
-            consumer_id="cul.cerebellum.replay_consumer",
-            activation_mechanism="fractalpus/cul/cerebellum_daemon.py:SelfHealingReplayRunner.replay",
+            consumer_id="ghost_hands.cerebellum.replay_consumer",
+            activation_mechanism="fractalpus/ghost_hands/cerebellum_daemon.py:SelfHealingReplayRunner.replay",
             before=f"v{previous_version}",
             after=(
                 f"v{resulting_playbook.version}:"

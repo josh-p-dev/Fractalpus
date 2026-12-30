@@ -40,7 +40,7 @@ VALID_TOPOLOGIES: tuple[str, ...] = (
 VALID_MODALITIES: tuple[str, ...] = (
     "CliApi",
     "BrowserDomUia",
-    "CulDirtyTileVision",
+    "GhostHandsDirtyTileVision",
     "System2Llm",
 )
 MARKET_MODALITY_LADDER: tuple[str, ...] = (
@@ -126,14 +126,14 @@ TIER_GEAR_MODEL: dict[str, dict[str, str]] = {
 MODALITY_BUDGET_MS: dict[str, float] = {
     "CliApi": 5.0,
     "BrowserDomUia": 50.0,
-    "CulDirtyTileVision": 250.0,
+    "GhostHandsDirtyTileVision": 250.0,
     "System2Llm": 15000.0,
 }
 
 MODALITY_BUDGET_COST: dict[str, float] = {
     "CliApi": 1.0,
     "BrowserDomUia": 10.0,
-    "CulDirtyTileVision": 50.0,
+    "GhostHandsDirtyTileVision": 50.0,
     "System2Llm": 500.0,
 }
 
@@ -456,8 +456,8 @@ def next_modality_tier(
     if modality == "CliApi":
         return "BrowserDomUia"
     if modality == "BrowserDomUia":
-        return "CulDirtyTileVision"
-    if modality == "CulDirtyTileVision":
+        return "GhostHandsDirtyTileVision"
+    if modality == "GhostHandsDirtyTileVision":
         return "System2Llm" if allow_system2_fallback else None
     return None
 

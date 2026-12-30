@@ -2,7 +2,7 @@
 
 Exercises two complementary zero-mock layers:
 1. Live compiled ``culd`` binary subprocess tests (``--dry-run`` over TCP
-   loopback) covering all 7 typed ``CuldClient`` methods. Fail-closed on
+   loopback) covering all 7 typed ``DaemonClient`` methods. Fail-closed on
    Windows (``win32``) or when ``FRACTALPUS_REQUIRE_CULD_BIN=1``; skips
    cleanly on non-Windows Python-only CI runners when no prebuilt ``culd``
    binary is present.
@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
-from fractalpus.ghost_hands.culd_client import CuldClient, CuldError
+from fractalpus.ghost_hands.daemon_client import DaemonClient, DaemonError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _BIN_NAME = "ghost-handsd.exe" if sys.platform == "win32" else "ghost-handsd"
@@ -62,7 +62,7 @@ def _is_truthy_env(value: str | None) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _candidate_culd_paths(
+def _candidate_daemon_paths(
     *,
     platform: str | None = None,
     crate_dir: Path | None = None,
@@ -93,7 +93,7 @@ def _candidate_culd_paths(
 
 
 def _locate_culd_binary() -> Path:
-    candidates = _candidate_culd_paths(
+    candidates = _candidate_daemon_paths(
         platform=sys.platform,
         crate_dir=_CRATE_DIR,
         cargo_target_dir=os.environ.get("CARGO_TARGET_DIR"),
@@ -118,7 +118,7 @@ def _spawn_culd(
     culd_bin: Path,
     *,
     kill_switch_path: Path | None = None,
-) -> Iterator[CuldClient]:
+) -> Iterator[DaemonClient]:
     cmd = [str(culd_bin), "--dry-run", "--bind", "127.0.0.1:0"]
     if kill_switch_path is not None:
         cmd.extend(["--kill-switch-path", str(kill_switch_path)])
@@ -131,7 +131,7 @@ def _spawn_culd(
         encoding="utf-8",
         bufsize=1,
     )
-    client: CuldClient | None = None
+    client: DaemonClient | None = None
     try:
         assert proc.stdout is not None
         port: int | None = None
@@ -154,7 +154,7 @@ def _spawn_culd(
                 f"Failed to parse culd listening port. stdout={seen_lines!r} stderr={stderr_text!r}"
             )
 
-        client = CuldClient(host="127.0.0.1", port=port, timeout=10.0).connect()
+        client = DaemonClient(host="127.0.0.1", port=port, timeout=10.0).connect()
         assert client.ping() is True
         yield client
     finally:
@@ -184,7 +184,7 @@ def culd_bin() -> Path:
 
 
 @pytest.fixture(scope="module")
-def culd_client(culd_bin: Path) -> Iterator[CuldClient]:
+def daemon_client(culd_bin: Path) -> Iterator[DaemonClient]:
     with _spawn_culd(culd_bin) as client:
         yield client
 
@@ -225,10 +225,10 @@ def _region_covers_point(region: dict[str, object], px: int, py: int) -> bool:
     return False
 
 
-def test_tier_contract_info(culd_client: CuldClient) -> None:
-    info = culd_client.tier_contract_info()
+def test_tier_contract_info(daemon_client: DaemonClient) -> None:
+    info = daemon_client.tier_contract_info()
     assert info["contract_version"] == "1.0"
-    assert info["protocol"] == "culd-ipc"
+    assert info["protocol"] == "ghost-handsd-ipc"
     assert info["v"] == 1
     assert info["fail_closed"] is True
     assert info["tier_b_token_ttl_max_ms"] == 60000
@@ -238,8 +238,8 @@ def test_tier_contract_info(culd_client: CuldClient) -> None:
         assert op in ops, f"missing contract op {op!r} in {ops!r}"
 
 
-def test_tier_a_actuate_allow_and_fail_closed(culd_client: CuldClient, tmp_path: Path) -> None:
-    ok = culd_client.tier_a_actuate(action="click", target="ok_button", dry_run=True)
+def test_tier_a_actuate_allow_and_fail_closed(daemon_client: DaemonClient, tmp_path: Path) -> None:
+    ok = daemon_client.tier_a_actuate(action="click", target="ok_button", dry_run=True)
     assert ok["tier"] == "TIER_A"
     assert ok["authorized"] is True
     assert ok["execution_kind"] == "local_zero_cost"
@@ -247,22 +247,22 @@ def test_tier_a_actuate_allow_and_fail_closed(culd_client: CuldClient, tmp_path:
 
     # Payment / checkout must fail closed requiring Tier B
     for action, target in (("click", "checkout_pay_button"), ("payment", "stripe")):
-        with pytest.raises(CuldError, match="tier_b_required:"):
-            culd_client.tier_a_actuate(action=action, target=target, dry_run=True)
+        with pytest.raises(DaemonError, match="tier_b_required:"):
+            daemon_client.tier_a_actuate(action=action, target=target, dry_run=True)
 
     # CAPTCHA / Turnstile anti-bot bypass must always fail closed
     for action, target in (("click", "recaptcha_checkbox"), ("solve_turnstile", "challenge")):
-        with pytest.raises(CuldError, match="anti_bot_bypass_forbidden"):
-            culd_client.tier_a_actuate(action=action, target=target, dry_run=True)
+        with pytest.raises(DaemonError, match="anti_bot_bypass_forbidden"):
+            daemon_client.tier_a_actuate(action=action, target=target, dry_run=True)
 
     # Destructive actions must fail closed requiring Tier B
     for action in ("force_push", "rm_rf"):
-        with pytest.raises(CuldError, match="tier_b_required:"):
-            culd_client.tier_a_actuate(action=action, target="workspace", dry_run=True)
+        with pytest.raises(DaemonError, match="tier_b_required:"):
+            daemon_client.tier_a_actuate(action=action, target="workspace", dry_run=True)
 
     # Unarmed foreground copilot must fail closed
-    with pytest.raises(CuldError, match="tier_b_required:foreground_copilot_unarmed"):
-        culd_client.tier_a_actuate(
+    with pytest.raises(DaemonError, match="tier_b_required:foreground_copilot_unarmed"):
+        daemon_client.tier_a_actuate(
             action="click",
             target="ok_button",
             desktop_tier="foreground_copilot",
@@ -272,8 +272,8 @@ def test_tier_a_actuate_allow_and_fail_closed(culd_client: CuldClient, tmp_path:
 
     # In-repo output_path must fail closed with privacy_violation:
     in_repo_path = REPO_ROOT / "leak.cul-capture.png"
-    with pytest.raises(CuldError, match="privacy_violation:"):
-        culd_client.tier_a_actuate(
+    with pytest.raises(DaemonError, match="privacy_violation:"):
+        daemon_client.tier_a_actuate(
             action="screenshot",
             target="window",
             output_path=str(in_repo_path),
@@ -282,8 +282,8 @@ def test_tier_a_actuate_allow_and_fail_closed(culd_client: CuldClient, tmp_path:
 
     # Synthetic git-worktree (.git file) output_path must fail closed with privacy_violation:
     worktree_capture = _make_synthetic_git_worktree(tmp_path)
-    with pytest.raises(CuldError, match="privacy_violation:"):
-        culd_client.tier_a_actuate(
+    with pytest.raises(DaemonError, match="privacy_violation:"):
+        daemon_client.tier_a_actuate(
             action="screenshot",
             target="window",
             output_path=str(worktree_capture),
@@ -301,10 +301,10 @@ def test_tier_a_and_b_kill_switch_engaged(culd_bin: Path, tmp_path: Path) -> Non
         # Engage kill switch on disk
         kill_file.write_text("STOP\n", encoding="utf-8")
 
-        with pytest.raises(CuldError, match="kill_switch_engaged"):
+        with pytest.raises(DaemonError, match="kill_switch_engaged"):
             client.tier_a_actuate(action="click", target="ok_button", dry_run=True)
 
-        with pytest.raises(CuldError, match="kill_switch_engaged"):
+        with pytest.raises(DaemonError, match="kill_switch_engaged"):
             client.tier_b_confirm(
                 action="payment",
                 target="checkout",
@@ -314,12 +314,12 @@ def test_tier_a_and_b_kill_switch_engaged(culd_bin: Path, tmp_path: Path) -> Non
 
 
 def test_tier_b_confirm_actuate_replay_expiry_revoke(
-    culd_client: CuldClient,
+    daemon_client: DaemonClient,
     tmp_path: Path,
 ) -> None:
     # Missing explicit human approval
-    with pytest.raises(CuldError, match="human_denied"):
-        culd_client.tier_b_confirm(
+    with pytest.raises(DaemonError, match="human_denied"):
+        daemon_client.tier_b_confirm(
             action="payment",
             target="checkout_submit",
             reason="pay invoice",
@@ -327,8 +327,8 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         )
 
     # CAPTCHA / Turnstile NEVER authorized even with human_approved=True
-    with pytest.raises(CuldError, match="anti_bot_bypass_forbidden"):
-        culd_client.tier_b_confirm(
+    with pytest.raises(DaemonError, match="anti_bot_bypass_forbidden"):
+        daemon_client.tier_b_confirm(
             action="click",
             target="turnstile_widget",
             reason="bypass",
@@ -337,16 +337,16 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         )
 
     # In-repo and synthetic git-worktree output_path blocked even with human_approved=True
-    with pytest.raises(CuldError, match="privacy_violation"):
-        culd_client.tier_b_confirm(
+    with pytest.raises(DaemonError, match="privacy_violation"):
+        daemon_client.tier_b_confirm(
             action="screenshot",
             target="window",
             reason="capture",
             human_approved=True,
             output_path=str(REPO_ROOT / "bad.cul-capture.png"),
         )
-    with pytest.raises(CuldError, match="privacy_violation"):
-        culd_client.tier_b_confirm(
+    with pytest.raises(DaemonError, match="privacy_violation"):
+        daemon_client.tier_b_confirm(
             action="screenshot",
             target="window",
             reason="capture",
@@ -355,7 +355,7 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         )
 
     # Valid Tier-B confirmation returns single-use tb1_ token with TTL <= 60_000 ms
-    confirm = culd_client.tier_b_confirm(
+    confirm = daemon_client.tier_b_confirm(
         action="payment",
         target="checkout_order_42",
         surface="browser",
@@ -369,8 +369,8 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
     assert confirm["ttl_ms"] <= 60_000
 
     # Scope mismatch (different target) fails closed without authorizing
-    with pytest.raises(CuldError, match="tier_b_scope_mismatch"):
-        culd_client.tier_b_actuate(
+    with pytest.raises(DaemonError, match="tier_b_scope_mismatch"):
+        daemon_client.tier_b_actuate(
             token=token,
             action="payment",
             target="different_order_99",
@@ -379,7 +379,7 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         )
 
     # Valid actuate consumes the token
-    actuated = culd_client.tier_b_actuate(
+    actuated = daemon_client.tier_b_actuate(
         token=token,
         action="payment",
         target="checkout_order_42",
@@ -391,8 +391,8 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
     assert actuated["execution_kind"] == "local_zero_cost"
 
     # Replaying the consumed token fails closed
-    with pytest.raises(CuldError, match="tier_b_token_replayed"):
-        culd_client.tier_b_actuate(
+    with pytest.raises(DaemonError, match="tier_b_token_replayed"):
+        daemon_client.tier_b_actuate(
             token=token,
             action="payment",
             target="checkout_order_42",
@@ -401,7 +401,7 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         )
 
     # Short TTL expires cleanly
-    expiring = culd_client.tier_b_confirm(
+    expiring = daemon_client.tier_b_confirm(
         action="payment",
         target="checkout_expire",
         surface="browser",
@@ -410,8 +410,8 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         ttl_ms=50,
     )
     time.sleep(0.08)
-    with pytest.raises(CuldError, match="tier_b_token_expired"):
-        culd_client.tier_b_actuate(
+    with pytest.raises(DaemonError, match="tier_b_token_expired"):
+        daemon_client.tier_b_actuate(
             token=expiring["token"],
             action="payment",
             target="checkout_expire",
@@ -420,7 +420,7 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         )
 
     # Revoking an active token prevents actuation
-    revocable = culd_client.tier_b_confirm(
+    revocable = daemon_client.tier_b_confirm(
         action="payment",
         target="checkout_revoke",
         surface="browser",
@@ -428,10 +428,10 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         human_approved=True,
         ttl_ms=30_000,
     )
-    revoke_res = culd_client.tier_b_revoke(revocable["token"])
+    revoke_res = daemon_client.tier_b_revoke(revocable["token"])
     assert revoke_res["revoked"] is True
-    with pytest.raises(CuldError, match="tier_b_token_replayed"):
-        culd_client.tier_b_actuate(
+    with pytest.raises(DaemonError, match="tier_b_token_replayed"):
+        daemon_client.tier_b_actuate(
             token=revocable["token"],
             action="payment",
             target="checkout_revoke",
@@ -440,7 +440,7 @@ def test_tier_b_confirm_actuate_replay_expiry_revoke(
         )
 
 
-def test_perception_batch_diff_1280x720_under_15ms(culd_client: CuldClient) -> None:
+def test_perception_batch_diff_1280x720_under_15ms(daemon_client: DaemonClient) -> None:
     width, height = 1280, 720
     stride = width * 4
     surface_id = 9001
@@ -450,7 +450,7 @@ def test_perception_batch_diff_1280x720_under_15ms(culd_client: CuldClient) -> N
     assert len(frame) == expected_len
 
     # Frame 1: initial baseline marks all tiles dirty
-    r1 = culd_client.perception_batch_diff(
+    r1 = daemon_client.perception_batch_diff(
         surface_id=surface_id,
         width=width,
         height=height,
@@ -464,7 +464,7 @@ def test_perception_batch_diff_1280x720_under_15ms(culd_client: CuldClient) -> N
     assert r1["generation"] == 1
 
     # Frame 2: identical buffer has 0 dirty tiles and meets <15ms SLA
-    r2 = culd_client.perception_batch_diff(
+    r2 = daemon_client.perception_batch_diff(
         surface_id=surface_id,
         width=width,
         height=height,
@@ -493,7 +493,7 @@ def test_perception_batch_diff_1280x720_under_15ms(culd_client: CuldClient) -> N
             frame[offset + 2] = min(255, b)
             frame[offset + 3] = 255
 
-    r3 = culd_client.perception_batch_diff(
+    r3 = daemon_client.perception_batch_diff(
         surface_id=surface_id,
         width=width,
         height=height,
@@ -511,7 +511,7 @@ def test_perception_batch_diff_1280x720_under_15ms(culd_client: CuldClient) -> N
     assert r3["under_15ms_sla"] is True
 
 
-def test_axtree_delta_structural_diff(culd_client: CuldClient) -> None:
+def test_axtree_delta_structural_diff(daemon_client: DaemonClient) -> None:
     surface_id = 9002
     base_nodes = [
         {"node_id": f"n{i}", "role": "button", "name": f"Btn {i}", "value": "", "focused": False}
@@ -519,7 +519,7 @@ def test_axtree_delta_structural_diff(culd_client: CuldClient) -> None:
     ]
 
     # Snapshot 1: initial 5 nodes added
-    d1 = culd_client.axtree_delta(surface_id=surface_id, nodes=base_nodes)
+    d1 = daemon_client.axtree_delta(surface_id=surface_id, nodes=base_nodes)
     assert d1["changed"] is True
     assert d1["generation"] == 1
     assert {n["node_id"] for n in d1["added"]} == {n["node_id"] for n in base_nodes}
@@ -527,7 +527,7 @@ def test_axtree_delta_structural_diff(culd_client: CuldClient) -> None:
     assert d1["modified"] == []
 
     # Snapshot 2: identical snapshot reports unchanged
-    d2 = culd_client.axtree_delta(surface_id=surface_id, nodes=base_nodes)
+    d2 = daemon_client.axtree_delta(surface_id=surface_id, nodes=base_nodes)
     assert d2["changed"] is False
     assert d2["unchanged_count"] == 5
     assert d2["added"] == []
@@ -545,7 +545,7 @@ def test_axtree_delta_structural_diff(culd_client: CuldClient) -> None:
         {"node_id": "n5", "role": "textbox", "name": "Search", "value": "hi", "focused": False}
     )
 
-    d3 = culd_client.axtree_delta(surface_id=surface_id, nodes=mutated_nodes)
+    d3 = daemon_client.axtree_delta(surface_id=surface_id, nodes=mutated_nodes)
     assert d3["changed"] is True
     assert len(d3["added"]) == 1
     assert len(d3["removed"]) == 1
@@ -555,7 +555,7 @@ def test_axtree_delta_structural_diff(culd_client: CuldClient) -> None:
 
 
 def test_python_client_input_validation() -> None:
-    client = CuldClient(host="127.0.0.1", port=0)
+    client = DaemonClient(host="127.0.0.1", port=0)
 
     # Bad pixels_rgba length
     with pytest.raises(ValueError, match="pixels_rgba length mismatch"):
@@ -618,7 +618,7 @@ class _LoopbackCuldState:
                     req_id,
                     {
                         "contract_version": "1.0",
-                        "protocol": "culd-ipc",
+                        "protocol": "ghost-handsd-ipc",
                         "v": 1,
                         "fail_closed": True,
                         "tier_b_token_ttl_max_ms": 60000,
@@ -825,7 +825,7 @@ def test_culd_binary_candidate_resolution_cross_platform(
     crate_dir = tmp_path / "crate"
     path_bin = tmp_path / "bin" / "ghost-handsd"
 
-    posix_candidates = _candidate_culd_paths(
+    posix_candidates = _candidate_daemon_paths(
         platform="linux",
         crate_dir=crate_dir,
         cargo_target_dir=str(cargo_target),
@@ -843,7 +843,7 @@ def test_culd_binary_candidate_resolution_cross_platform(
         path_bin,
     ]
 
-    win_candidates = _candidate_culd_paths(
+    win_candidates = _candidate_daemon_paths(
         platform="win32",
         crate_dir=crate_dir,
         cargo_target_dir=None,
@@ -862,7 +862,7 @@ def test_culd_binary_candidate_resolution_cross_platform(
     assert _is_truthy_env(None) is False
 
 
-def test_culd_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
+def test_daemon_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
     state = _LoopbackCuldState()
 
     def _dispatch(line: str) -> str:
@@ -876,7 +876,7 @@ def test_culd_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
         return "ERR UNKNOWN_CMD"
 
     with _run_loopback_tcp_server(_dispatch) as port:
-        client = CuldClient(host="127.0.0.1", port=port, timeout=5.0).connect()
+        client = DaemonClient(host="127.0.0.1", port=port, timeout=5.0).connect()
         try:
             assert client.connected is True
             assert client.ping() is True
@@ -884,7 +884,7 @@ def test_culd_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
             # 1. tier_contract_info
             info = client.tier_contract_info()
             assert info["contract_version"] == "1.0"
-            assert info["protocol"] == "culd-ipc"
+            assert info["protocol"] == "ghost-handsd-ipc"
             assert info["v"] == 1
             assert info["fail_closed"] is True
             for op in EXPECTED_CONTRACT_OPS:
@@ -894,13 +894,13 @@ def test_culd_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
             ok = client.tier_a_actuate(action="click", target="ok_button", dry_run=True)
             assert ok["tier"] == "TIER_A"
             assert ok["authorized"] is True
-            with pytest.raises(CuldError, match="tier_b_required:payment"):
+            with pytest.raises(DaemonError, match="tier_b_required:payment"):
                 client.tier_a_actuate(action="payment", target="checkout", dry_run=True)
-            with pytest.raises(CuldError, match="anti_bot_bypass_forbidden"):
+            with pytest.raises(DaemonError, match="anti_bot_bypass_forbidden"):
                 client.tier_a_actuate(action="click", target="recaptcha_widget", dry_run=True)
 
             # 3-5. tier_b_confirm, tier_b_actuate (scope mismatch + single-use replay), tier_b_revoke
-            with pytest.raises(CuldError, match="human_denied"):
+            with pytest.raises(DaemonError, match="human_denied"):
                 client.tier_b_confirm(
                     action="payment",
                     target="order_1",
@@ -916,7 +916,7 @@ def test_culd_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
             )
             token = confirm["token"]
             assert token.startswith("tb1_")
-            with pytest.raises(CuldError, match="tier_b_scope_mismatch"):
+            with pytest.raises(DaemonError, match="tier_b_scope_mismatch"):
                 client.tier_b_actuate(
                     token=token,
                     action="payment",
@@ -933,7 +933,7 @@ def test_culd_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
             )
             assert actuated["authorized"] is True
             assert actuated["token_consumed"] is True
-            with pytest.raises(CuldError, match="tier_b_token_replayed"):
+            with pytest.raises(DaemonError, match="tier_b_token_replayed"):
                 client.tier_b_actuate(
                     token=token,
                     action="payment",
@@ -949,7 +949,7 @@ def test_culd_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
                 human_approved=True,
             )
             assert client.tier_b_revoke(revocable["token"])["revoked"] is True
-            with pytest.raises(CuldError, match="tier_b_token_replayed"):
+            with pytest.raises(DaemonError, match="tier_b_token_replayed"):
                 client.tier_b_actuate(
                     token=revocable["token"],
                     action="payment",
@@ -1023,10 +1023,10 @@ def test_culd_client_tcp_loopback_all_v1_ops_roundtrip() -> None:
             client.close()
 
 
-def test_culd_client_tcp_loopback_fail_closed_protocol_errors() -> None:
+def test_daemon_client_tcp_loopback_fail_closed_protocol_errors() -> None:
     # Non-loopback TCP host is refused before opening any connection
-    with pytest.raises(CuldError, match="non-loopback"):
-        CuldClient(host="198.51.100.10", port=9999)
+    with pytest.raises(DaemonError, match="non-loopback"):
+        DaemonClient(host="198.51.100.10", port=9999)
 
     mode = {"behavior": "ok"}
     linux_home_prefix = "/".join(["", "home", "username"])
@@ -1073,46 +1073,46 @@ def test_culd_client_tcp_loopback_fail_closed_protocol_errors() -> None:
         return json.dumps({"v": 1, "id": req_id, "ok": True, "result": {"echo_id": req_id}})
 
     with _run_loopback_tcp_server(_fault_dispatch) as port:
-        client = CuldClient(host="127.0.0.1", port=port, timeout=5.0).connect()
+        client = DaemonClient(host="127.0.0.1", port=port, timeout=5.0).connect()
         try:
-            with pytest.raises(CuldError, match="ERR UNKNOWN_CMD"):
+            with pytest.raises(DaemonError, match="ERR UNKNOWN_CMD"):
                 client.send_command("UNKNOWN_OP")
 
             mode["behavior"] = "bad_version"
-            with pytest.raises(CuldError, match="unsupported RPC version"):
+            with pytest.raises(DaemonError, match="unsupported RPC version"):
                 client.call_v1("tier_contract_info", {})
 
             mode["behavior"] = "bad_id"
-            with pytest.raises(CuldError, match="mismatched reply id"):
+            with pytest.raises(DaemonError, match="mismatched reply id"):
                 client.call_v1("tier_contract_info", {})
 
             mode["behavior"] = "malformed_json"
-            with pytest.raises(CuldError, match="malformed JSON reply"):
+            with pytest.raises(DaemonError, match="malformed JSON reply"):
                 client.call_v1("tier_contract_info", {})
 
             mode["behavior"] = "missing_ok"
-            with pytest.raises(CuldError, match="missing ok=true"):
+            with pytest.raises(DaemonError, match="missing ok=true"):
                 client.call_v1("tier_contract_info", {})
 
             mode["behavior"] = "non_dict_result"
-            with pytest.raises(CuldError, match="expected dict result"):
+            with pytest.raises(DaemonError, match="expected dict result"):
                 client.call_v1("tier_contract_info", {})
 
             mode["behavior"] = "redact_linux_path"
-            with pytest.raises(CuldError) as exc_linux:
+            with pytest.raises(DaemonError) as exc_linux:
                 client.call_v1("tier_a_actuate", {"action": "screenshot"})
             assert "<USER_HOME>" in str(exc_linux.value)
             assert linux_home_prefix not in str(exc_linux.value)
 
             mode["behavior"] = "redact_win_path"
-            with pytest.raises(CuldError) as exc_win:
+            with pytest.raises(DaemonError) as exc_win:
                 client.call_v1("tier_a_actuate", {"action": "screenshot"})
             assert "<USER_HOME>" in str(exc_win.value)
             assert "\\".join(["Users", "username"]) not in str(exc_win.value)
 
             # Abrupt EOF fails closed, closes socket, and subsequent request reconnects cleanly
             mode["behavior"] = "drop_eof"
-            with pytest.raises(CuldError, match="unexpected EOF"):
+            with pytest.raises(DaemonError, match="unexpected EOF"):
                 client.call_v1("tier_contract_info", {})
             assert client.connected is False
 

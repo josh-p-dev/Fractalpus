@@ -15,7 +15,7 @@ from fractalpus.ghost_hands.hdesk_barrier import (
     FocusViolationError,
     ForegroundFocusGuard,
     ForegroundSnapshot,
-    OrphanHwndHdeskReaper,
+    OrphanHwndHdeskSweeper,
     OrphanWindowRecord,
 )
 
@@ -40,7 +40,7 @@ def test_orphan_reaper_reaps_dead_pid_and_stale_hdesk_by_exact_numeric_pid() -> 
     closed_hdesks: list[int] = []
     alive_pids = {4002}
 
-    reaper = OrphanHwndHdeskReaper(
+    reaper = OrphanHwndHdeskSweeper(
         pid_liveness_probe=lambda pid: pid in alive_pids,
         pid_terminator=lambda pid: (terminated_pids.append(pid) or True),
         hdesk_closer=lambda handle: (closed_hdesks.append(handle) or True),
@@ -89,7 +89,7 @@ def test_orphan_reaper_reaps_dead_pid_and_stale_hdesk_by_exact_numeric_pid() -> 
 
 @pytest.mark.parametrize("bad_pid", [0, -5, True])
 def test_orphan_reaper_rejects_invalid_pids(bad_pid: object) -> None:
-    reaper = OrphanHwndHdeskReaper(
+    reaper = OrphanHwndHdeskSweeper(
         pid_liveness_probe=lambda _pid: False,
         pid_terminator=lambda _pid: True,
         hdesk_closer=lambda _handle: True,
@@ -111,7 +111,7 @@ def test_orphan_reaper_reaps_alive_but_stale_heartbeat_pid() -> None:
     terminated_pids: list[int] = []
     closed_hdesks: list[int] = []
 
-    reaper = OrphanHwndHdeskReaper(
+    reaper = OrphanHwndHdeskSweeper(
         pid_liveness_probe=lambda _pid: True,
         pid_terminator=lambda pid: (terminated_pids.append(pid) or True),
         hdesk_closer=lambda handle: (closed_hdesks.append(handle) or True),
@@ -163,7 +163,7 @@ def test_protected_desktops_and_foreground_baseline_never_touched() -> None:
     focus_guard = ForegroundFocusGuard(probe=probe, fail_closed=True)
     focus_guard.capture_baseline()
 
-    reaper = OrphanHwndHdeskReaper(
+    reaper = OrphanHwndHdeskSweeper(
         pid_liveness_probe=lambda _pid: False,
         pid_terminator=lambda pid: (terminated_pids.append(pid) or True),
         hdesk_closer=lambda handle: (closed_hdesks.append(handle) or True),
@@ -234,7 +234,7 @@ def test_focus_drift_during_reap_sweep_raises_focus_violation_fail_closed() -> N
         )
         return True
 
-    reaper = OrphanHwndHdeskReaper(
+    reaper = OrphanHwndHdeskSweeper(
         pid_liveness_probe=lambda _pid: False,
         pid_terminator=_steal_focus_on_terminate,
         hdesk_closer=lambda _handle: True,
@@ -261,7 +261,7 @@ def test_reap_sweep_is_idempotent_across_repeated_sweeps() -> None:
     terminated_pids: list[int] = []
     closed_hdesks: list[int] = []
 
-    reaper = OrphanHwndHdeskReaper(
+    reaper = OrphanHwndHdeskSweeper(
         pid_liveness_probe=lambda _pid: False,
         pid_terminator=lambda pid: (terminated_pids.append(pid) or True),
         hdesk_closer=lambda handle: (closed_hdesks.append(handle) or True),
@@ -340,7 +340,7 @@ def test_hardware_seat_broker_reap_leaked_seats_and_heartbeat_lifecycle() -> Non
     closed_hdesks: list[int] = []
     alive_pids = {10101, 10103}
 
-    reaper = OrphanHwndHdeskReaper(
+    reaper = OrphanHwndHdeskSweeper(
         pid_liveness_probe=lambda pid: pid in alive_pids,
         pid_terminator=lambda pid: (terminated_pids.append(pid) or True),
         hdesk_closer=lambda handle: (closed_hdesks.append(handle) or True),

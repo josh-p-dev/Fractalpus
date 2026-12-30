@@ -46,12 +46,12 @@ from fractalpus.ghost_hands.errors import (
 logger = logging.getLogger(__name__)
 
 
-def _emit_cul_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
-    from fractalpus.ghost_hands.browser_executor import emit_cul_decision_effect
+def _emit_ghost_hands_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
+    from fractalpus.ghost_hands.browser_executor import emit_ghost_hands_decision_effect
 
     crashed = kwargs.pop("crashed", False)
     kwargs.pop("provenance", None)
-    return emit_cul_decision_effect("fractalpus.ghost_hands.cdp_channel", crash_count=1 if crashed else 0, **kwargs)
+    return emit_ghost_hands_decision_effect("fractalpus.ghost_hands.cdp_channel", crash_count=1 if crashed else 0, **kwargs)
 
 
 MAX_WS_FRAME_BYTES: int = 16 * 1024 * 1024  # 16 MiB
@@ -765,7 +765,7 @@ class TargetAllowlist:
         )
 
     def check_target(self, target_id: str, origin: str) -> None:
-        """Validate *target_id* and *origin*; raise CUL terminal errors on denial."""
+        """Validate *target_id* and *origin*; raise Ghost Hands terminal errors on denial."""
         clean_tid = self._check_target_id(target_id)
         self._check_origin(origin, target_id=clean_tid)
 
@@ -899,10 +899,10 @@ class CDPChannelManager:
         self._inert_blank_sessions.discard(clean_sid)
         self._sessions[clean_sid] = session
         self._target_to_session[clean_tid] = clean_sid
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="register_tab",
-            consumer_id="cul.cdp_channel.tab_registry_consumer",
-            activation_mechanism="fractalpus/cul/cdp_channel.py:CDPChannelManager.register_tab",
+            consumer_id="ghost_hands.cdp_channel.tab_registry_consumer",
+            activation_mechanism="fractalpus/ghost_hands/cdp_channel.py:CDPChannelManager.register_tab",
             before=f"unregistered:{clean_tid}",
             after=f"registered:{clean_sid}",
             receipt_id=f"reg:{clean_tid}:{clean_sid}",
@@ -1218,10 +1218,10 @@ class CDPChannelManager:
                 if ready is None or ready == "complete":
                     break
                 await asyncio.sleep(0.05)
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="navigate",
-            consumer_id="cul.cdp_channel.navigation_consumer",
-            activation_mechanism="fractalpus/cul/cdp_channel.py:CDPChannelManager.navigate",
+            consumer_id="ghost_hands.cdp_channel.navigation_consumer",
+            activation_mechanism="fractalpus/ghost_hands/cdp_channel.py:CDPChannelManager.navigate",
             before=f"origin:{session.origin}",
             after=f"origin:{updated.origin}",
             receipt_id=f"nav:{session.target_id}",
@@ -1380,10 +1380,10 @@ class CDPChannelManager:
         results = await asyncio.gather(*tasks, return_exceptions=return_exceptions)
         err_count = sum(1 for r in results if isinstance(r, BaseException))
         ok_count = len(results) - err_count
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="dispatch_batch",
-            consumer_id="cul.cdp_channel.batch_dispatch_consumer",
-            activation_mechanism="fractalpus/cul/cdp_channel.py:CDPChannelManager.dispatch_batch",
+            consumer_id="ghost_hands.cdp_channel.batch_dispatch_consumer",
+            activation_mechanism="fractalpus/ghost_hands/cdp_channel.py:CDPChannelManager.dispatch_batch",
             before=f"queued:{len(commands)}",
             after=f"ok:{ok_count},errors:{err_count}",
             receipt_id=f"batch:{len(commands)}:{ok_count}",
@@ -2150,10 +2150,10 @@ def capture_rendered_page_cdp(
     )
     png_bytes = result.get("png_bytes") or b""
     vis = result.get("visibility") or []
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="capture_rendered_page_cdp",
-        consumer_id="cul.cdp_channel.capture_consumer",
-        activation_mechanism="fractalpus/cul/cdp_channel.py:capture_rendered_page_cdp",
+        consumer_id="ghost_hands.cdp_channel.capture_consumer",
+        activation_mechanism="fractalpus/ghost_hands/cdp_channel.py:capture_rendered_page_cdp",
         before="uncaptured",
         after=f"png_bytes:{len(png_bytes)},els:{len(vis)}",
         receipt_id=f"cap:{len(png_bytes)}",

@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.hybrid_session import (
+from fractalpus.ghost_hands.hybrid_session import (
     SCHEMA_VERSION,
     HybridHandoffChannel,
     HybridSessionError,

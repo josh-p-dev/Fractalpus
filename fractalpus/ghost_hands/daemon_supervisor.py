@@ -26,14 +26,14 @@ import time
 from pathlib import Path
 from typing import Any, Self
 
-from fractalpus.ghost_hands.culd_client import CuldClient
+from fractalpus.ghost_hands.daemon_client import DaemonClient
 
 _logger = logging.getLogger(__name__)
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 _PRIMARY_ENV_VAR = "FRACTALPUS_GHOST_HANDSD_PATH"
-_LEGACY_ENV_VAR = "FRACTALPUS_CULD_PATH"
+_LEGACY_ENV_VAR = "FRACTALPUS_DAEMON_PATH"
 _AUTH_TOKEN_ENV_VAR = "FRACTALPUS_GHOST_HANDS_AUTH_TOKEN"
 
 _PRIMARY_BINARY_NAMES: tuple[str, ...] = (
@@ -42,17 +42,17 @@ _PRIMARY_BINARY_NAMES: tuple[str, ...] = (
     else ("ghost-handsd", "ghost-handsd.exe")
 )
 _LEGACY_BINARY_NAMES: tuple[str, ...] = (
-    ("culd.exe", "culd") if sys.platform == "win32" else ("culd", "culd.exe")
+    ("ghost-hands-daemon.exe", "daemon") if sys.platform == "win32" else ("daemon", "ghost-hands-daemon.exe")
 )
 _STALE_LEGACY_CLEANUP_NAMES: tuple[str, ...] = (
-    "culd.exe",
-    "culd",
-    "cul_cli.exe",
-    "cul_cli",
+    "ghost-hands-daemon.exe",
+    "daemon",
+    "ghost_hands_cli.exe",
+    "ghost_hands_cli",
 )
 
 _LISTEN_RE = re.compile(
-    r"(?:ghost-handsd listening on|culd listening on|listening on)\s+"
+    r"(?:ghost-handsd listening on|daemon listening on|listening on)\s+"
     r"(?:(\\\\.\\pipe\\[^\s]+)|(?:127\.0\.0\.1|\[::1\]|localhost):(\d+))"
 )
 
@@ -221,7 +221,7 @@ def cleanup_stale_legacy_binaries(
     *,
     repo_root: Path | None = None,
 ) -> list[str]:
-    """Delete stale legacy ``culd``/``cul_cli`` binaries when a primary ``ghost-handsd`` exists."""
+    """Delete stale legacy ``daemon``/``ghost_hands_cli`` binaries when a primary ``ghost-handsd`` exists."""
     search_dirs = dirs if dirs is not None else _candidate_search_dirs(repo_root=repo_root)
     primary = _search_dirs_for_names(search_dirs, _PRIMARY_BINARY_NAMES)
     if primary is None:
@@ -421,7 +421,7 @@ class GhostHandsDaemonSupervisor:
         self._port: int | None = None
         self._pipe_path: str | None = None
         self._transport: str | None = None
-        self._client: CuldClient | None = None
+        self._client: DaemonClient | None = None
         self._job_object: _Win32JobObject | None = None
         self._binary_resolved: Path | None = None
         self._version_info: dict[str, Any] = {}
@@ -452,7 +452,7 @@ class GhostHandsDaemonSupervisor:
         return dict(self._version_info)
 
     @property
-    def client(self) -> CuldClient | None:
+    def client(self) -> DaemonClient | None:
         return self._client
 
     @property
@@ -518,7 +518,7 @@ class GhostHandsDaemonSupervisor:
         *,
         require_windows_live: bool | None = None,
         cleanup_legacy: bool | None = None,
-    ) -> CuldClient:
+    ) -> DaemonClient:
         """Spawn the daemon, attach Job Object containment, connect, and verify ``PING``."""
         if self.is_running() and self._client is not None:
             return self._client
@@ -604,12 +604,12 @@ class GhostHandsDaemonSupervisor:
             if transport == "pipe":
                 self._pipe_path = reported_pipe or pipe_name
                 self._port = None
-                client = CuldClient(pipe_path=self._pipe_path, timeout=self.timeout)
+                client = DaemonClient(pipe_path=self._pipe_path, timeout=self.timeout)
             else:
                 self._pipe_path = None
                 self._host = "127.0.0.1"
                 self._port = port
-                client = CuldClient(host=self._host, port=port, timeout=self.timeout)
+                client = DaemonClient(host=self._host, port=port, timeout=self.timeout)
 
             self._client = client
             pong = client.send_command("PING")
@@ -629,7 +629,7 @@ class GhostHandsDaemonSupervisor:
         """Return ``True`` if the supervised daemon process is alive."""
         return self._proc is not None and self._proc.poll() is None
 
-    def ensure_connected(self) -> CuldClient:
+    def ensure_connected(self) -> DaemonClient:
         """Return a healthy client, starting or restarting the daemon if needed."""
         if self.is_running() and self._client is not None:
             with contextlib.suppress(OSError, RuntimeError, TimeoutError):

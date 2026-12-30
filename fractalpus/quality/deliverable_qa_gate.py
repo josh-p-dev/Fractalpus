@@ -967,19 +967,19 @@ def _check_factual_grounding(
     return detail, errors, provenance
 
 
-def _load_cul_records(
-    cul_receipt_path: str | Path | None,
-    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+def _load_gh_records(
+    gh_receipt_path: str | Path | None,
+    gh_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
 ) -> tuple[list[dict[str, Any]], str]:
-    if cul_receipt is not None:
-        if isinstance(cul_receipt, Mapping):
-            return [dict(cul_receipt)], "inline_dict"
-        return [dict(item) for item in cul_receipt if isinstance(item, Mapping)], "inline_list"
+    if gh_receipt is not None:
+        if isinstance(gh_receipt, Mapping):
+            return [dict(gh_receipt)], "inline_dict"
+        return [dict(item) for item in gh_receipt if isinstance(item, Mapping)], "inline_list"
 
-    if cul_receipt_path is None:
+    if gh_receipt_path is None:
         return [], "none"
 
-    p = Path(cul_receipt_path)
+    p = Path(gh_receipt_path)
     if not p.is_file():
         return [], f"missing:{p}"
 
@@ -1056,12 +1056,12 @@ def _check_real_actuation(
     *,
     kind: str,
     content_text: str,
-    cul_receipt_path: str | Path | None,
-    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    gh_receipt_path: str | Path | None,
+    gh_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
 ) -> tuple[dict[str, Any], list[str]]:
     errors: list[str] = []
     mandatory = kind in _MANDATORY_ACTUATION_KINDS
-    records, source = _load_cul_records(cul_receipt_path, cul_receipt)
+    records, source = _load_gh_records(gh_receipt_path, gh_receipt)
 
     if not records:
         if mandatory:
@@ -1243,8 +1243,8 @@ def verify_deliverable_qa(
     artifact_path: str | Path,
     source_path: str | Path | None = None,
     source_text: str | None = None,
-    cul_receipt_path: str | Path | None = None,
-    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    gh_receipt_path: str | Path | None = None,
+    gh_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     readback_attestation: Mapping[str, Any] | None = None,
     readback_attestation_path: str | Path | None = None,
     attested_sha256: str | None = None,
@@ -1341,12 +1341,12 @@ def verify_deliverable_qa(
         all_errors.extend(grounding_errors)
 
     # Check 3: Anti-Meta-Substitution Real Actuation Check
-    if kind in _MANDATORY_ACTUATION_KINDS or cul_receipt_path is not None or cul_receipt is not None:
+    if kind in _MANDATORY_ACTUATION_KINDS or gh_receipt_path is not None or gh_receipt is not None:
         actuation_detail, actuation_errors = _check_real_actuation(
             kind=kind,
             content_text=resolved_content_text,
-            cul_receipt_path=cul_receipt_path,
-            cul_receipt=cul_receipt,
+            gh_receipt_path=gh_receipt_path,
+            gh_receipt=gh_receipt,
         )
         checks["real_actuation"] = actuation_detail
         all_errors.extend(actuation_errors)

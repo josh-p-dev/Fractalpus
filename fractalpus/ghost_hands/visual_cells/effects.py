@@ -54,7 +54,7 @@ def _emit_visual_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -67,7 +67,7 @@ def _emit_visual_decision_effect(
         return None
 
 
-def _emit_cul_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
+def _emit_ghost_hands_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
     return _emit_visual_decision_effect(organ_id="fractalpus.ghost_hands.visual_pr_gate", **kwargs)
 
 
@@ -80,12 +80,12 @@ def _assert_kill_switch_clear(
     kill_switch_path: Path | str | None = None,
     repo_root: Path | str | None = None,
 ) -> None:
-    """Fail-closed check for the ``.ops/ghost_hands_kill_switch`` (or legacy ``.ops/cul_kill_switch``) file or env var."""
+    """Fail-closed check for the ``.ops/ghost_hands_kill_switch`` (or legacy ``.ops/ghost_hands_kill_switch``) file or env var."""
     for env_name in (
         "FRACTALPUS_GHOST_HANDS_KILL_SWITCH",
         "GHOST_HANDS_KILL_SWITCH",
-        "FRACTALPUS_CUL_KILL_SWITCH",
-        "CUL_KILL_SWITCH",
+        "FRACTALPUS_GHOST_HANDS_KILL_SWITCH",
+        "GHOST_HANDS_KILL_SWITCH",
     ):
         env_val = str(os.environ.get(env_name, "")).strip().lower()
         if env_val in {"1", "true", "yes", "on", "engaged"}:
@@ -96,22 +96,22 @@ def _assert_kill_switch_clear(
         p = Path(kill_switch_path)
         if p.is_dir():
             candidates.append(p / "ghost_hands_kill_switch")
-            candidates.append(p / "cul_kill_switch")
+            candidates.append(p / "ghost_hands_kill_switch")
         else:
             candidates.append(p)
     if ops_dir is not None:
         p = Path(ops_dir)
         if p.is_dir():
             candidates.append(p / "ghost_hands_kill_switch")
-            candidates.append(p / "cul_kill_switch")
+            candidates.append(p / "ghost_hands_kill_switch")
         elif p.exists():
             candidates.append(p)
     if repo_root is not None:
         candidates.append(Path(repo_root) / ".ops" / "ghost_hands_kill_switch")
-        candidates.append(Path(repo_root) / ".ops" / "cul_kill_switch")
+        candidates.append(Path(repo_root) / ".ops" / "ghost_hands_kill_switch")
     ops_env = Path(os.environ.get("FRACTALPUS_OPS_DIR", ".ops"))
     candidates.append(ops_env / "ghost_hands_kill_switch")
-    candidates.append(ops_env / "cul_kill_switch")
+    candidates.append(ops_env / "ghost_hands_kill_switch")
 
     seen: set[Path] = set()
     for ks_path in candidates:
@@ -124,7 +124,7 @@ def _assert_kill_switch_clear(
             except OSError:
                 raise KillSwitchError(f"Unable to read kill switch file: {ks_path}")
             if content not in {"0", "false", "off"}:
-                raise KillSwitchError(f"CUL kill switch engaged: {ks_path}")
+                raise KillSwitchError(f"Ghost Hands kill switch engaged: {ks_path}")
 
 
 _DEFAULT_ALLOWED_ORIGINS = frozenset({
@@ -141,7 +141,7 @@ def _verify_zero_stealth_consent(
     allowed_origins: set[str] | frozenset[str] | None = None,
 ) -> bool:
     """Verify NativeBridge origin validation / zero-stealth consent."""
-    consent_env = os.environ.get("FRACTALPUS_CUL_ZERO_STEALTH_CONSENT", "").strip().lower()
+    consent_env = os.environ.get("FRACTALPUS_GHOST_HANDS_ZERO_STEALTH_CONSENT", "").strip().lower()
     if consent_env in {"0", "false", "no", "off", "denied"}:
         return False
     allowlist = set(allowed_origins) if allowed_origins is not None else set(_DEFAULT_ALLOWED_ORIGINS)

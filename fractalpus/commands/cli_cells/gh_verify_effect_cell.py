@@ -8,13 +8,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fractalpus.cul.visual_effect_verifier.diff_hash import compute_frame_delta
-from fractalpus.cul.visual_effect_verifier.jev_verifier import (
+from fractalpus.ghost_hands.visual_effect_verifier.diff_hash import compute_frame_delta
+from fractalpus.ghost_hands.visual_effect_verifier.jev_verifier import (
     ALLOWED_CAPTURE_PROVENANCES,
     DEFAULT_CAPTURE_PROVENANCE,
     VisualEffectVerifier,
 )
-from fractalpus.cul.visual_effect_verifier.receipts import (
+from fractalpus.ghost_hands.visual_effect_verifier.receipts import (
     VisualEffectReceipt,
     append_visual_effect_receipt,
 )
@@ -43,14 +43,14 @@ def _parse_roi(raw: str | None) -> tuple[int, int, int, int] | None:
 def _emit_error(exc: Exception, *, as_json: bool) -> int:
     err_payload = {
         "ok": False,
-        "command": "cul-verify-effect",
+        "command": "gh-verify-effect",
         "error_type": type(exc).__name__,
         "error": str(exc),
     }
     if as_json:
         print(json.dumps(err_payload, indent=2, sort_keys=True, ensure_ascii=False))
     else:
-        sys.stderr.write(f"error (cul-verify-effect): {type(exc).__name__}: {exc}\n")
+        sys.stderr.write(f"error (gh-verify-effect): {type(exc).__name__}: {exc}\n")
     return 1
 
 
@@ -68,7 +68,7 @@ def _emit_receipt(receipt: VisualEffectReceipt, *, as_json: bool) -> None:
             print(f"error={receipt.error}")
 
 
-def cmd_cul_verify_effect(args: argparse.Namespace) -> int:
+def cmd_gh_verify_effect(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     try:
         before_path = Path(args.before)
@@ -124,11 +124,11 @@ def cmd_cul_verify_effect(args: argparse.Namespace) -> int:
 def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None) -> None:
     """Register ``fractalpus ghost-hands verify-effect`` subparser."""
     skip = set(skip_cmds or ())
-    if "cul-verify-effect" in skip:
+    if "gh-verify-effect" in skip:
         return
 
     p_ve = subparsers.add_parser(
-        "cul-verify-effect",
+        "gh-verify-effect",
         help="Verify whether a visual effect occurred between before and after frames.",
     )
     p_ve.add_argument("--before", required=True, help="Path to the before screenshot frame.")
@@ -181,10 +181,10 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         help="Optional JSONL ledger path to append the verification receipt.",
     )
     p_ve.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_ve.set_defaults(func=cmd_cul_verify_effect)
+    p_ve.set_defaults(func=cmd_gh_verify_effect)
 
 
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
-    "cmd_cul_verify_effect",
+    "cmd_gh_verify_effect",
     "register_parser",
 )

@@ -12,11 +12,11 @@ Covers all 5 required groups:
 4. PoolScheduler dynamic headroom sizing (probe_live_host_headroom /
    compute_headroom_slots with no arbitrary upper cap) & dogfood_rate_limiter
    429 + Retry-After AIMD backoff/recovery + dynamic headroom scaling.
-5. CulModalityRouter engine-tier routing/affinity stats, HybridDispatcher
+5. GhostHandsModalityRouter engine-tier routing/affinity stats, HybridDispatcher
    blood_browser_invoker + unconditional detect_human_handoff() Tier-B pause,
    Cerebellum ReplayReceipt & PlaybookStore engine_tier/escalation_reason
-   feedback loop, issubclass(CuldError, CulError), and BloodBrowserMcpDriver
-   in cul_pool.py (protocol, execute, fencing, kill-switch, dynamic concurrency).
+   feedback loop, issubclass(DaemonError, GhostHandsError), and BloodBrowserMcpDriver
+   in ghost_hands_pool.py (protocol, execute, fencing, kill-switch, dynamic concurrency).
 """
 
 from __future__ import annotations
@@ -47,17 +47,17 @@ from fractalpus.ghost_hands.browser_farm_v2 import (
     TieredBrowserFarmBackend,
 )
 from fractalpus.ghost_hands.cerebellum_daemon import PlaybookStore, ReplayReceipt
-from fractalpus.ghost_hands.culd_client import CuldError
+from fractalpus.ghost_hands.daemon_client import DaemonError
 from fractalpus.ghost_hands.dogfood_rate_limiter import DomainRateLimiter
 from fractalpus.ghost_hands.element_store import ElementStore
-from fractalpus.ghost_hands.errors import CulError
+from fractalpus.ghost_hands.errors import GhostHandsError
 from fractalpus.ghost_hands.ghost_hands import GhostHands
 from fractalpus.ghost_hands.hybrid_dispatch import HybridDispatcher
-from fractalpus.ghost_hands.modality_router import CulModalityRouter
+from fractalpus.ghost_hands.modality_router import GhostHandsModalityRouter
 from fractalpus.ghost_hands.native_bridge import NativeBridge
 from fractalpus.ghost_hands.pool_scheduler import PoolScheduler, compute_headroom_slots
 from fractalpus.ghost_hands.web_swarm import TabTaskSpec, WebSwarmOrchestrator
-from fractalpus.cul_pool import (
+from fractalpus.ghost_hands_pool import (
     BACKEND_BLOOD_BROWSER_MCP,
     BloodBrowserMcpDriver,
     CulSessionPool,
@@ -273,7 +273,7 @@ def _make_rbb(channel: _FakeCDPChannel) -> RealBrowserBridgeBackend:
     return backend
 
 
-def _make_router(tmp_path: Path, **kwargs: Any) -> CulModalityRouter:
+def _make_router(tmp_path: Path, **kwargs: Any) -> GhostHandsModalityRouter:
     store = ElementStore(tmp_path / "elements.db")
     bridge = NativeBridge(
         allowed_origins=("https://static.example.org", "https://spa.example.org")
@@ -283,7 +283,7 @@ def _make_router(tmp_path: Path, **kwargs: Any) -> CulModalityRouter:
         tier0_2_slots=128,
         tier3_vision_slots=4,
     )
-    return CulModalityRouter(store, bridge, sched, **kwargs)
+    return GhostHandsModalityRouter(store, bridge, sched, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -652,7 +652,7 @@ def test_dogfood_rate_limiter_dynamic_headroom_scaling_for_default_domain() -> N
 
 
 # ---------------------------------------------------------------------------
-# Group 5: CulModalityRouter, HybridDispatcher, Cerebellum, CuldError,
+# Group 5: GhostHandsModalityRouter, HybridDispatcher, Cerebellum, DaemonError,
 #          BloodBrowserMcpDriver
 # ---------------------------------------------------------------------------
 
@@ -823,8 +823,8 @@ def test_cerebellum_replay_receipt_and_playbook_store_engine_tier_roundtrip(
 
 
 def test_culd_error_inherits_cul_error_and_runtime_error() -> None:
-    assert issubclass(CuldError, CulError)
-    assert issubclass(CuldError, RuntimeError)
+    assert issubclass(DaemonError, GhostHandsError)
+    assert issubclass(DaemonError, RuntimeError)
 
 
 def test_blood_browser_mcp_driver_protocol_execution_fencing_kill_switch(

@@ -45,7 +45,7 @@ ALLOWED_TARGET_SURFACES: tuple[str, ...] = (
     "routing",
     "prompts",
     "memory",
-    "cul_heuristics",
+    "gh_heuristics",
     "control_plane_policy",
 )
 ALLOWED_RISK_TIERS: tuple[str, ...] = ("low", "medium", "high")

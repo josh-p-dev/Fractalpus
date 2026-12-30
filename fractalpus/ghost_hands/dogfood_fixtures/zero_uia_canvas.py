@@ -12,7 +12,7 @@ from typing import Any
 __all__ = ["DEFAULT_TARGETS", "hit_test_target", "run_canvas_fixture", "main"]
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -54,7 +54,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -88,9 +88,9 @@ def hit_test_target(targets: list[dict[str, Any]], x: float, y: float) -> str | 
     for target in targets:
         if target["x1"] <= x <= target["x2"] and target["y1"] <= y <= target["y2"]:
             target_id = str(target["id"])
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="hit_test_target",
-                consumer_id="cul.zero_axtree_gauntlet_consumer",
+                consumer_id="ghost_hands.zero_axtree_gauntlet_consumer",
                 activation_mechanism="zero_uia_canvas.hit_test_target",
                 before=f"coord:({x},{y})",
                 after=f"hit:{target_id}",
@@ -104,9 +104,9 @@ def hit_test_target(targets: list[dict[str, Any]], x: float, y: float) -> str | 
                 },
             )
             return target_id
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="hit_test_target",
-        consumer_id="cul.zero_axtree_gauntlet_consumer",
+        consumer_id="ghost_hands.zero_axtree_gauntlet_consumer",
         activation_mechanism="zero_uia_canvas.hit_test_target",
         before=f"coord:({x},{y})",
         after="miss:none",
@@ -229,9 +229,9 @@ def run_canvas_fixture(
 
         root.mainloop()
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run_canvas_fixture",
-            consumer_id="cul.zero_axtree_gauntlet_consumer",
+            consumer_id="ghost_hands.zero_axtree_gauntlet_consumer",
             activation_mechanism="zero_uia_canvas.run_canvas_fixture",
             before="canvas:starting",
             after="canvas:failed",
@@ -241,9 +241,9 @@ def run_canvas_fixture(
             detail={"fixture_name": "zero_uia_canvas", "reason": type(exc).__name__},
         )
         raise
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="run_canvas_fixture",
-        consumer_id="cul.zero_axtree_gauntlet_consumer",
+        consumer_id="ghost_hands.zero_axtree_gauntlet_consumer",
         activation_mechanism="zero_uia_canvas.run_canvas_fixture",
         before="canvas:starting",
         after=f"canvas:completed:targets={len(targets)}",

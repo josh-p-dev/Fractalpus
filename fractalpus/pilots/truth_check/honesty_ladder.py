@@ -71,7 +71,7 @@ _UNIT_CMD_HINT_RE = re.compile(
 )
 _LIVE_CMD_HINT_RE = re.compile(
     r"(?i)\b(?:--live|live[_-]?verify|verify-live|stop_truth_check_hook|truth[-_ ]check|"
-    r"smoke|e2e|curl|http://|https://|playwright|ghost[_-]?hands|cul)\b"
+    r"smoke|e2e|curl|http://|https://|playwright|ghost[_-]?hands|ghost_hands)\b"
 )
 
 

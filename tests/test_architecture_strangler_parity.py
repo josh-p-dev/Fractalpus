@@ -129,7 +129,7 @@ def test_visual_engine_public_symbols_importable() -> None:
         "validate_private_capture_path",
         "_assert_kill_switch_clear",
         "_emit_visual_decision_effect",
-        "_emit_cul_decision_effect",
+        "_emit_ghost_hands_decision_effect",
     )
     missing = [name for name in expected if not hasattr(ve, name)]
     assert not missing, f"Missing expected symbols on visual_engine: {missing}"

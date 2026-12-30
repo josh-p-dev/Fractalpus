@@ -7,7 +7,7 @@ import json
 import sys
 from typing import Any
 
-from fractalpus.cul.hybrid_session import (
+from fractalpus.ghost_hands.hybrid_session import (
     HybridHandoffError,
     HybridSessionError,
     HybridSessionManager,
@@ -41,9 +41,9 @@ def _receipt_summary_lines(receipt: Any, *, label: str) -> list[str]:
     ]
 
 
-def cmd_cul_hybrid(args: argparse.Namespace) -> int:
+def cmd_gh_hybrid(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    subcmd = str(getattr(args, "cul_hybrid_command", ""))
+    subcmd = str(getattr(args, "gh_hybrid_command", ""))
 
     try:
         manager = HybridSessionManager()
@@ -66,7 +66,7 @@ def cmd_cul_hybrid(args: argparse.Namespace) -> int:
         if subcmd == "demo":
             receipt = manager.run_demo_lifecycle(backend=getattr(args, "backend", None))
             payload = receipt.to_dict()
-            lines = _receipt_summary_lines(receipt, label="cul-hybrid demo")
+            lines = _receipt_summary_lines(receipt, label="gh-hybrid demo")
             _emit(payload, as_json=as_json, text_lines=lines)
             return 0 if receipt.ok else 1
 
@@ -81,7 +81,7 @@ def cmd_cul_hybrid(args: argparse.Namespace) -> int:
             payload = validated.to_dict()
             lines = _receipt_summary_lines(
                 validated,
-                label=f"cul-hybrid verify ({'PASS' if passed else 'FAIL'})",
+                label=f"gh-hybrid verify ({'PASS' if passed else 'FAIL'})",
             )
             _emit(payload, as_json=as_json, text_lines=lines)
             return 0 if passed else 1
@@ -90,7 +90,7 @@ def cmd_cul_hybrid(args: argparse.Namespace) -> int:
     except (HybridSessionError, HybridHandoffError, ValueError) as exc:
         err_payload = {
             "ok": False,
-            "command": f"cul-hybrid {subcmd}".strip(),
+            "command": f"gh-hybrid {subcmd}".strip(),
             "error_type": type(exc).__name__,
             "error": str(exc),
         }
@@ -98,7 +98,7 @@ def cmd_cul_hybrid(args: argparse.Namespace) -> int:
             print(json.dumps(err_payload, indent=2, sort_keys=True))
         else:
             sys.stderr.write(
-                f"error (cul-hybrid {subcmd}): {type(exc).__name__}: {exc}\n"
+                f"error (gh-hybrid {subcmd}): {type(exc).__name__}: {exc}\n"
             )
         return 1
 
@@ -121,27 +121,27 @@ def register_parser(
 ) -> None:
     """Register ``fractalpus ghost-hands hybrid`` subparser."""
     skip = set(skip_cmds or ())
-    if "cul-hybrid" in skip:
+    if "gh-hybrid" in skip:
         return
 
     p_ch = subparsers.add_parser(
-        "cul-hybrid",
+        "gh-hybrid",
         help="Inspect, demo, and verify Ghost Hands hybrid desktop isolation sessions.",
     )
-    ch_sub = p_ch.add_subparsers(dest="cul_hybrid_command", required=True)
+    ch_sub = p_ch.add_subparsers(dest="gh_hybrid_command", required=True)
 
     p_status = ch_sub.add_parser(
         "status", help="Show hybrid session manager status and detected desktop backend."
     )
     _add_json_flag(p_status)
-    p_status.set_defaults(func=cmd_cul_hybrid)
+    p_status.set_defaults(func=cmd_gh_hybrid)
 
     p_demo = ch_sub.add_parser(
         "demo", help="Run a demo hybrid session lifecycle and emit its receipt."
     )
     _add_backend_flag(p_demo)
     _add_json_flag(p_demo)
-    p_demo.set_defaults(func=cmd_cul_hybrid)
+    p_demo.set_defaults(func=cmd_gh_hybrid)
 
     p_verify = ch_sub.add_parser(
         "verify",
@@ -149,10 +149,10 @@ def register_parser(
     )
     _add_backend_flag(p_verify)
     _add_json_flag(p_verify)
-    p_verify.set_defaults(func=cmd_cul_hybrid)
+    p_verify.set_defaults(func=cmd_gh_hybrid)
 
 
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
-    "cmd_cul_hybrid",
+    "cmd_gh_hybrid",
     "register_parser",
 )

@@ -136,9 +136,9 @@ _KNOWN_MANIFESTS: frozenset[str] = frozenset(
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 
-_WIN32_CUL_TOKENS: tuple[str, ...] = (
+_WIN32_GH_TOKENS: tuple[str, ...] = (
     "win32",
-    "cul",
+    "ghost_hands",
     "uia",
     "hwnd",
     "user32",
@@ -591,9 +591,9 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
                 if ext == ".rs" or fname == "Cargo.toml":
                     signals_set.add("rust")
                     domain_files_mut.setdefault("_rust", []).append(rel_path)
-                if _file_has_signal_token(rel_lower, _WIN32_CUL_TOKENS):
-                    signals_set.add("win32_cul")
-                    domain_files_mut.setdefault("_win32_cul", []).append(rel_path)
+                if _file_has_signal_token(rel_lower, _WIN32_GH_TOKENS):
+                    signals_set.add("win32_gh")
+                    domain_files_mut.setdefault("_win32_gh", []).append(rel_path)
 
                 # Cloudflare Workers signals
                 if fname in ("wrangler.toml", "wrangler.jsonc") or _file_has_signal_token(
@@ -629,11 +629,11 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
     domain_files_final: dict[str, tuple[str, ...]] = {}
 
     rust_files = domain_files_mut.get("_rust", [])
-    win32_files = domain_files_mut.get("_win32_cul", [])
+    win32_files = domain_files_mut.get("_win32_gh", [])
     if rust_files and win32_files:
-        detected_domains_list.append("rust-win32-cul-squad")
+        detected_domains_list.append("rust-win32-gh-squad")
         merged = sorted(dict.fromkeys(rust_files + win32_files))
-        domain_files_final["rust-win32-cul-squad"] = tuple(merged)
+        domain_files_final["rust-win32-gh-squad"] = tuple(merged)
 
     cf_files = domain_files_mut.get("_cloudflare", [])
     if cf_files:

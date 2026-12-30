@@ -670,7 +670,7 @@ def infer_ports_for_pack(
         _add_out("architecture_tour", "ArchitectureTour", desc="Guided architecture tour")
     if any(kw in haystack for kw in ("visual", "screenshot", "capture", "ui-diff")):
         _add_out("visual_diff", "VisualDiff", desc="Visual comparison artifact")
-    if any(kw in haystack for kw in ("ghost", "browser", "desktop", "cul")):
+    if any(kw in haystack for kw in ("ghost", "browser", "desktop", "ghost_hands")):
         _add_out("ghost_hands_session", "GhostHandsSession", desc="Ghost Hands automation session")
     if any(kw in haystack for kw in ("html", "report-page", "dashboard")):
         _add_in("brief", "MarkdownBrief", required=False, desc="Markdown brief to render as HTML")

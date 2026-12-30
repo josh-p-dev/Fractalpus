@@ -381,9 +381,9 @@ def apply_autonomy_selection(
     ghost_hands["enabled"] = bool(selection.ghost_hands)
     out["ghost_hands"] = ghost_hands
 
-    cul = _copy_dict_section(out, "cul")
-    cul["enabled"] = bool(selection.ghost_hands)
-    out["cul"] = cul
+    ghost_hands = _copy_dict_section(out, "ghost_hands")
+    ghost_hands["enabled"] = bool(selection.ghost_hands)
+    out["ghost_hands"] = ghost_hands
 
     out, _activations = activate_profile_capabilities(
         out,

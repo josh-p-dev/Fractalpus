@@ -20,7 +20,7 @@ use super::desktops::now_ms;
 use super::DaemonState;
 
 pub(super) const CAPTURE_ROOT_ENV: &str = "FRACTALPUS_CAPTURE_ROOT";
-pub(super) const CAPTURE_TEST_ROOT_ENV: &str = "FRACTALPUS_CUL_TEST_CAPTURE_ROOT";
+pub(super) const CAPTURE_TEST_ROOT_ENV: &str = "FRACTALPUS_GHOST_HANDS_TEST_CAPTURE_ROOT";
 #[cfg(all(windows, feature = "windows_live"))]
 const LIVE_CAPTURE_IDLE_TTL: Duration = Duration::from_secs(60);
 

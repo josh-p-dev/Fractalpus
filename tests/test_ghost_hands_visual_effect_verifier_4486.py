@@ -19,7 +19,7 @@ import pytest
 
 from fractalpus.cli import build_parser
 from fractalpus.cli import main as cli_main
-from fractalpus.cul.visual_effect_verifier import (
+from fractalpus.ghost_hands.visual_effect_verifier import (
     DEFAULT_CAPTURE_PROVENANCE,
     VisualEffectReceipt,
     VisualEffectVerifier,
@@ -477,7 +477,7 @@ def test_cli_cul_verify_effect_registered_and_behaviors(
     parser = build_parser()
     assert parser is not None
     with pytest.raises(SystemExit) as exc_info:
-        cli_main(["cul-verify-effect", "--help"])
+        cli_main(["gh-verify-effect", "--help"])
     assert exc_info.value.code == 0
     capsys.readouterr()
 
@@ -489,7 +489,7 @@ def test_cli_cul_verify_effect_registered_and_behaviors(
 
     code = cli_main(
         [
-            "cul-verify-effect",
+            "gh-verify-effect",
             "--before",
             str(before),
             "--after",
@@ -507,7 +507,7 @@ def test_cli_cul_verify_effect_registered_and_behaviors(
 
     missing_code = cli_main(
         [
-            "cul-verify-effect",
+            "gh-verify-effect",
             "--before",
             str(tmp_path / "does_not_exist.png"),
             "--after",
@@ -525,7 +525,7 @@ def test_cli_cul_verify_effect_registered_and_behaviors(
     for bad_roi in ("1,2,0,4", "bad"):
         roi_code = cli_main(
             [
-                "cul-verify-effect",
+                "gh-verify-effect",
                 "--before",
                 str(before),
                 "--after",

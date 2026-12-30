@@ -56,7 +56,7 @@ pub use bench::{
 use server::run_pipe_server;
 use server::run_server;
 pub use server::{spawn_server, spawn_server_dry_run};
-pub use state::{CuldActionBackend, DaemonState, DynamicSurfaceAllowlist};
+pub use state::{GhostHandsdActionBackend, DaemonState, DynamicSurfaceAllowlist};
 
 const IPC_VERSION: u64 = 1;
 const DEFAULT_BIND: &str = "127.0.0.1:0";

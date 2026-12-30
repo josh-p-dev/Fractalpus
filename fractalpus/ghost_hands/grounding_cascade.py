@@ -230,7 +230,7 @@ def _emit_organ_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             latency_ms=float(latency_ms),
@@ -516,8 +516,8 @@ def resolve_tier0_axtree(
     def _emit_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
         _emit_organ_decision_effect(
             action="resolve_tier0_axtree",
-            consumer_id="cul.grounding_cascade.action_executor",
-            activation_mechanism="fractalpus/cul/grounding_cascade.py:resolve_tier0_axtree",
+            consumer_id="ghost_hands.grounding_cascade.action_executor",
+            activation_mechanism="fractalpus/ghost_hands/grounding_cascade.py:resolve_tier0_axtree",
             before="target_unresolved",
             after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
             receipt_id=f"tier0:{target.target_id}",
@@ -643,8 +643,8 @@ def parse_dense_ui_regions(
     if n_px == 0:
         _emit_organ_decision_effect(
             action="parse_dense_ui_regions",
-            consumer_id="cul.grounding_cascade.visual_matcher",
-            activation_mechanism="fractalpus/cul/grounding_cascade.py:parse_dense_ui_regions",
+            consumer_id="ghost_hands.grounding_cascade.visual_matcher",
+            activation_mechanism="fractalpus/ghost_hands/grounding_cascade.py:parse_dense_ui_regions",
             before="raw_image_bytes",
             after="regions:0",
             receipt_id="parse_regions:0",
@@ -784,8 +784,8 @@ def parse_dense_ui_regions(
         )
     _emit_organ_decision_effect(
         action="parse_dense_ui_regions",
-        consumer_id="cul.grounding_cascade.visual_matcher",
-        activation_mechanism="fractalpus/cul/grounding_cascade.py:parse_dense_ui_regions",
+        consumer_id="ghost_hands.grounding_cascade.visual_matcher",
+        activation_mechanism="fractalpus/ghost_hands/grounding_cascade.py:parse_dense_ui_regions",
         before="raw_image_bytes",
         after=f"regions:{len(candidates)}",
         receipt_id=f"parse_regions:{len(candidates)}",
@@ -809,8 +809,8 @@ def resolve_tier1_visual_local(
     def _emit_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
         _emit_organ_decision_effect(
             action="resolve_tier1_visual_local",
-            consumer_id="cul.grounding_cascade.action_executor",
-            activation_mechanism="fractalpus/cul/grounding_cascade.py:resolve_tier1_visual_local",
+            consumer_id="ghost_hands.grounding_cascade.action_executor",
+            activation_mechanism="fractalpus/ghost_hands/grounding_cascade.py:resolve_tier1_visual_local",
             before="target_unresolved",
             after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
             receipt_id=f"tier1:{target.target_id}",
@@ -1002,8 +1002,8 @@ def resolve_tier1_5_som_zoom(
     def _emit_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
         _emit_organ_decision_effect(
             action="resolve_tier1_5_som_zoom",
-            consumer_id="cul.grounding_cascade.action_executor",
-            activation_mechanism="fractalpus/cul/grounding_cascade.py:resolve_tier1_5_som_zoom",
+            consumer_id="ghost_hands.grounding_cascade.action_executor",
+            activation_mechanism="fractalpus/ghost_hands/grounding_cascade.py:resolve_tier1_5_som_zoom",
             before="target_unresolved",
             after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
             receipt_id=receipt.jev_call_id or f"tier1_5:{target.target_id}",
@@ -1113,8 +1113,8 @@ def resolve_tier2_hosted_jev(
     def _emit_and_return(receipt: GroundingReceipt) -> GroundingReceipt:
         _emit_organ_decision_effect(
             action="resolve_tier2_hosted_jev",
-            consumer_id="cul.grounding_cascade.action_executor",
-            activation_mechanism="fractalpus/cul/grounding_cascade.py:resolve_tier2_hosted_jev",
+            consumer_id="ghost_hands.grounding_cascade.action_executor",
+            activation_mechanism="fractalpus/ghost_hands/grounding_cascade.py:resolve_tier2_hosted_jev",
             before="target_unresolved",
             after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
             receipt_id=receipt.jev_call_id or f"tier2:{target.target_id}",
@@ -1467,8 +1467,8 @@ class TieredGroundingCascade:
             self.receipts.append(receipt)
             _emit_organ_decision_effect(
                 action="TieredGroundingCascade.ground",
-                consumer_id="cul.action_executor",
-                activation_mechanism="fractalpus/cul/grounding_cascade.py:TieredGroundingCascade.ground",
+                consumer_id="ghost_hands.action_executor",
+                activation_mechanism="fractalpus/ghost_hands/grounding_cascade.py:TieredGroundingCascade.ground",
                 before="target_unresolved",
                 after=f"{receipt.tier_used}:{'hit' if receipt.hit else 'miss'}",
                 receipt_id=receipt.jev_call_id or f"cascade:{target.target_id}:{receipt.tier_used}",

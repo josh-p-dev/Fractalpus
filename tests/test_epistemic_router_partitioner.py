@@ -386,7 +386,7 @@ def test_partition_files_into_disjoint_globs_rust_win32_cul_pattern() -> None:
         "docs/CUL_GUIDE.md",
         "docs/archive/cul_v1.md",
         "crates/fractalpus-ghost-hands/src/lib.rs",
-        "scripts/cul_cli.py",
+        "scripts/ghost_hands_cli.py",
         "scripts/sub/helper.py",
     ]
     buckets = partition_files_into_disjoint_globs(cul_files)
@@ -465,7 +465,7 @@ def test_validate_squad_blueprint_disjointness_and_registry(tmp_path: Path) -> N
             "docs/CUL_GUIDE.md",
             "docs/archive/cul_v1.md",
             "crates/fractalpus-ghost-hands/src/lib.rs",
-            "scripts/cul_cli.py",
+            "scripts/ghost_hands_cli.py",
             "scripts/sub/helper.py",
         ),
         repo_stack=("rust", "python"),
@@ -525,7 +525,7 @@ def test_speciation_engine_temp_cul_repo(tmp_path: Path) -> None:
         "crates/cul/Cargo.toml",
         "docs/CUL_GUIDE.md",
         "docs/archive/cul_old.md",
-        "scripts/cul_cli.py",
+        "scripts/ghost_hands_cli.py",
         "scripts/sub/helper.py",
         "tests/test_cul.py",
         "tests/sub/test_win32.py",

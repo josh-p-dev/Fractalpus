@@ -1,4 +1,4 @@
-"""Hybrid CUL-UIA-CDP Fusion Dispatcher (Blueprint S1).
+"""Hybrid Ghost Hands-UIA-CDP Fusion Dispatcher (Blueprint S1).
 
 Routes UI interactions deterministically without stealing OS focus:
   1. ``a11y_ref`` lookup (``ElementStore`` or ``a11y_ref_lookup`` callback)
@@ -55,7 +55,7 @@ from fractalpus.ghost_hands.errors import (
     TerminalUIError,
 )
 from fractalpus.ghost_hands.jev_vision_pyramid import JevVisualPyramid
-from fractalpus.ghost_hands.modality_router import CulModalityRouter
+from fractalpus.ghost_hands.modality_router import GhostHandsModalityRouter
 from fractalpus.ghost_hands.native_bridge import NativeBridge
 from fractalpus.ghost_hands.privacy_rail import validate_private_output_dir
 
@@ -2523,7 +2523,7 @@ def _emit_hybrid_dispatch_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul_dispatch:{action}",
+            phase=f"ghost_hands_dispatch:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -2545,7 +2545,7 @@ class HybridDispatcher:
         element_store: ElementStore | None = None,
         cdp_manager: CDPChannelManager | None = None,
         native_bridge: NativeBridge | None = None,
-        modality_router: CulModalityRouter | None = None,
+        modality_router: GhostHandsModalityRouter | None = None,
         vision_pyramid: JevVisualPyramid | None = None,
         a11y_ref_lookup: Callable[..., Any] | None = None,
         cdp_invoker: Callable[..., Any] | None = None,
@@ -2809,7 +2809,7 @@ class HybridDispatcher:
                 details["tokens_estimate_note"] = "estimated as max(1, requests_made) * 200"
             return details, tokens_used
         if self.modality_router is not None and (
-            isinstance(self.modality_router, CulModalityRouter)
+            isinstance(self.modality_router, GhostHandsModalityRouter)
             or hasattr(self.modality_router, "route")
         ):
             vision_params: dict[str, Any] = {
@@ -2966,7 +2966,7 @@ class HybridDispatcher:
         _emit_hybrid_dispatch_decision_effect(
             action="dispatch",
             consumer_id="fractalpus.ghost_hands.ghost_hands.dispatch_consumer",
-            activation_mechanism="fractalpus/cul/ghost_hands.py:_run_web_tab",
+            activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:_run_web_tab",
             before=f"pending:{tab}:len={len(raw_target)}:sha={target_sha}",
             after=f"route:{receipt.route_taken}:ok={bool(receipt.ok)}",
             receipt_id=f"dispatch:{tab}:{receipt.route_taken}:{time.time_ns()}",

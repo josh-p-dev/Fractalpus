@@ -3040,18 +3040,18 @@ def execute_step_once(runtime: Any, step: Any, resolved_params: dict[str, Any], 
             except Exception as exc:  # noqa: BLE001
                 exit_code, stderr = 1, f"{type(exc).__name__}: {exc}"
                 error_message = stderr
-    elif kind == "cul_action":
-        if runtime.cul_adapter is None:
-            exit_code, error_message, stderr = 1, "no cul_adapter configured", "no cul_adapter configured"
+    elif kind == "gh_action":
+        if runtime.gh_adapter is None:
+            exit_code, error_message, stderr = 1, "no gh_adapter configured", "no gh_adapter configured"
         else:
             try:
-                ret = runtime.cul_adapter(step, resolved_params)
+                ret = runtime.gh_adapter(step, resolved_params)
                 if isinstance(ret, dict):
                     outputs, exit_code = deepcopy(ret.get("outputs", ret)), int(ret.get("exit_code", 0))
                     stdout, stderr, tokens_used = str(ret.get("stdout", "")), str(ret.get("stderr", "")), int(ret.get("tokens_used", 0))
                     succeeded = bool(ret["succeeded"]) if "succeeded" in ret else (exit_code == int(step.expected_exit_code))
                     if not succeeded:
-                        error_message = str(ret.get("error_message") or f"cul_action failed with exit_code {exit_code}")
+                        error_message = str(ret.get("error_message") or f"gh_action failed with exit_code {exit_code}")
                 else:
                     outputs, succeeded = {"result": deepcopy(ret)}, True
             except Exception as exc:  # noqa: BLE001

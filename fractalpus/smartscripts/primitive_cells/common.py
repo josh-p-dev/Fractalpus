@@ -29,7 +29,7 @@ _STEP_KIND_ALIASES: dict[str, str] = {
     "callable": "python_callable",
     "python_callable": "python_callable",
     "shell": "shell",
-    "cul_action": "cul_action",
+    "gh_action": "gh_action",
     "assertion": "assertion",
 }
 

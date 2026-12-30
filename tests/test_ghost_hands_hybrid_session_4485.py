@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.cul.hybrid_session import (
+from fractalpus.ghost_hands.hybrid_session import (
     SCHEMA_VERSION,
     HandoffSizeLimitError,
     HybridHandoffChannel,
@@ -380,13 +380,13 @@ def test_teardown_closer_error_runs_remaining_and_reports_leak() -> None:
 
 
 def test_cli_cul_hybrid_status_demo_and_verify_json() -> None:
-    status_proc = _run_cli("cul-hybrid", "status", "--json")
+    status_proc = _run_cli("gh-hybrid", "status", "--json")
     assert status_proc.returncode == 0, status_proc.stderr
     status_data = json.loads(status_proc.stdout)
     assert status_data["ok"] is True
     assert "detected_backend" in status_data
 
-    demo_proc = _run_cli("cul-hybrid", "demo", "--json")
+    demo_proc = _run_cli("gh-hybrid", "demo", "--json")
     assert demo_proc.returncode == 0, demo_proc.stderr
     demo_data = json.loads(demo_proc.stdout)
     demo_receipt = validate_receipt_dict(demo_data)
@@ -395,7 +395,7 @@ def test_cli_cul_hybrid_status_demo_and_verify_json() -> None:
     assert demo_receipt.teardown.leaked_resources == 0
     assert demo_receipt.ok is True
 
-    verify_proc = _run_cli("cul-hybrid", "verify", "--json")
+    verify_proc = _run_cli("gh-hybrid", "verify", "--json")
     assert verify_proc.returncode == 0, verify_proc.stderr
     verify_data = json.loads(verify_proc.stdout)
     verify_receipt = validate_receipt_dict(verify_data)
@@ -445,7 +445,7 @@ def test_cli_live_entrypoint_in_process_verify(capsys: pytest.CaptureFixture[str
     """Invoke fractalpus.cli.main directly to exercise the live CLI entrypoint."""
     from fractalpus import cli as fractalpus_cli
 
-    rc = fractalpus_cli.main(["cul-hybrid", "verify", "--json"])
+    rc = fractalpus_cli.main(["gh-hybrid", "verify", "--json"])
     assert rc == 0
     out = capsys.readouterr().out
     payload = json.loads(out)

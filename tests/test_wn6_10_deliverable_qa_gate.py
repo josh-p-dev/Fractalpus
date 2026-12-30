@@ -116,7 +116,7 @@ def test_all_four_deliverable_kinds_pass_end_to_end(tmp_path: Path) -> None:
     )
     assert pr_receipt.ok is True
 
-    # 4. security_bounty_submission with .ops/cul_outcomes.jsonl
+    # 4. security_bounty_submission with .ops/ghost_hands_outcomes.jsonl
     bounty_dir = tmp_path / "bounty_sub"
     bounty_dir.mkdir()
     report_text = (
@@ -124,7 +124,7 @@ def test_all_four_deliverable_kinds_pass_end_to_end(tmp_path: Path) -> None:
         "and paused cleanly at the Tier B submission gate for human approval."
     )
     (bounty_dir / "SUBMISSION_REPORT.md").write_text(report_text, encoding="utf-8")
-    outcomes_jsonl = tmp_path / "cul_outcomes.jsonl"
+    outcomes_jsonl = tmp_path / "ghost_hands_outcomes.jsonl"
     outcomes_jsonl.write_text(
         json.dumps(
             {

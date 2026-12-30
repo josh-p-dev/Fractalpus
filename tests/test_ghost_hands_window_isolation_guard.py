@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from fractalpus.ghost_hands.errors import CulError
+from fractalpus.ghost_hands.errors import GhostHandsError
 from fractalpus.ghost_hands.window_isolation_guard import (
     IS_WINDOWS,
     Desktop1Snapshot,
@@ -26,7 +26,7 @@ from fractalpus.ghost_hands.window_isolation_guard import (
 
 
 def test_exception_hierarchy() -> None:
-    assert issubclass(WindowIsolationError, CulError)
+    assert issubclass(WindowIsolationError, GhostHandsError)
     assert issubclass(IsolatedDesktopProvisionError, WindowIsolationError)
     assert issubclass(DesktopLeakError, WindowIsolationError)
     assert issubclass(HungWindowError, WindowIsolationError)

@@ -1,4 +1,4 @@
-"""Behavioral tests for crash-resilient atomic writes and cul_bin SHA-256 parity (#2169, #2204)."""
+"""Behavioral tests for crash-resilient atomic writes and ghost_hands_bin SHA-256 parity (#2169, #2204)."""
 
 from __future__ import annotations
 
@@ -31,17 +31,17 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest().lower()
 
 
-def test_cul_binary_install_verifies_zip_and_extracted_binary_sha256(tmp_path: Path) -> None:
+def test_ghost_hands_binary_install_verifies_zip_and_extracted_binary_sha256(tmp_path: Path) -> None:
     """install_ghost_hands_binaries succeeds when zip and extracted binaries match SHA256SUMS.txt."""
     cli_bytes = b"MZ-cul-cli-release-v3.7.0-payload"
     culd_bytes = b"MZ-culd-release-v3.7.0-payload"
-    zip_bytes = _build_bundle_zip({"cul_cli.exe": cli_bytes, "culd.exe": culd_bytes})
+    zip_bytes = _build_bundle_zip({"ghost-hands-cli.exe": cli_bytes, "ghost-handsd.exe": culd_bytes})
 
     sums_text = "\n".join(
         [
             f"{_sha256_hex(zip_bytes)}  {WINDOWS_BUNDLE_ASSET}",
-            f"{_sha256_hex(cli_bytes)}  cul_cli-windows-x86_64.exe",
-            f"{_sha256_hex(culd_bytes)}  culd-windows-x86_64.exe",
+            f"{_sha256_hex(cli_bytes)}  ghost-hands-cli-windows-x86_64.exe",
+            f"{_sha256_hex(culd_bytes)}  ghost-handsd-windows-x86_64.exe",
         ]
     ) + "\n"
 
@@ -64,30 +64,30 @@ def test_cul_binary_install_verifies_zip_and_extracted_binary_sha256(tmp_path: P
     assert result["ok"] is True
     assert result["status"] == "installed"
     assert result["verified_sha256"] is True
-    assert (dest / "cul_cli.exe").read_bytes() == cli_bytes
-    assert (dest / "culd.exe").read_bytes() == culd_bytes
+    assert (dest / "ghost-hands-cli.exe").read_bytes() == cli_bytes
+    assert (dest / "ghost-handsd.exe").read_bytes() == culd_bytes
     assert (dest / RECEIPT_FILENAME).is_file()
 
     status = verify_installed_binaries(dest)
     assert status["ok"] is True
-    assert status["hashes"]["cul_cli.exe"] == _sha256_hex(cli_bytes)
-    assert status["hashes"]["culd.exe"] == _sha256_hex(culd_bytes)
+    assert status["hashes"]["ghost-hands-cli.exe"] == _sha256_hex(cli_bytes)
+    assert status["hashes"]["ghost-handsd.exe"] == _sha256_hex(culd_bytes)
     assert list(dest.glob(".*.tmp")) == []
 
 
-def test_cul_binary_install_rejects_mismatched_extracted_binary_sha256(tmp_path: Path) -> None:
+def test_ghost_hands_binary_install_rejects_mismatched_extracted_binary_sha256(tmp_path: Path) -> None:
     """Fail closed when extracted binary SHA-256 differs from SHA256SUMS.txt (even if size & zip hash match)."""
     good_cli = b"MZ-cul-cli-good-v3.7.0-bytes!!"
     tampered_cli = b"MZ-cul-cli-EVIL-v3.7.0-bytes!!"  # identical byte length
     assert len(good_cli) == len(tampered_cli)
     good_culd = b"MZ-culd-good-v3.7.0-bytes!!"
 
-    zip_bytes = _build_bundle_zip({"cul_cli.exe": tampered_cli, "culd.exe": good_culd})
+    zip_bytes = _build_bundle_zip({"ghost-hands-cli.exe": tampered_cli, "ghost-handsd.exe": good_culd})
     sums_text = "\n".join(
         [
             f"{_sha256_hex(zip_bytes)}  {WINDOWS_BUNDLE_ASSET}",
-            f"{_sha256_hex(good_cli)}  cul_cli-windows-x86_64.exe",
-            f"{_sha256_hex(good_culd)}  culd-windows-x86_64.exe",
+            f"{_sha256_hex(good_cli)}  ghost-hands-cli-windows-x86_64.exe",
+            f"{_sha256_hex(good_culd)}  ghost-handsd-windows-x86_64.exe",
         ]
     ) + "\n"
 
@@ -100,10 +100,10 @@ def test_cul_binary_install_rejects_mismatched_extracted_binary_sha256(tmp_path:
 
     dest = tmp_path / "bin"
     dest.mkdir()
-    existing_cli = dest / "cul_cli.exe"
+    existing_cli = dest / "ghost-hands-cli.exe"
     existing_cli.write_bytes(b"PRIOR-KNOWN-GOOD-CLI")
 
-    with pytest.raises(ChecksumVerificationError, match="cul_cli.exe"):
+    with pytest.raises(ChecksumVerificationError, match="ghost-hands-cli.exe"):
         install_ghost_hands_binaries(
             version="v3.7.0",
             target_dir=dest,
@@ -119,17 +119,17 @@ def test_cul_binary_install_rejects_mismatched_extracted_binary_sha256(tmp_path:
     assert list(dest.glob(".*.tmp")) == []
 
 
-def test_cul_binary_install_rejects_conflicting_sha256sums_aliases(tmp_path: Path) -> None:
-    """Fail closed if SHA256SUMS.txt has conflicting digests for culd.exe and culd-windows-x86_64.exe."""
+def test_ghost_hands_binary_install_rejects_conflicting_sha256sums_aliases(tmp_path: Path) -> None:
+    """Fail closed if SHA256SUMS.txt has conflicting digests for ghost-handsd.exe and ghost-handsd-windows-x86_64.exe."""
     cli_bytes = b"MZ-cul-cli-v3.7.0"
     culd_bytes = b"MZ-culd-v3.7.0"
-    zip_bytes = _build_bundle_zip({"cul_cli.exe": cli_bytes, "culd.exe": culd_bytes})
+    zip_bytes = _build_bundle_zip({"ghost-hands-cli.exe": cli_bytes, "ghost-handsd.exe": culd_bytes})
 
     sums_text = "\n".join(
         [
             f"{_sha256_hex(zip_bytes)}  {WINDOWS_BUNDLE_ASSET}",
-            f"{_sha256_hex(culd_bytes)}  culd.exe",
-            f"{_sha256_hex(b'different-culd')}  culd-windows-x86_64.exe",
+            f"{_sha256_hex(culd_bytes)}  ghost-handsd.exe",
+            f"{_sha256_hex(b'different-culd')}  ghost-handsd-windows-x86_64.exe",
         ]
     ) + "\n"
 
@@ -150,17 +150,17 @@ def test_cul_binary_install_rejects_conflicting_sha256sums_aliases(tmp_path: Pat
         )
 
 
-def test_cul_binary_install_heals_nul_corrupted_binary_without_force(tmp_path: Path) -> None:
+def test_ghost_hands_binary_install_heals_nul_corrupted_binary_without_force(tmp_path: Path) -> None:
     """If an installed binary becomes NUL-filled on disk, verify detects it and install heals it."""
     cli_bytes = b"MZ-cul-cli-healthy-payload"
     culd_bytes = b"MZ-culd-healthy-payload"
-    zip_bytes = _build_bundle_zip({"cul_cli.exe": cli_bytes, "culd.exe": culd_bytes})
+    zip_bytes = _build_bundle_zip({"ghost-hands-cli.exe": cli_bytes, "ghost-handsd.exe": culd_bytes})
 
     sums_text = "\n".join(
         [
             f"{_sha256_hex(zip_bytes)}  {WINDOWS_BUNDLE_ASSET}",
-            f"{_sha256_hex(cli_bytes)}  cul_cli-windows-x86_64.exe",
-            f"{_sha256_hex(culd_bytes)}  culd-windows-x86_64.exe",
+            f"{_sha256_hex(cli_bytes)}  ghost-hands-cli-windows-x86_64.exe",
+            f"{_sha256_hex(culd_bytes)}  ghost-handsd-windows-x86_64.exe",
         ]
     ) + "\n"
 
@@ -180,8 +180,8 @@ def test_cul_binary_install_heals_nul_corrupted_binary_without_force(tmp_path: P
         machine="AMD64",
     )
 
-    # Simulate NTFS BugCheck NUL-fill of culd.exe with exact same byte size.
-    (dest / "culd.exe").write_bytes(b"\x00" * len(culd_bytes))
+    # Simulate NTFS BugCheck NUL-fill of ghost-handsd.exe with exact same byte size.
+    (dest / "ghost-handsd.exe").write_bytes(b"\x00" * len(culd_bytes))
     assert verify_installed_binaries(dest)["ok"] is False
 
     healed = install_ghost_hands_binaries(
@@ -194,5 +194,5 @@ def test_cul_binary_install_heals_nul_corrupted_binary_without_force(tmp_path: P
     )
     assert healed["ok"] is True
     assert healed["status"] == "installed"
-    assert (dest / "culd.exe").read_bytes() == culd_bytes
+    assert (dest / "ghost-handsd.exe").read_bytes() == culd_bytes
     assert verify_installed_binaries(dest)["ok"] is True

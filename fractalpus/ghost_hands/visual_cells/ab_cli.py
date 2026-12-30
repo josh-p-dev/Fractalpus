@@ -104,8 +104,8 @@ async def run_ab_diff(
     except Exception:
         _emit_ab_diff_decision_effect(
             action="run_ab_diff",
-            consumer_id="cul.ab_diff.receipt_consumer",
-            activation_mechanism="fractalpus/cul/ab_diff_runner.py:run_ab_diff",
+            consumer_id="ghost_hands.ab_diff.receipt_consumer",
+            activation_mechanism="fractalpus/ghost_hands/ab_diff_runner.py:run_ab_diff",
             before="pending_ab_diff",
             after="run_error",
             receipt_id=hashlib.sha256(
@@ -121,8 +121,8 @@ async def run_ab_diff(
     ).hexdigest()[:12]
     _emit_ab_diff_decision_effect(
         action="run_ab_diff",
-        consumer_id="cul.ab_diff.receipt_consumer",
-        activation_mechanism="fractalpus/cul/ab_diff_runner.py:run_ab_diff",
+        consumer_id="ghost_hands.ab_diff.receipt_consumer",
+        activation_mechanism="fractalpus/ghost_hands/ab_diff_runner.py:run_ab_diff",
         before="pending_ab_diff",
         after=f"receipt:{receipt.verdict}",
         receipt_id=f"ab_diff:{digest}",
@@ -140,7 +140,7 @@ async def run_ab_diff(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="fractalpus cul ab-diff",
+        prog="fractalpus ghost_hands ab-diff",
         description="Run a parallel 2-tab CDP A/B visual & behavioral diff.",
     )
     parser.add_argument("--baseline-url", required=True, help="Baseline URL for tab A.")
@@ -237,8 +237,8 @@ def ab_diff_main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:
         _emit_ab_diff_decision_effect(
             action="main",
-            consumer_id="cul.ab_diff.cli_output_consumer",
-            activation_mechanism="fractalpus/cul/ab_diff_runner.py:main",
+            consumer_id="ghost_hands.ab_diff.cli_output_consumer",
+            activation_mechanism="fractalpus/ghost_hands/ab_diff_runner.py:main",
             before="cli_invoked",
             after="cli_error",
             receipt_id=hashlib.sha256(
@@ -264,8 +264,8 @@ def ab_diff_main(argv: Sequence[str] | None = None) -> int:
 
     _emit_ab_diff_decision_effect(
         action="main",
-        consumer_id="cul.ab_diff.cli_output_consumer",
-        activation_mechanism="fractalpus/cul/ab_diff_runner.py:main",
+        consumer_id="ghost_hands.ab_diff.cli_output_consumer",
+        activation_mechanism="fractalpus/ghost_hands/ab_diff_runner.py:main",
         before="cli_invoked",
         after=f"cli_verdict:{receipt.verdict}",
         receipt_id=hashlib.sha256(

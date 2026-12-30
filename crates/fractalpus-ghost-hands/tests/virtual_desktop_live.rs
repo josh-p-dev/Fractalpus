@@ -80,7 +80,7 @@ fn virtual_desktop_live_no_activate_probe() {
         IsolatedSurface::new(desktop_id.clone(), "vdesk-live-probe", bounds).expect("surface");
 
     let (placement, guard) = probe
-        .place_no_activate_guard(surface, "cul_p15a_vdesk_live_l3")
+        .place_no_activate_guard(surface, "gh_p15a_vdesk_live_l3")
         .expect("place_no_activate_guard failed");
 
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;

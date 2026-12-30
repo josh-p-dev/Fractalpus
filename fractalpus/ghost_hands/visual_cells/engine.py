@@ -25,7 +25,7 @@ from fractalpus.ghost_hands.visual_cells.r7_oracle import verify_r7_before_after
 
 
 class VisualVerificationEngine:
-    """Unified canonical facade for CUL visual verification workflows."""
+    """Unified canonical facade for Ghost Hands visual verification workflows."""
 
     def __init__(self, *, ops_dir: Path | str | None = None) -> None:
         self.ops_dir = Path(ops_dir) if ops_dir is not None else None

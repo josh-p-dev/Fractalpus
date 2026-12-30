@@ -68,7 +68,7 @@ impl SurfaceAllowlist for DynamicSurfaceAllowlist {
 /// On `#[cfg(all(windows, feature = "windows_live"))]` with `dry_run == false`,
 /// dispatches fail closed on `KillSwitch`, `SurfaceAllowlist`, and invalid HWND
 /// before invoking non-activating Win32 `PostMessageW`.
-pub struct CuldActionBackend {
+pub struct GhostHandsdActionBackend {
     pub dry_run: bool,
     pub kill_switch: Arc<AtomicKillSwitch>,
     pub allowlist: Arc<DynamicSurfaceAllowlist>,
@@ -79,13 +79,13 @@ pub struct CuldActionBackend {
     pub last_surface_id: AtomicU64,
 }
 
-impl Default for CuldActionBackend {
+impl Default for GhostHandsdActionBackend {
     fn default() -> Self {
         Self::new_dry_run()
     }
 }
 
-impl CuldActionBackend {
+impl GhostHandsdActionBackend {
     pub fn new_dry_run() -> Self {
         Self {
             dry_run: true,
@@ -127,7 +127,7 @@ impl CuldActionBackend {
 
 #[cfg(all(windows, feature = "windows_live"))]
 fn dispatch_live_post_message(
-    backend: &CuldActionBackend,
+    backend: &GhostHandsdActionBackend,
     req: &RouteRequest,
 ) -> Result<String, String> {
     use fractalpus_ghost_hands::platform::{parse_action_kind, WindowMessageAdapter};
@@ -183,7 +183,7 @@ fn dispatch_live_post_message(
     Err(format!("unsupported_live_action:{}", req.action))
 }
 
-impl ActionChannelBackend for CuldActionBackend {
+impl ActionChannelBackend for GhostHandsdActionBackend {
     fn post_message(&self, req: &RouteRequest) -> Result<String, String> {
         if self.dry_run {
             self.record_post_message(req);
@@ -265,7 +265,7 @@ impl ActionChannelBackend for CuldActionBackend {
     }
 }
 
-pub(super) struct SharedActionBackend(Arc<CuldActionBackend>);
+pub(super) struct SharedActionBackend(Arc<GhostHandsdActionBackend>);
 
 impl ActionChannelBackend for SharedActionBackend {
     fn post_message(&self, req: &RouteRequest) -> Result<String, String> {
@@ -357,7 +357,7 @@ pub struct DaemonState {
     pub(super) locked_ws: Mutex<LockedWorldState>,
     pub(super) ws_cv: Condvar,
     pub arbiter: MultiSurfaceArbiter,
-    pub router_backend: Arc<CuldActionBackend>,
+    pub router_backend: Arc<GhostHandsdActionBackend>,
     pub(super) router: ActionChannelRouter<SharedActionBackend>,
     kill_switch_path: RwLock<Option<PathBuf>>,
     #[cfg(all(windows, feature = "windows_live"))]
@@ -417,10 +417,10 @@ impl DaemonState {
 
     /// Construct a `DaemonState` with explicit `dry_run` mode.
     pub fn new_with_mode(tile_size: u32, dry_run: bool) -> Self {
-        let router_backend = Arc::new(CuldActionBackend::new_with_mode(dry_run));
+        let router_backend = Arc::new(GhostHandsdActionBackend::new_with_mode(dry_run));
         // `AtomicKillSwitch::new()` defaults to engaged (fail-closed) for standalone adapters.
         // Inside `DaemonState`, disarm the in-memory switch at startup so daemon RPCs are usable
-        // when no filesystem kill switch (`--kill-switch-path` / `FRACTALPUS_CUL_KILL_SWITCH`) is
+        // when no filesystem kill switch (`--kill-switch-path` / `FRACTALPUS_GHOST_HANDS_KILL_SWITCH`) is
         // present, while still honoring `router_backend.kill_switch.engage()` immediately and
         // preserving deny-all `allowlist` on legacy `POST_MESSAGE`/`ROUTE_ACTION` live paths.
         router_backend.kill_switch.disarm();
@@ -490,7 +490,7 @@ impl DaemonState {
                 return Some(p.clone());
             }
         }
-        std::env::var_os("FRACTALPUS_CUL_KILL_SWITCH")
+        std::env::var_os("FRACTALPUS_GHOST_HANDS_KILL_SWITCH")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     }

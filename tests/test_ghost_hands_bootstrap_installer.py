@@ -58,7 +58,7 @@ class TestAutonomicBootstrapDispatchFailClosed:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(ab, "_try_import_optional", lambda _name: None)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
         monkeypatch.setattr(ab, "_probe_loopback_tcp", lambda *_a, **_kw: False)
 
         result = ab.dispatch_hands_desktop(
@@ -105,7 +105,7 @@ class TestAutonomicBootstrapDispatchFailClosed:
             return None
 
         monkeypatch.setattr(ab, "_try_import_optional", fake_import)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
         monkeypatch.setattr(ab, "_probe_loopback_tcp", lambda *_a, **_kw: False)
 
         result = ab.dispatch_hands_desktop(
@@ -125,7 +125,7 @@ class TestAutonomicBootstrapDispatchFailClosed:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(ab, "_try_import_optional", lambda _name: None)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
         monkeypatch.setattr(ab, "_probe_loopback_tcp", lambda *_a, **_kw: False)
 
         result = ab.dispatch_hands_browse(
@@ -164,7 +164,7 @@ class TestAutonomicBootstrapDispatchFailClosed:
             return None
 
         monkeypatch.setattr(ab, "_try_import_optional", fake_import)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
         monkeypatch.setattr(ab, "_probe_loopback_tcp", lambda *_a, **_kw: False)
 
         result = ab.dispatch_hands_browse(
@@ -182,7 +182,7 @@ class TestAutonomicBootstrapDispatchFailClosed:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(ab, "_try_import_optional", lambda _name: None)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
 
         result = ab.discover_desktop_windows(repo_root=tmp_path, desktop_tier="isolated_hdesk")
 
@@ -205,7 +205,7 @@ class TestAutonomicBootstrapDispatchFailClosed:
             return None
 
         monkeypatch.setattr(ab, "_try_import_optional", fake_import)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
 
         result = ab.discover_desktop_windows(repo_root=tmp_path, desktop_tier="isolated_hdesk")
 
@@ -218,7 +218,7 @@ class TestAutonomicBootstrapDispatchFailClosed:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(ab, "_try_import_optional", lambda _name: None)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
 
         result = ab.capture_desktop_surface(
             repo_root=tmp_path,
@@ -245,7 +245,7 @@ class TestAutonomicBootstrapDispatchFailClosed:
             return None
 
         monkeypatch.setattr(ab, "_try_import_optional", fake_import)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
 
         result = ab.capture_desktop_surface(
             repo_root=tmp_path,
@@ -267,7 +267,7 @@ class TestProbeGhostHandsReadiness:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
         monkeypatch.setattr(ab, "_probe_loopback_tcp", lambda *_a, **_kw: False)
 
         fresh = ab.probe_ghost_hands_readiness(
@@ -297,7 +297,7 @@ class TestProbeGhostHandsReadiness:
     ) -> None:
         monkeypatch.setattr(
             ab,
-            "_discover_cul_binaries",
+            "_discover_ghost_hands_binaries",
             lambda _root: ("/usr/local/bin/ghost-hands-cli", None),
         )
         monkeypatch.setattr(ab, "_probe_loopback_tcp", lambda *_a, **_kw: False)
@@ -315,7 +315,7 @@ class TestProbeGhostHandsReadiness:
     def test_probe_ready_when_cdp_live_without_native_backend(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(ab, "_discover_cul_binaries", lambda _root: (None, None))
+        monkeypatch.setattr(ab, "_discover_ghost_hands_binaries", lambda _root: (None, None))
         monkeypatch.setattr(ab, "_probe_loopback_tcp", lambda *_a, **_kw: True)
 
         result = ab.probe_ghost_hands_readiness(
@@ -336,7 +336,7 @@ class TestProbeGhostHandsReadiness:
         (ops / "ghost_hands_kill_switch").write_text("paused", encoding="utf-8")
         monkeypatch.setattr(
             ab,
-            "_discover_cul_binaries",
+            "_discover_ghost_hands_binaries",
             lambda _root: ("/usr/local/bin/ghost-hands-cli", None),
         )
         monkeypatch.setattr(ab, "_probe_loopback_tcp", lambda *_a, **_kw: True)

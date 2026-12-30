@@ -371,7 +371,7 @@ mod windows_live_tests {
     impl OwnedTestWindow {
         fn new(title: &str, x: i32, y: i32, width: i32, height: i32) -> Self {
             let id = CLASS_COUNTER.fetch_add(1, Ordering::SeqCst);
-            let class_name = format!("FractalpusCulE2E_{id}");
+            let class_name = format!("FractalpusGhostHandsE2E_{id}");
             let class_name_w = wide(&class_name);
             let title_w = wide(title);
             let state = Arc::new(WindowState {
@@ -546,7 +546,7 @@ mod windows_live_tests {
     #[test]
     fn live_02_pixel_capture_and_dirty_rects() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let win = OwnedTestWindow::new("Fractalpus CUL Capture E2E", 120, 120, 320, 240);
+        let win = OwnedTestWindow::new("Fractalpus Ghost Hands Capture E2E", 120, 120, 320, 240);
         win.pump_messages(80);
 
         let mut src = WinDxgiDuplicationSource::new_for_hwnd("owned_e2e", win.hwnd(), 1)
@@ -594,7 +594,7 @@ mod windows_live_tests {
     #[test]
     fn live_03_scoped_input_actuation_reaches_wndproc() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let win = OwnedTestWindow::new("Fractalpus CUL Input E2E", 120, 120, 320, 240);
+        let win = OwnedTestWindow::new("Fractalpus Ghost Hands Input E2E", 120, 120, 320, 240);
         win.focus();
 
         let interrupt = WinHumanInterruptSource::new(WinInterruptConfig {
@@ -638,7 +638,7 @@ mod windows_live_tests {
     #[test]
     fn live_04_negative_safety_gates_zero_actuation() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let win = OwnedTestWindow::new("Fractalpus CUL Safety E2E", 120, 120, 320, 240);
+        let win = OwnedTestWindow::new("Fractalpus Ghost Hands Safety E2E", 120, 120, 320, 240);
         win.focus();
 
         let make_adapter = |hwnd: Hwnd| {
@@ -711,7 +711,7 @@ mod windows_live_tests {
         assert_eq!(win.click_count(), 0);
 
         // Unfocused / wrong HWND
-        let other = OwnedTestWindow::new("Fractalpus CUL Other", 460, 120, 200, 160);
+        let other = OwnedTestWindow::new("Fractalpus Ghost Hands Other", 460, 120, 200, 160);
         other.focus();
         let mut wrong_hwnd_adapter = make_adapter(win.hwnd());
         assert_eq!(
@@ -732,7 +732,7 @@ mod windows_live_tests {
     #[test]
     fn live_05_human_preemption_and_kill_switch_abort() {
         let _guard = live_window_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let win = OwnedTestWindow::new("Fractalpus CUL Preempt E2E", 120, 120, 320, 240);
+        let win = OwnedTestWindow::new("Fractalpus Ghost Hands Preempt E2E", 120, 120, 320, 240);
         win.focus();
 
         assert!(

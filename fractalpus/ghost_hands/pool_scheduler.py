@@ -1,4 +1,4 @@
-"""PoolScheduler for CUL tier concurrency, fencing leases, budgets, and circuit breakers."""
+"""PoolScheduler for Ghost Hands tier concurrency, fencing leases, budgets, and circuit breakers."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from fractalpus.budget.ledger import (
 )
 from fractalpus.ghost_hands.errors import (
     BudgetExhaustedError,
-    CulError,
+    GhostHandsError,
     KillSwitchError,
     PermissionDeniedError,
     TerminalUIError,
@@ -83,7 +83,7 @@ def estimate_jev_cost_usd(
 DEFAULT_TIER3_ESTIMATED_COST_USD = estimate_jev_cost_usd(DEFAULT_JEV_VISION_INPUT_TOKENS)
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -125,7 +125,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -227,7 +227,7 @@ def compute_headroom_slots(
             0.0, float(ram_available_bytes) - float(min_free_ram_gb) * (1024**3)
         )
         slots = max(min_slots, int(usable_bytes // (float(per_slot_ram_mb) * (1024**2))))
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="compute_headroom_slots",
             consumer_id="PoolScheduler",
             activation_mechanism="dynamic_ram_headroom_sizing",
@@ -243,7 +243,7 @@ def compute_headroom_slots(
     if isinstance(cpu_count, bool) or not isinstance(cpu_count, int) or cpu_count < 1:
         cpu_count = os.cpu_count() or 4
     slots = max(min_slots, cpu_count * 4)
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="compute_headroom_slots",
         consumer_id="PoolScheduler",
         activation_mechanism="dynamic_cpu_headroom_sizing",
@@ -323,7 +323,7 @@ class PoolScheduler:
         tier3_per_slot_ram_mb: float = 512.0,
         paid_budget_usd: float | None = None,
         budget_ledger: BudgetLedger | None = None,
-        budget_scope_key: str = f"cul:tier3:{JEV_MODEL_NAME}",
+        budget_scope_key: str = f"ghost_hands:tier3:{JEV_MODEL_NAME}",
         circuit_breaker_threshold: int = 5,
         circuit_breaker_cooldown_sec: float = 30.0,
         kill_switch: Callable[[], bool] | None = None,
@@ -577,11 +577,11 @@ class PoolScheduler:
 
     def _open_connection(self) -> sqlite3.Connection:
         if self._closed:
-            raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
+            raise GhostHandsError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
         if self._is_memory:
             with self._conns_lock:
                 if self._closed:
-                    raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
+                    raise GhostHandsError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
                 if self._memory_conn is None:
                     conn = sqlite3.connect(
                         ":memory:",
@@ -611,14 +611,14 @@ class PoolScheduler:
         with self._conns_lock:
             if self._closed:
                 conn.close()
-                raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
+                raise GhostHandsError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
             self._conns.append(conn)
         self._local.conn = conn
         return conn
 
     def _run_write_tx(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         if self._closed:
-            raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
+            raise GhostHandsError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
 
         def _execute_with_retry() -> T:
             last_error: sqlite3.OperationalError | None = None
@@ -781,7 +781,7 @@ class PoolScheduler:
             if fencing_token > self._last_fencing_token:
                 self._last_fencing_token = fencing_token
 
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="acquire_lease",
             consumer_id="PoolScheduler.execute",
             activation_mechanism="tier_lease_fencing",
@@ -818,7 +818,7 @@ class PoolScheduler:
 
         released_rows = self._run_write_tx(_release)
         was_effective = released_rows == 1
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="release_lease",
             consumer_id="PoolScheduler.execute",
             activation_mechanism="tier_lease_release",
@@ -871,7 +871,7 @@ class PoolScheduler:
 
         try:
             self._run_write_tx(_mark)
-        except (CulError, sqlite3.Error):
+        except (GhostHandsError, sqlite3.Error):
             pass
 
     def _reclaim_expired_surface_leases_locked(
@@ -971,9 +971,9 @@ class PoolScheduler:
     ) -> SurfaceSlotLease:
         """Acquire an isolated multi-surface slot lease with FIFO fairness and fencing."""
         if self._closed:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="acquire_surface_lease",
-                consumer_id="cul.surface_worker",
+                consumer_id="ghost_hands.surface_worker",
                 activation_mechanism="surface_slot_fencing",
                 before=f"surface:{surface_kind}:requested",
                 after="surface:denied:SCHEDULER_CLOSED",
@@ -981,7 +981,7 @@ class PoolScheduler:
                 effective=False,
                 detail={"surface_kind": surface_kind, "code": "SCHEDULER_CLOSED"},
             )
-            raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
+            raise GhostHandsError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
         self._check_kill_switch()
         if surface_kind not in VALID_SURFACE_KINDS:
             raise ValueError(
@@ -1005,9 +1005,9 @@ class PoolScheduler:
         if allow_foreground_steal:
             with self._surface_lock:
                 self._focus_collision_rejections += 1
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="acquire_surface_lease",
-                consumer_id="cul.surface_worker",
+                consumer_id="ghost_hands.surface_worker",
                 activation_mechanism="surface_focus_isolation",
                 before=f"surface:{surface_kind}:foreground_steal_requested",
                 after="surface:denied:FOCUS_COLLISION_FORBIDDEN",
@@ -1061,9 +1061,9 @@ class PoolScheduler:
                     if reclaimed:
                         self._surface_cond.notify_all()
                     if self._closed:
-                        _emit_cul_decision_effect(
+                        _emit_ghost_hands_decision_effect(
                             action="acquire_surface_lease",
-                            consumer_id="cul.surface_worker",
+                            consumer_id="ghost_hands.surface_worker",
                             activation_mechanism="surface_slot_fencing",
                             before=f"surface:{surface_kind}:waiting",
                             after="surface:denied:SCHEDULER_CLOSED",
@@ -1075,7 +1075,7 @@ class PoolScheduler:
                                 "code": "SCHEDULER_CLOSED",
                             },
                         )
-                        raise CulError(
+                        raise GhostHandsError(
                             "PoolScheduler is closed", code="SCHEDULER_CLOSED"
                         )
                     self._check_kill_switch()
@@ -1096,9 +1096,9 @@ class PoolScheduler:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         self._surface_contention_timeouts += 1
-                        _emit_cul_decision_effect(
+                        _emit_ghost_hands_decision_effect(
                             action="acquire_surface_lease",
-                            consumer_id="cul.surface_worker",
+                            consumer_id="ghost_hands.surface_worker",
                             activation_mechanism="surface_slot_fair_queue",
                             before=f"surface:{surface_kind}:waiting",
                             after="surface:denied:SURFACE_SLOT_CONTENTION",
@@ -1110,7 +1110,7 @@ class PoolScheduler:
                                 "code": "SURFACE_SLOT_CONTENTION",
                             },
                         )
-                        raise CulError(
+                        raise GhostHandsError(
                             "Surface slot contention timeout",
                             code="SURFACE_SLOT_CONTENTION",
                             details={
@@ -1241,9 +1241,9 @@ class PoolScheduler:
                 }
             self._surface_cond.notify_all()
 
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="acquire_surface_lease",
-            consumer_id="cul.surface_worker",
+            consumer_id="ghost_hands.surface_worker",
             activation_mechanism="surface_slot_fencing",
             before=f"surface:{surface_kind}:requested",
             after=f"surface:granted:{fencing_token}",
@@ -1346,9 +1346,9 @@ class PoolScheduler:
     ) -> ClipboardLease:
         """Acquire the strictly exclusive global clipboard lease via FIFO queueing."""
         if self._closed:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="acquire_clipboard_lease",
-                consumer_id="cul.clipboard_worker",
+                consumer_id="ghost_hands.clipboard_worker",
                 activation_mechanism="clipboard_exclusive_fencing",
                 before="clipboard:requested",
                 after="clipboard:denied:SCHEDULER_CLOSED",
@@ -1356,7 +1356,7 @@ class PoolScheduler:
                 effective=False,
                 detail={"code": "SCHEDULER_CLOSED"},
             )
-            raise CulError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
+            raise GhostHandsError("PoolScheduler is closed", code="SCHEDULER_CLOSED")
         self._check_kill_switch()
         if not isinstance(worker_id, str) or not worker_id.strip():
             raise ValueError("worker_id must be a non-empty string")
@@ -1383,9 +1383,9 @@ class PoolScheduler:
                     if self._reclaim_expired_clipboard_lease_locked(now):
                         self._clipboard_cond.notify_all()
                     if self._closed:
-                        _emit_cul_decision_effect(
+                        _emit_ghost_hands_decision_effect(
                             action="acquire_clipboard_lease",
-                            consumer_id="cul.clipboard_worker",
+                            consumer_id="ghost_hands.clipboard_worker",
                             activation_mechanism="clipboard_exclusive_fencing",
                             before="clipboard:waiting",
                             after="clipboard:denied:SCHEDULER_CLOSED",
@@ -1396,7 +1396,7 @@ class PoolScheduler:
                                 "code": "SCHEDULER_CLOSED",
                             },
                         )
-                        raise CulError(
+                        raise GhostHandsError(
                             "PoolScheduler is closed", code="SCHEDULER_CLOSED"
                         )
                     self._check_kill_switch()
@@ -1413,9 +1413,9 @@ class PoolScheduler:
 
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
-                        _emit_cul_decision_effect(
+                        _emit_ghost_hands_decision_effect(
                             action="acquire_clipboard_lease",
-                            consumer_id="cul.clipboard_worker",
+                            consumer_id="ghost_hands.clipboard_worker",
                             activation_mechanism="clipboard_exclusive_fencing",
                             before="clipboard:waiting",
                             after="clipboard:denied:CLIPBOARD_CONTENTION",
@@ -1426,7 +1426,7 @@ class PoolScheduler:
                                 "code": "CLIPBOARD_CONTENTION",
                             },
                         )
-                        raise CulError(
+                        raise GhostHandsError(
                             "Exclusive clipboard lease contention timeout",
                             code="CLIPBOARD_CONTENTION",
                             details={
@@ -1477,9 +1477,9 @@ class PoolScheduler:
                 self._clipboard_collision_rejections += 1
                 self._clipboard_reserved = False
                 self._clipboard_cond.notify_all()
-                _emit_cul_decision_effect(
+                _emit_ghost_hands_decision_effect(
                     action="acquire_clipboard_lease",
-                    consumer_id="cul.clipboard_worker",
+                    consumer_id="ghost_hands.clipboard_worker",
                     activation_mechanism="clipboard_exclusive_fencing",
                     before="clipboard:reserved",
                     after="clipboard:denied:CLIPBOARD_COLLISION",
@@ -1490,7 +1490,7 @@ class PoolScheduler:
                         "code": "CLIPBOARD_COLLISION",
                     },
                 )
-                raise CulError(
+                raise GhostHandsError(
                     "Clipboard collision detected",
                     code="CLIPBOARD_COLLISION",
                     details={
@@ -1504,9 +1504,9 @@ class PoolScheduler:
             self._clipboard_leases_issued += 1
             self._clipboard_cond.notify_all()
 
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="acquire_clipboard_lease",
-            consumer_id="cul.clipboard_worker",
+            consumer_id="ghost_hands.clipboard_worker",
             activation_mechanism="clipboard_exclusive_fencing",
             before="clipboard:requested",
             after=f"clipboard:granted:{fencing_token}",
@@ -1581,7 +1581,7 @@ class PoolScheduler:
                 ):
                     entry["state"] = "HALF_OPEN"
                     return "HALF_OPEN"
-                raise CulError(
+                raise GhostHandsError(
                     f"Circuit breaker OPEN for {app_origin}",
                     code="CIRCUIT_OPEN",
                     details={"app_origin": app_origin, "state": "OPEN"},
@@ -1746,7 +1746,7 @@ class PoolScheduler:
             )
         _, _, _, remaining = self._sync_budget_snapshot_locked()
         if remaining <= 0.0 or remaining < estimated_cost_usd:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="budget_check",
                 consumer_id="PoolScheduler.execute",
                 activation_mechanism="budget_ledger_enforcement",
@@ -1771,7 +1771,7 @@ class PoolScheduler:
                     "estimated_cost_usd": float(estimated_cost_usd),
                 },
             )
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="budget_check",
             consumer_id="PoolScheduler.execute",
             activation_mechanism="budget_ledger_enforcement",
@@ -1822,7 +1822,7 @@ class PoolScheduler:
                 )
             except InsufficientBudgetError as exc:
                 self._sync_budget_snapshot_locked()
-                _emit_cul_decision_effect(
+                _emit_ghost_hands_decision_effect(
                     action="budget_check",
                     consumer_id="PoolScheduler.execute",
                     activation_mechanism="budget_ledger_reservation",
@@ -1879,7 +1879,7 @@ class PoolScheduler:
     def _check_kill_switch(self) -> None:
         if self._kill_switch is not None and self._kill_switch():
             raise KillSwitchError(
-                "CUL kill switch is active",
+                "Ghost Hands kill switch is active",
                 code="KILL_SWITCH_ACTIVE",
             )
 
@@ -1948,9 +1948,9 @@ class PoolScheduler:
                     with self._stats_lock:
                         self._total_executions += 1
                     self.record_app_success(app_origin)
-                    _emit_cul_decision_effect(
+                    _emit_ghost_hands_decision_effect(
                         action="execute",
-                        consumer_id="cul.caller",
+                        consumer_id="ghost_hands.caller",
                         activation_mechanism="pool_scheduler_execution",
                         before=f"exec:pending:tier={tier}",
                         after=f"exec:completed:tier={tier}",
@@ -1966,7 +1966,7 @@ class PoolScheduler:
                 finally:
                     try:
                         self.release_lease(lease)
-                    except (CulError, sqlite3.Error):
+                    except (GhostHandsError, sqlite3.Error):
                         pass
             finally:
                 with self._stats_lock:
@@ -1978,9 +1978,9 @@ class PoolScheduler:
         except BaseException as exc:
             if rollback_reason == "aborted":
                 rollback_reason = f"exception:{type(exc).__name__}"
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="execute",
-                consumer_id="cul.caller",
+                consumer_id="ghost_hands.caller",
                 activation_mechanism="pool_scheduler_execution",
                 before=f"exec:pending:tier={tier}",
                 after=f"exec:failed:{type(exc).__name__}",
@@ -2037,7 +2037,7 @@ class PoolScheduler:
                     (now,),
                 ).fetchone()
                 return int(row[0]) if row is not None else 0
-            except (CulError, sqlite3.Error):
+            except (GhostHandsError, sqlite3.Error):
                 return 0
 
         if self._is_memory:

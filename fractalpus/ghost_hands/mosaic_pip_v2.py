@@ -426,11 +426,11 @@ def probe_live_capture_provider(
         providers["ghost_hands_cli"] = {"available": False, "error": str(exc)}
 
     try:
-        from fractalpus.ghost_hands.culd_client import CuldClient  # noqa: F401
+        from fractalpus.ghost_hands.daemon_client import DaemonClient  # noqa: F401
 
-        providers["culd_client"] = {"available": True}
+        providers["daemon_client"] = {"available": True}
     except Exception as exc:  # noqa: BLE001
-        providers["culd_client"] = {"available": False, "error": str(exc)}
+        providers["daemon_client"] = {"available": False, "error": str(exc)}
 
     try:
         from fractalpus.ghost_hands.desktop_matrix import DesktopMatrix  # noqa: F401
@@ -681,9 +681,9 @@ class MosaicPipControlCenter:
         surface_id: int | None = None,
         hwnd: int | None = None,
         desktop_name: str | None = None,
-        culd_host: str = "127.0.0.1",
-        culd_port: int | None = None,
-        culd_pipe_path: str | None = None,
+        daemon_host: str = "127.0.0.1",
+        daemon_port: int | None = None,
+        daemon_pipe_path: str | None = None,
         fmt: str = "png",
         push: bool = True,
         encode_latency_ms: float | None = None,
@@ -733,15 +733,15 @@ class MosaicPipControlCenter:
             except Exception as exc:  # noqa: BLE001
                 reasons.append(f"custom_capture_provider_error:{type(exc).__name__}")
 
-        # 2. Live loopback daemon RPC capture via CuldClient when configured.
-        if not frame_bytes and (culd_pipe_path is not None or culd_port is not None):
+        # 2. Live loopback daemon RPC capture via DaemonClient when configured.
+        if not frame_bytes and (daemon_pipe_path is not None or daemon_port is not None):
             try:
-                from fractalpus.ghost_hands.culd_client import CuldClient
+                from fractalpus.ghost_hands.daemon_client import DaemonClient
 
-                with CuldClient(
-                    host=culd_host,
-                    port=int(culd_port or 0),
-                    pipe_path=culd_pipe_path,
+                with DaemonClient(
+                    host=daemon_host,
+                    port=int(daemon_port or 0),
+                    pipe_path=daemon_pipe_path,
                     timeout=2.0,
                 ) as client:
                     reply = client.capture_frame(
@@ -759,13 +759,13 @@ class MosaicPipControlCenter:
                 )
                 if isinstance(b64, str) and b64:
                     frame_bytes = base64.b64decode(b64)
-                    source = "culd_client_rpc"
+                    source = "daemon_client_rpc"
                     if isinstance(result_obj, dict) and result_obj.get("content_type"):
                         content_type = str(result_obj["content_type"])
                 else:
-                    reasons.append("culd_client_no_pixel_payload")
+                    reasons.append("daemon_client_no_pixel_payload")
             except Exception as exc:  # noqa: BLE001
-                reasons.append(f"culd_client_unavailable:{type(exc).__name__}")
+                reasons.append(f"daemon_client_unavailable:{type(exc).__name__}")
 
         # 3. Live DesktopMatrix window capture when desktop_name + hwnd provided.
         if not frame_bytes and desktop_name and hwnd is not None and hwnd > 0:
@@ -801,7 +801,7 @@ class MosaicPipControlCenter:
             tmp_path = None
             try:
                 from fractalpus.ghost_hands.native_probe import (
-                    probe_rust_dxgi_cul,
+                    probe_rust_dxgi_ghost_hands,
                     resolve_ghost_hands_cli_binary,
                 )
 
@@ -809,8 +809,8 @@ class MosaicPipControlCenter:
                 if cli_bin is not None:
                     fd, tmp_path = tempfile.mkstemp(prefix="gh_dxgi_", suffix=".png")
                     os.close(fd)
-                    probe = probe_rust_dxgi_cul(
-                        cul_bin_path=cli_bin,
+                    probe = probe_rust_dxgi_ghost_hands(
+                        ghost_hands_bin_path=cli_bin,
                         hwnd=str(hwnd) if hwnd is not None else None,
                         timeout=3.0,
                         screenshot_path=tmp_path,

@@ -66,7 +66,7 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
 def format_pr_markdown(receipt: VisualPrReceipt) -> str:
     """Render a GitHub PR comment Markdown summary table from a receipt."""
     lines = [
-        f"### CUL v2 Visual PR Gate — `{receipt.verdict}` ({receipt.mode})",
+        f"### Ghost Hands v2 Visual PR Gate — `{receipt.verdict}` ({receipt.mode})",
         "",
         "| Metric | Value |",
         "| :--- | :--- |",
@@ -144,12 +144,12 @@ def run_tiered_pixel_gate(
     tier2_shifts: dict[str, tuple[int, int]] = {}
     dhash_pruned_tiles = 0
 
-    # Optional Rust culd perception_batch_diff fast-path probe (fail-open to local Python/NumPy dHash).
-    culd_client = config.culd_client
-    if culd_client is not None and hasattr(culd_client, "perception_batch_diff"):
+    # Optional Rust daemon perception_batch_diff fast-path probe (fail-open to local Python/NumPy dHash).
+    daemon_client = config.daemon_client
+    if daemon_client is not None and hasattr(daemon_client, "perception_batch_diff"):
         try:
             rgba_cand = _rgb_to_rgba_bytes(rgb_cand, w_cand, h_cand)
-            culd_client.perception_batch_diff(
+            daemon_client.perception_batch_diff(
                 surface_id=0,
                 width=w_cand,
                 height=h_cand,

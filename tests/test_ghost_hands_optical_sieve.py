@@ -9,7 +9,7 @@ Covers:
 4. Projective-plane ECOC (Fano-7 PG(2,2) & Singer-13 PG(2,3)), prevalence gating,
    anytime-valid stats, ContactSheetSpec guards, G7 isolated deletion, visual
    metacognition routing, and SmartScript pack validity (optical_sieve).
-5. Packed JevVisualEffectVerifier, vision-first CulModalityRouter (GH-INT-006),
+5. Packed JevVisualEffectVerifier, vision-first GhostHandsModalityRouter (GH-INT-006),
    and AST scan for zero invented concurrency caps (GATE-02).
 
 All tests are 100% offline-safe (no live network calls inside pytest).
@@ -32,7 +32,7 @@ import pytest
 from fractalpus.ghost_hands.element_store import ElementStore
 from fractalpus.ghost_hands.errors import AuthGateError
 from fractalpus.ghost_hands.jev_verifier import JevVisualEffectVerifier
-from fractalpus.ghost_hands.modality_router import CulModalityRouter, CulTier
+from fractalpus.ghost_hands.modality_router import GhostHandsModalityRouter, GhostHandsTier
 from fractalpus.ghost_hands.native_bridge import NativeBridge
 from fractalpus.ghost_hands.optical_sieve import (
     BoardTelemetry,
@@ -608,7 +608,7 @@ def test_visual_metacognition_router_and_smartscript_pack() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. JevVisualEffectVerifier, Vision-First CulModalityRouter, AST GATE-02
+# 5. JevVisualEffectVerifier, Vision-First GhostHandsModalityRouter, AST GATE-02
 # ---------------------------------------------------------------------------
 
 
@@ -720,7 +720,7 @@ def test_modality_router_vision_first_s1_and_rails(
         vision_calls += 1
         return {"ok": True, "source": "jev_s1_vision", "bbox": [10, 10, 50, 50], "confidence": 0.95}
 
-    router = CulModalityRouter(
+    router = GhostHandsModalityRouter(
         store,
         bridge,
         scheduler,
@@ -732,13 +732,13 @@ def test_modality_router_vision_first_s1_and_rails(
     # Vision-first S1 executes ahead of free tiers when enabled.
     res = router.route("Submit button", app_origin="https://app.example.com", allow_vision=True)
     assert res.success is True
-    assert res.selected_tier == CulTier.VISION_FALLBACK
+    assert res.selected_tier == GhostHandsTier.VISION_FALLBACK
     assert res.stats.vision_s1_first_class is True
     assert vision_calls == 1
 
     # allow_vision=False suppresses vision tier completely.
     res_no_vis = router.route("Submit button", app_origin="https://app.example.com", allow_vision=False)
-    assert res_no_vis.selected_tier != CulTier.VISION_FALLBACK
+    assert res_no_vis.selected_tier != GhostHandsTier.VISION_FALLBACK
     assert vision_calls == 1
 
     # Tier-B AuthGate rail is still enforced before vision runs.

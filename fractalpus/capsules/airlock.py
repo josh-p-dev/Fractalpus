@@ -299,7 +299,7 @@ _FOUNDER_INTERNAL_PATH_RE = re.compile(
     + "cap"
     + r"tures(?:[/\\][^\s\"'`,;)}\]]*)?"
     + r"|"
-    + r"[^\s\"'`,;)}\]]*\.cul-"
+    + r"[^\s\"'`,;)}\]]*\.gh-"
     + "cap"
     + r"ture\.[A-Za-z0-9]{1,10}"
     + r")",

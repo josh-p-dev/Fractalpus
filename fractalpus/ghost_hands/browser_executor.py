@@ -1,10 +1,10 @@
-"""Canonical unified browser executor, safety rails, and pluggable transports for CUL.
+"""Canonical unified browser executor, safety rails, and pluggable transports for Ghost Hands.
 
 Consolidates the shared orchestration primitives previously duplicated across
 ``browser_farm_v2``, ``real_browser_bridge``, ``web_swarm``,
 ``blood_browser_adapter``, ``dogfood_browser_swarm``, and ``cdp_channel``:
 
-- Fail-closed kill-switch check (``.ops/cul_kill_switch``).
+- Fail-closed kill-switch check (``.ops/ghost_hands_kill_switch``).
 - SSRF & origin validation (delegating to ``tier_policy.validate_headless_browse_url``).
 - All 5 immutable hard-wall detections (reusing ``standing_authority.IMMUTABLE_HARD_WALLS``).
 - Untrusted web content fencing (reusing ``tier_policy.fence_untrusted_web_content``).
@@ -72,7 +72,7 @@ TIER01_PER_TAB_RAM_MB: float = 32.0
 TIER2_PER_TAB_RAM_MB: float = 180.0
 
 KILL_SWITCH_RELATIVE_PATH = Path(".ops") / "ghost_hands_kill_switch"
-_LEGACY_KILL_SWITCH_RELATIVE_PATH = Path(".ops") / "cul_kill_switch"
+_LEGACY_KILL_SWITCH_RELATIVE_PATH = Path(".ops") / "ghost_hands_kill_switch"
 BLOCKED_SSRF_MARKER = "BLOCKED_SSRF"
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -210,14 +210,14 @@ def resolve_ops_dir(ops_dir: Path | str | None = None) -> Path:
 
 def is_kill_switch_engaged(ops_dir: Path | str | None = None) -> bool:
     """Return True if the Ghost Hands kill switch file or environment flag is active."""
-    if _truthy_env("FRACTALPUS_GHOST_HANDS_KILL_SWITCH") or _truthy_env("FRACTALPUS_CUL_KILL_SWITCH"):
+    if _truthy_env("FRACTALPUS_GHOST_HANDS_KILL_SWITCH") or _truthy_env("FRACTALPUS_GHOST_HANDS_KILL_SWITCH"):
         return True
     resolved = resolve_ops_dir(ops_dir)
-    # Check both <ops_dir>/ghost_hands_kill_switch and <repo>/.ops/ghost_hands_kill_switch (plus legacy cul_kill_switch).
+    # Check both <ops_dir>/ghost_hands_kill_switch and <repo>/.ops/ghost_hands_kill_switch (plus legacy ghost_hands_kill_switch).
     return (
         (resolved / "ghost_hands_kill_switch").exists()
         or (resolved / KILL_SWITCH_RELATIVE_PATH).exists()
-        or (resolved / "cul_kill_switch").exists()
+        or (resolved / "ghost_hands_kill_switch").exists()
         or (resolved / _LEGACY_KILL_SWITCH_RELATIVE_PATH).exists()
     )
 
@@ -1148,8 +1148,8 @@ class BrowserExecutor:
             return
         try:
             from fractalpus.ghost_hands.cerebellum_daemon import (
-                append_cul_outcome_record,
-                build_cul_trajectory_record,
+                append_ghost_hands_outcome_record,
+                build_ghost_hands_trajectory_record,
                 redact_sensitive_payload,
                 resolve_outcomes_log_path,
             )
@@ -1307,7 +1307,7 @@ class BrowserExecutor:
                 and (not dispatched_false)
                 and click_verified
             )
-            record = build_cul_trajectory_record(
+            record = build_ghost_hands_trajectory_record(
                 surface="browser",
                 workflow_name=f"browser_executor.{task.action or 'extract'}",
                 action_sequence=[
@@ -1334,7 +1334,7 @@ class BrowserExecutor:
                 metadata=meta,
                 latency_ms=float(result.elapsed_ms),
             )
-            append_cul_outcome_record(log_path, record)
+            append_ghost_hands_outcome_record(log_path, record)
         except Exception as exc:
             logger.debug("Skipped browser outcome trajectory emit: %s", exc)
 
@@ -1846,7 +1846,7 @@ class BrowserExecutor:
         await self.transport.close()
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     organ_id: str,
     *,
     action: str,
@@ -1860,7 +1860,7 @@ def _emit_cul_decision_effect(
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Shared DecisionContractV1/DecisionEffectV1 emitter for CUL modules."""
+    """Shared DecisionContractV1/DecisionEffectV1 emitter for Ghost Hands modules."""
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
     except Exception:
@@ -1889,7 +1889,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -1902,7 +1902,7 @@ def _emit_cul_decision_effect(
         return None
 
 
-emit_cul_decision_effect = _emit_cul_decision_effect
+emit_ghost_hands_decision_effect = _emit_ghost_hands_decision_effect
 
 
 __all__ = [
@@ -1939,7 +1939,7 @@ __all__ = [
     "check_kill_switch",
     "detect_challenge_wall",
     "detect_immutable_wall",
-    "emit_cul_decision_effect",
+    "emit_ghost_hands_decision_effect",
     "enforce_canon_law_1_browser_action",
     "extract_title_and_text",
     "fence_untrusted_web_content",

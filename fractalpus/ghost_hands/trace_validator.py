@@ -1,4 +1,4 @@
-"""Strict v1 NDJSON trace validator and canonical schema constants for CUL.
+"""Strict v1 NDJSON trace validator and canonical schema constants for Ghost Hands.
 
 Pure Python standard library implementation with zero external dependencies and
 zero network access.
@@ -50,7 +50,7 @@ _TRACE_KEYS_SET = frozenset(TRACE_KEYS)
 _UTF8_BOM = b"\xef\xbb\xbf"
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -92,7 +92,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -122,7 +122,7 @@ def serialize_trace_v1(events: Sequence[Mapping[str, Any]]) -> str:
                 json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             )
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="serialize_trace_v1",
             consumer_id="fractalpus.ghost_hands.trace_serializer",
             activation_mechanism="serialize_trace_v1:error",
@@ -135,7 +135,7 @@ def serialize_trace_v1(events: Sequence[Mapping[str, Any]]) -> str:
         )
         raise
     result = "\n".join(lines) + "\n" if lines else ""
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="serialize_trace_v1",
         consumer_id="fractalpus.ghost_hands.trace_serializer",
         activation_mechanism="serialize_trace_v1:ok",
@@ -527,7 +527,7 @@ def validate_trace_v1(ndjson_text: str | bytes) -> dict[str, Any]:
     try:
         result = _validate()
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="validate_trace_v1",
             consumer_id="fractalpus.ghost_hands.trace_gate",
             activation_mechanism="validate_trace_v1:exception",
@@ -541,7 +541,7 @@ def validate_trace_v1(ndjson_text: str | bytes) -> dict[str, Any]:
         raise
 
     is_effective = bool(result["valid"] and result["gate_passed"])
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="validate_trace_v1",
         consumer_id="fractalpus.ghost_hands.trace_gate",
         activation_mechanism=(
@@ -565,7 +565,7 @@ def validate_trace_v1(ndjson_text: str | bytes) -> dict[str, Any]:
     return result
 
 
-_VALID_CUL_TRAJ_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
+_VALID_GHOST_HANDS_TRAJ_SURFACES: frozenset[str] = frozenset({"browser", "desktop", "cli"})
 _TRAJ_SENSITIVE_FIELD_KEYS: frozenset[str] = frozenset(
     {
         "password",
@@ -636,7 +636,7 @@ _REDACTED_SENTINELS: frozenset[str] = frozenset(
 )
 _TRAJ_PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unredacted_data_image_uri", re.compile(r"data\s*:\s*image/", re.IGNORECASE)),
-    ("unredacted_private_capture_path", re.compile(r"\.cul-capture\.", re.IGNORECASE)),
+    ("unredacted_private_capture_path", re.compile(r"\.ghost-hands-capture\.", re.IGNORECASE)),
     ("unredacted_sk_secret", re.compile(r"\bsk-[A-Za-z0-9_-]{6,}")),
     ("unredacted_ghp_secret", re.compile(r"\bghp_[A-Za-z0-9]{6,}")),
     ("unredacted_aiza_secret", re.compile(r"\bAIza[A-Za-z0-9_-]{6,}")),
@@ -723,8 +723,8 @@ def _find_unredacted_sensitive_url_params(value: Any, path: str = "$") -> list[s
     return violations
 
 
-def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate a ``cul_trajectory.v1`` record for schema and privacy compliance.
+def validate_ghost_hands_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a ``ghost_hands_trajectory.v1`` record for schema and privacy compliance.
 
     Pure Python standard library with zero external dependencies.
     """
@@ -747,9 +747,9 @@ def validate_cul_trajectory_record(record: Mapping[str, Any]) -> dict[str, Any]:
         errors.append("trajectory_id or record_id must be a non-empty string")
 
     surface = record.get("surface")
-    if not isinstance(surface, str) or surface.strip().lower() not in _VALID_CUL_TRAJ_SURFACES:
+    if not isinstance(surface, str) or surface.strip().lower() not in _VALID_GHOST_HANDS_TRAJ_SURFACES:
         errors.append(
-            f"surface must be one of {sorted(_VALID_CUL_TRAJ_SURFACES)}, got {surface!r}"
+            f"surface must be one of {sorted(_VALID_GHOST_HANDS_TRAJ_SURFACES)}, got {surface!r}"
         )
 
     action_seq = record.get("action_sequence")
@@ -888,5 +888,5 @@ __all__ = [
     "MAX_SAFE_UINT",
     "serialize_trace_v1",
     "validate_trace_v1",
-    "validate_cul_trajectory_record",
+    "validate_ghost_hands_trajectory_record",
 ]

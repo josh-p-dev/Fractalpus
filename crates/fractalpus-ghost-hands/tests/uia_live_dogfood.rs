@@ -191,9 +191,9 @@ mod uia_live_tests {
             let thread_state = Arc::clone(&state);
             let handle = thread::spawn(move || unsafe {
                 let id = CLASS_COUNTER.fetch_add(1, Ordering::SeqCst);
-                let class_name = format!("FractalpusCulUiaDogfood_{id}");
+                let class_name = format!("FractalpusGhostHandsUiaDogfood_{id}");
                 let class_name_w = wide(&class_name);
-                let title_w = wide("Fractalpus CUL UIA Dogfood");
+                let title_w = wide("Fractalpus Ghost Hands UIA Dogfood");
                 let btn_class_w = wide("BUTTON");
                 let btn_text_w = wide("Dogfood Button");
                 let edit_class_w = wide("EDIT");

@@ -364,7 +364,7 @@ def render_capability_playbook(
         "",
         "- **Tier A (Autonomous):** Runs hyper-parallel browser and desktop workflows in isolated virtual desktops and tab groups.",
         "- **Tier B (Confirmation Pause):** Automatically pauses per-tab/action for explicit human confirmation before payments, external posts/messages, destructive mutations, or login/MFA/CAPTCHA walls.",
-        "- **Hard Privacy Rail:** Real desktop/browser captures (`.ops/captures/`, `*.cul-capture.png`, `*.cul-capture.mp4`) stay strictly private and gitignored—never commit real PC screenshots/video or post them externally.",
+        "- **Hard Privacy Rail:** Real desktop/browser captures (`.ops/captures/`, `*.gh-capture.png`, `*.gh-capture.mp4`) stay strictly private and gitignored—never commit real PC screenshots/video or post them externally.",
         "",
         "```bash",
         "# Multi-tab browser orchestration & web-rag research",

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.cul_pool import (
+from fractalpus.ghost_hands_pool import (
     BACKEND_HEADLESS_BROWSER_CDP,
     CulSessionPool,
     KillSwitchTrippedError,
@@ -203,11 +203,11 @@ def test_experiential_oracle_catches_simulated_only_and_broken_witness_and_priva
     assert tampered.manifest_ok is False
 
 
-def test_cul_pool_routes_experiential_oracle_with_privacy_and_kill_switch(
+def test_ghost_hands_pool_routes_experiential_oracle_with_privacy_and_kill_switch(
     tmp_path: Path,
 ) -> None:
     pool = CulSessionPool(
-        kill_switch_path=tmp_path / "cul_kill_switch",
+        kill_switch_path=tmp_path / "ghost_hands_kill_switch",
         telemetry_path=tmp_path / "cul_telemetry.jsonl",
         allow_simulated=True,
     )
@@ -328,12 +328,12 @@ def test_portal_composer_integrates_jev_triage_and_experiential_oracle_end_to_en
 
 
 def test_experiential_oracle_rejects_pass1_edge_cases(tmp_path: Path) -> None:
-    from fractalpus.cul_pool import BACKEND_BLOOD_BROWSER_MCP
+    from fractalpus.ghost_hands_pool import BACKEND_BLOOD_BROWSER_MCP
 
     (tmp_path / ".ops").mkdir()
 
-    # P1-2: compound token `cul_pool` matches UI/runtime surface paths.
-    assert collect_experiential_ui_paths(["fractalpus/cul_pool.py"]) == ("fractalpus/cul_pool.py",)
+    # P1-2: compound token `ghost_hands_pool` matches UI/runtime surface paths.
+    assert collect_experiential_ui_paths(["fractalpus/ghost_hands_pool.py"]) == ("fractalpus/ghost_hands_pool.py",)
 
     # P1-5 & P1-6: malformed bool strings, missing simulated flag, and raw bytes fail closed.
     bad_bool = evaluate_experiential_tdd_theater_oracle(

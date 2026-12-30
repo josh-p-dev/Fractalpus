@@ -115,13 +115,9 @@ def _validate_jsonl_structured(path: Path) -> tuple[bool, str | None, dict[str, 
     return True, None, {"records": parsed_count, "structured_records": structured_count}
 
 
-def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
+def _validate_ghost_hands_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
     """Validate structured JSON/JSONL Ghost Hands receipt files under .ops/."""
     outcomes_path = ops / "ghost_hands_outcomes.jsonl"
-    if not outcomes_path.exists():
-        legacy_outcomes = ops / "cul_outcomes.jsonl"
-        if legacy_outcomes.exists():
-            outcomes_path = legacy_outcomes
     probe_path = ops / "ghost_hands_probe.json"
     trajectories_path = ops / "ghost_hands_trajectories.jsonl"
     handoffs_path = ops / "ghost_hands_handoffs.json"
@@ -181,7 +177,7 @@ def _validate_cul_ops_receipts(ops: Path) -> tuple[str, str, dict[str, Any]]:
     return "pass", f"Validated Ghost Hands receipt(s): {', '.join(valid)}.", evidence
 
 
-def _run_cul_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
+def _run_ghost_hands_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
     """Execute a real zero-flag TierPolicy + kill-switch smoke check in a temp dir."""
     t0 = time.perf_counter()
     try:
@@ -233,7 +229,7 @@ def _run_cul_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
         return False, f"TierPolicy runtime smoke raised {type(exc).__name__}: {exc}", {"error": str(exc), "elapsed_ms": elapsed_ms}
 
 
-def dogfood_ghost_hands_cul(
+def dogfood_ghost_hands(
     sandbox_root: Path, package_root: Path, active_cfg: dict[str, Any]
 ) -> dict[str, Any]:
     """Zero-mock dogfood: evaluate Tier A, Tier B, and kill-switch toggle on real TierPolicy."""
@@ -294,14 +290,14 @@ def dogfood_ghost_hands_cul(
 
 
 @register_organ_probe(
-    id="ghost_hands_cul",
+    id="ghost_hands",
     name="Ghost Hands",
     required=True,
     optional_until_merged=False,
     order=20,
-    dogfood_fn=dogfood_ghost_hands_cul,
+    dogfood_fn=dogfood_ghost_hands,
 )
-def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
+def audit_ghost_hands(ctx: OrganProbeContext) -> dict[str, Any]:
     spec = ctx.spec
     repo_root = ctx.repo_root
     package_root = ctx.package_root
@@ -310,16 +306,8 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
     init_res = ctx.init_res
     has_prior_waves = ctx.has_prior_waves
 
-    s_gh = (
-        shipped_cfg.get("ghost_hands")
-        if isinstance(shipped_cfg.get("ghost_hands"), dict)
-        else (shipped_cfg.get("cul") if isinstance(shipped_cfg.get("cul"), dict) else {})
-    )
-    a_gh = (
-        active_cfg.get("ghost_hands")
-        if isinstance(active_cfg.get("ghost_hands"), dict)
-        else (active_cfg.get("cul") if isinstance(active_cfg.get("cul"), dict) else {})
-    )
+    s_gh = shipped_cfg.get("ghost_hands") if isinstance(shipped_cfg.get("ghost_hands"), dict) else {}
+    a_gh = active_cfg.get("ghost_hands") if isinstance(active_cfg.get("ghost_hands"), dict) else {}
     s_en = s_gh.get("enabled")
     a_en = a_gh.get("enabled")
 
@@ -359,7 +347,7 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
         l2_verdict: str | None = "HALF_WIRED"
         l2 = _make_level("fail", f"Missing Ghost Hands runtime file(s): {', '.join(missing)}.", {"missing": missing})
     else:
-        smoke_ok, smoke_msg, smoke_ev = _run_cul_runtime_smoke()
+        smoke_ok, smoke_msg, smoke_ev = _run_ghost_hands_runtime_smoke()
         smoke_ev["files"] = [str(gh_path), str(runtime_path)]
         if not smoke_ok:
             l2_verdict = "HALF_WIRED"
@@ -370,11 +358,7 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
 
     def _check_l3(res: dict[str, Any]) -> dict[str, Any]:
         gen = res.get("generated_config") or {}
-        gen_gh = (
-            gen.get("ghost_hands")
-            if isinstance(gen.get("ghost_hands"), dict)
-            else (gen.get("cul") if isinstance(gen.get("cul"), dict) else {})
-        )
+        gen_gh = gen.get("ghost_hands") if isinstance(gen.get("ghost_hands"), dict) else {}
         if gen_gh.get("enabled") is False:
             return _make_level("fail", "Downstream init disabled ghost_hands.enabled.", {"ghost_hands_enabled": False})
         return _make_level("pass", "Downstream init preserves ghost_hands.enabled default.", {"ghost_hands_enabled": gen_gh.get("enabled")})
@@ -382,7 +366,7 @@ def audit_ghost_hands_cul(ctx: OrganProbeContext) -> dict[str, Any]:
     l3 = _l3_level_from_shared(init_res, _check_l3)
 
     ops = repo_root / ".ops"
-    l4_status, l4_msg, l4_ev = _validate_cul_ops_receipts(ops)
+    l4_status, l4_msg, l4_ev = _validate_ghost_hands_ops_receipts(ops)
     l4 = _make_level(l4_status, l4_msg, l4_ev)
 
     return _rollup_organ(

@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -481,6 +482,47 @@ def build_real_daw_action_plan(
     return result
 
 
+def _render_xtest_xdotool_script(actions: Sequence[Mapping[str, Any]]) -> str:
+    """Translate validated Canon Law 1 hardware actions into an xdotool XTest shell script."""
+    validate_real_daw_actions(actions)
+    lines: list[str] = ["#!/bin/sh", "set -u"]
+    for action in actions:
+        kind = str(action.get("kind") or action.get("action") or "").strip().lower()
+        if kind == "mouse_move":
+            x = round(float(action["x"]))
+            y = round(float(action["y"]))
+            lines.append(f"xdotool mousemove --sync {x} {y}")
+        elif kind == "mouse_click":
+            x = round(float(action["x"]))
+            y = round(float(action["y"]))
+            btn = int(action.get("button", 1))
+            lines.append(f"xdotool mousemove --sync {x} {y} click {btn}")
+        elif kind == "mouse_down":
+            x = round(float(action["x"]))
+            y = round(float(action["y"]))
+            btn = int(action.get("button", 1))
+            lines.append(f"xdotool mousemove --sync {x} {y} mousedown {btn}")
+        elif kind == "mouse_up":
+            x = round(float(action["x"]))
+            y = round(float(action["y"]))
+            btn = int(action.get("button", 1))
+            lines.append(f"xdotool mousemove --sync {x} {y} mouseup {btn}")
+        elif kind == "key_press":
+            key = shlex.quote(str(action["key"]))
+            lines.append(f"xdotool key {key}")
+        elif kind == "key_combo":
+            keys = action.get("keys") or []
+            combo = "+".join(str(k) for k in keys)
+            if combo:
+                lines.append(f"xdotool key {shlex.quote(combo)}")
+        elif kind == "key_type":
+            text = shlex.quote(str(action.get("text", "")))
+            lines.append(f"xdotool type --delay 12 -- {text}")
+    script = "\n".join(lines) + "\n"
+    validate_real_daw_command(script)
+    return script
+
+
 def run_real_daw_docker_seat(
     output_dir: str | Path = DEFAULT_OUTPUT_DIR,
     *,
@@ -566,8 +608,58 @@ def run_real_daw_docker_seat(
     plan_path = out_dir / "real_daw_action_plan.json"
     plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
 
-    # Probe WM_CLASS inside container with isolated Xvfb display
-    daw_launch_cmd = "lmms --allowroot" if plan["daw"] == "lmms" else plan["daw"]
+    daw_name = plan["daw"]
+    orchestral_plan = plan.get("orchestral_composition_plan")
+    xtest_actions = (
+        orchestral_plan["actions"]
+        if isinstance(orchestral_plan, Mapping) and orchestral_plan.get("actions")
+        else plan["actions"]
+    )
+    xtest_script_path = out_dir / "xtest_actions.sh"
+    xtest_script_path.write_text(_render_xtest_xdotool_script(xtest_actions), encoding="utf-8")
+
+    before_png_path = out_dir / f"{daw_name}_before.png"
+    after_png_path = out_dir / f"{daw_name}_after.png"
+    wav_path = out_dir / f"{daw_name}_orchestral_live.wav"
+    rec_duration = max(1, round(float(duration_s)))
+
+    # Boot Xvfb + Openbox + PulseAudio virtual null sink, launch real DAW,
+    # wait up to 15s (30 x 0.5s) for WM_CLASS, capture before/after PNGs via x11grab,
+    # execute Canon Law 1 XTest actions, and record live PulseAudio monitor output.
+    daw_launch_cmd = "lmms --allowroot" if daw_name == "lmms" else daw_name
+    container_script = (
+        f"Xvfb :{display} -screen 0 1280x720x24 >/dev/null 2>&1 & "
+        "sleep 1; "
+        "openbox >/dev/null 2>&1 & "
+        "pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true; "
+        "pactl load-module module-null-sink sink_name=studio_out >/dev/null 2>&1 || true; "
+        "pactl set-default-sink studio_out >/dev/null 2>&1 || true; "
+        f"{daw_launch_cmd} >/dev/null 2>&1 & "
+        "wid=''; "
+        "for i in $(seq 1 30); do "
+        f"wid=$(wmctrl -lx 2>/dev/null | awk 'tolower($0) ~ /{daw_name}/ {{print $1; exit}}'); "
+        'if [ -z "$wid" ]; then '
+        f"wid=$(xdotool search --class {daw_name} 2>/dev/null | head -n 1); "
+        "fi; "
+        '[ -n "$wid" ] && break; '
+        "sleep 0.5; "
+        "done; "
+        'if [ -n "$wid" ]; then '
+        'xprop -id "$wid" WM_CLASS; '
+        "else "
+        "xprop -root _NET_ACTIVE_WINDOW WM_CLASS 2>/dev/null || true; "
+        "fi; "
+        f"ffmpeg -y -f x11grab -video_size 1280x720 -i :{display}.0 -frames:v 1 "
+        f"/workspace/out/{daw_name}_before.png >/dev/null 2>&1 || true; "
+        "sh /workspace/out/xtest_actions.sh >/dev/null 2>&1 || true; "
+        "xdotool key space >/dev/null 2>&1 || true; "
+        f"ffmpeg -y -f pulse -i studio_out.monitor -t {rec_duration} -ac 2 -ar 44100 "
+        f"/workspace/out/{daw_name}_orchestral_live.wav >/dev/null 2>&1 || true; "
+        f"ffmpeg -y -f x11grab -video_size 1280x720 -i :{display}.0 -frames:v 1 "
+        f"/workspace/out/{daw_name}_after.png >/dev/null 2>&1 || true"
+    )
+    validate_real_daw_command(container_script)
+
     probe_cmd = [
         docker_bin,
         "run",
@@ -579,23 +671,15 @@ def run_real_daw_docker_seat(
         image,
         "sh",
         "-c",
-        (
-            f"Xvfb :{display} -screen 0 1280x720x24 >/dev/null 2>&1 & "
-            f"sleep 1; {daw_launch_cmd} >/dev/null 2>&1 & "
-            "wid=''; "
-            "for _ in 1 2 3 4 5 6 7 8; do "
-            "wid=$(wmctrl -lx 2>/dev/null | awk 'NR==1 {print $1}'); "
-            '[ -n "$wid" ] && break; '
-            "sleep 0.5; "
-            "done; "
-            'if [ -n "$wid" ]; then '
-            'xprop -id "$wid" WM_CLASS; '
-            "else "
-            "xprop -root _NET_ACTIVE_WINDOW WM_CLASS 2>/dev/null || true; "
-            "fi"
-        ),
+        container_script,
     ]
-    run_proc = exec_run(probe_cmd, capture_output=True, text=True, check=False, timeout=60)
+    run_proc = exec_run(
+        probe_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=max(60, rec_duration + 45),
+    )
     if run_proc.returncode != 0:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -604,7 +688,7 @@ def run_real_daw_docker_seat(
             "exit_code": 1,
             "verification_level": "unverified",
             "mode": "live",
-            "daw": plan["daw"],
+            "daw": daw_name,
             "image": image,
             "display": display,
             "output_dir": str(out_dir),
@@ -614,6 +698,7 @@ def run_real_daw_docker_seat(
         }
 
     wm_check = verify_real_daw_wm_class(run_proc.stdout)
+    wav_quality = verify_orchestral_wav_quality(wav_path) if wav_path.exists() else None
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": True,
@@ -621,11 +706,19 @@ def run_real_daw_docker_seat(
         "exit_code": 0,
         "verification_level": "live_verified",
         "mode": "live",
-        "daw": plan["daw"],
+        "daw": daw_name,
         "image": image,
         "display": display,
         "output_dir": str(out_dir),
         "wm_class_verification": wm_check,
+        "captured_wav_path": str(wav_path),
+        "captured_wav_exists": wav_path.exists(),
+        "before_png_path": str(before_png_path),
+        "before_png_exists": before_png_path.exists(),
+        "after_png_path": str(after_png_path),
+        "after_png_exists": after_png_path.exists(),
+        "xtest_script_path": str(xtest_script_path),
+        "wav_quality": wav_quality,
         "plan": plan,
         "timestamp_utc": _utc_now_iso(),
     }

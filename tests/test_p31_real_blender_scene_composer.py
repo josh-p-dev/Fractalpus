@@ -359,3 +359,50 @@ def test_verify_scene_phase_with_real_jev_verifier_ask_pack_fn() -> None:
     )
     assert result["verified"] is True
     assert result["hosted_jev_available"] is True
+
+
+def test_live_driver_executes_scene_composer_steps_and_x11grab_without_bpy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus.ghost_hands import real_blender_chromium_driver as drv
+
+    out_dir = tmp_path / "live_composer_proof"
+    executed: list[list[str]] = []
+
+    monkeypatch.setattr(drv.shutil, "which", lambda _name: "docker")
+    monkeypatch.setattr(drv, "get_host_cursor_pos", lambda: (320, 240))
+
+    def fake_run(
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        executed.append(list(argv))
+        joined = " ".join(argv)
+        if "WM_CLASS" in joined:
+            if "fractalpus-real-browser-" in joined:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout='WM_CLASS(STRING) = "chromium", "Chromium"\n', stderr=""
+                )
+            return subprocess.CompletedProcess(
+                argv, 0, stdout='WM_CLASS(STRING) = "Blender", "Blender"\n', stderr=""
+            )
+        if "ffmpeg" in argv and "x11grab" in argv:
+            (out_dir / Path(argv[-1]).name).write_bytes(b"\x89PNG\r\n\x1a\nFRAME")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(drv, "_run_subprocess_checked", fake_run)
+
+    receipt = run_real_blender_chromium_driver(output_dir=out_dir, live=True)
+    assert receipt["verification_level"] == "live_verified"
+    assert receipt["executed_steps_count"] > 10
+
+    all_joined = "\n".join(" ".join(cmd) for cmd in executed)
+    assert "bpy" not in all_joined
+    assert "--background" not in all_joined
+    assert "Shift+a" in all_joined
+    assert "/workspace/out/blender_before.png" in all_joined
+    assert "/workspace/out/blender_after.png" in all_joined
+    assert "/workspace/out/blender_final.png" in all_joined

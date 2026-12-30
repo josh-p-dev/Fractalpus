@@ -319,10 +319,17 @@ def test_build_real_daw_action_plan_includes_orchestral_fields() -> None:
     assert plan["orchestral_composition_plan"]["canon_law_1_verified"] is True
 
 
-def test_run_real_daw_docker_seat_live_with_injected_runner() -> None:
+def test_run_real_daw_docker_seat_live_with_injected_runner(tmp_path: Path) -> None:
+    out_dir = tmp_path / "orchestral_seat_out"
+    captured_cmds: list[list[str]] = []
+
     def fake_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(cmd)
         if "inspect" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+        (out_dir / "lmms_before.png").write_bytes(b"\x89PNG\r\n\x1a\nbefore")
+        (out_dir / "lmms_after.png").write_bytes(b"\x89PNG\r\n\x1a\nafter")
+        _write_orchestral_chord_wav(out_dir / "lmms_orchestral_live.wav")
         return subprocess.CompletedProcess(
             cmd,
             0,
@@ -330,9 +337,21 @@ def test_run_real_daw_docker_seat_live_with_injected_runner() -> None:
             stderr="",
         )
 
-    res = run_real_daw_docker_seat(daw="lmms", live=True, runner=fake_runner)
+    res = run_real_daw_docker_seat(output_dir=out_dir, daw="lmms", live=True, runner=fake_runner)
     assert res["ok"] is True
     assert res["verification_level"] == "live_verified"
+    assert res["captured_wav_exists"] is True
+    assert res["before_png_exists"] is True
+    assert res["after_png_exists"] is True
+    assert res["wav_quality"] is not None
+    assert res["wav_quality"]["passed"] is True
+
+    shell_script = captured_cmds[-1][-1]
+    assert "openbox" in shell_script
+    assert "pulseaudio --start --exit-idle-time=-1" in shell_script
+    assert "module-null-sink sink_name=studio_out" in shell_script
+    assert "seq 1 30" in shell_script
+    assert "xtest_actions.sh" in shell_script
 
 
 def test_assemble_real_daw_showcase_seals_orchestral_composition(

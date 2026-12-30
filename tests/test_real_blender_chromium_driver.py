@@ -241,3 +241,140 @@ def test_cli_rejects_tracked_repo_output_dir(capsys: pytest.CaptureFixture[str])
     rc = cli_main(["gh-real-blender", "--plan", "--output-dir", str(bad_out)])
     assert rc == 2
     _ = capsys.readouterr()
+
+
+# ---------------------------------------------------------------------------
+# 8. Live Blender openbox startup, 30x0.5s WM_CLASS loop + xdotool fallback,
+#    and ffmpeg x11grab frame capture regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_query_container_wm_class_uses_30x05s_loop_and_xdotool_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from fractalpus.ghost_hands import real_blender_chromium_driver as drv
+
+    captured_calls: list[tuple[list[str], float]] = []
+
+    def fake_run(
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        captured_calls.append((list(argv), timeout_s))
+        return subprocess.CompletedProcess(
+            argv, 0, stdout='WM_CLASS(STRING) = "Blender", "Blender"\n', stderr=""
+        )
+
+    monkeypatch.setattr(drv, "_run_subprocess_checked", fake_run)
+    out = drv._query_container_wm_class("docker", "test-blender", 99)
+    assert "Blender" in out
+    assert len(captured_calls) == 1
+    argv, timeout_s = captured_calls[0]
+    assert timeout_s >= 30.0
+    script = argv[-1]
+    assert "-lt 30" in script
+    assert "sleep 0.5" in script
+    assert "wmctrl -lx" in script
+    assert "xdotool search --class blender" in script
+    assert "xdotool search --onlyvisible --name ." in script
+
+
+def test_start_container_openbox_and_x11_frame_capture_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from fractalpus.ghost_hands import real_blender_chromium_driver as drv
+
+    recorded: list[list[str]] = []
+
+    def fake_run(
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(drv, "_run_subprocess_checked", fake_run)
+    drv._start_container_openbox("docker", "test-blender", 99)
+    assert len(recorded) == 1
+    assert "DISPLAY=:99" in recorded[0]
+    assert "openbox >/dev/null 2>&1 &" in recorded[0][-1]
+
+    ffmpeg_cmd = drv._build_x11_frame_capture_command(99, "blender_before.png")
+    assert ffmpeg_cmd == [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "x11grab",
+        "-video_size",
+        "1280x720",
+        "-i",
+        ":99",
+        "-frames:v",
+        "1",
+        "/workspace/out/blender_before.png",
+    ]
+
+
+def test_live_driver_starts_openbox_and_captures_before_after_final_frames(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from fractalpus.ghost_hands import real_blender_chromium_driver as drv
+
+    out_dir = tmp_path / "live_proof"
+    commands: list[list[str]] = []
+
+    monkeypatch.setattr(drv.shutil, "which", lambda _name: "docker")
+    monkeypatch.setattr(drv, "get_host_cursor_pos", lambda: (500, 500))
+
+    def fake_run(
+        argv: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_s: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        commands.append(list(argv))
+        joined = " ".join(argv)
+        if "WM_CLASS" in joined:
+            if "fractalpus-real-browser-" in joined:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout='WM_CLASS(STRING) = "chromium", "Chromium"\n', stderr=""
+                )
+            return subprocess.CompletedProcess(
+                argv, 0, stdout='WM_CLASS(STRING) = "Blender", "Blender"\n', stderr=""
+            )
+        if "ffmpeg" in argv and "x11grab" in argv:
+            frame_file = Path(argv[-1]).name
+            (out_dir / frame_file).write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(drv, "_run_subprocess_checked", fake_run)
+
+    receipt = run_real_blender_chromium_driver(
+        output_dir=out_dir,
+        live=True,
+    )
+    assert receipt["verification_level"] == "live_verified"
+    assert receipt["wm_classes_verified"] is not None
+
+    openbox_cmds = [c for c in commands if "openbox >/dev/null 2>&1 &" in " ".join(c)]
+    assert len(openbox_cmds) == 1
+
+    ffmpeg_cmds = [c for c in commands if "ffmpeg" in c and "x11grab" in c]
+    captured_names = [Path(c[-1]).name for c in ffmpeg_cmds]
+    assert captured_names == [
+        "blender_before.png",
+        "blender_after.png",
+        "blender_final.png",
+    ]
+    assert len(receipt["output_artifacts"]) == 3

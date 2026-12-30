@@ -664,6 +664,86 @@ def _run_subprocess_checked(
     )
 
 
+_WM_CLASS_POLL_ATTEMPTS = 30
+_WM_CLASS_POLL_INTERVAL_S = 0.5
+
+
+def _start_container_openbox(
+    docker_bin: str,
+    container_name: str,
+    display: int,
+) -> subprocess.CompletedProcess[str]:
+    """Start openbox window manager inside a running Xvfb container so wmctrl -lx works."""
+    env_display = f":{int(display)}"
+    return _run_subprocess_checked(
+        [
+            docker_bin,
+            "exec",
+            "-d",
+            "-e",
+            f"DISPLAY={env_display}",
+            container_name,
+            "sh",
+            "-c",
+            "openbox >/dev/null 2>&1 &",
+        ],
+        timeout_s=15.0,
+    )
+
+
+def _build_x11_frame_capture_command(
+    display: int,
+    frame_name: str,
+) -> list[str]:
+    """Build an ffmpeg x11grab command to capture a single 1280x720 PNG frame."""
+    eff_display = int(display)
+    if eff_display < 2:
+        raise ValueError(f"display must be >= 2 for Desktop-1 isolation, got {display!r}")
+    safe_name = Path(frame_name).name
+    if not safe_name.endswith(".png"):
+        safe_name = f"{safe_name}.png"
+    return [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "x11grab",
+        "-video_size",
+        "1280x720",
+        "-i",
+        f":{eff_display}",
+        "-frames:v",
+        "1",
+        f"/workspace/out/{safe_name}",
+    ]
+
+
+def _capture_container_frame(
+    docker_bin: str,
+    container_name: str,
+    display: int,
+    frame_name: str,
+) -> None:
+    """Capture a single X11 frame from inside a running container into /workspace/out/."""
+    env_display = f":{int(display)}"
+    ffmpeg_cmd = _build_x11_frame_capture_command(display, frame_name)
+    proc = _run_subprocess_checked(
+        [
+            docker_bin,
+            "exec",
+            "-e",
+            f"DISPLAY={env_display}",
+            container_name,
+            *ffmpeg_cmd,
+        ],
+        timeout_s=30.0,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to capture X11 frame {frame_name} in {container_name}: "
+            f"{proc.stderr.strip() or 'non-zero exit'}"
+        )
+
+
 def _query_container_wm_class(
     docker_bin: str,
     container_name: str,
@@ -672,13 +752,17 @@ def _query_container_wm_class(
     env_display = f":{display}"
     probe_script = (
         'wid=""; '
-        "for _i in 1 2 3 4 5 6 7 8; do "
+        f"i=0; while [ \"$i\" -lt {_WM_CLASS_POLL_ATTEMPTS} ]; do "
         "wid=$(wmctrl -lx 2>/dev/null | awk 'NR==1 {print $1}'); "
+        'if [ -z "$wid" ]; then '
+        "wid=$(xdotool search --class blender 2>/dev/null | head -n 1); "
+        "fi; "
         'if [ -z "$wid" ]; then '
         "wid=$(xdotool getactivewindow 2>/dev/null || xdotool search --onlyvisible --name . 2>/dev/null | head -n 1); "
         "fi; "
         'if [ -n "$wid" ]; then break; fi; '
-        "sleep 0.5; "
+        "i=$((i + 1)); "
+        f"sleep {_WM_CLASS_POLL_INTERVAL_S}; "
         "done; "
         'if [ -z "$wid" ]; then exit 1; fi; '
         'xprop -id "$wid" WM_CLASS'
@@ -694,7 +778,7 @@ def _query_container_wm_class(
             "-c",
             probe_script,
         ],
-        timeout_s=15.0,
+        timeout_s=30.0,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
         raise WindowClassViolationError(
@@ -805,6 +889,9 @@ def run_real_blender_chromium_driver(
             if bl_proc.returncode != 0:
                 raise RuntimeError(f"Failed to launch blender container: {bl_proc.stderr.strip()}")
 
+            # Start openbox right after Xvfb in the Blender container so wmctrl -lx works cleanly.
+            _start_container_openbox(docker_bin, blender_name, int(plan["display"]))
+
             browser_wm = _query_container_wm_class(docker_bin, browser_name, int(plan["display"]))
             blender_wm = _query_container_wm_class(docker_bin, blender_name, int(plan["display"]))
             wm_classes_verified = verify_real_window_classes(browser_wm, blender_wm)
@@ -819,8 +906,14 @@ def run_real_blender_chromium_driver(
                     raise RuntimeError(
                         f"Browser hardware step failed ({argv}): {step_proc.stderr.strip()}"
                     )
+                executed_steps_count += 1
 
-            for step in plan["blender_steps"]:
+            blender_steps = list(plan["blender_steps"])
+            midpoint = max(1, len(blender_steps) // 2)
+            _capture_container_frame(
+                docker_bin, blender_name, int(plan["display"]), "blender_before.png"
+            )
+            for idx, step in enumerate(blender_steps):
                 argv = build_xdotool_command(step, display=int(plan["display"]))
                 step_proc = _run_subprocess_checked(
                     [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *argv],
@@ -830,6 +923,14 @@ def run_real_blender_chromium_driver(
                     raise RuntimeError(
                         f"Blender hardware step failed ({argv}): {step_proc.stderr.strip()}"
                     )
+                executed_steps_count += 1
+                if idx + 1 == midpoint:
+                    _capture_container_frame(
+                        docker_bin, blender_name, int(plan["display"]), "blender_after.png"
+                    )
+            _capture_container_frame(
+                docker_bin, blender_name, int(plan["display"]), "blender_final.png"
+            )
         finally:
             for cname in (browser_name, blender_name):
                 try:

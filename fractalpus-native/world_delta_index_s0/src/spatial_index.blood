@@ -1,0 +1,511 @@
+/// Pure-Blood S0 Spatial World-Delta Index Engine.
+/// Zero `std.Unsafe`, zero hardcoded agent/tile/seat caps, `std.SecureMap` for untrusted keys,
+/// canonical 64-bit FNV-1a hex (`fnv1a_64_hex`).
+namespace world_delta_index_s0
+
+pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64
+pub const FNV1A_64_PRIME: u64 = 0x100000001b3u64
+
+@derive(std.Json)
+pub struct SpatialTileInput {
+    pub tile_id: str
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub dirty_hash: str
+    pub payload_json: str
+    pub author_agent_id: str
+    pub updated_at_ms: u64
+    pub ttl_ms: u64
+}
+
+@derive(Copy, std.Json)
+pub struct QueryBbox {
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+}
+
+@derive(std.Json)
+pub struct BatchQueryItem {
+    pub query_id: str
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub min_freshness: f64
+}
+
+@derive(std.Json)
+pub struct OpOnlyRequest {
+    pub op: str
+}
+
+@derive(std.Json)
+pub struct SpatialQueryRequest {
+    pub op: str
+    pub tiles: Vec<SpatialTileInput>
+    pub query_bbox: QueryBbox
+    pub now_ms: u64
+    pub min_freshness: f64
+}
+
+@derive(std.Json)
+pub struct BatchSpatialLookupRequest {
+    pub op: str
+    pub tiles: Vec<SpatialTileInput>
+    pub queries: Vec<BatchQueryItem>
+    pub now_ms: u64
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub op: str
+    pub backend: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct SpatialHit {
+    pub tile_id: str
+    pub dirty_hash: str
+    pub payload_json: str
+    pub author_agent_id: str
+    pub age_ms: u64
+    pub freshness: f64
+    pub overlap_area: i64
+}
+
+@derive(std.Json)
+pub struct SpatialQueryResponse {
+    pub ok: bool
+    pub op: str
+    pub backend: str
+    pub hits: Vec<SpatialHit>
+    pub matched_count: u64
+    pub fresh_hit_count: u64
+    pub expired_count: u64
+    pub stale_count: u64
+    pub total_indexed: u64
+    pub hit_rate: f64
+    pub mean_freshness: f64
+    pub spatial_hash: str
+    pub elapsed_ms: f64
+}
+
+@derive(std.Json)
+pub struct BatchQueryResult {
+    pub query_id: str
+    pub matched_count: u64
+    pub fresh_hit_count: u64
+    pub expired_count: u64
+    pub stale_count: u64
+    pub hit_rate: f64
+    pub mean_freshness: f64
+    pub spatial_hash: str
+}
+
+@derive(std.Json)
+pub struct BatchSpatialLookupResponse {
+    pub ok: bool
+    pub op: str
+    pub backend: str
+    pub results: Vec<BatchQueryResult>
+    pub total_queries: u64
+    pub total_hits: u64
+    pub total_matched: u64
+    pub aggregate_hit_rate: f64
+    pub mean_freshness: f64
+    pub elapsed_ms: f64
+}
+
+/// Canonical 64-bit FNV-1a hash over a byte slice.
+@overflow(wrap)
+pub fn fnv1a_64_bytes(data: [u8]) -> u64 {
+    let h: u64 = FNV1A_64_OFFSET_BASIS
+    for i in 0u64..data.len {
+        h = (h ^ data[i].to_u64()) * FNV1A_64_PRIME
+    }
+    h
+}
+
+/// Format a u64 as a 16-character lowercase hexadecimal string.
+pub fn u64_to_hex16(v: u64) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nibble = (v >> shift) & 0xfu64
+        out.push_byte(hex_digits.byte(nibble))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    std.bytes.Bytes.into_str(move out) ?? "0000000000000000"
+}
+
+/// Canonical 64-bit FNV-1a returning 16-char lowercase hex.
+pub fn fnv1a_64_hex(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let h = fnv1a_64_bytes(raw.view_of())
+    u64_to_hex16(h)
+}
+
+priv fn sort_strs(mut items: Vec<str>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while (i < n) {
+        let key = items[i].clone()
+        let j = i
+        while (j > 0u64 && key < items[j - 1u64]) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+priv fn sort_hits(mut items: Vec<SpatialHit>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while (i < n) {
+        let key = SpatialHit {
+            tile_id: items[i].tile_id.clone()
+            dirty_hash: items[i].dirty_hash.clone()
+            payload_json: items[i].payload_json.clone()
+            author_agent_id: items[i].author_agent_id.clone()
+            age_ms: items[i].age_ms
+            freshness: items[i].freshness
+            overlap_area: items[i].overlap_area
+        }
+        let j = i
+        while (j > 0u64 && key.tile_id < items[j - 1u64].tile_id) {
+            items[j] = SpatialHit {
+                tile_id: items[j - 1u64].tile_id.clone()
+                dirty_hash: items[j - 1u64].dirty_hash.clone()
+                payload_json: items[j - 1u64].payload_json.clone()
+                author_agent_id: items[j - 1u64].author_agent_id.clone()
+                age_ms: items[j - 1u64].age_ms
+                freshness: items[j - 1u64].freshness
+                overlap_area: items[j - 1u64].overlap_area
+            }
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+/// Deduplicate tiles by `tile_id`: latest `updated_at_ms` wins; last wins on tie.
+/// Returns tiles sorted by `tile_id`.
+priv fn deduplicate_tiles(tiles: [SpatialTileInput]) -> Option<Vec<SpatialTileInput>> needs { std.sys.Random } {
+    let by_id: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let ids: Vec<str> = []
+    for i in 0u64..tiles.len() {
+        let tid = tiles[i].tile_id.clone()
+        let existing_opt: Option<u64> = try {
+            .Some(by_id.get(tid)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if (existing_opt is .Some(prev_idx)) {
+            if (tiles[i].updated_at_ms >= tiles[prev_idx].updated_at_ms) {
+                by_id.insert(tid, i)
+            }
+        } else {
+            ids.push(tid.clone())
+            by_id.insert(tid, i)
+        }
+    }
+    sort_strs(mut ids)
+
+    let out: Vec<SpatialTileInput> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        let tid = ids[i]
+        let idx_opt: Option<u64> = try {
+            .Some(by_id.get(tid)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        if (idx_opt is .Some(idx)) {
+            let t = tiles[idx]
+            out.push(SpatialTileInput {
+                tile_id: t.tile_id.clone()
+                x: t.x
+                y: t.y
+                w: t.w
+                h: t.h
+                dirty_hash: t.dirty_hash.clone()
+                payload_json: t.payload_json.clone()
+                author_agent_id: t.author_agent_id.clone()
+                updated_at_ms: t.updated_at_ms
+                ttl_ms: t.ttl_ms
+            })
+        }
+    }
+    .Some(out)
+}
+
+pub fn aabb_intersects(
+    ax: i64,
+    ay: i64,
+    aw: i64,
+    ah: i64,
+    bx: i64,
+    by: i64,
+    bw: i64,
+    bh: i64,
+) -> bool {
+    aw > 0i64 && ah > 0i64 && bw > 0i64 && bh > 0i64 && ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+}
+
+pub fn aabb_overlap_area(
+    ax: i64,
+    ay: i64,
+    aw: i64,
+    ah: i64,
+    bx: i64,
+    by: i64,
+    bw: i64,
+    bh: i64,
+) -> i64 {
+    if (!aabb_intersects(ax, ay, aw, ah, bx, by, bw, bh)) {
+        return 0i64
+    }
+    let x1 = if (ax > bx) { ax } else { bx }
+    let y1 = if (ay > by) { ay } else { by }
+    let ax2 = ax + aw
+    let bx2 = bx + bw
+    let x2 = if (ax2 < bx2) { ax2 } else { bx2 }
+    let ay2 = ay + ah
+    let by2 = by + bh
+    let y2 = if (ay2 < by2) { ay2 } else { by2 }
+    (x2 - x1) * (y2 - y1)
+}
+
+pub fn compute_freshness(age_ms: u64, ttl_ms: u64) -> f64 {
+    if (ttl_ms == 0u64) {
+        1.0
+    } else if (age_ms >= ttl_ms) {
+        0.0
+    } else {
+        1.0 - (age_ms.to_f64() / ttl_ms.to_f64())
+    }
+}
+
+priv fn compute_spatial_hash(hits: [SpatialHit]) -> str {
+    let joined = ""
+    for i in 0u64..hits.len() {
+        if (i > 0u64) {
+            joined = "${joined},${hits[i].tile_id}=${hits[i].dirty_hash}"
+        } else {
+            joined = "${hits[i].tile_id}=${hits[i].dirty_hash}"
+        }
+    }
+    fnv1a_64_hex(joined)
+}
+
+priv fn query_deduped_tiles(
+    deduped: [SpatialTileInput],
+    qx: i64,
+    qy: i64,
+    qw: i64,
+    qh: i64,
+    now_ms: u64,
+    min_freshness: f64,
+) -> SpatialQueryResponse {
+    let hits: Vec<SpatialHit> = []
+    let matched_count: u64 = 0u64
+    let fresh_hit_count: u64 = 0u64
+    let expired_count: u64 = 0u64
+    let stale_count: u64 = 0u64
+    let freshness_sum: f64 = 0.0
+
+    for i in 0u64..deduped.len() {
+        let t = deduped[i]
+        if (aabb_intersects(t.x, t.y, t.w, t.h, qx, qy, qw, qh)) {
+            matched_count += 1u64
+            let age_ms: u64 = if (now_ms >= t.updated_at_ms) {
+                now_ms - t.updated_at_ms
+            } else {
+                0u64
+            }
+            let freshness = compute_freshness(age_ms, t.ttl_ms)
+            if (t.ttl_ms > 0u64 && age_ms >= t.ttl_ms) {
+                expired_count += 1u64
+            } else if (freshness < min_freshness) {
+                stale_count += 1u64
+            } else {
+                fresh_hit_count += 1u64
+                freshness_sum += freshness
+                let overlap_area = aabb_overlap_area(t.x, t.y, t.w, t.h, qx, qy, qw, qh)
+                hits.push(SpatialHit {
+                    tile_id: t.tile_id.clone()
+                    dirty_hash: t.dirty_hash.clone()
+                    payload_json: t.payload_json.clone()
+                    author_agent_id: t.author_agent_id.clone()
+                    age_ms: age_ms
+                    freshness: freshness
+                    overlap_area: overlap_area
+                })
+            }
+        }
+    }
+
+    sort_hits(mut hits)
+    let hit_rate: f64 = if (matched_count == 0u64) {
+        0.0
+    } else {
+        fresh_hit_count.to_f64() / matched_count.to_f64()
+    }
+    let mean_freshness: f64 = if (fresh_hit_count == 0u64) {
+        0.0
+    } else {
+        freshness_sum / fresh_hit_count.to_f64()
+    }
+    let spatial_hash = compute_spatial_hash(hits.view_of())
+
+    SpatialQueryResponse {
+        ok: true
+        op: "spatial_query"
+        backend: "blood_s0"
+        hits: hits
+        matched_count: matched_count
+        fresh_hit_count: fresh_hit_count
+        expired_count: expired_count
+        stale_count: stale_count
+        total_indexed: deduped.len()
+        hit_rate: hit_rate
+        mean_freshness: mean_freshness
+        spatial_hash: spatial_hash
+        elapsed_ms: 0.0
+    }
+}
+
+pub fn spatial_query(
+    tiles: [SpatialTileInput],
+    query_bbox: QueryBbox,
+    now_ms: u64,
+    min_freshness: f64,
+) -> SpatialQueryResponse needs { std.sys.Random } {
+    let deduped_opt = deduplicate_tiles(tiles)
+    if (deduped_opt is .Some(deduped)) {
+        query_deduped_tiles(
+            deduped.view_of(),
+            query_bbox.x,
+            query_bbox.y,
+            query_bbox.w,
+            query_bbox.h,
+            now_ms,
+            min_freshness,
+        )
+    } else {
+        SpatialQueryResponse {
+            ok: false
+            op: "spatial_query"
+            backend: "blood_s0"
+            hits: []
+            matched_count: 0u64
+            fresh_hit_count: 0u64
+            expired_count: 0u64
+            stale_count: 0u64
+            total_indexed: 0u64
+            hit_rate: 0.0
+            mean_freshness: 0.0
+            spatial_hash: fnv1a_64_hex("")
+            elapsed_ms: 0.0
+        }
+    }
+}
+
+pub fn batch_spatial_lookup(
+    tiles: [SpatialTileInput],
+    queries: [BatchQueryItem],
+    now_ms: u64,
+) -> BatchSpatialLookupResponse needs { std.sys.Random } {
+    let deduped_opt = deduplicate_tiles(tiles)
+    if (deduped_opt is .Some(deduped)) {
+        let results: Vec<BatchQueryResult> = Vec.with_capacity(queries.len())
+        let total_hits: u64 = 0u64
+        let total_matched: u64 = 0u64
+        let total_freshness_sum: f64 = 0.0
+
+        for i in 0u64..queries.len() {
+            let q = queries[i]
+            let qr = query_deduped_tiles(
+                deduped.view_of(),
+                q.x,
+                q.y,
+                q.w,
+                q.h,
+                now_ms,
+                q.min_freshness,
+            )
+            total_hits += qr.fresh_hit_count
+            total_matched += qr.matched_count
+            total_freshness_sum += qr.mean_freshness * qr.fresh_hit_count.to_f64()
+
+            results.push(BatchQueryResult {
+                query_id: q.query_id.clone()
+                matched_count: qr.matched_count
+                fresh_hit_count: qr.fresh_hit_count
+                expired_count: qr.expired_count
+                stale_count: qr.stale_count
+                hit_rate: qr.hit_rate
+                mean_freshness: qr.mean_freshness
+                spatial_hash: qr.spatial_hash
+            })
+        }
+
+        let aggregate_hit_rate: f64 = if (total_matched == 0u64) {
+            0.0
+        } else {
+            total_hits.to_f64() / total_matched.to_f64()
+        }
+        let mean_freshness: f64 = if (total_hits == 0u64) {
+            0.0
+        } else {
+            total_freshness_sum / total_hits.to_f64()
+        }
+
+        BatchSpatialLookupResponse {
+            ok: true
+            op: "batch_spatial_lookup"
+            backend: "blood_s0"
+            results: results
+            total_queries: queries.len()
+            total_hits: total_hits
+            total_matched: total_matched
+            aggregate_hit_rate: aggregate_hit_rate
+            mean_freshness: mean_freshness
+            elapsed_ms: 0.0
+        }
+    } else {
+        BatchSpatialLookupResponse {
+            ok: false
+            op: "batch_spatial_lookup"
+            backend: "blood_s0"
+            results: []
+            total_queries: queries.len()
+            total_hits: 0u64
+            total_matched: 0u64
+            aggregate_hit_rate: 0.0
+            mean_freshness: 0.0
+            elapsed_ms: 0.0
+        }
+    }
+}

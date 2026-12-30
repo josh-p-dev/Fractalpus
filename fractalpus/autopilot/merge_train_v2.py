@@ -18,6 +18,11 @@ import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from fractalpus.autopilot.pr_lease_registry import (
+    LeaseArbitrationReceipt as LeaseArbitrationReceipt,
+    PRLeaseRegistry as PRLeaseRegistry,
+    arbitrate_pr_leases as arbitrate_pr_leases,
+)
 from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID
 from fractalpus.specialization.jev_triage import (
     HostedJevTriageReceipt,
@@ -1511,24 +1516,225 @@ def evaluate_pr_eligibility(
     )
 
 
+@dataclass(frozen=True)
+class TrainQueueS0Receipt:
+    """Execution receipt for Pure-Blood S0 ``train_queue_s0`` or Python fallback."""
+
+    backend: str
+    operation: str
+    latency_ms: float
+    binary_path: str
+    fallback_reason: str = ""
+    pr_count: int = 0
+    wave_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "operation": self.operation,
+            "latency_ms": self.latency_ms,
+            "binary_path": self.binary_path,
+            "fallback_reason": self.fallback_reason,
+            "pr_count": self.pr_count,
+            "wave_count": self.wave_count,
+        }
+
+
+def resolve_train_queue_s0_binary(repo_root: Path | str | None = None) -> Path | None:
+    """Locate the Pure-Blood S0 ``train_queue_s0`` executable if present."""
+    env_bin = os.environ.get("FRACTALPUS_TRAIN_QUEUE_S0_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin).expanduser()
+        if candidate.is_file():
+            return candidate.resolve()
+
+    exe_names = ("train_queue_s0.exe", "train_queue_s0") if os.name == "nt" else ("train_queue_s0", "train_queue_s0.exe")
+    rel_dirs = (
+        Path("fractalpus-native") / "train_queue_s0",
+        Path("fractalpus-native") / "train_queue_s0" / "build",
+        Path("fractalpus-native") / "train_queue_s0" / "target" / "release",
+        Path("fractalpus-native") / "train_queue_s0" / "target" / "debug",
+        Path("fractalpus-native") / "train_queue_s0" / "target",
+        Path("fractalpus-native") / "train_queue_s0" / "bin",
+    )
+
+    search_roots: list[Path] = []
+    if repo_root is not None:
+        search_roots.append(Path(repo_root).expanduser().resolve())
+    module_path = Path(__file__).resolve()
+    for parent in module_path.parents:
+        if parent not in search_roots:
+            search_roots.append(parent)
+
+    for root in search_roots:
+        for rel_dir in rel_dirs:
+            for name in exe_names:
+                candidate = root / rel_dir / name
+                if candidate.is_file():
+                    return candidate.resolve()
+
+    which_hit = shutil.which("train_queue_s0")
+    if which_hit:
+        return Path(which_hit).resolve()
+    return None
+
+
+def _paths_or_globs_overlap(a: str, b: str) -> bool:
+    """Return True when two file paths or glob patterns overlap."""
+    if a == b:
+        return True
+    if ("*" in a or "?" in a) and fnmatch.fnmatchcase(b, a):
+        return True
+    if ("*" in b or "?" in b) and fnmatch.fnmatchcase(a, b):
+        return True
+    return False
+
+
+def _compute_file_overlap(pr_files: Sequence[str], claimed_files: Sequence[str]) -> list[str]:
+    if not pr_files or not claimed_files:
+        return []
+    claimed_set = set(claimed_files)
+    has_glob = any("*" in c or "?" in c for c in claimed_set)
+    overlap: set[str] = set()
+    for path in pr_files:
+        if path in claimed_set:
+            overlap.add(path)
+        elif has_glob or "*" in path or "?" in path:
+            if any(_paths_or_globs_overlap(path, c) for c in claimed_set):
+                overlap.add(path)
+    return sorted(overlap)
+
+
+def order_disjoint_prs_with_receipt(
+    eligible_prs: Sequence[PREligibilityResult],
+    *,
+    priorities: Mapping[int, int] | None = None,
+    repo_root: Path | str | None = None,
+    force_python: bool = False,
+) -> tuple[
+    list[PREligibilityResult],
+    list[tuple[PREligibilityResult, list[str]]],
+    list[list[PREligibilityResult]],
+    TrainQueueS0Receipt,
+]:
+    """Order PRs into conflict-free waves via S0 ``train_queue_s0`` with Python fallback."""
+    prio_map = priorities or {}
+    pr_by_num = {pr.pr_number: pr for pr in eligible_prs}
+    bin_path: Path | None = None
+    fallback_reason = "force_python"
+
+    if not force_python:
+        bin_path = resolve_train_queue_s0_binary(repo_root=repo_root)
+        if bin_path is None:
+            fallback_reason = "binary_not_found"
+        else:
+            payload = {
+                "prs": [
+                    {
+                        "pr_number": pr.pr_number,
+                        "created_at": pr.created_at,
+                        "priority": int(prio_map.get(pr.pr_number, 0)),
+                        "files": list(pr.files),
+                    }
+                    for pr in eligible_prs
+                ]
+            }
+            t0 = time.perf_counter()
+            try:
+                proc = subprocess.run(
+                    [str(bin_path), "order"],
+                    input=json.dumps(payload),
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                if proc.returncode == 0:
+                    parsed = json.loads(proc.stdout)
+                    if isinstance(parsed, dict) and parsed.get("ok") is True:
+                        selected = [pr_by_num[int(n)] for n in parsed.get("selected", []) if int(n) in pr_by_num]
+                        deferred: list[tuple[PREligibilityResult, list[str]]] = []
+                        for item in parsed.get("deferred", []):
+                            if isinstance(item, Mapping):
+                                pr_num = int(item.get("pr_number", 0))
+                                if pr_num in pr_by_num:
+                                    ov = [str(f) for f in (item.get("overlap") or [])]
+                                    deferred.append((pr_by_num[pr_num], ov))
+                        waves: list[list[PREligibilityResult]] = []
+                        for raw_wave in parsed.get("waves", []):
+                            if isinstance(raw_wave, list):
+                                wave = [pr_by_num[int(n)] for n in raw_wave if int(n) in pr_by_num]
+                                if wave:
+                                    waves.append(wave)
+                        receipt = TrainQueueS0Receipt(
+                            backend="blood_s0",
+                            operation="order",
+                            latency_ms=latency_ms,
+                            binary_path=str(bin_path),
+                            fallback_reason="",
+                            pr_count=len(eligible_prs),
+                            wave_count=len(waves),
+                        )
+                        return selected, deferred, waves, receipt
+                    fallback_reason = str(parsed.get("error_code") or "invalid_response") if isinstance(parsed, dict) else "invalid_response"
+                else:
+                    fallback_reason = f"exit_code:{proc.returncode}"
+            except subprocess.TimeoutExpired:
+                fallback_reason = "timeout"
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                fallback_reason = f"{type(exc).__name__}"
+
+    # Pure-Python fallback: priority ordering + glob/file overlap detection + conflict-free waves.
+    t0 = time.perf_counter()
+    ordered = sorted(
+        eligible_prs,
+        key=lambda item: (-int(prio_map.get(item.pr_number, 0)), item.created_at, item.pr_number),
+    )
+    remaining = list(ordered)
+    waves_py: list[list[PREligibilityResult]] = []
+    deferred_py: list[tuple[PREligibilityResult, list[str]]] = []
+
+    while remaining:
+        wave: list[PREligibilityResult] = []
+        claimed: list[str] = []
+        next_remaining: list[PREligibilityResult] = []
+        for pr in remaining:
+            overlap = _compute_file_overlap(pr.files, claimed)
+            if overlap:
+                if not waves_py:
+                    deferred_py.append((pr, overlap))
+                next_remaining.append(pr)
+            else:
+                wave.append(pr)
+                claimed.extend(pr.files)
+        if not wave:
+            # Safety guard against degenerate empty-wave loop.
+            waves_py.append(next_remaining)
+            break
+        waves_py.append(wave)
+        remaining = next_remaining
+
+    selected_py = waves_py[0] if waves_py else []
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    receipt_py = TrainQueueS0Receipt(
+        backend="python_fallback",
+        operation="order",
+        latency_ms=latency_ms,
+        binary_path=str(bin_path) if bin_path is not None else "",
+        fallback_reason=fallback_reason,
+        pr_count=len(eligible_prs),
+        wave_count=len(waves_py),
+    )
+    return selected_py, deferred_py, waves_py, receipt_py
+
+
 def order_disjoint_prs(
     eligible_prs: Sequence[PREligibilityResult],
 ) -> tuple[list[PREligibilityResult], list[tuple[PREligibilityResult, list[str]]]]:
     """Order oldest green PRs first, deferring PRs that overlap already-selected file sets."""
-    ordered = sorted(eligible_prs, key=lambda item: (item.created_at, item.pr_number))
-    selected: list[PREligibilityResult] = []
-    deferred: list[tuple[PREligibilityResult, list[str]]] = []
-    claimed_files: set[str] = set()
-
-    for pr in ordered:
-        pr_files = set(pr.files)
-        overlap = sorted(claimed_files & pr_files)
-        if overlap:
-            deferred.append((pr, overlap))
-            continue
-        selected.append(pr)
-        claimed_files.update(pr_files)
-
+    selected, deferred, _waves, _receipt = order_disjoint_prs_with_receipt(eligible_prs)
     return selected, deferred
 
 

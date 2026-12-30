@@ -16,7 +16,7 @@ from .git_history import (
     list_unreleased_commits,
     resolve_github_repo,
 )
-from .parity import run_parity_check
+from .parity_hook import run_pre_tag_parity_gate
 from .policy import ReleaseTrainPolicy, load_policy
 from .receipts import write_receipt
 
@@ -213,7 +213,7 @@ def plan_release(
             if state["next_tag"] and active_policy.tag_prefix
             else state["next_tag"]
         )
-        parity_res = run_parity_check(root, expected_version=expected_ver)
+        parity_res = run_pre_tag_parity_gate(root, expected_version=expected_ver)
         parity_result_dict = parity_res.to_dict()
         if ready and not parity_res.ok:
             ready = False

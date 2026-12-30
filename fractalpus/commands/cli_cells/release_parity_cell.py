@@ -1,0 +1,135 @@
+"""Drop-in CLI cell for ``fractalpus release-parity`` and ``fractalpus parity-check``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+from fractalpus.commands import CommandSpec
+from fractalpus.release_parity_mirror import (
+    format_human_report,
+    run_pre_release_parity_mirror,
+)
+
+PRIORITY = 100
+
+
+def _build_subparser_args(parser: argparse.ArgumentParser, *, allow_action: bool = False) -> None:
+    if allow_action:
+        parser.add_argument(
+            "action",
+            nargs="?",
+            choices=("parity-check",),
+            default=None,
+            help="Optional alias action (runs the full pre-release parity mirror).",
+        )
+    parser.add_argument(
+        "--repo-root",
+        dest="repo_root",
+        type=Path,
+        default=None,
+        help="Repository root directory (default: checkout root or current working directory).",
+    )
+    parser.add_argument(
+        "--expected-version",
+        dest="expected_version",
+        default=None,
+        help="Expected SemVer X.Y.Z override (leading 'v' is stripped).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        default=False,
+        help="Fail on additive living-doc count drift instead of reporting advisories.",
+    )
+
+
+def cmd_release_parity(args: argparse.Namespace) -> int:
+    """Execute ``fractalpus release-parity`` / ``fractalpus parity-check``."""
+    raw_root = getattr(args, "repo_root", None)
+    repo_root = Path(raw_root).resolve() if raw_root is not None else None
+    report = run_pre_release_parity_mirror(
+        repo_root,
+        expected_version=getattr(args, "expected_version", None),
+        strict=bool(getattr(args, "strict", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_human_report(report))
+    return int(report.exit_code)
+
+
+def register_parser(
+    subparsers: Any,
+    skip_cmds: set[str] | frozenset[str] | None = None,
+) -> Any:
+    """Register ``release-parity`` (with optional ``parity-check`` arg) and ``parity-check``."""
+    skip = set(skip_cmds or ())
+    primary_parser = None
+    if "release-parity" not in skip:
+        primary_parser = subparsers.add_parser(
+            "release-parity",
+            help="Run the fast (<10s) pre-release parity mirror.",
+        )
+        _build_subparser_args(primary_parser, allow_action=True)
+        primary_parser.set_defaults(func=cmd_release_parity)
+    if "parity-check" not in skip:
+        alias_parser = subparsers.add_parser(
+            "parity-check",
+            help="Alias for `fractalpus release-parity`.",
+        )
+        _build_subparser_args(alias_parser, allow_action=False)
+        alias_parser.set_defaults(func=cmd_release_parity)
+        if primary_parser is None:
+            primary_parser = alias_parser
+    return primary_parser
+
+
+def passthrough_dispatch(raw_argv: list[str]) -> int | None:
+    """Fast-path dispatch for ``release-parity`` and ``parity-check``."""
+    if not raw_argv:
+        return None
+    lead = raw_argv[0]
+    if lead == "release-parity":
+        rest = list(raw_argv[1:])
+        if rest and rest[0] == "parity-check":
+            rest = rest[1:]
+        prog = "fractalpus release-parity"
+    elif lead == "parity-check":
+        rest = list(raw_argv[1:])
+        prog = "fractalpus parity-check"
+    else:
+        return None
+
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Run the fast (<10s) pre-release parity mirror.",
+    )
+    _build_subparser_args(parser, allow_action=False)
+    try:
+        args = parser.parse_args(rest)
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else (0 if not code else 2)
+    return cmd_release_parity(args)
+
+
+COMMAND_SPEC = CommandSpec(
+    name="release-parity",
+    help="Run the fast (<10s) pre-release parity mirror.",
+    register_parser=register_parser,
+    handler=cmd_release_parity,
+    group="release",
+    priority=PRIORITY,
+)
+
+BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
+    "cmd_release_parity",
+    "register_parser",
+    "passthrough_dispatch",
+    "COMMAND_SPEC",
+)

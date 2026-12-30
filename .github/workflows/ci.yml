@@ -163,7 +163,21 @@ jobs:
             exit 0
           fi
           # shellcheck disable=SC2086
-          PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --diff-base "origin/${BASE_REF}" --strict --skip-organ-wiring --format text
+          PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --diff-base "origin/${BASE_REF}" --strict --format text
+
+      - name: Diff-scoped Per-File Wiring Gate (.py/.blood/.rs)
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          CHANGED_FILES="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- '*.py' '*.blood' '*.rs' || true)"
+          if [ -z "$CHANGED_FILES" ]; then
+            echo "No changed .py/.blood/.rs files; skipping per-file wiring gate."
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          PYTHONPATH="" python -B scripts/check_organ_wiring.py --changed-files $CHANGED_FILES --json
 
       - name: Diff-scoped Organ Wiring Check (UNIT_ONLY_UNWIRED)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.subpkg_py_changed == 'true'
@@ -217,6 +231,20 @@ jobs:
       - name: Verify isolated hook decisions and imports (hooks/ changed)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.hooks_changed == 'true'
         run: python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json
+
+      - name: Diff-scoped Hook Channel Lint (hooks/ changed)
+        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.hooks_changed == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          CHANGED_HOOKS="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- 'hooks/*.py' 'hooks/**/*.py' || true)"
+          if [ -z "$CHANGED_HOOKS" ]; then
+            echo "No changed hooks/*.py files; skipping channel lint."
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          PYTHONPATH="" python -B hooks/channel_lint.py --files $CHANGED_HOOKS --json
 
       - name: Run direct pytest suite or smoke import verification
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'

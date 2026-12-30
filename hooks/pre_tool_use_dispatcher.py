@@ -28,7 +28,9 @@ import types
 from typing import Any
 
 _HOOKS_DIR = Path(__file__).resolve().parent
+_CELLS_DIR = _HOOKS_DIR / "pre_tool_use_cells"
 _MODULE_CACHE: dict[str, Any] = {}
+_CELL_MODULE_CACHE: dict[str, Any] = {}
 _NATIVE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -1401,6 +1403,83 @@ def _run_skills_mesh_pre_tool_use(
     return ""
 
 
+def _run_pre_tool_use_cells(
+    payload: dict[str, Any],
+    event: Any,
+    additional_contexts: list[str] | None = None,
+    system_messages: list[str] | None = None,
+    extras: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Discover and execute `hooks/pre_tool_use_cells/*.py` in sorted order.
+
+    Short-circuits immediately on any deny response. Non-fatal cell errors are
+    logged to stderr and fail open.
+    """
+    try:
+        if not _CELLS_DIR.is_dir():
+            return None
+        cell_files = sorted(
+            p
+            for p in _CELLS_DIR.iterdir()
+            if p.is_file() and p.suffix == ".py" and p.name != "__init__.py" and not p.name.startswith("_")
+        )
+    except OSError as exc:
+        _log_stderr("pre_tool_use_cells scan error", f"{type(exc).__name__}: {exc}")
+        return None
+
+    for cell_path in cell_files:
+        cache_key = str(cell_path)
+        mod = _CELL_MODULE_CACHE.get(cache_key)
+        if mod is None:
+            try:
+                _ensure_hooks_package()
+                mod_name = f"hooks.pre_tool_use_cells.{cell_path.stem}"
+                existing = sys.modules.get(mod_name)
+                if existing is not None and getattr(existing, "__file__", None):
+                    try:
+                        if Path(existing.__file__).resolve() == cell_path.resolve():
+                            _CELL_MODULE_CACHE[cache_key] = existing
+                            mod = existing
+                    except OSError:
+                        pass
+                if mod is None:
+                    spec = importlib.util.spec_from_file_location(mod_name, str(cell_path))
+                    if spec is None or spec.loader is None:
+                        continue
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    except Exception:
+                        sys.modules.pop(mod_name, None)
+                        raise
+                    _CELL_MODULE_CACHE[cache_key] = mod
+            except Exception as exc:  # noqa: BLE001
+                _log_stderr(f"pre_tool_use_cell load error ({cell_path.name})", f"{type(exc).__name__}: {exc}")
+                continue
+
+        try:
+            eval_fn = getattr(mod, "evaluate", None)
+            if callable(eval_fn):
+                res = eval_fn(payload, event)
+            else:
+                handle_fn = getattr(mod, "handle_payload", None)
+                if not callable(handle_fn):
+                    continue
+                res = handle_fn(payload)
+        except Exception as exc:  # noqa: BLE001
+            _log_stderr(f"pre_tool_use_cell error ({cell_path.name})", f"{type(exc).__name__}: {exc}")
+            continue
+
+        if not isinstance(res, dict) or not res:
+            continue
+        if _is_deny_response(res):
+            return res
+        if additional_contexts is not None and system_messages is not None and extras is not None:
+            _collect_advisories(res, additional_contexts, system_messages, extras)
+    return None
+
+
 def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
     """Dispatch a parsed PreToolUse payload through all active guards in-process."""
     env = _get_envelope()
@@ -1460,6 +1539,9 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                     return _sanitize_pre_tool_use_response(auto_res, event.harness)
                 if auto_res is not None:
                     _merge_advisory_into_response(native_resp, auto_res, event=event)
+                cell_deny = _run_pre_tool_use_cells(payload, event)
+                if _is_deny_response(cell_deny):
+                    return _sanitize_pre_tool_use_response(cell_deny, event.harness)
                 sm_ctx = _run_skills_mesh_pre_tool_use(payload, event=event)
                 if sm_ctx:
                     _merge_advisory_into_response(native_resp, {"additionalContext": sm_ctx}, event=event)
@@ -1570,6 +1652,17 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 _collect_advisories(parsed_adv, additional_contexts, system_messages, extras)
         except Exception as exc:
             _log_stderr("dogfood_telemetry_hook degraded", f"{type(exc).__name__}: {exc}")
+
+    # 4.25 pre_tool_use_cells (autonomic cells, short-circuit on deny)
+    cell_deny = _run_pre_tool_use_cells(
+        payload,
+        event,
+        additional_contexts=additional_contexts,
+        system_messages=system_messages,
+        extras=extras,
+    )
+    if _is_deny_response(cell_deny):
+        return _sanitize_pre_tool_use_response(cell_deny, event.harness)
 
     # 4.5 Skills Reflex Mesh autonomic dispatch (fail-open, <5ms fast-path skip when unindexed)
     sm_ctx = _run_skills_mesh_pre_tool_use(payload, event=event)

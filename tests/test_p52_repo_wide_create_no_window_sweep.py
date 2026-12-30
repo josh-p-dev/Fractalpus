@@ -15,15 +15,21 @@ from scripts import windows_no_window_gate
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GATE_SCRIPT = REPO_ROOT / "scripts" / "windows_no_window_gate.py"
 
+_SWEPT_BUS_MODULES: tuple[str, ...] = (
+    "fleet_resurrection",
+    "restart_recovery",
+    "self_cleaning_lease",
+    "machine_pressure_broker",
+    "handoff_verifier",
+    "session_pool",
+)
+_SWEPT_OTHER_MODULES: tuple[tuple[str, str], ...] = (
+    ("fractalpus/upgrade_cells", "downstream_auto_upgrade"),
+    ("fractalpus/release_train", "runner"),
+)
 SWEPT_RUNTIME_FILES: tuple[str, ...] = (
-    "fractalpus/bus/fleet_resurrection.py",
-    "fractalpus/bus/restart_recovery.py",
-    "fractalpus/bus/self_cleaning_lease.py",
-    "fractalpus/bus/machine_pressure_broker.py",
-    "fractalpus/bus/handoff_verifier.py",
-    "fractalpus/bus/session_pool.py",
-    "fractalpus/upgrade_cells/downstream_auto_upgrade.py",
-    "fractalpus/release_train/runner.py",
+    *(f"fractalpus/bus/{mod}.py" for mod in _SWEPT_BUS_MODULES),
+    *(f"{pkg}/{mod}.py" for pkg, mod in _SWEPT_OTHER_MODULES),
 )
 
 EXPECTED_STRICT_ROOTS: tuple[str, ...] = (

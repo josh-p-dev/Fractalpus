@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=release_train runner is invoked by daemon_supervisor, dag_executor, and CLI entrypoints expiry=2027-06-30
 """Release train orchestration runner."""
 
 from __future__ import annotations

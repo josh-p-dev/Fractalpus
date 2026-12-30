@@ -8,6 +8,7 @@ Package {
         Dep { name: "fractalpus_hooks", source: .Path { path: "../hooks" }, caps: [.Fs, .Random, .Stdio] }
         Dep { name: "bus_s0", source: .Path { path: "../bus" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "bus_comms", source: .Path { path: "../bus_comms" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio] }
+        Dep { name: "bus_dispatch", source: .Path { path: "../bus_dispatch" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "autopilot", source: .Path { path: "../autopilot" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "smartscripts", source: .Path { path: "../smartscripts" }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "architect", source: .Path { path: "../architect" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }

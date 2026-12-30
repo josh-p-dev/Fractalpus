@@ -30,6 +30,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.ghost_hands.app_crucible import resolve_crucible_capture_dir
+from fractalpus.ghost_hands.blender_fight_choreography import (
+    FightChoreographyPlan,
+    build_fight_choreography_plan,
+)
 from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
     HudAnnotation,
     InputPurityViolationError,
@@ -108,15 +112,19 @@ class StudioWorkflowPlan:
     apps: tuple[str, ...]
     steps: tuple[StudioWorkflowStep, ...]
     human_preemption_yield_us: float = HUMAN_PREEMPTION_YIELD_US
+    fight_choreography_plan: FightChoreographyPlan | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "plane": self.plane,
             "isolated": bool(self.isolated),
             "apps": list(self.apps),
             "steps": [step.to_dict() for step in self.steps],
             "human_preemption_yield_us": float(self.human_preemption_yield_us),
         }
+        if self.fight_choreography_plan is not None:
+            data["fight_choreography_plan"] = self.fight_choreography_plan.to_dict()
+        return data
 
 
 def generate_cubic_bezier_trajectory(
@@ -245,6 +253,7 @@ def build_studio_workflow_plan(
     apps: Sequence[str] = SUPPORTED_HEAVY_APPS,
     plane: str = "desktop2_windows",
     isolated: bool = True,
+    use_fight_choreography: bool = True,
 ) -> StudioWorkflowPlan:
     """Build a validated hardware-input studio workflow plan."""
     if plane not in EXECUTION_PLANES:
@@ -261,12 +270,17 @@ def build_studio_workflow_plan(
     for app_id in normalized_apps:
         steps.extend(_steps_for_app(app_id, backend))
 
+    fight_choreography_plan: FightChoreographyPlan | None = None
+    if use_fight_choreography and "blender" in normalized_apps:
+        fight_choreography_plan = build_fight_choreography_plan(backend="xdotool_xtest")
+
     return StudioWorkflowPlan(
         plane=plane,
         isolated=bool(isolated),
         apps=normalized_apps,
         steps=tuple(steps),
         human_preemption_yield_us=HUMAN_PREEMPTION_YIELD_US,
+        fight_choreography_plan=fight_choreography_plan,
     )
 
 
@@ -302,6 +316,7 @@ def run_studio_hardware_workflow(
     plane: str = "desktop2_windows",
     isolated: bool = True,
     live: bool = False,
+    use_fight_choreography: bool = True,
     repo_root: str | os.PathLike[str] | None = None,
     output_dir: str | os.PathLike[str] | None = None,
     binary_detector: Callable[[Sequence[str]], Mapping[str, DiscoveredAppBinary]] | None = None,
@@ -313,7 +328,12 @@ def run_studio_hardware_workflow(
     frames and the signed purity receipt JSON strictly inside ``.ops/captures/``,
     and honestly records ``MISSING_BINARY`` for any uninstalled application.
     """
-    plan = build_studio_workflow_plan(apps=apps, plane=plane, isolated=isolated)
+    plan = build_studio_workflow_plan(
+        apps=apps,
+        plane=plane,
+        isolated=isolated,
+        use_fight_choreography=use_fight_choreography,
+    )
 
     default_rel = Path(".ops") / "captures" / "studio_hardware_workflow"
     captures_dir = resolve_crucible_capture_dir(
@@ -574,5 +594,10 @@ def run_studio_hardware_workflow(
         "purity_audit": purity_audit_report.to_dict() if purity_audit_report is not None else None,
         "purity_audit_bundle_path": str(audit_bundle_path) if audit_bundle_path is not None else None,
         "hud_frame_paths": hud_frame_paths,
+        "fight_choreography_plan": (
+            plan.fight_choreography_plan.to_dict()
+            if plan.fight_choreography_plan is not None
+            else None
+        ),
         "summary": summary,
     }

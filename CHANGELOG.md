@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.15.0] - 2026-12-30
+
+Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering BSOD crash-safe atomic storage and post-BSOD self-heal, bulletproof downstream auto-upgrade and Autopilot Hub restoration (Epic `#5082`), Pure-Blood S0 hot-path engines (Phase 19 3/4), packaging purity and pre-cut release gates, real-container Docker creative studio (Phase 24 4/4 + live probe fix `#5115`), live compounding and federation (Phase 25 4/4 + Phase 26 4/4), and 200/250-seat multi-seat scale crucibles.
+
+### Added & Fixed — BSOD Crash-Safe Atomic Storage & Post-BSOD Self-Heal (`#5022`, `#5033`, `#5045`)
+- Crash-safe `os.fsync()` / `FlushFileBuffers` atomic writes, plugin NUL canary, `doctor --repair-nul`, Python and Blood `staleness_guard.blood` all-NUL self-heal, and Blood multi-file sibling symbol wiring checks.
+
+### Fixed — Bulletproof Downstream Auto-Upgrade & Autopilot Hub Restoration (Epic `#5082`: `#5114`, `#5113`, `#5112`)
+- **`#5114`:** Fixed native Autopilot Hub `use_native` `TypeError` crashes and added stale test-repo pruning.
+- **`#5113`:** Eliminated active-shift auto-upgrade deadlocks and added stale repo lockfile sync.
+- **`#5112`:** Shipped Windows GitHub upgrade parity, backup-outside-`plugins/` shadow-MCP eviction, and isolated `python -I -B` split-brain verification.
+
+### Added — Pure-Blood S0 Hot-Path Engines (Phase 19 3/4: `#5051`, `#5061`, `#5062`)
+- **`#5051`:** Pure-Blood S0 Bus Inbox & Card Dispatch Engine.
+- **`#5061`:** Pure-Blood S0 Resident Autopilot Tick Loop & Crash-Safe Heartbeat IPC.
+- **`#5062`:** Pure-Blood S0 `world_ring_shm` shared-memory world-state ring buffer.
+
+### Added — Packaging Parity, Wheel Import Purity & Pre-Cut Release Gate (`#5068`, `#5048`, `#5104`, `#5036`)
+- Clean-room wheel import purity bridge and CLI audit (`#5068`), zero-touch cross-OS external clean-room install and upgrade crucible (`#5048`), hard pre-cut release gate covering wheel purity, packaging parity, and NUL canary (`#5104`), and live zero-drift self-upgrade and rollback chaos crucible (`#5036`).
+
+### Added — Multi-Seat Scale, Docker Creative Studio, Multimodal A/V Gates & Live Compounding (Phases 17–18, 20–26)
+- **Multi-Seat Scale & Studio Composition:** 200/250-seat headroom-governed scaling and superlinear shared world-state fabric crucibles (`#5038`, `#5070`, `#5098`, `#5099`), 14.2us human-input yield and Desktop-1 focus-invariance crucible (`#5076`), universal app-agnostic generalization (`#5079`), watchable studio mosaic (`#5071`), and autonomous multi-seat studio composition plus multimodal A/V verification gates (`#5058`, `#5050`, `#5105`, `#5100`, `#5107`).
+- **Docker Creative Studio (Phase 24 4/4 + Live Probe Fix):** Real-container Docker creative seat provisioner, browser+Blender hardware-input runner, Canon Law 1 DAW audio harness, live A/V showcase proof pack (`#5103`, `#5097`, `#5096`, `#5101`), and live Docker probe + XTest Tkinter DAW fix (`#5115`).
+- **Live Compounding, Economics & Hygiene (Phase 25 4/4 & Phase 26 4/4):** Live S2 `:floor` cost-arbitrage activator and SHA-256 cache (`#5075`), sub-second doctor probes and PowerShell `-NoProfile` hardening (`#5073`), live HUD receipt telemetry (`#5078`), zero-shelfware activation sweeper (`#5102`), multi-tenant federation stress and compounding hub (`#5035`, `#5046`), anti-cement / anti-mock-tautology PR gate (`#5106`), Phase 25 completion (`#5108`), live multi-repo economics dashboard (`#5109`), and Phase 26 completion (`#5111`).
+
 ## [5.14.0] - 2026-12-30
 
 Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, completing five major epics — Phase 10 Autonomous S2 Routing & Clean-Room Onboarding (Epic `#4934`), Phase 11 Canonical `smartscript-depot v0.4.0` Unification (Epic `#4939`), Phase 13 Pure-Blood S0 Multi-Seat & Sub-2ms Hook Runtime (Epic `#4949`), Phase 15 Visual Landmark Graph & Multimodal Quality Gates (Epic `#4974`), and Phase 16 Closed-Loop Calibration, 20-Repo Scale & Packaging Parity (Epic `#4979`) — plus Phase 14 DAW Hardware-Input GUI Crucible (`#5014`) and zero-findings Organ Wiring across all 1,404 organs (`#4985` / `#5005`).

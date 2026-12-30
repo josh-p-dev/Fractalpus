@@ -145,6 +145,9 @@ def _init_sterile_git_repo(repo_dir: Path, project_name: str) -> None:
     _git_init_and_commit(repo_dir)
 
 
+_FIXTURE_PKG_VERSION = "0.1.0"
+
+
 def _init_python_fixture(repo_dir: Path, project_name: str) -> None:
     (repo_dir / "src" / "app").mkdir(parents=True, exist_ok=True)
     (repo_dir / "tests").mkdir(parents=True, exist_ok=True)
@@ -155,7 +158,7 @@ def _init_python_fixture(repo_dir: Path, project_name: str) -> None:
             'build-backend = "setuptools.build_meta"\n\n'
             "[project]\n"
             f'name = "{project_name}"\n'
-            'version = "0.1.0"\n'
+            f'version = "{_FIXTURE_PKG_VERSION}"\n'
             'requires-python = ">=3.10"\n'
         ),
         encoding="utf-8",
@@ -195,7 +198,7 @@ def _init_rust_fixture(repo_dir: Path, project_name: str) -> None:
         (
             "[package]\n"
             f'name = "{project_name}"\n'
-            'version = "0.1.0"\n'
+            f'version = "{_FIXTURE_PKG_VERSION}"\n'
             'edition = "2021"\n'
         ),
         encoding="utf-8",

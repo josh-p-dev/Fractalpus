@@ -181,12 +181,12 @@ Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURIT
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
 | **Version** | `v5.15.0` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `263` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Top-Level CLI Commands** | `265` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `29` (`10` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `72` | `scripts/*.py` |
-| **Core Python Modules** | `1748` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `22` | `fractalpus-native/*/package.blood` |
+| **Core Python Modules** | `1752` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `23` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `150/175` · L1–L3 `150/175` | `fractalpus.config.json` (`shift_budgets`) |
@@ -194,10 +194,10 @@ Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURIT
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 29 skills · 22 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 29 skills · 23 Blood crates)</summary>
 
-- **Native Blood Crates (22):** `architect` · `autopilot` · `autopilot_ipc` · `bus` · `bus_comms` · `bus_dispatch` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain`
-  `oracle_rsi` · `podcast` · `quality_gates` · `smartscripts` · `sys_ffi` · `wire_mesh` · `world_ring_shm`
+- **Native Blood Crates (23):** `architect` · `autopilot` · `autopilot_ipc` · `bus` · `bus_comms` · `bus_dispatch` · `cli` · `hooks` · `humanizer` · `intel` · `kernel` · `lifecycle` · `mcp` · `memory` · `octopus_brain`
+  `oracle_rsi` · `podcast` · `quality_gates` · `smartscript_runner` · `smartscripts` · `sys_ffi` · `wire_mesh` · `world_ring_shm`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
 - **Skills (29):** `/astra-sniper` · `/blood` · `/borax-party` · `/chief-of-staff` · `/exorcise` · `/fractalpus` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2`
@@ -205,7 +205,7 @@ Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURIT
 
 </details>
 
-Full CLI inventory (263 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (265 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 </details>

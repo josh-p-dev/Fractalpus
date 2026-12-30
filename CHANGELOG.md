@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v5.9.6] - 2026-12-30
+
+Patch release completing Epic `#4605` (Downstream DX, Mission Control, Economics & Federation) alongside Ghost Hands hybrid CDP + native OS workflows, live Windows named-pipe/SHM IPC, temporal A/V ring buffer, sub-2s Tier-B approval & PiP UX, Crucible regression leaderboard, 3-OS functional smoke suite, 24-cluster native Blood hook parity, and release-notes mention hygiene.
+
+### Added — Ghost Hands & Computer Use
+- **`#4602` (`#4693`):** Hybrid Browser CDP + Native OS SmartScripts workflows with Jev vision verification.
+- **`#4624` (`#4691`):** Wave 12D live Windows named-pipe/SHM IPC, MCP `ghost_hands_act` fix, live PiP, CUL purge, and Proof P4 (8.85 ms).
+- **`#4639` (`#4689`):** Temporal A/V ring buffer, WASAPI loopback ring (103 dB SNR), onset DSP, and 0.02 ms A/V sync Proofs P2/P5.
+- **`#4603` (`#4686`):** Sub-2s Tier-B approval and watchable PiP UX.
+- **`#4604` (`#4685`):** Crucible regression leaderboard and auto-healing selector migrator.
+- **`#4601` (`#4688`):** Live 3-OS Ghost Hands functional smoke workflow and suite.
+
+### Added — Downstream DX, Mission Control, Economics & Federation (Epic `#4605` Complete)
+- **`#4614` (`#4692`):** 4-system adaptive cascade live telemetry and ROI accounting.
+- **`#4606` (`#4681`):** Fail-closed SHA-256 verification, `safe_extract_zip`, and downstream auto-upgrade crucible.
+- **`#4609` (`#4683`):** Plain-English `$0` Mission Control snapshot TUI and status dashboard v2.
+- **`#4607` (`#4684`):** Consent-gated Bucket-A federation airlock and cross-repo SmartScript bridge.
+- **`#4608` (`#4694`):** Under-60s clean-room onboarding crucible across Python, TypeScript, and Rust, aligned doctor timeouts, and warm init copy.
+
+### Added — Native Core & Release Hygiene
+- **`#4613` (`#4687`):** 24-cluster native Blood hook parity and live Win32 `<5ms` p50 latency receipt.
+- **`#4682`:** Pre-tool-use GitHub mention guard and release-notes sanitizer blocking bare internal role handles.
+
 ## [v5.9.5] - 2026-12-30
 
 Patch release delivering Ghost Hands 1,340+ Hz DXGI/WGC capture & 69,583 Hz overlapped IPC input, full-power packed `jev-1.16.0` visual metacognition & mass optical sieve, subscription-first ephemeral S2 SmartScript providers, unified hash-chained `jev_receipts.jsonl`, 51.5x faster `recover-intent` harvesters, and live config-driven `RoutingEconomy` candidate arms.

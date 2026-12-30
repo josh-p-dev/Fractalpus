@@ -19,6 +19,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.isolated_audio_router import (
+    CROSS_SEAT_BLEED_REASON,
+    SeatAudioAllocation,
+    measure_cross_seat_bleed,
+)
 from fractalpus.ghost_hands.privacy_rail import is_inside_git_repo_or_worktree
 
 try:
@@ -46,6 +51,7 @@ __all__ = [
     "AudioMetrics",
     "AudioQualityReceipt",
     "evaluate_directory",
+    "evaluate_isolated_seat_wav",
     "evaluate_wav_file",
     "format_quality_report",
     "is_inside_git_repo_or_worktree",
@@ -140,6 +146,7 @@ class AudioQualityReceipt:
     metrics: AudioMetrics | None = None
     provenance: AudioCaptureProvenance | None = None
     evaluated_utc: str = ""
+    bleed_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +160,7 @@ class AudioQualityReceipt:
             "metrics": self.metrics.to_dict() if self.metrics is not None else None,
             "provenance": self.provenance.to_dict() if self.provenance is not None else None,
             "evaluated_utc": self.evaluated_utc,
+            "bleed_report": self.bleed_report,
         }
 
 
@@ -417,6 +425,9 @@ def evaluate_wav_file(
     *,
     thresholds: AudioGateThresholds | None = None,
     provenance: AudioCaptureProvenance | None = None,
+    reference_wavs: dict[str, str | Path] | None = None,
+    target_seat_id: str = "",
+    bleed_thresholds: Any | None = None,
 ) -> AudioQualityReceipt:
     """Evaluate a PCM WAV file against fail-closed acoustic and spectral thresholds."""
     cfg = thresholds if thresholds is not None else AudioGateThresholds()
@@ -632,6 +643,22 @@ def evaluate_wav_file(
     if composite_score < cfg.min_composite_score:
         failure_reasons.append("LOW_COMPOSITE_SCORE")
 
+    bleed_report_dict: dict[str, Any] | None = None
+    if reference_wavs is not None:
+        bleed_res = measure_cross_seat_bleed(
+            path,
+            reference_wavs,
+            target_seat_id=target_seat_id or (provenance.session_id if provenance else "target"),
+            thresholds=bleed_thresholds,
+        )
+        bleed_report_dict = bleed_res.to_dict()
+        if not bleed_res.passed:
+            for reason in bleed_res.failure_reasons:
+                if reason not in failure_reasons:
+                    failure_reasons.append(reason)
+            if not bleed_res.failure_reasons and CROSS_SEAT_BLEED_REASON not in failure_reasons:
+                failure_reasons.append(CROSS_SEAT_BLEED_REASON)
+
     metrics = AudioMetrics(
         sample_rate_hz=sample_rate,
         channels=channels,
@@ -669,6 +696,34 @@ def evaluate_wav_file(
         metrics=metrics,
         provenance=provenance,
         evaluated_utc=_utc_now_iso(),
+        bleed_report=bleed_report_dict,
+    )
+
+
+def evaluate_isolated_seat_wav(
+    allocation: SeatAudioAllocation,
+    *,
+    reference_wavs: dict[str, str | Path] | None = None,
+    thresholds: AudioGateThresholds | None = None,
+    bleed_thresholds: Any | None = None,
+    source_window_title: str = "",
+) -> AudioQualityReceipt:
+    """Evaluate a WAV file captured via an isolated per-seat audio allocation."""
+    provenance = AudioCaptureProvenance(
+        process_name=allocation.process_name,
+        pid=allocation.pid,
+        session_id=allocation.seat_id,
+        capture_backend=allocation.backend,
+        captured_utc=allocation.allocated_utc,
+        source_window_title=source_window_title,
+    )
+    return evaluate_wav_file(
+        allocation.capture_path,
+        thresholds=thresholds,
+        provenance=provenance,
+        reference_wavs=reference_wavs,
+        target_seat_id=allocation.seat_id,
+        bleed_thresholds=bleed_thresholds,
     )
 
 

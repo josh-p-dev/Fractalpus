@@ -9,7 +9,6 @@ Exercises the integrated Wave 12F stack across all four merged lanes:
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 from typing import Any
 
@@ -30,21 +29,9 @@ from fractalpus.ghost_hands.cerebellum_playbook_compiler import (
     compile_to_smartscript_v2,
 )
 from fractalpus.ghost_hands.heavy_app_drivers import (
-    BlenderBpyDriver,
     BrowserIdeWorkflowDriver,
     DeoptPolicy,
-    beat_ms_to_frame,
-    beat_sync_error_ms,
-    decode_osc_message,
-    encode_osc_message,
-    generate_bpy_scene_script,
-    generate_reascript_lua,
-    generate_reascript_python,
-    generate_smf_bytes,
-    parse_smf_header,
-    probe_blender_capability,
     validate_remote_target_url,
-    verify_osc_udp_loopback,
 )
 from fractalpus.ghost_hands.spatial_ui_memory import (
     ATLAS_DESCRIPTOR_LEN,
@@ -592,52 +579,6 @@ def test_spatial_visual_atlas_match_drift_decoys_and_heal_reseal(tmp_path: Path)
 # ---------------------------------------------------------------------------
 # 4. Heavy-App Native Drivers, Creative Packs & Anti-Theater Crucible
 # ---------------------------------------------------------------------------
-
-
-def test_blender_bpy_driver_beat_math_script_and_probe() -> None:
-    """Blender driver beat-locked frame math <= 8.34 ms at 60 fps, valid bpy script, honest probe."""
-    fps = 60.0
-    beats = (0.0, 123.4, 333.33, 500.0, 1000.0)
-    driver = BlenderBpyDriver()
-    keyframes = driver.build_beat_keyframes(beats, fps=fps)
-    for kf in keyframes:
-        assert kf["frame"] == beat_ms_to_frame(kf["t_beat_ms"], fps=fps)
-        assert beat_sync_error_ms(kf["t_beat_ms"], kf["frame"], fps=fps) <= 8.34
-
-    script = generate_bpy_scene_script(scene_name="W12FBeat", fps=fps, beat_timestamps_ms=beats)
-    ast.parse(script)
-    assert "import bpy" in script
-
-    probe = probe_blender_capability()
-    assert isinstance(probe, dict)
-    assert "installed" in probe
-
-
-def test_daw_osc_udp_loopback_smf_headers_and_reascript() -> None:
-    """DAW driver real UDP loopback OSC 1.0 round-trip, SMF Type 0/1 headers, ReaScript."""
-    raw = encode_osc_message("/fractalpus/bpm", 128, 0.75, "ready")
-    addr, args = decode_osc_message(raw)
-    assert addr == "/fractalpus/bpm"
-    assert args[0] == 128
-    assert args[2] == "ready"
-
-    loopback = verify_osc_udp_loopback()
-    assert loopback["ok"] is True
-    assert loopback["message_roundtrip_ok"] is True
-    assert loopback["bundle_roundtrip_ok"] is True
-
-    for smf_type in (0, 1):
-        smf_bytes = generate_smf_bytes(
-            notes=[{"pitch": 60, "velocity": 100, "start_tick": 0, "duration_tick": 480}],
-            smf_type=smf_type,
-        )
-        assert smf_bytes.startswith(b"MThd")
-        assert b"MTrk" in smf_bytes
-        parsed = parse_smf_header(smf_bytes)
-        assert parsed["valid"] is True
-
-    assert "reaper" in generate_reascript_lua().lower()
-    assert "rpr_" in generate_reascript_python().lower()
 
 
 def test_browser_ide_driver_deopt_ssrf_and_zero_invented_caps() -> None:

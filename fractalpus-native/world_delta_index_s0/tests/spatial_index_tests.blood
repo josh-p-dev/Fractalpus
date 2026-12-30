@@ -171,3 +171,15 @@ test "batch_spatial_lookup aggregates multiple queries" {
         assert(resp.results[1u64].spatial_hash == fnv1a_64_hex(""))
     }
 }
+
+priv fn test_run_cli_args_version() -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    run_cli_args(args.view_of())
+}
+
+test "run_cli_args handles --version flag" {
+    provide { std.sys.Host } {
+        let code = test_run_cli_args_version()
+        assert(code == 0u8)
+    }
+}

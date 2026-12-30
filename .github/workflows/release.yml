@@ -1091,11 +1091,65 @@ jobs:
           print(f"hooks safety (unsafe) OK: {unsafe_json}")
           PY
 
+      - name: Build & verify windowless Windows Blood binary (fractalpus-nativew.exe)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+
+          src = pathlib.Path("dist-native/fractalpus-native-windows-x86_64.exe")
+          assert src.is_file(), f"Missing Windows Blood binary: {src}"
+
+          out_arch = pathlib.Path("dist-native/fractalpus-nativew-windows-x86_64.exe")
+          out_short = pathlib.Path("dist-native/fractalpus-nativew.exe")
+          script = pathlib.Path("fractalpus-native/scripts/build_windowless_pe.py")
+
+          build_proc = subprocess.run(
+              [sys.executable, "-B", str(script), "--input", str(src), "--output", str(out_arch), "--json"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if build_proc.returncode != 0:
+              raise SystemExit(
+                  f"build_windowless_pe.py failed (exit {build_proc.returncode})\n"
+                  f"stdout: {build_proc.stdout}\nstderr: {build_proc.stderr}"
+              )
+          build_data = json.loads(build_proc.stdout)
+          assert build_data.get("ok") is True, f"build_windowless_pe.py returned ok!=true: {build_data}"
+
+          shutil.copy2(out_arch, out_short)
+
+          for target in (out_arch, out_short):
+              verify_proc = subprocess.run(
+                  [sys.executable, "-B", str(script), "--verify", "--input", str(target), "--json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if verify_proc.returncode != 0:
+                  raise SystemExit(
+                      f"build_windowless_pe.py --verify failed for {target} (exit {verify_proc.returncode})\n"
+                      f"stdout: {verify_proc.stdout}\nstderr: {verify_proc.stderr}"
+                  )
+              data = json.loads(verify_proc.stdout)
+              assert data.get("ok") is True, f"PE verify ok!=true for {target}: {data}"
+              assert data.get("subsystem") == 2, f"Expected subsystem == 2 for {target}, got: {data}"
+              assert data.get("checksum_valid") is not False, f"Invalid PE checksum for {target}: {data}"
+              print(f"OK: verified {target} (subsystem=2, checksum_valid={data.get('checksum_valid', True)})")
+          PY
+
       - name: Upload unified native Blood CLI artifact
         uses: actions/upload-artifact@v4
         with:
           name: native-blood-${{ matrix.platform }}
-          path: dist-native/fractalpus-native-*
+          path: dist-native/fractalpus-native*
           if-no-files-found: error
 
   release:
@@ -1483,6 +1537,15 @@ jobs:
           for req_name in required_native_names:
               native_path = dist / req_name
               assert native_path.is_file(), f"Missing required native Blood artifact in dist/: {native_path}"
+              native_artifacts.append(native_path)
+
+          required_native_windowless_names = (
+              "fractalpus-nativew-windows-x86_64.exe",
+              "fractalpus-nativew.exe",
+          )
+          for req_name in required_native_windowless_names:
+              native_path = dist / req_name
+              assert native_path.is_file(), f"Missing required windowless native Blood artifact in dist/: {native_path}"
               native_artifacts.append(native_path)
 
           artifact_by_name = {

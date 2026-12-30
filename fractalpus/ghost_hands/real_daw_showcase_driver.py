@@ -43,6 +43,12 @@ from fractalpus.ghost_hands.crucibles.live_av_showcase_bundle import (
 from fractalpus.ghost_hands.crucibles.studio_3pane_hardware_proof import (
     validate_studio_output_path,
 )
+from fractalpus.ghost_hands.daw_orchestral_mixer import (
+    build_default_orchestral_mixer_spec,
+    build_orchestral_mixer_action_plan,
+    verify_distinct_before_after_captures,
+    verify_orchestral_mix_wav,
+)
 from fractalpus.ghost_hands.input_purity_gate import (
     INPUT_PURITY_EXIT_CODE,
 )
@@ -457,6 +463,14 @@ def build_real_daw_action_plan(
     actions.append({"backend": backend, "kind": "key_combo", "keys": ["Control_L", "e"], "label": "open_export_dialog"})
     actions.append({"backend": backend, "kind": "key_press", "key": "Return", "label": "confirm_wav_export"})
 
+    mixer_spec = build_default_orchestral_mixer_spec(
+        duration_s=duration_s,
+        daw=daw_norm,
+        display=display,
+        soundfont_path=soundfont_path,
+    )
+    orchestral_mixer_plan = build_orchestral_mixer_action_plan(mixer_spec, backend=backend)
+
     validation = validate_real_daw_actions(actions)
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -468,6 +482,7 @@ def build_real_daw_action_plan(
         "wm_class_verification": wm_verification,
         "validation": validation,
         "actions": actions,
+        "orchestral_mixer_plan": orchestral_mixer_plan,
     }
     if orchestral_score is not None or original_orchestral:
         sf_str = str(soundfont_path) if soundfont_path is not None else None
@@ -550,6 +565,15 @@ def run_real_daw_docker_seat(
         orchestral_score=orchestral_score,
     )
 
+    mixer_plan = plan.get("orchestral_mixer_plan") or {}
+    hardware_input_telemetry = {
+        "backend": plan["backend"],
+        "base_action_count": len(plan["actions"]),
+        "mixer_action_count": len(mixer_plan.get("actions", ())),
+        "orchestral_sections": list(mixer_plan.get("sections", ())),
+        "fx_strip_effects": list(mixer_plan.get("fx_strip_effects", ())),
+    }
+
     if not live:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -562,6 +586,7 @@ def run_real_daw_docker_seat(
             "image": image,
             "display": display,
             "output_dir": str(out_dir),
+            "hardware_input_telemetry": hardware_input_telemetry,
             "plan": plan,
             "timestamp_utc": _utc_now_iso(),
         }
@@ -640,6 +665,10 @@ def run_real_daw_docker_seat(
     lmms_preseed_cmd = (
         "mkdir -p /root/Documents/lmms/projects /root/Documents/lmms/samples; "
         "cp /workspace/out/lmmsrc.xml /root/.lmmsrc.xml; "
+        'if [ -n "${HOME:-}" ] && [ "$HOME" != "/root" ]; then '
+        'mkdir -p "$HOME/Documents/lmms/projects" "$HOME/Documents/lmms/samples"; '
+        'cp /workspace/out/lmmsrc.xml "$HOME/.lmmsrc.xml"; '
+        "fi; "
         if daw_name == "lmms"
         else ""
     )
@@ -649,6 +678,13 @@ def run_real_daw_docker_seat(
         else daw_name
     )
     lmms_dismiss_dialog_cmd = (
+        'setup_wid=$(xdotool search --onlyvisible --name "Setup LMMS" 2>/dev/null | head -n 1); '
+        'if [ -n "$setup_wid" ]; then '
+        'xdotool windowactivate --sync "$setup_wid" >/dev/null 2>&1 || true; '
+        "sleep 0.3; "
+        "xdotool key --clearmodifiers Return >/dev/null 2>&1 || true; "
+        "sleep 0.8; "
+        "fi; "
         "xdotool mousemove --sync 718 577 click 1 >/dev/null 2>&1 || true; "
         "sleep 1.0; "
         "xdotool key --clearmodifiers Return >/dev/null 2>&1 || true; "
@@ -687,6 +723,8 @@ def run_real_daw_docker_seat(
         f"/workspace/out/{daw_name}_before.png >/dev/null 2>&1 || true; "
         "sh /workspace/out/xtest_actions.sh >/dev/null 2>&1 || true; "
         '[ -n "$wid" ] && xdotool windowactivate --sync "$wid" >/dev/null 2>&1 || true; '
+        "xdotool key F9 >/dev/null 2>&1 || true; "
+        "sleep 0.5; "
         "xdotool key space >/dev/null 2>&1 || true; "
         f"ffmpeg -y -f pulse -i studio_out.monitor -t {rec_duration} -ac 2 -ar 44100 "
         f"/workspace/out/{daw_name}_orchestral_live.wav >/dev/null 2>&1 || true; "
@@ -734,6 +772,14 @@ def run_real_daw_docker_seat(
 
     wm_check = verify_real_daw_wm_class(run_proc.stdout)
     wav_quality = verify_orchestral_wav_quality(wav_path) if wav_path.exists() else None
+    orchestral_wav_verification = (
+        verify_orchestral_mix_wav(wav_path) if wav_path.exists() else None
+    )
+    before_after_verification = (
+        verify_distinct_before_after_captures(before_png_path, after_png_path)
+        if before_png_path.exists() and after_png_path.exists()
+        else None
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": True,
@@ -752,10 +798,13 @@ def run_real_daw_docker_seat(
         "before_png_exists": before_png_path.exists(),
         "after_png_path": str(after_png_path),
         "after_png_exists": after_png_path.exists(),
+        "before_after_verification": before_after_verification,
+        "hardware_input_telemetry": hardware_input_telemetry,
         "xtest_script_path": str(xtest_script_path),
         "lmmsrc_path": str(lmmsrc_path),
         "mmp_project_path": str(mmp_project_path),
         "wav_quality": wav_quality,
+        "orchestral_wav_verification": orchestral_wav_verification,
         "plan": plan,
         "timestamp_utc": _utc_now_iso(),
     }

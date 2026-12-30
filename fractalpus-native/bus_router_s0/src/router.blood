@@ -1,0 +1,368 @@
+namespace bus_router_s0
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct RouteLaunchInput {
+    pub slot: str
+    pub level: str
+    pub coupled: bool
+    pub disjoint: bool
+    pub fast_spawn_eligible: bool
+    pub owned_globs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct RouteLaunchResponse {
+    pub ok: bool
+    pub slot: str
+    pub route: str
+    pub reason: str
+    pub glob_count: u64
+    pub elapsed_us: u64
+}
+
+@derive(std.Json)
+pub struct SlotReservation {
+    pub slot: str
+    pub owned_globs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ReserveSlotInput {
+    pub slot: str
+    pub owned_globs: Vec<str>
+    pub active_reservations: Vec<SlotReservation>
+}
+
+@derive(std.Json)
+pub struct ReserveConflict {
+    pub slot: str
+    pub conflict_kind: str
+    pub requested_glob: str
+    pub existing_glob: str
+}
+
+@derive(std.Json)
+pub struct ReserveSlotResponse {
+    pub ok: bool
+    pub reserved: bool
+    pub slot: str
+    pub conflicts: Vec<ReserveConflict>
+    pub elapsed_us: u64
+}
+
+@derive(std.Json)
+pub struct CheckDisjointWaveInput {
+    pub tasks: Vec<SlotReservation>
+}
+
+@derive(std.Json)
+pub struct WaveConflict {
+    pub slot_a: str
+    pub slot_b: str
+    pub conflict_kind: str
+    pub glob_a: str
+    pub glob_b: str
+}
+
+@derive(std.Json)
+pub struct CheckDisjointWaveResponse {
+    pub ok: bool
+    pub disjoint: bool
+    pub task_count: u64
+    pub conflicts: Vec<WaveConflict>
+    pub elapsed_us: u64
+}
+
+@derive(std.Json)
+pub struct ArbitrateFastSpawnInput {
+    pub slot: str
+    pub level: str
+    pub daemon_alive: bool
+    pub pool_available: bool
+    pub worktree_ready: bool
+    pub allow_synthetic: bool
+    pub fast_spawn_enabled: bool
+}
+
+@derive(std.Json)
+pub struct ArbitrateFastSpawnResponse {
+    pub ok: bool
+    pub slot: str
+    pub eligible: bool
+    pub dispatch_target: str
+    pub reason: str
+    pub elapsed_us: u64
+}
+
+priv fn elapsed_since_us(t0_ns: u64) -> u64 needs { std.sys.Clock } {
+    let t1_ns = std.sys.Clock.now()
+    if (t1_ns >= t0_ns) {
+        (t1_ns - t0_ns) / 1000u64
+    } else {
+        0u64
+    }
+}
+
+pub fn normalize_glob(raw: str) -> str needs {} {
+    let s = raw.trim().replace("\\", "/")
+    while (s.starts_with("./")) {
+        s = s[2u64..s.len()].clone()
+    }
+    while (s.ends_with("/")) {
+        s = s[0u64..s.len() - 1u64].clone()
+    }
+    s
+}
+
+priv fn strip_glob_suffix(norm: str) -> str needs {} {
+    let s = norm.clone()
+    let changed = true
+    while (changed) {
+        changed = false
+        if (s.ends_with("/**")) {
+            s = s[0u64..s.len() - 3u64].clone()
+            changed = true
+        } else if (s.ends_with("/*")) {
+            s = s[0u64..s.len() - 2u64].clone()
+            changed = true
+        } else if (s.ends_with("*")) {
+            s = s[0u64..s.len() - 1u64].clone()
+            changed = true
+        } else if (s.ends_with("/")) {
+            s = s[0u64..s.len() - 1u64].clone()
+            changed = true
+        }
+    }
+    s
+}
+
+priv fn is_dir_prefix(prefix: str, path: str) -> bool needs {} {
+    if (prefix.is_empty()) {
+        return false
+    }
+    if (prefix == path) {
+        return true
+    }
+    let with_slash = "$prefix/"
+    path.starts_with(with_slash)
+}
+
+pub fn globs_overlap(raw_a: str, raw_b: str) -> bool needs {} {
+    let a = normalize_glob(raw_a)
+    let b = normalize_glob(raw_b)
+    if (a.is_empty() || b.is_empty()) {
+        return false
+    }
+    if (a == b) {
+        return true
+    }
+    if (a == "*" || a == "**" || b == "*" || b == "**") {
+        return true
+    }
+    let base_a = strip_glob_suffix(a)
+    let base_b = strip_glob_suffix(b)
+    if (base_a.is_empty() || base_b.is_empty()) {
+        return true
+    }
+    if (base_a == base_b) {
+        return true
+    }
+    is_dir_prefix(base_a, base_b) || is_dir_prefix(base_b, base_a)
+}
+
+pub fn route_launch_struct(input: RouteLaunchInput) -> RouteLaunchResponse needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let glob_count = input.owned_globs.len()
+    let route = ""
+    let reason = ""
+    if (input.coupled || !input.disjoint) {
+        route = "four_tier"
+        reason = "coupled_or_non_disjoint"
+    } else if (input.fast_spawn_eligible) {
+        route = "fast_spawn"
+        reason = "disjoint_fast_spawn_eligible"
+    } else {
+        route = "sniper"
+        reason = "isolated_disjoint_sniper"
+    }
+    RouteLaunchResponse {
+        ok: true,
+        slot: input.slot.clone(),
+        route,
+        reason,
+        glob_count,
+        elapsed_us: elapsed_since_us(t0),
+    }
+}
+
+pub fn route_launch_json(raw_json: str) -> str needs { std.sys.Clock } {
+    let input = std.json.decode<RouteLaunchInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+    std.json.encode(route_launch_struct(input))
+}
+
+pub fn reserve_slot_struct(input: ReserveSlotInput) -> ReserveSlotResponse needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let conflicts: Vec<ReserveConflict> = []
+    for i in 0u64..input.active_reservations.len() {
+        let existing = input.active_reservations[i]
+        if (existing.slot == input.slot) {
+            conflicts.push(ReserveConflict {
+                slot: existing.slot.clone(),
+                conflict_kind: "duplicate_slot",
+                requested_glob: "",
+                existing_glob: "",
+            })
+        }
+        for r in 0u64..input.owned_globs.len() {
+            let req_g = input.owned_globs[r]
+            for e in 0u64..existing.owned_globs.len() {
+                let ext_g = existing.owned_globs[e]
+                if (globs_overlap(req_g, ext_g)) {
+                    conflicts.push(ReserveConflict {
+                        slot: existing.slot.clone(),
+                        conflict_kind: "glob_overlap",
+                        requested_glob: req_g.clone(),
+                        existing_glob: ext_g.clone(),
+                    })
+                }
+            }
+        }
+    }
+    let reserved = conflicts.is_empty()
+    ReserveSlotResponse {
+        ok: true,
+        reserved,
+        slot: input.slot.clone(),
+        conflicts,
+        elapsed_us: elapsed_since_us(t0),
+    }
+}
+
+pub fn reserve_slot_json(raw_json: str) -> str needs { std.sys.Clock } {
+    let input = std.json.decode<ReserveSlotInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+    std.json.encode(reserve_slot_struct(input))
+}
+
+pub fn check_disjoint_wave_struct(input: CheckDisjointWaveInput) -> CheckDisjointWaveResponse needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let task_count = input.tasks.len()
+    let conflicts: Vec<WaveConflict> = []
+    for i in 0u64..task_count {
+        let a = input.tasks[i]
+        for j in (i + 1u64)..task_count {
+            let b = input.tasks[j]
+            if (a.slot == b.slot) {
+                conflicts.push(WaveConflict {
+                    slot_a: a.slot.clone(),
+                    slot_b: b.slot.clone(),
+                    conflict_kind: "duplicate_slot",
+                    glob_a: "",
+                    glob_b: "",
+                })
+            }
+            for ga_idx in 0u64..a.owned_globs.len() {
+                let ga = a.owned_globs[ga_idx]
+                for gb_idx in 0u64..b.owned_globs.len() {
+                    let gb = b.owned_globs[gb_idx]
+                    if (globs_overlap(ga, gb)) {
+                        conflicts.push(WaveConflict {
+                            slot_a: a.slot.clone(),
+                            slot_b: b.slot.clone(),
+                            conflict_kind: "glob_overlap",
+                            glob_a: ga.clone(),
+                            glob_b: gb.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    let disjoint = conflicts.is_empty()
+    CheckDisjointWaveResponse {
+        ok: true,
+        disjoint,
+        task_count,
+        conflicts,
+        elapsed_us: elapsed_since_us(t0),
+    }
+}
+
+pub fn check_disjoint_wave_json(raw_json: str) -> str needs { std.sys.Clock } {
+    let input = std.json.decode<CheckDisjointWaveInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+    std.json.encode(check_disjoint_wave_struct(input))
+}
+
+pub fn arbitrate_fast_spawn_struct(input: ArbitrateFastSpawnInput) -> ArbitrateFastSpawnResponse needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let eligible = false
+    let dispatch_target = ""
+    let reason = ""
+    if (!input.fast_spawn_enabled || input.level == "L0" || input.level == "l0") {
+        eligible = false
+        dispatch_target = "standard_launch"
+        reason = "fast_spawn_disabled_or_l0"
+    } else if (input.daemon_alive) {
+        eligible = true
+        dispatch_target = "daemon"
+        reason = "resident_daemon_alive"
+    } else if (input.pool_available && input.worktree_ready) {
+        eligible = true
+        dispatch_target = "warm_pool"
+        reason = "warm_pool_worktree_ready"
+    } else if (input.allow_synthetic) {
+        eligible = true
+        dispatch_target = "synthetic_pool"
+        reason = "allow_synthetic_enabled"
+    } else {
+        eligible = true
+        dispatch_target = "direct_rpc"
+        reason = "direct_create_conversation_rpc"
+    }
+    ArbitrateFastSpawnResponse {
+        ok: true,
+        slot: input.slot.clone(),
+        eligible,
+        dispatch_target,
+        reason,
+        elapsed_us: elapsed_since_us(t0),
+    }
+}
+
+pub fn arbitrate_fast_spawn_json(raw_json: str) -> str needs { std.sys.Clock } {
+    let input = std.json.decode<ArbitrateFastSpawnInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+    std.json.encode(arbitrate_fast_spawn_struct(input))
+}

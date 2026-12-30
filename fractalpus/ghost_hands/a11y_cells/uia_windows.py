@@ -6,7 +6,13 @@ import sys
 import time
 from typing import Any
 
-from .base import A11yExtractorCell, A11yNode, A11yTreeSnapshot
+from .base import (
+    A11yExtractorCell,
+    A11yNode,
+    A11yTreeSnapshot,
+    normalize_a11y_bbox,
+    normalize_a11y_role,
+)
 
 _WIN32_CLASS_ROLE_MAP: dict[str, str] = {
     "button": "button",
@@ -66,6 +72,9 @@ class WindowsUIAExtractorCell(A11yExtractorCell):
 
     def is_available(self) -> bool:
         return sys.platform == "win32"
+
+    def guard_win32_api(self, api_name: str, *, target: str = "") -> None:
+        self.guard_readonly_operation(api_name, target=target)
 
     def extract_tree(
         self,
@@ -143,8 +152,8 @@ class WindowsUIAExtractorCell(A11yExtractorCell):
                     enabled = bool(user32.IsWindowEnabled(hwnd))
                     class_name = _get_class(hwnd)
                     name = _get_text(hwnd)
-                    bbox = _get_rect(hwnd)
-                    role = _map_class_to_role(class_name)
+                    bbox = normalize_a11y_bbox(_get_rect(hwnd))
+                    role = normalize_a11y_role(_map_class_to_role(class_name))
                     states: list[str] = []
                     if enabled:
                         states.append("enabled")
@@ -189,6 +198,7 @@ class WindowsUIAExtractorCell(A11yExtractorCell):
                     return True
 
                 try:
+                    self.guard_win32_api("EnumChildWindows")
                     cb = EnumWindowsProc(_child_cb)
                     user32.EnumChildWindows(parent_hwnd, cb, 0)
                 except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
@@ -197,6 +207,7 @@ class WindowsUIAExtractorCell(A11yExtractorCell):
             target_hwnd = window_handle
             if target_hwnd is None:
                 try:
+                    self.guard_win32_api("GetForegroundWindow")
                     target_hwnd = user32.GetForegroundWindow()
                 except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
                     target_hwnd = None

@@ -11,19 +11,21 @@ directory (Blood Guard #1). Never invokes ``blood doctor`` (Blood Guard #7).
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
 import hashlib
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "BloodTranspileResult",
-    "verify_blood_source_via_cli",
     "transpile_python_to_blood",
+    "verify_blood_source_via_cli",
 ]
 
 _DECISION_EFFECT_SCHEMA = "DecisionEffectV1"
@@ -203,6 +205,8 @@ class BloodTranspileResult:
     cli_status: str
     cli_output: str
     decision_effect: dict[str, Any]
+    function_signatures: tuple[dict[str, Any], ...] = ()
+    crate_manifest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -217,6 +221,8 @@ class BloodTranspileResult:
             "cli_status": self.cli_status,
             "cli_output": self.cli_output,
             "decision_effect": dict(self.decision_effect),
+            "function_signatures": [dict(sig) for sig in self.function_signatures],
+            "crate_manifest": self.crate_manifest,
         }
 
 
@@ -355,9 +361,9 @@ def _validate_s0_tree(python_source: str, tree: ast.Module) -> list[str]:
             diagnostics.append(f"forbidden_construct:global:L{lineno}")
         elif isinstance(node, ast.Nonlocal):
             diagnostics.append(f"forbidden_construct:nonlocal:L{lineno}")
-        elif isinstance(node, ast.Try):
-            diagnostics.append(f"forbidden_construct:try:L{lineno}")
-        elif hasattr(ast, "TryStar") and isinstance(node, ast.TryStar):
+        elif isinstance(node, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
+        ):
             diagnostics.append(f"forbidden_construct:try:L{lineno}")
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             diagnostics.append(f"forbidden_construct:with:L{lineno}")
@@ -370,9 +376,7 @@ def _validate_s0_tree(python_source: str, tree: ast.Module) -> list[str]:
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 fname = node.func.id
-                if fname in _FORBIDDEN_CALLS:
-                    diagnostics.append(f"forbidden_call:{fname}:L{lineno}")
-                elif fname in forbidden_aliases:
+                if fname in _FORBIDDEN_CALLS or fname in forbidden_aliases:
                     diagnostics.append(f"forbidden_call:{fname}:L{lineno}")
             elif isinstance(node.func, ast.Attribute):
                 dotted = _dotted_name(node.func)
@@ -397,6 +401,7 @@ class _BloodEmitter:
         self.diagnostics: list[str] = []
         self._fn_return_types: dict[str, str] = {}
         self._const_types: dict[str, str] = {}
+        self.function_signatures: list[dict[str, Any]] = []
 
     def _infer_expr_type(self, expr: ast.AST, env: dict[str, str]) -> str:
         if isinstance(expr, ast.Constant):
@@ -412,7 +417,7 @@ class _BloodEmitter:
                 return "()"
         if isinstance(expr, ast.Name):
             return env.get(expr.id) or self._const_types.get(expr.id) or "i64"
-        if isinstance(expr, ast.BoolOp) or isinstance(expr, ast.Compare):
+        if isinstance(expr, (ast.BoolOp, ast.Compare)):
             return "bool"
         if isinstance(expr, ast.UnaryOp):
             if isinstance(expr.op, ast.Not):
@@ -879,9 +884,11 @@ class _BloodEmitter:
                         consts.append((cname, ctype, self._emit_expr(node.value, {})))
                 else:
                     self.diagnostics.append(f"unsupported_module_stmt:AnnAssign:L{node.lineno}")
-            elif isinstance(node, (ast.Import, ast.ImportFrom, ast.Pass)):
-                continue
-            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            elif isinstance(node, (ast.Import, ast.ImportFrom, ast.Pass)) or (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
                 continue
             else:
                 self.diagnostics.append(
@@ -903,14 +910,16 @@ class _BloodEmitter:
         fn_names: list[str] = []
         for fn in funcs:
             fn_names.append(fn.name)
+            fn_lines: list[str] = []
             doc = ast.get_docstring(fn)
             if doc:
                 for dline in doc.splitlines():
                     cleaned = _sanitize_comment_line(dline)
-                    out.append(f"/// {cleaned}" if cleaned else "///")
+                    fn_lines.append(f"/// {cleaned}" if cleaned else "///")
 
             env = {}
             param_strs: list[str] = []
+            param_meta: list[dict[str, str]] = []
             for arg in fn.args.args:
                 ptype = _map_annotation(arg.annotation)
                 if ptype is None:
@@ -920,11 +929,16 @@ class _BloodEmitter:
                         )
                     ptype = "i64"
                 env[arg.arg] = ptype
-                param_strs.append(f"{_sanitize_ident(arg.arg)}: {ptype}")
+                b_arg = _sanitize_ident(arg.arg)
+                param_strs.append(f"{b_arg}: {ptype}")
+                param_meta.append(
+                    {"name": arg.arg, "blood_name": b_arg, "type": ptype}
+                )
 
             ret_type = self._fn_return_types[fn.name]
-            out.append(
-                f"pub fn {_sanitize_ident(fn.name)}({', '.join(param_strs)}) -> {ret_type} {{"
+            b_fn_name = _sanitize_ident(fn.name)
+            fn_lines.append(
+                f"pub fn {b_fn_name}({', '.join(param_strs)}) -> {ret_type} {{"
             )
             body_lines: list[str] = []
             for stmt in fn.body:
@@ -937,8 +951,21 @@ class _BloodEmitter:
                         ret_type, "0"
                     )
                     body_lines.append(f"    return {default}")
-            out.extend(body_lines)
-            out.append("}")
+            fn_lines.extend(body_lines)
+            fn_lines.append("}")
+            fn_blood_block = "\n".join(fn_lines) + "\n"
+            self.function_signatures.append(
+                {
+                    "name": fn.name,
+                    "blood_name": b_fn_name,
+                    "params": param_meta,
+                    "return_type": ret_type,
+                    "source_sha256": hashlib.sha256(
+                        fn_blood_block.encode("utf-8")
+                    ).hexdigest(),
+                }
+            )
+            out.extend(fn_lines)
             out.append("")
 
         source = "\n".join(out).rstrip() + "\n"
@@ -981,6 +1008,7 @@ def verify_blood_source_via_cli(
             text=True,
             timeout=timeout_s,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         combined = "\n".join(
             part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
@@ -1032,7 +1060,7 @@ def _emit_provenance_decision(
             cli_status=cli_status,
             diagnostic_count=len(diagnostics),
         )
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
 
 
@@ -1146,6 +1174,14 @@ def transpile_python_to_blood(
     if not ast_valid:
         blood_source = ""
         fn_names = ()
+        fn_signatures: tuple[dict[str, Any], ...] = ()
+        crate_manifest = ""
+    else:
+        fn_signatures = tuple(emitter.function_signatures)
+        crate_manifest = (
+            f'Package {{\n  name: "{_sanitize_ident(module_name)}",\n'
+            '  src: ".",\n  caps: [],\n}\n'
+        )
     source_sha256 = hashlib.sha256(blood_source.encode("utf-8")).hexdigest()
 
     if not ast_valid:
@@ -1176,6 +1212,8 @@ def transpile_python_to_blood(
         cli_status=cli_status,
         cli_output=cli_output,
         decision_effect=_build_decision_effect(claimed_state),
+        function_signatures=fn_signatures,
+        crate_manifest=crate_manifest,
     )
     if ops_dir is not None:
         _emit_provenance_decision(

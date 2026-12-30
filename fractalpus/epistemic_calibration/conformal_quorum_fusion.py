@@ -7,12 +7,18 @@ probabilities paired with Mondrian split-conformal 3-outcome gating
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import json
 import math
 import random
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from fractalpus.epistemic_calibration.verifier_brier_engine import (
+    OnlineVerifierBrierTracker,
+    VerifierBrierDriftSnapshot,
+)
 
 
 def _validate_non_empty_str(value: Any, name: str) -> str:
@@ -305,6 +311,7 @@ class CorrelatedConformalQuorumFusion:
         clone_corr_threshold: float = 0.85,
         shrinkage: float = 0.0,
         logit_eps: float = 1e-6,
+        brier_tracker: OnlineVerifierBrierTracker | None = None,
     ) -> None:
         self.alpha = _validate_alpha(alpha, "alpha")
 
@@ -351,6 +358,7 @@ class CorrelatedConformalQuorumFusion:
         if not math.isfinite(eps_f) or not (0.0 < eps_f < 0.5):
             raise ValueError(f"logit_eps must be in (0, 0.5), got {logit_eps!r}")
         self.logit_eps = eps_f
+        self.brier_tracker = brier_tracker
 
         self._calibration_samples: list[CalibrationSample] = []
 
@@ -555,6 +563,7 @@ class CorrelatedConformalQuorumFusion:
         *,
         stratum: str | None = None,
         alpha: float | None = None,
+        brier_weights: Mapping[str, float] | None = None,
     ) -> QuorumFusionReceiptV1:
         """Fuse verifier observations into a conformal-gated receipt."""
         if not observations:
@@ -582,6 +591,18 @@ class CorrelatedConformalQuorumFusion:
         verifier_ids = tuple(obs.verifier_id for obs in obs_list)
         corr_matrix = self.compute_correlation_matrix(verifier_ids)
         raw_weights, n_eff = self.compute_decorrelated_weights(verifier_ids, corr_matrix)
+
+        if brier_weights is None and self.brier_tracker is not None:
+            brier_weights = self.brier_tracker.get_weights(verifier_ids)
+
+        if brier_weights is not None:
+            modulated = {
+                vid: raw_weights[vid] * max(0.0, float(brier_weights.get(vid, 1.0)))
+                for vid in verifier_ids
+            }
+            total_mod = sum(modulated.values())
+            if total_mod > 0.0 and math.isfinite(total_mod):
+                raw_weights = {vid: modulated[vid] / total_mod for vid in verifier_ids}
 
         fused_log_odds = sum(
             raw_weights[obs.verifier_id] * _logit(obs.probability, self.logit_eps)
@@ -740,9 +761,292 @@ def run_canonical_clone_invariance_check() -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class OnlineConformalQuorumDecision:
+    """Decision record emitted by :class:`OnlineConformalQuorumFusion`."""
+
+    receipt_id: str
+    stratum: str
+    verifier_ids: tuple[str, ...]
+    brier_weights: dict[str, float]
+    fused_weights: dict[str, float]
+    fused_probability: float
+    target_alpha: float
+    adaptive_alpha: float
+    conformal_quantile: float
+    conformal_set: tuple[int, ...]
+    decision: str
+    drifted_verifiers: tuple[str, ...]
+    empirical_error_rate: float
+    step_count: int
+    schema_version: str = "OnlineConformalQuorumDecisionV1"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {
+            "schema_version": self.schema_version,
+            "receipt_id": self.receipt_id,
+            "stratum": self.stratum,
+            "verifier_ids": list(self.verifier_ids),
+            "brier_weights": dict(self.brier_weights),
+            "fused_weights": dict(self.fused_weights),
+            "fused_probability": self.fused_probability,
+            "target_alpha": self.target_alpha,
+            "adaptive_alpha": self.adaptive_alpha,
+            "conformal_quantile": self.conformal_quantile,
+            "conformal_set": list(self.conformal_set),
+            "decision": self.decision,
+            "drifted_verifiers": list(self.drifted_verifiers),
+            "empirical_error_rate": self.empirical_error_rate,
+            "step_count": self.step_count,
+        }
+
+
+class OnlineConformalQuorumFusion:
+    """Online conformal prediction-set quorum fusion with Brier weights & adaptive alpha."""
+
+    def __init__(
+        self,
+        *,
+        target_alpha: float = 0.1,
+        gamma: float = 0.05,
+        min_stratum_samples: int = 5,
+        calibration_window: int | None = None,
+        ridge: float = 1e-4,
+        clone_corr_threshold: float = 0.85,
+        brier_tracker: OnlineVerifierBrierTracker | None = None,
+    ) -> None:
+        self.target_alpha = _validate_alpha(target_alpha, "target_alpha")
+
+        if isinstance(gamma, bool) or not isinstance(gamma, (int, float)):
+            raise ValueError(f"gamma must be a finite float >= 0, got {gamma!r}")
+        gamma_f = float(gamma)
+        if not math.isfinite(gamma_f) or gamma_f < 0.0:
+            raise ValueError(f"gamma must be a finite float >= 0, got {gamma!r}")
+        self.gamma = gamma_f
+
+        if isinstance(min_stratum_samples, bool) or not isinstance(min_stratum_samples, int):
+            raise ValueError(
+                f"min_stratum_samples must be an int >= 1, got {min_stratum_samples!r}"
+            )
+        if min_stratum_samples < 1:
+            raise ValueError(
+                f"min_stratum_samples must be >= 1, got {min_stratum_samples!r}"
+            )
+        self.min_stratum_samples = min_stratum_samples
+
+        if calibration_window is not None:
+            if isinstance(calibration_window, bool) or not isinstance(calibration_window, int):
+                raise ValueError(
+                    f"calibration_window must be an int >= 1 or None, got {calibration_window!r}"
+                )
+            if calibration_window < 1:
+                raise ValueError(
+                    f"calibration_window must be >= 1, got {calibration_window!r}"
+                )
+        self.calibration_window = calibration_window
+
+        self.brier_tracker = (
+            brier_tracker if brier_tracker is not None else OnlineVerifierBrierTracker()
+        )
+        self.quorum_fusion = CorrelatedConformalQuorumFusion(
+            alpha=self.target_alpha,
+            min_stratum_samples=self.min_stratum_samples,
+            ridge=ridge,
+            clone_corr_threshold=clone_corr_threshold,
+            brier_tracker=self.brier_tracker,
+        )
+
+        self._stratum_alpha: dict[str, float] = {}
+        self._stratum_steps: dict[str, int] = {}
+        self._stratum_errors: dict[str, float] = {}
+
+    def fuse_and_decide(
+        self,
+        observations: Sequence[VerifierObservation],
+        *,
+        stratum: str | None = None,
+    ) -> OnlineConformalQuorumDecision:
+        """Fuse observations using Brier-calibrated weights and adaptive conformal alpha."""
+        if not observations:
+            raise ValueError("observations must be non-empty")
+
+        obs_list: list[VerifierObservation] = []
+        for obs in observations:
+            if not isinstance(obs, VerifierObservation):
+                raise ValueError(
+                    f"expected VerifierObservation, got {type(obs).__name__}"
+                )
+            obs_list.append(obs)
+
+        target_stratum = (
+            obs_list[0].stratum
+            if stratum is None
+            else _validate_non_empty_str(stratum, "stratum")
+        )
+        verifier_ids = tuple(obs.verifier_id for obs in obs_list)
+        adaptive_alpha = self._stratum_alpha.get(target_stratum, self.target_alpha)
+        brier_weights = self.brier_tracker.get_weights(verifier_ids)
+
+        receipt = self.quorum_fusion.fuse(
+            obs_list,
+            stratum=target_stratum,
+            alpha=adaptive_alpha,
+            brier_weights=brier_weights,
+        )
+
+        if receipt.conformal_set == (1,):
+            decision = "accept"
+        elif receipt.conformal_set == (0,):
+            decision = "reject"
+        else:
+            decision = "abstain"
+
+        drifted_verifiers = tuple(
+            vid
+            for vid in receipt.verifier_ids
+            if self.brier_tracker.get_snapshot(vid).drift_detected
+        )
+        step_count = self._stratum_steps.get(target_stratum, 0)
+        error_count = self._stratum_errors.get(target_stratum, 0.0)
+        empirical_error_rate = (error_count / step_count) if step_count > 0 else 0.0
+
+        return OnlineConformalQuorumDecision(
+            receipt_id=receipt.receipt_id,
+            stratum=receipt.stratum,
+            verifier_ids=receipt.verifier_ids,
+            brier_weights=dict(brier_weights),
+            fused_weights=dict(receipt.raw_weights),
+            fused_probability=receipt.fused_probability,
+            target_alpha=self.target_alpha,
+            adaptive_alpha=adaptive_alpha,
+            conformal_quantile=receipt.conformal_quantile,
+            conformal_set=receipt.conformal_set,
+            decision=decision,
+            drifted_verifiers=drifted_verifiers,
+            empirical_error_rate=empirical_error_rate,
+            step_count=step_count,
+        )
+
+    def observe_outcome(
+        self,
+        observations: Sequence[VerifierObservation] | Mapping[str, float],
+        outcome: int,
+        *,
+        stratum: str = "default",
+        decision: OnlineConformalQuorumDecision | None = None,
+    ) -> dict[str, Any]:
+        """Observe ground-truth outcome and update Brier tracker, calibration, and alpha."""
+        validated_outcome = _validate_outcome(outcome)
+        target_stratum = _validate_non_empty_str(stratum, "stratum")
+
+        probs: dict[str, float] = {}
+        obs_list: list[VerifierObservation] = []
+        if isinstance(observations, Mapping):
+            if not observations:
+                raise ValueError("observations must be non-empty")
+            for raw_vid, raw_prob in observations.items():
+                vid = _validate_non_empty_str(raw_vid, "verifier_id")
+                prob = _validate_probability(raw_prob, f"observations[{vid!r}]")
+                if vid in probs:
+                    raise ValueError(f"duplicate verifier_id: {vid!r}")
+                probs[vid] = prob
+                obs_list.append(
+                    VerifierObservation(
+                        verifier_id=vid,
+                        probability=prob,
+                        stratum=target_stratum,
+                    )
+                )
+        else:
+            if not observations:
+                raise ValueError("observations must be non-empty")
+            for obs in observations:
+                if not isinstance(obs, VerifierObservation):
+                    raise ValueError(
+                        f"expected VerifierObservation, got {type(obs).__name__}"
+                    )
+                if obs.verifier_id in probs:
+                    raise ValueError(
+                        f"duplicate verifier_id in observations: {obs.verifier_id!r}"
+                    )
+                probs[obs.verifier_id] = obs.probability
+                obs_list.append(obs)
+
+        if decision is None:
+            decision = self.fuse_and_decide(obs_list, stratum=target_stratum)
+
+        err_t = 0.0 if validated_outcome in decision.conformal_set else 1.0
+
+        brier_snapshots: dict[str, VerifierBrierDriftSnapshot] = (
+            self.brier_tracker.update_batch(probs, validated_outcome)
+        )
+
+        self.quorum_fusion.add_calibration_sample(
+            CalibrationSample(
+                verifier_probs=probs,
+                outcome=validated_outcome,
+                stratum=target_stratum,
+            )
+        )
+        if (
+            self.calibration_window is not None
+            and len(self.quorum_fusion._calibration_samples) > self.calibration_window
+        ):
+            self.quorum_fusion._calibration_samples = (
+                self.quorum_fusion._calibration_samples[-self.calibration_window :]
+            )
+
+        alpha_before = self._stratum_alpha.get(target_stratum, self.target_alpha)
+        alpha_after = _clip(
+            alpha_before + self.gamma * (self.target_alpha - err_t),
+            1e-4,
+            0.99,
+        )
+        self._stratum_alpha[target_stratum] = alpha_after
+
+        step_count = self._stratum_steps.get(target_stratum, 0) + 1
+        error_count = self._stratum_errors.get(target_stratum, 0.0) + err_t
+        self._stratum_steps[target_stratum] = step_count
+        self._stratum_errors[target_stratum] = error_count
+        empirical_error_rate = error_count / step_count
+
+        return {
+            "stratum": target_stratum,
+            "outcome": validated_outcome,
+            "decision": decision.decision,
+            "conformal_set": list(decision.conformal_set),
+            "err_t": err_t,
+            "adaptive_alpha_before": alpha_before,
+            "adaptive_alpha_after": alpha_after,
+            "empirical_error_rate": empirical_error_rate,
+            "step_count": step_count,
+            "brier_snapshots": {
+                vid: snap.to_dict() for vid, snap in brier_snapshots.items()
+            },
+        }
+
+    def get_stratum_state(self, stratum: str = "default") -> dict[str, Any]:
+        """Return current adaptive conformal state for ``stratum``."""
+        target_stratum = _validate_non_empty_str(stratum, "stratum")
+        step_count = self._stratum_steps.get(target_stratum, 0)
+        error_count = self._stratum_errors.get(target_stratum, 0.0)
+        empirical_error_rate = (error_count / step_count) if step_count > 0 else 0.0
+        return {
+            "stratum": target_stratum,
+            "target_alpha": self.target_alpha,
+            "adaptive_alpha": self._stratum_alpha.get(target_stratum, self.target_alpha),
+            "step_count": step_count,
+            "error_count": error_count,
+            "empirical_error_rate": empirical_error_rate,
+        }
+
+
 __all__ = [
     "CalibrationSample",
     "CorrelatedConformalQuorumFusion",
+    "OnlineConformalQuorumDecision",
+    "OnlineConformalQuorumFusion",
     "QuorumFusionReceiptV1",
     "VerifierObservation",
     "run_canonical_clone_invariance_check",

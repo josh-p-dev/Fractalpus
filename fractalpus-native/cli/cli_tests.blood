@@ -32,6 +32,8 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"proc_hygiene_s0\""))
     assert(std.text.contains(out, "\"smartscript_seal_s0\""))
     assert(std.text.contains(out, "\"disjoint_glob_s0\""))
+    assert(std.text.contains(out, "\"stigmergy_s0\""))
+    assert(std.text.contains(out, "\"train_queue_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"pending_modules\":[]"))
@@ -94,6 +96,8 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"proc_hygiene_s0\""))
     assert(std.text.contains(out, "\"smartscript_seal_s0\""))
     assert(std.text.contains(out, "\"disjoint_glob_s0\""))
+    assert(std.text.contains(out, "\"stigmergy_s0\""))
+    assert(std.text.contains(out, "\"train_queue_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"fallback_commands\":[]"))
@@ -328,6 +332,8 @@ test "stdio capture run_cli self-test json" {
                 assert(std.text.contains(out, "\"proc_hygiene_s0\""))
                 assert(std.text.contains(out, "\"smartscript_seal_s0\""))
                 assert(std.text.contains(out, "\"disjoint_glob_s0\""))
+                assert(std.text.contains(out, "\"stigmergy_s0\""))
+                assert(std.text.contains(out, "\"train_queue_s0\""))
                 assert(std.text.contains(out, "\"sys_ffi\""))
                 assert(std.text.contains(out, "\"cli\""))
                 assert(err.is_empty())
@@ -463,6 +469,22 @@ test "bus_dispatch wired entrypoint health check" {
     }
 }
 
+test "stigmergy_s0 wired entrypoint health check" {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli(["stigmergy-s0", "health"])?
+                assert(code == 0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert(std.text.contains(out, "\"package\":\"stigmergy_s0\""))
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
+        }
+    }
+}
+
 priv fn test_smartscript_seal_s0_version() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     smartscript_seal_s0.run_cli_args(["--version"])
 }
@@ -471,6 +493,19 @@ test "smartscript_seal_s0 wired entrypoint version check" {
     provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
             let code = test_smartscript_seal_s0_version()
+            assert(code == 0u8)
+        }
+    }
+}
+
+priv fn test_bus_router_s0_health() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    bus_router_s0.run_cli_args(["health"])
+}
+
+test "bus_router_s0 wired entrypoint health check" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = test_bus_router_s0_health()
             assert(code == 0u8)
         }
     }

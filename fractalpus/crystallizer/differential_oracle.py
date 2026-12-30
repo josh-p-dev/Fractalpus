@@ -19,16 +19,16 @@ Pure Python 3.10+ standard library plus internal Fractalpus gates.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import copy
 import dataclasses
-from dataclasses import dataclass
 import hashlib
 import json
 import math
-from pathlib import Path
 import random
 import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fractalpus.eval.consequential_perturbation import (
@@ -116,6 +116,63 @@ class DifferentialOracleReport:
             "decision_effect": dict(self.decision_effect),
             "duplicate_vectors_skipped": self.duplicate_vectors_skipped,
         }
+
+    def equivalence_receipt(self) -> dict[str, Any]:
+        """Return a JSON-serializable equivalence receipt with verification status."""
+        verified, verification_reason = verify_oracle_receipt(self)
+        return {
+            "report_sha256": self.report_sha256,
+            "passed": self.passed,
+            "canonical_equivalence": self.canonical_equivalence,
+            "total_vectors": self.total_vectors,
+            "exact_matches": self.exact_matches,
+            "mismatch_count": len(self.mismatches),
+            "mismatches": [m.to_dict() for m in self.mismatches],
+            "e_value": self.e_value,
+            "e_value_threshold": self.e_value_threshold,
+            "e_value_passed": self.e_value_passed,
+            "perturbation_consequential": self.perturbation_consequential,
+            "verified": verified,
+            "verification_reason": verification_reason,
+        }
+
+
+def verify_oracle_receipt(report: DifferentialOracleReport) -> tuple[bool, str]:
+    """Verify the canonical SHA-256 digest and all equivalence gates on *report*."""
+    core_payload = {
+        "passed": report.passed,
+        "total_vectors": report.total_vectors,
+        "recorded_count": report.recorded_count,
+        "fuzz_count": report.fuzz_count,
+        "exact_matches": report.exact_matches,
+        "canonical_equivalence": report.canonical_equivalence,
+        "mismatches": [m.to_dict() for m in report.mismatches],
+        "legacy_total_ms": report.legacy_total_ms,
+        "candidate_total_ms": report.candidate_total_ms,
+        "speedup_ratio": report.speedup_ratio,
+        "e_value": report.e_value,
+        "e_value_threshold": report.e_value_threshold,
+        "e_value_passed": report.e_value_passed,
+        "perturbation_consequential": report.perturbation_consequential,
+        "perturbation_violations": list(report.perturbation_violations),
+        "duplicate_vectors_skipped": report.duplicate_vectors_skipped,
+    }
+    expected_sha256 = hashlib.sha256(
+        canonical_json_bytes(core_payload).encode("utf-8")
+    ).hexdigest()
+    if report.report_sha256 != expected_sha256:
+        return (False, "receipt_sha256_mismatch")
+    if report.canonical_equivalence is not True or len(report.mismatches) != 0:
+        return (False, "canonical_equivalence_failed")
+    if report.total_vectors < MIN_VECTORS_FLOOR:
+        return (False, "insufficient_oracle_vectors")
+    if report.e_value_passed is not True or report.e_value < MIN_E_VALUE_FLOOR:
+        return (False, "e_value_below_threshold")
+    if report.perturbation_consequential is not True:
+        return (False, "perturbation_gate_failed")
+    if report.passed is not True:
+        return (False, "differential_oracle_failed")
+    return (True, "verified")
 
 
 def _normalize_for_canonical_json(value: Any) -> Any:
@@ -643,10 +700,11 @@ def run_differential_oracle(
 __all__ = [
     "DEFAULT_E_VALUE_THRESHOLD",
     "DEFAULT_MIN_VECTORS",
-    "DifferentialMismatch",
-    "DifferentialOracleReport",
     "MIN_E_VALUE_FLOOR",
     "MIN_VECTORS_FLOOR",
+    "DifferentialMismatch",
+    "DifferentialOracleReport",
     "canonical_json_bytes",
     "run_differential_oracle",
+    "verify_oracle_receipt",
 ]

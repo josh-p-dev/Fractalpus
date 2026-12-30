@@ -241,9 +241,30 @@ priv fn smoke_disjoint_glob_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
     }
 }
 
+priv fn smoke_stigmergy_s0() -> bool needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = stigmergy_s0.run_cli(["health"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_release_verify_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = release_verify_s0.run_cli_args(["self-test"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_bus_router_s0() -> bool needs { std.sys.Clock } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bus_router_s0.run_cli_args(["health"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_train_queue_s0() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = train_queue_s0.run_cli_args(["--version"])
         code == 0u8
     }
 }
@@ -328,7 +349,10 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_input_lease_arbiter() { passed_crates.push("input_lease_arbiter") }
     if smoke_memory_cone_s0() { passed_crates.push("memory_cone_s0") }
     if smoke_disjoint_glob_s0() { passed_crates.push("disjoint_glob_s0") }
+    if smoke_stigmergy_s0() { passed_crates.push("stigmergy_s0") }
     if smoke_release_verify_s0() { passed_crates.push("release_verify_s0") }
+    if smoke_bus_router_s0() { passed_crates.push("bus_router_s0") }
+    if smoke_train_queue_s0() { passed_crates.push("train_queue_s0") }
     if smoke_cutover_oracle_s0() { passed_crates.push("cutover_oracle_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
@@ -440,6 +464,8 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "dirty-tile-s0" | "dirty_tile_s0" => dirty_tile_s0.run_cli_args(tail.view_of()),
         "proc-hygiene-s0" | "proc_hygiene_s0" => proc_hygiene_s0.run_cli_args(tail.view_of()),
         "disjoint-glob-s0" | "disjoint_glob_s0" => disjoint_glob_s0.run_cli_args(tail.view_of()),
+        "stigmergy-s0" | "stigmergy_s0" => stigmergy_s0.run_cli(tail.view_of()),
+        "train-queue-s0" | "train_queue_s0" => train_queue_s0.run_cli_args(tail.view_of()),
         "cutover-oracle-s0" | "cutover_oracle_s0" => cutover_oracle_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),

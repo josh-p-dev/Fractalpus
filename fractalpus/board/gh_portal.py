@@ -17,6 +17,7 @@ Gear 2A (OpenRouter DeepSeek V4.1-1214 S2, fail-open):
 from __future__ import annotations
 
 import json
+import pathlib
 import re
 import subprocess
 from dataclasses import asdict, dataclass
@@ -35,6 +36,12 @@ try:
 except Exception:  # pragma: no cover - fallback when run outside repo root
     DEEPSEEK_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
     OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+try:
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+except ImportError:  # pragma: no cover - fallback when run outside repo root
+    def windows_silent_subprocess_kwargs() -> dict[str, Any]:
+        return {}
 
 from fractalpus.intel.openrouter_client import OpenRouterClient
 from fractalpus.jev_cells.delta_restraint import SemanticDeltaRestraint
@@ -405,10 +412,12 @@ def _is_safe_relpath(path_str: str) -> bool:
     return bool(parts) and ".." not in parts
 
 
-def validate_mega_epic_plan(plan: Mapping[str, Any] | MegaEpicPlanV1) -> list[str]:
-    """Fail-closed S0 validator for ``MegaEpicPlanV1``. Returns list of errors."""
-    data = plan.to_dict() if isinstance(plan, MegaEpicPlanV1) else dict(plan)
+def _validate_plan_schema(
+    data: Mapping[str, Any],
+) -> tuple[list[str], set[tuple[int, int, str]], list[Mapping[str, Any]]]:
+    """Validate MegaEpicPlanV1 schema, titles, labels, and literal relative paths."""
     errors: list[str] = []
+    exact_sibling_overlaps: set[tuple[int, int, str]] = set()
 
     epic_title = data.get("epic_title")
     epic_body = data.get("epic_body")
@@ -429,17 +438,20 @@ def validate_mega_epic_plan(plan: Mapping[str, Any] | MegaEpicPlanV1) -> list[st
     sub_issues = data.get("sub_issues")
     if not isinstance(sub_issues, (list, tuple)) or len(sub_issues) == 0:
         errors.append("sub_issues must be a non-empty list")
-        return errors
+        return errors, exact_sibling_overlaps, []
 
     seen_titles: set[str] = set()
     if isinstance(epic_title, str) and epic_title.strip():
         seen_titles.add(_normalize_title(epic_title))
     claimed_files: dict[str, int] = {}
+    normalized_sub_issues: list[Mapping[str, Any]] = []
 
     for idx, item in enumerate(sub_issues):
         if not isinstance(item, Mapping):
             errors.append(f"sub_issues[{idx}] must be a mapping")
+            normalized_sub_issues.append({})
             continue
+        normalized_sub_issues.append(item)
         title = item.get("title")
         body = item.get("body")
         labels = item.get("labels")
@@ -476,13 +488,178 @@ def validate_mega_epic_plan(plan: Mapping[str, Any] | MegaEpicPlanV1) -> list[st
                     continue
                 norm_p = str(fpath).replace("\\", "/").strip()
                 if norm_p in claimed_files:
+                    prev_idx = claimed_files[norm_p]
+                    exact_sibling_overlaps.add((prev_idx, idx, norm_p.lower()))
                     errors.append(
-                        f"disjoint_files overlap on {norm_p!r} between sub_issues[{claimed_files[norm_p]}] and sub_issues[{idx}]"
+                        f"disjoint_files overlap on {norm_p!r} between sub_issues[{prev_idx}] and sub_issues[{idx}]"
                     )
                 else:
                     claimed_files[norm_p] = idx
 
+    return errors, exact_sibling_overlaps, normalized_sub_issues
+
+
+def _collect_glob_overlap_errors(
+    glob_result: Mapping[str, Any],
+    *,
+    exact_sibling_overlaps: set[tuple[int, int, str]],
+) -> list[str]:
+    """Format glob-overlap errors while avoiding duplicate exact-path sibling errors."""
+    out: list[str] = []
+    for ov in glob_result.get("sibling_overlaps") or ():
+        if not isinstance(ov, Mapping):
+            continue
+        a_idx = ov.get("sub_issue_a_index")
+        b_idx = ov.get("sub_issue_b_index")
+        ga = str(ov.get("glob_a") or "")
+        gb = str(ov.get("glob_b") or "")
+        if ga.lower() == gb.lower() and (
+            (a_idx, b_idx, ga.lower()) in exact_sibling_overlaps
+            or (b_idx, a_idx, ga.lower()) in exact_sibling_overlaps
+        ):
+            continue
+        out.append(
+            f"disjoint_files glob overlap between sub_issues[{a_idx}] ({ga!r}) and sub_issues[{b_idx}] ({gb!r})"
+        )
+    for ov in glob_result.get("open_epic_overlaps") or ():
+        if not isinstance(ov, Mapping):
+            continue
+        sub_idx = ov.get("sub_issue_index")
+        ga = str(ov.get("glob_a") or "")
+        epic_num = ov.get("open_epic_number")
+        epic_title = str(ov.get("open_epic_title") or "")
+        gb = str(ov.get("glob_b") or "")
+        out.append(
+            f"disjoint_files overlap with open epic #{epic_num} ({epic_title!r}): "
+            f"sub_issues[{sub_idx}] ({ga!r}) <-> {gb!r}"
+        )
+    return out
+
+
+def _collect_drift_errors(drift_report: Mapping[str, Any], *, ref: str) -> list[str]:
+    """Format Epic-to-code drift findings and ref errors into validation error strings."""
+    out: list[str] = []
+    ref_error = drift_report.get("ref_error")
+    if ref_error:
+        out.append(
+            f"epic-to-code drift check failed for ref {drift_report.get('ref', ref)!r}: {ref_error}"
+        )
+    for finding in drift_report.get("findings") or ():
+        if not isinstance(finding, Mapping):
+            continue
+        kind = str(finding.get("kind") or "code_drift")
+        sub_idx = finding.get("sub_issue_index")
+        path = finding.get("path")
+        reason = str(finding.get("reason") or "").strip()
+        out.append(f"code drift ({kind}) in sub_issues[{sub_idx}] on {path!r}: {reason}")
+    return out
+
+
+def _load_board_gate_helpers() -> tuple[Any, Any]:
+    """Lazily import board_cells gate helpers to avoid circular import at module load."""
+    from fractalpus.board_cells.drift_analysis import analyze_epic_code_drift
+    from fractalpus.board_cells.glob_overlap import verify_plan_glob_disjointness
+
+    return verify_plan_glob_disjointness, analyze_epic_code_drift
+
+
+def validate_mega_epic_plan(
+    plan: Mapping[str, Any] | MegaEpicPlanV1,
+    *,
+    open_epics: Sequence[Mapping[str, Any]] = (),
+    repo_root: str | pathlib.Path | None = None,
+    ref: str = "origin/main",
+    existing_files: Sequence[str] | frozenset[str] | None = None,
+    enforce_drift: bool = False,
+    git_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> list[str]:
+    """Fail-closed S0 validator for ``MegaEpicPlanV1``. Returns list of errors."""
+    data = plan.to_dict() if isinstance(plan, MegaEpicPlanV1) else dict(plan)
+    errors, exact_sibling_overlaps, normalized_sub_issues = _validate_plan_schema(data)
+    if not normalized_sub_issues:
+        return errors
+
+    verify_plan_glob_disjointness, analyze_epic_code_drift = _load_board_gate_helpers()
+    glob_result = verify_plan_glob_disjointness(normalized_sub_issues, open_epics=open_epics)
+    errors.extend(
+        _collect_glob_overlap_errors(
+            glob_result,
+            exact_sibling_overlaps=exact_sibling_overlaps,
+        )
+    )
+
+    if enforce_drift or existing_files is not None or repo_root is not None:
+        drift_report = analyze_epic_code_drift(
+            normalized_sub_issues,
+            repo_root=repo_root,
+            ref=ref,
+            existing_files=existing_files,
+            runner=git_runner,
+        )
+        errors.extend(_collect_drift_errors(drift_report, ref=ref))
+
     return errors
+
+
+def enforce_plan_precreation_gates(
+    plan: Mapping[str, Any] | MegaEpicPlanV1,
+    *,
+    open_epics: Sequence[Mapping[str, Any]] = (),
+    repo_root: str | pathlib.Path | None = None,
+    ref: str = "origin/main",
+    existing_files: Sequence[str] | frozenset[str] | None = None,
+    enforce_drift: bool = True,
+    git_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Run schema validation, glob-overlap verification, and live Epic-to-code drift detection."""
+    data = plan.to_dict() if isinstance(plan, MegaEpicPlanV1) else dict(plan)
+    schema_errors, exact_sibling_overlaps, normalized_sub_issues = _validate_plan_schema(data)
+
+    verify_plan_glob_disjointness, analyze_epic_code_drift = _load_board_gate_helpers()
+    if normalized_sub_issues:
+        glob_overlap = verify_plan_glob_disjointness(normalized_sub_issues, open_epics=open_epics)
+    else:
+        glob_overlap = {
+            "ok": True,
+            "disjoint": True,
+            "sibling_overlaps": [],
+            "open_epic_overlaps": [],
+            "overlaps": [],
+            "errors": [],
+        }
+
+    drift_report: dict[str, Any] | None = None
+    if enforce_drift and normalized_sub_issues:
+        drift_report = analyze_epic_code_drift(
+            normalized_sub_issues,
+            repo_root=repo_root,
+            ref=ref,
+            existing_files=existing_files,
+            runner=git_runner,
+        )
+
+    errors: list[str] = list(schema_errors)
+    errors.extend(
+        _collect_glob_overlap_errors(
+            glob_overlap,
+            exact_sibling_overlaps=exact_sibling_overlaps,
+        )
+    )
+    if drift_report is not None:
+        errors.extend(_collect_drift_errors(drift_report, ref=ref))
+
+    ok = (
+        len(errors) == 0
+        and bool(glob_overlap.get("ok", True))
+        and (drift_report is None or bool(drift_report.get("ok", True)))
+    )
+    return {
+        "ok": ok,
+        "schema_errors": schema_errors,
+        "glob_overlap": glob_overlap,
+        "drift_report": drift_report,
+        "errors": errors,
+    }
 
 
 def _default_subprocess_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -492,6 +669,7 @@ def _default_subprocess_runner(argv: list[str]) -> subprocess.CompletedProcess[s
         text=True,
         check=False,
         shell=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
 
@@ -1314,6 +1492,12 @@ def plan_mega_epic(
     raw_intent: str,
     *,
     existing_issues: Sequence[Mapping[str, Any]] = (),
+    open_epics: Sequence[Mapping[str, Any]] | None = None,
+    repo_root: str | pathlib.Path | None = None,
+    ref: str = "origin/main",
+    existing_files: Sequence[str] | frozenset[str] | None = None,
+    enforce_drift: bool = False,
+    git_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
     llm_fn: Callable[[str, str], str] | None = None,
     client: OpenRouterClient | None = None,
 ) -> MegaEpicPlanV1:
@@ -1322,6 +1506,8 @@ def plan_mega_epic(
     clean_intent = scrubbed.body.strip()
     if not clean_intent:
         return _deterministic_fallback_plan("Untitled workstream")
+
+    effective_open_epics = open_epics if open_epics is not None else existing_issues
 
     system_prompt = (
         "You are Fractalpus gh-portal planner. Return ONLY valid JSON matching MegaEpicPlanV1: "
@@ -1351,7 +1537,15 @@ def plan_mega_epic(
         if not isinstance(parsed, Mapping):
             raise ValueError("LLM output is not a JSON object")
         plan = _coerce_plan_from_dict(parsed, gear_used="S2_deepseek")
-        errors = validate_mega_epic_plan(plan)
+        errors = validate_mega_epic_plan(
+            plan,
+            open_epics=effective_open_epics,
+            repo_root=repo_root,
+            ref=ref,
+            existing_files=existing_files,
+            enforce_drift=enforce_drift,
+            git_runner=git_runner,
+        )
         if errors:
             raise ValueError(f"Schema validation failed: {'; '.join(errors)}")
         return plan

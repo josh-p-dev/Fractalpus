@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 from pathlib import Path
 from typing import Any, Iterator
@@ -928,6 +929,50 @@ def _stamp_installed_plugin_hooks_json(
         }
 
 
+def _fast_plugin_refresh(
+    source_dir: Path | str,
+    plugins_dir: Path | str,
+    *,
+    mode: str = "copy",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Refresh an installed plugin tree incrementally with a clean staging dir."""
+    from fractalpus.upgrade_cells.local_main_sync import (
+        PLUGIN_COPY_EXCLUDED_DIRS,
+        resolve_clean_staging_dir,
+        sync_plugin_tree_incremental,
+    )
+
+    src = Path(source_dir)
+    p_dir = Path(plugins_dir)
+    dest = p_dir / "fractalpus"
+    staging_dir = resolve_clean_staging_dir(p_dir)
+    excluded = sorted(PLUGIN_COPY_EXCLUDED_DIRS)
+
+    if mode != "copy":
+        return {
+            "ok": True,
+            "mode": mode,
+            "source": str(src),
+            "destination": str(dest),
+            "staging_dir": str(staging_dir),
+            "excluded_dirs": excluded,
+            "skipped": "non_copy_mode",
+        }
+
+    sync_res = sync_plugin_tree_incremental(
+        src,
+        dest,
+        excluded_dirs=PLUGIN_COPY_EXCLUDED_DIRS,
+        dry_run=dry_run,
+    )
+    result = dict(sync_res) if isinstance(sync_res, dict) else {"ok": bool(sync_res)}
+    result["mode"] = mode
+    result["staging_dir"] = str(staging_dir)
+    result["excluded_dirs"] = excluded
+    return result
+
+
 def _finalize_github_activation(
     *,
     repo_root: Path,
@@ -938,6 +983,7 @@ def _finalize_github_activation(
     cli: Any,
     resolved_remote_sha: str = "",
     native_info: dict[str, Any] | None = None,
+    stage_timings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from fractalpus.upgrade_cells import (
         build_activation_receipt,
@@ -948,9 +994,14 @@ def _finalize_github_activation(
         read_plugin_json_version,
         write_activation_receipts,
     )
+    from fractalpus.upgrade_cells.activation_receipt import normalize_stage_timings
 
     _ = target_ref
-    info: dict[str, Any] = {}
+    normalized_timings = normalize_stage_timings(stage_timings)
+    info: dict[str, Any] = {
+        "stage_timings": normalized_timings,
+        **normalized_timings,
+    }
     if plugins_dir.is_dir():
         eviction = evict_shadow_plugin_dirs_resilient(plugins_dir)
         info["shadow_eviction"] = eviction
@@ -1010,6 +1061,7 @@ def _finalize_github_activation(
             native_binary_sha256=native_sha,
             recycled_mcp_pids=[],
             source="github_upgrade",
+            stage_timings=normalized_timings,
         )
         written = write_activation_receipts(
             receipt,
@@ -1331,7 +1383,9 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 print(f"[local-upgrade] ERROR: {msg}", file=sys.stderr)
             return 2
         from fractalpus.commands.cli_cells import upgrade_cell
+        from fractalpus.upgrade_cells.activation_receipt import normalize_stage_timings
 
+        t_local_start = time.perf_counter()
         resolved_repo = _resolve_repo_root(args)
         resolved_plugins = _resolve_plugins_dir(args)
         resolved_home = _resolve_home_dir(args)
@@ -1358,6 +1412,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 plugins_dir=resolved_plugins,
                 home_dir=resolved_home,
             )
+        t_local_total_ms = (time.perf_counter() - t_local_start) * 1000.0
+        raw_timings = result.get("stage_timings") if isinstance(result.get("stage_timings"), dict) else {}
+        merged_timings = dict(raw_timings)
+        merged_timings.setdefault("total_ms", t_local_total_ms)
+        normalized_local_timings = normalize_stage_timings(merged_timings)
+        result["stage_timings"] = normalized_local_timings
+        for key, value in normalized_local_timings.items():
+            result[key] = value
         return _emit_local_main_result(
             args,
             result,
@@ -1377,14 +1439,30 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     if not should_refresh and not should_awaken and not should_verify_gate:
         return int(cli.cmd_upgrade(args))
 
+    t_upgrade_start = time.perf_counter()
+    stage_timings_raw: dict[str, float] = {
+        "download_ms": 0.0,
+        "wheel_install_ms": 0.0,
+        "plugin_sync_ms": 0.0,
+        "canary_ms": 0.0,
+    }
     repo_dir = _resolve_repo_root(args)
     plugins_dir = _resolve_plugins_dir(args)
     resolved_home = _resolve_home_dir(args)
     effective_args = args
     target_ref = str(getattr(args, "ref", None) or "main").strip() or "main"
     resolved_latest_sha: str | None = None
+    no_deps_fast_path: bool = False
+    if should_refresh:
+        from fractalpus.upgrade_cells.local_main_sync import (
+            should_use_no_deps_wheel_install,
+        )
+
+        use_no_deps, _dep_hash = should_use_no_deps_wheel_install(repo_dir)
+        no_deps_fast_path = bool(use_no_deps)
 
     if should_refresh and bool(getattr(args, "latest", False)):
+        t_dl_start = time.perf_counter()
         fetch_rel_fn = getattr(cli, "_fetch_latest_github_release", None)
         if not callable(fetch_rel_fn):
             from fractalpus.commands.cli_cells._upgrade_github_helpers import (
@@ -1402,6 +1480,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             else:
                 print(f"error: {msg}", file=sys.stderr)
             return 1
+        stage_timings_raw["download_ms"] += (time.perf_counter() - t_dl_start) * 1000.0
         target_ref = latest_tag
         if isinstance(release, dict):
             for sha_key in ("commit_sha", "sha"):
@@ -1546,13 +1625,17 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             return 1
 
     if getattr(effective_args, "json", False):
+        from fractalpus.upgrade_cells.activation_receipt import normalize_stage_timings
+
         buf = io.StringIO()
+        t_wheel_start = time.perf_counter()
         with contextlib.redirect_stdout(buf):
             if should_refresh:
                 with _legacy_installer_eviction_context(plugins_dir):
                     rc = int(cli.cmd_upgrade(effective_args))
             else:
                 rc = int(cli.cmd_upgrade(effective_args))
+        stage_timings_raw["wheel_install_ms"] += (time.perf_counter() - t_wheel_start) * 1000.0
         raw_out = buf.getvalue()
         if rc != 0:
             sys.stdout.write(raw_out)
@@ -1586,6 +1669,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                     return 1
             return rc
         if should_refresh:
+            payload["no_deps_fast_path"] = no_deps_fast_path
+            t_sync_start = time.perf_counter()
             cul_info = _refresh_cul_binaries(args=effective_args, payload=payload, cli=cli)
             payload.update(cul_info)
             native_info = _refresh_native_blood_binaries(args=effective_args, payload=payload, cli=cli)
@@ -1595,7 +1680,9 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 or bool(getattr(effective_args, "verify_live_release", False))
                 or bool(payload.get("plugin_refresh"))
             )
+            stage_timings_raw["plugin_sync_ms"] += (time.perf_counter() - t_sync_start) * 1000.0
             if should_finalize_activation:
+                t_finalize_start = time.perf_counter()
                 resolved_remote_sha = str(resolved_latest_sha or "").strip()
                 activation_info = _finalize_github_activation(
                     repo_root=repo_dir,
@@ -1606,7 +1693,12 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                     cli=cli,
                     resolved_remote_sha=resolved_remote_sha,
                     native_info=native_info,
+                    stage_timings={
+                        **stage_timings_raw,
+                        "total_ms": (time.perf_counter() - t_upgrade_start) * 1000.0,
+                    },
                 )
+                stage_timings_raw["plugin_sync_ms"] += (time.perf_counter() - t_finalize_start) * 1000.0
                 for key, value in activation_info.items():
                     if key not in payload:
                         payload[key] = value
@@ -1617,6 +1709,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if should_awaken:
             payload["day0_awakening"] = _run_day0_awakening(args=effective_args, payload=payload)
         if should_verify_gate:
+            t_canary_start = time.perf_counter()
             gate = _run_live_release_gate(
                 repo_root=repo_dir,
                 plugins_dir=plugins_dir,
@@ -1624,10 +1717,16 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 auto_recycle_stale_mcp=not dry_run,
                 evict_shadows=not dry_run,
             )
+            stage_timings_raw["canary_ms"] += (time.perf_counter() - t_canary_start) * 1000.0
             payload["live_release_gate"] = gate
             if not gate.get("ok"):
                 payload["ok"] = False
                 rc = 1
+        stage_timings_raw["total_ms"] = (time.perf_counter() - t_upgrade_start) * 1000.0
+        normalized_timings = normalize_stage_timings(stage_timings_raw)
+        payload["stage_timings"] = normalized_timings
+        for key, value in normalized_timings.items():
+            payload[key] = value
         print(json.dumps(payload, indent=2))
         return rc
 

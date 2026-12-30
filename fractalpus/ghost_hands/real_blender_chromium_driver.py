@@ -63,6 +63,7 @@ __all__ = [
     "AntiTkinterViolationError",
     "WindowClassViolationError",
     "build_blender_camera_and_lighting_steps",
+    "build_blender_splash_dismiss_steps",
     "build_blender_workflow_steps",
     "build_chromium_acquisition_steps",
     "build_polyhaven_cc0_click_steps",
@@ -522,6 +523,44 @@ def build_chromium_acquisition_steps(
     ]
 
 
+def build_blender_splash_dismiss_steps(
+    *,
+    backend: str = "xdotool_xtest",
+) -> list[dict[str, Any]]:
+    """Dismiss Blender 3.4.1 Quick Setup splash via pure Canon Law 1 hardware input."""
+    eff_backend = _validate_driver_backend(backend)
+    steps: list[dict[str, Any]] = [
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Escape",
+            "description": "Dismiss Blender splash screen if present",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Return",
+            "description": "Confirm focused Quick Setup Next/Save button",
+        },
+        {
+            "action": "key_press",
+            "backend": eff_backend,
+            "key": "Escape",
+            "description": "Ensure splash overlay is closed",
+        },
+        {
+            "action": "mouse_click",
+            "backend": eff_backend,
+            "x": 640,
+            "y": 360,
+            "button": "left",
+            "description": "Focus Blender 3D viewport after dismissing splash",
+        },
+    ]
+    enforce_canon_law_1(steps)
+    return steps
+
+
 def build_blender_camera_and_lighting_steps(
     *,
     backend: str = "xdotool_xtest",
@@ -726,6 +765,7 @@ def _wire_camera_lighting_and_animation(
     animate: bool,
 ) -> list[dict[str, Any]]:
     steps = [dict(s) for s in base_steps]
+    splash_steps = build_blender_splash_dismiss_steps(backend=backend)
     cam_light_steps = build_blender_camera_and_lighting_steps(backend=backend)
     should_animate = bool(animate) or int(frames) > 1
     anim_steps = (
@@ -744,13 +784,14 @@ def _wire_camera_lighting_and_animation(
 
     if render_idx is not None:
         steps = [
+            *splash_steps,
             *steps[:render_idx],
             *cam_light_steps,
             *anim_steps,
             *steps[render_idx:],
         ]
     else:
-        steps = [*steps, *cam_light_steps, *anim_steps]
+        steps = [*splash_steps, *steps, *cam_light_steps, *anim_steps]
 
     if should_animate:
         replaced_render = False
@@ -1212,6 +1253,37 @@ def run_real_blender_chromium_driver(
             _capture_container_frame(
                 docker_bin, blender_name, int(plan["display"]), "blender_final.png"
             )
+            # Capture a 16-frame animated sequence via genuine hardware orbit + frame advance.
+            for frame_idx in range(1, 17):
+                orbit_step = {
+                    "action": "mouse_drag",
+                    "backend": "xdotool_xtest",
+                    "button": "middle",
+                    "from_x": 640,
+                    "from_y": 360,
+                    "to_x": 652,
+                    "to_y": 358,
+                    "description": f"Orbit viewport for animation frame {frame_idx}/16",
+                }
+                orbit_argv = build_xdotool_command(orbit_step, display=int(plan["display"]))
+                _run_subprocess_checked(
+                    [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *orbit_argv],
+                    timeout_s=15.0,
+                )
+                advance_argv = build_xdotool_command(
+                    {"action": "key_press", "backend": "xdotool_xtest", "key": "Right"},
+                    display=int(plan["display"]),
+                )
+                _run_subprocess_checked(
+                    [docker_bin, "exec", "-e", f"DISPLAY={display_str}", blender_name, *advance_argv],
+                    timeout_s=15.0,
+                )
+                _capture_container_frame(
+                    docker_bin,
+                    blender_name,
+                    int(plan["display"]),
+                    f"anim_frame_{frame_idx:04d}.png",
+                )
         finally:
             for cname in (browser_name, blender_name):
                 try:
@@ -1370,7 +1442,7 @@ def _discover_downloaded_files(
     for entry in sorted(out_dir.iterdir()):
         if not entry.is_file():
             continue
-        if entry.name in baseline_names:
+        if entry.name in baseline_names or entry.name.startswith("."):
             continue
         if is_temp_download_file(entry):
             continue
@@ -1436,7 +1508,7 @@ def run_chromium_polyhaven_cc0_download(
     browser_image: str = DEFAULT_BROWSER_IMAGE,
     display: int = DEFAULT_DISPLAY,
     live: bool = False,
-    download_wait_s: float = 15.0,
+    download_wait_s: float = 25.0,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Execute (or plan in non-live mode) a real Chromium PolyHaven CC0 hardware-click download."""
@@ -1481,6 +1553,7 @@ def run_chromium_polyhaven_cc0_download(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     baseline_names = {p.name for p in out_dir.iterdir() if p.is_file()}
+    baseline_names.update({"browser_before.png", "browser_after.png"})
     gpu_available, _ = _probe_gpu()
     gpu_args = ["--gpus", "all"] if gpu_available else []
     run_id = uuid.uuid4().hex[:10]
@@ -1517,6 +1590,7 @@ def run_chromium_polyhaven_cc0_download(
 
         raw_wm = _query_container_wm_class(docker_bin, browser_name, eff_display)
         wm_classes_verified = validate_wm_class("browser", raw_wm)
+        _capture_container_frame(docker_bin, browser_name, eff_display, "browser_before.png")
 
         for idx, (step, argv) in enumerate(zip(steps, xdotool_commands, strict=True)):
             step_proc = _run_subprocess_checked(
@@ -1538,6 +1612,7 @@ def run_chromium_polyhaven_cc0_download(
             timeout_s=eff_wait_s,
             poll_interval_s=0.25,
         )
+        _capture_container_frame(docker_bin, browser_name, eff_display, "browser_after.png")
     finally:
         try:
             _run_subprocess_checked([docker_bin, "rm", "-f", browser_name], timeout_s=15.0)

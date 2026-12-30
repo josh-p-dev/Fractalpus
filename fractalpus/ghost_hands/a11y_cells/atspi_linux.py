@@ -7,7 +7,13 @@ import sys
 import time
 from typing import Any
 
-from .base import A11yExtractorCell, A11yNode, A11yTreeSnapshot
+from .base import (
+    A11yExtractorCell,
+    A11yNode,
+    A11yTreeSnapshot,
+    normalize_a11y_bbox,
+    normalize_a11y_role,
+)
 
 
 class LinuxATSPIExtractorCell(A11yExtractorCell):
@@ -20,6 +26,9 @@ class LinuxATSPIExtractorCell(A11yExtractorCell):
         if not sys.platform.startswith("linux"):
             return False
         return importlib.util.find_spec("pyatspi") is not None
+
+    def guard_atspi_interface(self, interface_name: str, *, target: str = "") -> None:
+        self.guard_readonly_operation(interface_name, target=target)
 
     def extract_tree(
         self,
@@ -79,9 +88,9 @@ class LinuxATSPIExtractorCell(A11yExtractorCell):
                 nodes.append(
                     A11yNode(
                         node_id=f"atspi:{len(nodes)}",
-                        role=role.lower(),
+                        role=normalize_a11y_role(role),
                         name=name,
-                        bbox=bbox,
+                        bbox=normalize_a11y_bbox(bbox),
                         control_type=role,
                         platform="linux",
                         structural_path=path,
@@ -101,6 +110,7 @@ class LinuxATSPIExtractorCell(A11yExtractorCell):
                 return
 
         try:
+            self.guard_atspi_interface("atspi_get_desktop")
             desktop = pyatspi.Registry.getDesktop(0)
             _walk(desktop, "desktop", 0)
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:

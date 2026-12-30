@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.20.0] - 2026-12-30
+
+Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the fast Windows upgrade cure & windowless sweep, Pure-Blood S0 expansion, Ghost Hands multi-seat studio & creative pipelines, and autonomic brain, capsules, SmartScripts & governance upgrades (29 merged PRs since `v5.19.0`, `736c449b..dcd67829`).
+
+### Added & Fixed — Fast Windows Upgrade Cure & Windowless Sweep
+- **`#5416` (`#5392`):** Added `_upgrade_helpers.py` fast excluded-dir copy-staging, single-level staging path, and zero-console doctor subprocess.
+- **`#5363` (`#5350`):** Completed repo-wide `CREATE_NO_WINDOW` sweep and `windows_no_window_gate` enforcement.
+- **`#5415` (`#5396`):** Added HTTP 404 durable-inbox rebind and corrupt shift card auto-pruner.
+- **`#5369` (`#5298`):** Added event-driven CI/release watcher and autopilot RPC liveness.
+
+### Added — Pure-Blood S0 Expansion
+- **`#5364`, `#5359`, `#5336`, `#5282`:** Added `budget_ledger_s0`, `cutover_oracle_s0`, `multi_repo_hub_s0`, and `worktree_diff_s0`.
+- **`#5301`:** Added dirty-tile visual delta and shared world-state cache.
+
+### Added & Fixed — Ghost Hands Multi-Seat Studio & Creative Pipelines
+- **`#5401`:** Shipped unified multi-seat orchestrator and shared world-state fabric.
+- **`#5362`:** Added AIMD elastic seat autoscaler.
+- **`#5410`, `#5408`, `#5407`, `#5370`, `#5361`:** Added Blender EEVEE choreography, Chromium `/tmp/gh_downloads` handoff, LMMS SF2 PulseAudio render + silent-WAV gate, and purity frames.
+
+### Added & Fixed — Autonomic Brain, Capsules, SmartScripts & Governance
+- **`#5406`:** Added entropy reaper / Borax shelfware pruner.
+- **`#5404`:** Added `bon_mav` ToT e-value coding race.
+- **`#5403`:** Added genius capsule airlock and lossless shift handoff.
+- **`#5402`:** Added P55-3 SmartScripts auto-composer SHA-256 sealing and Blood runner.
+- **`#5390`, `#5389`, `#5388`, `#5387`, `#5386`, `#5368`, `#5367`, `#5366`, `#5365`:** Shipped autonomic brain, capsule, and governance improvements.
+
 ## [5.19.0] - 2026-12-30
 
 Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Phase 51 Windowless Windows & Zero-Flash UX (4/4), the fast Windows `--from-github` upgrade cure (<180s North Star) and self-healing engine, 10+ new Pure-Blood S0 crates with cellular auto-discovery, the real creative studio / HDESK / multi-seat control plane, and autonomic brain, economics, and governance upgrades (46 merged PRs since `v5.18.0`).

@@ -355,6 +355,38 @@ def is_pid_alive(pid: int) -> bool:
     return _is_pid_alive_os_fallback(pid)
 
 
+def _posix_is_zombie(pid: int) -> bool:
+    """Return True if POSIX ``pid`` is confirmed zombie/dead via ``/proc`` or ``ps``."""
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            stat_text = proc_stat.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 1 :].split()
+                return bool(fields) and fields[0] in {"Z", "X", "x"}
+            return False
+        except OSError:
+            return False
+    if sys.platform.startswith("linux"):
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if proc.returncode == 0:
+            state = (proc.stdout or "").strip()
+            return state.startswith(("Z", "X"))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
+
+
 def _is_pid_alive_os_fallback(pid: int) -> bool:
     if os.name == "nt":
         try:
@@ -384,19 +416,7 @@ def _is_pid_alive_os_fallback(pid: int) -> bool:
         return True
     except OSError:
         return False
-    if sys.platform.startswith("linux"):
-        try:
-            stat_text = Path(f"/proc/{pid}/stat").read_text(
-                encoding="utf-8", errors="ignore"
-            )
-            rparen = stat_text.rfind(")")
-            if rparen != -1:
-                fields = stat_text[rparen + 1 :].split()
-                if fields and fields[0] in {"Z", "X", "x"}:
-                    return False
-        except OSError:
-            pass
-    return True
+    return not _posix_is_zombie(pid)
 
 
 def get_process_identity(pid: int) -> ProcessIdentity | None:

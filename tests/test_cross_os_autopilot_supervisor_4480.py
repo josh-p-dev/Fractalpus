@@ -465,3 +465,51 @@ def test_cross_os_flag_matrix_and_breakaway_fallback(tmp_path: Path) -> None:
             "breakaway_fallback_used": False,
             "breakaway_fallback_reason": None,
         }
+
+
+def test_posix_zombie_state_returns_false_without_psutil(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test 5: pure-stdlib POSIX zombie detection (Linux /proc and macOS/BSD ps)."""
+    import fractalpus.autopilot.cross_os_proc as cop
+
+    monkeypatch.setattr(cop, "psutil", None)
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: None)
+
+    # Linux /proc/{pid}/stat (including parentheses in comm field)
+    monkeypatch.setattr(sys, "platform", "linux")
+    stat_values = {
+        "Z": "2290 (python (3)) Z 1 2290 2290 0 -1",
+        "X": "2290 (python) X 1 2290 2290 0 -1",
+        "S": "2290 (python) S 1 2290 2290 0 -1",
+    }
+    monkeypatch.setattr(Path, "is_file", lambda self: str(self).replace("\\", "/") == "/proc/2290/stat")
+    monkeypatch.setattr(Path, "read_text", lambda self, **_kw: stat_values["Z"])
+    assert is_pid_alive(2290) is False
+    monkeypatch.setattr(Path, "read_text", lambda self, **_kw: stat_values["X"])
+    assert is_pid_alive(2290) is False
+    monkeypatch.setattr(Path, "read_text", lambda self, **_kw: stat_values["S"])
+    assert is_pid_alive(2290) is True
+
+    # macOS / BSD ps -o stat= -p <pid> fallback (fail-open on error)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "is_file", lambda _self: False)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(args=[], returncode=0, stdout="Z+\n", stderr=""),
+    )
+    assert is_pid_alive(2290) is False
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(args=[], returncode=0, stdout="Ss\n", stderr=""),
+    )
+    assert is_pid_alive(2290) is True
+
+    def _raise_oserror(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("ps unavailable")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    assert is_pid_alive(2290) is True

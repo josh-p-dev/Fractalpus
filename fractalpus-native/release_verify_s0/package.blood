@@ -1,0 +1,6 @@
+Package {
+    name: "release_verify_s0"
+    version: "0.1.0"
+    entry: "release_verify_s0.main"
+    caps: [.Env, .Fs, .Random, .Stdio]
+}

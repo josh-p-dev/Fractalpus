@@ -17,7 +17,10 @@ exception fails closed with ``status="block"`` and actionable remediation.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -36,6 +39,7 @@ from fractalpus.doctor_repair.atomic_durability import (
 )
 from fractalpus.release_train.packaging_parity_auditor import (
     audit_packaging_parity,
+    resolve_release_verify_s0_binary,
 )
 from fractalpus.wheel_import_bridge import audit_clean_room_imports
 
@@ -164,6 +168,96 @@ def _elapsed_ms(start_ns: int) -> float:
     return round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
 
 
+def verify_precut_invariants_s0(
+    expected_version: str,
+    actual_version: str,
+    nul_scan_paths: Sequence[str | Path],
+    *,
+    repo_root: Path | None = None,
+    force_python_fallback: bool = False,
+) -> dict[str, Any]:
+    """Verify pre-cut version and NUL-byte invariants via S0 native binary or Python fallback."""
+    path_strs = [str(p) for p in nul_scan_paths]
+    fallback_reason = ""
+    if force_python_fallback:
+        fallback_reason = "forced_python_fallback"
+    else:
+        binary = resolve_release_verify_s0_binary(repo_root)
+        if binary is None:
+            fallback_reason = "binary_not_available"
+        else:
+            payload = {
+                "expected_version": expected_version,
+                "actual_version": actual_version,
+                "nul_scan_paths": path_strs,
+            }
+            try:
+                proc = subprocess.run(
+                    [str(binary), "precut-verify"],
+                    input=json.dumps(payload),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    parsed = json.loads((proc.stdout or "").strip())
+                    if isinstance(parsed, dict):
+                        parsed["used_native"] = True
+                        parsed["fallback_reason"] = ""
+                        return parsed
+                    fallback_reason = "native_non_object_json"
+                else:
+                    fallback_reason = f"native_exit_{proc.returncode}"
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+                fallback_reason = f"native_exec_error:{type(exc).__name__}"
+
+    version_ok = bool(expected_version) and expected_version == actual_version
+    corrupted_files: list[dict[str, str]] = []
+    manifest_entries: list[tuple[str, str]] = []
+    errors: list[str] = []
+    scanned_files = 0
+
+    for raw_path in path_strs:
+        target = Path(raw_path)
+        if not target.is_file():
+            errors.append(f"file_not_found:{raw_path}")
+            continue
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            errors.append(f"read_error:{raw_path}:{exc}")
+            continue
+        scanned_files += 1
+        digest = hashlib.sha256(data).hexdigest()
+        manifest_entries.append((raw_path, digest))
+        if len(data) > 0 and all(b == 0 for b in data):
+            corrupted_files.append({"path": raw_path, "reason": "zero_fill_corrupted"})
+        elif b"\x00" in data:
+            corrupted_files.append({"path": raw_path, "reason": "nul_byte_detected"})
+
+    corrupted_files.sort(key=lambda item: item["path"])
+    manifest_entries.sort(key=lambda item: item[0])
+    canonical = "".join(f"{p}:{h}\n" for p, h in manifest_entries)
+    manifest_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    ok = version_ok and len(corrupted_files) == 0 and len(errors) == 0
+
+    return {
+        "ok": ok,
+        "verdict": "pass" if ok else "block",
+        "version_ok": version_ok,
+        "scanned_files": scanned_files,
+        "corrupted_count": len(corrupted_files),
+        "corrupted_files": corrupted_files,
+        "manifest_sha256": manifest_sha256,
+        "errors": errors,
+        "used_native": False,
+        "fallback_reason": fallback_reason,
+    }
+
+
 def scan_nul_canary(scan_roots: Sequence[str | Path]) -> dict[str, Any]:
     """Scan target roots for NUL-byte or zero-fill corruption without file caps.
 
@@ -227,11 +321,18 @@ def scan_nul_canary(scan_roots: Sequence[str | Path]) -> dict[str, Any]:
         for path in sorted(corrupted_by_path)
     ]
 
+    s0_receipt = verify_precut_invariants_s0(
+        "canary",
+        "canary",
+        sorted(str(p) for p in scanned_files),
+    )
+
     return {
         "scanned_roots": [str(r) for r in resolved_roots],
         "scanned_files": len(scanned_files),
         "corrupted_count": len(corrupted_files),
         "corrupted_files": corrupted_files,
+        "s0_receipt": s0_receipt,
     }
 
 
@@ -717,4 +818,5 @@ __all__ = [
     "format_precut_gate_report",
     "run_precut_hard_gate",
     "scan_nul_canary",
+    "verify_precut_invariants_s0",
 ]

@@ -39,14 +39,14 @@ def test_roadmap_contains_zero_banned_file_count_heuristics() -> None:
     assert not re.search(r"len\(\s*files\s*\)\s*>\s*\d+", text)
 
 
-def test_roadmap_model_defaults_match_fractalpus_config() -> None:
-    """Model tier defaults rendered in docs/ROADMAP.md must match fractalpus.config.json."""
+def test_roadmap_model_defaults_reference_canonical_config_without_shadow_literals() -> None:
+    """docs/ROADMAP.md must reference fractalpus.config.json instead of duplicating Gemini slugs."""
     text = ROADMAP_PATH.read_text(encoding="utf-8")
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     models = cfg["models"]
     facts = collect_canonical_facts(REPO_ROOT)
 
+    assert "fractalpus.config.json" in text
+    assert not re.search(r"\bgemini-[0-9a-z-]+", text)
     for tier in ("l0", "l1", "l2", "l3", "worker", "peer_sniper"):
-        expected_model = models[tier]
-        assert expected_model in text, f"Missing {tier} model {expected_model!r} in docs/ROADMAP.md"
-        assert facts["models"][tier] == expected_model
+        assert facts["models"][tier] == models[tier]

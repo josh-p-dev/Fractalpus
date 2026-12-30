@@ -1275,12 +1275,6 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
             return "In Flight"
         return "Planned"
 
-    m_l0 = _model_default(facts, "l0")
-    m_l1 = _model_default(facts, "l1")
-    m_l2 = _model_default(facts, "l2")
-    m_l3 = _model_default(facts, "l3")
-    m_worker = _model_default(facts, "worker")
-    m_peer_sniper = _model_default(facts, "peer_sniper")
     peer_sniper_enabled = bool((facts.get("models") or {}).get("peer_sniper_enabled", False))
     peer_sniper_status = "enabled by default" if peer_sniper_enabled else "disabled by default; opt-in only"
     shift_budgets = facts.get("shift_budgets") if isinstance(facts.get("shift_budgets"), dict) else {}
@@ -1322,7 +1316,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
                 f"**`v{ver}`**",
                 "3-OS Native Ghost Hands & Gen-2 Release Baseline",
                 "**Shipped (Current)**",
-                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates; 3-OS native Ghost Hands; L0 `{m_l0}`, L1 `{m_l1}`, L2 `{m_l2}`, L3 `{m_l3}`, Worker `{m_worker}`, coupling-based 1-hop sniper fast path).",
+                f"Active `v{ver}` baseline (`{cli_count}` CLI commands, `{role_count}` PCP roles, `{skill_count}` skills, `{blood_crate_count}` native Blood crates; 3-OS native Ghost Hands; config-driven model tiers in `fractalpus.config.json`, coupling-based 1-hop sniper fast path).",
             )
         )
     rows.extend([
@@ -1395,7 +1389,7 @@ def _fallback_roadmap_block(version: str, repo: str, facts: dict[str, Any]) -> s
         "",
         "## Authoritative Runtime Defaults ([`fractalpus.config.json`](../fractalpus.config.json))",
         "",
-        f"- **Model Defaults:** `l0`: `{m_l0}`, `l1`: `{m_l1}`, `l2`: `{m_l2}`, `l3`: `{m_l3}`, `l3_subagent` / `worker` / `subagent`: `{m_worker}`, `peer_sniper`: `{m_peer_sniper}` ({peer_sniper_status}).",
+        f"- **Model Defaults:** Resolved from [`fractalpus.config.json`](../fractalpus.config.json) (`models.l0`, `models.l1`, `models.l2`, `models.l3`, `models.l3_subagent` / `models.worker` / `models.subagent`; `models.peer_sniper` {peer_sniper_status}).",
         "- **Topology Routing:** Intelligence-driven by coupling and blast radius (`#unlimited` / `null` concurrency caps across all tiers; zero file-count heuristics).",
         f"- **Shift Budgets:** `{yellow_turns}/{red_turns}` turns (`{yellow_steps}/{red_steps}` steps); `pcp_rotation_compactions`: `{pcp_rotations}`.",
         f"- **Universal Banned Substrings:** {banned_str}.",

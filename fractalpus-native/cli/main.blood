@@ -199,6 +199,13 @@ priv fn smoke_bus_status_fast() -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn smoke_dirty_tile_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
+    provide { std.sys.Stdio.Capture } {
+        let code = dirty_tile_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -266,6 +273,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, st
     if smoke_world_ring_shm() { passed_crates.push("world_ring_shm") }
     if smoke_cli_doctor_fast() { passed_crates.push("cli_doctor_fast") }
     if smoke_bus_status_fast() { passed_crates.push("bus_status_fast") }
+    if smoke_dirty_tile_s0() { passed_crates.push("dirty_tile_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -372,6 +380,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys
         "quality-gates" => fractalpus_quality_gates.run_cli_args_with_fs(tail.view_of()),
         "wire-mesh" => wire_mesh.run_cli_args(tail.view_of()),
         "world-ring-shm" | "world_ring_shm" => world_ring_shm.run_cli(tail),
+        "dirty-tile-s0" | "dirty_tile_s0" => dirty_tile_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

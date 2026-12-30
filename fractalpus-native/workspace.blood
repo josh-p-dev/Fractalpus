@@ -38,6 +38,7 @@ Workspace {
     "world_ring_shm",
     "cli_doctor_fast",
     "bus_status_fast",
+    "dirty_tile_s0",
   ],
   toolchain: "0.0.23",
 }

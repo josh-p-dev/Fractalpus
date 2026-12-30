@@ -1,0 +1,446 @@
+namespace dirty_tile_s0
+
+@derive(std.Json)
+pub struct TileInput {
+    pub col: u64
+    pub row: u64
+    pub hash: str
+}
+
+@derive(std.Json)
+pub struct CachedTileInput {
+    pub col: u64
+    pub row: u64
+    pub hash: str
+    pub updated_at_ms: u64
+    pub ttl_ms: u64
+    pub vision_model: str
+    pub grounding_json: str
+}
+
+@derive(std.Json)
+pub struct DirtyTileOutput {
+    pub col: u64
+    pub row: u64
+    pub hash: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct CachedHitOutput {
+    pub col: u64
+    pub row: u64
+    pub hash: str
+    pub age_ms: u64
+    pub grounding_json: str
+}
+
+@derive(Copy, std.Json)
+pub struct RegionBbox {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+@derive(Copy, std.Json)
+pub struct TileCoord {
+    pub col: u64
+    pub row: u64
+}
+
+@derive(std.Json)
+pub struct WindowInput {
+    pub window_id: str
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    pub frame_hash: str
+}
+
+@derive(std.Json)
+pub struct DirtyWindowOutput {
+    pub window_id: str
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    pub frame_hash: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct DiffFrameResponse {
+    pub ok: bool
+    pub backend: str
+    pub dirty_tiles: Vec<DirtyTileOutput>
+    pub cached_hits: Vec<CachedHitOutput>
+    pub dirty_bboxes: Vec<RegionBbox>
+}
+
+@derive(std.Json)
+pub struct InvalidateResponse {
+    pub ok: bool
+    pub backend: str
+    pub invalidated_tiles: Vec<TileCoord>
+}
+
+@derive(std.Json)
+pub struct IndexWindowsResponse {
+    pub ok: bool
+    pub backend: str
+    pub dirty_windows: Vec<DirtyWindowOutput>
+    pub unchanged_windows: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct DiffFrameRequest {
+    pub op: str
+    pub now_ms: u64
+    pub tile_size: Option<u64>
+    pub tiles: Vec<TileInput>
+    pub cached_tiles: Vec<CachedTileInput>
+}
+
+@derive(std.Json)
+pub struct InvalidateRequest {
+    pub op: str
+    pub tile_size: u64
+    pub regions: Vec<RegionBbox>
+}
+
+@derive(std.Json)
+pub struct IndexWindowsRequest {
+    pub op: str
+    pub tile_size: u64
+    pub windows: Vec<WindowInput>
+    pub prev_windows: Vec<WindowInput>
+}
+
+@derive(std.Json)
+pub struct OpOnlyRequest {
+    pub op: str
+}
+
+priv fn tile_key(col: u64, row: u64) -> str {
+    "${row}:${col}"
+}
+
+priv fn coord_less(a: TileCoord, b: TileCoord) -> bool {
+    if (a.row != b.row) {
+        a.row < b.row
+    } else {
+        a.col < b.col
+    }
+}
+
+priv fn sort_coords(mut coords: Vec<TileCoord>) {
+    let n = coords.len()
+    let i: u64 = 1
+    while (i < n) {
+        let key = coords[i]
+        let j = i
+        while (j > 0 && coord_less(key, coords[j - 1])) {
+            coords[j] = coords[j - 1]
+            j -= 1
+        }
+        coords[j] = key
+        i += 1
+    }
+}
+
+priv fn bbox_less(a: RegionBbox, b: RegionBbox) -> bool {
+    if (a.y != b.y) {
+        a.y < b.y
+    } else {
+        a.x < b.x
+    }
+}
+
+priv fn sort_bboxes(mut bboxes: Vec<RegionBbox>) {
+    let n = bboxes.len()
+    let i: u64 = 1
+    while (i < n) {
+        let key = bboxes[i]
+        let j = i
+        while (j > 0 && bbox_less(key, bboxes[j - 1])) {
+            bboxes[j] = bboxes[j - 1]
+            j -= 1
+        }
+        bboxes[j] = key
+        i += 1
+    }
+}
+
+pub fn build_dirty_bboxes(dirty_tiles: [DirtyTileOutput], tile_size: u64) -> Vec<RegionBbox> {
+    let coords: Vec<TileCoord> = Vec.with_capacity(dirty_tiles.len())
+    for t in dirty_tiles {
+        coords.push(TileCoord { col: t.col, row: t.row })
+    }
+    sort_coords(mut coords)
+
+    let bboxes: Vec<RegionBbox> = []
+    let n = coords.len()
+    let i: u64 = 0
+    while (i < n) {
+        let row = coords[i].row
+        let col_start = coords[i].col
+        let col_end = col_start
+        i += 1
+        while (i < n && coords[i].row == row) {
+            let next_col = coords[i].col
+            if (next_col == col_end) {
+                i += 1
+            } else if (next_col == col_end + 1) {
+                col_end = next_col
+                i += 1
+            } else {
+                break
+            }
+        }
+        bboxes.push(RegionBbox {
+            x: col_start * tile_size
+            y: row * tile_size
+            w: (col_end - col_start + 1) * tile_size
+            h: tile_size
+        })
+    }
+    sort_bboxes(mut bboxes)
+    bboxes
+}
+
+pub fn diff_frame(
+    now_ms: u64,
+    tile_size_opt: Option<u64>,
+    tiles: [TileInput],
+    cached_tiles: [CachedTileInput]
+) -> DiffFrameResponse needs { std.sys.Random } {
+    let tile_size: u64 = if (tile_size_opt is .Some(ts)) {
+        if (ts == 0) { 64 } else { ts }
+    } else {
+        64
+    }
+
+    let cache_map: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => {
+            return DiffFrameResponse {
+                ok: false
+                backend: "blood_s0"
+                dirty_tiles: []
+                cached_hits: []
+                dirty_bboxes: []
+            }
+        }
+    }
+
+    for i in 0..cached_tiles.len() {
+        let c = cached_tiles[i]
+        let k = tile_key(c.col, c.row)
+        cache_map.insert(k, i)
+    }
+
+    let dirty_tiles: Vec<DirtyTileOutput> = []
+    let cached_hits: Vec<CachedHitOutput> = []
+
+    for i in 0..tiles.len() {
+        let t = tiles[i]
+        let k = tile_key(t.col, t.row)
+        let cached_idx_opt: Option<u64> = try {
+            .Some(cache_map.get(k)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+
+        if (cached_idx_opt is .Some(cidx)) {
+            let c = cached_tiles[cidx]
+            let age_ms: u64 = if (now_ms >= c.updated_at_ms) {
+                now_ms - c.updated_at_ms
+            } else {
+                0
+            }
+            if (c.hash != t.hash) {
+                dirty_tiles.push(DirtyTileOutput {
+                    col: t.col
+                    row: t.row
+                    hash: t.hash.clone()
+                    reason: "mutated"
+                })
+            } else if (c.ttl_ms > 0 && age_ms >= c.ttl_ms) {
+                dirty_tiles.push(DirtyTileOutput {
+                    col: t.col
+                    row: t.row
+                    hash: t.hash.clone()
+                    reason: "expired"
+                })
+            } else {
+                cached_hits.push(CachedHitOutput {
+                    col: t.col
+                    row: t.row
+                    hash: t.hash.clone()
+                    age_ms: age_ms
+                    grounding_json: c.grounding_json.clone()
+                })
+            }
+        } else {
+            dirty_tiles.push(DirtyTileOutput {
+                col: t.col
+                row: t.row
+                hash: t.hash.clone()
+                reason: "new"
+            })
+        }
+    }
+
+    let dirty_bboxes = build_dirty_bboxes(dirty_tiles.view_of(), tile_size)
+    DiffFrameResponse {
+        ok: true
+        backend: "blood_s0"
+        dirty_tiles: dirty_tiles
+        cached_hits: cached_hits
+        dirty_bboxes: dirty_bboxes
+    }
+}
+
+pub fn invalidate_regions(tile_size_in: u64, regions: [RegionBbox]) -> InvalidateResponse needs { std.sys.Random } {
+    let tile_size: u64 = if (tile_size_in == 0) { 64 } else { tile_size_in }
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => {
+            return InvalidateResponse {
+                ok: false
+                backend: "blood_s0"
+                invalidated_tiles: []
+            }
+        }
+    }
+
+    let out: Vec<TileCoord> = []
+    for r in regions {
+        if (r.w == 0 || r.h == 0) {
+            continue
+        }
+        let col_start = r.x / tile_size
+        let col_end = (r.x + r.w - 1) / tile_size
+        let row_start = r.y / tile_size
+        let row_end = (r.y + r.h - 1) / tile_size
+        let row = row_start
+        while (row <= row_end) {
+            let col = col_start
+            while (col <= col_end) {
+                let k = tile_key(col, row)
+                if (!seen.contains(k)) {
+                    seen.insert(k, true)
+                    out.push(TileCoord { col: col, row: row })
+                }
+                col += 1
+            }
+            row += 1
+        }
+    }
+
+    sort_coords(mut out)
+    InvalidateResponse {
+        ok: true
+        backend: "blood_s0"
+        invalidated_tiles: out
+    }
+}
+
+pub fn index_windows(windows: [WindowInput], prev_windows: [WindowInput]) -> IndexWindowsResponse needs { std.sys.Random } {
+    let prev_map: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => {
+            return IndexWindowsResponse {
+                ok: false
+                backend: "blood_s0"
+                dirty_windows: []
+                unchanged_windows: []
+            }
+        }
+    }
+
+    for i in 0..prev_windows.len() {
+        let pw = prev_windows[i]
+        prev_map.insert(pw.window_id.clone(), i)
+    }
+
+    let dirty: Vec<DirtyWindowOutput> = []
+    let unchanged: Vec<str> = []
+
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let prev_idx_opt: Option<u64> = try {
+            .Some(prev_map.get(w.window_id)?)
+        } catch {
+            NotFound { .. } => .None
+        }
+
+        if (prev_idx_opt is .Some(pidx)) {
+            let pw = prev_windows[pidx]
+            if (pw.w != w.w || pw.h != w.h) {
+                dirty.push(DirtyWindowOutput {
+                    window_id: w.window_id.clone()
+                    x: w.x
+                    y: w.y
+                    w: w.w
+                    h: w.h
+                    frame_hash: w.frame_hash.clone()
+                    reason: "resized"
+                })
+            } else if (pw.x != w.x || pw.y != w.y) {
+                dirty.push(DirtyWindowOutput {
+                    window_id: w.window_id.clone()
+                    x: w.x
+                    y: w.y
+                    w: w.w
+                    h: w.h
+                    frame_hash: w.frame_hash.clone()
+                    reason: "moved"
+                })
+            } else if (pw.frame_hash != w.frame_hash) {
+                dirty.push(DirtyWindowOutput {
+                    window_id: w.window_id.clone()
+                    x: w.x
+                    y: w.y
+                    w: w.w
+                    h: w.h
+                    frame_hash: w.frame_hash.clone()
+                    reason: "mutated"
+                })
+            } else {
+                unchanged.push(w.window_id.clone())
+            }
+        } else {
+            dirty.push(DirtyWindowOutput {
+                window_id: w.window_id.clone()
+                x: w.x
+                y: w.y
+                w: w.w
+                h: w.h
+                frame_hash: w.frame_hash.clone()
+                reason: "new"
+            })
+        }
+    }
+
+    IndexWindowsResponse {
+        ok: true
+        backend: "blood_s0"
+        dirty_windows: dirty
+        unchanged_windows: unchanged
+    }
+}

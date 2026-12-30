@@ -1,0 +1,69 @@
+namespace dirty_tile_s0
+
+test "diff_frame and bboxes" {
+    provide { std.sys.Host } {
+        let tiles: Vec<TileInput> = [
+            TileInput { col: 0, row: 0, hash: "h0" }
+            TileInput { col: 1, row: 0, hash: "h1_new" }
+            TileInput { col: 2, row: 0, hash: "h2" }
+            TileInput { col: 3, row: 0, hash: "h3" }
+            TileInput { col: 0, row: 1, hash: "h_exp" }
+        ]
+        let cached: Vec<CachedTileInput> = [
+            CachedTileInput { col: 0, row: 0, hash: "h0", updated_at_ms: 900, ttl_ms: 500, vision_model: "jev", grounding_json: "{\"ok\":true}" }
+            CachedTileInput { col: 1, row: 0, hash: "h1_old", updated_at_ms: 900, ttl_ms: 500, vision_model: "jev", grounding_json: "{}" }
+            CachedTileInput { col: 0, row: 1, hash: "h_exp", updated_at_ms: 100, ttl_ms: 500, vision_model: "jev", grounding_json: "{}" }
+        ]
+        let resp = diff_frame(1000, .Some(64), tiles.view_of(), cached.view_of())
+        assert(resp.ok)
+        assert(resp.cached_hits.len() == 1)
+        assert(resp.cached_hits[0].age_ms == 100)
+        assert(resp.dirty_tiles.len() == 4)
+        // Row 0: cols 1, 2, 3 -> contiguous bbox x=64, y=0, w=192, h=64
+        // Row 1: col 0 -> bbox x=0, y=64, w=64, h=64
+        assert(resp.dirty_bboxes.len() == 2)
+        assert(resp.dirty_bboxes[0].x == 64 && resp.dirty_bboxes[0].y == 0 && resp.dirty_bboxes[0].w == 192 && resp.dirty_bboxes[0].h == 64)
+        assert(resp.dirty_bboxes[1].x == 0 && resp.dirty_bboxes[1].y == 64 && resp.dirty_bboxes[1].w == 64 && resp.dirty_bboxes[1].h == 64)
+    }
+}
+
+test "invalidate regions" {
+    provide { std.sys.Host } {
+        let regions: Vec<RegionBbox> = [
+            RegionBbox { x: 0, y: 0, w: 65, h: 64 }
+            RegionBbox { x: 32, y: 0, w: 32, h: 64 }
+        ]
+        let resp = invalidate_regions(64, regions.view_of())
+        assert(resp.ok)
+        assert(resp.invalidated_tiles.len() == 2)
+        assert(resp.invalidated_tiles[0].col == 0 && resp.invalidated_tiles[0].row == 0)
+        assert(resp.invalidated_tiles[1].col == 1 && resp.invalidated_tiles[1].row == 0)
+    }
+}
+
+test "index windows" {
+    provide { std.sys.Host } {
+        let prev: Vec<WindowInput> = [
+            WindowInput { window_id: "same", x: 0, y: 0, w: 100, h: 100, frame_hash: "a" }
+            WindowInput { window_id: "moved", x: 0, y: 0, w: 100, h: 100, frame_hash: "b" }
+            WindowInput { window_id: "resized", x: 0, y: 0, w: 100, h: 100, frame_hash: "c" }
+            WindowInput { window_id: "mutated", x: 0, y: 0, w: 100, h: 100, frame_hash: "d1" }
+        ]
+        let curr: Vec<WindowInput> = [
+            WindowInput { window_id: "same", x: 0, y: 0, w: 100, h: 100, frame_hash: "a" }
+            WindowInput { window_id: "moved", x: 10, y: 0, w: 100, h: 100, frame_hash: "b" }
+            WindowInput { window_id: "resized", x: 0, y: 0, w: 120, h: 100, frame_hash: "c" }
+            WindowInput { window_id: "mutated", x: 0, y: 0, w: 100, h: 100, frame_hash: "d2" }
+            WindowInput { window_id: "brand_new", x: 5, y: 5, w: 50, h: 50, frame_hash: "e" }
+        ]
+        let resp = index_windows(curr.view_of(), prev.view_of())
+        assert(resp.ok)
+        assert(resp.unchanged_windows.len() == 1)
+        assert(resp.unchanged_windows[0] == "same")
+        assert(resp.dirty_windows.len() == 4)
+        assert(resp.dirty_windows[0].reason == "moved")
+        assert(resp.dirty_windows[1].reason == "resized")
+        assert(resp.dirty_windows[2].reason == "mutated")
+        assert(resp.dirty_windows[3].reason == "new")
+    }
+}

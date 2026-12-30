@@ -26,6 +26,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from fractalpus.ghost_hands.visual_delta_bridge import (
+    VisualDeltaCache,
+    WindowCaptureIndexer,
+    WindowCaptureRegion,
+    compute_tile_hash,
+)
+
 try:
     from PIL import Image as _PILImage
 except ImportError:  # pragma: no cover - optional runtime dependency
@@ -944,6 +951,74 @@ class VisualMetacognitionRouter:
 # ---------------------------------------------------------------------------
 
 
+def filter_dirty_items(
+    items: Sequence[Any],
+    *,
+    delta_cache: VisualDeltaCache | None = None,
+    window_indexer: WindowCaptureIndexer | None = None,
+    surface_id: str = "optical_sieve",
+) -> tuple[list[Any], int]:
+    """Filter unchanged items/tiles/windows before Wave-0/Wave-1 scoring.
+
+    Returns ``(dirty_items, skipped_count)`` with zero cost when unchanged.
+    """
+    if not items or (delta_cache is None and window_indexer is None):
+        return list(items), 0
+
+    if window_indexer is not None:
+        regions: list[WindowCaptureRegion] = []
+        item_by_id: dict[str, Any] = {}
+        for idx, item in enumerate(items):
+            item_id, payload = _unpack_item(item, idx)
+            if isinstance(payload, (bytes, bytearray, memoryview)):
+                frame_hash = compute_tile_hash(payload)
+            else:
+                frame_hash = compute_tile_hash(repr(payload).encode("utf-8"))
+            x = int(getattr(item, "x", 0) or (item.get("x", 0) if isinstance(item, Mapping) else 0))
+            y = int(getattr(item, "y", 0) or (item.get("y", 0) if isinstance(item, Mapping) else 0))
+            w = int(getattr(item, "w", 0) or (item.get("w", 0) if isinstance(item, Mapping) else 0))
+            h = int(getattr(item, "h", 0) or (item.get("h", 0) if isinstance(item, Mapping) else 0))
+            regions.append(
+                WindowCaptureRegion(
+                    window_id=item_id,
+                    x=x,
+                    y=y,
+                    w=w,
+                    h=h,
+                    frame_hash=frame_hash,
+                )
+            )
+            item_by_id[item_id] = item
+        idx_res = window_indexer.index_windows(regions)
+        dirty_items = [item_by_id[entry.window_id] for entry in idx_res.dirty_windows]
+        return dirty_items, idx_res.skipped_count
+
+    assert delta_cache is not None
+    dirty_items = []
+    skipped = 0
+    for idx, item in enumerate(items):
+        item_id, payload = _unpack_item(item, idx)
+        if isinstance(payload, (bytes, bytearray, memoryview)):
+            raw = bytes(payload)
+        else:
+            raw = repr(payload).encode("utf-8")
+        # Pack raw bytes into minimal 4-byte RGBA pixels for tile diffing
+        pixel_count = max(1, (len(raw) + 3) // 4)
+        padded = raw + b"\x00" * (pixel_count * 4 - len(raw))
+        delta = delta_cache.process_frame(
+            f"{surface_id}:{item_id}",
+            padded,
+            pixel_count,
+            1,
+            channels=4,
+        )
+        if delta.cache_misses > 0:
+            dirty_items.append(item)
+        else:
+            skipped += 1
+    return dirty_items, skipped
+
+
 class MassOpticalSieve:
     """End-to-end adaptive mass visual & text sieve orchestrator."""
 
@@ -975,10 +1050,26 @@ class MassOpticalSieve:
         wave1_scorer_fn: Callable[[dict[str, Any]], float] | None = None,
         calibration_scores: Sequence[float] | None = None,
         calibration_labels: Sequence[int] | None = None,
+        delta_cache: VisualDeltaCache | None = None,
+        window_indexer: WindowCaptureIndexer | None = None,
+        skip_unchanged: bool = False,
+        surface_id: str = "optical_sieve",
     ) -> dict[str, Any]:
+        # 0. Optional dirty-tile / window-region pre-filtering ($0 / sub-ms)
+        dirty_tile_skipped = 0
+        if skip_unchanged or delta_cache is not None or window_indexer is not None:
+            active_items, dirty_tile_skipped = filter_dirty_items(
+                items,
+                delta_cache=delta_cache,
+                window_indexer=window_indexer,
+                surface_id=surface_id,
+            )
+        else:
+            active_items = list(items)
+
         # 1. Mandatory pilot calibration
         pilot = run_pilot_calibration(
-            items,
+            active_items,
             scorer_fn=pilot_scorer_fn,
             pilot_size=self.pilot_size,
             cell_width_px=self.cell_width,
@@ -989,7 +1080,7 @@ class MassOpticalSieve:
         telemetry = BoardTelemetry(
             entropy=0.4,
             edge_density=0.35,
-            candidate_count=len(items),
+            candidate_count=len(active_items),
             mean_cell_width_px=self.cell_width,
             estimated_prevalence=pilot.estimated_prevalence,
         )
@@ -998,7 +1089,7 @@ class MassOpticalSieve:
         # 3. Cost estimate
         grid = (4, 4) if route == "direct_packed_4x4" else (5, 5)
         cost_estimate = estimate_mass_sieve_cost(
-            len(items),
+            len(active_items),
             mode=self.mode,
             prevalence=pilot.estimated_prevalence,
             cell_width=self.cell_width,
@@ -1018,7 +1109,7 @@ class MassOpticalSieve:
         candidates: list[tuple[str, float]] = []
         wave0_calls = 0
         if wave0_scorer_fn is not None:
-            for idx, item in enumerate(items):
+            for idx, item in enumerate(active_items):
                 item_id, _ = _unpack_item(item, idx)
                 score = float(wave0_scorer_fn(item))
                 wave0_calls += 1
@@ -1060,6 +1151,7 @@ class MassOpticalSieve:
                 "wave0": wave0_calls,
                 "wave1": wave1_calls,
             },
+            "dirty_tile_skipped": dirty_tile_skipped,
             "honesty_status": "implemented_unverified_live",
         }
 
@@ -1084,6 +1176,7 @@ __all__ = [
     "companion_noul_choice_lbf",
     "conformal_e_value",
     "estimate_mass_sieve_cost",
+    "filter_dirty_items",
     "run_pilot_calibration",
     "split_crc_threshold",
     "vovk_wang_average",

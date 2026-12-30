@@ -41,6 +41,7 @@ Workspace {
     "dirty_tile_s0",
     "proc_hygiene_s0",
     "input_lease_arbiter",
+    "world_state_delta_s0",
   ],
   toolchain: "0.0.23",
 }

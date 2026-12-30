@@ -1,0 +1,403 @@
+/// Deterministic priority-ordered truncation and JSON/Markdown rendering for
+/// C5 Arrival Tablets emitted by `cartographer`.
+namespace architect
+
+priv fn cart_push_str_array(mut out: std.bytes.Bytes, key: str, items: Vec<str>) {
+    out.push_byte(44u8)
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn cart_push_cmd_json(mut out: std.bytes.Bytes, cmd: view CommandSpec) {
+    out.push_byte(123u8)
+    push_json_key_str(mut out, true, "cwd", cmd.cwd)
+    cart_push_str_array(mut out, "argv", cmd.argv)
+    push_json_key_str(mut out, false, "confidence", cmd.confidence)
+    out.push_byte(125u8)
+}
+
+priv fn cart_push_cmd_array_json(mut out: std.bytes.Bytes, key: str, cmds: Vec<CommandSpec>) {
+    out.push_byte(44u8)
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    for i in 0u64..cmds.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let cmd: view CommandSpec = cmds[i]
+        cart_push_cmd_json(mut out, cmd)
+    }
+    out.push_byte(93u8)
+}
+
+priv fn cart_encode_tablet_json(t: C5ArrivalTablet) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte(123u8)
+    push_json_key_str(mut out, true, "schema_version", t.schema_version)
+    push_json_key_str(mut out, false, "analysis_mode", t.analysis_mode)
+    push_json_key_str(mut out, false, "repo_label", t.repo_label)
+    push_json_key_u64(mut out, false, "files_scanned", t.files_scanned)
+    push_json_key_bool(mut out, false, "incomplete_scan", t.incomplete_scan)
+    push_json_key_u64(mut out, false, "swarm_parallelism_score", t.swarm_parallelism_score)
+    push_json_key_str(mut out, false, "parallelism_band", t.parallelism_band)
+    push_json_key_f64(mut out, false, "amdahl_serial_fraction_est", t.amdahl_serial_fraction_est)
+    cart_push_str_array(mut out, "stacks", t.stacks)
+    cart_push_cmd_array_json(mut out, "build_commands", t.build_commands)
+    cart_push_cmd_array_json(mut out, "test_commands", t.test_commands)
+    out.push_str(",\"recommended_verify_cmd\":")
+    match t.recommended_verify_cmd {
+        .Some(cmd) => {
+            let cv: view CommandSpec = cmd
+            cart_push_cmd_json(mut out, cv)
+        },
+        .None => out.push_str("null"),
+    }
+
+    out.push_str(",\"entrypoints\":[")
+    for i in 0u64..t.entrypoints.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let ep: view EntrypointSummary = t.entrypoints[i]
+        out.push_byte(123u8)
+        push_json_key_str(mut out, true, "path", ep.path)
+        push_json_key_str(mut out, false, "language", ep.language)
+        push_json_key_u64(mut out, false, "lines", ep.lines)
+        cart_push_str_array(mut out, "symbols", ep.symbols)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    push_json_key_bool(mut out, false, "entrypoints_are_fallback", t.entrypoints_are_fallback)
+
+    out.push_str(",\"hot_hubs\":[")
+    for i in 0u64..t.hot_hubs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let hub: view HotHub = t.hot_hubs[i]
+        out.push_byte(123u8)
+        push_json_key_str(mut out, true, "path", hub.path)
+        push_json_key_str(mut out, false, "language", hub.language)
+        push_json_key_u64(mut out, false, "lines", hub.lines)
+        push_json_key_u64(mut out, false, "import_fan_in", hub.import_fan_in)
+        push_json_key_f64(mut out, false, "contention_score", hub.contention_score)
+        push_json_key_bool(mut out, false, "is_dispatch_hub", hub.is_dispatch_hub)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    out.push_str(",\"module_clusters\":[")
+    for i in 0u64..t.module_clusters.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let cl: view ModuleCluster = t.module_clusters[i]
+        out.push_byte(123u8)
+        push_json_key_str(mut out, true, "name", cl.name)
+        push_json_key_u64(mut out, false, "file_count", cl.file_count)
+        push_json_key_u64(mut out, false, "total_lines", cl.total_lines)
+        push_json_key_str(mut out, false, "primary_language", cl.primary_language)
+        push_json_key_u64(mut out, false, "cross_edges", cl.cross_edges)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    cart_push_str_array(mut out, "test_roots", t.test_roots)
+    cart_push_str_array(mut out, "safety_landmarks", t.safety_landmarks)
+    push_json_key_bool(mut out, false, "truncated", t.truncated)
+    push_json_key_u64(mut out, false, "byte_budget", t.byte_budget)
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+priv fn cart_trim_step(mut t: C5ArrivalTablet, step: u64) -> bool {
+    if step == 0u64 {
+        for ep in mut t.entrypoints {
+            if ep.symbols.len() > 3u64 {
+                ep.symbols.truncate(3u64)
+            }
+        }
+        return true
+    }
+    if step == 1u64 {
+        for ep in mut t.entrypoints {
+            if ep.symbols.len() > 1u64 {
+                ep.symbols.truncate(1u64)
+            }
+        }
+        return true
+    }
+    if step == 2u64 {
+        if t.safety_landmarks.len() > 4u64 { t.safety_landmarks.truncate(4u64) }
+        return true
+    }
+    if step == 3u64 {
+        if t.module_clusters.len() > 6u64 { t.module_clusters.truncate(6u64) }
+        return true
+    }
+    if step == 4u64 {
+        for ep in mut t.entrypoints {
+            ep.symbols.truncate(0u64)
+        }
+        return true
+    }
+    if step == 5u64 {
+        if t.entrypoints.len() > 5u64 { t.entrypoints.truncate(5u64) }
+        return true
+    }
+    if step == 6u64 {
+        if t.hot_hubs.len() > 5u64 { t.hot_hubs.truncate(5u64) }
+        return true
+    }
+    if step == 7u64 {
+        t.safety_landmarks.truncate(0u64)
+        return true
+    }
+    if step == 8u64 {
+        if t.module_clusters.len() > 3u64 { t.module_clusters.truncate(3u64) }
+        return true
+    }
+    if step == 9u64 {
+        if t.entrypoints.len() > 2u64 { t.entrypoints.truncate(2u64) }
+        if t.hot_hubs.len() > 3u64 { t.hot_hubs.truncate(3u64) }
+        return true
+    }
+    if step == 10u64 {
+        t.module_clusters.truncate(0u64)
+        return true
+    }
+    if step == 11u64 {
+        t.entrypoints.truncate(0u64)
+        if t.hot_hubs.len() > 1u64 { t.hot_hubs.truncate(1u64) }
+        return true
+    }
+    if step == 12u64 {
+        t.hot_hubs.truncate(0u64)
+        if t.test_roots.len() > 2u64 { t.test_roots.truncate(2u64) }
+        if t.build_commands.len() > 1u64 { t.build_commands.truncate(1u64) }
+        if t.test_commands.len() > 1u64 { t.test_commands.truncate(1u64) }
+        return true
+    }
+    if step == 13u64 {
+        t.test_roots.truncate(0u64)
+        t.build_commands.truncate(0u64)
+        t.test_commands.truncate(0u64)
+        if t.stacks.len() > 2u64 { t.stacks.truncate(2u64) }
+        return true
+    }
+    if step == 14u64 {
+        t.stacks.truncate(0u64)
+        t.repo_label = cart_truncate_utf8(t.repo_label, 48u64)
+        t.recommended_verify_cmd = .None
+        return true
+    }
+    if step == 15u64 {
+        t.repo_label = cart_truncate_utf8(t.repo_label, 16u64)
+        t.recommended_verify_cmd = .None
+        return true
+    }
+    false
+}
+
+pub fn render_tablet_json(tablet: C5ArrivalTablet, max_bytes: u64) -> str fails { CartographError } {
+    if !validate_budget(max_bytes, true) {
+        fail .InvalidBudget { message: "JSON tablet byte budget must be between 96 and 4096 bytes" }
+    }
+    let t = tablet.clone()
+    cart_sanitize_tablet(mut t)
+    t.byte_budget = max_bytes
+    let encoded = cart_encode_tablet_json(t)
+    if encoded.len() <= max_bytes {
+        return encoded
+    }
+
+    t.truncated = true
+    let step: u64 = 0u64
+    while cart_trim_step(mut t, step) {
+        let candidate = cart_encode_tablet_json(t)
+        if candidate.len() <= max_bytes {
+            return candidate
+        }
+        step = step + 1u64
+    }
+
+    // Schema-preserving compact fallback preserving incomplete_scan (81-82 bytes <= MIN_JSON_TABLET_BYTES = 96).
+    if t.incomplete_scan {
+        "{\"schema_version\":\"c5.arrival_tablet.v2\",\"incomplete_scan\":true,\"truncated\":true}"
+    } else {
+        "{\"schema_version\":\"c5.arrival_tablet.v2\",\"incomplete_scan\":false,\"truncated\":true}"
+    }
+}
+
+priv fn cart_join_md_escaped(items: Vec<str>) -> str {
+    if items.is_empty() {
+        return "none"
+    }
+    let escaped: Vec<str> = []
+    for i in 0u64..items.len() {
+        escaped.push(cart_escape_md(items[i]))
+    }
+    std.text.join(escaped, ", ")
+}
+
+priv fn cart_format_cmd_md(cmd: view CommandSpec) -> str {
+    let parts: Vec<str> = []
+    for i in 0u64..cmd.argv.len() {
+        parts.push(cart_sanitize_control(cmd.argv[i]))
+    }
+    let joined = std.text.join(parts, " ")
+    let cmd_span = cart_format_code_span_md(joined)
+    let cwd_span = cart_format_code_span_md(cmd.cwd)
+    let conf_esc = cart_escape_md(cmd.confidence)
+    "$cmd_span (cwd: $cwd_span, confidence: $conf_esc)"
+}
+
+priv fn cart_join_cmds_md(cmds: Vec<CommandSpec>) -> str {
+    let formatted: Vec<str> = []
+    for i in 0u64..cmds.len() {
+        let cmd: view CommandSpec = cmds[i]
+        formatted.push(cart_format_cmd_md(cmd))
+    }
+    std.text.join(formatted, "; ")
+}
+
+priv fn cart_encode_tablet_md(t: C5ArrivalTablet) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("# C5 Arrival Tablet: ")
+    out.push_str(cart_escape_md(t.repo_label))
+    out.push_str("\n- Summary: files=")
+    out.push_u64(t.files_scanned)
+    if t.incomplete_scan {
+        out.push_str(" (incomplete)")
+    }
+    out.push_str(" | parallelism=")
+    out.push_u64(t.swarm_parallelism_score)
+    out.push_str("/100 (")
+    out.push_str(cart_escape_md(t.parallelism_band))
+    out.push_str(") | serial=")
+    out.push_str(std.json.encode(t.amdahl_serial_fraction_est))
+    out.push_str(" | stacks=")
+    out.push_str(cart_join_md_escaped(t.stacks))
+
+    let has_rec = t.recommended_verify_cmd.is_some()
+    if has_rec || !t.build_commands.is_empty() || !t.test_commands.is_empty() {
+        out.push_str("\n## Verification")
+        match t.recommended_verify_cmd {
+            .Some(cmd) => {
+                let cv: view CommandSpec = cmd
+                out.push_str("\n- Recommended: ")
+                out.push_str(cart_format_cmd_md(cv))
+            },
+            .None => (),
+        }
+        if !t.build_commands.is_empty() {
+            out.push_str("\n- Build: ")
+            out.push_str(cart_join_cmds_md(t.build_commands))
+        }
+        if !t.test_commands.is_empty() {
+            out.push_str("\n- Test: ")
+            out.push_str(cart_join_cmds_md(t.test_commands))
+        }
+    }
+
+    if !t.entrypoints.is_empty() {
+        if t.entrypoints_are_fallback {
+            out.push_str("\n## Candidate Files (Fallback Entrypoints)")
+        } else {
+            out.push_str("\n## Entrypoints")
+        }
+        for i in 0u64..t.entrypoints.len() {
+            let ep: view EntrypointSummary = t.entrypoints[i]
+            out.push_str("\n- ")
+            out.push_str(cart_format_code_span_md(ep.path))
+            out.push_str(" (")
+            out.push_str(cart_escape_md(ep.language))
+            out.push_str(", ")
+            out.push_u64(ep.lines)
+            out.push_str("L)")
+            if !ep.symbols.is_empty() {
+                out.push_str(": ")
+                out.push_str(cart_join_md_escaped(ep.symbols))
+            }
+        }
+    }
+
+    if !t.hot_hubs.is_empty() {
+        out.push_str("\n## Hot Hubs")
+        for i in 0u64..t.hot_hubs.len() {
+            let hub: view HotHub = t.hot_hubs[i]
+            out.push_str("\n- ")
+            out.push_str(cart_format_code_span_md(hub.path))
+            out.push_str(" (fan_in=")
+            out.push_u64(hub.import_fan_in)
+            out.push_str(", score=")
+            out.push_str(std.json.encode(hub.contention_score))
+            if hub.is_dispatch_hub {
+                out.push_str(", dispatch_hub")
+            }
+            out.push_byte(41u8)
+        }
+    }
+
+    if !t.module_clusters.is_empty() {
+        out.push_str("\n## Module Clusters")
+        for i in 0u64..t.module_clusters.len() {
+            let cl: view ModuleCluster = t.module_clusters[i]
+            out.push_str("\n- ")
+            out.push_str(cart_format_code_span_md(cl.name))
+            out.push_str(": ")
+            out.push_u64(cl.file_count)
+            out.push_str(" files, ")
+            out.push_u64(cl.total_lines)
+            out.push_str("L (")
+            out.push_str(cart_escape_md(cl.primary_language))
+            out.push_str(", xedges=")
+            out.push_u64(cl.cross_edges)
+            out.push_byte(41u8)
+        }
+    }
+
+    if !t.test_roots.is_empty() {
+        out.push_str("\n## Tests\n- ")
+        out.push_str(cart_join_md_escaped(t.test_roots))
+    }
+
+    if !t.safety_landmarks.is_empty() {
+        out.push_str("\n## Landmarks\n- ")
+        out.push_str(cart_join_md_escaped(t.safety_landmarks))
+    }
+
+    if t.truncated {
+        out.push_str("\n_[truncated to budget]_")
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn render_tablet_markdown(tablet: C5ArrivalTablet, max_bytes: u64) -> str fails { CartographError } {
+    if !validate_budget(max_bytes, false) {
+        fail .InvalidBudget { message: "Markdown tablet byte budget must be between 48 and 4096 bytes" }
+    }
+    let t = tablet.clone()
+    cart_sanitize_tablet(mut t)
+    t.byte_budget = max_bytes
+    let last_md = cart_encode_tablet_md(t)
+    if last_md.len() <= max_bytes {
+        return last_md
+    }
+
+    t.truncated = true
+    let step: u64 = 0u64
+    while cart_trim_step(mut t, step) {
+        last_md = cart_encode_tablet_md(t)
+        if last_md.len() <= max_bytes {
+            return last_md
+        }
+        step = step + 1u64
+    }
+
+    let suffix = if t.incomplete_scan {
+        "\n...[incomplete][truncated]"
+    } else {
+        "\n...[truncated]"
+    }
+    let prefix = cart_truncate_utf8(last_md, max_bytes - suffix.len())
+    "$prefix$suffix"
+}

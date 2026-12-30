@@ -1,0 +1,782 @@
+/// Manifest, build/test command, test root, and safety landmark discovery
+/// (Cargo, pyproject, package.json, go.mod, Blood, CMake, Makefile, Godot) for `cartographer`.
+namespace architect
+
+priv fn cart_is_lockfile(name: str) -> bool {
+    name == "Cargo.lock"
+        || name == "package-lock.json"
+        || name == "pnpm-lock.yaml"
+        || name == "yarn.lock"
+        || name == "bun.lock"
+        || name == "bun.lockb"
+        || name == "poetry.lock"
+        || name == "uv.lock"
+        || name == "go.sum"
+        || name == "package.lock"
+}
+
+priv fn cart_is_safety_landmark(name: str) -> bool {
+    name == "AGENTS.md"
+        || name == "CLAUDE.md"
+        || name == "SECURITY.md"
+        || name == "CODEOWNERS"
+        || name == ".pre-commit-config.yaml"
+        || name == "blood-lint.json"
+        || name == "rust-toolchain.toml"
+        || name == ".gitlab-ci.yml"
+        || name == "Dockerfile"
+        || name == "docker-compose.yml"
+        || name == ".env.example"
+}
+
+priv fn cart_entries_has_file(entries: Vec<std.sys.DirEntry>, target: str) -> bool {
+    for i in 0u64..entries.len() {
+        let e: view std.sys.DirEntry = entries[i]
+        if e.kind is .File && e.name == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cart_entries_has_dir(entries: Vec<std.sys.DirEntry>, target: str) -> bool {
+    for i in 0u64..entries.len() {
+        let e: view std.sys.DirEntry = entries[i]
+        if e.kind is .Dir && e.name == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cart_detect_node_pm_opt(entries: Vec<std.sys.DirEntry>) -> Option<str> {
+    if cart_entries_has_file(entries, "pnpm-lock.yaml") {
+        .Some("pnpm")
+    } else if cart_entries_has_file(entries, "yarn.lock") {
+        .Some("yarn")
+    } else if cart_entries_has_file(entries, "bun.lock")
+        || cart_entries_has_file(entries, "bun.lockb") {
+        .Some("bun")
+    } else if cart_entries_has_file(entries, "package-lock.json")
+        || cart_entries_has_file(entries, "npm-shrinkwrap.json") {
+        .Some("npm")
+    } else {
+        .None
+    }
+}
+
+priv fn cart_parse_package_manager_field(obj: view std.json.Value) -> Option<str> {
+    match std.json.Value.get_view(obj, "packageManager") {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(raw) => {
+                    let low = ascii_lower(raw.trim())
+                    let name = match find_byte_from(low, 64u8, 0u64) {
+                        .Some(at_pos) => strip_ws(slice_str(low, 0u64, at_pos)),
+                        .None => low,
+                    }
+                    if name == "pnpm" || name == "yarn" || name == "bun" || name == "npm" {
+                        .Some(name)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn cart_make_cmd(subdir: str, argv: Vec<str>, confidence: str) -> Option<CommandSpec> {
+    let cwd = if subdir.is_empty() { "." } else { subdir.clone() }
+    if !cart_is_safe_cmd_cwd(cwd) {
+        return .None
+    }
+    .Some(CommandSpec { cwd, argv: argv.clone(), confidence: confidence.clone() })
+}
+
+priv fn cart_push_unique_cmd(
+    mut cmds: Vec<CommandSpec>,
+    mut seen: std.SecureMap<str, bool>,
+    cmd_opt: Option<CommandSpec>,
+) {
+    let cmd = match cmd_opt {
+        .Some(c) => c,
+        .None => return,
+    }
+    let key_b = std.bytes.Bytes.new()
+    key_b.push_str(cmd.cwd)
+    key_b.push_byte(31u8)
+    for i in 0u64..cmd.argv.len() {
+        if i > 0u64 { key_b.push_byte(31u8) }
+        key_b.push_str(cmd.argv[i])
+    }
+    let key = key_b.to_str() ?? ""
+    if seen.contains_str(key) {
+        return
+    }
+    seen.insert(key, true)
+    cmds.push(cmd.clone())
+}
+
+pub fn cart_confidence_rank(conf: str) -> u64 {
+    if conf == "high" {
+        3u64
+    } else if conf == "medium" {
+        2u64
+    } else if conf == "low" {
+        1u64
+    } else {
+        0u64
+    }
+}
+
+pub fn cart_pick_best_cmd(cmds: Vec<CommandSpec>) -> Option<CommandSpec> {
+    if cmds.is_empty() {
+        return .None
+    }
+    let best_idx: u64 = 0u64
+    let best_rank = cart_confidence_rank(cmds[0u64].confidence)
+    for i in 1u64..cmds.len() {
+        let r = cart_confidence_rank(cmds[i].confidence)
+        if r > best_rank {
+            best_rank = r
+            best_idx = i
+        }
+    }
+    .Some(cmds[best_idx].clone())
+}
+
+priv fn cart_json_has_nonempty_str(obj: view std.json.Value, field: str) -> bool {
+    match std.json.Value.get_view(obj, field) {
+        .Some(v) => {
+            match v.as_str() {
+                .Some(s) => !s.trim().is_empty(),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn cart_inspect_package_json(
+    full_path: str,
+    subdir: str,
+    local_pm: Option<str>,
+    inherited_pm: Option<str>,
+    mut build_cmds: Vec<CommandSpec>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<CommandSpec>,
+    mut seen_test: std.SecureMap<str, bool>,
+    mut total_input_bytes: u64,
+    mut incomplete: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    let text = match cart_read_text_bounded(full_path, mut total_input_bytes, mut incomplete) {
+        .Some(t) => t,
+        .None => return local_pm.clone(),
+    }
+    if text.trim().is_empty() {
+        incomplete = true
+        return local_pm.clone()
+    }
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            incomplete = true
+            return local_pm.clone()
+        },
+    }
+    if !(parsed is .Object) {
+        incomplete = true
+        return local_pm.clone()
+    }
+    let explicit_pm = cart_parse_package_manager_field(parsed)
+    let pm = match explicit_pm {
+        .Some(p) => p.clone(),
+        .None => match local_pm {
+            .Some(p) => p.clone(),
+            .None => match inherited_pm {
+                .Some(p) => p.clone(),
+                .None => "npm",
+            },
+        },
+    }
+    let scripts = std.json.Value.get_view(parsed, "scripts")
+    match scripts {
+        .Some(s_val) => {
+            if cart_json_has_nonempty_str(s_val, "test") {
+                let argv: Vec<str> = if pm == "bun" {
+                    ["bun", "run", "test"]
+                } else {
+                    [pm.clone(), "test"]
+                }
+                cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, argv, "medium"))
+            }
+            if cart_json_has_nonempty_str(s_val, "build") {
+                let argv: Vec<str> = [pm.clone(), "run", "build"]
+                cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, argv, "medium"))
+            }
+            if cart_json_has_nonempty_str(s_val, "lint") {
+                let argv: Vec<str> = [pm.clone(), "run", "lint"]
+                cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, argv, "medium"))
+            }
+        },
+        .None => (),
+    }
+    match explicit_pm {
+        .Some(p) => .Some(p),
+        .None => local_pm.clone(),
+    }
+}
+
+priv fn cart_is_make_target(line: str, target: str) -> bool {
+    if !line.starts_with(target) {
+        return false
+    }
+    let n = line.len()
+    let p = target.len()
+    while p < n && (line.byte(p) == 32u8 || line.byte(p) == 9u8) {
+        p = p + 1u64
+    }
+    if p >= n || line.byte(p) != 58u8 {
+        return false
+    }
+    let colons: u64 = 0u64
+    while p < n && line.byte(p) == 58u8 {
+        colons = colons + 1u64
+        p = p + 1u64
+    }
+    if p < n && line.byte(p) == 61u8 {
+        return false
+    }
+    colons <= 2u64
+}
+
+priv fn cart_inspect_makefile(
+    full_path: str,
+    subdir: str,
+    mut build_cmds: Vec<CommandSpec>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<CommandSpec>,
+    mut seen_test: std.SecureMap<str, bool>,
+    mut total_input_bytes: u64,
+    mut incomplete: bool,
+) needs { std.sys.Fs } {
+    let text = match cart_read_text_bounded(full_path, mut total_input_bytes, mut incomplete) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let lines = split_lines_vec(text)
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if cart_is_make_target(line, "test") {
+            cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["make", "test"], "high"))
+        } else if cart_is_make_target(line, "check") {
+            cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["make", "check"], "high"))
+        } else if cart_is_make_target(line, "build") {
+            cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["make", "build"], "high"))
+        }
+    }
+}
+
+priv fn cart_toml_section_header(trimmed: str) -> str {
+    let no_comment = match find_byte_from(trimmed, 35u8, 0u64) {
+        .Some(pos) => strip_ws(slice_str(trimmed, 0u64, pos)),
+        .None => trimmed.clone(),
+    }
+    if no_comment.len() < 3u64
+        || no_comment.byte(0u64) != 91u8
+        || no_comment.byte(no_comment.len() - 1u64) != 93u8 {
+        return ""
+    }
+    strip_ws(slice_str(no_comment, 1u64, no_comment.len() - 1u64))
+}
+
+priv fn cart_toml_matches_tool(trimmed: str, tool: str) -> bool {
+    let sec = cart_toml_section_header(trimmed)
+    if sec.is_empty() {
+        return false
+    }
+    let parts = sec.split(".")
+    if parts.len() < 2u64 {
+        return false
+    }
+    strip_ws(parts[0u64]) == "tool" && strip_ws(parts[1u64]) == tool
+}
+
+priv fn cart_toml_advance_ml_state(line: str, ml_mode: u8) -> u8 {
+    let n = line.len()
+    let p: u64 = 0u64
+    let mode = ml_mode
+    while p < n {
+        if mode == 0u8 {
+            let b = line.byte(p)
+            if b == 35u8 {
+                break
+            } else if b == 34u8 {
+                if p + 2u64 < n && line.byte(p + 1u64) == 34u8 && line.byte(p + 2u64) == 34u8 {
+                    mode = 1u8
+                    p = p + 3u64
+                } else {
+                    p = p + 1u64
+                    while p < n {
+                        let sb = line.byte(p)
+                        if sb == 92u8 {
+                            p = p + 2u64
+                        } else if sb == 34u8 {
+                            p = p + 1u64
+                            break
+                        } else {
+                            p = p + 1u64
+                        }
+                    }
+                }
+            } else if b == 39u8 {
+                if p + 2u64 < n && line.byte(p + 1u64) == 39u8 && line.byte(p + 2u64) == 39u8 {
+                    mode = 2u8
+                    p = p + 3u64
+                } else {
+                    p = p + 1u64
+                    while p < n {
+                        if line.byte(p) == 39u8 {
+                            p = p + 1u64
+                            break
+                        }
+                        p = p + 1u64
+                    }
+                }
+            } else {
+                p = p + 1u64
+            }
+        } else if mode == 1u8 {
+            let b = line.byte(p)
+            if b == 92u8 {
+                p = p + 2u64
+            } else if b == 34u8 && p + 2u64 < n && line.byte(p + 1u64) == 34u8 && line.byte(p + 2u64) == 34u8 {
+                // TOML allows 1-2 extra quotes right before closing """
+                let extra: u64 = 0u64
+                while extra < 2u64 && p + 3u64 < n && line.byte(p + 3u64) == 34u8 {
+                    p = p + 1u64
+                    extra = extra + 1u64
+                }
+                mode = 0u8
+                p = p + 3u64
+            } else {
+                p = p + 1u64
+            }
+        } else {
+            let b = line.byte(p)
+            if b == 39u8 && p + 2u64 < n && line.byte(p + 1u64) == 39u8 && line.byte(p + 2u64) == 39u8 {
+                let extra: u64 = 0u64
+                while extra < 2u64 && p + 3u64 < n && line.byte(p + 3u64) == 39u8 {
+                    p = p + 1u64
+                    extra = extra + 1u64
+                }
+                mode = 0u8
+                p = p + 3u64
+            } else {
+                p = p + 1u64
+            }
+        }
+    }
+    mode
+}
+
+priv fn cart_inspect_cargo_toml(
+    full_path: str,
+    subdir: str,
+    mut stacks: Vec<str>,
+    mut seen_stacks: std.SecureMap<str, bool>,
+    mut build_cmds: Vec<CommandSpec>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<CommandSpec>,
+    mut seen_test: std.SecureMap<str, bool>,
+    mut total_input_bytes: u64,
+    mut incomplete: bool,
+) needs { std.sys.Fs } {
+    let text = match cart_read_text_bounded(full_path, mut total_input_bytes, mut incomplete) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let lines = split_lines_vec(text)
+    let ml_mode: u8 = 0u8
+    let has_cargo_section = for i in 0u64..lines.len() {
+        let line = lines[i]
+        if ml_mode == 0u8 {
+            let trimmed = strip_ws(line)
+            if !trimmed.is_empty() && !trimmed.starts_with("#") {
+                let sec = cart_toml_section_header(trimmed)
+                if sec == "package" || sec == "workspace" {
+                    break true
+                }
+            }
+        }
+        ml_mode = cart_toml_advance_ml_state(line, ml_mode)
+    } else {
+        false
+    }
+    if has_cargo_section {
+        push_unique_str(mut stacks, mut seen_stacks, "rust")
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["cargo", "check"], "high"))
+        cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["cargo", "test"], "high"))
+    }
+}
+
+priv fn cart_inspect_pyproject(
+    full_path: str,
+    subdir: str,
+    mut build_cmds: Vec<CommandSpec>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<CommandSpec>,
+    mut seen_test: std.SecureMap<str, bool>,
+    mut total_input_bytes: u64,
+    mut incomplete: bool,
+) needs { std.sys.Fs } {
+    let text = match cart_read_text_bounded(full_path, mut total_input_bytes, mut incomplete) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let lines = split_lines_vec(text)
+    let has_pytest_section = false
+    let has_pytest_mention = false
+    let has_ruff_section = false
+    let has_ruff_mention = false
+    let ml_mode: u8 = 0u8
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if ml_mode == 0u8 {
+            let trimmed = strip_ws(line)
+            if !trimmed.is_empty() && !trimmed.starts_with("#") {
+                if cart_toml_matches_tool(trimmed, "pytest") {
+                    has_pytest_section = true
+                } else if trimmed.contains("pytest") {
+                    has_pytest_mention = true
+                }
+                if cart_toml_matches_tool(trimmed, "ruff") {
+                    has_ruff_section = true
+                } else if trimmed.contains("ruff") {
+                    has_ruff_mention = true
+                }
+            }
+        } else {
+            let trimmed = strip_ws(line)
+            if trimmed.contains("pytest") {
+                has_pytest_mention = true
+            }
+            if trimmed.contains("ruff") {
+                has_ruff_mention = true
+            }
+        }
+        ml_mode = cart_toml_advance_ml_state(line, ml_mode)
+    }
+    if has_pytest_section {
+        cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["pytest"], "high"))
+    } else if has_pytest_mention {
+        cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["pytest"], "low"))
+    }
+    if has_ruff_section {
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["ruff", "check", "."], "high"))
+    } else if has_ruff_mention {
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["ruff", "check", "."], "low"))
+    }
+}
+
+priv fn cart_cmake_build_has_ctest(
+    dir_abs: str,
+    dir_entries: Vec<std.sys.DirEntry>,
+    mut dirs_visited: u64,
+    mut incomplete: bool,
+) -> bool needs { std.sys.Fs } {
+    if !cart_entries_has_dir(dir_entries, "build") {
+        return false
+    }
+    let build_dir = std.path.join(dir_abs, "build")
+    let build_entries = match cart_list_bounded_budgeted(build_dir, mut dirs_visited, mut incomplete) {
+        .Some(e) => e,
+        .None => return false,
+    }
+    cart_entries_has_file(build_entries, "CTestTestfile.cmake")
+}
+
+priv fn cart_handle_manifest_file(
+    dir_abs: str,
+    dir_entries: Vec<std.sys.DirEntry>,
+    subdir: str,
+    rel_name: str,
+    base_name: str,
+    abs_path: str,
+    inherited_node_pm: Option<str>,
+    mut detected_node_pm: Option<str>,
+    mut stacks: Vec<str>,
+    mut seen_stacks: std.SecureMap<str, bool>,
+    mut build_cmds: Vec<CommandSpec>,
+    mut seen_build: std.SecureMap<str, bool>,
+    mut test_cmds: Vec<CommandSpec>,
+    mut seen_test: std.SecureMap<str, bool>,
+    mut landmarks: Vec<str>,
+    mut seen_landmarks: std.SecureMap<str, bool>,
+    mut total_input_bytes: u64,
+    mut dirs_visited: u64,
+    mut incomplete: bool,
+) needs { std.sys.Fs } {
+    if base_name == "pyproject.toml" {
+        push_unique_str(mut stacks, mut seen_stacks, "python")
+        cart_inspect_pyproject(abs_path, subdir, mut build_cmds, mut seen_build, mut test_cmds, mut seen_test, mut total_input_bytes, mut incomplete)
+    } else if base_name == "setup.py" || base_name == "requirements.txt" {
+        push_unique_str(mut stacks, mut seen_stacks, "python")
+    } else if base_name == "Cargo.toml" {
+        cart_inspect_cargo_toml(abs_path, subdir, mut stacks, mut seen_stacks, mut build_cmds, mut seen_build, mut test_cmds, mut seen_test, mut total_input_bytes, mut incomplete)
+    } else if base_name == "package.json" {
+        let has_ts = cart_entries_has_file(dir_entries, "tsconfig.json")
+        if has_ts {
+            push_unique_str(mut stacks, mut seen_stacks, "typescript")
+        } else {
+            push_unique_str(mut stacks, mut seen_stacks, "node")
+        }
+        let local_pm = cart_detect_node_pm_opt(dir_entries)
+        let resolved_pm = cart_inspect_package_json(
+            abs_path,
+            subdir,
+            local_pm,
+            inherited_node_pm,
+            mut build_cmds,
+            mut seen_build,
+            mut test_cmds,
+            mut seen_test,
+            mut total_input_bytes,
+            mut incomplete,
+        )
+        if resolved_pm is .Some(p) {
+            detected_node_pm = .Some(p)
+        }
+    } else if base_name == "tsconfig.json" {
+        push_unique_str(mut stacks, mut seen_stacks, "typescript")
+    } else if base_name == "go.mod" {
+        push_unique_str(mut stacks, mut seen_stacks, "go")
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["go", "build", "./..."], "high"))
+        cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["go", "test", "./..."], "high"))
+    } else if base_name == "workspace.blood" || base_name == "package.blood" {
+        push_unique_str(mut stacks, mut seen_stacks, "blood")
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["blood", "check"], "high"))
+        cart_push_unique_cmd(mut test_cmds, mut seen_test, cart_make_cmd(subdir, ["blood", "test"], "high"))
+    } else if base_name == "CMakeLists.txt" {
+        push_unique_str(mut stacks, mut seen_stacks, "c_cpp")
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["cmake", "-S", ".", "-B", "build"], "high"))
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["cmake", "--build", "build"], "high"))
+        match cart_read_text_bounded(abs_path, mut total_input_bytes, mut incomplete) {
+            .Some(cmake_text) => {
+                let cmake_lines = split_lines_vec(cmake_text)
+                let declares_tests = for i in 0u64..cmake_lines.len() {
+                    let trimmed = strip_ws(cmake_lines[i])
+                    if trimmed.is_empty() || trimmed.starts_with("#") {
+                        continue
+                    }
+                    let low = ascii_lower(trimmed)
+                    if low.contains("enable_testing")
+                        || low.contains("add_test")
+                        || low.contains("include(ctest)") {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if declares_tests {
+                    let conf = if cart_cmake_build_has_ctest(dir_abs, dir_entries, mut dirs_visited, mut incomplete) {
+                        "high"
+                    } else {
+                        "low"
+                    }
+                    cart_push_unique_cmd(
+                        mut test_cmds,
+                        mut seen_test,
+                        cart_make_cmd(subdir, ["ctest", "--test-dir", "build", "--output-on-failure", "--no-tests=error"], conf),
+                    )
+                }
+            },
+            .None => (),
+        }
+    } else if base_name == "Makefile" {
+        push_unique_str(mut stacks, mut seen_stacks, "make")
+        cart_inspect_makefile(abs_path, subdir, mut build_cmds, mut seen_build, mut test_cmds, mut seen_test, mut total_input_bytes, mut incomplete)
+    } else if base_name == "project.godot" {
+        push_unique_str(mut stacks, mut seen_stacks, "godot")
+        cart_push_unique_cmd(mut build_cmds, mut seen_build, cart_make_cmd(subdir, ["godot", "--headless", "--quit"], "high"))
+    }
+
+    if cart_is_lockfile(base_name) || cart_is_safety_landmark(base_name) {
+        push_unique_str(mut landmarks, mut seen_landmarks, cart_sanitize_control(rel_name))
+    }
+}
+
+pub fn cart_discover_manifests(
+    root: str,
+    root_entries: Vec<std.sys.DirEntry>,
+    mut total_input_bytes: u64,
+    mut dirs_visited: u64,
+    mut cached_listings: std.SecureMap<str, Vec<std.sys.DirEntry>>,
+) -> ManifestDiscovery needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let stacks: Vec<str> = []
+    let seen_stacks = std.SecureMap.new<str, bool>()?
+    let build_cmds: Vec<CommandSpec> = []
+    let seen_build = std.SecureMap.new<str, bool>()?
+    let test_cmds: Vec<CommandSpec> = []
+    let seen_test = std.SecureMap.new<str, bool>()?
+    let test_roots: Vec<str> = []
+    let seen_test_roots = std.SecureMap.new<str, bool>()?
+    let landmarks: Vec<str> = []
+    let seen_landmarks = std.SecureMap.new<str, bool>()?
+    let incomplete = false
+    let root_node_pm: Option<str> = cart_detect_node_pm_opt(root_entries)
+
+    let child_dirs: Vec<str> = []
+    let root_has_test_file = false
+
+    for i in 0u64..root_entries.len() {
+        let entry: view std.sys.DirEntry = root_entries[i]
+        let name = entry.name.clone()
+        let abs_child = std.path.join(root, name)
+        if entry.kind is .File {
+            if cart_is_sensitive_name(name) { continue }
+            cart_handle_manifest_file(
+                root,
+                root_entries,
+                "",
+                name,
+                name,
+                abs_child,
+                .None,
+                mut root_node_pm,
+                mut stacks,
+                mut seen_stacks,
+                mut build_cmds,
+                mut seen_build,
+                mut test_cmds,
+                mut seen_test,
+                mut landmarks,
+                mut seen_landmarks,
+                mut total_input_bytes,
+                mut dirs_visited,
+                mut incomplete,
+            )
+            if is_test_file(name) {
+                root_has_test_file = true
+            }
+        } else if entry.kind is .Dir {
+            if cart_is_sensitive_dir_name(name) { continue }
+            if name == ".github" {
+                // Verify `workflows` is a real .Dir (no-follow symlink) before listing.
+                let gh_entries = cart_list_bounded_budgeted(abs_child, mut dirs_visited, mut incomplete) ?? []
+                let has_wf_dir = for gi in 0u64..gh_entries.len() {
+                    if gh_entries[gi].name == "workflows" && gh_entries[gi].kind is .Dir {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if has_wf_dir {
+                    let wf_dir = std.path.join(abs_child, "workflows")
+                    let wf_entries = cart_list_bounded_budgeted(wf_dir, mut dirs_visited, mut incomplete) ?? []
+                    let wf_added: u64 = 0u64
+                    for wi in 0u64..wf_entries.len() {
+                        let wfe: view std.sys.DirEntry = wf_entries[wi]
+                        if !(wfe.kind is .File) { continue }
+                        let wn = wfe.name.clone()
+                        if cart_is_sensitive_name(wn) { continue }
+                        if wn.ends_with(".yml") || wn.ends_with(".yaml") {
+                            if wf_added >= 4u64 {
+                                incomplete = true
+                                break
+                            }
+                            push_unique_str(mut landmarks, mut seen_landmarks, cart_sanitize_control(".github/workflows/$wn"))
+                            wf_added = wf_added + 1u64
+                        }
+                    }
+                }
+            } else if name == ".ops" {
+                let ops_entries = cart_list_bounded_budgeted(abs_child, mut dirs_visited, mut incomplete) ?? []
+                for oi in 0u64..ops_entries.len() {
+                    let oe: view std.sys.DirEntry = ops_entries[oi]
+                    if !(oe.kind is .File) { continue }
+                    if oe.name == "fractalpus.json" {
+                        push_unique_str(mut landmarks, mut seen_landmarks, ".ops/fractalpus.json")
+                    } else if oe.name == "MISSION.json" {
+                        push_unique_str(mut landmarks, mut seen_landmarks, ".ops/MISSION.json")
+                    }
+                }
+            } else if !is_skip_dir(name) {
+                if cart_is_excluded_test_dir(name) {
+                    push_unique_str(mut test_roots, mut seen_test_roots, cart_sanitize_control(name))
+                } else if child_dirs.len() < CART_MAX_SUBDIRS_INSPECT {
+                    child_dirs.push(name)
+                } else {
+                    incomplete = true
+                }
+            }
+        }
+    }
+
+    for ci in 0u64..child_dirs.len() {
+        let dir_name = child_dirs[ci].clone()
+        let sub_abs = std.path.join(root, dir_name)
+        let sub_entries = match cart_list_bounded_budgeted(sub_abs, mut dirs_visited, mut incomplete) {
+            .Some(e) => e,
+            .None => continue,
+        }
+        cached_listings.insert(sub_abs.clone(), sub_entries.clone())
+        let sub_has_inline_tests = false
+        let sub_pm_unused: Option<str> = .None
+        for si in 0u64..sub_entries.len() {
+            let se: view std.sys.DirEntry = sub_entries[si]
+            let sname = se.name.clone()
+            let srel = "$dir_name/$sname"
+            let sabs = std.path.join(sub_abs, sname)
+            if se.kind is .File {
+                if cart_is_sensitive_name(sname) { continue }
+                cart_handle_manifest_file(
+                    sub_abs,
+                    sub_entries,
+                    dir_name,
+                    srel,
+                    sname,
+                    sabs,
+                    root_node_pm,
+                    mut sub_pm_unused,
+                    mut stacks,
+                    mut seen_stacks,
+                    mut build_cmds,
+                    mut seen_build,
+                    mut test_cmds,
+                    mut seen_test,
+                    mut landmarks,
+                    mut seen_landmarks,
+                    mut total_input_bytes,
+                    mut dirs_visited,
+                    mut incomplete,
+                )
+                if is_test_file(sname) {
+                    sub_has_inline_tests = true
+                }
+            } else if se.kind is .Dir && !cart_is_sensitive_dir_name(sname) && cart_is_excluded_test_dir(sname) {
+                push_unique_str(mut test_roots, mut seen_test_roots, cart_sanitize_control(srel))
+            }
+        }
+        if sub_has_inline_tests {
+            push_unique_str(mut test_roots, mut seen_test_roots, cart_sanitize_control(dir_name))
+        }
+    }
+
+    if root_has_test_file {
+        push_unique_str(mut test_roots, mut seen_test_roots, ".")
+    }
+
+    ManifestDiscovery {
+        stacks,
+        build_commands: build_cmds,
+        test_commands: test_cmds,
+        test_roots,
+        safety_landmarks: landmarks,
+        incomplete,
+    }
+}

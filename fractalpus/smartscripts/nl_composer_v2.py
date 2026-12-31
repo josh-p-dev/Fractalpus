@@ -158,7 +158,11 @@ class DeoptPolicy:
     rollback_on_error: bool = False
 
     def __post_init__(self) -> None:
-        action = str(self.on_error or "").strip().lower()
+        if not isinstance(self.on_error, str):
+            raise DeoptPolicyError(
+                f"deopt on_error must be a string, got {type(self.on_error).__name__}"
+            )
+        action = self.on_error.strip().lower()
         if action not in ALLOWED_DEOPT_ACTIONS:
             raise DeoptPolicyError(
                 f"Invalid deopt on_error policy {self.on_error!r}; "
@@ -739,7 +743,8 @@ def validate_composed_dag(
     if isinstance(raw_steps, list):
         for step in raw_steps:
             if isinstance(step, Mapping):
-                sid = str(step.get("id") or step.get("node_id") or "")
+                raw_sid = step.get("id") if "id" in step else step.get("node_id")
+                sid = raw_sid.strip() if isinstance(raw_sid, str) else ""
                 if sid:
                     errors.extend(_validate_step_deopt(sid, step, all_step_ids))
 

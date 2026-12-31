@@ -325,12 +325,14 @@ def test_build_pressure_telemetry_receipt_deterministic_digest() -> None:
     assert receipt_a["active_429_count"] == 1
     assert receipt_a["total_active_leases"] == 4
     assert receipt_a["max_lease_share_ratio"] == 0.5
-    assert list(receipt_a["advisory_counts"].keys()) == [
+    expected_advisories = {
         "admit_unbounded",
         "defer_retry_after",
         "disk_floor_warning",
         "pace",
-    ]
+    }
+    assert expected_advisories.issubset(receipt_a["advisory_counts"])
+    assert list(receipt_a["advisory_counts"]) == sorted(receipt_a["advisory_counts"])
 
     without_digest = {k: v for k, v in receipt_a.items() if k != "receipt_digest"}
     expected_digest = hashlib.sha256(

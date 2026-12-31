@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import shutil
 import time
 from collections.abc import Sequence
@@ -78,12 +79,25 @@ def _filter_drifted_packs_with_guard(
     now_ts: float | None = None,
 ) -> tuple[list[Any], list[str]]:
     """Skip virtual ``fleet.*`` targets or unchanged packs within cooldown window."""
-    now = float(time.time() if now_ts is None else now_ts)
+    raw_now = time.time() if now_ts is None else now_ts
+    if isinstance(raw_now, bool) or not isinstance(raw_now, (int, float)) or not math.isfinite(float(raw_now)):
+        now = time.time()
+    else:
+        now = float(raw_now)
+    if (
+        isinstance(cooldown_sec, bool)
+        or not isinstance(cooldown_sec, (int, float))
+        or not math.isfinite(float(cooldown_sec))
+        or float(cooldown_sec) < 0.0
+    ):
+        effective_cooldown = _FLEET_RECOMPILE_COOLDOWN_SEC
+    else:
+        effective_cooldown = float(cooldown_sec)
     guard_path = store_dir / _FLEET_RECOMPILE_STATE_FILENAME
     state: dict[str, dict[str, Any]] = {}
     if guard_path.is_file():
         try:
-            loaded = json.loads(guard_path.read_text(encoding="utf-8"))
+            loaded = json.loads(guard_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(loaded, dict):
                 state = loaded
         except (OSError, ValueError):
@@ -100,7 +114,12 @@ def _filter_drifted_packs_with_guard(
         prev = state.get(sid) if isinstance(state.get(sid), dict) else None
         if prev is not None and prev.get("content_hash") == chash:
             last_ts = prev.get("last_ts")
-            if isinstance(last_ts, (int, float)) and (now - float(last_ts)) < cooldown_sec:
+            if (
+                not isinstance(last_ts, bool)
+                and isinstance(last_ts, (int, float))
+                and math.isfinite(float(last_ts))
+                and 0.0 <= (now - float(last_ts)) < effective_cooldown
+            ):
                 skipped.append(sid)
                 continue
         state[sid] = {"content_hash": chash, "last_ts": now}
@@ -289,6 +308,18 @@ def sanitize_worktree_for_merge_closeout(
       ``stale_lock_age_seconds``.
     """
     wt = Path(worktree_path)
+    if (
+        isinstance(stale_lock_age_seconds, bool)
+        or not isinstance(stale_lock_age_seconds, (int, float))
+        or not math.isfinite(float(stale_lock_age_seconds))
+        or float(stale_lock_age_seconds) < 0.0
+    ):
+        return WorktreeSanitizeResult(
+            worktree_path=str(wt),
+            clean=False,
+            refused=True,
+            refusal_reason=f"Invalid stale_lock_age_seconds: {stale_lock_age_seconds!r}",
+        )
     if not wt.is_dir():
         return WorktreeSanitizeResult(
             worktree_path=str(wt),
@@ -390,6 +421,14 @@ def sanitize_worktree_for_merge_closeout(
                 refused=True,
                 refusal_reason=f"Refusing to relocate git-tracked file: {rel_path}",
                 tracked_dirty=(rel_path,),
+                stale_locks_removed=tuple(stale_locks_removed),
+            )
+        if Path(rel_path).is_absolute():
+            return WorktreeSanitizeResult(
+                worktree_path=str(wt),
+                clean=False,
+                refused=True,
+                refusal_reason=f"Refusing to relocate absolute path: {rel_path}",
                 stale_locks_removed=tuple(stale_locks_removed),
             )
         candidate = (wt / rel_path).resolve()

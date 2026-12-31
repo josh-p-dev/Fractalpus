@@ -839,8 +839,21 @@ def compile_taste_sauce_trajectory(
     rulings = _redact_value(
         [raw_rulings] if isinstance(raw_rulings, (str, bytes)) else list(raw_rulings)
     )
-    raw_steps = trajectory.get("steps") or []
-    steps = [s for s in raw_steps if isinstance(s, Mapping)]
+    raw_steps = trajectory.get("steps")
+    steps_invalid = False
+    dropped_steps_count = 0
+    if raw_steps is None:
+        steps: list[Mapping[str, Any]] = []
+    elif not isinstance(raw_steps, Sequence) or isinstance(raw_steps, (str, bytes, Mapping)):
+        steps = []
+        steps_invalid = True
+    else:
+        steps = []
+        for s in raw_steps:
+            if isinstance(s, Mapping):
+                steps.append(s)
+            else:
+                dropped_steps_count += 1
 
     prep_steps: list[dict[str, Any]] = []
     taste_checkpoints: list[dict[str, Any]] = []
@@ -925,8 +938,14 @@ def compile_taste_sauce_trajectory(
         json.dumps(compiled_dag, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
-    if judge_fn is None:
+    if steps_invalid:
         decision: Decision = "escalate"
+        reason = "invalid_trajectory_steps"
+    elif dropped_steps_count > 0:
+        decision = "escalate"
+        reason = f"malformed_step_entries:{dropped_steps_count}"
+    elif judge_fn is None:
+        decision = "escalate"
         reason = "no_judge_fail_closed"
     else:
         judge_payload = {
@@ -1030,8 +1049,14 @@ def scan_and_compile_taste_sauce(
     """Scan repeated multi-step trajectories and compile decision-preserving SmartScripts."""
     ops_path = Path(ops_dir)
     loaded: list[Mapping[str, Any]] = []
+    skipped_malformed_lines = 0
+    read_errors: list[str] = []
     if trajectories is not None:
-        loaded.extend(trajectories)
+        for traj in trajectories:
+            if isinstance(traj, Mapping):
+                loaded.append(traj)
+            else:
+                skipped_malformed_lines += 1
     else:
         candidates: list[Path] = []
         if traces_path is not None:
@@ -1050,10 +1075,14 @@ def scan_and_compile_taste_sauce(
                         try:
                             parsed = json.loads(raw)
                         except (json.JSONDecodeError, ValueError):
+                            skipped_malformed_lines += 1
                             continue
                         if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list):
                             loaded.append(parsed)
-            except OSError:
+                        else:
+                            skipped_malformed_lines += 1
+            except OSError as exc:
+                read_errors.append(f"{p}:{type(exc).__name__}")
                 continue
 
     compiled = [
@@ -1065,6 +1094,8 @@ def scan_and_compile_taste_sauce(
     return {
         "trajectories_scanned": len(loaded),
         "compiled_count": len(compiled),
+        "skipped_malformed_lines": skipped_malformed_lines,
+        "read_errors": read_errors,
         "total_prep_s0_steps": total_prep,
         "total_taste_checkpoints": total_taste,
         "decision_counts": {

@@ -1,11 +1,14 @@
 ---
 name: status
 description: Check overall health, active work, open PRs, blockers, background daemons, and disk or worktree hygiene in one plain-English summary.
+disable-slash-command: true
 ---
 
-# [status](slashCommand;status) — One-Tap Repository & Health Dashboard
+# `status` — One-Tap Repository & Health Dashboard
 
-Run a fast, read-only check of Fractalpus and the current repository, then report a short, plain-English summary. Never modify files or stop running processes during [status](slashCommand;status).
+> **Hidden legacy skill:** Use [swarm-status](slashCommand;swarm-status) instead. Kept for hook and agent references.
+
+Run a fast, read-only check of Fractalpus and the current repository, then report a short, plain-English summary. Never modify files or stop running processes during `status`.
 
 ## 0. Context Inspection, Emergent Interview & Durable Preferences
 
@@ -58,7 +61,7 @@ Present a crisp, scannable summary with these four sections — keep it in plain
 1. **Overall Health** — Pass/warn/fail from `fractalpus status` and `fractalpus doctor`, current installed version, and whether any background daemon (`fractalpus autopilot status`) is running or idle.
 2. **Active Work** — Current branch, uncommitted changes from `git status`, active worktrees, and open PRs (number, title, draft/CI state if visible).
 3. **Blockers** — Any failing checks, stale daemon lock, missing auth/CLI tools, merge conflicts, or version drift. Say "None" if clear.
-4. **Disk & Worktree Hygiene** — Free disk space (flag if below 10 GB), count of extra worktrees, and whether any old worktrees look ready to clean up (recommend `git worktree remove <path>` — never delete them automatically during [status](slashCommand;status)).
+4. **Disk & Worktree Hygiene** — Free disk space (flag if below 10 GB), count of extra worktrees, and whether any old worktrees look ready to clean up (recommend `git worktree remove <path>` — never delete them automatically during `status`).
 
 ## Advanced / Power-User Options
 - **Verbose / Debug Diagnostics:** Add `--json` to `fractalpus status` or `fractalpus doctor`, or run `python -B -m fractalpus.cli <command>` if `fractalpus` is not on `PATH`.
@@ -66,9 +69,9 @@ Present a crisp, scannable summary with these four sections — keep it in plain
 
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to what the dashboard surfaced using native auto-invoke syntax:
-- [upgrade](slashCommand;upgrade) — Fix version drift, stale MCP processes, or split-brain Python installs flagged by `doctor`.
-- [setup-keys](slashCommand;setup-keys) — Configure missing OpenRouter or hosted `jev-1.16.0` keys if key checks reported unconfigured.
-- [ship](slashCommand;ship) — Verify, review, and merge ready local branch changes or open PRs.
+- [update](slashCommand;update) — Fix version drift, stale MCP processes, or split-brain Python installs flagged by `doctor`.
+- [setup](slashCommand;setup) — Configure missing OpenRouter or hosted `jev-1.16.0` keys if key checks reported unconfigured.
+- [megaswarm](slashCommand;megaswarm) — Verify, review, and merge ready local branch changes or open PRs.
 - [exorcise](slashCommand;exorcise) — Hunt and eliminate persistent blockers, flaky checks, or architectural debt surfaced in the dashboard.
 - [guide](slashCommand;guide) — Get a guided walkthrough of the best Fractalpus workflow for your next move.
 - [megaswarm](slashCommand;megaswarm) — Dispatch parallel multi-agent execution when the repo is clean and ready for a new wave.

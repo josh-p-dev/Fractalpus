@@ -7,9 +7,12 @@ description: >-
 autonomic_hooks: ["session_start", "brownfield_detect", "pre_dispatch"]
 triggers: ["recover-intent", "brownfield", "prompt-archaeology", "intent-audit"]
 cli_verb: "fractalpus recover-intent"
+disable-slash-command: true
 ---
 
-# [recover-intent](slashCommand;recover-intent) — Recover Original Project Goals
+# `recover-intent` — Recover Original Project Goals
+
+> **Hidden legacy skill:** Use [plan](slashCommand;plan) instead. Kept for hook and agent references.
 
 Mine repo-scoped prompt history from local coding tools (Antigravity, Claude Code, Codex CLI) and check it against live wired code to find dropped goals, stubbed features, and recurring friction — while keeping raw prompts strictly private and local.
 
@@ -109,10 +112,9 @@ Planning runs the public airgap gate before writing `.ops/intent_archaeology/ACT
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to the gap report using native auto-invoke syntax:
 - [exorcise](slashCommand;exorcise) — Audit stale rules, invented caps, and dead scaffolding surfaced alongside the recovered intent.
-- [mega-plan](slashCommand;mega-plan) — Convert confirmed `DROPPED` and `HOLLOWED_OUT` gaps into a frozen, disjoint GitHub Epic & Sub-Issue roadmap.
+- [plan](slashCommand;plan) — Convert confirmed `DROPPED` and `HOLLOWED_OUT` gaps into a frozen, disjoint GitHub Epic & Sub-Issue roadmap.
 - [megaswarm](slashCommand;megaswarm) — Launch parallel disjoint lanes immediately to close the highest-leverage gaps.
 - [anti-monkey-paw](slashCommand;anti-monkey-paw) — Verify that `HOLLOWED_OUT` items aren't masked by reward-hacking or silent mocks.
-- [smartscripts](slashCommand;smartscripts) — Package fixes for `REPEATED_FRICTION` loops into reusable deterministic SmartScripts.
 - [ghost-hands](slashCommand;ghost-hands) — Run live browser or desktop verification on recovered interactive user flows.
 
 ## Advanced / Power-User Options

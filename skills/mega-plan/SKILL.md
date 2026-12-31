@@ -1,9 +1,12 @@
 ---
 name: mega-plan
 description: Ultra-planning swarm with an emergent repo interview, parallel read-only scouts, cross-family skeptic falsification, and a frozen strictly disjoint GitHub Epic and Sub-Issue roadmap.
+disable-slash-command: true
 ---
 
 # Mega-Plan — Ultra-Planning & Disjoint Roadmap Swarm
+
+> **Hidden legacy skill:** Use [plan](slashCommand;plan) instead. Kept for hook and agent references.
 
 ## Purpose
 Transform a complex goal, feature, or architectural shift into a **frozen, strictly disjoint GitHub Epic + Sub-Issue roadmap** ready for high-throughput parallel execution. Planning depth and scout breadth adapt dynamically to live repository coupling and risk—never to arbitrary static file-count cutoffs.
@@ -54,7 +57,7 @@ Launch parallel read-only scouts tailored to the repository's actual structure:
 Present the frozen Epic/Sub-Issue links and 1-tap next steps:
 - Execute the frozen disjoint roadmap with parallel workers: [megaswarm](slashCommand;megaswarm)
 - Run an adversarial spec & reward-hacking audit before or after execution: [anti-monkey-paw](slashCommand;anti-monkey-paw)
-- Ship, verify, and merge completed work cleanly: [ship](slashCommand;ship)
+- Ship, verify, and merge completed work cleanly: [megaswarm](slashCommand;megaswarm)
 
 ## Advanced / Power-User Options
 - **Cross-Family Skeptic Pinning:** Pin the Phase 3 `@skeptic` pass to an independent model family when evaluating high-risk architectural shifts.

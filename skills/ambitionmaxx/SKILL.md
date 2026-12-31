@@ -1,9 +1,9 @@
 ---
 name: ambitionmaxx
-description: Universal frontier-pushing anti-sandbagging booster backed by @prompt:AmbitionMaxx, emergent calibration, Box A+Z synthesis, cap eradication, and live end-user verification.
+description: Crush sandbagging, push frontier ambition, and verify results live. (Fractalpus)
 ---
 
-# AmbitionMaxx — Universal Frontier-Pushing Anti-Sandbagging Booster
+# [ambitionmaxx](slashCommand;ambitionmaxx) — Universal Frontier-Pushing Anti-Sandbagging Booster
 
 A domain-agnostic ambition and craft amplifier for any software, engineering, or creative repository. It eliminates sandbagging, false trade-offs, and artificial ceilings while keeping every claim grounded in live end-user verification.
 
@@ -15,31 +15,29 @@ A domain-agnostic ambition and craft amplifier for any software, engineering, or
 4. **Better + Cheaper + Faster + More Secure + Beautiful Simultaneously:** Treat performance, cost efficiency, security, and polish as mutually reinforcing craft standards rather than competing trade-offs.
 5. **Deep First-Principles Research Before Guessing:** Inspect primary sources, real code, and live runtime behavior before proposing abstractions or fixes.
 6. **Live End-User Verification:** `unit_verified` is never equivalent to `live_verified`. Prove every ambitious claim with real end-to-end execution and command receipts.
-7. **Celebratory, High-Trust Team Spirit:** Hold an uncompromising bar for the work while collaborating with high trust, clarity, and momentum.
-8. **Plain English by Default:** Express ambition upgrades, trade-offs, and live verification results in crisp, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) in user replies unless the user explicitly asks for verbose or debug details.
+7. **Plain English by Default:** Express ambition upgrades, trade-offs, and live verification results in crisp, plain human English without leaking internal jargon.
 
-## Prompt Vault Integration
+## Native SmartScripts & Prompt Vault Interop
 
-This skill is backed by the built-in `@prompt:AmbitionMaxx` preset in `fractalpus/prompts/presets.py`.
-
-- Compose directly with the Prompt Composition Pipeline: [pcp](slashCommand;pcp) @prompt:AmbitionMaxx
-- Combine with reusable prompt packs and project presets via [pp](slashCommand;pp)
+This skill is backed by `@prompt:AmbitionMaxx` in `fractalpus/prompts/presets.py` and integrates cleanly with Fractalpus org primitives and SmartScripts.
+- Compose directly via [prompts](slashCommand;prompts) `@prompt:AmbitionMaxx`.
 
 ## Workflow
 
-### Step 1: Context Inspection & Emergent Calibration
+### Step 1: Live Repo & Learned Preferences Inspection First
 
-Use `fractalpus/skill_prefs/emergent_interview.py` with native `ask_question` (zero static menus):
+Before asking questions or modifying code, inspect live workspace signals and `.ops/skill_prefs.json` via `fractalpus.skill_prefs.emergent_interview` and `fractalpus.skill_prefs.preference_learner`:
 
-1. Run `inspect_project_context(repo_root)` to read the repository's current state, architecture, and recent work.
-2. Run `generate_emergent_interview(context, skill_name="ambitionmaxx")` to surface high-leverage ambition questions specific to the current target.
-3. Present the interview using `render_ask_question_payload(interview)` via native `ask_question` to calibrate scope, target surface, and acceptance bar.
+1. Run `inspect_project_context(repo_root)` to read repository state, architecture, and recent work.
+2. Load `.ops/skill_prefs.json` for saved ambition depth and verification preferences.
+3. Run `generate_emergent_interview(context, skill_name="ambitionmaxx")` and `render_ask_question_payload(interview)` via native `ask_question`, marking `(Recommended)` defaults derived from live repo signals and learned preferences.
 4. Finalize the execution spec with `build_parameterized_execution_spec(context, interview, answers)`.
 
-### Step 2: Resolve `@prompt:AmbitionMaxx` & Bind Ethos
+### Step 2: Dry-Run Audit & Consent Gate
 
 1. Resolve `@prompt:AmbitionMaxx` from `fractalpus/prompts/presets.py` and bind it to the parameterized execution spec.
-2. Audit the current plan or implementation for sandbagging patterns: premature scoping down, silent fallbacks, invented caps, or unverified assumptions.
+2. Perform a dry-run audit for sandbagging patterns: premature scoping down, silent fallbacks, invented caps, or unverified assumptions.
+3. Present the proposed Box A+Z upgrade plan and verification bar for confirmation before executing broad edits.
 
 ### Step 3: Frontier-Pushing Execution & Live Verification
 
@@ -49,11 +47,8 @@ Use `fractalpus/skill_prefs/emergent_interview.py` with native `ask_question` (z
 
 ## 1-Tap Handoffs
 
-- Expand the design space with structured ideation: [brainstorm](slashCommand;brainstorm)
+- Expand the design space with structured planning: [plan](slashCommand;plan)
 - Fan out disjoint parallel worktrees to build the upgraded plan: [megaswarm](slashCommand;megaswarm)
 - Stress-test the result for hidden flaws or shortcuts: [anti-monkey-paw](slashCommand;anti-monkey-paw)
-- Compose `@prompt:AmbitionMaxx` into a custom prompt pipeline: [pcp](slashCommand;pcp) @prompt:AmbitionMaxx
-
-## Advanced / Power-User Options
-- **Prompt Vault Composition:** Chain `@prompt:AmbitionMaxx` with reusable project prompt packs via [pp](slashCommand;pp) or [pcp](slashCommand;pcp) `@prompt:AmbitionMaxx` for custom frontier-quality workflows.
-- **Custom Acceptance Bars:** Override default verification depth in the emergent interview to require live benchmarks, end-to-end browser checks, or cross-platform smoke receipts.
+- Compose `@prompt:AmbitionMaxx` into a custom prompt or SmartScript: [prompts](slashCommand;prompts)
+- Check live repo and wave status: [swarm-status](slashCommand;swarm-status)

@@ -6,9 +6,12 @@ description: >-
 autonomic_hooks: ["post_tool_use", "pattern_graduation", "post_wave", "pattern_miner"]
 triggers: ["smartscripts", "hunt-smartscripts", "compose-now", "auto-composer"]
 cli_verb: "fractalpus smartscripts"
+disable-slash-command: true
 ---
 
-# [smartscripts](slashCommand;smartscripts) — Reusable Workflows (`smartscript.v2`)
+# `smartscripts` — Reusable Workflows (`smartscript.v2`)
+
+> **Hidden legacy skill:** Use [guide](slashCommand;guide) or [fractalpus](slashCommand;fractalpus) instead. Kept for hook and agent references.
 
 Record, compile, shadow-verify, inspect, and run fast, SHA-256-sealed reusable workflows powered by **SmartScripts v2** (`fractalpus smartscripts`). Workflows combine deterministic local steps (`$0`, fast), optional hosted **`jev-1.16.0`** decision gates (`https://api.typesafe.ai/v1/systemone`, paid API — never local or `$0`), and optional OpenRouter `:floor` synthesis (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
 
@@ -96,7 +99,7 @@ fractalpus deliverable-qa verify --kind <kind> --artifact <path> --out .ops/qa_r
 Offer only the next steps relevant to the outcome using native auto-invoke syntax:
 - [podcast](slashCommand;podcast) — Run the flagship 6-stage `podcast-studio` SmartScript end-to-end.
 - [ghost-hands](slashCommand;ghost-hands) — Pair desktop or parallel browser automation with a compiled SmartScript workflow.
-- [setup-keys](slashCommand;setup-keys) — Configure hosted `jev-1.16.0` or OpenRouter `:floor` keys for decision gates and synthesis steps.
+- [setup](slashCommand;setup) — Configure hosted `jev-1.16.0` or OpenRouter `:floor` keys for decision gates and synthesis steps.
 - [anti-monkey-paw](slashCommand;anti-monkey-paw) — Audit compiled SmartScript receipts and shadow-verification results for silent fallbacks.
-- [ship](slashCommand;ship) — Graduate a verified SmartScript pack via PR and stream-merge to `main`.
-- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Capture local-only SmartScripts friction or workflow improvement ideas.
+- [megaswarm](slashCommand;megaswarm) — Graduate a verified SmartScript pack via PR and stream-merge to `main`.
+- [feedback](slashCommand;feedback) — Capture local-only SmartScripts friction or workflow improvement ideas.

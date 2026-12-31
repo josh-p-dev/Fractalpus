@@ -79,9 +79,11 @@ def test_readme_includes_downstream_feedback_section_and_prompt_block() -> None:
     assert 'href="#share-downstream-feedback"' in content
     feedback_section = _extract_section(content, "Share Downstream Feedback")
 
-    assert "/fractalpus-feedback" in feedback_section
-    assert "/submit-feedback" in feedback_section
-    assert "](slashCommand;" not in feedback_section
+    assert "/feedback" in feedback_section
+    outside_prompt = re.sub(
+        r"```text\r?\n.*?\r?\n```", "", feedback_section, flags=re.DOTALL
+    )
+    assert "](slashCommand;" not in outside_prompt
     assert VERBATIM_CONSENT_PHRASE in feedback_section
     assert ".ops/feedback/" in feedback_section
     assert "GitHub Discussions" in feedback_section
@@ -91,9 +93,7 @@ def test_readme_includes_downstream_feedback_section_and_prompt_block() -> None:
     assert prompt_blocks, "Expected a copy-pasteable ```text ... ``` Downstream L0 Prompt Block"
 
     prompt_text = prompt_blocks[0]
-    assert "/fractalpus-feedback" in prompt_text
-    assert "/submit-feedback" in prompt_text
-    assert "](slashCommand;" not in prompt_text
+    assert "[feedback](slashCommand;feedback)" in prompt_text
     assert ".ops/feedback/" in prompt_text
     assert VERBATIM_CONSENT_PHRASE in prompt_text
 

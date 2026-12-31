@@ -1,11 +1,14 @@
 ---
 name: pcp
 description: Human-facing /pcp Post-Compaction Prompt armer & drawer (inline text, @prompt:<Name> anchors, bare /pcp manage drawer with compactions_survived) plus the DRY Role + LevelN PCP engine (pcp/levels/*.md x pcp/roles/*.md) auto-injected on CHECKPOINT compactions.
+disable-slash-command: true
 ---
 
-# `[pcp](slashCommand;pcp)` — Post-Compaction Prompt Armer & Drawer
+# `pcp` — Post-Compaction Prompt Armer & Drawer
 
-Arm persistent human instructions that survive [compact](slashCommand;compact) and shift rollovers automatically, **with zero manual hook-juggling**. Right after compaction or shift rollover, `hooks/pcp_recovery_hook.py` deterministically re-injects your armed anchor alongside the compiled DRY PCP matrix.
+> **Hidden legacy skill:** Use [prompts](slashCommand;prompts) instead. Kept for hook and agent references.
+
+Arm persistent human instructions that survive `compact` and shift rollovers automatically, **with zero manual hook-juggling**. Right after compaction or shift rollover, `hooks/pcp_recovery_hook.py` deterministically re-injects your armed anchor alongside the compiled DRY PCP matrix.
 
 > **Encoding:** Store all anchor notes, prompt files, and skill docs as **BOM-less UTF-8 with `\n` (LF) line endings** (no `\r\n`, no UTF-8 BOM).
 

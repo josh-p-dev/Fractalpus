@@ -4,13 +4,16 @@ description: >-
   Set up Fractalpus in any repository with a quick repo-grounded 3-question
   interview and non-interactive initialization for autonomy profiles and
   per-feature toggles.
+disable-slash-command: true
 ---
 
-# [init-org](slashCommand;init-org) — Repository Setup
+# `init-org` — Repository Setup
+
+> **Hidden legacy skill:** Use [setup](slashCommand;setup) instead. Kept for hook and agent references.
 
 Initialize Fractalpus in the current repository with a clean `git status`, a chosen autonomy profile, per-feature toggles, and safe local-only capture defaults.
 
-**Works out of the box at `$0`:** All local orchestration and deterministic tools run with zero API keys required. If you want optional hosted vision or extra model routing later, you can run [setup-keys](slashCommand;setup-keys) anytime.
+**Works out of the box at `$0`:** All local orchestration and deterministic tools run with zero API keys required. If you want optional hosted vision or extra model routing later, you can run [setup](slashCommand;setup) anytime.
 
 ## 1. Quick Repo Check & 3-Question Interview
 
@@ -90,8 +93,8 @@ fractalpus doctor --fix
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to the initialized repository:
 - [fractalpus](slashCommand;fractalpus) — Launch a dedicated pinned `[L0]` project lead now that the repo is initialized.
-- [setup-keys](slashCommand;setup-keys) — Optional: configure OpenRouter and hosted Jev (`jev-1.16.0`) API keys echo-free.
-- [recover-intent](slashCommand;recover-intent) — Recover original project goals from local prompt history if this is a brownfield repo.
+- [setup](slashCommand;setup) — Optional: configure OpenRouter and hosted Jev (`jev-1.16.0`) API keys echo-free.
+- [plan](slashCommand;plan) — Recover original project goals from local prompt history if this is a brownfield repo.
 - [exorcise](slashCommand;exorcise) — Audit prior agent rules (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`) and dead scaffolding before large refactors.
-- [status](slashCommand;status) — Inspect live repository, `.ops/` state, and health checks.
+- [swarm-status](slashCommand;swarm-status) — Inspect live repository, `.ops/` state, and health checks.
 - [guide](slashCommand;guide) — Explore all available Fractalpus skills and workflows.

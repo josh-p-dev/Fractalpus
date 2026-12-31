@@ -3,9 +3,12 @@ name: setup-keys
 description: >-
   Configure OpenRouter and Jev API keys securely without echoing secrets to
   your terminal, shell history, or git.
+disable-slash-command: true
 ---
 
-# [setup-keys](slashCommand;setup-keys) — Secure Local API Key Setup
+# `setup-keys` — Secure Local API Key Setup
+
+> **Hidden legacy skill:** Use [setup](slashCommand;setup) instead. Kept for hook and agent references.
 
 Store API keys for **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214:floor`) and **Jev** (`jev-1.16.0`) safely on Windows, macOS, and Linux. Keys are entered echo-free via Python's `getpass.getpass()` and are never printed to chat, logs, or git.
 
@@ -96,8 +99,7 @@ Both providers check the same locations in order:
 
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to the outcome using native auto-invoke syntax:
-- [status](slashCommand;status) — Confirm live health, capabilities, and `doctor` status after configuring keys.
+- [swarm-status](slashCommand;swarm-status) — Confirm live health, capabilities, and `doctor` status after configuring keys.
 - [ghost-hands](slashCommand;ghost-hands) — Put hosted `jev-1.16.0` visual grounding and OpenRouter synthesis to work on real desktop/browser tasks.
-- [smartscripts](slashCommand;smartscripts) — Build or run reusable workflows with optional hosted `jev-1.16.0` decision gates and `:floor` synthesis.
 - [guide](slashCommand;guide) — Choose your next Fractalpus workflow now that keys and routing are configured.
-- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Log local-only key setup or routing friction notes.
+- [feedback](slashCommand;feedback) — Log local-only key setup or routing friction notes.

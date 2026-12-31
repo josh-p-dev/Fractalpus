@@ -3,9 +3,12 @@ name: upgrade
 description: >-
   Check your installed Fractalpus version, upgrade cleanly to the latest
   release, fix broken multi-Python or stale MCP installs, and verify doctor passes.
+disable-slash-command: true
 ---
 
-# [upgrade](slashCommand;upgrade) — Check, Upgrade & Verify Fractalpus
+# `upgrade` — Check, Upgrade & Verify Fractalpus
+
+> **Hidden legacy skill:** Use [update](slashCommand;update) instead. Kept for hook and agent references.
 
 Keep Fractalpus up to date with automatic rollback protection, checksum verification, multi-Python sync, and post-upgrade health checks.
 
@@ -110,9 +113,9 @@ If `fractalpus` is not on `PATH`, run `python -B -m fractalpus.cli <command>`.
 
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to the outcome using native auto-invoke syntax:
-- [status](slashCommand;status) — Run a full read-only health, worktree, and PR dashboard check after upgrading.
-- [setup-keys](slashCommand;setup-keys) — Verify or refresh OpenRouter and hosted `jev-1.16.0` API keys on the upgraded version.
+- [swarm-status](slashCommand;swarm-status) — Run a full read-only health, worktree, and PR dashboard check after upgrading.
+- [setup](slashCommand;setup) — Verify or refresh OpenRouter and hosted `jev-1.16.0` API keys on the upgraded version.
 - [guide](slashCommand;guide) — Explore newly upgraded Fractalpus capabilities and pick your next workflow.
-- [init-org](slashCommand;init-org) — Initialize or refresh repository org scaffolding (`AGENTS.md`, `.ops/`) if this is a newly onboarded repo.
-- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Log local-only upgrade friction or regression notes.
-- [submit-feedback](slashCommand;submit-feedback) — File a clean upstream issue if an upgrade or rescue step hit a reproducible bug.
+- [setup](slashCommand;setup) — Initialize or refresh repository org scaffolding (`AGENTS.md`, `.ops/`) if this is a newly onboarded repo.
+- [feedback](slashCommand;feedback) — Log local-only upgrade friction or regression notes.
+- [feedback](slashCommand;feedback) — File a clean upstream issue if an upgrade or rescue step hit a reproducible bug.

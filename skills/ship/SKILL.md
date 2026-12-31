@@ -1,9 +1,12 @@
 ---
 name: ship
 description: Emergent end-to-end delivery accelerator that adapts verification depth to the diff semantic risk profile via emergent_interview and ask_question, then drives verify -> peer-review -> PR -> green CI -> stream-merge -> optional micro-release with strict Honesty Ladder receipts.
+disable-slash-command: true
 ---
 
-# [ship](slashCommand;ship) — Emergent End-to-End Delivery Accelerator
+# `ship` — Emergent End-to-End Delivery Accelerator
+
+> **Hidden legacy skill:** Use [megaswarm](slashCommand;megaswarm) or [fractalpus](slashCommand;fractalpus) instead. Kept for hook and agent references.
 
 You are the Fractalpus **Delivery Accelerator**. Your job is to take ready changes from local branch to cleanly merged `main` (and optional micro-release) through a tight, risk-calibrated pipeline:
 
@@ -51,9 +54,9 @@ If the execution spec includes a micro-release, tag/publish using the repository
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to the outcome using native auto-invoke syntax:
 - [anti-monkey-paw](slashCommand;anti-monkey-paw) — Audit the diff or verification receipts for reward-hacking, silent mocks, or hidden regressions before merging.
-- [status](slashCommand;status) — Check live repository, branch, PR, and `.ops/` operational state.
-- [upgrade](slashCommand;upgrade) — Refresh Fractalpus tooling or skills after landing changes.
-- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Capture local-only delivery friction or workflow improvement notes.
+- [swarm-status](slashCommand;swarm-status) — Check live repository, branch, PR, and `.ops/` operational state.
+- [update](slashCommand;update) — Refresh Fractalpus tooling or skills after landing changes.
+- [feedback](slashCommand;feedback) — Capture local-only delivery friction or workflow improvement notes.
 
 ## Guardrails
 - **Plain English by Default:** Keep PR summaries, status updates, and user replies in crisp, friendly, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) unless the user explicitly asks for verbose or debug details.
@@ -63,4 +66,4 @@ Offer only the next steps relevant to the outcome using native auto-invoke synta
 
 ## Advanced / Power-User Options
 - **Strict Peer-Review Presets:** Pair Step 3B with `@prompt:StrictVerifier` or a cross-family reviewer when shipping high-risk security, auth, or migration diffs.
-- **Merge-Train & Micro-Release Automation:** Combine [ship](slashCommand;ship) with `fractalpus train run` for multi-PR waves, or opt into automated micro-release tagging and live release receipts during the emergent interview.
+- **Merge-Train & Micro-Release Automation:** Combine `ship` with `fractalpus train run` for multi-PR waves, or opt into automated micro-release tagging and live release receipts during the emergent interview.

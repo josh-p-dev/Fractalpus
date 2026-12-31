@@ -81,3 +81,85 @@ test "epoch_stamp_s0 parse and compare semver boundaries" {
     assert(epoch_stamp_s0.compare_semver(b, a) == 1)
     assert(epoch_stamp_s0.compare_semver(a, c) == 0)
 }
+
+pub fn test_semver_overflow_fail_closed() -> u8 {
+    // u64::MAX is valid
+    assert(epoch_stamp_s0.parse_semver("18446744073709551615.0.0") is .Some(_))
+    assert(epoch_stamp_s0.parse_semver("0.18446744073709551615.0") is .Some(_))
+    assert(epoch_stamp_s0.parse_semver("0.0.18446744073709551615") is .Some(_))
+
+    // u64::MAX + 1 and larger must fail closed (.None)
+    assert(epoch_stamp_s0.parse_semver("18446744073709551616.0.0") is .None)
+    assert(epoch_stamp_s0.parse_semver("0.18446744073709551616.0") is .None)
+    assert(epoch_stamp_s0.parse_semver("0.0.18446744073709551616") is .None)
+    assert(epoch_stamp_s0.parse_semver("99999999999999999999999999.0.0") is .None)
+    0u8
+}
+
+pub fn test_semver_empty_and_malformed() -> u8 {
+    assert(epoch_stamp_s0.parse_semver("") is .None)
+    assert(epoch_stamp_s0.parse_semver("   ") is .None)
+    assert(epoch_stamp_s0.parse_semver("v") is .None)
+    assert(epoch_stamp_s0.parse_semver("V") is .None)
+    assert(epoch_stamp_s0.parse_semver("..") is .None)
+    assert(epoch_stamp_s0.parse_semver("1..2") is .None)
+    assert(epoch_stamp_s0.parse_semver("1.2.") is .None)
+    assert(epoch_stamp_s0.parse_semver(".1.2") is .None)
+    assert(epoch_stamp_s0.parse_semver("1.2.3.4") is .None)
+    assert(epoch_stamp_s0.parse_semver("-1.0.0") is .None)
+    assert(epoch_stamp_s0.parse_semver("+1.0.0") is .None)
+    assert(epoch_stamp_s0.parse_semver("1.2.3-alpha") is .None)
+    assert(epoch_stamp_s0.parse_semver("1.2.3+build") is .None)
+    assert(epoch_stamp_s0.parse_semver("a.b.c") is .None)
+    assert(epoch_stamp_s0.parse_semver("0.0.0") is .Some(_))
+    assert(epoch_stamp_s0.parse_semver("  v01.02.03  ") is .Some(_))
+    0u8
+}
+
+pub fn test_check_downgrade_fail_closed_and_bounds() -> u8 {
+    let mal_cand = epoch_stamp_s0.check_downgrade("18446744073709551616.0.0", "1.0.0")
+    assert(!mal_cand.valid)
+    assert(!mal_cand.is_downgrade)
+    assert(mal_cand.errors.len() == 1)
+
+    let mal_act = epoch_stamp_s0.check_downgrade("1.0.0", "")
+    assert(!mal_act.valid)
+    assert(!mal_act.is_downgrade)
+    assert(mal_act.errors.len() == 1)
+
+    let both_mal = epoch_stamp_s0.check_downgrade("", "bad")
+    assert(!both_mal.valid)
+    assert(!both_mal.is_downgrade)
+    assert(both_mal.errors.len() == 2)
+
+    let max_eq = epoch_stamp_s0.check_downgrade("18446744073709551615.0.0", "18446744073709551615.0.0")
+    assert(max_eq.valid)
+    assert(!max_eq.is_downgrade)
+    assert(max_eq.errors.len() == 0)
+    0u8
+}
+
+pub fn test_check_parity_empty_and_boundary() -> u8 {
+    let empty_ok = epoch_stamp_s0.check_parity(0, "0.0.0", [])
+    assert(empty_ok.ok)
+    assert(empty_ok.valid)
+    assert(!empty_ok.is_downgrade)
+    assert(empty_ok.errors.len() == 0)
+
+    let empty_bad = epoch_stamp_s0.check_parity(0, "", [])
+    assert(!empty_bad.valid)
+    assert(!empty_bad.is_downgrade)
+    assert(empty_bad.errors.len() == 1)
+
+    let max_epoch: u64 = 18446744073709551615u64
+    let targets: Vec<epoch_stamp_s0.TargetStamp> = [
+        epoch_stamp_s0.TargetStamp { target: "a", epoch: max_epoch, version: "1.0.0" }
+        epoch_stamp_s0.TargetStamp { target: "b", epoch: max_epoch - 1u64, version: "0.9.9" }
+        epoch_stamp_s0.TargetStamp { target: "   ", epoch: max_epoch, version: "1.0.0" }
+    ]
+    let resp = epoch_stamp_s0.check_parity(max_epoch, "1.0.0", targets)
+    assert(!resp.valid)
+    assert(resp.is_downgrade)
+    assert(resp.errors.len() == 2)
+    0u8
+}

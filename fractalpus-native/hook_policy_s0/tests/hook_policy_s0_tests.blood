@@ -173,3 +173,88 @@ test "cli unknown command returns exit code 2" {
         test_cli_unknown_cmd()
     }
 }
+
+test "plan_contract glob boundary and normalization" {
+    let qmark = "{\"target_paths\":[\"src/a1.blood\"],\"owned_globs\":[\"src/a?.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(qmark), "\"decision\":\"allow\""))
+
+    let star_no_cross = "{\"target_paths\":[\"src/sub/a.blood\"],\"owned_globs\":[\"src/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(star_no_cross), "\"reason\":\"tier2_contract_scope_violation\""))
+
+    let dstar_zero = "{\"target_paths\":[\"src/a.blood\"],\"owned_globs\":[\"src/**/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(dstar_zero), "\"decision\":\"allow\""))
+
+    let slashes = "{\"target_paths\":[\"  //SRC//A.BLOOD/  \",\"   \",\"///\"],\"owned_globs\":[\"src/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(slashes), "\"decision\":\"allow\""))
+
+    let empty_globs = "{\"target_paths\":[\"src/a.blood\"],\"owned_globs\":[],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(empty_globs), "\"reason\":\"tier2_contract_scope_violation\""))
+}
+
+test "plan_contract expiry and protected precedence boundaries" {
+    let just_before = "{\"target_paths\":[\"a.txt\"],\"owned_globs\":[\"**\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":199,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(just_before), "\"decision\":\"allow\""))
+
+    let no_expiry = "{\"target_paths\":[\"a.txt\"],\"owned_globs\":[\"**\"],\"work_id\":\"\",\"expected_work_id\":\"\",\"repo\":\"\",\"expected_repo\":\"\",\"base_sha\":\"\",\"current_base_sha\":\"\",\"now_epoch\":999999,\"expiry_epoch\":0,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(no_expiry), "\"decision\":\"allow\""))
+
+    let prot_no_contract = "{\"target_paths\":[\".ops/plan_contracts/x.json\"],\"owned_globs\":[],\"work_id\":\"w1\",\"expected_work_id\":\"w2\",\"repo\":\"a/b\",\"expected_repo\":\"c/d\",\"base_sha\":\"111\",\"current_base_sha\":\"222\",\"now_epoch\":999,\"expiry_epoch\":100,\"has_contract\":false,\"contract_valid\":false}"
+    let out_pnc = plan_contract_eval_json(prot_no_contract)
+    assert(std.text.contains(out_pnc, "\"reason\":\"plan_contract_protected_write\""))
+    assert(std.text.contains(out_pnc, "\"protected_hit\":true"))
+
+    let ci_arch = "{\"target_paths\":[\".github/workflows/ci.yml\"],\"owned_globs\":[\".github/workflows/ci.yml\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    assert(std.text.contains(plan_contract_eval_json(ci_arch), "\"architectural\":true"))
+}
+
+test "plan_contract malformed json inputs fail closed" {
+    assert(std.text.contains(plan_contract_eval_json(""), "\"reason\":\"invalid_json\""))
+    assert(std.text.contains(plan_contract_eval_json("[]"), "\"reason\":\"invalid_json\""))
+    assert(std.text.contains(plan_contract_eval_json("null"), "\"reason\":\"invalid_json\""))
+}
+
+test "orphan_reap rotation and idle grace boundaries" {
+    let rot_edge_skip = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1059,\"rotation_epoch\":1000,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(rot_edge_skip), "\"skip_reason\":\"rotation_grace\""))
+
+    let rot_edge_ok = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1060,\"rotation_epoch\":1000,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(rot_edge_ok), "\"eligible\":true"))
+
+    let neg_silence = "{\"live_state\":\"IDLE\",\"level\":\"L2\",\"role\":\"coord\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":-1,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(neg_silence), "\"skip_reason\":\"idle_grace\""))
+
+    let idle_edge_ok = "{\"live_state\":\"IDLE\",\"level\":\"L2\",\"role\":\"coord\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":120,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(idle_edge_ok), "\"eligible\":true"))
+
+    let done_ok = "{\"live_state\":\"  run_state_idle  \",\"level\":\"L0\",\"role\":\"orchestrator\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":true,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":5,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(done_ok), "\"eligible\":true"))
+
+    let err_ok = "{\"live_state\":\"RUN_STATE_ERROR\",\"level\":\"L1\",\"role\":\"lead\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":5,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(err_ok), "\"eligible\":true"))
+
+    let sniper_grace = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"[sniper] fix\",\"category\":\"\",\"delegation_mode\":\"direct_sniper\",\"is_sniper\":true,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":10,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(sniper_grace), "\"skip_reason\":\"idle_grace\""))
+
+    let cos_title = "{\"live_state\":\"ARCHIVED\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"cos-alpha\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    assert(std.text.contains(orphan_reap_eval_json(cos_title), "\"skip_reason\":\"protected_cos\""))
+
+    assert(std.text.contains(orphan_reap_eval_json(""), "\"skip_reason\":\"invalid_json\""))
+    assert(std.text.contains(orphan_reap_eval_json("[]"), "\"skip_reason\":\"invalid_json\""))
+}
+
+priv fn test_cli_usage_and_version_aliases() fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        assert(run_cli_args([]) == 0u8)
+        assert(run_cli_args(["-V"]) == 0u8)
+        assert(run_cli_args(["version"]) == 0u8)
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert(std.text.contains(out, "usage: hook_policy_s0"))
+        assert(std.text.contains(out, "hook_policy_s0 0.1.0"))
+    }
+}
+
+test "cli usage and version aliases" {
+    provide { std.sys.Host } {
+        test_cli_usage_and_version_aliases()?
+    }
+}

@@ -20,6 +20,7 @@ Design invariants (Issue #4826, Epic #4824):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -27,8 +28,9 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -49,6 +51,12 @@ DEFAULT_MAX_BYTES_PER_TICK = 2 * 1024 * 1024  # 2 MiB
 CURSOR_SCHEMA_VERSION = 1
 
 DEFAULT_CURSOR_RELPATH = Path(".ops") / "smartscripts" / "crystallizer_cursor.json"
+PENDING_NOTICES_RELPATH = Path(".ops") / "smartscripts" / "pending_pre_invocation_notices.json"
+PENDING_NOTICES_LOCK_NAME = ".pending_pre_invocation_notices.lock"
+PENDING_NOTICES_SCHEMA_VERSION = 1
+_MAX_ACKED_NOTICE_IDS = 512
+_DEFAULT_LOCK_TIMEOUT_SEC = 5.0
+_DEFAULT_STALE_LOCK_SEC = 30.0
 DEFAULT_WAL_RELPATHS: tuple[Path, ...] = (
     Path(".ops") / "trajectory_wal.jsonl",
     Path(".ops") / "jit_candidates.jsonl",
@@ -448,20 +456,224 @@ def _build_meta_smartscript_payload(
     return body
 
 
-def _append_pre_invocation_notice(repo_root: Path, notice: Mapping[str, Any]) -> None:
-    notices_path = repo_root / ".ops" / "smartscripts" / "pending_pre_invocation_notices.json"
-    existing: list[dict[str, Any]] = []
-    if notices_path.is_file():
+@contextlib.contextmanager
+def acquire_pending_notices_lock(
+    notices_path: Path,
+    *,
+    timeout_sec: float = _DEFAULT_LOCK_TIMEOUT_SEC,
+    stale_lock_sec: float = _DEFAULT_STALE_LOCK_SEC,
+) -> Iterator[Path]:
+    """Acquire a cross-process atomic file lock for ``pending_pre_invocation_notices.json``.
+
+    Uses ``os.open(..., os.O_CREAT | os.O_EXCL | os.O_WRONLY)`` with stale-lock
+    recovery, bounded exponential backoff, and guaranteed cleanup in ``finally``.
+    """
+    notices_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = notices_path.parent / PENDING_NOTICES_LOCK_NAME
+    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    backoff_sec = 0.005
+    acquired = False
+
+    while True:
         try:
-            raw = json.loads(notices_path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                existing = [dict(x) for x in raw if isinstance(x, Mapping)]
-            elif isinstance(raw, Mapping) and isinstance(raw.get("notices"), list):
-                existing = [dict(x) for x in raw["notices"] if isinstance(x, Mapping)]
-        except (OSError, json.JSONDecodeError, ValueError):
-            existing = []
-    existing.append(dict(notice))
-    _atomic_write_json(notices_path, {"notices": existing})
+            fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            )
+            try:
+                os.write(fd, f"{os.getpid()}:{time.time():.6f}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except (FileExistsError, PermissionError):
+            try:
+                st = lock_path.stat()
+                if (time.time() - st.st_mtime) >= max(0.1, float(stale_lock_sec)):
+                    try:
+                        lock_path.unlink()
+                        continue
+                    except OSError:
+                        pass
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for pending notices lock: {lock_path}"
+                ) from None
+            time.sleep(min(backoff_sec, max(0.001, deadline - time.monotonic())))
+            backoff_sec = min(backoff_sec * 1.5, 0.05)
+
+    try:
+        yield lock_path
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
+
+def quarantine_corrupt_notices_file(notices_path: Path) -> Path | None:
+    """Rename a corrupt ``pending_pre_invocation_notices.json`` to a quarantine file.
+
+    Quarantine filename pattern:
+    ``pending_pre_invocation_notices.corrupt.<ts>.<uuid>.json``
+    """
+    if not notices_path.exists():
+        return None
+    ts = int(time.time())
+    uid = uuid.uuid4().hex[:12]
+    quarantine_path = notices_path.with_name(
+        f"pending_pre_invocation_notices.corrupt.{ts}.{uid}.json"
+    )
+    try:
+        os.replace(notices_path, quarantine_path)
+        return quarantine_path
+    except OSError:
+        return None
+
+
+def _load_notices_wal_unlocked(notices_path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read notices WAL state under lock, quarantining corrupt JSON instead of resetting."""
+    if not notices_path.is_file():
+        return ([], [])
+    try:
+        raw_text = notices_path.read_text(encoding="utf-8")
+        raw = json.loads(raw_text)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        quarantine_corrupt_notices_file(notices_path)
+        return ([], [])
+
+    if isinstance(raw, list):
+        notices = [dict(x) for x in raw if isinstance(x, Mapping)]
+        return (notices, [])
+    if isinstance(raw, Mapping):
+        raw_notices = raw.get("notices", [])
+        if not isinstance(raw_notices, list):
+            quarantine_corrupt_notices_file(notices_path)
+            return ([], [])
+        notices = [dict(x) for x in raw_notices if isinstance(x, Mapping)]
+        raw_acked = raw.get("acked_ids", [])
+        acked_ids = (
+            [str(x) for x in raw_acked if isinstance(x, str) and x.strip()]
+            if isinstance(raw_acked, list)
+            else []
+        )
+        return (notices, acked_ids)
+
+    quarantine_corrupt_notices_file(notices_path)
+    return ([], [])
+
+
+def append_pending_pre_invocation_notice(
+    repo_root: Path,
+    notice: Mapping[str, Any],
+    *,
+    replace_by_key: str | None = None,
+    timeout_sec: float = _DEFAULT_LOCK_TIMEOUT_SEC,
+    stale_lock_sec: float = _DEFAULT_STALE_LOCK_SEC,
+) -> dict[str, Any]:
+    """Append a notice to ``pending_pre_invocation_notices.json`` under the shared lock.
+
+    Assigns a unique ``notice_id`` if missing, deduplicates against pending and
+    ``acked_ids`` (0 duplicate replays), and writes atomically (0 lost updates).
+    """
+    notices_path = Path(repo_root) / PENDING_NOTICES_RELPATH
+    entry = dict(notice)
+    raw_id = entry.get("notice_id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        entry["notice_id"] = uuid.uuid4().hex
+    else:
+        entry["notice_id"] = raw_id.strip()
+
+    notice_id = entry["notice_id"]
+    with acquire_pending_notices_lock(
+        notices_path,
+        timeout_sec=timeout_sec,
+        stale_lock_sec=stale_lock_sec,
+    ):
+        existing, acked_ids = _load_notices_wal_unlocked(notices_path)
+        acked_set = set(acked_ids)
+        if notice_id in acked_set:
+            return entry
+        if any(item.get("notice_id") == notice_id for item in existing):
+            return entry
+
+        replaced = False
+        if replace_by_key and entry.get(replace_by_key) is not None:
+            key_val = entry.get(replace_by_key)
+            for idx, item in enumerate(existing):
+                if item.get(replace_by_key) == key_val:
+                    existing[idx] = entry
+                    replaced = True
+                    break
+        if not replaced:
+            existing.append(entry)
+
+        _atomic_write_json(
+            notices_path,
+            {
+                "schema_version": PENDING_NOTICES_SCHEMA_VERSION,
+                "notices": existing,
+                "acked_ids": acked_ids[-_MAX_ACKED_NOTICE_IDS:],
+            },
+        )
+    return entry
+
+
+def drain_pending_pre_invocation_notices(
+    repo_root: Path,
+    *,
+    timeout_sec: float = _DEFAULT_LOCK_TIMEOUT_SEC,
+    stale_lock_sec: float = _DEFAULT_STALE_LOCK_SEC,
+) -> list[dict[str, Any]]:
+    """Atomically drain and ack all pending notices under the shared lock.
+
+    Quarantines corrupt JSON instead of silently resetting, and records drained
+    ``notice_id`` values in ``acked_ids`` to prevent duplicate replays.
+    """
+    notices_path = Path(repo_root) / PENDING_NOTICES_RELPATH
+    if not notices_path.exists():
+        return []
+
+    with acquire_pending_notices_lock(
+        notices_path,
+        timeout_sec=timeout_sec,
+        stale_lock_sec=stale_lock_sec,
+    ):
+        existing, acked_ids = _load_notices_wal_unlocked(notices_path)
+        if not existing:
+            return []
+
+        acked_set = set(acked_ids)
+        drained: list[dict[str, Any]] = []
+        for item in existing:
+            nid = item.get("notice_id")
+            if isinstance(nid, str) and nid.strip():
+                nid_clean = nid.strip()
+                if nid_clean in acked_set:
+                    continue
+                acked_set.add(nid_clean)
+                acked_ids.append(nid_clean)
+            drained.append(item)
+
+        _atomic_write_json(
+            notices_path,
+            {
+                "schema_version": PENDING_NOTICES_SCHEMA_VERSION,
+                "notices": [],
+                "acked_ids": acked_ids[-_MAX_ACKED_NOTICE_IDS:],
+            },
+        )
+        return drained
+
+
+def _append_pre_invocation_notice(repo_root: Path, notice: Mapping[str, Any]) -> None:
+    append_pending_pre_invocation_notice(repo_root, notice)
 
 
 def _resolve_depot_packs_dir(config: Mapping[str, Any]) -> Path:
@@ -1087,12 +1299,19 @@ __all__ = [
     "DEFAULT_TIMEOUT_SEC",
     "DEFAULT_TIME_BUDGET_MS",
     "DEFAULT_WAL_RELPATHS",
+    "PENDING_NOTICES_LOCK_NAME",
+    "PENDING_NOTICES_RELPATH",
+    "PENDING_NOTICES_SCHEMA_VERSION",
     "SUBSYSTEM_NAME",
     "SUBSYSTEM_SPEC",
+    "acquire_pending_notices_lock",
+    "append_pending_pre_invocation_notice",
+    "drain_pending_pre_invocation_notices",
     "is_auto_activate_enabled",
     "is_federation_opt_in_enabled",
     "load_crystallizer_cursor",
     "passes_bucket_a_scrub",
+    "quarantine_corrupt_notices_file",
     "run_smartscript_crystallizer_tick",
     "save_crystallizer_cursor",
 ]

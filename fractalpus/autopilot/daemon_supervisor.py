@@ -63,10 +63,17 @@ from fractalpus.autopilot.tick_organ_wiring import run_autopilot_tick_wiring
 from fractalpus.autopilot.ticks import run_autopilot_ticks
 from fractalpus.autopilot.ticks.speculative_tick import run_speculative_tick
 from fractalpus.hook_isolation_canary import run_hook_isolation_canary
+from fractalpus.mcp_server.live_state import (
+    ack_serving_process_generation,
+    read_mcp_server_live,
+    read_upgrade_epoch,
+    resolve_head_commit_sha,
+)
 from fractalpus.plugin_recovery import (
     backup_path,
     is_link,
     plugin_lock,
+    plugin_state_dir,
     quarantine_and_restore,
 )
 from fractalpus.subprocess_utils import (
@@ -78,6 +85,11 @@ from fractalpus.subprocess_utils import (
 from fractalpus.upgrade_cells.fleet_upgrade_convergence import (
     verify_fleet_convergence,
 )
+
+try:
+    from fractalpus.local_self_upgrade import DEFAULT_UPGRADE_BUDGET_SECONDS
+except ImportError:  # pragma: no cover - defensive fallback
+    DEFAULT_UPGRADE_BUDGET_SECONDS = 180.0
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -155,11 +167,16 @@ DEFAULT_SUBSYSTEM_CADENCES: dict[str, float] = {
 }
 
 DEFAULT_SUBSYSTEM_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_UPGRADE_ROLLBACK_MARGIN_SECONDS: float = 60.0
 DEFAULT_SUBSYSTEM_TIMEOUTS: dict[str, float] = {
-    "local_self_upgrade": 180.0,
+    "local_self_upgrade": float(DEFAULT_UPGRADE_BUDGET_SECONDS)
+    + DEFAULT_UPGRADE_ROLLBACK_MARGIN_SECONDS,
 }
 DEFAULT_SUBSYSTEM_LEASE_MULTIPLIER: float = 2.0
 DEFAULT_LOCAL_UPGRADE_DEBOUNCE_SECONDS: float = 90.0
+
+_HOOK_HEAL_IN_PROGRESS_LOCK = threading.Lock()
+_HOOK_HEAL_IN_PROGRESS: set[str] = set()
 
 SUBPROCESS_ISOLATED_SUBSYSTEMS: frozenset[str] = frozenset(
     {"local_self_upgrade", "release_train", "doctrine_capture"}
@@ -186,10 +203,17 @@ _ISOLATED_SUBSYSTEM_WORKER_CODE: str = (
     "import importlib, json, sys; from pathlib import Path; "
     "from fractalpus.autopilot.daemon_supervisor import install_daemon_silent_subprocess_guard; "
     "install_daemon_silent_subprocess_guard(); "
-    "mod = importlib.import_module(sys.argv[1]); "
-    "fn = getattr(mod, sys.argv[2]); "
-    "res = fn(Path(sys.argv[3]), json.loads(sys.argv[4])); "
-    "print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))"
+    "try:\n"
+    "    mod = importlib.import_module(sys.argv[1]);\n"
+    "    fn = getattr(mod, sys.argv[2]);\n"
+    "    res = fn(Path(sys.argv[3]), json.loads(sys.argv[4]));\n"
+    "    print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))\n"
+    "except ModuleNotFoundError as exc:\n"
+    "    missing = getattr(exc, 'name', None) or ''\n"
+    "    if missing.startswith('fractalpus.benchmarks') or 'fractalpus.benchmarks' in str(exc):\n"
+    "        print(json.dumps({'ok': True, 'status': 'skipped_optional_dependency', 'missing_module': missing or 'fractalpus.benchmarks', 'error': str(exc)}))\n"
+    "    else:\n"
+    "        raise\n"
 )
 
 _ORIGINAL_SUBPROCESS_POPEN: Any = None
@@ -649,6 +673,14 @@ class DaemonTickResult:
     active_subsystems: list[str] = field(default_factory=list)
     shifts_dir: str = ""
     tick_cells: dict[str, Any] = field(default_factory=dict)
+    phase_timings_ms: dict[str, float] = field(
+        default_factory=lambda: {
+            "hud_ms": 0.0,
+            "smartscript_ms": 0.0,
+            "ci_ms": 0.0,
+            "release_ms": 0.0,
+        }
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -680,10 +712,17 @@ class AutopilotDaemonSupervisor:
         identity_fn: Callable[[int], ProcessIdentity | None] | None = None,
         force_merge_train: bool = False,
         crash_restart_policy: CrashRestartPolicy | None = None,
+        defer_upgrade_if_active: bool = True,
+        re_exec_spawn_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).expanduser().resolve() if repo_dir else Path.cwd().resolve()
         self.interval_seconds = max(0.05, float(interval_seconds))
         self.force_merge_train = bool(force_merge_train)
+        self.defer_upgrade_if_active: bool = bool(defer_upgrade_if_active)
+        self._re_exec_spawn_fn: Callable[..., Any] | None = re_exec_spawn_fn
+        self._upgrade_sha_lock = threading.Lock()
+        self._last_activated_artifact_sha: str | None = None
+        self._last_serving_generation_ack: dict[str, Any] | None = None
         self.pid_path = Path(pid_path) if pid_path else (self.repo_dir / ".ops" / "autopilot_daemon.pid")
         self.status_path = (
             Path(status_path) if status_path else (self.repo_dir / ".ops" / "autopilot_daemon.json")
@@ -874,7 +913,13 @@ class AutopilotDaemonSupervisor:
         *,
         lock_timeout_s: float = 0.0,
     ) -> dict[str, Any]:
-        """Restore a verified copy only on an explicit denial of a benign tool call."""
+        """Restore a verified copy only on an explicit denial of a benign tool call.
+
+        Runs the slow read-only isolation canary OUTSIDE ``plugin_lock`` first to
+        prevent hub self-deadlocks, and only acquires ``plugin_lock`` (with a
+        bounded timeout and per-process non-reentrant guard) when an explicit
+        benign-tool denial requires backup verification and restoration.
+        """
         event: dict[str, Any] = {"ts_utc": _utc_iso(self._clock()), "pid": os.getpid()}
         try:
             live = (
@@ -887,42 +932,115 @@ class AutopilotDaemonSupervisor:
                 self._last_hook_watchdog_event = dict(result_skipped)
                 return result_skipped
             event["plugin"] = str(live)
-            # Hold the same lock as upgrade from diagnosis through promotion.
-            with plugin_lock(
-                live,
-                timeout_s=lock_timeout_s,
-                holder_caller="daemon_supervisor:check_and_heal_plugin_hooks",
-            ):
-                if not live.is_dir() or is_link(live):
-                    result_skipped = {"status": "skipped"}
-                    self._last_hook_watchdog_event = dict(result_skipped)
-                    return result_skipped
-                result = run_hook_isolation_canary(live, isolated=True)
-                if result["ok"]:
-                    result_healthy = {"status": "healthy"}
-                    self._last_hook_watchdog_event = dict(result_healthy)
-                    return result_healthy
-                failed = [p for p in result["probes"] if not p["ok"]]
-                event["failed_probes"] = [p["name"] for p in failed]
-                event["blocked_benign"] = [
-                    p["name"]
-                    for p in failed
-                    if p["name"] in ("benign_command", "benign_edit") and p["blocked"] is True
-                ]
-                backup = backup_path(live)
-                if not event["blocked_benign"]:
-                    event["status"] = "not_bricked"
-                elif not backup.is_dir() or is_link(backup):
-                    event["status"] = "no_backup"
-                else:
-                    event["backup"] = str(backup)
-                    checked = run_hook_isolation_canary(backup, isolated=True)
-                    event["backup_verified"] = checked["ok"] is True
-                    if event["backup_verified"]:
-                        event["quarantine"] = str(quarantine_and_restore(live, backup))
-                        event["status"] = "rolled_back"
-                    else:
-                        event["status"] = "backup_failed"
+
+            # Fast non-blocking check: if an upgrade currently holds the OS
+            # activation.lock file, yield immediately without running the slow
+            # canary or acquiring plugin_lock.
+            state_dir = plugin_state_dir(live.parent)
+            lock_name = (
+                "activation.lock"
+                if live.name.lower() == "fractalpus"
+                else f"{live.name}.activation.lock"
+            )
+            lock_path = state_dir / lock_name
+            if lock_path.is_file():
+                try:
+                    with lock_path.open("r+b") as probe_fh:
+                        probe_fd = probe_fh.fileno()
+                        if os.name == "nt":
+                            import msvcrt
+
+                            probe_fh.seek(0)
+                            msvcrt.locking(probe_fd, msvcrt.LK_NBLCK, 1)
+                            probe_fh.seek(0)
+                            msvcrt.locking(probe_fd, msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                except OSError:
+                    meta_path = state_dir / f"{lock_name}.meta"
+                    holder = "unknown"
+                    try:
+                        if meta_path.is_file():
+                            holder = meta_path.read_text(encoding="utf-8", errors="replace").strip() or "unknown"
+                    except OSError:
+                        pass
+                    detail = f"plugin activation lock unavailable for {live} (held by {holder}), retry later"
+                    event.update(
+                        status="yielded_to_upgrade_lock",
+                        reason="plugin_activation_lock_held",
+                        lock_holder_detail=detail,
+                    )
+                    self._last_hook_watchdog_event = dict(event)
+                    return event
+
+            # 1. Read-only isolation canary runs OUTSIDE plugin_lock.
+            result = run_hook_isolation_canary(live, isolated=True)
+            if result["ok"]:
+                result_healthy = {"status": "healthy"}
+                self._last_hook_watchdog_event = dict(result_healthy)
+                return result_healthy
+            failed = [p for p in result["probes"] if not p["ok"]]
+            event["failed_probes"] = [p["name"] for p in failed]
+            event["blocked_benign"] = [
+                p["name"]
+                for p in failed
+                if p["name"] in ("benign_command", "benign_edit") and p["blocked"] is True
+            ]
+            backup = backup_path(live)
+            if not event["blocked_benign"]:
+                event["status"] = "not_bricked"
+            elif not backup.is_dir() or is_link(backup):
+                event["status"] = "no_backup"
+            else:
+                # 2. Acquire per-process non-reentrant guard + bounded plugin_lock
+                #    ONLY when mutation (quarantine_and_restore) is actually required.
+                guard_key = str(live.resolve())
+                acquired_guard = False
+                with _HOOK_HEAL_IN_PROGRESS_LOCK:
+                    if guard_key not in _HOOK_HEAL_IN_PROGRESS:
+                        _HOOK_HEAL_IN_PROGRESS.add(guard_key)
+                        acquired_guard = True
+                if not acquired_guard:
+                    event.update(
+                        status="yielded_to_upgrade_lock",
+                        reason="same_process_reentrant_guard",
+                    )
+                    self._last_hook_watchdog_event = dict(event)
+                    return event
+                try:
+                    bounded_timeout = min(max(0.0, float(lock_timeout_s)), 5.0)
+                    with plugin_lock(
+                        live,
+                        timeout_s=bounded_timeout,
+                        holder_caller="daemon_supervisor:check_and_heal_plugin_hooks",
+                    ):
+                        if not live.is_dir() or is_link(live):
+                            result_skipped = {"status": "skipped"}
+                            self._last_hook_watchdog_event = dict(result_skipped)
+                            return result_skipped
+                        # Re-verify under lock before mutating.
+                        recheck = run_hook_isolation_canary(live, isolated=True)
+                        if recheck["ok"]:
+                            result_healthy = {"status": "healthy"}
+                            self._last_hook_watchdog_event = dict(result_healthy)
+                            return result_healthy
+                        if not backup.is_dir() or is_link(backup):
+                            event["status"] = "no_backup"
+                        else:
+                            event["backup"] = str(backup)
+                            checked = run_hook_isolation_canary(backup, isolated=True)
+                            event["backup_verified"] = checked["ok"] is True
+                            if event["backup_verified"]:
+                                event["quarantine"] = str(quarantine_and_restore(live, backup))
+                                event["status"] = "rolled_back"
+                            else:
+                                event["status"] = "backup_failed"
+                finally:
+                    with _HOOK_HEAL_IN_PROGRESS_LOCK:
+                        _HOOK_HEAL_IN_PROGRESS.discard(guard_key)
         except OSError as exc:
             if "plugin activation lock unavailable" in str(exc).lower():
                 event.update(
@@ -1424,6 +1542,125 @@ class AutopilotDaemonSupervisor:
             }
         return {"status": "ok", "returncode": 0}
 
+    def ack_serving_generation(
+        self,
+        *,
+        loaded_generation: int | str | None = None,
+        loaded_generation_sha256: str = "",
+        commit_sha: str = "",
+        native_binary_sha256: str = "",
+        wheel_sha256: str = "",
+        version: str = "",
+        serving_pid: int | None = None,
+        resolve_git_sha: bool = True,
+    ) -> dict[str, Any]:
+        """Stamp this serving daemon's PID and loaded generation into live_state."""
+        epoch_data = read_upgrade_epoch(self.repo_dir) or {}
+        live_data = read_mcp_server_live(self.repo_dir) or {}
+        gen = (
+            loaded_generation
+            if loaded_generation is not None
+            else (
+                epoch_data.get("upgrade_epoch")
+                or live_data.get("pending_generation")
+                or live_data.get("upgrade_epoch")
+                or 1
+            )
+        )
+        digest = (
+            str(loaded_generation_sha256 or "").strip()
+            or str(epoch_data.get("upgrade_epoch_sha256") or "").strip()
+            or str(live_data.get("pending_upgrade_epoch_sha256") or "").strip()
+            or str(live_data.get("upgrade_epoch_sha256") or "").strip()
+        )
+        resolved_commit = (
+            str(commit_sha or "").strip()
+            or str(epoch_data.get("commit_sha") or "").strip()
+            or (
+                resolve_head_commit_sha(self.repo_dir)
+                if resolve_git_sha and (self.repo_dir / ".git").exists()
+                else ""
+            )
+        )
+        receipt = ack_serving_process_generation(
+            self.repo_dir,
+            loaded_generation=gen,
+            loaded_generation_sha256=digest,
+            commit_sha=resolved_commit,
+            native_binary_sha256=str(
+                native_binary_sha256 or epoch_data.get("native_binary_sha256") or ""
+            ),
+            wheel_sha256=str(wheel_sha256 or epoch_data.get("wheel_sha256") or ""),
+            version=str(version or epoch_data.get("version") or ""),
+            serving_pid=serving_pid if serving_pid is not None else os.getpid(),
+        )
+        self._last_serving_generation_ack = dict(receipt)
+        if resolved_commit:
+            with self._upgrade_sha_lock:
+                self._last_activated_artifact_sha = resolved_commit
+        return receipt
+
+    def trigger_self_re_exec(
+        self,
+        *,
+        upgrade_result: Mapping[str, Any] | None = None,
+        dry_run: bool = False,
+        spawn_fn: Callable[..., Any] | None = None,
+    ) -> dict[str, Any]:
+        """Spawn a clean detached replacement daemon and request graceful shutdown."""
+        cmd = [
+            windows_pythonw_executable(sys.executable),
+            "-m",
+            "fractalpus",
+            "autopilot",
+            "start",
+            "--foreground",
+            "--repo",
+            str(self.repo_dir),
+            "--interval",
+            str(self.interval_seconds),
+            "--shifts-dir",
+            str(self.shifts_dir),
+        ]
+        if self.active_subsystems != self._all_subsystem_names:
+            cmd.extend(["--subsystems", ",".join(self.active_subsystems)])
+        if self.force_merge_train:
+            cmd.append("--force-merge-train")
+        if dry_run:
+            return {
+                "ok": True,
+                "re_exec_triggered": False,
+                "dry_run": True,
+                "status": "dry_run_re_exec_skipped",
+                "old_pid": os.getpid(),
+                "cmd": cmd,
+            }
+        spawner = spawn_fn or self._re_exec_spawn_fn or subprocess.Popen
+        spawn_kwargs: dict[str, Any] = {
+            "cwd": str(self.repo_dir),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+            **windows_silent_subprocess_kwargs(),
+        }
+        if os.name != "nt":
+            spawn_kwargs["start_new_session"] = True
+        proc = spawner(cmd, **spawn_kwargs)
+        self._stop_requested = True
+        return {
+            "ok": True,
+            "re_exec_triggered": True,
+            "status": "re_exec_spawned",
+            "old_pid": os.getpid(),
+            "new_pid": getattr(proc, "pid", None),
+            "cmd": cmd,
+            "upgrade_epoch": (upgrade_result or {}).get("new_epoch")
+            or (upgrade_result or {}).get("upgrade_epoch"),
+        }
+
+    _self_re_exec = trigger_self_re_exec
+
     def _run_local_self_upgrade(
         self,
         *,
@@ -1450,7 +1687,7 @@ class AutopilotDaemonSupervisor:
                 "status": "skipped",
                 "reason": "not_a_git_repository",
             }
-        if defer_if_active or bool(getattr(self, "defer_upgrade_if_active", False)):
+        if defer_if_active or bool(getattr(self, "defer_upgrade_if_active", True)):
             try:
                 from fractalpus.local_self_upgrade import (
                     check_active_shifts_for_upgrade,
@@ -1470,8 +1707,36 @@ class AutopilotDaemonSupervisor:
                         "active_shifts": active_count,
                         "active_shift_ids": list(shift_state.get("active_shift_ids") or ()),
                     }
-            except Exception as exc:  # noqa: BLE001 - fail-open shift probe
-                logging.getLogger(__name__).debug("active shift probe skipped: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - fail-closed shift probe
+                return {
+                    "ok": True,
+                    "deferred": True,
+                    "status": "deferred_active_shift_probe_error",
+                    "reason": "active_shift_probe_error_fail_closed",
+                    "error": str(exc),
+                }
+
+        current_sha = ""
+        with self._upgrade_sha_lock:
+            current_sha = resolve_head_commit_sha(self.repo_dir)
+            epoch_data = read_upgrade_epoch(self.repo_dir) or {}
+            live_data = read_mcp_server_live(self.repo_dir) or {}
+            last_sha = (
+                str(self._last_activated_artifact_sha or "").strip()
+                or str(epoch_data.get("commit_sha") or "").strip()
+                or str(live_data.get("commit_sha") or "").strip()
+            )
+            pending_reload = bool(live_data.get("reload_required")) or (
+                str(live_data.get("generation_state") or "").strip().lower() == "pending"
+            )
+            if current_sha and last_sha and current_sha == last_sha and not pending_reload:
+                return {
+                    "ok": True,
+                    "status": "skipped_unchanged_artifact",
+                    "reason": "artifact_sha_unchanged",
+                    "artifact_sha": current_sha,
+                }
+
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
             code = (
@@ -1482,34 +1747,64 @@ class AutopilotDaemonSupervisor:
                 "res = fn(repo_root=repo, dry_run=False) if callable(fn) else {'status': 'unavailable', 'reason': 'local_self_upgrade_entrypoint_missing'}; "
                 "print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))"
             )
-            return self._run_killable_subprocess(
+            out = self._run_killable_subprocess(
                 [_resolve_windowless_executable(sys.executable), "-c", code, str(self.repo_dir)],
                 cwd=self.repo_dir,
             )
-        try:
-            import importlib
+        else:
+            try:
+                import importlib
 
-            mod = importlib.import_module("fractalpus.local_self_upgrade")
-        except ImportError:
-            return {
-                "status": "unavailable",
-                "reason": "fractalpus.local_self_upgrade_not_installed",
-            }
-        fn = (
-            getattr(mod, "run_local_self_upgrade", None)
-            or getattr(mod, "upgrade_local_main", None)
-            or getattr(mod, "run_upgrade", None)
-        )
-        if not callable(fn):
-            return {
-                "status": "unavailable",
-                "reason": "local_self_upgrade_entrypoint_missing",
-            }
-        try:
-            res = fn(repo_root=self.repo_dir, dry_run=False)
-        except TypeError:
-            res = fn(self.repo_dir)
-        return res if isinstance(res, dict) else {"status": "ok", "result": res}
+                mod = importlib.import_module("fractalpus.local_self_upgrade")
+            except ImportError:
+                return {
+                    "status": "unavailable",
+                    "reason": "fractalpus.local_self_upgrade_not_installed",
+                }
+            fn = (
+                getattr(mod, "run_local_self_upgrade", None)
+                or getattr(mod, "upgrade_local_main", None)
+                or getattr(mod, "run_upgrade", None)
+            )
+            if not callable(fn):
+                return {
+                    "status": "unavailable",
+                    "reason": "local_self_upgrade_entrypoint_missing",
+                }
+            try:
+                res = fn(repo_root=self.repo_dir, dry_run=False)
+            except TypeError:
+                res = fn(self.repo_dir)
+            out = res if isinstance(res, dict) else {"status": "ok", "result": res}
+
+        out_status = str(out.get("status") or "").strip().lower()
+        upgrade_ok = out.get("ok") is not False and out_status not in {
+            "error",
+            "failed",
+            "skipped",
+            "skipped_unchanged_artifact",
+            "debounced",
+            "unavailable",
+            "deferred_active_shifts",
+            "deferred_active_shift_probe_error",
+        }
+        if upgrade_ok:
+            activated_sha = str(out.get("commit_sha") or current_sha or "").strip()
+            if activated_sha:
+                with self._upgrade_sha_lock:
+                    self._last_activated_artifact_sha = activated_sha
+            needs_re_exec = bool(
+                out.get("reload_required")
+                or out.get("generation_changed")
+                or out.get("new_epoch") is not None
+                or out.get("artifact_digest_changed")
+            )
+            if needs_re_exec:
+                out["self_re_exec"] = self.trigger_self_re_exec(
+                    upgrade_result=out,
+                    dry_run=dry_run,
+                )
+        return out
 
     def _run_smartscript_canary(self, *, dry_run: bool) -> dict[str, Any]:
         if dry_run:
@@ -1903,14 +2198,28 @@ class AutopilotDaemonSupervisor:
             }
             state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
             if name == "release_train" and not context.get("force"):
-                from fractalpus.autopilot.subsystems.release_train import (
-                    load_release_train_config,
-                )
+                try:
+                    from fractalpus.autopilot.subsystems.release_train import (
+                        load_release_train_config,
+                    )
 
-                rt_cfg = load_release_train_config(self.repo_dir)
-                if not rt_cfg.get("_config_error") and not rt_cfg.get("enabled"):
-                    res = run_fn(self.repo_dir, context)
-                    return res if isinstance(res, dict) else {"status": "ok", "result": res}
+                    rt_cfg = load_release_train_config(self.repo_dir)
+                    if not rt_cfg.get("_config_error") and not rt_cfg.get("enabled"):
+                        res = run_fn(self.repo_dir, context)
+                        return res if isinstance(res, dict) else {"status": "ok", "result": res}
+                except ModuleNotFoundError as exc:
+                    missing = getattr(exc, "name", None) or ""
+                    if (
+                        missing.startswith("fractalpus.benchmarks")
+                        or "fractalpus.benchmarks" in str(exc)
+                    ):
+                        return {
+                            "ok": True,
+                            "status": "skipped_optional_dependency",
+                            "missing_module": missing or "fractalpus.benchmarks",
+                            "error": str(exc),
+                        }
+                    raise
             if (
                 name in SUBPROCESS_ISOLATED_SUBSYSTEMS
                 and not dry_run
@@ -1928,7 +2237,21 @@ class AutopilotDaemonSupervisor:
                     ],
                     cwd=self.repo_dir,
                 )
-            res = run_fn(self.repo_dir, context)
+            try:
+                res = run_fn(self.repo_dir, context)
+            except ModuleNotFoundError as exc:
+                missing = getattr(exc, "name", None) or ""
+                if name == "release_train" and (
+                    missing.startswith("fractalpus.benchmarks")
+                    or "fractalpus.benchmarks" in str(exc)
+                ):
+                    return {
+                        "ok": True,
+                        "status": "skipped_optional_dependency",
+                        "missing_module": missing or "fractalpus.benchmarks",
+                        "error": str(exc),
+                    }
+                raise
             out = res if isinstance(res, dict) else {"status": "ok", "result": res}
             if name == "smartscript_crystallizer" and callable(fast_smartscript_crystallizer_prefilter):
                 try:
@@ -2889,6 +3212,26 @@ class AutopilotDaemonSupervisor:
         status_str = "degraded" if errors else "running"
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+        def _phase_ms(*names: str) -> float:
+            total = 0.0
+            for sub_name in names:
+                rec = subsystems_out.get(sub_name)
+                if isinstance(rec, Mapping):
+                    raw_ms = rec.get("duration_ms")
+                    if raw_ms is not None:
+                        try:
+                            total += float(raw_ms)
+                        except (TypeError, ValueError):
+                            pass
+            return round(total, 2)
+
+        phase_timings_ms: dict[str, float] = {
+            "hud_ms": _phase_ms("heartbeat", "proprioception"),
+            "smartscript_ms": _phase_ms("smartscript_canary", "smartscript_crystallizer"),
+            "ci_ms": _phase_ms("ci_triage"),
+            "release_ms": _phase_ms("release_train", "merge_train"),
+        }
+
         result = DaemonTickResult(
             pid=os.getpid(),
             status=status_str,
@@ -2903,6 +3246,7 @@ class AutopilotDaemonSupervisor:
             active_subsystems=list(self.active_subsystems),
             shifts_dir=str(self.shifts_dir),
             tick_cells=tick_cells_receipt,
+            phase_timings_ms=phase_timings_ms,
         )
         payload = result.to_dict()
         self._write_status(payload)
@@ -2919,6 +3263,10 @@ class AutopilotDaemonSupervisor:
     ) -> list[dict[str, Any]]:
         """Run the supervisor loop until SIGINT/SIGTERM, stop sentinel, or max_ticks."""
         install_daemon_silent_subprocess_guard()
+        try:
+            self.ack_serving_generation(resolve_git_sha=False)
+        except Exception as exc:  # noqa: BLE001 - fail-open boot ack
+            logging.getLogger(__name__).debug("serving generation boot ack skipped: %s", exc)
         self._stop_requested = False
         prev_handlers: dict[int, Any] = {}
 

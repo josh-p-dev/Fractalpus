@@ -927,8 +927,17 @@ def build_plan_depot_expr(plan_or_manifest: CompositionPlan | Mapping[str, Any])
     elif isinstance(plan_or_manifest, Mapping):
         if isinstance(plan_or_manifest.get("expr"), Mapping):
             return dict(plan_or_manifest["expr"])
-        nodes_raw = plan_or_manifest.get("nodes") or plan_or_manifest.get("steps") or []
-        nodes = [n for n in nodes_raw if isinstance(n, Mapping)]
+        nodes_raw = plan_or_manifest.get("nodes")
+        if nodes_raw is None:
+            nodes_raw = plan_or_manifest.get("steps")
+        if nodes_raw is None:
+            nodes_raw = []
+        if not isinstance(nodes_raw, (list, tuple)):
+            raise ValueError("plan_or_manifest 'nodes'/'steps' must be a list or tuple")  # noqa: TRY004
+        for idx, item in enumerate(nodes_raw):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"nodes[{idx}] must be a mapping")  # noqa: TRY004
+        nodes = list(nodes_raw)
         layers_raw = plan_or_manifest.get("layers")
         if isinstance(layers_raw, list) and layers_raw and nodes:
             by_id = {
@@ -1238,6 +1247,20 @@ def _validate_manifest_dag(manifest: Mapping[str, Any]) -> None:
             if dst and dst != "__input__" and dst not in step_ids:
                 raise ValueError(f"edges[{idx}] references unknown to_node: {dst!r}")
 
+    if "layers" in manifest and manifest["layers"] is not None:
+        layers = manifest["layers"]
+        if not isinstance(layers, (list, tuple)):
+            raise ValueError("Composition manifest 'layers' must be a list or tuple")
+        for l_idx, layer in enumerate(layers):
+            if not isinstance(layer, (list, tuple)):
+                raise ValueError(f"layers[{l_idx}] must be a list or tuple")  # noqa: TRY004
+            for nid in layer:
+                nid_str = str(nid).strip() if isinstance(nid, str) else ""
+                if not nid_str or nid_str not in step_ids:
+                    raise ValueError(
+                        f"layers[{l_idx}] references unknown step id: {nid!r}"
+                    )
+
 
 def seal_smartscript_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     """Return a shallow copy of *manifest* with a canonical ``content_sha256`` seal."""
@@ -1262,13 +1285,16 @@ def verify_smartscript_manifest_seal(manifest: Mapping[str, Any]) -> bool:
     if not isinstance(recorded, str) or not recorded.strip():
         return False
     payload = {k: v for k, v in manifest.items() if k != "content_sha256"}
-    canonical = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("utf-8")
+    try:
+        canonical = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
     expected = hashlib.sha256(canonical).hexdigest()
     return hmac.compare_digest(recorded, expected)
 
@@ -1421,11 +1447,16 @@ def crystallize_composition(
             steps = []
             for node in nodes:
                 nid = str(node.get("node_id") or node.get("id") or node.get("pack_id") or "").strip()
+                raw_layer = node.get("layer", 0)
+                if isinstance(raw_layer, bool) or not isinstance(raw_layer, int) or raw_layer < 0:
+                    raise ValueError(
+                        f"node {nid!r} 'layer' must be a non-negative integer, got {raw_layer!r}"
+                    )
                 steps.append(
                     {
                         "id": nid,
                         "pack_id": str(node.get("pack_id") or nid),
-                        "layer": int(node.get("layer", 0)),
+                        "layer": raw_layer,
                         "depends_on": deps_by_node.get(nid, []),
                         "consumes": list(node.get("consumes") or []),
                         "produces": list(node.get("produces") or []),
@@ -2385,6 +2416,10 @@ def synthesize_jev_question_pack(
         )
     if pilot_prevalence is not None:
         pilot_prevalence = _require_finite_float(pilot_prevalence, "pilot_prevalence")
+        if not (0.0 <= pilot_prevalence <= 1.0):
+            raise ValueError(
+                f"pilot_prevalence must be in [0.0, 1.0], got {pilot_prevalence!r}"
+            )
 
     clean_intent = str(intent or "").strip()
     if questions is None:

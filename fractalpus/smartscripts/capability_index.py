@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -73,6 +74,7 @@ def _canonical_json_bytes(pack: Mapping[str, Any]) -> bytes:
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
+            allow_nan=False,
         )
     except (TypeError, ValueError) as exc:
         raise CapabilityIndexError(f"SmartScript artifact is not JSON-serializable: {exc}") from exc
@@ -136,7 +138,9 @@ def _validate_smartscript_v2(pack: Mapping[str, Any]) -> None:
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    serialized = (
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+    )
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -352,7 +356,10 @@ class CapabilityIndex:
                 f"expected {CAPABILITY_INDEX_SCHEMA!r}"
             )
 
-        self.updated_utc = str(raw.get("updated_utc", ""))
+        raw_updated_utc = raw.get("updated_utc", "")
+        if not isinstance(raw_updated_utc, str):
+            raise CapabilityIndexError("Capability index 'updated_utc' must be a string")
+        self.updated_utc = raw_updated_utc
         raw_entries = raw.get("entries", {})
         if isinstance(raw_entries, Mapping):
             for key, item in raw_entries.items():
@@ -545,6 +552,8 @@ class CapabilityIndex:
         use_blood_s0: bool = True,
     ) -> list[CapabilityEntry]:
         """Query capabilities by optional ``intent`` ranking and required ``tags``."""
+        if not isinstance(intent, str):
+            raise CapabilityIndexError("intent must be a string")
         t0 = time.perf_counter()
         required_tags_list = [str(t).strip() for t in tags if str(t).strip()]
         required_tags = {t.lower() for t in required_tags_list}
@@ -600,13 +609,22 @@ class CapabilityIndex:
                                     cid = str(m.get("capability_id") or "")
                                     if cid in by_id:
                                         results.append(by_id[cid])
-                            elapsed_ms = float(
-                                data.get("latency_ms", (time.perf_counter() - t0) * 1000.0)
-                            )
+                            raw_latency = data.get("latency_ms", (time.perf_counter() - t0) * 1000.0)
+                            if isinstance(raw_latency, bool) or not isinstance(raw_latency, (int, float)):
+                                fallback_reason = "invalid_response"
+                                raise ValueError("non-numeric latency_ms")
+                            elapsed_ms = float(raw_latency)
+                            if not math.isfinite(elapsed_ms):
+                                fallback_reason = "invalid_response"
+                                raise ValueError("non-finite latency_ms")
+                            raw_tokens_saved = data.get("tokens_saved", 0)
+                            if isinstance(raw_tokens_saved, bool) or not isinstance(raw_tokens_saved, int):
+                                fallback_reason = "invalid_response"
+                                raise ValueError("invalid tokens_saved")
                             self.last_query_receipt = {
                                 "engine": "blood_s0",
                                 "latency_ms": elapsed_ms,
-                                "tokens_saved": int(data.get("tokens_saved", 0)),
+                                "tokens_saved": raw_tokens_saved,
                                 "usd_cost": 0.0,
                                 "fallback_used": False,
                                 "fallback_reason": None,

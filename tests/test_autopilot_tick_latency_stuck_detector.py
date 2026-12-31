@@ -166,7 +166,7 @@ def _make_detector(
         state_path=tmp_path / "state.json",
         clock=clock,
         bus_sender=_bus_sender,
-        pr_backlog_checker=lambda: [],
+        pr_backlog_checker=list,
         retire_runner=retire_runner,
         merged_pr_checker=merged_pr_checker,
         nudge_threshold_sec=120.0,

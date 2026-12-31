@@ -518,7 +518,7 @@ class StuckSwarmDetector:
             return False
         try:
             return bool(self.merged_pr_checker(card))
-        except Exception:
+        except Exception:  # noqa: BLE001
             return False
 
     def _deliver_bus_message(

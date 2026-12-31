@@ -40,7 +40,7 @@ BANNED_INPUT_SHORTCUTS: tuple[str, ...] = (
     "cdp runtime.evaluate",
     "cdp",
     "fluidsynth",
-    "reaper -renderproject",
+    "-renderproject",
     "osc",
     "urllib",
 )
@@ -511,6 +511,7 @@ def run_ghost_handsd_bench(
         text=True,
         check=True,
         timeout=timeout_s,
+        creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
     )
     return json.loads(proc.stdout)
 

@@ -35,18 +35,6 @@ from fractalpus.ghost_hands.choreographer import (
 from fractalpus.ghost_hands.choreographer import (
     _emit_swarm_decision_effect as _emit_cul_decision_effect,  # noqa: F401
 )
-from fractalpus.ghost_hands.collaborative_scene_graph import (
-    CANONICAL_SCENE_LAYERS,
-    CanonLawViolationError,
-    CollaborativeSceneError,
-    CollaborativeSceneGraph,
-    LayerLease,
-    LayerLockConflictError,
-    SceneHandoffIntegrityError,
-    SceneHandoffReceipt,
-    SceneLayerContribution,
-    validate_hardware_input_purity,
-)
 
 
 @dataclass(frozen=True)
@@ -66,9 +54,7 @@ class CollaborativeSceneAssembler:
     """Coordinates disjoint multi-seat scene assembly and crash-safe handoff receipts."""
 
     def __init__(self, scene_id: str, state_dir: Path | str) -> None:
-        self.scene_id = scene_id
-        self.state_dir = Path(state_dir)
-        self.graph = CollaborativeSceneGraph(scene_id=scene_id, state_dir=self.state_dir)
+        raise RuntimeError("collaborative_scene_graph removed in W1-1 Exorcism")
 
     def _default_receipt_path(self) -> Path:
         return Path(
@@ -84,10 +70,9 @@ class CollaborativeSceneAssembler:
         tasks: Sequence[CollaborativeSceneTask],
         *,
         release_locks_on_complete: bool = True,
-    ) -> SceneHandoffReceipt:
+    ) -> Any:
         """Validate hardware input purity, acquire disjoint locks, record contributions, and emit a handoff receipt."""
-        for task in tasks:
-            validate_hardware_input_purity(task.hardware_actions)
+        raise RuntimeError("collaborative_scene_graph removed in W1-1 Exorcism")
 
         acquired: list[tuple[str, str, str]] = []
         try:
@@ -129,15 +114,9 @@ class CollaborativeSceneAssembler:
         receipt_path: Path | str | None = None,
         *,
         verify_asset_files: bool = False,
-    ) -> SceneHandoffReceipt:
+    ) -> Any:
         """Load, verify, and restore collaborative scene state from a handoff receipt."""
-        resolved_path = (
-            receipt_path if receipt_path is not None else self._default_receipt_path()
-        )
-        return self.graph.resume_from_receipt(
-            resolved_path,
-            verify_asset_files=verify_asset_files,
-        )
+        raise RuntimeError("collaborative_scene_graph removed in W1-1 Exorcism")
 
 
 def assemble_collaborative_scene(
@@ -146,15 +125,13 @@ def assemble_collaborative_scene(
     tasks: Sequence[CollaborativeSceneTask],
     *,
     release_locks_on_complete: bool = True,
-) -> SceneHandoffReceipt:
+) -> Any:
     """Convenience entrypoint to assemble a collaborative scene and return its verified handoff receipt."""
     assembler = CollaborativeSceneAssembler(scene_id=scene_id, state_dir=state_dir)
     return assembler.assemble(tasks, release_locks_on_complete=release_locks_on_complete)
 
 
 __all__ = [
-    "CANONICAL_SCENE_LAYERS",
-    "CanonLawViolationError",
     "CheckpointSnapshot",
     "ChoreographyCollisionError",
     "ChoreographyContext",
@@ -165,18 +142,11 @@ __all__ = [
     "ChoreographyRunReport",
     "ChoreographyTimeoutError",
     "CollaborativeSceneAssembler",
-    "CollaborativeSceneError",
-    "CollaborativeSceneGraph",
     "CollaborativeSceneTask",
     "IrreversibleActionError",
-    "LayerLease",
-    "LayerLockConflictError",
     "NodeExecutionResult",
     "ReversibilityClass",
     "RollbackReceipt",
-    "SceneHandoffIntegrityError",
-    "SceneHandoffReceipt",
-    "SceneLayerContribution",
     "SurfaceSpec",
     "SwarmChoreographer",
     "VisualAssertionError",
@@ -184,5 +154,4 @@ __all__ = [
     "VisualAssertionSpec",
     "WatchableVDTelemetry",
     "assemble_collaborative_scene",
-    "validate_hardware_input_purity",
 ]

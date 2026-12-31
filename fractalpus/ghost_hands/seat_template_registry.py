@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Ghost Seat container template registry, validator, and dry-run renderer.
 
 Provides discovery, hardware-resource-derived concurrency estimation (with zero

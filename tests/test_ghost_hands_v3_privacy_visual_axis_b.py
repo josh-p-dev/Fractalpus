@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sys
 from typing import Any
 
 import pytest
@@ -14,11 +13,9 @@ import pytest
 from fractalpus.ghost_hands import (
     PrivatePathViolationError,
     is_inside_git_repo_or_worktree,
-    run_axis_b_gauntlet,
     validate_private_capture_path,
     validate_private_output_dir,
 )
-from fractalpus.ghost_hands.axis_b_gauntlet import RECEIPT_FILENAME
 from fractalpus.ghost_hands.grounding_cascade import EXECUTION_KIND_LOCAL
 from fractalpus.ghost_hands.jev_vision_pyramid import encode_png_rgb
 from fractalpus.ghost_hands.visual_pr_gate import (
@@ -290,52 +287,3 @@ def test_visual_pr_gate_verify_live_dxgi_blocks_in_repo_path(tmp_path: Path) -> 
     gate = VisualPrGate(VisualPrGateConfig())
     with pytest.raises(PrivatePathViolationError):
         gate.verify_live_dxgi(base_path, screenshot_out=REPO_ROOT / "bad.cul-capture.png")
-
-
-# ---------------------------------------------------------------------------
-# 3. Axis B Gauntlet E2E Tests
-# ---------------------------------------------------------------------------
-
-
-def test_axis_b_gauntlet_rejects_in_repo_output_dir() -> None:
-    target = REPO_ROOT / ".ops" / "should_not_exist_axis_b_test"
-    with pytest.raises(PrivatePathViolationError):
-        run_axis_b_gauntlet(target, repo_root=REPO_ROOT, run_live_chrome=False)
-    assert not target.exists()
-
-
-def test_axis_b_gauntlet_e2e_loopback(tmp_path: Path) -> None:
-    out_dir = tmp_path / "axis_b_out"
-    receipt = run_axis_b_gauntlet(
-        out_dir,
-        repo_root=REPO_ROOT,
-        chrome_tabs=6,
-        run_live_chrome=False,
-    )
-
-    assert receipt["ok"] is True
-    gates = receipt["gates"]
-    required_gates = {
-        "privacy_rail_gate",
-        "chrome_6_tabs_and_hdesk_gate",
-        "tier_b_pause_gate",
-        "cerebellum_and_demotion_gate",
-        "visual_pr_gate_check",
-    }
-    assert required_gates.issubset(gates.keys())
-    for name, gate in gates.items():
-        assert gate["passed"] is True, f"Sub-gate failed: {name} -> {gate}"
-
-    assert gates["chrome_6_tabs_and_hdesk_gate"]["completed_tabs"] == 6
-    assert gates["chrome_6_tabs_and_hdesk_gate"]["provenance"] == "loopback_http_fallback"
-    assert gates["tier_b_pause_gate"]["tier_b_paused"] is True
-    assert gates["tier_b_pause_gate"]["siblings_completed"] == 2
-    assert gates["cerebellum_and_demotion_gate"]["compiled_playbooks_count"] >= 3
-    assert gates["cerebellum_and_demotion_gate"]["demotion_probe"]["equivalent"] is True
-
-    receipt_path = out_dir / RECEIPT_FILENAME
-    assert receipt_path.is_file()
-    disk_data = json.loads(receipt_path.read_text(encoding="utf-8"))
-    assert disk_data["receipt_sha256"] == _canonical_sha256(disk_data)
-    assert disk_data["receipt_sha256"] == receipt["receipt_sha256"]
-    assert sys.platform != ""

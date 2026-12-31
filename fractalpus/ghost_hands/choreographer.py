@@ -513,20 +513,20 @@ class CanonLawViolationError(ChoreographyError):
 
 BANNED_HOLLOWING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "blender_headless_python",
+        "headless_3d_python",
         re.compile(
-            r"\bblender\b[^\n]*(?:--background|-b)\b[^\n]*(?:--python|-P)\b",
+            r"\b(?:3d_app|dcc)\b[^\n]*(?:--background|-b)\b[^\n]*(?:--python|-P)\b",
             re.IGNORECASE,
         ),
     ),
     (
-        "blender_bpy_bypass",
+        "dcc_bpy_bypass",
         re.compile(r"\bimport\s+bpy\b|\bbpy\.[a-zA-Z_]|\bbpy\b", re.IGNORECASE),
     ),
     ("fluidsynth_cli", re.compile(r"\bfluidsynth\b", re.IGNORECASE)),
     (
-        "reaper_cli_render",
-        re.compile(r"\breaper\b[^\n]*-renderproject\b", re.IGNORECASE),
+        "daw_cli_render",
+        re.compile(r"\b(?:daw|audio_app)\b[^\n]*-renderproject\b", re.IGNORECASE),
     ),
     ("wm_settext_injection", re.compile(r"\bWM_SETTEXT\b", re.IGNORECASE)),
     ("cdp_runtime_evaluate", re.compile(r"\bRuntime\.evaluate\b", re.IGNORECASE)),

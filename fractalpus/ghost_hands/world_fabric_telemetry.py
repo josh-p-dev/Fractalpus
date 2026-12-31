@@ -32,13 +32,12 @@ from fractalpus.ghost_hands.motor_crystallizer import (
     compute_skill_sha256,
     verify_skill_seal,
 )
-from fractalpus.ghost_hands.shared_world_fabric_bench import (
-    CALIBRATED_HOSTED_JEV_CALL_COST_USD,
-)
 from fractalpus.ghost_hands.shared_world_state import (
     SharedWorldStateFabric,
     SpatialBBox,
 )
+
+CALIBRATED_HOSTED_JEV_CALL_COST_USD: float = 0.002
 from fractalpus.ghost_hands.visual_delta_bridge import (
     TileDeltaResult,
     VisualDeltaCache,

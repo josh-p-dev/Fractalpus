@@ -45,7 +45,6 @@ from fractalpus.ghost_hands.app_crucible import (
     run_universal_app_crucible,
 )
 from fractalpus.ghost_hands.cdp_channel import find_chromium_executable
-from fractalpus.ghost_hands.dogfood_loopback_server import DogfoodLoopbackServer
 
 # Win32 constants
 _GENERIC_ALL = 0x10000000
@@ -1108,7 +1107,8 @@ def run_browser_proof(
         return result
     result["browser_binary"] = browser_bin
 
-    server = DogfoodLoopbackServer()
+    server: Any = None
+    raise RuntimeError("dogfood_loopback_server removed in W1-1 Exorcism")
     user_data_dir = Path(tempfile.mkdtemp(prefix="ghost_hands_prove_"))
     proc: subprocess.Popen[str] | None = None
     cdp: _LoopbackCDPSession | None = None
@@ -1143,7 +1143,7 @@ def run_browser_proof(
             "encoding": "utf-8",
             "errors": "replace",
         }
-        proc = subprocess.Popen(launch_args, **popen_kwargs)
+        proc = subprocess.Popen(launch_args, **popen_kwargs, creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0))
 
         def _drain_stderr() -> None:
             if proc is None or proc.stderr is None:

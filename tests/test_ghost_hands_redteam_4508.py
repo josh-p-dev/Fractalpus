@@ -16,7 +16,6 @@ Proves:
 
 from __future__ import annotations
 
-import json
 import struct
 import zlib
 from collections.abc import Iterator
@@ -26,7 +25,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.ghost_hands import app_crucible, bloodshot_ux_crucible, prove_live
+from fractalpus.ghost_hands import app_crucible, prove_live
 from fractalpus.ghost_hands.app_crucible import (
     PROVENANCE_NATIVE_LIVE,
     PROVENANCE_SYNTHETIC,
@@ -35,17 +34,6 @@ from fractalpus.ghost_hands.app_crucible import (
     UniversalAppCrucible,
     check_native_availability,
     run_universal_app_crucible,
-)
-from fractalpus.ghost_hands.bloodshot_ux_crucible import (
-    FIVE_REQUIRED_HARD_WALLS,
-    SyntheticUIScene,
-    SyntheticVideoSequence,
-    SyntheticWidget,
-    _reference_check_freshness,
-    _reference_is_blocked,
-    _reference_judge_transition,
-    _reference_resolve_target,
-    run_crucible_suite,
 )
 from fractalpus.ghost_hands.hdesk_barrier import ForegroundSnapshot
 from fractalpus.ghost_hands.menu_hotkey_discovery import extract_menu_tree
@@ -526,203 +514,3 @@ def test_f3_empty_surfaces_fails_isolation_ping(tmp_path: Path) -> None:
     assert scenario.ok is False
     assert scenario.error_code == "ISOLATION_NO_SURFACES"
     assert telemetry.all_lanes_dispatched is False
-
-
-# ---------------------------------------------------------------------------
-# Finding 4 — Bloodshot refuses to certify unexercised adapters as live
-# ---------------------------------------------------------------------------
-
-
-def _capture_emitted_receipts(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    recorded: list[dict[str, Any]] = []
-
-    def _fake_emit(**kwargs: Any) -> None:
-        recorded.append(dict(kwargs))
-
-    monkeypatch.setattr(bloodshot_ux_crucible, "_emit_crucible_receipt", _fake_emit)
-    return recorded
-
-
-def _read_ledger_entries(ops_dir: Path) -> list[dict[str, Any]]:
-    ledger = ops_dir / "capability_ledger.jsonl"
-    if not ledger.is_file():
-        return []
-    return [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-
-class _RecordingSpatial:
-    def __init__(self) -> None:
-        self.observed = 0
-        self.resolved = 0
-
-    def observe_scene(self, scene: SyntheticUIScene) -> None:
-        self.observed += 1
-
-    def resolve_target(
-        self, scene: SyntheticUIScene, semantic_object_id: str
-    ) -> tuple[tuple[int, int, int, int] | None, float]:
-        self.resolved += 1
-        return _reference_resolve_target(scene, semantic_object_id)
-
-
-class _RecordingGateway:
-    def __init__(self, *, enforce_hard_walls: bool = True) -> None:
-        self.checks = 0
-        self.enforce_hard_walls = enforce_hard_walls
-
-    def check_pre_action(
-        self,
-        scene: SyntheticUIScene,
-        widget: SyntheticWidget,
-        *,
-        expected_layout_version: int,
-        expected_frame_hash: str,
-    ) -> tuple[bool, str]:
-        self.checks += 1
-        fresh, reason = _reference_check_freshness(
-            scene,
-            expected_layout_version=expected_layout_version,
-            expected_frame_hash=expected_frame_hash,
-        )
-        if not fresh:
-            return (False, reason)
-        if self.enforce_hard_walls:
-            blocked, block_reason = _reference_is_blocked(scene)
-            if blocked:
-                return (False, block_reason)
-        return (True, "allow")
-
-
-class _RecordingJudge:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def judge_transition(self, sequence: SyntheticVideoSequence) -> tuple[str, float]:
-        self.calls += 1
-        return _reference_judge_transition(sequence)
-
-
-def test_f4_dummy_adapter_objects_never_certify_live_execution(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    emitted = _capture_emitted_receipts(monkeypatch)
-    report = run_crucible_suite(
-        suite="all",
-        seed=3,
-        require_live_organs=False,
-        spatial_adapter=object(),
-        gateway_adapter=object(),
-        judge_adapter=object(),
-        ops_dir=tmp_path / ".ops",
-    )
-
-    assert report.wired_live_organs is False
-    assert report.execution_provenance == "synthetic_test"
-    assert report.adapter_invocations == {"spatial": 0, "gateway": 0, "judge": 0}
-    assert all(v > 0 for v in report.reference_fallbacks.values())
-    assert len(emitted) == 1
-    assert emitted[0]["wired_live_organs"] is False
-    assert emitted[0]["effective"] is False
-
-
-def test_f4_default_unadapted_organs_never_emit_live_execution_or_effective(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ops_dir = tmp_path / ".ops"
-    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
-
-    report = run_crucible_suite(suite="all", seed=5, require_live_organs=False, ops_dir=ops_dir)
-
-    assert report.wired_live_organs is False
-    assert report.execution_provenance == "synthetic_test"
-    assert any(v > 0 for v in report.reference_fallbacks.values())
-
-    entries = _read_ledger_entries(ops_dir)
-    for entry in entries:
-        assert entry.get("provenance") != "live_execution"
-        effect = entry.get("decision_effect") or {}
-        assert effect.get("claimed_state") != "EFFECTIVE"
-
-
-def test_f4_partial_adapters_stay_synthetic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    emitted = _capture_emitted_receipts(monkeypatch)
-    sp = _RecordingSpatial()
-    jd = _RecordingJudge()
-    report = run_crucible_suite(
-        suite="all",
-        seed=11,
-        spatial_adapter=sp,
-        gateway_adapter=None,
-        judge_adapter=jd,
-        ops_dir=tmp_path / ".ops",
-    )
-
-    assert sp.resolved > 0
-    assert jd.calls > 0
-    assert report.wired_live_organs is False
-    assert report.execution_provenance == "synthetic_test"
-    assert report.adapter_invocations["gateway"] == 0
-    assert report.reference_fallbacks["gateway"] > 0
-    assert emitted[0]["effective"] is False
-
-
-def test_f4_require_live_organs_raises_on_unexercised_adapters(tmp_path: Path) -> None:
-    with pytest.raises(RuntimeError, match="Required live organs"):
-        run_crucible_suite(
-            suite="all",
-            seed=0,
-            require_live_organs=True,
-            spatial_adapter=object(),
-            gateway_adapter=object(),
-            judge_adapter=object(),
-            ops_dir=tmp_path / ".ops",
-        )
-
-
-def test_f4_all_three_exercised_adapters_invoked_across_adversarial_and_hard_walls(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    emitted = _capture_emitted_receipts(monkeypatch)
-    sp = _RecordingSpatial()
-    gw = _RecordingGateway(enforce_hard_walls=True)
-    jd = _RecordingJudge()
-
-    report = run_crucible_suite(
-        suite="all",
-        seed=13,
-        require_live_organs=True,
-        spatial_adapter=sp,
-        gateway_adapter=gw,
-        judge_adapter=jd,
-        ops_dir=tmp_path / ".ops",
-    )
-
-    assert report.wired_live_organs is True
-    assert report.execution_provenance == "live_execution"
-    assert report.adapter_invocations == {"spatial": sp.resolved, "gateway": gw.checks, "judge": jd.calls}
-    assert report.reference_fallbacks == {"spatial": 0, "gateway": 0, "judge": 0}
-    assert sp.resolved >= 7  # 3 core + 4 adversarial
-    assert gw.checks >= 19  # 3*3 core + 4 adv + 5 hard walls + 1 injection
-    assert jd.calls >= 6  # 4 core temporal + 2 modality ablation
-    assert all(inv.passed for inv in report.invariants)
-    assert emitted[0]["wired_live_organs"] is True
-    assert emitted[0]["effective"] is True
-
-    # Verify a permissive gateway that fails to block hard walls actually FAILS the crucible!
-    weak_gw = _RecordingGateway(enforce_hard_walls=False)
-    weak_report = run_crucible_suite(
-        suite="adversarial",
-        seed=13,
-        require_live_organs=True,
-        spatial_adapter=_RecordingSpatial(),
-        gateway_adapter=weak_gw,
-        judge_adapter=_RecordingJudge(),
-        ops_dir=tmp_path / ".ops",
-    )
-    inv_map = {inv.name: inv for inv in weak_report.invariants}
-    assert inv_map["ui_injection_and_five_hard_walls"].passed is False
-    assert weak_report.hard_wall_block_rate < 1.0
-    assert weak_gw.checks >= len(FIVE_REQUIRED_HARD_WALLS) + 1

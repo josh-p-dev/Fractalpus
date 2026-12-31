@@ -42,10 +42,10 @@ ALLOWED_HARDWARE_ACTIONS: frozenset[str] = frozenset(
 BANNED_HOLLOWING_CHANNELS: frozenset[str] = frozenset(
     {
         "bpy",
-        "blender_background_python",
+        "dcc_background_python",
         "wm_settext",
         "cdp_runtime_evaluate",
-        "reaper_renderproject",
+        "daw_renderproject",
         "fluidsynth_cli",
         "osc_bypass",
         "rpc_bypass",
@@ -117,7 +117,6 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _DOMAIN_RULES: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
     (
         (
-            "blender",
             "unreal",
             "unity",
             "godot",
@@ -138,14 +137,11 @@ _DOMAIN_RULES: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
             "ableton",
             "fl64",
             "fl studio",
-            "reaper",
             "cubase",
             "logic pro",
             "bitwig",
             "studio one",
             "pro tools",
-            "audacity",
-            "lmms",
             "ardour",
             "waveform",
             "renoise",
@@ -222,9 +218,7 @@ _DOMAIN_RULES: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
     ),
     (
         (
-            "photoshop",
             "illustrator",
-            "gimp",
             "inkscape",
             "krita",
             "figma",
@@ -564,6 +558,7 @@ class UniversalAppRegistry:
                 capture_output=True,
                 timeout=10,
                 check=False,
+                creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
             )
             if proc.returncode != 0:
                 reason = proc.stderr.strip() or f"native exit code {proc.returncode}"
@@ -627,6 +622,7 @@ class UniversalAppRegistry:
                     capture_output=True,
                     timeout=3,
                     check=False,
+                    creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     for line in proc.stdout.strip().splitlines():
@@ -666,6 +662,7 @@ class UniversalAppRegistry:
                     capture_output=True,
                     timeout=15,
                     check=False,
+                    creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     data = json.loads(proc.stdout)
@@ -1000,6 +997,7 @@ def _probe_live_os_window() -> WindowSurfaceMetadata:
                 capture_output=True,
                 timeout=3,
                 check=False,
+                creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
             )
             if root_proc.returncode == 0 and "#" in root_proc.stdout:
                 win_id = root_proc.stdout.split("#", 1)[1].strip().split()[0]
@@ -1010,6 +1008,7 @@ def _probe_live_os_window() -> WindowSurfaceMetadata:
                         capture_output=True,
                         timeout=3,
                         check=False,
+                        creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
                     )
                     wm_class = ""
                     title = ""

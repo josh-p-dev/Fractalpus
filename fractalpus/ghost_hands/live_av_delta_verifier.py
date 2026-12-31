@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Multimodal Live A/V Behavioral Delta Verifier.
 
 Composes the existing read-only Ghost Hands analyzers:

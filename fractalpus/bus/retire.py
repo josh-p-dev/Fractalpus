@@ -119,6 +119,59 @@ from fractalpus.reopen_radar.auto_ingest import auto_ingest_closeout_memory
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
+def _normalize_retire_tier(raw_tier: str) -> str:
+    """Normalize a raw level/tier string into canonical routing tier."""
+    val = str(raw_tier or "").strip().lower()
+    if val in {"l0", "l1", "l2", "l3", "worker"}:
+        return val
+    if val in {"l3_subagent", "subagent"}:
+        return "l3"
+    return "worker"
+
+
+def _load_retire_card(
+    cid: str,
+    *,
+    target_ops: pathlib.Path,
+    shifts_dir: pathlib.Path | str | None = None,
+    context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Load shift card metadata safely from context, active dir, or archive dirs."""
+    if isinstance(context, Mapping):
+        raw_card = context.get("retired_card")
+        if isinstance(raw_card, Mapping) and raw_card:
+            return dict(raw_card)
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        return {}
+    candidate_dirs: list[pathlib.Path] = []
+    if shifts_dir:
+        candidate_dirs.append(pathlib.Path(shifts_dir))
+    if isinstance(context, Mapping) and context.get("shifts_dir"):
+        candidate_dirs.append(pathlib.Path(str(context["shifts_dir"])))
+    candidate_dirs.append(target_ops / "shifts")
+
+    seen: set[str] = set()
+    for sdir in candidate_dirs:
+        key = str(sdir)
+        if key in seen:
+            continue
+        seen.add(key)
+        card = _read_shift_card_active_or_legacy(sdir, clean_cid)
+        if card:
+            return card
+        for rel in (
+            sdir / f"{clean_cid}.json",
+            sdir / "archived" / f"{clean_cid}.json",
+            sdir / "archive" / f"{clean_cid}.json",
+        ):
+            if rel.is_file():
+                data = _read_json_dict_safe(rel)
+                if data:
+                    return data
+    return {}
+
+
 def _record_closed_loop_retire_outcomes(
     *,
     target_ops: pathlib.Path,
@@ -126,28 +179,170 @@ def _record_closed_loop_retire_outcomes(
     retired_cids: Sequence[str],
     slot: str = "",
     wave_id: str = "",
+    shifts_dir: pathlib.Path | str | None = None,
     context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fail-safe recording of retire outcomes to routing ledger, economy, and squads."""
     ctx: dict[str, Any] = dict(context) if isinstance(context, Mapping) else {}
     rollback_flag = bool(ctx.get("rollback_budget", ctx.get("rollback", False)))
     passed = bool(ctx["passed"]) if isinstance(ctx.get("passed"), bool) else (not rollback_flag)
-    role = str(ctx.get("role") or "builder")
-    tier = str(ctx.get("model_tier") or ctx.get("tier") or "worker")
-    model = str(ctx.get("model") or "")
-    arm_id = str(ctx.get("arm_id") or "")
-    task_family = str(ctx.get("task_family") or "*")
+    cid = str(retired_cids[0]) if retired_cids else str(ctx.get("conversation_id") or "")
+
+    card = _load_retire_card(
+        cid,
+        target_ops=target_ops,
+        shifts_dir=shifts_dir,
+        context=ctx,
+    )
+    selection_receipt = (
+        card.get("selection_receipt")
+        if isinstance(card.get("selection_receipt"), Mapping)
+        else (
+            ctx.get("selection_receipt")
+            if isinstance(ctx.get("selection_receipt"), Mapping)
+            else {}
+        )
+    )
+    pre_dispatch_binding = (
+        card.get("pre_dispatch_binding")
+        if isinstance(card.get("pre_dispatch_binding"), Mapping)
+        else (
+            ctx.get("pre_dispatch_binding")
+            if isinstance(ctx.get("pre_dispatch_binding"), Mapping)
+            else {}
+        )
+    )
+    dispatch_policy = (
+        card.get("dispatch_policy")
+        if isinstance(card.get("dispatch_policy"), Mapping)
+        else (
+            ctx.get("dispatch_policy")
+            if isinstance(ctx.get("dispatch_policy"), Mapping)
+            else {}
+        )
+    )
+    routing_econ_tel = (
+        card.get("routing_economy_telemetry")
+        if isinstance(card.get("routing_economy_telemetry"), Mapping)
+        else (
+            dispatch_policy.get("routing_economy")
+            if isinstance(dispatch_policy.get("routing_economy"), Mapping)
+            else (
+                selection_receipt.get("routing_economy")
+                if isinstance(selection_receipt.get("routing_economy"), Mapping)
+                else {}
+            )
+        )
+    )
+    squad_overlay = (
+        card.get("squad_overlay")
+        if isinstance(card.get("squad_overlay"), Mapping)
+        else (
+            ctx.get("squad_overlay")
+            if isinstance(ctx.get("squad_overlay"), Mapping)
+            else {}
+        )
+    )
+
+    done_data: dict[str, Any] = {}
+    if isinstance(ctx.get("done_data"), Mapping):
+        done_data = dict(ctx["done_data"])
+    else:
+        raw_done_path = ctx.get("done_path") or card.get("done_path")
+        if raw_done_path:
+            dp = pathlib.Path(str(raw_done_path))
+            if dp.is_file():
+                done_data = _read_json_dict_safe(dp)
+        if not done_data:
+            raw_run_dir = ctx.get("run_dir") or card.get("run_dir")
+            if raw_run_dir:
+                dp = pathlib.Path(str(raw_run_dir)) / "DONE.json"
+                if dp.is_file():
+                    done_data = _read_json_dict_safe(dp)
+
+    eff_slot = str(slot or ctx.get("slot") or card.get("slot") or "").strip()
+    eff_wave_id = str(wave_id or ctx.get("wave_id") or card.get("wave_id") or "").strip()
+
+    model = ""
+    for cand in (
+        ctx.get("model"),
+        card.get("model"),
+        card.get("effective_model_arg"),
+        card.get("requested_model"),
+        selection_receipt.get("model"),
+        dispatch_policy.get("selected_model"),
+        done_data.get("model"),
+    ):
+        cand_s = str(cand or "").strip()
+        if cand_s:
+            model = cand_s
+            break
+
+    role = ""
+    for cand in (
+        ctx.get("role"),
+        card.get("role"),
+        selection_receipt.get("role"),
+        done_data.get("role"),
+    ):
+        cand_s = str(cand or "").strip()
+        if cand_s and cand_s.lower() != "unknown":
+            role = cand_s
+            break
+    if not role:
+        role = "builder"
+
+    raw_tier = ""
+    for cand in (
+        ctx.get("model_tier"),
+        ctx.get("tier"),
+        card.get("level"),
+        selection_receipt.get("level"),
+    ):
+        cand_s = str(cand or "").strip()
+        if cand_s:
+            raw_tier = cand_s
+            break
+    tier = _normalize_retire_tier(raw_tier)
+
+    arm_id = ""
+    for cand in (
+        ctx.get("arm_id"),
+        card.get("selection_arm"),
+        routing_econ_tel.get("selected_arm"),
+    ):
+        cand_s = str(cand or "").strip()
+        if cand_s:
+            arm_id = cand_s
+            break
+
     try:
         cost_usd = float(ctx.get("actual_usd", ctx.get("token_cost_usd", 0.0)) or 0.0)
     except (TypeError, ValueError):
         cost_usd = 0.0
-    raw_globs = ctx.get("owned_globs")
+
+    raw_globs = (
+        ctx.get("owned_globs")
+        or card.get("owned_globs")
+        or pre_dispatch_binding.get("owned_globs")
+        or done_data.get("owned_globs")
+    )
     owned_globs: tuple[str, ...] = (
         tuple(str(g) for g in raw_globs if g)
         if isinstance(raw_globs, Sequence) and not isinstance(raw_globs, (str, bytes))
         else ()
     )
-    cid = str(retired_cids[0]) if retired_cids else str(ctx.get("conversation_id") or "")
+
+    task_family = _resolve_semantic_task_family(
+        card=card,
+        pre_dispatch_binding=pre_dispatch_binding,
+        squad_overlay=squad_overlay,
+        ctx=ctx,
+        done_data=done_data,
+        owned_globs=owned_globs,
+        role_val=role,
+        resolved_wave_id=eff_wave_id or eff_slot,
+    )
 
     summary: dict[str, Any] = {}
 
@@ -163,7 +358,7 @@ def _record_closed_loop_retire_outcomes(
             task_family=task_family,
             token_cost_usd=cost_usd,
             conversation_id=cid,
-            wave_id=wave_id or "",
+            wave_id=eff_wave_id,
             ops_dir=target_ops,
         )
     except Exception as exc:  # noqa: BLE001
@@ -179,7 +374,12 @@ def _record_closed_loop_retire_outcomes(
             tier=tier,
             quality=1.0 if passed else 0.0,
             actual_usd=cost_usd,
-            context={"source": "retire", "slot": slot},
+            context={
+                "source": "retire",
+                "slot": eff_slot,
+                "role": role,
+                "task_family": task_family,
+            },
         )
     except Exception as exc:  # noqa: BLE001
         summary["routing_economy"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -189,8 +389,8 @@ def _record_closed_loop_retire_outcomes(
 
         summary["squad_outcome"] = record_squad_outcome(
             ops_dir=target_ops,
-            task_title=slot or wave_id or "retire-outcome",
-            brief_text=f"Retire outcome for {cid or slot}",
+            task_title=eff_slot or eff_wave_id or "retire-outcome",
+            brief_text=f"Retire outcome for {cid or eff_slot}",
             owned_globs=owned_globs,
             passed=passed,
             role=role,
@@ -219,6 +419,24 @@ def fast_retire_conversation(
     call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Forward to transport cell with dynamic ``resolve_org_bus`` lookup."""
+    resolved_repo: pathlib.Path | None = pathlib.Path(repo_root) if repo_root is not None else None
+    target_ops: pathlib.Path | None = None
+    eff_shifts_dir: pathlib.Path | str | None = shifts_dir
+    pre_retire_card: dict[str, Any] = {}
+    if ops_dir is not None or repo_root is not None:
+        target_ops = (
+            pathlib.Path(ops_dir)
+            if ops_dir is not None
+            else (resolved_repo / ".ops" if resolved_repo is not None else pathlib.Path.cwd() / ".ops")
+        )
+        if eff_shifts_dir is None:
+            eff_shifts_dir = target_ops / "shifts"
+        pre_retire_card = _load_retire_card(
+            cid,
+            target_ops=target_ops,
+            shifts_dir=eff_shifts_dir,
+        )
+
     result = _fast_retire_conversation_impl(
         cid,
         archive=archive,
@@ -234,21 +452,21 @@ def fast_retire_conversation(
         call_cs_fn=call_cs_fn,
         resolve_org_bus_fn=resolve_org_bus,
     )
-    if ops_dir is not None or repo_root is not None:
-        resolved_repo = pathlib.Path(repo_root) if repo_root is not None else None
-        target_ops = (
-            pathlib.Path(ops_dir)
-            if ops_dir is not None
-            else (resolved_repo / ".ops" if resolved_repo is not None else pathlib.Path.cwd() / ".ops")
-        )
+    if target_ops is not None:
+        outcome_ctx: dict[str, Any] = {
+            "actual_usd": actual_usd if actual_usd is not None else 0.0,
+            "rollback_budget": rollback_budget,
+        }
+        if pre_retire_card:
+            outcome_ctx["retired_card"] = pre_retire_card
+        if eff_shifts_dir is not None:
+            outcome_ctx["shifts_dir"] = str(eff_shifts_dir)
         outcomes = _record_closed_loop_retire_outcomes(
             target_ops=target_ops,
             repo_root=resolved_repo,
             retired_cids=[cid],
-            context={
-                "actual_usd": actual_usd if actual_usd is not None else 0.0,
-                "rollback_budget": rollback_budget,
-            },
+            shifts_dir=eff_shifts_dir,
+            context=outcome_ctx,
         )
         if isinstance(result, dict):
             result["closed_loop_outcomes"] = outcomes
@@ -391,13 +609,25 @@ def _run_post_retire_hooks(
     if isinstance(result, dict):
         result["smartscript_s2_hooks"] = ss_s2_hooks
     if not dry_run:
+        outcome_ctx: dict[str, Any] = dict(context) if isinstance(context, Mapping) else {}
+        eff_shifts_dir: pathlib.Path | str | None = outcome_ctx.get("shifts_dir") or (target_ops / "shifts")
+        if not outcome_ctx.get("retired_card") and retired_cids:
+            pre_card = _load_retire_card(
+                str(retired_cids[0]),
+                target_ops=target_ops,
+                shifts_dir=eff_shifts_dir,
+                context=outcome_ctx,
+            )
+            if pre_card:
+                outcome_ctx["retired_card"] = pre_card
         outcomes = _record_closed_loop_retire_outcomes(
             target_ops=target_ops,
             repo_root=pathlib.Path(repo_root),
             retired_cids=list(retired_cids or ()),
             slot=slot,
             wave_id=wave_id or "",
-            context=context,
+            shifts_dir=eff_shifts_dir,
+            context=outcome_ctx,
         )
         if isinstance(result, dict):
             result["closed_loop_outcomes"] = outcomes

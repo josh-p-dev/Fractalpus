@@ -20,6 +20,8 @@ from fractalpus.routing.bandit_cells.economy_models import (
 )
 from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer, _BAIArmStats
 
+DEFAULT_MIN_CALIBRATION_SAMPLES: int = 3
+
 
 class LagrangianBudgetDual:
     """Lightweight budget dual tracker for spend governance."""
@@ -259,6 +261,53 @@ class RoutingEconomy:
             policy_mode=self.mode,
             reason=f"unified_active_bai:{best.arm_id}",
         )
+
+    def total_observations(self) -> int:
+        """Return total recorded outcome count across all arms."""
+        return sum(
+            int(self._racer.arm_stats(arm_key)["n"])
+            for arm_key in self._racer._arms
+        )
+
+    def arm_observations(self, arm_id: str) -> int:
+        """Return recorded outcome count for ``arm_id`` (0 if unknown)."""
+        key = str(arm_id or "").strip()
+        if key not in self._racer._arms:
+            return 0
+        return int(self._racer.arm_stats(key)["n"])
+
+    def min_calibration_samples(self) -> int:
+        """Resolve configured minimum calibration threshold (clamped >= 1)."""
+        if isinstance(self.config, Mapping):
+            for section_name in ("routing_economy", "routing"):
+                section = self.config.get(section_name)
+                if not isinstance(section, Mapping):
+                    continue
+                raw = section.get("min_calibration_samples")
+                if raw is None or isinstance(raw, bool):
+                    continue
+                try:
+                    return max(1, int(raw))
+                except (TypeError, ValueError):
+                    continue
+        return DEFAULT_MIN_CALIBRATION_SAMPLES
+
+    def is_calibrated(
+        self,
+        *,
+        min_samples: int | None = None,
+        arm_id: str | None = None,
+    ) -> bool:
+        """Return True once real outcome count meets the calibration threshold."""
+        if min_samples is not None and not isinstance(min_samples, bool):
+            threshold = max(1, int(min_samples))
+        else:
+            threshold = self.min_calibration_samples()
+        if self.total_observations() < threshold:
+            return False
+        if arm_id is not None and str(arm_id).strip():
+            return self.arm_observations(str(arm_id).strip()) > 0
+        return True
 
     def record_outcome(
         self,

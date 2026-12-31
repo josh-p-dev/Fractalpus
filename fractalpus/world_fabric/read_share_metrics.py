@@ -57,6 +57,8 @@ class LookupReceipt:
     cold_baseline_cost_usd: float
     entry_version: int | None
     current_version: int | None
+    bytes_served: int = 0
+    cold_baseline_bytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -87,6 +89,9 @@ class ScalingSummary:
     hit_rate_by_agent_count: dict[int, float]
     plain_english_summary: str
     verification_level: str = "unit_verified"
+    bytes_served_from_cache: int = 0
+    cold_baseline_bytes: int = 0
+    bytes_saved: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -108,6 +113,9 @@ class ScalingSummary:
                 "active_agents": self.active_agents,
                 "unique_keys": self.unique_keys,
                 "per_agent_counts": self.per_agent_counts,
+                "bytes_served_from_cache": self.bytes_served_from_cache,
+                "cold_baseline_bytes": self.cold_baseline_bytes,
+                "bytes_saved": self.bytes_saved,
             },
             "metrics": {
                 "hit_rate_n": self.hit_rate_n,
@@ -144,6 +152,9 @@ class ReadShareLedger:
         self._total_cost_usd = 0.0
         self._total_cold_latency_ms = 0.0
         self._total_cold_cost_usd = 0.0
+        self._total_bytes_served = 0
+        self._total_bytes_served_from_cache = 0
+        self._total_cold_baseline_bytes = 0
         self._key_populators: dict[str, str] = {}
         self._active_agents_order: list[str] = []
         self._active_agents_set: set[str] = set()
@@ -164,6 +175,8 @@ class ReadShareLedger:
         entry_version: int | None = None,
         current_version: int | None = None,
         write_back: bool = False,
+        bytes_served: int = 0,
+        cold_baseline_bytes: int = 0,
     ) -> LookupReceipt:
         """Record a single cache lookup and return its immutable receipt."""
         if not isinstance(agent_id, str) or not agent_id.strip():
@@ -187,6 +200,10 @@ class ReadShareLedger:
             self._total_cost_usd += cost
             self._total_cold_latency_ms += cold_lat
             self._total_cold_cost_usd += cold_cost
+            b_served = max(0, int(bytes_served))
+            b_cold = max(0, int(cold_baseline_bytes))
+            self._total_bytes_served += b_served
+            self._total_cold_baseline_bytes += b_cold
 
             if agent_id not in self._active_agents_set:
                 self._active_agents_set.add(agent_id)
@@ -220,10 +237,12 @@ class ReadShareLedger:
                 if stale_read_fault:
                     self._stale_read_faults += 1
                     agent_counts["stale_read_faults"] += 1
-                elif populator_before is not None and populator_before != agent_id:
-                    cross_agent_reuse = True
-                    self._cross_agent_reuse_hits += 1
-                    agent_counts["cross_agent_reuse_hits"] += 1
+                else:
+                    self._total_bytes_served_from_cache += b_served
+                    if populator_before is not None and populator_before != agent_id:
+                        cross_agent_reuse = True
+                        self._cross_agent_reuse_hits += 1
+                        agent_counts["cross_agent_reuse_hits"] += 1
             else:
                 self._misses += 1
                 agent_counts["misses"] += 1
@@ -260,6 +279,8 @@ class ReadShareLedger:
                 cold_baseline_cost_usd=cold_cost,
                 entry_version=entry_version,
                 current_version=current_version,
+                bytes_served=b_served,
+                cold_baseline_bytes=b_cold,
             )
 
     def summarize_scaling(
@@ -335,6 +356,11 @@ class ReadShareLedger:
                 hit_rate_by_agent_count=curve_snapshot,
                 plain_english_summary=plain_english,
                 verification_level=verification_level,
+                bytes_served_from_cache=self._total_bytes_served_from_cache,
+                cold_baseline_bytes=self._total_cold_baseline_bytes,
+                bytes_saved=max(
+                    0, self._total_cold_baseline_bytes - self._total_bytes_served
+                ),
             )
 
     def to_witness_receipt(

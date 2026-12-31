@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -154,6 +155,89 @@ class InvalidationResult:
     touched_tiles: tuple[tuple[int, int], ...]
     invalidated_box_ids: tuple[str, ...]
     remaining_box_count: int
+
+
+@dataclass(frozen=True)
+class TileDeltaPayload:
+    """Compressed raw payload for a single changed frame tile."""
+
+    tile_col: int
+    tile_row: int
+    digest: str
+    compressed_bytes: bytes
+    raw_size: int
+
+
+@dataclass(frozen=True)
+class FrameDelta:
+    """Delta containing only changed tiles for O(changed-tiles) transport and replay."""
+
+    frame_version: int
+    width: int
+    height: int
+    channels: int
+    tile_size: int
+    total_tiles: int
+    changed_tiles: tuple[TileDeltaPayload, ...]
+
+    @property
+    def compressed_size(self) -> int:
+        """Total compressed payload bytes across all changed tiles."""
+        return sum(tile.compressed_bytes.__len__() for tile in self.changed_tiles)
+
+    @property
+    def raw_changed_size(self) -> int:
+        """Total uncompressed bytes across all changed tiles."""
+        return sum(tile.raw_size for tile in self.changed_tiles)
+
+
+def _extract_tile_bytes(
+    frame_view: memoryview,
+    width: int,
+    height: int,
+    channels: int,
+    tile_size: int,
+    tile_col: int,
+    tile_row: int,
+) -> bytes:
+    row_stride = width * channels
+    y0 = tile_row * tile_size
+    y1 = min(y0 + tile_size, height)
+    x0 = tile_col * tile_size
+    x1 = min(x0 + tile_size, width)
+    byte_x0 = x0 * channels
+    byte_x1 = x1 * channels
+    chunks = bytearray()
+    for y in range(y0, y1):
+        offset = y * row_stride
+        chunks.extend(frame_view[offset + byte_x0 : offset + byte_x1])
+    return bytes(chunks)
+
+
+def _write_tile_bytes(
+    target: bytearray,
+    width: int,
+    height: int,
+    channels: int,
+    tile_size: int,
+    tile_col: int,
+    tile_row: int,
+    tile_raw: bytes,
+) -> None:
+    row_stride = width * channels
+    y0 = tile_row * tile_size
+    y1 = min(y0 + tile_size, height)
+    x0 = tile_col * tile_size
+    x1 = min(x0 + tile_size, width)
+    tile_row_bytes = (x1 - x0) * channels
+    byte_x0 = x0 * channels
+    src_offset = 0
+    for y in range(y0, y1):
+        dst_offset = y * row_stride + byte_x0
+        target[dst_offset : dst_offset + tile_row_bytes] = tile_raw[
+            src_offset : src_offset + tile_row_bytes
+        ]
+        src_offset += tile_row_bytes
 
 
 class DirtyTileIndex:
@@ -432,6 +516,127 @@ class DirtyTileIndex:
                 invalidated_box_ids=tuple(invalidated),
                 remaining_box_count=len(self._boxes),
             )
+
+    def export_delta(
+        self,
+        frame_bytes: bytes,
+        width: int,
+        height: int,
+        *,
+        channels: int = 4,
+        dirty_tiles: tuple[tuple[int, int], ...] | None = None,
+        compression_level: int = 6,
+    ) -> FrameDelta:
+        """Compress only changed tiles into a ``FrameDelta`` without touching clean tiles."""
+        width = _validate_positive_int("width", width)
+        height = _validate_positive_int("height", height)
+        channels = _validate_positive_int("channels", channels)
+        if not isinstance(frame_bytes, (bytes, bytearray)):
+            raise TypeError(
+                f"frame_bytes must be bytes or bytearray, got {type(frame_bytes).__name__}"
+            )
+        expected_len = width * height * channels
+        if len(frame_bytes) != expected_len:
+            raise ValueError(
+                f"frame_bytes length mismatch: expected {expected_len} "
+                f"({width}*{height}*{channels}), got {len(frame_bytes)}"
+            )
+
+        cols = (width + self._tile_size - 1) // self._tile_size
+        rows = (height + self._tile_size - 1) // self._tile_size
+        total_tiles = cols * rows
+        view = memoryview(frame_bytes)
+
+        with self._lock:
+            version = self._frame_version
+            new_dims = (width, height, channels)
+            if dirty_tiles is not None:
+                target_tiles = list(dirty_tiles)
+                digests: dict[tuple[int, int], str] = {}
+                for col, row in target_tiles:
+                    raw_tile = _extract_tile_bytes(
+                        view, width, height, channels, self._tile_size, col, row
+                    )
+                    digests[(col, row)] = hashlib.blake2b(
+                        raw_tile, digest_size=16
+                    ).hexdigest()
+            else:
+                digests = _hash_frame_tiles(
+                    bytes(frame_bytes), width, height, channels, self._tile_size
+                )
+                if self._frame_dims != new_dims:
+                    target_tiles = sorted(digests.keys())
+                else:
+                    target_tiles = sorted(
+                        tile
+                        for tile, digest in digests.items()
+                        if self._tile_digests.get(tile) != digest
+                    )
+
+        payloads: list[TileDeltaPayload] = []
+        for col, row in target_tiles:
+            raw_tile = _extract_tile_bytes(
+                view, width, height, channels, self._tile_size, col, row
+            )
+            payloads.append(
+                TileDeltaPayload(
+                    tile_col=col,
+                    tile_row=row,
+                    digest=digests[(col, row)],
+                    compressed_bytes=zlib.compress(raw_tile, level=compression_level),
+                    raw_size=len(raw_tile),
+                )
+            )
+
+        return FrameDelta(
+            frame_version=version,
+            width=width,
+            height=height,
+            channels=channels,
+            tile_size=self._tile_size,
+            total_tiles=total_tiles,
+            changed_tiles=tuple(payloads),
+        )
+
+    compute_delta = export_delta
+
+    def apply_delta(
+        self,
+        base_buffer: bytes | bytearray,
+        delta: FrameDelta,
+    ) -> bytes:
+        """Apply only the changed tiles from ``delta`` onto ``base_buffer``."""
+        expected_len = delta.width * delta.height * delta.channels
+        if len(base_buffer) != expected_len:
+            raise ValueError(
+                f"base_buffer length mismatch: expected {expected_len}, got {len(base_buffer)}"
+            )
+        output = bytearray(base_buffer)
+        for tile in delta.changed_tiles:
+            raw_tile = zlib.decompress(tile.compressed_bytes)
+            if len(raw_tile) != tile.raw_size:
+                raise ValueError(
+                    f"Tile ({tile.tile_col}, {tile.tile_row}) size mismatch: "
+                    f"expected {tile.raw_size}, got {len(raw_tile)}"
+                )
+            digest = hashlib.blake2b(raw_tile, digest_size=16).hexdigest()
+            if digest != tile.digest:
+                raise ValueError(
+                    f"Tile ({tile.tile_col}, {tile.tile_row}) digest mismatch"
+                )
+            _write_tile_bytes(
+                output,
+                delta.width,
+                delta.height,
+                delta.channels,
+                delta.tile_size,
+                tile.tile_col,
+                tile.tile_row,
+                raw_tile,
+            )
+        return bytes(output)
+
+    reconstruct_frame = apply_delta
 
     def snapshot_stats(self) -> dict[str, Any]:
         """Return a thread-safe snapshot of index telemetry counters."""

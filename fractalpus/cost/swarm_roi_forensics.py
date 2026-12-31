@@ -288,15 +288,35 @@ def _extract_tokens(record: Mapping[str, Any]) -> tuple[int, int, int]:
     return in_tok, out_tok, total_tok
 
 
-def _extract_spend(record: Mapping[str, Any]) -> tuple[float, bool]:
+def _extract_spend_strict(record: Mapping[str, Any]) -> tuple[float, bool, str | None]:
+    """Extract spend fail-closed.
+
+    Returns ``(spend_usd, metered, error_reason)``. If any present non-null
+    spend field is non-numeric, boolean, NaN, Inf, or negative, ``error_reason``
+    is populated and the caller must treat the record as malformed.
+    """
     for key in _SPEND_KEYS:
-        if key in record:
-            val = _to_finite_float(record.get(key))
-            if val is not None and val >= 0.0:
-                return val, True
+        if key not in record:
+            continue
+        raw = record.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, bool):
+            return 0.0, False, f"invalid boolean spend in {key!r}"
+        val = _to_finite_float(raw)
+        if val is None:
+            return 0.0, False, f"non-finite or non-numeric spend in {key!r}: {raw!r}"
+        if val < 0.0:
+            return 0.0, False, f"negative spend in {key!r}: {val!r}"
+        return val, True, None
     if record.get("metered") is True:
-        return 0.0, True
-    return 0.0, False
+        return 0.0, True, None
+    return 0.0, False, None
+
+
+def _extract_spend(record: Mapping[str, Any]) -> tuple[float, bool]:
+    spend, metered, _err = _extract_spend_strict(record)
+    return spend, metered
 
 
 def _new_bucket() -> dict[str, Any]:
@@ -558,8 +578,16 @@ def _load_budget_ledger_db(
                 "attempts": 1,
             }
             if row_state == "COMMITTED":
-                actual = _to_finite_float(row_dict.get("actual_usd"))
-                if actual is not None and actual >= 0.0:
+                raw_actual = row_dict.get("actual_usd")
+                if raw_actual is not None:
+                    actual = _to_finite_float(raw_actual)
+                    if actual is None or actual < 0.0:
+                        _record_malformed(
+                            state,
+                            source_label,
+                            f"invalid actual_usd for {row_dict.get('reservation_id')}: {raw_actual!r}",
+                        )
+                        continue
                     entry["actual_usd"] = actual
             elif row_state in {"ROLLED_BACK", "EXPIRED"}:
                 entry["retries"] = 1
@@ -971,14 +999,18 @@ def analyze_swarm_roi_forensics(
     }
     records_ingested = 0
 
-    def _process(items: Sequence[Mapping[str, Any]]) -> None:
+    def _process(items: Sequence[Mapping[str, Any]], source_label: str = "records") -> None:
         nonlocal records_ingested
         for item in items:
             if not isinstance(item, Mapping):
-                _record_malformed(state, "records", "entry is not a mapping")
+                _record_malformed(state, source_label, "entry is not a mapping")
                 continue
             ts = _extract_timestamp(item)
             if not _in_since_window(ts, since, cutoff):
+                continue
+            _spend, _metered, spend_err = _extract_spend_strict(item)
+            if spend_err is not None:
+                _record_malformed(state, source_label, spend_err)
                 continue
             _ingest_record(
                 item,

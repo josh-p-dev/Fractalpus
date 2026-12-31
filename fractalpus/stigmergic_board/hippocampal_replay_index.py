@@ -228,7 +228,10 @@ def compute_surprise(
     salient regressions strictly outrank routine noise during sleep replay.
     """
     if surprise_override is not None:
-        return max(0.0, _validate_finite(surprise_override, "surprise_override"))
+        override = _validate_finite(surprise_override, "surprise_override")
+        if override < 0.0:
+            raise ValueError(f"surprise_override must be >= 0, got {surprise_override!r}")
+        return override
 
     exp_raw = _validate_finite(expected_prob, "expected_prob")
     obs_raw = _validate_finite(observed_outcome, "observed_outcome")
@@ -257,8 +260,12 @@ def compute_priority(
     half_life_hours: float = 24.0,
 ) -> float:
     """Compute exponentially time-decayed replay priority."""
-    s = max(0.0, _validate_finite(surprise, "surprise"))
-    age = max(0.0, _validate_finite(age_seconds, "age_seconds"))
+    s = _validate_finite(surprise, "surprise")
+    if s < 0.0:
+        raise ValueError(f"surprise must be >= 0, got {surprise!r}")
+    age = _validate_finite(age_seconds, "age_seconds")
+    if age < 0.0:
+        raise ValueError(f"age_seconds must be >= 0, got {age_seconds!r}")
     half_life = _validate_finite(half_life_hours, "half_life_hours")
     if half_life <= 0.0:
         raise ValueError(f"half_life_hours must be > 0, got {half_life_hours!r}")
@@ -566,6 +573,47 @@ class HippocampalReplayIndex:
             "half_life_hours": self.half_life_hours,
             "provenance_digest": provenance_digest,
         }
+
+    def evict_expired(
+        self,
+        *,
+        max_age_seconds: float,
+        now_epoch: float | None = None,
+    ) -> int:
+        """Evict episodes strictly older than ``max_age_seconds`` and return evicted count."""
+        max_age = _validate_finite(max_age_seconds, "max_age_seconds")
+        if max_age < 0.0:
+            raise ValueError(f"max_age_seconds must be >= 0, got {max_age_seconds!r}")
+        now = _validate_finite(self._now_fn() if now_epoch is None else now_epoch, "now_epoch")
+        expired_ids = [
+            ep_id
+            for ep_id, ep in self._episodes.items()
+            if (now - float(ep.timestamp_epoch)) > max_age
+        ]
+        for ep_id in expired_ids:
+            del self._episodes[ep_id]
+        return len(expired_ids)
+
+    def evict_lowest_salience(
+        self,
+        *,
+        keep_count: int,
+        now_epoch: float | None = None,
+    ) -> int:
+        """Retain the top ``keep_count`` episodes by salience and evict the rest."""
+        if isinstance(keep_count, bool) or not isinstance(keep_count, int):
+            raise ValueError(f"keep_count must be an integer, got {keep_count!r}")
+        if keep_count < 0:
+            raise ValueError(f"keep_count must be >= 0, got {keep_count!r}")
+        now = _validate_finite(self._now_fn() if now_epoch is None else now_epoch, "now_epoch")
+        if len(self._episodes) <= keep_count:
+            return 0
+        ranked = self.ranked_episodes(top_k=None, now_epoch=now)
+        keep_ids = {entry["episode_id"] for entry in ranked[:keep_count]}
+        to_evict = [ep_id for ep_id in self._episodes if ep_id not in keep_ids]
+        for ep_id in to_evict:
+            del self._episodes[ep_id]
+        return len(to_evict)
 
     def status(self) -> dict[str, Any]:
         """Return a JSON-serializable summary of index state."""

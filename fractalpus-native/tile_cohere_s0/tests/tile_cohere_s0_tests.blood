@@ -63,3 +63,153 @@ test "tile_cohere_s0 cli version and self-test" {
 test "tile_cohere_s0 check coherence reasons" {
     test_tile_cohere_s0_check_coherence_reasons()
 }
+
+pub fn test_tile_cohere_s0_resize_epoch_invalidation() {
+    let tiles = Vec<tile_cohere_s0.TileEntry>.new()
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "0,0:1920x1080",
+        tile_epoch: 4i64,
+        digest: "sha256:aaa",
+    })
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "0,0:1280x720",
+        tile_epoch: 5i64,
+        digest: "sha256:bbb",
+    })
+
+    let resp = tile_cohere_s0.check_coherence(tile_cohere_s0.CohereRequest {
+        current_epoch: 5i64,
+        previous_epoch: 4i64,
+        tiles: tiles,
+    })
+    assert(resp.ok)
+    assert(resp.epoch_monotonic)
+    assert(!resp.coherent)
+    assert(resp.verdict == "stale_tiles")
+    assert(resp.coherent_count == 1u64)
+    assert(resp.invalid_count == 1u64)
+    assert(resp.coherent_tiles[0] == "0,0:1280x720")
+    assert(resp.stale_tiles[0].tile_key == "0,0:1920x1080")
+    assert(resp.stale_tiles[0].reason == "stale_epoch")
+
+    let reg_tiles = Vec<tile_cohere_s0.TileEntry>.new()
+    reg_tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "0,0:1280x720",
+        tile_epoch: 3i64,
+        digest: "sha256:bbb",
+    })
+    let reg_resp = tile_cohere_s0.check_coherence(tile_cohere_s0.CohereRequest {
+        current_epoch: 3i64,
+        previous_epoch: 5i64,
+        tiles: reg_tiles,
+    })
+    assert(reg_resp.ok)
+    assert(!reg_resp.epoch_monotonic)
+    assert(!reg_resp.coherent)
+    assert(reg_resp.verdict == "epoch_regression")
+}
+
+pub fn test_tile_cohere_s0_distinct_keys_and_digests() {
+    let tiles = Vec<tile_cohere_s0.TileEntry>.new()
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "0,0",
+        tile_epoch: 7i64,
+        digest: "d00",
+    })
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "0,1",
+        tile_epoch: 7i64,
+        digest: "d01",
+    })
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "1,0",
+        tile_epoch: 7i64,
+        digest: "d10",
+    })
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "1,1",
+        tile_epoch: 7i64,
+        digest: "d11",
+    })
+
+    let resp = tile_cohere_s0.check_coherence(tile_cohere_s0.CohereRequest {
+        current_epoch: 7i64,
+        previous_epoch: 7i64,
+        tiles: tiles,
+    })
+    assert(resp.ok)
+    assert(resp.epoch_monotonic)
+    assert(resp.coherent)
+    assert(resp.verdict == "coherent")
+    assert(resp.coherent_count == 4u64)
+    assert(resp.invalid_count == 0u64)
+    assert(resp.coherent_tiles[0] == "0,0")
+    assert(resp.coherent_tiles[1] == "0,1")
+    assert(resp.coherent_tiles[2] == "1,0")
+    assert(resp.coherent_tiles[3] == "1,1")
+}
+
+pub fn test_tile_cohere_s0_boundary_inputs() {
+    let empty_tiles = Vec<tile_cohere_s0.TileEntry>.new()
+    let empty_resp = tile_cohere_s0.check_coherence(tile_cohere_s0.CohereRequest {
+        current_epoch: 0i64,
+        previous_epoch: 0i64,
+        tiles: empty_tiles,
+    })
+    assert(empty_resp.ok)
+    assert(empty_resp.epoch_monotonic)
+    assert(empty_resp.coherent)
+    assert(empty_resp.verdict == "coherent")
+    assert(empty_resp.coherent_count == 0u64)
+    assert(empty_resp.invalid_count == 0u64)
+
+    let single_tiles = Vec<tile_cohere_s0.TileEntry>.new()
+    single_tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "0,0:1x1",
+        tile_epoch: 0i64,
+        digest: "x",
+    })
+    let single_resp = tile_cohere_s0.check_coherence(tile_cohere_s0.CohereRequest {
+        current_epoch: 0i64,
+        previous_epoch: 0i64,
+        tiles: single_tiles,
+    })
+    assert(single_resp.coherent)
+    assert(single_resp.coherent_count == 1u64)
+
+    let large_tiles = Vec<tile_cohere_s0.TileEntry>.new()
+    let max_epoch: i64 = 9223372036854775807i64
+    large_tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "65535,65535:7680x4320",
+        tile_epoch: max_epoch,
+        digest: "max",
+    })
+    large_tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "65535,65535:0x0",
+        tile_epoch: max_epoch,
+        digest: "",
+    })
+    let large_resp = tile_cohere_s0.check_coherence(tile_cohere_s0.CohereRequest {
+        current_epoch: max_epoch,
+        previous_epoch: max_epoch - 1i64,
+        tiles: large_tiles,
+    })
+    assert(large_resp.ok)
+    assert(large_resp.epoch_monotonic)
+    assert(!large_resp.coherent)
+    assert(large_resp.coherent_count == 1u64)
+    assert(large_resp.invalid_count == 1u64)
+    assert(large_resp.stale_tiles[0].reason == "missing_digest")
+}
+
+test "tile_cohere_s0 resize epoch invalidation" {
+    test_tile_cohere_s0_resize_epoch_invalidation()
+}
+
+test "tile_cohere_s0 distinct keys and digests" {
+    test_tile_cohere_s0_distinct_keys_and_digests()
+}
+
+test "tile_cohere_s0 boundary inputs" {
+    test_tile_cohere_s0_boundary_inputs()
+}

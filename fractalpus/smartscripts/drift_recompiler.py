@@ -489,6 +489,26 @@ def _validate_timeout_s(timeout_s: float) -> float:
     return val
 
 
+def _validate_expected_exit_code(expected_exit_code: int) -> int:
+    """Validate that expected_exit_code is an exact non-bool int."""
+    if isinstance(expected_exit_code, bool) or not isinstance(expected_exit_code, int):
+        raise TypeError(
+            f"expected_exit_code must be an exact non-bool int, got {expected_exit_code!r}"
+        )
+    return expected_exit_code
+
+
+def _validate_target_version(target_version: int | None) -> int | None:
+    """Validate that target_version, if provided, is an exact non-bool int >= 1."""
+    if target_version is None:
+        return None
+    if isinstance(target_version, bool) or not isinstance(target_version, int) or target_version < 1:
+        raise ValueError(
+            f"target_version must be an exact non-bool int >= 1, got {target_version!r}"
+        )
+    return target_version
+
+
 def detect_pack_drift(
     skill_dir: Path | str,
     *,
@@ -500,6 +520,7 @@ def detect_pack_drift(
 ) -> PackDriftReport:
     """Inspect a compiled SmartScript v2 pack and classify any drift."""
     timeout_s = _validate_timeout_s(timeout_s)
+    expected_exit_code = _validate_expected_exit_code(expected_exit_code)
     pack_dir = Path(skill_dir)
     resolved_repo = Path(repo_root) if repo_root is not None else None
     skill_id = pack_dir.name
@@ -771,6 +792,7 @@ def scan_drifted_packs(
     Fast and zero-subprocess by default when ``check_exit_code=False`` and
     ``shadow_runner is None``.
     """
+    expected_exit_code = _validate_expected_exit_code(expected_exit_code)
     root = Path(store_dir)
     if not root.is_dir():
         return []
@@ -816,6 +838,7 @@ def synthesize_candidate_pack(
         raise ValueError(
             f"Invalid provenance {provenance!r}; expected one of {sorted(VALID_PROVENANCES)}"
         )
+    target_version = _validate_target_version(target_version)
 
     source_dir = Path(skill_dir)
     if not source_dir.is_dir():
@@ -909,6 +932,7 @@ def shadow_verify_candidate(
 ) -> ShadowParityResult:
     """Verify 100% SHA-256 integrity and contract parity on a staged candidate."""
     timeout_s = _validate_timeout_s(timeout_s)
+    expected_exit_code = _validate_expected_exit_code(expected_exit_code)
     mismatches: list[str] = []
     sha_ok, sha_msg = candidate.manifest.verify_integrity(candidate.script_path)
     if not sha_ok:
@@ -1168,6 +1192,7 @@ def recompile_drifted_pack(
 ) -> RecompileOutcome:
     """Recompile, shadow-verify, and atomically promote a drifted SmartScript pack."""
     timeout_s = _validate_timeout_s(timeout_s)
+    expected_exit_code = _validate_expected_exit_code(expected_exit_code)
     if provenance not in VALID_PROVENANCES:
         raise ValueError(
             f"Invalid provenance {provenance!r}; expected one of {sorted(VALID_PROVENANCES)}"
@@ -1315,6 +1340,7 @@ def auto_recompile_drifted_packs(
     drifted_reports: Sequence[PackDriftReport] | None = None,
 ) -> list[RecompileOutcome]:
     """Scan (or consume pre-scanned) drifted packs and attempt closed-loop recompilation."""
+    expected_exit_code = _validate_expected_exit_code(expected_exit_code)
     resolved_store = Path(store_dir)
     reports = (
         list(drifted_reports)

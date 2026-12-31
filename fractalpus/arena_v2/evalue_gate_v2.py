@@ -758,6 +758,12 @@ class MultiMetricEValueGateV2:
 
         for name, verdict in axis_verdicts.items():
             spec = self._specs[name]
+            if not math.isfinite(verdict.e_promote) or verdict.e_promote < 0.0:
+                any_regression = True
+                reasons.append(f"invalid_evalue:{name}:e_promote={verdict.e_promote!r}")
+            if not math.isfinite(verdict.e_regress) or verdict.e_regress < 0.0:
+                any_regression = True
+                reasons.append(f"invalid_evalue:{name}:e_regress={verdict.e_regress!r}")
             if verdict.hard_floor_violated:
                 any_regression = True
                 reasons.extend(self._hard_floor_violations[name])
@@ -807,8 +813,18 @@ class MultiMetricEValueGateV2:
             a_prom, a_reg = alphas[name]
             thresh_prom = self._promote_threshold(a_prom)
             thresh_reg = 1.0 / a_reg
-            prom_crossed = prom_map[name] if prom_map is not None else (mg.e_promote >= thresh_prom)
-            reg_crossed = reg_map[name] if reg_map is not None else (mg.e_regress >= thresh_reg)
+            prom_valid = math.isfinite(mg.e_promote) and mg.e_promote >= 0.0
+            reg_valid = math.isfinite(mg.e_regress) and mg.e_regress >= 0.0
+            prom_crossed = (
+                False
+                if not prom_valid
+                else (prom_map[name] if prom_map is not None else (mg.e_promote >= thresh_prom))
+            )
+            reg_crossed = (
+                True
+                if not reg_valid
+                else (reg_map[name] if reg_map is not None else (mg.e_regress >= thresh_reg))
+            )
             axis_verdicts[name] = AxisVerdict(
                 name=name,
                 direction=spec.direction,
@@ -894,7 +910,11 @@ def _ingest_task_pair(
     b_qual = 1.0 if bool(bt.get("passed", False)) else 0.0
     c_qual = 1.0 if bool(ct.get("passed", False)) else 0.0
     gate.update_axis("quality", b_qual, c_qual)
-    gate.update_axis("latency", float(bt.get("wall_clock_ms", 0.0)), float(ct.get("wall_clock_ms", 0.0)))
+    gate.update_axis(
+        "latency",
+        _validate_finite_float("baseline.wall_clock_ms", bt.get("wall_clock_ms", 0.0)),
+        _validate_finite_float("candidate.wall_clock_ms", ct.get("wall_clock_ms", 0.0)),
+    )
 
     b_cost = _extract_explicit_cost(b_metrics)
     c_cost = _extract_explicit_cost(c_metrics)
@@ -904,8 +924,8 @@ def _ingest_task_pair(
     if "anti_fossilization" in b_metrics and "anti_fossilization" in c_metrics:
         gate.update_axis(
             "anti_fossilization",
-            float(b_metrics["anti_fossilization"]),
-            float(c_metrics["anti_fossilization"]),
+            _validate_finite_float("baseline.anti_fossilization", b_metrics["anti_fossilization"]),
+            _validate_finite_float("candidate.anti_fossilization", c_metrics["anti_fossilization"]),
         )
     elif domain == 2:
         gate.update_axis("anti_fossilization", b_qual, c_qual)
@@ -913,8 +933,8 @@ def _ingest_task_pair(
     if "visual_grounding" in b_metrics and "visual_grounding" in c_metrics:
         gate.update_axis(
             "visual_grounding",
-            float(b_metrics["visual_grounding"]),
-            float(c_metrics["visual_grounding"]),
+            _validate_finite_float("baseline.visual_grounding", b_metrics["visual_grounding"]),
+            _validate_finite_float("candidate.visual_grounding", c_metrics["visual_grounding"]),
         )
     elif domain == 3:
         gate.update_axis("visual_grounding", b_qual, c_qual)
@@ -952,13 +972,21 @@ def ingest_singularity_pair(
     if not shared_ids:
         active_gate.update_axis(
             "quality",
-            float(base_d.get("aggregate_pass_rate", 0.0)),
-            float(cand_d.get("aggregate_pass_rate", 0.0)),
+            _validate_finite_float(
+                "baseline.aggregate_pass_rate", base_d.get("aggregate_pass_rate", 0.0)
+            ),
+            _validate_finite_float(
+                "candidate.aggregate_pass_rate", cand_d.get("aggregate_pass_rate", 0.0)
+            ),
         )
         active_gate.update_axis(
             "latency",
-            float(base_d.get("total_wall_clock_ms", 0.0)),
-            float(cand_d.get("total_wall_clock_ms", 0.0)),
+            _validate_finite_float(
+                "baseline.total_wall_clock_ms", base_d.get("total_wall_clock_ms", 0.0)
+            ),
+            _validate_finite_float(
+                "candidate.total_wall_clock_ms", cand_d.get("total_wall_clock_ms", 0.0)
+            ),
         )
 
     return active_gate.evaluate(

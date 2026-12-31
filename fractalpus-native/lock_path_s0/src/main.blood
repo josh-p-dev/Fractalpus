@@ -1,10 +1,12 @@
 namespace lock_path_s0
 
+@derive(std.Json)
 pub struct Request {
     pub op: str
     pub path: str = ""
 }
 
+@derive(std.Json)
 pub struct SelfTestResponse {
     pub ok: bool
     pub backend: str
@@ -12,6 +14,7 @@ pub struct SelfTestResponse {
     pub version: str
 }
 
+@derive(std.Json)
 pub struct LockPathResponse {
     pub ok: bool
     pub backend: str
@@ -21,6 +24,7 @@ pub struct LockPathResponse {
     pub changed: bool
 }
 
+@derive(std.Json)
 pub struct ErrorResponse {
     pub ok: bool
     pub backend: str
@@ -28,37 +32,56 @@ pub struct ErrorResponse {
     pub error_code: str
 }
 
+priv fn ends_with_lock_bytes(b: [u8], end: u64) -> bool {
+    if (end < 5u64) {
+        return false
+    }
+    b[end - 5u64] == 46u8
+        && b[end - 4u64] == 108u8
+        && b[end - 3u64] == 111u8
+        && b[end - 2u64] == 99u8
+        && b[end - 1u64] == 107u8
+}
+
 pub fn lock_path_for(path: str) -> str {
     let normalized = path.replace("\\", "/")
     if (normalized.is_empty()) {
         return ""
     }
-    let current = normalized.clone()
-    while (current.ends_with(".lock")) {
-        let next_len = current.len() - 5
-        if (next_len == 0) {
+    let raw_bytes = std.bytes.of_str(normalized)
+    let end = raw_bytes.len()
+    while (ends_with_lock_bytes(raw_bytes, end)) {
+        if (end == 5u64) {
             return ".lock"
         }
-        current = current.slice(0, next_len).to_str()
+        end = end - 5u64
     }
-    if (current.is_empty()) {
-        ".lock"
-    } else {
-        "${current}.lock"
+    if (end == 0u64) {
+        return ".lock"
     }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while (i < end) {
+        out.push(raw_bytes[i])
+        i += 1u64
+    }
+    let base = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => return ".lock"
+    }
+    "${base}.lock"
 }
 
 priv fn count_stripped_locks(path: str) -> u64 {
     let normalized = path.replace("\\", "/")
-    let current = normalized.clone()
-    let count: u64 = 0
-    while (current.ends_with(".lock")) {
-        let next_len = current.len() - 5
-        if (next_len == 0) {
+    let raw_bytes = std.bytes.of_str(normalized)
+    let end = raw_bytes.len()
+    let count: u64 = 0u64
+    while (ends_with_lock_bytes(raw_bytes, end)) {
+        if (end == 5u64) {
             break
         }
-        current = current.slice(0, next_len).to_str()
-        count += 1
+        end = end - 5u64
+        count += 1u64
     }
     count
 }

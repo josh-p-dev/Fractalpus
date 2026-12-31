@@ -11,7 +11,7 @@ pub fn test_lock_path_for_idempotent_and_edge_cases() {
     assert(lock_path_for("") == "")
 }
 
-pub fn test_cli_live_entrypoint() {
+pub fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Stdio } {
     let code = run_cli_args(["--version"])
     assert(code == 0u8)
 }

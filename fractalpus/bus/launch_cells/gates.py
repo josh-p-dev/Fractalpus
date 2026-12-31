@@ -11,6 +11,49 @@ from typing import Any
 from fractalpus.bus.launch_cells import launch_facade as _lf
 
 
+def _is_plan_contract_gate_enabled(
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None,
+    *,
+    explicit_override: bool | None = None,
+) -> bool:
+    """Resolve ``planning.enforce_plan_contract_gate`` from explicit override or repo configs.
+
+    Checks in precedence order:
+      1. ``<ops_dir>/fractalpus.json`` (if ``ops_dir`` is provided)
+      2. ``<repo_root>/.ops/fractalpus.json``
+      3. ``<repo_root>/fractalpus.config.json``
+
+    Defaults to ``True`` (fail-closed) when no config file sets the boolean flag.
+    """
+    if explicit_override is not None:
+        return bool(explicit_override)
+    candidates: list[pathlib.Path] = []
+    if ops_dir is not None:
+        candidates.append(pathlib.Path(ops_dir) / "fractalpus.json")
+    candidates.append(pathlib.Path(repo_root) / ".ops" / "fractalpus.json")
+    candidates.append(pathlib.Path(repo_root) / "fractalpus.config.json")
+    seen: set[str] = set()
+    for cfg_path in candidates:
+        key = os.path.normcase(str(cfg_path))
+        if key in seen:
+            continue
+        seen.add(key)
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            planning = data.get("planning")
+            if isinstance(planning, dict):
+                flag = planning.get("enforce_plan_contract_gate")
+                if isinstance(flag, bool):
+                    return flag
+    return True
+
+
 def _enforce_plan_contract_gate(
     *,
     repo_root: pathlib.Path,
@@ -28,10 +71,14 @@ def _enforce_plan_contract_gate(
     target_level: str = "",
     epic_issue: str = "",
     ticket_issue: str = "",
+    enforce_plan_contract_gate: bool | None = None,
+    no_gh_issue: bool = False,
+    all_scout_roles: bool = False,
 ) -> dict[str, Any]:
     """Pre-RPC PlanContractV1 gate (outside enrichment, before budget reserve).
 
     Non-blocking / advisory for:
+      - repos or manifests with ``planning.enforce_plan_contract_gate: false``,
       - L1 -> L2 Feature Lead dispatches,
       - dispatches with a `plan.md` present in repo_root or ops_dir, or
       - dispatches bound to a GitHub Epic issue.
@@ -40,6 +87,13 @@ def _enforce_plan_contract_gate(
     coherent fix, or RED shift handoff.
     Never blocks purely on integer file count (Programs vs Intelligence).
     """
+    if not _is_plan_contract_gate_enabled(
+        repo_root,
+        ops_dir,
+        explicit_override=enforce_plan_contract_gate,
+    ):
+        return {"ok": True, "skipped": True, "reason": "plan_contract_gate_disabled"}
+
     from fractalpus.planner_council.contract import (
         default_contract_path,
         is_new_package_or_organ,
@@ -52,14 +106,14 @@ def _enforce_plan_contract_gate(
     norm_caller_lvl = str(caller_level or "").strip().lower()
     norm_target_lvl = str(target_level or "").strip().lower()
     explicit_not_read_only = read_only is False
-    is_single_lane_scout = (
+    is_scout_role_exempt = (
         (not explicit_not_read_only)
-        and lane_count <= 1
-        and norm_role in _lf()._READ_ONLY_SCOUT_ROLES
         and touches_architecture is not True
+        and (norm_role in _lf()._READ_ONLY_SCOUT_ROLES or all_scout_roles)
+        and (lane_count <= 1 or no_gh_issue)
     )
     is_read_only_manifest = (read_only is True) and not norm_paths and touches_architecture is not True
-    is_read_only_scout = is_single_lane_scout or is_read_only_manifest
+    is_read_only_scout = is_scout_role_exempt or is_read_only_manifest
     is_red_handoff = red_handoff is True
     if is_read_only_scout:
         return {"ok": True, "skipped": True, "reason": "read_only_scout"}

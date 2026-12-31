@@ -336,6 +336,44 @@ def allocate_ghost_hands_lane_lease(
 
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|;\s+|\n+")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MD_FENCE_LINE_RE = re.compile(r"^\s*```")
+_BOILERPLATE_MANAGED_START_RE = re.compile(r"<!--\s*FRACTALPUS:MANAGED:START\s*-->", re.IGNORECASE)
+_BOILERPLATE_MANAGED_END_RE = re.compile(r"<!--\s*FRACTALPUS:MANAGED:END\s*-->", re.IGNORECASE)
+_BOILERPLATE_HEADING_RE = re.compile(
+    r"^(?:"
+    r"pre[-\s]?dispatch\s+binding"
+    r"|situational\s+capability\s+hints?"
+    r"|capability\s+hints?"
+    r"|level\s+contract"
+    r"|role\s+lens"
+    r"|pre[-\s]?flight\s+organism\s+context"
+    r"|closeout\s+protocol"
+    r"|worktree\s*&\s*shared\s+cache\s+pool"
+    r"|ghost\s+hands\s+auto[-\s]?route"
+    r"|smart\s*scripts?"
+    r"|org\s+constitution"
+    r"|organs?\s+by\s+reflex"
+    r"|cheat[-\s]?cards?"
+    r"|system\s+constitution"
+    r"|fractalpus\s+(?:org\s+os|managed|constitution)"
+    r")(?:\b|[\s:&—–-])",
+    re.IGNORECASE,
+)
+_BOILERPLATE_LINE_RE = re.compile(
+    r"(?:"
+    r"\breal-computer-parallel-browser-research\b"
+    r"|\bsmart\s*scripts?\s*\(\$0\)\s*:"
+    r"|\borgans?\s+by\s+reflex\b"
+    r"|\bfractalpus:managed:(?:start|end)\b"
+    r")",
+    re.IGNORECASE,
+)
+_EXEMPT_ROLE_RE = re.compile(
+    r"(?<![a-z0-9])(?:chief[\s_-]+of[\s_-]+staff|cos|researcher|auditor|verifier|skeptic)(?![a-z0-9])",
+    re.IGNORECASE,
+)
 _EXCLUSION_CLAUSE_RE = re.compile(
     r"\b(?:do\s+not\s+touch|hard\s+boundaries|strict\s+owned\s+files"
     r"|non[-\s]?browser|no\s+browser|without\s+browser"
@@ -373,10 +411,9 @@ _BROWSER_VERB_RE = re.compile(
     r"\b(?:open(?:s|ed|ing)?|launch(?:es|ed|ing)?|navigat(?:e|es|ed|ing)"
     r"|brows(?:e|es|ed|ing)|click(?:s|ed|ing)?|fill(?:s|ed|ing)?"
     r"|submit(?:s|ted|ting)?|automat(?:e|es|ed|ing)|driv(?:e|es|ing)"
-    r"|inspect(?:s|ed|ing)?|verif(?:y|ies|ied|ying)|test(?:s|ed|ing)?"
     r"|smoke[-\s]?test(?:s|ed|ing)?|captur(?:e|es|ed|ing)"
     r"|screenshot(?:s|ted|ting)?|record(?:s|ed|ing)?|hover(?:s|ed|ing)?"
-    r"|scroll(?:s|ed|ing)?|render(?:s|ed|ing)?|check(?:s|ed|ing)?)\b",
+    r"|scroll(?:s|ed|ing)?|render(?:s|ed|ing)?)\b",
     re.IGNORECASE,
 )
 _BROWSER_TARGET_RE = re.compile(
@@ -387,6 +424,53 @@ _BROWSER_TARGET_RE = re.compile(
 )
 
 
+def _strip_injected_boilerplate(text: str) -> str:
+    """Strip Fractalpus injected boilerplate sections and cheat-card lines before intent parsing."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    kept_lines: list[str] = []
+    skip_level = 0
+    in_managed_block = False
+    in_fence = False
+
+    for line in raw.splitlines():
+        if _BOILERPLATE_MANAGED_START_RE.search(line):
+            in_managed_block = True
+            continue
+        if in_managed_block:
+            if _BOILERPLATE_MANAGED_END_RE.search(line):
+                in_managed_block = False
+            continue
+
+        if _MD_FENCE_LINE_RE.match(line):
+            in_fence = not in_fence
+            if not skip_level:
+                kept_lines.append(line)
+            continue
+
+        if not in_fence:
+            heading = _MD_HEADING_RE.match(line)
+            if heading:
+                level = len(heading.group(1))
+                title = heading.group(2).strip()
+                if _BOILERPLATE_HEADING_RE.search(title):
+                    skip_level = level
+                    continue
+                if skip_level and level <= skip_level:
+                    skip_level = 0
+            elif skip_level:
+                continue
+        elif skip_level:
+            continue
+
+        if _BOILERPLATE_LINE_RE.search(line):
+            continue
+        kept_lines.append(line)
+
+    return "\n".join(kept_lines).strip()
+
+
 def _strip_non_intent_text(text: str) -> str:
     """Strip code blocks, exclusion clauses, repo paths/globs, and CLI flags before GUI intent classification."""
     cleaned = _FENCED_CODE_RE.sub(" ", str(text or ""))
@@ -395,9 +479,13 @@ def _strip_non_intent_text(text: str) -> str:
     kept_lines: list[str] = []
     for line in cleaned.splitlines():
         clauses = re.split(r"(?<=[.!?])\s+|;\s+", line)
-        kept_clauses = [c for c in clauses if c.strip() and not _EXCLUSION_CLAUSE_RE.search(c)]
+        kept_clauses = [c.strip() for c in clauses if c.strip() and not _EXCLUSION_CLAUSE_RE.search(c)]
         if kept_clauses:
-            kept_lines.append(" ".join(kept_clauses))
+            joined = kept_clauses[0]
+            for next_clause in kept_clauses[1:]:
+                sep = " " if joined.endswith((".", "!", "?", ";")) else "; "
+                joined = f"{joined}{sep}{next_clause}"
+            kept_lines.append(joined)
     cleaned = "\n".join(kept_lines)
 
     cleaned = _URL_OR_REPO_PATH_RE.sub(lambda m: m.group(1) or " ", cleaned)
@@ -405,19 +493,56 @@ def _strip_non_intent_text(text: str) -> str:
     return re.sub(r"[ \t]+", " ", cleaned).strip()
 
 
-def _has_genuine_gui_intent(sanitized_text: str, reflex: dict[str, Any]) -> bool:
-    """Require explicit Ghost Hands opt-in, a recognized desktop app, or an interactive verb+target pair."""
+def _is_exempt_role(
+    *,
+    role: str = "",
+    tags: list[str] | tuple[str, ...] = (),
+    slot: str = "",
+    title: str = "",
+) -> bool:
+    """Return True when role metadata identifies an exempt non-GUI role."""
+    parts = [
+        str(role or ""),
+        " ".join(str(t) for t in (tags or ()) if str(t).strip()),
+        str(slot or ""),
+        str(title or ""),
+    ]
+    return any(_EXEMPT_ROLE_RE.search(p) for p in parts if p.strip())
+
+
+def _has_clause_verb_target_pair(text: str) -> bool:
+    """Return True when an interactive actuation verb and target appear in the same clause."""
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        c = clause.strip()
+        if not c:
+            continue
+        if _DESKTOP_VERB_RE.search(c) and _DESKTOP_TARGET_RE.search(c):
+            return True
+        if _BROWSER_VERB_RE.search(c) and _BROWSER_TARGET_RE.search(c):
+            return True
+    return False
+
+
+def _has_genuine_gui_intent(
+    sanitized_text: str,
+    reflex: dict[str, Any],
+    *,
+    exempt_role: bool = False,
+) -> bool:
+    """Require explicit Ghost Hands opt-in, a recognized desktop app, or a same-clause verb+target pair."""
     del reflex
     text = str(sanitized_text or "").strip()
     if not text:
         return False
     if _EXPLICIT_GHOST_HANDS_RE.search(text):
         return True
+    if exempt_role:
+        if _DESKTOP_APP_RE.search(text) and _DESKTOP_VERB_RE.search(text):
+            return True
+        return _has_clause_verb_target_pair(text)
     if _DESKTOP_APP_RE.search(text):
         return True
-    if _DESKTOP_VERB_RE.search(text) and _DESKTOP_TARGET_RE.search(text):
-        return True
-    return bool(_BROWSER_VERB_RE.search(text) and _BROWSER_TARGET_RE.search(text))
+    return _has_clause_verb_target_pair(text)
 
 
 def enrich_lane_with_ghost_hands_context(
@@ -427,24 +552,27 @@ def enrich_lane_with_ghost_hands_context(
     tags: list[str] | tuple[str, ...] = (),
     slot: str = "lane",
     lane_id: str = "",
+    role: str = "",
 ) -> tuple[str, dict[str, Any]]:
     """Classify Ghost Hands intent for a lane and attach an isolated lease section if matched."""
     try:
         from fractalpus.do_router import classify_ghost_hands_intent
 
+        stripped_prompt = _strip_injected_boilerplate(prompt_text)
         tag_text = " ".join(str(t) for t in (tags or ()) if str(t).strip())
         combined = "\n".join(
             part
-            for part in (str(title or "").strip(), tag_text, str(prompt_text or "")[:800])
+            for part in (str(title or "").strip(), tag_text, stripped_prompt[:800])
             if part
         )
         sanitized = _strip_non_intent_text(combined)
         if not sanitized:
             return "", {}
+        exempt = _is_exempt_role(role=role, tags=tags, slot=slot, title=title)
         reflex = classify_ghost_hands_intent(sanitized, use_s1=False)
         if not isinstance(reflex, dict) or not reflex.get("matched"):
             return "", {}
-        if not _has_genuine_gui_intent(sanitized, reflex):
+        if not _has_genuine_gui_intent(sanitized, reflex, exempt_role=exempt):
             return "", {}
         surface = str(reflex.get("surface") or "hybrid")
         reason = str(reflex.get("reason") or "")

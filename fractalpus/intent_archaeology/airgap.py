@@ -110,6 +110,7 @@ _LOCAL_HOME_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\b[A-Z]:[\\/]Users[\\/][^\\/\s\"']+"),
     re.compile(r"(?<![A-Za-z0-9_])/Users/[^/\s\"']+"),
     re.compile(r"(?<![A-Za-z0-9_])/home/[^/\s\"']+"),
+    re.compile(r"(?<![A-Za-z0-9_.\-/])~/(?=[^\s\"'`,;)\]}]*)"),
 )
 
 _WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -193,6 +194,8 @@ def scrub_secrets_and_paths(text: str) -> tuple[str, int]:
 
     Returns ``(scrubbed_text, redaction_count)``.
     """
+    if not isinstance(text, str):
+        return "", 0
     if not text:
         return text, 0
 
@@ -352,9 +355,15 @@ def ensure_airgap_exclude(
 
     Raises :class:`AirgapViolationError` if either check fails in a git repository.
     """
-    if "/" in probe_filename or "\\" in probe_filename or ".." in probe_filename:
+    if (
+        not isinstance(probe_filename, str)
+        or not probe_filename.strip()
+        or "/" in probe_filename
+        or "\\" in probe_filename
+        or ".." in probe_filename
+    ):
         raise AirgapViolationError(
-            f"Invalid probe_filename {probe_filename!r}: must not contain '/', '\\', or '..'."
+            f"Invalid probe_filename {probe_filename!r}: must be a non-empty filename without '/', '\\', or '..'."
         )
     root = Path(repo_root).resolve()
     storage_dir = resolve_airgap_dir(root)
@@ -489,8 +498,25 @@ def verify_public_plan_airgap(
     - Any raw user prompt n-gram overlap (>= ``min_ngram_words`` contiguous tokens)
     - Any verbatim quoted user prompt span (>= ``min_verbatim_chars`` characters)
     """
+    if (
+        isinstance(min_ngram_words, bool)
+        or not isinstance(min_ngram_words, int)
+        or min_ngram_words < 1
+    ):
+        raise ValueError(
+            f"min_ngram_words must be a positive integer, got {min_ngram_words!r}."
+        )
+    if (
+        isinstance(min_verbatim_chars, bool)
+        or not isinstance(min_verbatim_chars, int)
+        or min_verbatim_chars < 1
+    ):
+        raise ValueError(
+            f"min_verbatim_chars must be a positive integer, got {min_verbatim_chars!r}."
+        )
+
     prompt_texts = _extract_raw_prompt_texts(raw_prompts)
-    ngram_size = max(3, int(min_ngram_words))
+    ngram_size = max(3, min_ngram_words)
 
     raw_ngrams: set[tuple[str, ...]] = set()
     raw_collapsed_list: list[str] = []

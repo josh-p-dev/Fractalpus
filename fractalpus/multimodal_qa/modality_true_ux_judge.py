@@ -85,6 +85,155 @@ _VALID_REPLAN_ACTIONS: frozenset[str] = frozenset(
     {"none", "zoom_bbox", "reobserve", "rollback", "escalate_authority"}
 )
 
+_CANON_LAW_1_HARDWARE_INPUT_KINDS: frozenset[str] = frozenset(
+    {
+        "mouse_move",
+        "mouse_click",
+        "mouse_drag",
+        "mouse_scroll",
+        "keyboard_input",
+        "hardware_composite",
+    }
+)
+_CANON_LAW_1_HOLLOW_BYPASS_TOKENS: tuple[str, ...] = (
+    "--background",
+    "bpy",
+    "fluidsynth",
+    "-renderproject",
+    "runtime.evaluate",
+    "cdp",
+    "wm_settext",
+    "urllib",
+    "curl",
+    "osc_bypass",
+    "rpc_bypass",
+    "headless_script",
+)
+_PROXY_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "proxy_pass",
+        "claimed_passed",
+        "exit_code",
+        "log_pass",
+        "text_only_ok",
+        "mock_verdict",
+        "skip_pixels",
+    }
+)
+
+
+def _clamp_roi_norm_milli(
+    roi_tuple: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    """Validate and normalize a ``(x, y, w, h)`` ROI in ``[0, 1000]`` milli-units."""
+    if len(roi_tuple) != 4:
+        raise ValueError(f"ROI must have 4 elements (x, y, w, h), got {len(roi_tuple)}")
+    rx, ry, rw, rh = (int(v) for v in roi_tuple)
+    rx = max(0, min(1000, rx))
+    ry = max(0, min(1000, ry))
+    rw = max(0, min(1000 - rx, rw))
+    rh = max(0, min(1000 - ry, rh))
+    return rx, ry, rw, rh
+
+
+def _norm_milli_to_px_xywh(
+    roi_tuple: tuple[int, int, int, int],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    """Convert normalized ``(x, y, w, h)`` in ``[0, 1000]`` to pixel ``(rx, ry, rw, rh)``."""
+    nx, ny, nw, nh = _clamp_roi_norm_milli(roi_tuple)
+    rx = (nx * width) // 1000
+    ry = (ny * height) // 1000
+    rw = (nw * width) // 1000
+    rh = (nh * height) // 1000
+    if nw > 0 and rw == 0:
+        rw = 1
+    if nh > 0 and rh == 0:
+        rh = 1
+    return rx, ry, rw, rh
+
+
+@dataclass(frozen=True)
+class HardwareTraceReceipt:
+    """Verifiable OS hardware-input trace receipt required by Canon Law 1."""
+
+    input_kind: str
+    event_count: int
+    trace_sha256: str
+    hollow_bypass_detected: bool = False
+    bypass_driver: str | None = None
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> HardwareTraceReceipt:
+        return cls(
+            input_kind=str(data.get("input_kind", "")).strip().lower(),
+            event_count=int(data.get("event_count", 0) or 0),
+            trace_sha256=str(data.get("trace_sha256", "")).strip(),
+            hollow_bypass_detected=bool(data.get("hollow_bypass_detected", False)),
+            bypass_driver=(
+                str(data["bypass_driver"]).strip()
+                if data.get("bypass_driver") is not None
+                else None
+            ),
+        )
+
+
+def validate_canon_law_1_trace(
+    hardware_trace: HardwareTraceReceipt | Mapping[str, Any] | None,
+    *,
+    require_hardware_trace: bool = False,
+) -> tuple[bool, str | None]:
+    """Check whether a hardware-input trace satisfies Canon Law 1.
+
+    Returns ``(ok, reason)`` where ``reason`` is ``None`` when compliant.
+    """
+    if hardware_trace is None:
+        if require_hardware_trace:
+            return False, "missing_hardware_trace_receipt"
+        return True, None
+    receipt = (
+        hardware_trace
+        if isinstance(hardware_trace, HardwareTraceReceipt)
+        else HardwareTraceReceipt.from_mapping(hardware_trace)
+    )
+    if receipt.hollow_bypass_detected:
+        return False, f"canon_law_1_violation:hollow_bypass_detected:{receipt.bypass_driver or 'unknown'}"
+    driver_lower = (receipt.bypass_driver or "").lower()
+    if driver_lower:
+        for tok in _CANON_LAW_1_HOLLOW_BYPASS_TOKENS:
+            if tok in driver_lower:
+                return False, f"canon_law_1_violation:bypass_driver:{tok}"
+    kind_lower = receipt.input_kind.strip().lower()
+    if kind_lower not in _CANON_LAW_1_HARDWARE_INPUT_KINDS:
+        return False, f"canon_law_1_violation:non_hardware_input_kind:{kind_lower or 'empty'}"
+    if receipt.event_count <= 0:
+        return False, "missing_hardware_trace_receipt:empty_event_count"
+    if not receipt.trace_sha256 or len(receipt.trace_sha256) < 16:
+        return False, "missing_hardware_trace_receipt:invalid_trace_sha256"
+    return True, None
+
+
+def verify_verdict_receipt(verdict: ModalityTrueUXVerdict) -> bool:
+    """Independently verify that a verdict's SHA-256 ``receipt_hash`` matches its contents."""
+    expected = _compute_receipt_hash(
+        status=verdict.status,
+        passed=verdict.passed,
+        modality=verdict.modality,
+        confidence=verdict.confidence,
+        execution_kind=verdict.execution_kind,
+        causal_prefix_hash=verdict.causal_prefix_hash,
+        frame_scores=verdict.frame_scores,
+        model_slug=verdict.model_slug,
+    )
+    return verdict.receipt_hash == expected
+
+
+def _detect_proxy_metadata_keys(metadata: Mapping[str, Any] | None) -> list[str]:
+    if not metadata:
+        return []
+    return sorted(k for k in metadata if str(k).lower() in _PROXY_METADATA_KEYS)
+
 
 # ---------------------------------------------------------------------------
 # Frozen contract dataclasses
@@ -377,14 +526,12 @@ def redact_png_regions_black(
 ) -> bytes:
     """Paint all normalized sensitive ROIs strictly ``#000000`` and verify."""
     width, height, rgb = decode_png_rgb(png_bytes)
-    geom = MonitorDpiGeometry(width_px=width, height_px=height)
     buf = bytearray(rgb)
     stride = width * 3
     px_boxes: list[tuple[int, int, int, int]] = []
 
     for raw_roi in sensitive_rois_norm_milli:
-        roi = RoiNormMilli.from_tuple(raw_roi)
-        rx, ry, rw, rh = roi_norm_milli_to_px_box(roi, geom, box_format="xywh")
+        rx, ry, rw, rh = _norm_milli_to_px_xywh(raw_roi, width, height)
         px_boxes.append((rx, ry, rw, rh))
         x0 = max(0, min(width, rx))
         y0 = max(0, min(height, ry))
@@ -492,9 +639,7 @@ def _roi_to_px_bounds(
     height: int,
 ) -> tuple[int, int, int, int]:
     """Return clamped ``(x0, y0, x1, y1)`` pixel bounds for a normalized ROI."""
-    roi = RoiNormMilli.from_tuple(roi_tuple)
-    geom = MonitorDpiGeometry(width_px=width, height_px=height)
-    rx, ry, rw, rh = roi_norm_milli_to_px_box(roi, geom, box_format="xywh")
+    rx, ry, rw, rh = _norm_milli_to_px_xywh(roi_tuple, width, height)
     x0 = max(0, min(width - 1, rx))
     y0 = max(0, min(height - 1, ry))
     x1 = max(x0 + 1, min(width, rx + rw))
@@ -874,9 +1019,8 @@ class HostedJevVisionBoundary:
             try:
                 redacted_bytes = redact_png_regions_black(image_bytes, sensitive_rois)
                 w, h, _ = decode_png_rgb(redacted_bytes)
-                geom = MonitorDpiGeometry(width_px=w, height_px=h)
                 px_boxes = [
-                    roi_norm_milli_to_px_box(RoiNormMilli.from_tuple(r), geom, box_format="xywh")
+                    _norm_milli_to_px_xywh(r, w, h)
                     for r in sensitive_rois
                 ]
                 if not verify_redacted_regions_black(redacted_bytes, px_boxes):
@@ -1073,11 +1217,41 @@ class ModalityTrueUXJudge:
         sensitive_rois: Sequence[tuple[int, int, int, int]] = (),
         text_snapshot: str = "",
         metadata: Mapping[str, Any] | None = None,
+        hardware_trace: HardwareTraceReceipt | Mapping[str, Any] | None = None,
+        require_hardware_trace: bool = False,
     ) -> ModalityTrueUXVerdict:
         """Evaluate a before/after PNG pair against ``expected`` (metadata-invariant)."""
-        _ = metadata  # Explicitly ignored for all verdict computations.
+        proxy_keys = _detect_proxy_metadata_keys(metadata)
         t0 = time.perf_counter()
         prefix_hash = _hash_still_prefix(before_png, after_png, expected)
+
+        trace_ok, trace_reason = validate_canon_law_1_trace(
+            hardware_trace,
+            require_hardware_trace=require_hardware_trace,
+        )
+        if not trace_ok:
+            is_violation = bool(trace_reason and trace_reason.startswith("canon_law_1_violation"))
+            return _make_verdict(
+                status="mismatch" if is_violation else "needs_reobserve",
+                passed=False,
+                modality="still",
+                confidence=0.0,
+                execution_kind="local_zero_cost",
+                replan=ReplanRecommendation(
+                    action="escalate_authority" if is_violation else "reobserve",
+                    reason=trace_reason or "canon_law_1_violation",
+                ),
+                metrics={
+                    "canon_law_1_ok": False,
+                    "canon_law_1_reason": trace_reason,
+                    "proxy_claims_ignored": bool(proxy_keys),
+                    "ignored_proxy_keys": proxy_keys,
+                    "canonical_provenance": _check_canonical_provenance(capture_provenance),
+                },
+                frame_scores=[0.0],
+                causal_prefix_hash=prefix_hash,
+                t0=t0,
+            )
 
         forbidden_hits, missing_expected = _check_text_markers(text_snapshot, expected)
         if forbidden_hits:
@@ -1243,6 +1417,9 @@ class ModalityTrueUXJudge:
                 "missing_expected_markers": missing_expected,
                 "forbidden_error_hits": forbidden_hits,
                 "canonical_provenance": _check_canonical_provenance(capture_provenance),
+                "proxy_claims_ignored": bool(proxy_keys),
+                "ignored_proxy_keys": proxy_keys,
+                "canon_law_1_ok": True,
             },
             frame_scores=frame_scores,
             causal_prefix_hash=prefix_hash,
@@ -1259,10 +1436,40 @@ class ModalityTrueUXJudge:
         sensitive_rois: Sequence[tuple[int, int, int, int]] = (),
         text_snapshot: str = "",
         metadata: Mapping[str, Any] | None = None,
+        hardware_trace: HardwareTraceReceipt | Mapping[str, Any] | None = None,
+        require_hardware_trace: bool = False,
     ) -> ModalityTrueUXVerdict:
         """Strictly causal video evaluation using only frames ``[:step_index + 1]``."""
-        _ = metadata  # Explicitly ignored for all verdict computations.
+        proxy_keys = _detect_proxy_metadata_keys(metadata)
         t0 = time.perf_counter()
+
+        trace_ok, trace_reason = validate_canon_law_1_trace(
+            hardware_trace,
+            require_hardware_trace=require_hardware_trace,
+        )
+        if not trace_ok:
+            is_violation = bool(trace_reason and trace_reason.startswith("canon_law_1_violation"))
+            return _make_verdict(
+                status="mismatch" if is_violation else "needs_reobserve",
+                passed=False,
+                modality="video",
+                confidence=0.0,
+                execution_kind="local_zero_cost",
+                replan=ReplanRecommendation(
+                    action="escalate_authority" if is_violation else "reobserve",
+                    reason=trace_reason or "canon_law_1_violation",
+                ),
+                metrics={
+                    "canon_law_1_ok": False,
+                    "canon_law_1_reason": trace_reason,
+                    "proxy_claims_ignored": bool(proxy_keys),
+                    "ignored_proxy_keys": proxy_keys,
+                    "canonical_provenance": _check_canonical_provenance(capture_provenance),
+                },
+                frame_scores=[0.0],
+                causal_prefix_hash=_hash_video_prefix(frames_png, expected),
+                t0=t0,
+            )
 
         total_len = len(frames_png)
         if step_index is not None:
@@ -1521,6 +1728,9 @@ class ModalityTrueUXJudge:
                 "step_deltas": [round(d, 6) for d in step_deltas],
                 "missing_expected_markers": missing_expected,
                 "canonical_provenance": _check_canonical_provenance(capture_provenance),
+                "proxy_claims_ignored": bool(proxy_keys),
+                "ignored_proxy_keys": proxy_keys,
+                "canon_law_1_ok": True,
             },
             frame_scores=frame_scores,
             causal_prefix_hash=prefix_hash,
@@ -1534,9 +1744,11 @@ class ModalityTrueUXJudge:
         *,
         capture_provenance: str = "repo_static_asset",
         metadata: Mapping[str, Any] | None = None,
+        hardware_trace: HardwareTraceReceipt | Mapping[str, Any] | None = None,
+        require_hardware_trace: bool = False,
     ) -> ModalityTrueUXVerdict:
         """Delegate audio evaluation to :func:`evaluate_audio_qa`."""
-        _ = metadata  # Explicitly ignored for all verdict computations.
+        proxy_keys = _detect_proxy_metadata_keys(metadata)
         t0 = time.perf_counter()
         path_obj = Path(audio_path)
         asset_ref = scrub_local_path(str(path_obj))
@@ -1547,6 +1759,35 @@ class ModalityTrueUXJudge:
         except OSError:
             audio_bytes = None
         prefix_hash = _hash_audio_prefix(audio_bytes, asset_ref, expected)
+
+        trace_ok, trace_reason = validate_canon_law_1_trace(
+            hardware_trace,
+            require_hardware_trace=require_hardware_trace,
+        )
+        if not trace_ok:
+            is_violation = bool(trace_reason and trace_reason.startswith("canon_law_1_violation"))
+            return _make_verdict(
+                status="mismatch" if is_violation else "needs_reobserve",
+                passed=False,
+                modality="audio",
+                confidence=0.0,
+                execution_kind="local_zero_cost",
+                replan=ReplanRecommendation(
+                    action="escalate_authority" if is_violation else "reobserve",
+                    reason=trace_reason or "canon_law_1_violation",
+                ),
+                metrics={
+                    "canon_law_1_ok": False,
+                    "canon_law_1_reason": trace_reason,
+                    "proxy_claims_ignored": bool(proxy_keys),
+                    "ignored_proxy_keys": proxy_keys,
+                    "asset_ref": asset_ref,
+                    "capture_provenance": capture_provenance,
+                },
+                frame_scores=[0.0],
+                causal_prefix_hash=prefix_hash,
+                t0=t0,
+            )
 
         try:
             audio_res = evaluate_audio_qa(
@@ -1607,6 +1848,9 @@ class ModalityTrueUXJudge:
                 "issues": list(audio_res.issues),
                 "asset_ref": asset_ref,
                 "capture_provenance": capture_provenance,
+                "proxy_claims_ignored": bool(proxy_keys),
+                "ignored_proxy_keys": proxy_keys,
+                "canon_law_1_ok": True,
             },
             frame_scores=[1.0 if passed else 0.0],
             causal_prefix_hash=prefix_hash,
@@ -1626,6 +1870,8 @@ class ModalityTrueUXJudge:
         sensitive_rois: Sequence[tuple[int, int, int, int]] = (),
         text_snapshot: str = "",
         metadata: Mapping[str, Any] | None = None,
+        hardware_trace: HardwareTraceReceipt | Mapping[str, Any] | None = None,
+        require_hardware_trace: bool = False,
     ) -> ModalityTrueUXVerdict:
         """Dispatch post-action UX judging by ``expected.modality``."""
         if expected.modality == "still":
@@ -1639,6 +1885,8 @@ class ModalityTrueUXJudge:
                 sensitive_rois=sensitive_rois,
                 text_snapshot=text_snapshot,
                 metadata=metadata,
+                hardware_trace=hardware_trace,
+                require_hardware_trace=require_hardware_trace,
             )
         if expected.modality == "video":
             if frames_png is None:
@@ -1651,6 +1899,8 @@ class ModalityTrueUXJudge:
                 sensitive_rois=sensitive_rois,
                 text_snapshot=text_snapshot,
                 metadata=metadata,
+                hardware_trace=hardware_trace,
+                require_hardware_trace=require_hardware_trace,
             )
         if expected.modality == "audio":
             if audio_path is None:
@@ -1660,6 +1910,8 @@ class ModalityTrueUXJudge:
                 expected,
                 capture_provenance=capture_provenance,
                 metadata=metadata,
+                hardware_trace=hardware_trace,
+                require_hardware_trace=require_hardware_trace,
             )
         raise ValueError(f"unsupported modality: {expected.modality!r}")
 
@@ -1708,6 +1960,7 @@ __all__ = [
     "DirectorTakeInput",
     "DirectorTakeRecord",
     "ExpectedVisualDelta",
+    "HardwareTraceReceipt",
     "HostedJevVisionBoundary",
     "ModalityTrueUXJudge",
     "ModalityTrueUXVerdict",
@@ -1717,4 +1970,6 @@ __all__ = [
     "encode_png_rgb",
     "redact_png_regions_black",
     "run_multitake_director_critic_loop",
+    "validate_canon_law_1_trace",
+    "verify_verdict_receipt",
 ]

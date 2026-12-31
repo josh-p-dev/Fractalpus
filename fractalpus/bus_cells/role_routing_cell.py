@@ -621,46 +621,41 @@ def route_model_for_role(
                     econ_telemetry["total_observations"] = total_obs
                     econ_telemetry["min_calibration_samples"] = min_cal
                     econ_telemetry["calibrated"] = calibrated
-                if not calibrated:
-                    economy_model = ""
-                    econ_telemetry["applied"] = False
-                    econ_telemetry["fallback_reason"] = "uncalibrated_cold_start"
+                allowed_models_set = set(config_loader.resolve_allowed_models(allow_l0=allow_l0, cfg=cfg))
+                if allow_l0:
+                    allowed_low = {str(m).strip().lower() for m in allowed_models_set if str(m).strip()}
+                    for equiv_group in (_L0_NEON_XHIGH_MODEL_EQUIVALENTS, _L0_CARBON_MODEL_EQUIVALENTS):
+                        if allowed_low & equiv_group:
+                            for eq in equiv_group:
+                                if not config_loader.is_model_banned(eq, allow_l0=True, cfg=cfg)[0]:
+                                    allowed_models_set.add(eq)
+                allowed_harnesses = (HarnessKind.GEMINI,) if HarnessKind is not None else ("gemini",)
+                try:
+                    decision = econ.select_arm(
+                        routing_task,
+                        is_child=not allow_l0,
+                        level=norm_lvl,
+                        allowed_models=sorted(allowed_models_set),
+                        allowed_harnesses=allowed_harnesses,
+                    )
+                except TypeError:
+                    decision = econ.select_arm(routing_task, is_child=not allow_l0)
+                sel_arm = str(getattr(decision, "arm_id", "") or "").strip()
+                cand_model = str(getattr(decision, "model_or_tool", "") or "").strip()
+                econ_telemetry["selected_arm"] = sel_arm or None
+                econ_telemetry["selected_model"] = cand_model or None
+                if not cand_model or cand_model == "local_jev_rule":
+                    econ_telemetry["fallback_reason"] = "non_model_arm"
                 else:
-                    allowed_models_set = set(config_loader.resolve_allowed_models(allow_l0=allow_l0, cfg=cfg))
-                    if allow_l0:
-                        allowed_low = {str(m).strip().lower() for m in allowed_models_set if str(m).strip()}
-                        for equiv_group in (_L0_NEON_XHIGH_MODEL_EQUIVALENTS, _L0_CARBON_MODEL_EQUIVALENTS):
-                            if allowed_low & equiv_group:
-                                for eq in equiv_group:
-                                    if not config_loader.is_model_banned(eq, allow_l0=True, cfg=cfg)[0]:
-                                        allowed_models_set.add(eq)
-                    allowed_harnesses = (HarnessKind.GEMINI,) if HarnessKind is not None else ("gemini",)
                     try:
-                        decision = econ.select_arm(
-                            routing_task,
-                            is_child=not allow_l0,
-                            level=norm_lvl,
-                            allowed_models=sorted(allowed_models_set),
-                            allowed_harnesses=allowed_harnesses,
-                        )
-                    except TypeError:
-                        decision = econ.select_arm(routing_task, is_child=not allow_l0)
-                    sel_arm = str(getattr(decision, "arm_id", "") or "").strip()
-                    cand_model = str(getattr(decision, "model_or_tool", "") or "").strip()
-                    econ_telemetry["selected_arm"] = sel_arm or None
-                    econ_telemetry["selected_model"] = cand_model or None
-                    if not cand_model or cand_model == "local_jev_rule":
-                        econ_telemetry["fallback_reason"] = "non_model_arm"
-                    else:
-                        try:
-                            resolved_cand = config_loader.resolve_model_alias(cand_model, cfg)
-                            _validate_child(resolved_cand, allow_l0=allow_l0, cwd=cwd)
-                            economy_model = resolved_cand
-                            econ_telemetry["selected_model"] = resolved_cand
-                            econ_telemetry["applied"] = True
-                        except Exception:
-                            economy_model = ""
-                            econ_telemetry["fallback_reason"] = "candidate_failed_policy_validation"
+                        resolved_cand = config_loader.resolve_model_alias(cand_model, cfg)
+                        _validate_child(resolved_cand, allow_l0=allow_l0, cwd=cwd)
+                        economy_model = resolved_cand
+                        econ_telemetry["selected_model"] = resolved_cand
+                        econ_telemetry["applied"] = True
+                    except Exception:
+                        economy_model = ""
+                        econ_telemetry["fallback_reason"] = "candidate_failed_policy_validation"
             else:
                 econ_telemetry["fallback_reason"] = f"mode_{econ_mode}"
         except Exception as exc:
@@ -728,6 +723,18 @@ def route_model_for_role(
                 ops_dir=(cwd / ".ops") if (cwd is not None and emit_ledger) else None,
             )
             auto_tx_model = ""
+
+    if (
+        econ_telemetry.get("calibrated") is False
+        and auto_tx_model
+        and (
+            str(tx_dict.get("source") or "").strip().lower() == "jev_hosted"
+            or bool(str(requested_gear or "").strip())
+        )
+    ):
+        economy_model = ""
+        econ_telemetry["applied"] = False
+        econ_telemetry["fallback_reason"] = "uncalibrated_cold_start"
 
     gear_model = ""
     if (

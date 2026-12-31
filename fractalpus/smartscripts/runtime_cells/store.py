@@ -800,3 +800,169 @@ class SmartScriptStore:
         }
         _atomic_write_json(active_path, updated)
         return updated
+
+    def migrate_legacy_manifest(
+        self,
+        manifest_path: Path,
+        *,
+        skill_id: str | None = None,
+        version_hint: int | None = None,
+        dry_run: bool = False,
+        backup_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Classify and safely migrate a single manifest if it is proven legacy schema drift.
+
+        NEVER re-signs a tampered or corrupt manifest.
+        """
+        mpath = Path(manifest_path)
+        sid = skill_id or mpath.parent.name
+        if version_hint is None:
+            match = _VERSION_MANIFEST_RE.match(mpath.name)
+            version_hint = int(match.group(1)) if match else 1
+
+        try:
+            raw_data = json.loads(mpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            return {
+                "status": "tampered",
+                "skill_id": sid,
+                "version": version_hint,
+                "path": str(mpath),
+                "reason": f"corrupt manifest JSON: {exc}",
+            }
+
+        if not isinstance(raw_data, dict):
+            return {
+                "status": "tampered",
+                "skill_id": sid,
+                "version": version_hint,
+                "path": str(mpath),
+                "reason": "corrupt manifest: root is not a JSON object",
+            }
+
+        try:
+            normalized, _ = _normalize_legacy_manifest_dict(
+                raw_data,
+                skill_id=sid,
+                default_version=version_hint,
+            )
+            manifest = SmartScriptManifest.from_dict(normalized)
+        except (KeyError, ValueError, TypeError) as exc:
+            return {
+                "status": "tampered",
+                "skill_id": sid,
+                "version": version_hint,
+                "path": str(mpath),
+                "reason": f"corrupt manifest schema: {exc}",
+            }
+
+        script_name = manifest.script_filename or f"v{manifest.version}_script.py"
+        script_path = mpath.parent / script_name
+        status, detail = manifest.classify_integrity(
+            script_path if script_path.is_file() else None,
+            raw_manifest=raw_data,
+        )
+
+        if status == "valid":
+            return {
+                "status": "skipped",
+                "skill_id": manifest.skill_id,
+                "version": manifest.version,
+                "path": str(mpath),
+                "reason": detail,
+            }
+
+        if status != "legacy_schema_drift":
+            return {
+                "status": "tampered",
+                "skill_id": manifest.skill_id,
+                "version": manifest.version,
+                "path": str(mpath),
+                "reason": detail,
+            }
+
+        old_sha = manifest.manifest_sha256
+        new_sha = manifest.compute_sha256()
+        backup_path_str: str | None = None
+        if not dry_run:
+            if backup_dir is None:
+                stamp = _utc_now_iso().replace(":", "").replace("-", "")
+                backup_dir = self.store_dir / ".migration_backups" / stamp
+            backup_path = backup_dir / manifest.skill_id / mpath.name
+            _atomic_copy_file(mpath, backup_path)
+            backup_path_str = str(backup_path)
+            manifest.manifest_sha256 = new_sha
+            manifest.save(mpath)
+
+        return {
+            "status": "migrated",
+            "skill_id": manifest.skill_id,
+            "version": manifest.version,
+            "path": str(mpath),
+            "reason": detail,
+            "old_sha256": old_sha,
+            "new_sha256": new_sha,
+            "backup_path": backup_path_str,
+        }
+
+    def auto_migrate_legacy_manifests(self, dry_run: bool = False) -> dict[str, Any]:
+        """Scan ``self.store_dir`` and safely auto-migrate proven legacy schema-drift manifests."""
+        from fractalpus.smartscripts.compiler import refresh_capability_index
+
+        migrated: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        tampered: list[dict[str, Any]] = []
+
+        stamp = _utc_now_iso().replace(":", "").replace("-", "")
+        backup_dir = self.store_dir / ".migration_backups" / stamp
+        skip_names = _INTERNAL_METADATA_STEMS | {"history", "exports_s2", ".migration_backups"}
+
+        if self.store_dir.is_dir():
+            for entry in sorted(self.store_dir.iterdir(), key=lambda p: p.name):
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if entry.name in skip_names or entry.name.startswith("."):
+                    continue
+                manifest_files: list[tuple[int | None, Path]] = []
+                for child in sorted(entry.iterdir(), key=lambda p: p.name):
+                    if not child.is_file():
+                        continue
+                    match = _VERSION_MANIFEST_RE.match(child.name)
+                    if match:
+                        manifest_files.append((int(match.group(1)), child))
+                if not manifest_files:
+                    continue
+                for ver_hint, mpath in manifest_files:
+                    result = self.migrate_legacy_manifest(
+                        mpath,
+                        skill_id=entry.name,
+                        version_hint=ver_hint,
+                        dry_run=dry_run,
+                        backup_dir=backup_dir,
+                    )
+                    r_status = result.pop("status", "tampered")
+                    if r_status == "migrated":
+                        migrated.append(result)
+                    elif r_status == "skipped":
+                        skipped.append(result)
+                    else:
+                        tampered.append(result)
+
+        if not dry_run and migrated:
+            try:
+                refresh_capability_index(self.store_dir)
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                logger.warning("Failed to refresh capability_index.json after migration: %s", exc)
+
+        used_backup_dir = str(backup_dir) if (not dry_run and migrated) else None
+        return {
+            "applied": not dry_run,
+            "dry_run": bool(dry_run),
+            "backup_dir": used_backup_dir,
+            "migrated_count": len(migrated),
+            "skipped_count": len(skipped),
+            "tampered_count": len(tampered),
+            "migrated": migrated,
+            "skipped": skipped,
+            "tampered": tampered,
+        }

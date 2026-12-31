@@ -196,6 +196,8 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
         return _make_check(cid, severity="ERROR", status="ok", symptom="No .ops/smartscripts directory present.")
 
     drifted: list[str] = []
+    legacy_drift: list[str] = []
+    fixed_legacy: list[str] = []
     degraded: list[str] = []
     checked = 0
     cache_hits = 0
@@ -251,11 +253,47 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
                 ):
                     drifted.append(f"{manifest.parent.name}:sha256_mismatch")
                     bad = True
+        if not bad and isinstance(data.get("manifest_sha256"), str) and all(
+            k in data for k in ("skill_id", "workflow_name", "version")
+        ):
+            try:
+                from fractalpus.smartscripts.compiler import SmartScriptManifest
+                from fractalpus.smartscripts.runtime_cells.store import SmartScriptStore
+
+                parsed = SmartScriptManifest.from_dict(data)
+                status, detail = parsed.classify_integrity(
+                    script_path if script_path.is_file() else None,
+                    raw_manifest=data,
+                )
+                if status == "legacy_schema_drift":
+                    if ctx.get("apply_fix"):
+                        mig = SmartScriptStore(ss_dir).migrate_legacy_manifest(
+                            manifest,
+                            skill_id=manifest.parent.name,
+                            version_hint=1,
+                            dry_run=False,
+                        )
+                        if mig.get("status") == "migrated":
+                            fixed_legacy.append(f"{manifest.parent.name}:{detail}")
+                            if m_key in disk_cache:
+                                disk_cache.pop(m_key, None)
+                                disk_dirty = True
+                        else:
+                            drifted.append(f"{manifest.parent.name}:manifest_sha256_mismatch")
+                            bad = True
+                    else:
+                        legacy_drift.append(f"{manifest.parent.name}:{detail}")
+                        bad = True
+                elif status == "tampered":
+                    drifted.append(f"{manifest.parent.name}:manifest_sha256_mismatch")
+                    bad = True
+            except (KeyError, ValueError, TypeError):
+                pass
         if bad:
             if m_key in disk_cache:
                 disk_cache.pop(m_key, None)
                 disk_dirty = True
-        elif m_st is not None:
+        elif m_st is not None and not fixed_legacy:
             disk_cache[m_key] = {"status": "ok", "sig": sig}
             disk_dirty = True
 
@@ -263,15 +301,60 @@ def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[
         _save_disk_cache("smartscripts_integrity_v1", disk_cache)
 
     if drifted or degraded:
+        remediation = "Regenerate or restore the affected SmartScript manifest and script."
+        if legacy_drift:
+            remediation = (
+                "Run `fractalpus smartscripts doctor --fix` for legacy manifest drift; "
+                "regenerate or restore any tampered/degraded SmartScript."
+            )
         return _make_check(
             cid,
             severity="ERROR",
             status="error",
-            fixable=False,
-            symptom=f"SmartScript integrity failure: drifted={drifted}, degraded={degraded}",
+            fixable=bool(legacy_drift),
+            symptom=f"SmartScript integrity failure: drifted={drifted}, legacy_drift={legacy_drift}, degraded={degraded}",
             root_cause="Manifest SHA-256 mismatch or degraded flag set.",
-            evidence={"checked": checked, "cache_hits": cache_hits, "drifted": drifted, "degraded": degraded},
-            remediation="Regenerate or restore the affected SmartScript manifest and script.",
+            evidence={
+                "checked": checked,
+                "cache_hits": cache_hits,
+                "drifted": drifted,
+                "legacy_drift": legacy_drift,
+                "fixed_legacy": fixed_legacy,
+                "degraded": degraded,
+            },
+            remediation=remediation,
+        )
+
+    if legacy_drift:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=True,
+            symptom=f"Legacy SmartScript manifest schema drift detected: {legacy_drift}",
+            root_cause="Manifest SHA-256 was sealed under a known older canonical schema.",
+            evidence={
+                "checked": checked,
+                "cache_hits": cache_hits,
+                "legacy_drift": legacy_drift,
+            },
+            remediation="fractalpus smartscripts doctor --fix",
+        )
+
+    if fixed_legacy:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="fixed",
+            fixable=True,
+            fixed=True,
+            symptom=f"Migrated {len(fixed_legacy)} legacy SmartScript manifest(s): {fixed_legacy}",
+            root_cause="Manifest SHA-256 was sealed under a known older canonical schema.",
+            evidence={
+                "checked": checked,
+                "cache_hits": cache_hits,
+                "fixed_legacy": fixed_legacy,
+            },
         )
 
     return _make_check(

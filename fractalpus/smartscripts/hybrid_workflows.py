@@ -29,9 +29,11 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from fractalpus._paths import load_plugin_script
+
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
-except ImportError:
+    MODEL_SLUG_JEV_1_16_0 = load_plugin_script("config_loader").MODEL_SLUG_JEV_1_16_0
+except (ImportError, AttributeError):
     MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 
 from fractalpus.budget.ledger import (

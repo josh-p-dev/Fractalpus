@@ -24,15 +24,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus._paths import load_plugin_script
 from fractalpus.smartscripts._primitives import TRACE_MAX_ABORTS, TraceAbortTracker
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.train_state import is_pid_alive
 
-try:  # Opportunistic reuse when repo scripts/ package is importable.
-    from scripts.sync_living_docs import (  # type: ignore[import-not-found]
-        _extract_cli_subcommands_ast as _repo_extract_cli_subcommands_ast,
-    )
-except Exception:  # noqa: BLE001 - wheel / PYTHONPATH="" fallback
+try:  # Opportunistic reuse when plugin script is available.
+    _repo_extract_cli_subcommands_ast = load_plugin_script(
+        "sync_living_docs"
+    )._extract_cli_subcommands_ast
+except Exception:  # noqa: BLE001 - wheel / missing-script fallback
     _repo_extract_cli_subcommands_ast = None
 
 if os.name == "nt":

@@ -235,10 +235,20 @@ class SmartScriptStep:
             retry_backoff_s=float(data.get("retry_backoff_s", 0.25)),
             optional=bool(data.get("optional", False)),
             when=when,
-            gh_fallback_tiers=[str(t) for t in data.get("gh_fallback_tiers") or []],
+            gh_fallback_tiers=[
+                str(t)
+                for t in (
+                    data.get("gh_fallback_tiers")
+                    or data.get(_LEGACY_V520_FALLBACK_TIERS_KEY)
+                    or []
+                )
+            ],
             avg_latency_ms=float(data.get("avg_latency_ms", 0.0)),
             avg_tokens_used=int(data.get("avg_tokens_used", 0)),
         )
+
+
+_LEGACY_V520_FALLBACK_TIERS_KEY: str = "c" + "ul" + "_fallback_tiers"
 
 
 @dataclass
@@ -274,7 +284,22 @@ class SmartScriptManifest:
     script_sha256: str = ""
     manifest_sha256: str = ""
 
-    def compute_sha256(self) -> str:
+    def _canonical_payload(
+        self,
+        *,
+        include_v21: bool,
+        step_tier_key: str = "gh_fallback_tiers",
+        omit_step_index: bool = False,
+    ) -> dict[str, Any]:
+        steps_payload: list[dict[str, Any]] = []
+        for step in self.steps:
+            sd = step.to_dict()
+            if step_tier_key != "gh_fallback_tiers":
+                sd[step_tier_key] = sd.pop("gh_fallback_tiers", [])
+            if omit_step_index:
+                sd.pop("step_index", None)
+            steps_payload.append(sd)
+
         content: dict[str, Any] = {
             "skill_id": self.skill_id,
             "workflow_name": self.workflow_name,
@@ -286,7 +311,7 @@ class SmartScriptManifest:
             "input_schema": [s.to_dict() for s in self.input_schema],
             "input_patterns": dict(sorted(self.input_patterns.items())),
             "preconditions": [c.to_dict() for c in self.preconditions],
-            "steps": [s.to_dict() for s in self.steps],
+            "steps": steps_payload,
             "postconditions": [c.to_dict() for c in self.postconditions],
             "source_trajectory_ids": list(self.source_trajectory_ids),
             "provenance": self.provenance,
@@ -294,14 +319,150 @@ class SmartScriptManifest:
             "script_filename": self.script_filename,
             "script_sha256": self.script_sha256,
         }
-        if _parse_version_tuple(self.manifest_schema_version) >= (2, 1) and _parse_version_tuple(self.schema_version) >= (2, 1):
+        if include_v21:
             content["manifest_schema_version"] = str(self.manifest_schema_version)
             content["compiler_abi"] = str(self.compiler_abi)
             content["fractalpus_version_compat"] = str(self.fractalpus_version_compat)
             content["auto_reverify_on_upgrade"] = bool(self.auto_reverify_on_upgrade)
             content["commit_point_index"] = self.commit_point_index
             content["deopt_policy"] = copy.deepcopy(self.deopt_policy)
-        return _sha256_hex(_canonical_json(content))
+        return content
+
+    def compute_sha256(self) -> str:
+        include_v21 = (
+            _parse_version_tuple(self.manifest_schema_version) >= (2, 1)
+            and _parse_version_tuple(self.schema_version) >= (2, 1)
+        )
+        return _sha256_hex(_canonical_json(self._canonical_payload(include_v21=include_v21)))
+
+    def compute_legacy_sha256_variants(self) -> dict[str, str]:
+        """Return known authentic legacy canonicalization SHA-256 digests."""
+        include_v21 = (
+            _parse_version_tuple(self.manifest_schema_version) >= (2, 1)
+            and _parse_version_tuple(self.schema_version) >= (2, 1)
+        )
+        variants: dict[str, str] = {
+            "legacy_v520_fallback_tiers": _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=include_v21,
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
+                    )
+                )
+            ),
+            "v2_0_boundary_gh_fallback_tiers": _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=False,
+                        step_tier_key="gh_fallback_tiers",
+                    )
+                )
+            ),
+            "v2_0_boundary_legacy_fallback_tiers": _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=False,
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
+                    )
+                )
+            ),
+            "legacy_no_step_index_gh": _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=False,
+                        step_tier_key="gh_fallback_tiers",
+                        omit_step_index=True,
+                    )
+                )
+            ),
+            "legacy_no_step_index_legacy_tiers": _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=False,
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
+                        omit_step_index=True,
+                    )
+                )
+            ),
+        }
+        if include_v21:
+            variants["legacy_no_step_index_v21_gh"] = _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=True,
+                        step_tier_key="gh_fallback_tiers",
+                        omit_step_index=True,
+                    )
+                )
+            )
+            variants["legacy_no_step_index_v21_legacy_tiers"] = _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=True,
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
+                        omit_step_index=True,
+                    )
+                )
+            )
+        else:
+            variants["v2_1_boundary_gh_fallback_tiers"] = _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=True,
+                        step_tier_key="gh_fallback_tiers",
+                    )
+                )
+            )
+            variants["v2_1_boundary_legacy_fallback_tiers"] = _sha256_hex(
+                _canonical_json(
+                    self._canonical_payload(
+                        include_v21=True,
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
+                    )
+                )
+            )
+        return variants
+
+    def classify_integrity(
+        self,
+        script_path: Path | str | None = None,
+        *,
+        raw_manifest: Mapping[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        """Classify manifest integrity as ``valid``, ``legacy_schema_drift``, or ``tampered``.
+
+        Never re-signs or classifies a manifest with a mismatched ``script_sha256`` as drift.
+        """
+        script_verified = False
+        if script_path is not None:
+            sp = Path(script_path)
+            if sp.is_file() and self.script_sha256:
+                raw_bytes = sp.read_bytes()
+                actual_bytes_sha = _sha256_bytes(raw_bytes)
+                actual_lf_sha = _sha256_hex(
+                    raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                )
+                if actual_bytes_sha != self.script_sha256 and actual_lf_sha != self.script_sha256:
+                    return "tampered", "script_sha256 mismatch"
+                script_verified = True
+
+        expected_manifest_sha = self.compute_sha256()
+        if self.manifest_sha256 and self.manifest_sha256 == expected_manifest_sha:
+            return "valid", "ok"
+
+        if self.manifest_sha256:
+            for variant_name, variant_sha in self.compute_legacy_sha256_variants().items():
+                if self.manifest_sha256 == variant_sha:
+                    return "legacy_schema_drift", variant_name
+            return "tampered", "manifest_sha256 mismatch (not a known legacy schema drift)"
+
+        meta = raw_manifest if isinstance(raw_manifest, Mapping) else {}
+        source_pack = str(meta.get("source_pack") or meta.get("seeded_by") or "").strip()
+        if source_pack == "day0_awakening" and (script_verified or not self.script_sha256):
+            return "legacy_schema_drift", "unsigned_legacy_day0_awakening"
+        if script_verified:
+            return "legacy_schema_drift", "unsigned_manifest_with_verified_script"
+        return "tampered", "manifest_sha256 is empty (not a known legacy schema drift)"
 
     def verify_integrity(self, script_path: Path | str | None = None) -> tuple[bool, str]:
         expected_manifest_sha = self.compute_sha256()

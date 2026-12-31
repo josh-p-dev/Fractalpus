@@ -42,9 +42,12 @@ def _resolve_jev_ask_pack() -> tuple[Any, str]:
     """Resolve ``jev_adapter.ask_pack`` once at import time (wheel-safe)."""
     last_exc: Exception | None = None
     try:
-        from scripts.jev_adapter import ask_pack
+        from fractalpus._paths import load_plugin_script
 
-        return ask_pack, ""
+        ask_pack_fn = getattr(load_plugin_script("jev_adapter"), "ask_pack", None)
+        if callable(ask_pack_fn):
+            return ask_pack_fn, ""
+        last_exc = AttributeError("ask_pack not callable in plugin script jev_adapter")
     except Exception as exc:
         last_exc = exc
 

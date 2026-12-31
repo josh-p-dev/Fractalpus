@@ -1118,6 +1118,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     else:
         warnings.append(f"store_dir does not exist: {store_dir}")
 
+    migration_receipt: dict[str, Any] | None = None
+    if getattr(args, "fix", False) and store_readable:
+        try:
+            migration_receipt = SmartScriptStore(store_dir).auto_migrate_legacy_manifests(
+                dry_run=bool(getattr(args, "dry_run", False))
+            )
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            errors.append(f"legacy manifest migration failed: {exc}")
+
     skills: list[dict[str, Any]] = []
     if store_readable:
         try:
@@ -1225,6 +1234,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "warnings": warnings,
         "errors": errors,
     }
+    if migration_receipt is not None:
+        payload["migration"] = migration_receipt
     summary = (
         f"doctor store={store_dir} skills={len(skills)} "
         f"errors={len(errors)} warnings={len(warnings)} ok={ok}"
@@ -1909,6 +1920,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_doctor.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
     p_doctor.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_doctor.add_argument(
+        "--fix",
+        action="store_true",
+        default=False,
+        help="Auto-migrate proven legacy schema-drift manifests (never re-signs tampered manifests).",
+    )
+    p_doctor.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview --fix migrations without modifying manifests on disk.",
+    )
     p_doctor.set_defaults(func=_cmd_doctor)
 
     # reverify

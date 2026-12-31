@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from fractalpus._paths import load_plugin_script
 from fractalpus.smartscripts.s2_providers.base import (
     Modality,
     MultimodalS2Provider,
@@ -30,10 +31,8 @@ from fractalpus.smartscripts.s2_providers.registry import register_s2_provider
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
-    from scripts.config_loader import (
-        MODEL_SLUG_GPT_6_3_ASTRA as _DEFAULT_MODEL_SLUG,
-    )
-except ImportError:
+    _DEFAULT_MODEL_SLUG = str(load_plugin_script("config_loader").MODEL_SLUG_GPT_6_3_ASTRA)
+except (ImportError, AttributeError):
     _DEFAULT_MODEL_SLUG = "gpt-6.3-astra"
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL | re.IGNORECASE)

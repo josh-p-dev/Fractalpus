@@ -124,12 +124,42 @@ class EvidenceReceiptV1:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EvidenceReceiptV1:
+        if not isinstance(data, Mapping):
+            raise ValueError(  # noqa: TRY004
+                f"EvidenceReceiptV1 expects a mapping, got {type(data).__name__}"
+            )
         ls = data.get("line_start")
         le = data.get("line_end")
+        if ls is not None and (isinstance(ls, bool) or not isinstance(ls, int)):
+            try:
+                if isinstance(ls, bool):
+                    raise ValueError("bool is not a valid line_start")  # noqa: TRY004
+                ls_val = int(ls)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid line_start {ls!r}: {exc}") from exc
+        else:
+            ls_val = ls
+        if le is not None and (isinstance(le, bool) or not isinstance(le, int)):
+            try:
+                if isinstance(le, bool):
+                    raise ValueError("bool is not a valid line_end")  # noqa: TRY004
+                le_val = int(le)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid line_end {le!r}: {exc}") from exc
+        else:
+            le_val = le
+        if ls_val is not None and ls_val < 1:
+            raise ValueError(f"line_start must be >= 1, got {ls_val!r}")
+        if le_val is not None and le_val < 1:
+            raise ValueError(f"line_end must be >= 1, got {le_val!r}")
+        if ls_val is not None and le_val is not None and le_val < ls_val:
+            raise ValueError(
+                f"line_end ({le_val}) must be >= line_start ({ls_val})"
+            )
         return cls(
             file_path=_normalize_repo_rel_path(str(data.get("file_path") or "")),
-            line_start=int(ls) if ls is not None else None,
-            line_end=int(le) if le is not None else None,
+            line_start=ls_val,
+            line_end=le_val,
             receipt_type=str(data.get("receipt_type") or "code"),
             summary=str(data.get("summary") or ""),
         )
@@ -171,6 +201,10 @@ class RecoveredRequirementV1:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RecoveredRequirementV1:
+        if not isinstance(data, Mapping):
+            raise ValueError(  # noqa: TRY004
+                f"RecoveredRequirementV1 expects a mapping, got {type(data).__name__}"
+            )
         raw_verdict = str(data.get("verdict") or VerdictState.DROPPED.value).strip().upper()
         try:
             verdict = VerdictState(raw_verdict)
@@ -178,30 +212,56 @@ class RecoveredRequirementV1:
             valid = ", ".join(v.value for v in VerdictState)
             raise ValueError(f"Invalid verdict {raw_verdict!r}; expected one of: {valid}") from exc
 
-        raw_receipts = data.get("receipts") or ()
-        receipts = tuple(
-            r if isinstance(r, EvidenceReceiptV1) else EvidenceReceiptV1.from_dict(r)
-            for r in raw_receipts
-            if isinstance(r, (EvidenceReceiptV1, Mapping))
-        )
+        def _require_seq(field_name: str) -> tuple[Any, ...]:
+            val = data.get(field_name)
+            if val is None:
+                return ()
+            if isinstance(val, (str, bytes, bytearray)) or not isinstance(val, Sequence):
+                raise ValueError(  # noqa: TRY004
+                    f"RecoveredRequirementV1.{field_name} must be a sequence, got {type(val).__name__}"
+                )
+            return tuple(val)
+
+        raw_receipts = _require_seq("receipts")
+        receipts_list: list[EvidenceReceiptV1] = []
+        for idx, r in enumerate(raw_receipts):
+            if isinstance(r, EvidenceReceiptV1):
+                receipts_list.append(r)
+            elif isinstance(r, Mapping):
+                receipts_list.append(EvidenceReceiptV1.from_dict(r))
+            else:
+                raise ValueError(  # noqa: TRY004
+                    f"RecoveredRequirementV1.receipts[{idx}] must be a mapping or EvidenceReceiptV1, "
+                    f"got {type(r).__name__}"
+                )
+        raw_repeat = data.get("repeat_count")
+        if raw_repeat is None:
+            repeat_count = 1
+        elif isinstance(raw_repeat, bool):
+            raise ValueError(f"Invalid repeat_count {raw_repeat!r}: bool is not allowed")
+        else:
+            try:
+                repeat_count = max(1, int(raw_repeat))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid repeat_count {raw_repeat!r}: {exc}") from exc
         return cls(
             req_id=str(data.get("req_id") or f"req-{uuid.uuid4().hex[:8]}"),
             title=str(data.get("title") or "").strip(),
             summary=str(data.get("summary") or "").strip(),
             verdict=verdict,
-            repeat_count=max(1, int(data.get("repeat_count") or 1)),
-            prompt_ids=tuple(str(x) for x in (data.get("prompt_ids") or ()) if str(x).strip()),
+            repeat_count=repeat_count,
+            prompt_ids=tuple(str(x) for x in _require_seq("prompt_ids") if str(x).strip()),
             target_files=tuple(
                 _normalize_repo_rel_path(str(x))
-                for x in (data.get("target_files") or ())
+                for x in _require_seq("target_files")
                 if str(x).strip()
             ),
-            rejected_paths=tuple(str(x).strip() for x in (data.get("rejected_paths") or ()) if str(x).strip()),
-            hollowing_risks=tuple(str(x).strip() for x in (data.get("hollowing_risks") or ()) if str(x).strip()),
-            receipts=receipts,
+            rejected_paths=tuple(str(x).strip() for x in _require_seq("rejected_paths") if str(x).strip()),
+            hollowing_risks=tuple(str(x).strip() for x in _require_seq("hollowing_risks") if str(x).strip()),
+            receipts=tuple(receipts_list),
             priority=str(data.get("priority") or "P1").strip().upper(),
             recommended_organs=tuple(
-                str(x).strip() for x in (data.get("recommended_organs") or ()) if str(x).strip()
+                str(x).strip() for x in _require_seq("recommended_organs") if str(x).strip()
             ),
         )
 
@@ -1009,11 +1069,31 @@ def run_audit_pipeline(
 
     if audit_json_path is not None:
         loaded = json.loads(Path(audit_json_path).read_text(encoding="utf-8-sig"))
-        reqs = [
-            RecoveredRequirementV1.from_dict(r)
-            for r in (loaded.get("requirements") or ())
-            if isinstance(r, Mapping)
-        ]
+        if not isinstance(loaded, Mapping):
+            raise ValueError(
+                f"Audit JSON at {audit_json_path} must be an object, got {type(loaded).__name__}"
+            )
+        raw_reqs = loaded.get("requirements")
+        if raw_reqs is not None and (
+            isinstance(raw_reqs, (str, bytes, bytearray)) or not isinstance(raw_reqs, Sequence)
+        ):
+            raise ValueError(
+                f"Audit JSON 'requirements' must be a sequence, got {type(raw_reqs).__name__}"
+            )
+        reqs: list[RecoveredRequirementV1] = []
+        for idx, r in enumerate(raw_reqs or ()):
+            if not isinstance(r, Mapping):
+                raise ValueError(  # noqa: TRY004
+                    f"Audit JSON requirements[{idx}] must be an object, got {type(r).__name__}"
+                )
+            reqs.append(RecoveredRequirementV1.from_dict(r))
+        raw_rejected = loaded.get("rejected_paths")
+        if raw_rejected is not None and (
+            isinstance(raw_rejected, (str, bytes, bytearray)) or not isinstance(raw_rejected, Sequence)
+        ):
+            raise ValueError(
+                f"Audit JSON 'rejected_paths' must be a sequence, got {type(raw_rejected).__name__}"
+            )
         receipt_audit = verify_audit_receipts(root, reqs)
         payload: dict[str, Any] = {
             "ok": True,
@@ -1023,7 +1103,7 @@ def run_audit_pipeline(
             "coverage": coverage.to_dict(),
             "dyad_manifest_path": dyad_manifest_path,
             "requirements": [r.to_dict() for r in reqs],
-            "rejected_paths": list(loaded.get("rejected_paths") or ()),
+            "rejected_paths": list(raw_rejected or ()),
             "receipt_verification": receipt_audit,
         }
     elif mode_norm == "dyad":

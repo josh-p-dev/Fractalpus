@@ -213,7 +213,24 @@ def compile_intent_action_plan(
         )
 
     audit_cov = resolved_audit.get("coverage") if isinstance(resolved_audit.get("coverage"), Mapping) else {}
-    claimed_total = int(audit_cov.get("total_records") or 0)
+    raw_claimed_total = audit_cov.get("total_records")
+    if raw_claimed_total is None:
+        claimed_total = 0
+    elif isinstance(raw_claimed_total, bool):
+        raise ValueError(
+            f"audit coverage 'total_records' must be an integer, got bool ({raw_claimed_total!r})."
+        )
+    else:
+        try:
+            claimed_total = int(raw_claimed_total)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"audit coverage 'total_records' must be an integer, got {raw_claimed_total!r}."
+            ) from exc
+    if claimed_total < 0:
+        raise ValueError(
+            f"audit coverage 'total_records' must be >= 0, got {claimed_total!r}."
+        )
     if claimed_total > 0 and not typed_prompts:
         raise AirgapViolationError(
             f"Refusing to compile plan without raw prompt corpus: audit claims {claimed_total} record(s) "
@@ -234,11 +251,16 @@ def compile_intent_action_plan(
         )
 
     all_reqs: list[RecoveredRequirementV1] = []
-    for item in raw_requirements or ():
+    for idx, item in enumerate(raw_requirements or ()):
         if isinstance(item, RecoveredRequirementV1):
             all_reqs.append(item)
         elif isinstance(item, Mapping):
             all_reqs.append(RecoveredRequirementV1.from_dict(item))
+        else:
+            raise ValueError(  # noqa: TRY004
+                f"audit 'requirements[{idx}]' must be a mapping or RecoveredRequirementV1, "
+                f"got {type(item).__name__}."
+            )
 
     # Fail-closed evidence receipt verification before compiling any plan
     receipt_check = verify_audit_receipts(root, all_reqs)
@@ -255,8 +277,16 @@ def compile_intent_action_plan(
     realized_reqs = [r for r in all_reqs if r.verdict == VerdictState.REALIZED_LIVE]
 
     # Collect rejected paths globally in deterministic order
+    raw_rejected_paths = resolved_audit.get("rejected_paths")
+    if raw_rejected_paths is not None and (
+        not isinstance(raw_rejected_paths, Sequence)
+        or isinstance(raw_rejected_paths, (str, bytes, bytearray))
+    ):
+        raise ValueError(
+            f"audit 'rejected_paths' must be a sequence, got {type(raw_rejected_paths).__name__}."
+        )
     rejected_set: set[str] = set()
-    for rp in resolved_audit.get("rejected_paths") or ():
+    for rp in raw_rejected_paths or ():
         s = str(rp).strip()
         if s:
             rejected_set.add(s)

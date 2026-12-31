@@ -48,7 +48,9 @@ from fractalpus.smartscripts.native_wal_motif_miner import (
     DEFAULT_MAX_LEN,
     DEFAULT_MIN_LEN,
     DEFAULT_MIN_OCCURRENCES,
+    DEFAULT_PROMOTION_MIN_SESSIONS,
     MinedMotif,
+    load_unified_wal_events,
     load_wal_events,
     mine_wal_motifs,
 )
@@ -512,6 +514,7 @@ def mine_and_graduate(
     min_occurrences: int = DEFAULT_MIN_OCCURRENCES,
     min_len: int = DEFAULT_MIN_LEN,
     max_len: int = DEFAULT_MAX_LEN,
+    min_sessions: int = DEFAULT_PROMOTION_MIN_SESSIONS,
     shadow_cwd: Path | str | None = None,
     timeout_sec: float = 30.0,
 ) -> GraduationPipelineReport:
@@ -535,7 +538,10 @@ def mine_and_graduate(
     motifs: list[MinedMotif] = list(mine_result.get("motifs") or [])
 
     # Best-effort lookup of raw commands from WAL in case templates contain placeholders.
-    events, _stats = load_wal_events(wal_p)
+    if wal_p.is_dir():
+        events, _stats = load_unified_wal_events(wal_p)
+    else:
+        events, _stats = load_wal_events(wal_p)
     template_to_raw: dict[str, str] = {}
     for ev in events:
         if ev.template and ev.raw_command and ev.template not in template_to_raw:
@@ -567,6 +573,40 @@ def mine_and_graduate(
             motif_steps = motif.steps
         skill_id = f"wal-motif-{motif_sha[:12]}"
         distinct_sessions = len(set(session_ids))
+
+        if len(motif_steps) < max(1, int(min_len)):
+            receipts.append(
+                GraduatedSkillReceipt(
+                    skill_id=skill_id,
+                    motif_sha256=motif_sha,
+                    version=0,
+                    script_sha256="",
+                    manifest_path="",
+                    script_path="",
+                    status="skipped",
+                    occurrences=motif_occurrences,
+                    distinct_sessions=distinct_sessions,
+                    reason=f"below_min_steps: {len(motif_steps)} < {min_len}",
+                )
+            )
+            continue
+
+        if distinct_sessions < max(1, int(min_sessions)):
+            receipts.append(
+                GraduatedSkillReceipt(
+                    skill_id=skill_id,
+                    motif_sha256=motif_sha,
+                    version=0,
+                    script_sha256="",
+                    manifest_path="",
+                    script_path="",
+                    status="skipped",
+                    occurrences=motif_occurrences,
+                    distinct_sessions=distinct_sessions,
+                    reason=f"below_min_sessions: {distinct_sessions} < {min_sessions}",
+                )
+            )
+            continue
 
         if effect_bucket != BUCKET_A_SAFE or not effect_admitted:
             receipts.append(

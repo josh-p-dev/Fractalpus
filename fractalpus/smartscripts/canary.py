@@ -42,6 +42,10 @@ from fractalpus.smartscripts.runtime import (
     _atomic_write_json,
     update_capability_index,
 )
+from fractalpus.smartscripts.runtime_cells.store import (
+    _get_store_queue_lock,
+    _quarantine_corrupt_file,
+)
 
 __all__ = [
     "CanaryDriftReceipt",
@@ -481,29 +485,47 @@ class SmartScriptCanary:
         queue_path = self.store_dir / "canary_queue.json"
         if not queue_path.is_file():
             return {}
-        try:
-            data = json.loads(queue_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("skills"), dict):
-                return dict(data["skills"])
-        except (OSError, json.JSONDecodeError):
-            pass
-        return {}
+        with _get_store_queue_lock(self.store_dir):
+            if not queue_path.is_file():
+                return {}
+            try:
+                data = json.loads(queue_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("skills"), dict):
+                    return dict(data["skills"])
+                _quarantine_corrupt_file(queue_path, "canary_queue_invalid_schema")
+            except (OSError, json.JSONDecodeError) as exc:
+                _quarantine_corrupt_file(queue_path, f"canary_queue_read_error: {exc}")
+            return {}
 
-    def _dequeue_skill(self, skill_id: str) -> None:
+    def _dequeue_skill(self, skill_id: str, *, expected_enqueued_utc: str | None = None) -> None:
+        """Remove only the target skill/incident entry under the shared store-wide queue lock."""
         queue_path = self.store_dir / "canary_queue.json"
-        if not queue_path.is_file():
-            return
-        try:
-            data = json.loads(queue_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
+        with _get_store_queue_lock(self.store_dir):
+            if not queue_path.is_file():
                 return
-            skills = data.get("skills")
-            if isinstance(skills, dict) and skill_id in skills:
+            try:
+                data = json.loads(queue_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    _quarantine_corrupt_file(queue_path, "canary_queue_not_dict")
+                    return
+                skills = data.get("skills")
+                if not isinstance(skills, dict):
+                    _quarantine_corrupt_file(queue_path, "canary_queue_skills_not_dict")
+                    return
+                if skill_id not in skills:
+                    return
+                entry = skills.get(skill_id)
+                if (
+                    expected_enqueued_utc is not None
+                    and isinstance(entry, dict)
+                    and entry.get("enqueued_utc") != expected_enqueued_utc
+                ):
+                    return
                 skills.pop(skill_id, None)
                 data["updated_utc"] = _utc_now_iso()
                 _atomic_write_json(queue_path, data)
-        except (OSError, json.JSONDecodeError):
-            pass
+            except (OSError, json.JSONDecodeError) as exc:
+                _quarantine_corrupt_file(queue_path, f"canary_queue_read_error: {exc}")
 
     def _collect_degraded_skill_ids(
         self,

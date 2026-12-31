@@ -48,6 +48,10 @@ __all__ = [
     "DEFAULT_MIN_OCCURRENCES",
     "DEFAULT_MIN_LEN",
     "DEFAULT_MAX_LEN",
+    "DEFAULT_PROMOTION_MIN_STEPS",
+    "DEFAULT_PROMOTION_MIN_OCCURRENCES",
+    "DEFAULT_PROMOTION_MIN_SESSIONS",
+    "CANONICAL_WAL_FILENAMES",
     "DEFAULT_TOKENS_PER_STEP_SAVED",
     "DEFAULT_USD_PER_1K_TOKENS",
     "DEFAULT_BASELINE_LATENCY_MS",
@@ -63,7 +67,9 @@ __all__ = [
     "PackParityEntry",
     "infer_parameter_slots",
     "classify_bucket_a_effects",
+    "discover_wal_paths",
     "load_wal_events",
+    "load_unified_wal_events",
     "compute_savings",
     "build_decision_receipts",
     "mine_wal_motifs",
@@ -77,6 +83,13 @@ CONSUMER_ID: str = "cli.wal_motif"
 DEFAULT_MIN_OCCURRENCES: int = 2
 DEFAULT_MIN_LEN: int = 2
 DEFAULT_MAX_LEN: int = 5
+DEFAULT_PROMOTION_MIN_STEPS: int = 2
+DEFAULT_PROMOTION_MIN_OCCURRENCES: int = 3
+DEFAULT_PROMOTION_MIN_SESSIONS: int = 2
+CANONICAL_WAL_FILENAMES: tuple[str, ...] = (
+    "trajectories.wal.jsonl",
+    "trajectory_wal.jsonl",
+)
 DEFAULT_TOKENS_PER_STEP_SAVED: int = 250
 BUCKET_A_SAFE: str = "A_SAFE"
 BUCKET_B_REJECTED: str = "B_REJECTED"
@@ -126,11 +139,23 @@ _UUID_RE = re.compile(
 _BRANCH_RE = re.compile(
     r"\b(?:feat|fix|chore|docs|refactor|hotfix|release)/[A-Za-z0-9._-]+"
 )
+_WORKTREE_ROOT_RE = re.compile(
+    r"""[A-Za-z]:[\\/]+[^\s'"\\/]+[\\/]+worktrees[\\/]+[^\s'"\\/]+""",
+    re.IGNORECASE,
+)
+_WIN_HOME_PATH_RE = re.compile(
+    r"""[A-Za-z]:[\\/]+Users[\\/]+[^\s'"\\/]+""",
+    re.IGNORECASE,
+)
+_POSIX_HOME_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_.:/-])/(?:home|Users)/[^\s'"/]+""",
+)
 _WIN_PATH_RE = re.compile(r"""[A-Za-z]:[\\/][^\s'"]+""")
 _POSIX_ABS_OR_REL_PATH_RE = re.compile(r"""(?<![A-Za-z0-9_.:/-])(?:/|\./|\.\./)[^\s'"]+""")
 _MULTI_SEG_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+"
 )
+_PR_REF_RE = re.compile(r"\b(?:PR|issue)\s+#?\d+\b", re.IGNORECASE)
 _ISSUE_RE = re.compile(r"#\d+")
 _SHA_RE = re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,40}\b")
 _INT_RE = re.compile(r"\b\d+\b")
@@ -501,9 +526,13 @@ def infer_parameter_slots(text: str) -> tuple[str, tuple[ParameterSlotSpec, ...]
         (_URL_RE, "url"),
         (_UUID_RE, "uuid"),
         (_BRANCH_RE, "branch"),
+        (_WORKTREE_ROOT_RE, "worktree_root"),
+        (_WIN_HOME_PATH_RE, "home_path"),
+        (_POSIX_HOME_PATH_RE, "home_path"),
         (_WIN_PATH_RE, "path"),
         (_POSIX_ABS_OR_REL_PATH_RE, "path"),
         (_MULTI_SEG_PATH_RE, "path"),
+        (_PR_REF_RE, "pr_number"),
         (_ISSUE_RE, "issue_number"),
         (_SHA_RE, "sha"),
         (_INT_RE, "int"),
@@ -674,6 +703,61 @@ def classify_bucket_a_effects(
 # ---------------------------------------------------------------------------
 # 3. WAL Loading
 # ---------------------------------------------------------------------------
+
+
+def discover_wal_paths(repo_or_ops_dir: Path | str) -> list[Path]:
+    """Return existing canonical WAL files under a repo root or ``.ops`` directory."""
+    base = Path(repo_or_ops_dir)
+    if base.is_file():
+        return [base]
+    ops_dir = base if base.name == ".ops" else base / ".ops"
+    found: list[Path] = []
+    for candidate_dir in (ops_dir, base):
+        for name in CANONICAL_WAL_FILENAMES:
+            cand = candidate_dir / name
+            if cand.is_file() and cand not in found:
+                found.append(cand)
+        if found:
+            break
+    return found
+
+
+def load_unified_wal_events(
+    wal_source: Path | str | Sequence[Path | str],
+) -> tuple[list[NormalizedWalEvent], dict[str, Any]]:
+    """Load and deduplicate WAL events across both canonical WAL filenames."""
+    if isinstance(wal_source, (str, Path)):
+        src_path = Path(wal_source)
+        paths = [src_path] if src_path.is_file() else discover_wal_paths(src_path)
+    else:
+        paths = [Path(p) for p in wal_source if Path(p).is_file()]
+
+    events: list[NormalizedWalEvent] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    total_lines = 0
+    malformed_lines = 0
+    deduplicated_count = 0
+
+    for path in paths:
+        file_events, file_stats = load_wal_events(path)
+        total_lines += int(file_stats.get("total_lines", 0))
+        malformed_lines += int(file_stats.get("malformed_lines", 0))
+        for ev in file_events:
+            dedup_key = (ev.session_id, ev.timestamp, ev.tool_name, ev.raw_command)
+            if dedup_key in seen:
+                deduplicated_count += 1
+                continue
+            seen.add(dedup_key)
+            events.append(ev)
+
+    stats = {
+        "sources": [str(p) for p in paths],
+        "total_lines": total_lines,
+        "malformed_lines": malformed_lines,
+        "loaded_events": len(events),
+        "deduplicated_count": deduplicated_count,
+    }
+    return events, stats
 
 
 def load_wal_events(
@@ -943,7 +1027,10 @@ def mine_wal_motifs(
 ) -> dict[str, Any]:
     """Mine repeated contiguous n-gram motifs strictly within session boundaries."""
     t0 = time.perf_counter_ns()
-    events, stats = load_wal_events(wal_path)
+    if Path(wal_path).is_dir():
+        events, stats = load_unified_wal_events(wal_path)
+    else:
+        events, stats = load_wal_events(wal_path)
 
     eff_min_occ = max(1, int(min_occurrences))
     eff_min_len = max(1, int(min_len))

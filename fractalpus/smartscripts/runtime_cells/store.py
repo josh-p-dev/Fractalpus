@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -22,6 +23,63 @@ from fractalpus.smartscripts.recorder import atomic_append_jsonl
 _VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
 _PLACEHOLDER_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_.-]*)\}\}")
 _FULL_PLACEHOLDER_RE = re.compile(r"^\{\{([A-Za-z_][A-Za-z0-9_.-]*)\}\}$")
+_INTERNAL_METADATA_STEMS = frozenset(
+    {
+        "registry",
+        "canary_queue",
+        "crystallizer_cursor",
+        "active_do.pin",
+        "composable_registry",
+        "pending_pre_invocation_notices",
+    }
+)
+logger = logging.getLogger("fractalpus.smartscripts.store")
+_STORE_QUEUE_LOCKS_GUARD = threading.Lock()
+_STORE_QUEUE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_store_queue_lock(store_dir: Path | str) -> threading.Lock:
+    """Return a shared store-wide lock keyed by normalized ``store_dir``."""
+    try:
+        key = os.path.normcase(str(Path(store_dir).resolve()))
+    except OSError:
+        key = os.path.normcase(os.path.abspath(str(store_dir)))
+    with _STORE_QUEUE_LOCKS_GUARD:
+        lock = _STORE_QUEUE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STORE_QUEUE_LOCKS[key] = lock
+        return lock
+
+
+def _quarantine_corrupt_file(path: Path, reason: str) -> Path | None:
+    """Quarantine a corrupt JSON/queue file instead of silently resetting it."""
+    if not path.is_file():
+        return None
+    stamp = _utc_now_iso().replace(":", "").replace("-", "")
+    quarantine_path = path.with_name(
+        f"{path.name}.corrupt.{stamp}.{uuid.uuid4().hex[:8]}.quarantine"
+    )
+    try:
+        os.replace(path, quarantine_path)
+    except OSError:
+        try:
+            shutil.copy2(path, quarantine_path)
+        except OSError as copy_exc:
+            logger.warning(
+                "Failed to quarantine corrupt file %s (%s): %s",
+                path,
+                reason,
+                copy_exc,
+            )
+            return None
+    logger.warning(
+        "Quarantined corrupt file %s to %s (reason=%s)",
+        path,
+        quarantine_path,
+        reason,
+    )
+    return quarantine_path
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -254,31 +312,36 @@ def _enqueue_canary_skill(
 ) -> None:
     """Record a skill in ``<store_dir>/canary_queue.json`` for SmartScriptCanary."""
     queue_path = store_dir / "canary_queue.json"
-    existing: dict[str, Any] = {}
-    if queue_path.is_file():
-        try:
-            loaded = json.loads(queue_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except (OSError, json.JSONDecodeError):
-            existing = {}
-    items = existing.get("skills")
-    if not isinstance(items, dict):
-        items = {}
-    items[skill_id] = {
-        "skill_id": skill_id,
-        "failure_class": failure_class,
-        "reason": str(reason)[:512],
-        "enqueued_utc": _utc_now_iso(),
-    }
-    _atomic_write_json(
-        queue_path,
-        {
-            "schema_version": "1.0",
-            "updated_utc": _utc_now_iso(),
-            "skills": items,
-        },
-    )
+    with _get_store_queue_lock(store_dir):
+        existing: dict[str, Any] = {}
+        if queue_path.is_file():
+            try:
+                loaded = json.loads(queue_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+                else:
+                    _quarantine_corrupt_file(queue_path, "canary_queue_not_dict")
+            except (OSError, json.JSONDecodeError) as exc:
+                _quarantine_corrupt_file(queue_path, f"canary_queue_read_error: {exc}")
+        items = existing.get("skills")
+        if not isinstance(items, dict):
+            if items is not None:
+                _quarantine_corrupt_file(queue_path, "canary_queue_skills_not_dict")
+            items = {}
+        items[skill_id] = {
+            "skill_id": skill_id,
+            "failure_class": failure_class,
+            "reason": str(reason)[:512],
+            "enqueued_utc": _utc_now_iso(),
+        }
+        _atomic_write_json(
+            queue_path,
+            {
+                "schema_version": "1.0",
+                "updated_utc": _utc_now_iso(),
+                "skills": items,
+            },
+        )
 
 
 def _discover_versions(skill_path: Path) -> list[int]:
@@ -527,7 +590,11 @@ class SmartScriptStore:
                 if not entry.is_dir():
                     continue
                 skill_id = entry.name
-                if skill_id in disk_ids:
+                if (
+                    skill_id in disk_ids
+                    or skill_id in _INTERNAL_METADATA_STEMS
+                    or skill_id.endswith(".smartscript")
+                ):
                     continue
                 active_path = entry / "active.json"
                 versions = _discover_versions(entry)

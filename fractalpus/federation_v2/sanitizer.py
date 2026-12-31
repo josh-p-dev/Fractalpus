@@ -86,20 +86,48 @@ _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
         "password",
         "passwd",
         "secret",
+        "secret_key",
         "api_key",
         "apikey",
         "access_token",
+        "refresh_token",
         "auth_token",
+        "bearer_token",
+        "token",
         "private_key",
         "client_secret",
+        "credentials",
+        "credential",
+        "auth_header",
+        "authorization",
+        "cookie",
+        "set_cookie",
+        "local_path",
+        "user_home",
     }
 )
 
 # Path & privacy-rail patterns
 _WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?\r\n]+")
-_POSIX_USER_MOUNT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?")
+_POSIX_USER_MOUNT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt|srv)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?")
 _UNC_PATH_RE = re.compile(r"(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+")
-_PRIVACY_RAIL_RE = re.compile(r"(?:\.ops[\\/]captures|\.gh-capture\.)", re.IGNORECASE)
+_PRIVACY_RAIL_RE = re.compile(
+    r"(?:\.ops[\\/](?:captures|founder_horcrux|vault)|\.(?:gh|cul)-capture\.)",
+    re.IGNORECASE,
+)
+_PRIVATE_NAMESPACE_RE = re.compile(r"\bPrivateEngine[A-Za-z0-9_]*\b")
+_BASE64_MEDIA_URI_RE = re.compile(
+    r"data:(?:image|video)/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}",
+    re.IGNORECASE,
+)
+_BINARY_MEDIA_PREFIXES: tuple[bytes, ...] = (
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"\xff\xd8\xff",  # JPEG
+    b"\x00\x00\x00\x18ftyp",  # MP4
+    b"\x00\x00\x00\x1cftyp",  # MP4
+    b"\x00\x00\x00\x20ftyp",  # MP4
+    b"\x1a\x45\xdf\xa3",  # WebM / MKV
+)
 
 # PII patterns
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -152,7 +180,7 @@ def _build_secret_patterns() -> tuple[tuple[str, re.Pattern[str], str], ...]:
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = _build_secret_patterns()
 
 _INLINE_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:api_key|apikey|secret|password|passwd|access_token|auth_token|private_key|client_secret|token)\s*[:=]\s*['\"]?([^\s'\",;}{]{4,})"
+    r"(?i)\b(?:api_key|apikey|secret|secret_key|password|passwd|access_token|refresh_token|bearer_token|id_token|auth_token|private_key|client_secret|token)\s*[:=]\s*['\"]?([^\s'\",;}{]{4,})"
 )
 
 
@@ -299,7 +327,23 @@ def _scan_text(
             SanitizerViolation(
                 code="privacy_rail_path",
                 field_path=field_path,
-                detail="Value references a restricted local capture path.",
+                detail="Value references a restricted local capture or vault path.",
+            )
+        )
+    if _PRIVATE_NAMESPACE_RE.search(text):
+        violations.append(
+            SanitizerViolation(
+                code="private_identifier",
+                field_path=field_path,
+                detail="Value references a private or unclassified namespace identifier.",
+            )
+        )
+    if _BASE64_MEDIA_URI_RE.search(text):
+        violations.append(
+            SanitizerViolation(
+                code="desktop_capture_base64_rejected",
+                field_path=field_path,
+                detail="Value contains a base64-encoded image or video capture blob.",
             )
         )
     if _WIN_DRIVE_PATH_RE.search(text):
@@ -438,7 +482,16 @@ def sanitize_item(
             return
         if isinstance(node, (bytes, bytearray)):
             scanned_fields += 1
-            decoded = node.decode("utf-8", errors="ignore")
+            raw_bytes = bytes(node)
+            if any(raw_bytes.startswith(prefix) for prefix in _BINARY_MEDIA_PREFIXES) or b"ftyp" in raw_bytes[:32]:
+                violations.append(
+                    SanitizerViolation(
+                        code="desktop_capture_binary_rejected",
+                        field_path=path or "$",
+                        detail="Binary screenshot or video capture blob is strictly forbidden.",
+                    )
+                )
+            decoded = raw_bytes.decode("utf-8", errors="ignore")
             _scan_text(decoded, path or "$", forbidden_patterns, violations)
             return
         scanned_fields += 1
@@ -448,6 +501,20 @@ def sanitize_item(
         passed=len(violations) == 0,
         violations=tuple(violations),
         scanned_fields=scanned_fields,
+    )
+
+
+def verify_serialized_bytes_clean(
+    data: bytes,
+    *,
+    forbidden_identifiers: Iterable[str] = (),
+    source_repo_path: str | Path | None = None,
+) -> SanitizerReport:
+    """Verify final serialized payload bytes before any disk write (double airlock)."""
+    return sanitize_item(
+        data,
+        forbidden_identifiers=forbidden_identifiers,
+        source_repo_path=source_repo_path,
     )
 
 
@@ -473,4 +540,5 @@ __all__ = [
     "assert_bucket_a_clean",
     "collect_auto_forbidden_identifiers",
     "sanitize_item",
+    "verify_serialized_bytes_clean",
 ]

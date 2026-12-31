@@ -39,6 +39,7 @@ from fractalpus.federation_v2.hub import (
 from fractalpus.federation_v2.sanitizer import (
     collect_auto_forbidden_identifiers,
     sanitize_item,
+    verify_serialized_bytes_clean,
 )
 from fractalpus.federation_v2.types import (
     BucketAViolationError,
@@ -57,7 +58,12 @@ _HEX64_CHARS = frozenset("0123456789abcdef")
 
 # Hard-rejected desktop/browser capture patterns & binary signatures
 _CAPTURE_PATH_RE = re.compile(
-    r"(?:\.ops[\\/]captures|\.gh-capture\.(?:png|mp4|jpg|jpeg|webp|webm)|\.gh-capture\.)",
+    r"(?:\.ops[\\/](?:captures|founder_horcrux|vault)|\.(?:gh|cul)-capture\.(?:png|mp4|jpg|jpeg|webp|webm)|\.(?:gh|cul)-capture\.)",
+    re.IGNORECASE,
+)
+_PRIVATE_NAMESPACE_RE = re.compile(r"\bPrivateEngine[A-Za-z0-9_]*\b")
+_BASE64_MEDIA_URI_RE = re.compile(
+    r"data:(?:image|video)/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}",
     re.IGNORECASE,
 )
 _CAPTURE_KEY_HINTS: frozenset[str] = frozenset(
@@ -81,7 +87,7 @@ _BINARY_MEDIA_PREFIXES: tuple[bytes, ...] = (
 # Redaction patterns (mirrors Bucket-A sanitizer rules)
 _WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?\r\n]+")
 _POSIX_USER_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?"
+    r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt|srv)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?"
 )
 _UNC_PATH_RE = re.compile(r"(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -97,12 +103,22 @@ _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
         "password",
         "passwd",
         "secret",
+        "secret_key",
         "api_key",
         "apikey",
         "access_token",
+        "refresh_token",
         "auth_token",
+        "bearer_token",
+        "token",
         "private_key",
         "client_secret",
+        "credentials",
+        "credential",
+        "auth_header",
+        "authorization",
+        "local_path",
+        "user_home",
     }
 )
 
@@ -284,13 +300,29 @@ def _detect_desktop_captures(obj: Any) -> list[SanitizerViolation]:
                     SanitizerViolation(
                         code="desktop_capture_rejected",
                         field_path=path or "$",
-                        detail="Value references a restricted desktop capture artifact.",
+                        detail="Value references a restricted desktop capture or vault artifact.",
+                    )
+                )
+            if _BASE64_MEDIA_URI_RE.search(node):
+                violations.append(
+                    SanitizerViolation(
+                        code="desktop_capture_base64_rejected",
+                        field_path=path or "$",
+                        detail="Value contains a base64-encoded image or video capture blob.",
+                    )
+                )
+            if _PRIVATE_NAMESPACE_RE.search(node):
+                violations.append(
+                    SanitizerViolation(
+                        code="private_identifier",
+                        field_path=path or "$",
+                        detail="Value references a private or unclassified namespace identifier.",
                     )
                 )
             return
         if isinstance(node, (bytes, bytearray)):
             raw_bytes = bytes(node)
-            if any(raw_bytes.startswith(prefix) for prefix in _BINARY_MEDIA_PREFIXES):
+            if any(raw_bytes.startswith(prefix) for prefix in _BINARY_MEDIA_PREFIXES) or b"ftyp" in raw_bytes[:32]:
                 violations.append(
                     SanitizerViolation(
                         code="desktop_capture_binary_rejected",
@@ -845,6 +877,9 @@ class CrossRepoCompoundingHub:
         signing_key: str | None = None,
         forbidden_identifiers: Iterable[str] = (),
         require_enrolled: bool = True,
+        dry_run: bool = False,
+        recipient_repo_id: str | None = None,
+        consent_scope: str | None = None,
     ) -> CapsulePublishReceipt:
         """Sanitize, sign, verify, and atomically publish a SmartScript v2 capsule to the hub."""
         repo = Path(repo_path)
@@ -930,7 +965,17 @@ class CrossRepoCompoundingHub:
         )
 
         capsule_path = self.capsules_dir / f"{content_digest}.json"
-        _atomic_write_bytes(capsule_path, canonical_json_bytes(capsule.to_dict()))
+        serialized_bytes = canonical_json_bytes(capsule.to_dict())
+        byte_report = verify_serialized_bytes_clean(
+            serialized_bytes,
+            forbidden_identifiers=forbidden_identifiers,
+            source_repo_path=repo,
+        )
+        if not byte_report.passed:
+            raise BucketAViolationError(byte_report, stage="publish_serialized_bytes")
+
+        if not dry_run:
+            _atomic_write_bytes(capsule_path, serialized_bytes)
 
         receipt = CapsulePublishReceipt(
             ok=True,
@@ -945,7 +990,8 @@ class CrossRepoCompoundingHub:
             hub_path=str(capsule_path),
             published_at=published_at,
         )
-        _append_jsonl(self.capsule_ledger_path, receipt.to_dict())
+        if not dry_run:
+            _append_jsonl(self.capsule_ledger_path, receipt.to_dict())
         return receipt
 
     def import_smartscript_capsules(
@@ -1146,7 +1192,15 @@ class CrossRepoCompoundingHub:
         verify_pack(pack, signing_key=signing_key, forbidden_identifiers=forbidden_identifiers)
 
         pack_path = self.packs_dir / f"{content_digest}.json"
-        _atomic_write_bytes(pack_path, canonical_json_bytes(pack.to_dict()))
+        serialized_bytes = canonical_json_bytes(pack.to_dict())
+        byte_report = verify_serialized_bytes_clean(
+            serialized_bytes,
+            forbidden_identifiers=forbidden_identifiers,
+            source_repo_path=repo,
+        )
+        if not byte_report.passed:
+            raise BucketAViolationError(byte_report, stage="publish_serialized_bytes")
+        _atomic_write_bytes(pack_path, serialized_bytes)
 
         receipt = PackPublishReceipt(
             ok=True,

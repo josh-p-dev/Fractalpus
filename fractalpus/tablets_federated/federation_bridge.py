@@ -542,6 +542,7 @@ def export_smartscript_capsule(
     signing_key: str | None = None,
     forbidden_identifiers: tuple[str, ...] | list[str] = (),
     require_enrolled: bool = True,
+    dry_run: bool = False,
     provenance: str = "live_execution",
     record_ledger: bool = True,
 ) -> dict[str, Any]:
@@ -575,6 +576,7 @@ def export_smartscript_capsule(
             signing_key=signing_key,
             forbidden_identifiers=forbidden_identifiers,
             require_enrolled=require_enrolled,
+            dry_run=dry_run,
         )
     except BucketAViolationError as exc:
         return {

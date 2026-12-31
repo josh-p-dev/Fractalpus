@@ -48,11 +48,14 @@ _SECRET_KEY_NAMES = frozenset(
         "password",
         "passwd",
         "authorization",
+        "auth_header",
         "private_key",
         "credentials",
         "credential",
         "cookie",
         "set_cookie",
+        "local_path",
+        "user_home",
     }
 )
 
@@ -81,7 +84,16 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _WINDOWS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?]+")
-_POSIX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.\-/])(?:/Users|/home|/root)/[^\s\"'<>|*?]+")
+_POSIX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.\-/])(?:/Users|/home|/root|/srv)/[^\s\"'<>|*?]+")
+_OPS_VAULT_RE = re.compile(
+    r"(?:\.ops[\\/](?:founder_horcrux|vault|captures)|\.(?:gh|cul)-capture\.)",
+    re.IGNORECASE,
+)
+_PRIVATE_NAMESPACE_RE = re.compile(r"\bPrivateEngine[A-Za-z0-9_]*\b")
+_BASE64_MEDIA_URI_RE = re.compile(
+    r"data:(?:image|video)/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{16,}",
+    re.IGNORECASE,
+)
 
 
 class CompoundingError(Exception):
@@ -309,6 +321,12 @@ def _scan_leaks(value: Any, path: str, leaks: list[str], *, key_name: str | None
             leaks.append(f"windows_abs_path:{path}")
         if _POSIX_HOME_PATH_RE.search(value):
             leaks.append(f"posix_home_path:{path}")
+        if _OPS_VAULT_RE.search(value):
+            leaks.append(f"ops_vault_path:{path}")
+        if _PRIVATE_NAMESPACE_RE.search(value):
+            leaks.append(f"private_identifier:{path}")
+        if _BASE64_MEDIA_URI_RE.search(value):
+            leaks.append(f"base64_media_uri:{path}")
         return
 
     if isinstance(value, Mapping):
@@ -384,6 +402,7 @@ def export_compounding_bundle(
     store_dir: Path | str | None = None,
     source_label: str | None = None,
     include_ungraduated: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Export sanitized, SHA-256-sealed SmartScript v2 packs into a transfer bundle."""
     source_root = Path(source_repo)
@@ -432,7 +451,12 @@ def export_compounding_bundle(
     }
     bundle["manifest_sha256"] = compute_sha256_digest(_bundle_without_manifest_sha(bundle))
 
-    if output_path is not None:
+    # Double airlock: verify final serialized bytes BEFORE any disk write.
+    leaks = detect_unsanitized_leaks(bundle)
+    if leaks:
+        raise SanitizationLeakError("; ".join(f"unsanitized_leak:{leak}" for leak in leaks))
+
+    if output_path is not None and not dry_run:
         _atomic_write_json(Path(output_path), bundle)
 
     return bundle

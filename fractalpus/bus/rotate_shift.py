@@ -14,6 +14,18 @@ from fractalpus.bus.directory import (
 )
 
 TERMINAL_CHILD_STATUSES = frozenset({"archived", "retired", "closed"})
+_PROTECTED_NEW_CARD_KEYS = frozenset({"conversation_id", "rotated_from"})
+
+
+def _validate_cid(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{label} must be a non-empty string")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must be a non-empty string")
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise ValueError(f"{label} must not contain path-traversal characters")
+    return cleaned
 
 
 def _utc_now_iso() -> str:
@@ -156,7 +168,7 @@ def _restore_backups(backups: dict[pathlib.Path, bytes | None]) -> None:
                     if os.path.exists(tmp_name):
                         os.unlink(tmp_name)
                     raise
-        except OSError:
+        except Exception:  # noqa: BLE001, S112 - best-effort rollback must restore all remaining files
             continue
 
 
@@ -177,8 +189,8 @@ def rotate_shift(
     and registers a forwarding alias in ``fractalpus/bus/directory.py``.
     On any exception, all modified and newly created files are rolled back.
     """
-    if not old_cid or not new_cid:
-        raise ValueError("old_cid and new_cid must be non-empty strings")
+    old_cid = _validate_cid(old_cid, "old_cid")
+    new_cid = _validate_cid(new_cid, "new_cid")
     if old_cid == new_cid:
         raise ValueError("old_cid and new_cid must differ")
 
@@ -248,7 +260,9 @@ def rotate_shift(
         if "goal_mode" in old_card:
             new_card["goal_mode"] = old_card["goal_mode"]
         if new_card_overrides:
-            new_card.update(new_card_overrides)
+            for key, val in new_card_overrides.items():
+                if key not in _PROTECTED_NEW_CARD_KEYS:
+                    new_card[key] = val
 
         _atomic_write_json(old_card_path, updated_old)
         _atomic_write_json(new_card_path, new_card)

@@ -81,6 +81,7 @@ _JEV_INPUT_USD_PER_1M = 0.021
 
 __all__ = [
     "AxElement",
+    "FrameValidationResult",
     "JevGroundingReceipt",
     "PixelDeltaResult",
     "SomAnnotationResult",
@@ -97,7 +98,100 @@ __all__ = [
     "prepare_png_for_jev_vision",
     "redact_sensitive_regions",
     "unmap_jev_box_to_px",
+    "validate_captured_frame",
 ]
+
+
+@dataclass(frozen=True)
+class FrameValidationResult:
+    """Result of fail-closed read-only validation on a captured frame."""
+
+    ok: bool
+    reasons: tuple[str, ...]
+    width: int = 0
+    height: int = 0
+    frame_sha256: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {
+            "ok": self.ok,
+            "reasons": list(self.reasons),
+            "width": self.width,
+            "height": self.height,
+            "frame_sha256": self.frame_sha256,
+        }
+
+
+def validate_captured_frame(
+    frame: CapturedFrame,
+    *,
+    now_ns: int | None = None,
+    max_age_ns: int | None = None,
+    verify_png: bool = True,
+) -> FrameValidationResult:
+    """Validate a ``CapturedFrame`` fail-closed without mutating state."""
+    if not isinstance(frame, CapturedFrame):
+        return FrameValidationResult(ok=False, reasons=("invalid_frame_type",))
+
+    reasons: list[str] = []
+    raw_png = frame.png_bytes
+    has_bytes = isinstance(raw_png, (bytes, bytearray, memoryview)) and len(raw_png) > 0
+    actual_sha = ""
+    if not has_bytes:
+        reasons.append("empty_png_bytes")
+    else:
+        actual_sha = hashlib.sha256(bytes(raw_png)).hexdigest()
+
+    width = frame.width
+    height = frame.height
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
+        reasons.append("invalid_width")
+    if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
+        reasons.append("invalid_height")
+
+    dpi_scale = frame.dpi_scale
+    if (
+        isinstance(dpi_scale, bool)
+        or not isinstance(dpi_scale, (int, float))
+        or not math.isfinite(float(dpi_scale))
+        or float(dpi_scale) <= 0.0
+    ):
+        reasons.append("invalid_dpi_scale")
+
+    ts = frame.timestamp_ns
+    if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+        reasons.append("invalid_timestamp_ns")
+    elif now_ns is not None:
+        if ts > now_ns:
+            reasons.append("future_timestamp")
+        elif max_age_ns is not None and max_age_ns >= 0 and (now_ns - ts) > max_age_ns:
+            reasons.append("stale_timestamp")
+
+    declared_sha = frame.frame_sha256
+    if not isinstance(declared_sha, str) or not declared_sha.strip():
+        reasons.append("missing_frame_sha256")
+    elif actual_sha and declared_sha != actual_sha:
+        reasons.append("sha256_mismatch")
+
+    decoded_w = width if isinstance(width, int) and not isinstance(width, bool) else 0
+    decoded_h = height if isinstance(height, int) and not isinstance(height, bool) else 0
+    if verify_png and has_bytes:
+        try:
+            dw, dh, _channels, _pixels = decode_png(bytes(raw_png))
+            decoded_w, decoded_h = dw, dh
+            if dw != width or dh != height:
+                reasons.append("dimension_mismatch")
+        except (ValueError, TypeError, zlib.error, struct.error) as exc:
+            reasons.append(f"corrupt_png:{type(exc).__name__}")
+
+    return FrameValidationResult(
+        ok=not reasons,
+        reasons=tuple(reasons),
+        width=decoded_w,
+        height=decoded_h,
+        frame_sha256=actual_sha,
+    )
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -283,6 +377,8 @@ def decode_png(png_bytes: bytes) -> tuple[int, int, int, bytearray]:
 def capture_normalized_frame(surface: SeatSurface) -> CapturedFrame:
     """Capture a frame from ``surface`` and verify PNG dimensions and SHA-256."""
     frame = surface.capture_frame()
+    if not frame.png_bytes:
+        raise ValueError("Captured frame png_bytes is empty")
     width, height, _channels, _pixels = decode_png(frame.png_bytes)
     digest = hashlib.sha256(frame.png_bytes).hexdigest()
     return CapturedFrame(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,8 +29,40 @@ def _utc_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _contains_non_finite_number(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_contains_non_finite_number(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_non_finite_number(item) for item in value)
+    return False
+
+
+def _strip_non_finite(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: _strip_non_finite(v)
+            for k, v in value.items()
+            if not (isinstance(v, float) and not math.isfinite(v))
+        }
+    if isinstance(value, list):
+        return [
+            _strip_non_finite(item)
+            for item in value
+            if not (isinstance(item, float) and not math.isfinite(item))
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _strip_non_finite(item)
+            for item in value
+            if not (isinstance(item, float) and not math.isfinite(item))
+        )
+    return value
+
+
 def _build_valid_lock_payload(existing: dict[str, Any] | None = None) -> dict[str, Any]:
-    payload: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+    payload: dict[str, Any] = _strip_non_finite(dict(existing)) if isinstance(existing, dict) else {}
     payload["schema_version"] = LOCK_SCHEMA_VERSION
     payload["plugin_version"] = _resolve_plugin_version()
     payload["updated_at"] = _utc_iso()
@@ -90,20 +123,36 @@ def scan_and_repair_ops_state(
         lock_reason = "Missing .ops/fractalpus.lock.json."
     else:
         try:
-            raw = lock_path.read_text(encoding="utf-8-sig")
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
+            raw_bytes = lock_path.read_bytes()
+            if b"\x00" in raw_bytes:
                 lock_needs_repair = True
                 lock_corrupt = True
-                lock_reason = ".ops/fractalpus.lock.json root must be a JSON object."
+                lock_reason = ".ops/fractalpus.lock.json contains null bytes (binary corruption)."
             else:
-                lock_existing_dict = parsed
-                missing_keys = [
-                    k for k in ("schema_version", "plugin_version", "updated_at") if not parsed.get(k)
-                ]
-                if missing_keys:
+                raw = raw_bytes.decode("utf-8-sig")
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
                     lock_needs_repair = True
-                    lock_reason = f".ops/fractalpus.lock.json missing required keys: {', '.join(missing_keys)}."
+                    lock_corrupt = True
+                    lock_reason = ".ops/fractalpus.lock.json root must be a JSON object."
+                elif _contains_non_finite_number(parsed):
+                    lock_needs_repair = True
+                    lock_corrupt = True
+                    lock_reason = ".ops/fractalpus.lock.json contains non-finite numeric values (NaN/Infinity)."
+                else:
+                    lock_existing_dict = parsed
+                    invalid_keys = [
+                        k
+                        for k in ("schema_version", "plugin_version", "updated_at")
+                        if not (isinstance(parsed.get(k), str) and parsed[k].strip())
+                    ]
+                    if invalid_keys:
+                        lock_needs_repair = True
+                        lock_corrupt = True
+                        lock_reason = (
+                            ".ops/fractalpus.lock.json missing or invalid required string keys: "
+                            f"{', '.join(invalid_keys)}."
+                        )
         except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
             lock_needs_repair = True
             lock_corrupt = True
@@ -134,7 +183,7 @@ def scan_and_repair_ops_state(
         applied = False
         if not dry_run:
             payload = _build_valid_lock_payload(lock_existing_dict)
-            _atomic_write_text(lock_path, json.dumps(payload, indent=2) + "\n")
+            _atomic_write_text(lock_path, json.dumps(payload, indent=2, allow_nan=False) + "\n")
             applied = True
         repairs.append(
             RepairAction(

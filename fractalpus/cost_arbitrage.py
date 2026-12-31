@@ -341,6 +341,20 @@ def _in_window(record: Mapping[str, Any], cutoff: datetime | None) -> bool:
     return ts >= cutoff
 
 
+def _require_nonneg_finite_float(value: Any, name: str) -> float:
+    """Validate that ``value`` is a finite non-negative int/float (rejecting bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"{name} must be a finite non-negative number, got {type(value).__name__}"
+        )
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if num < 0.0:
+        raise ValueError(f"{name} must be non-negative, got {value!r}")
+    return num
+
+
 def _safe_nonneg_float(value: Any) -> float:
     if value is None or isinstance(value, bool):
         return 0.0
@@ -580,6 +594,11 @@ def cached_s1_jev_call(
     ledger_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Execute an S1 Jev call through ``JevResponseCache`` and optionally log a chained receipt."""
+    validated_estimated_cost: float | None = (
+        _require_nonneg_finite_float(estimated_cost_usd, "estimated_cost_usd")
+        if estimated_cost_usd is not None
+        else None
+    )
     active_cache = cache if cache is not None else get_default_cache()
     result = active_cache.get_or_fetch(
         payload,
@@ -587,7 +606,7 @@ def cached_s1_jev_call(
         endpoint=endpoint,
         model=model,
         ttl_seconds=ttl_seconds,
-        estimated_cost_usd=estimated_cost_usd,
+        estimated_cost_usd=validated_estimated_cost,
     )
     if ledger_path is not None:
         receipt: dict[str, Any] = {
@@ -596,11 +615,11 @@ def cached_s1_jev_call(
             "model": model,
             "cache_key": result.get("cache_key", compute_cache_key(payload, endpoint=endpoint, model=model)),
             "cache_hit": bool(result.get("cache_hit", False)),
-            "cache_savings_usd": float(result.get("cache_savings_usd", 0.0)),
-            "cached_tokens": int(result.get("cached_tokens", 0)),
+            "cache_savings_usd": _safe_nonneg_float(result.get("cache_savings_usd", 0.0)),
+            "cached_tokens": int(_safe_nonneg_float(result.get("cached_tokens", 0))),
         }
-        if estimated_cost_usd is not None and not receipt["cache_hit"]:
-            receipt["cost_usd_est"] = float(estimated_cost_usd)
+        if validated_estimated_cost is not None and not receipt["cache_hit"]:
+            receipt["cost_usd_est"] = validated_estimated_cost
         chained = append_jev_chain_record(ledger_path, receipt)
         result["receipt"] = chained
     return result
@@ -710,13 +729,15 @@ class S2BSwarmReservationLedger:
         rid = str(reservation_id).strip()
         if not rid:
             raise ValueError("reservation_id must be non-empty")
+        validated_estimated = _require_nonneg_finite_float(estimated_usd, "estimated_usd")
+        validated_ttl = _require_nonneg_finite_float(ttl_seconds, "ttl_seconds")
         ref_now = _utc_now(now)
-        expires_at = ref_now + timedelta(seconds=max(0.0, float(ttl_seconds)))
+        expires_at = ref_now + timedelta(seconds=validated_ttl)
         record: dict[str, Any] = {
             "reservation_id": rid,
             "scope": scope,
             "status": "RESERVED",
-            "estimated_usd": _safe_nonneg_float(estimated_usd),
+            "estimated_usd": validated_estimated,
             "ts_utc": _format_iso_utc(ref_now),
             "expires_at": _format_iso_utc(expires_at),
         }
@@ -733,11 +754,12 @@ class S2BSwarmReservationLedger:
         rid = str(reservation_id).strip()
         if not rid:
             raise ValueError("reservation_id must be non-empty")
+        validated_actual = _require_nonneg_finite_float(actual_usd, "actual_usd")
         ref_now = _utc_now(now)
         record: dict[str, Any] = {
             "reservation_id": rid,
             "status": "COMMITTED",
-            "actual_usd": _safe_nonneg_float(actual_usd),
+            "actual_usd": validated_actual,
             "ts_utc": _format_iso_utc(ref_now),
         }
         with self._lock:
@@ -1027,21 +1049,27 @@ def collect_cost_arbitrage(
     jev_calls = s1_events
     s0_blood_zero_cost_calls = int(sources["blood_s0"]["events"])
     total_events = s0_events + s1_events + s2_events
-    realized_spend_usd = round(sum(float(src["spend_usd"]) for src in sources.values()), 8)
-    cache_savings_usd = round(sum(float(src["cache_savings_usd"]) for src in sources.values()), 8)
+    realized_spend_usd = _safe_nonneg_float(
+        round(sum(_safe_nonneg_float(src["spend_usd"]) for src in sources.values()), 8)
+    )
+    cache_savings_usd = _safe_nonneg_float(
+        round(sum(_safe_nonneg_float(src["cache_savings_usd"]) for src in sources.values()), 8)
+    )
     observed = total_events > 0
 
     if observed:
-        s0_ratio = round(s0_events / total_events, 6)
-        s1_ratio = round(s1_events / total_events, 6)
-        s2_ratio = round(s2_events / total_events, 6)
-        baseline_usd = (
+        s0_ratio = _safe_nonneg_float(round(s0_events / total_events, 6))
+        s1_ratio = _safe_nonneg_float(round(s1_events / total_events, 6))
+        s2_ratio = _safe_nonneg_float(round(s2_events / total_events, 6))
+        baseline_usd = _safe_nonneg_float(
             s0_events * _FRONTIER_BASELINE_PER_CALL_USD["s0"]
             + s1_events * _FRONTIER_BASELINE_PER_CALL_USD["s1"]
             + s2_events * _FRONTIER_BASELINE_PER_CALL_USD["s2"]
         )
         offload_delta_usd = max(0.0, baseline_usd - realized_spend_usd)
-        usd_saved = round(max(cache_savings_usd, cache_savings_usd + offload_delta_usd), 6)
+        usd_saved = _safe_nonneg_float(
+            round(max(cache_savings_usd, cache_savings_usd + offload_delta_usd), 6)
+        )
     else:
         s0_ratio = 0.0
         s1_ratio = 0.0
@@ -1052,7 +1080,7 @@ def collect_cost_arbitrage(
     total_cache_hits = s1_s2_cache_hits + cache_stats_hits
     total_cache_denom = s1_s2_events + cache_stats_total
     cache_hit_rate = (
-        round(min(1.0, total_cache_hits / total_cache_denom), 6)
+        _safe_nonneg_float(round(min(1.0, total_cache_hits / total_cache_denom), 6))
         if total_cache_denom > 0
         else 0.0
     )
@@ -1061,8 +1089,10 @@ def collect_cost_arbitrage(
         "observed": int(s2_floor["events"]) > 0,
         "model": OPENROUTER_S2_FLOOR_MODEL,
         "events": int(s2_floor["events"]),
-        "spend_usd": round(float(s2_floor["spend_usd"]), 8),
-        "cache_savings_usd": round(float(s2_floor["cache_savings_usd"]), 8),
+        "spend_usd": _safe_nonneg_float(round(_safe_nonneg_float(s2_floor["spend_usd"]), 8)),
+        "cache_savings_usd": _safe_nonneg_float(
+            round(_safe_nonneg_float(s2_floor["cache_savings_usd"]), 8)
+        ),
         "cache_hits": int(s2_floor["cache_hits"]),
         "source": str(s2_floor["source"]) if int(s2_floor["events"]) > 0 else "none",
     }
@@ -1115,19 +1145,21 @@ def format_cost_summary(report: dict[str, Any]) -> str:
         lines.append("No telemetry events observed in this window (no fabricated figures).")
     else:
         total_events = int(totals.get("total_events", 0))
-        spend = float(totals.get("realized_spend_usd", 0.0))
-        savings = float(totals.get("cache_savings_usd", 0.0))
-        usd_saved = float(totals.get("usd_saved", report.get("usd_saved", 0.0)))
-        cache_hit_rate = float(totals.get("cache_hit_rate", report.get("cache_hit_rate", 0.0)))
+        spend = _safe_nonneg_float(totals.get("realized_spend_usd", 0.0))
+        savings = _safe_nonneg_float(totals.get("cache_savings_usd", 0.0))
+        usd_saved = _safe_nonneg_float(totals.get("usd_saved", report.get("usd_saved", 0.0)))
+        cache_hit_rate = _safe_nonneg_float(
+            totals.get("cache_hit_rate", report.get("cache_hit_rate", 0.0))
+        )
         jev_calls = int(totals.get("jev_calls", report.get("jev_calls", 0)))
         blood_calls = int(
             totals.get(
                 "s0_blood_zero_cost_calls", report.get("s0_blood_zero_cost_calls", 0)
             )
         )
-        s0_pct = float(totals.get("s0_offload_ratio", 0.0)) * 100.0
-        s1_pct = float(totals.get("s1_offload_ratio", 0.0)) * 100.0
-        s2_pct = float(totals.get("s2_offload_ratio", 0.0)) * 100.0
+        s0_pct = _safe_nonneg_float(totals.get("s0_offload_ratio", 0.0)) * 100.0
+        s1_pct = _safe_nonneg_float(totals.get("s1_offload_ratio", 0.0)) * 100.0
+        s2_pct = _safe_nonneg_float(totals.get("s2_offload_ratio", 0.0)) * 100.0
         lines.append(
             f"Totals: events={total_events} | spend=${spend:.6f} | "
             f"cache_savings=${savings:.6f} | usd_saved=${usd_saved:.6f} | "
@@ -1162,8 +1194,8 @@ def format_cost_summary(report: dict[str, Any]) -> str:
         src = sources.get(key) or {}
         src_obs = "yes" if src.get("observed") else "no"
         src_events = int(src.get("events", 0))
-        src_spend = float(src.get("spend_usd", 0.0))
-        src_savings = float(src.get("cache_savings_usd", 0.0))
+        src_spend = _safe_nonneg_float(src.get("spend_usd", 0.0))
+        src_savings = _safe_nonneg_float(src.get("cache_savings_usd", 0.0))
         files = src.get("files_scanned") or []
         lines.append(
             f"  - {key:<13} observed={src_obs:<3} events={src_events:<6} "
@@ -1175,8 +1207,8 @@ def format_cost_summary(report: dict[str, Any]) -> str:
         lines.append(
             f"S2 :floor ({s2_floor_info.get('model', OPENROUTER_S2_FLOOR_MODEL)}): "
             f"events={int(s2_floor_info.get('events', 0))} "
-            f"spend=${float(s2_floor_info.get('spend_usd', 0.0)):.6f} "
-            f"cache_savings=${float(s2_floor_info.get('cache_savings_usd', 0.0)):.6f} "
+            f"spend=${_safe_nonneg_float(s2_floor_info.get('spend_usd', 0.0)):.6f} "
+            f"cache_savings=${_safe_nonneg_float(s2_floor_info.get('cache_savings_usd', 0.0)):.6f} "
             f"cache_hits={int(s2_floor_info.get('cache_hits', 0))} "
             f"source={s2_floor_info.get('source', 'unknown')}"
         )
@@ -1190,7 +1222,7 @@ def format_cost_summary(report: dict[str, Any]) -> str:
             f"reserved={int(s2b_res.get('reserved', 0))} "
             f"expired={int(s2b_res.get('expired', 0))} "
             f"bus_expired={int(s2b_res.get('bus_expired', 0))} "
-            f"committed_usd=${float(s2b_res.get('committed_usd', 0.0)):.6f}"
+            f"committed_usd=${_safe_nonneg_float(s2b_res.get('committed_usd', 0.0)):.6f}"
         )
 
     return "\n".join(lines)

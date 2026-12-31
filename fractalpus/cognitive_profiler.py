@@ -184,6 +184,31 @@ def _safe_optional_duration_ms(value: Any) -> float | None:
     return result
 
 
+def _require_non_neg_int_field(value: Any, name: str, *, default: int = 0) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return int(value)
+
+
+def _require_non_neg_float_field(value: Any, name: str, *, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite")
+    if result < 0.0:
+        raise ValueError(f"{name} must be non-negative")
+    return result
+
+
 def _first_non_empty_str(*candidates: Any) -> str:
     for value in candidates:
         if isinstance(value, str):
@@ -894,6 +919,11 @@ def summarize_traces(
             )
             continue
 
+        if not isinstance(rec, Mapping):
+            raise TypeError(
+                f"trace record entry must be a CognitiveTraceRecord or Mapping, got {type(rec).__name__}"
+            )
+
         meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
         sig = (
             _first_non_empty_str(
@@ -924,35 +954,16 @@ def summarize_traces(
         )
         bc = rec.get("binding_classification")
         residual_raw = bc.get("residual_llm_slots") if isinstance(bc, Mapping) else 0
-        residual_llm_slots = (
-            int(residual_raw)
-            if isinstance(residual_raw, (int, float))
-            and not isinstance(residual_raw, bool)
-            else 0
+        residual_llm_slots = _require_non_neg_int_field(
+            residual_raw, "residual_llm_slots"
         )
         tier = _first_non_empty_str(rec.get("tier")) or "T3"
-        tokens_in_raw = rec.get("tokens_in")
-        tokens_in = (
-            int(tokens_in_raw)
-            if isinstance(tokens_in_raw, (int, float))
-            and not isinstance(tokens_in_raw, bool)
-            else 0
-        )
-        tokens_out_raw = rec.get("tokens_out")
-        tokens_out = (
-            int(tokens_out_raw)
-            if isinstance(tokens_out_raw, (int, float))
-            and not isinstance(tokens_out_raw, bool)
-            else 0
-        )
+        tokens_in = _require_non_neg_int_field(rec.get("tokens_in"), "tokens_in")
+        tokens_out = _require_non_neg_int_field(rec.get("tokens_out"), "tokens_out")
         wall_raw = rec.get("wall_clock_ms")
         if wall_raw is None:
             wall_raw = rec.get("duration_ms")
-        wall_clock_ms = (
-            float(wall_raw)
-            if isinstance(wall_raw, (int, float)) and not isinstance(wall_raw, bool)
-            else 0.0
-        )
+        wall_clock_ms = _require_non_neg_float_field(wall_raw, "wall_clock_ms")
         grouped[sig].append(
             {
                 "verified": verified,
@@ -1205,11 +1216,11 @@ class CognitiveProfiler:
 
         tokens_total = item.get("total_tokens", meta.get("total_tokens"))
         if not isinstance(tokens_total, bool) and isinstance(tokens_total, (int, float)):
-            tokens = _safe_non_neg_float(tokens_total, 0.0)
+            tokens = _require_non_neg_float_field(tokens_total, "total_tokens")
         else:
-            tokens = _safe_non_neg_float(item.get("tokens_in"), 0.0) + _safe_non_neg_float(
-                item.get("tokens_out"), 0.0
-            )
+            tokens = _require_non_neg_float_field(
+                item.get("tokens_in"), "tokens_in"
+            ) + _require_non_neg_float_field(item.get("tokens_out"), "tokens_out")
 
         overlay_raw = (
             item.get("overlay_ids")
@@ -1266,8 +1277,8 @@ class CognitiveProfiler:
             "bailout": bailout,
             "tokens": tokens,
             "wall_clock_ms": wall_ms,
-            "cost_usd": _safe_non_neg_float(
-                item.get("cost_usd", meta.get("cost_usd")), 0.0
+            "cost_usd": _require_non_neg_float_field(
+                item.get("cost_usd", meta.get("cost_usd")), "cost_usd"
             ),
             "mast_tags": list(_extract_clean_str_tuple(mast_source)),
             "has_spurious": has_spurious,
@@ -1320,9 +1331,9 @@ class CognitiveProfiler:
             "pass_rate" in item
             and not isinstance(item["pass_rate"], bool)
             and isinstance(item["pass_rate"], (int, float))
-            and math.isfinite(float(item["pass_rate"]))
         ):
-            verified = max(0.0, min(1.0, float(item["pass_rate"])))
+            pr = _require_finite_float(item["pass_rate"], "pass_rate")
+            verified = max(0.0, min(1.0, pr))
             is_verified = verified >= 0.5
         elif "verified_pass" in item:
             is_verified = bool(item["verified_pass"])
@@ -1334,9 +1345,9 @@ class CognitiveProfiler:
             "outcome" in item
             and not isinstance(item["outcome"], bool)
             and isinstance(item["outcome"], (int, float))
-            and math.isfinite(float(item["outcome"]))
         ):
-            verified = max(0.0, min(1.0, float(item["outcome"])))
+            oc = _require_finite_float(item["outcome"], "outcome")
+            verified = max(0.0, min(1.0, oc))
             is_verified = verified >= 0.5
         else:
             verified = 0.0
@@ -1350,27 +1361,27 @@ class CognitiveProfiler:
             "bailout_rate" in item
             and not isinstance(item["bailout_rate"], bool)
             and isinstance(item["bailout_rate"], (int, float))
-            and math.isfinite(float(item["bailout_rate"]))
         ):
-            bailout = max(0.0, min(1.0, float(item["bailout_rate"])))
+            br = _require_finite_float(item["bailout_rate"], "bailout_rate")
+            bailout = max(0.0, min(1.0, br))
         else:
             bailout = 0.0
 
         tokens_total = item.get("total_tokens")
         if not isinstance(tokens_total, bool) and isinstance(tokens_total, (int, float)):
-            tokens = _safe_non_neg_float(tokens_total, 0.0)
+            tokens = _require_non_neg_float_field(tokens_total, "total_tokens")
         else:
-            tokens = _safe_non_neg_float(item.get("tokens_in"), 0.0) + _safe_non_neg_float(
-                item.get("tokens_out"), 0.0
-            )
+            tokens = _require_non_neg_float_field(
+                item.get("tokens_in"), "tokens_in"
+            ) + _require_non_neg_float_field(item.get("tokens_out"), "tokens_out")
 
         wall_ms_raw = item.get("wall_clock_ms")
         if not isinstance(wall_ms_raw, bool) and isinstance(wall_ms_raw, (int, float)):
-            wall_ms = _safe_non_neg_float(wall_ms_raw, 0.0)
+            wall_ms = _require_non_neg_float_field(wall_ms_raw, "wall_clock_ms")
         else:
             wall_sec = item.get("wall_sec")
             if not isinstance(wall_sec, bool) and isinstance(wall_sec, (int, float)):
-                wall_ms = _safe_non_neg_float(float(wall_sec) * 1000.0, 0.0)
+                wall_ms = _require_non_neg_float_field(wall_sec, "wall_sec") * 1000.0
             else:
                 wall_ms = 0.0
 
@@ -1410,8 +1421,8 @@ class CognitiveProfiler:
             "bailout": bailout,
             "tokens": tokens,
             "wall_clock_ms": wall_ms,
-            "cost_usd": _safe_non_neg_float(
-                item.get("cost_usd", meta.get("cost_usd")), 0.0
+            "cost_usd": _require_non_neg_float_field(
+                item.get("cost_usd", meta.get("cost_usd")), "cost_usd"
             ),
             "mast_tags": list(_extract_clean_str_tuple(mast_source)),
             "has_spurious": has_spurious,

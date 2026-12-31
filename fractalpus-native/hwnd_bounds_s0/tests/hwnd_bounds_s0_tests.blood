@@ -133,3 +133,63 @@ pub fn test_minimized_inverted_degenerate_and_unknown_cli() {
         assert(code == 2u8)
     }
 }
+
+pub fn test_hwnd_no_monitor_preserves_visible_bounds() -> u8 {
+    let r = canonicalize_bounds(HwndBoundsInput {
+        left: 10i64, top: 20i64, right: 410i64, bottom: 320i64,
+        client_offset_x: 0i64, client_offset_y: 0i64, client_width: 0i64, client_height: 0i64,
+        dpi: 96i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 0i64, monitor_bottom: 0i64,
+    })
+    if (!r.ok) { return 1u8 }
+    if (r.is_offscreen) { return 2u8 }
+    if (r.visible_left != 10i64 || r.visible_top != 20i64) { return 3u8 }
+    if (r.visible_right != 410i64 || r.visible_bottom != 320i64) { return 4u8 }
+    if (r.visible_width != 400i64 || r.visible_height != 300i64) { return 5u8 }
+    if (r.flags[0] != "OK") { return 6u8 }
+    0u8
+}
+
+pub fn test_hwnd_negative_dpi_falls_back_to_96() -> u8 {
+    let r = canonicalize_bounds(HwndBoundsInput {
+        left: 0i64, top: 0i64, right: 800i64, bottom: 600i64,
+        client_offset_x: 4i64, client_offset_y: 24i64, client_width: 792i64, client_height: 572i64,
+        dpi: -144i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 1920i64, monitor_bottom: 1080i64,
+    })
+    if (r.dpi != 96i64 || r.dpi_scale_pct != 100i64) { return 1u8 }
+    if (r.logical_width != 800i64 || r.logical_height != 600i64) { return 2u8 }
+    if (r.client_left != 4i64 || r.client_top != 24i64) { return 3u8 }
+    if (r.client_right != 796i64 || r.client_bottom != 596i64) { return 4u8 }
+    0u8
+}
+
+pub fn test_hwnd_zero_width_degenerate_and_minimized_flags() -> u8 {
+    let zero_w = canonicalize_bounds(HwndBoundsInput {
+        left: 100i64, top: 100i64, right: 100i64, bottom: 300i64,
+        client_offset_x: 0i64, client_offset_y: 0i64, client_width: 0i64, client_height: 0i64,
+        dpi: 96i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 1920i64, monitor_bottom: 1080i64,
+    })
+    if (!zero_w.is_degenerate || zero_w.is_inverted) { return 1u8 }
+    if (!zero_w.is_offscreen || zero_w.visible_width != 0i64) { return 2u8 }
+    if (zero_w.physical_width != 0i64 || zero_w.physical_height != 200i64) { return 3u8 }
+
+    let min_win = canonicalize_bounds(HwndBoundsInput {
+        left: -32000i64, top: -32000i64, right: -32000i64, bottom: -32000i64,
+        client_offset_x: 0i64, client_offset_y: 0i64, client_width: 0i64, client_height: 0i64,
+        dpi: 120i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 1920i64, monitor_bottom: 1080i64,
+    })
+    if (!min_win.is_minimized || !min_win.is_degenerate || !min_win.is_offscreen) { return 4u8 }
+    if (min_win.dpi_scale_pct != 125i64) { return 5u8 }
+    0u8
+}
+
+pub fn test_hwnd_empty_args_returns_zero() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args([])
+        if (code != 0u8) { return 1u8 }
+    }
+    0u8
+}

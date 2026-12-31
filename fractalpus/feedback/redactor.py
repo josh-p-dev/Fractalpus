@@ -169,6 +169,95 @@ _REPO_SLUG_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-/])([A-Za-z0-9][A-Za-z0-9\-]{0,38}/[A-Za-z0-9._\-]{1,100})(?![A-Za-z0-9_.\-/])"
 )
 
+_NON_REPO_FILE_EXTENSIONS: tuple[str, ...] = (
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".rs",
+    ".go",
+    ".md",
+    ".json",
+    ".jsonl",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".sh",
+    ".ps1",
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".pyd",
+    ".txt",
+    ".html",
+    ".css",
+    ".sql",
+    ".blood",
+    ".lock",
+    ".cfg",
+    ".ini",
+    ".env",
+)
+
+_NON_REPO_DIR_PREFIXES: frozenset[str] = frozenset(
+    {
+        "src",
+        "lib",
+        "app",
+        "apps",
+        "pkg",
+        "pkgs",
+        "cmd",
+        "bin",
+        "tests",
+        "test",
+        "docs",
+        "doc",
+        "scripts",
+        "skills",
+        "ops",
+        "config",
+        "configs",
+        "templates",
+        "smartscripts",
+        "crates",
+        "packages",
+        "services",
+        "modules",
+        "internal",
+        "fractalpus",
+        "feedback",
+        "commands",
+        "hooks",
+        "native",
+        "pcp",
+        "assets",
+        "static",
+        "public",
+        "build",
+        "dist",
+        "out",
+        "target",
+        "node_modules",
+    }
+)
+
+
+def _is_likely_repo_slug(slug: str) -> bool:
+    """Return True if ``slug`` looks like a real owner/repo slug rather than a ratio, English slash-pair, or relative code path."""
+    if slug.rstrip(".").lower() == _PRESERVED_PUBLIC_SLUG.lower():
+        return False
+    owner, repo = slug.split("/", 1)
+    if owner.isdigit() or repo.isdigit():
+        return False
+    if repo.lower().endswith(_NON_REPO_FILE_EXTENSIONS):
+        return False
+    if owner.lower() in _NON_REPO_DIR_PREFIXES:
+        return False
+    return not (owner.isascii() and repo.isascii() and owner.isalpha() and repo.isalpha())
+
 # Paranoid: fenced code blocks, tracebacks, file-line dumps
 _FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _TRACEBACK_RE = re.compile(
@@ -222,7 +311,7 @@ def _apply_repo_slugs(
 ) -> str:
     def _repl(match: re.Match[str]) -> str:
         slug = match.group(1)
-        if slug.lower() == _PRESERVED_PUBLIC_SLUG.lower():
+        if not _is_likely_repo_slug(slug):
             return slug
         counts["repo_slug"] = counts.get("repo_slug", 0) + 1
         return "[REDACTED_REPO]"
@@ -366,7 +455,7 @@ def verify_redacted(
             _scan_pattern(text, pat, "custom_term", findings)
         for match in _REPO_SLUG_RE.finditer(text):
             slug = match.group(1)
-            if slug.lower() == _PRESERVED_PUBLIC_SLUG.lower():
+            if not _is_likely_repo_slug(slug):
                 continue
             findings.append(
                 LeakFinding(

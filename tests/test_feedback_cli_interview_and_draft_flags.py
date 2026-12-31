@@ -12,6 +12,7 @@ from fractalpus.feedback.collector import (
     collect_ops_signals,
     collect_runtime_metadata,
 )
+from fractalpus.feedback.redactor import redact_text, verify_redacted
 from fractalpus.skill_prefs.emergent_interview import ProjectContext
 
 
@@ -316,3 +317,53 @@ def test_collector_ops_signals_v521_triaged_scars_degraded_organs_autopilot_subd
     assert "- **autopilot_events_count**: 2" in md
     assert "- **shifts_count**: 2" in md
     assert "- **shift_handoffs_count**: 2" in md
+
+
+def test_redactor_strict_tier_preserves_ratios_english_pairs_and_code_paths_while_redacting_real_slugs() -> None:
+    preserved_tokens = [
+        # Numeric ratios
+        "19/19",
+        "4/4",
+        "501/501",
+        # English slash-pairs
+        "file/line",
+        "read/write",
+        "CLI/upgrade",
+        "friction/hook",
+        "OS/hardware",
+        # Relative code paths
+        "feedback/collector.py",
+        "skills/fractalpus-feedback",
+        "tests/test_foo.py",
+        "src/app-main.ts",
+        "smartscripts/downstream-feedback",
+        # Preserved public slug
+        "josh-p-dev/Fractalpus",
+    ]
+    private_slugs = [
+        "acme-corp/secret-app",
+        "private-org/internal_api",
+        "team42/billing-svc",
+    ]
+
+    clean_text = "Preserved: " + ", ".join(preserved_tokens) + "."
+    clean_redacted = redact_text(clean_text, tier="strict")
+    assert clean_redacted.redacted_text == clean_text
+    assert clean_redacted.audit.total_redactions == 0
+    clean_verified = verify_redacted(clean_text, tier="strict")
+    assert clean_verified.passed is True
+    assert clean_verified.findings == []
+
+    mixed_text = clean_text + "\nPrivate: " + ", ".join(private_slugs) + "."
+    unredacted_check = verify_redacted(mixed_text, tier="strict")
+    assert unredacted_check.passed is False
+    repo_findings = [f for f in unredacted_check.findings if f.category == "repo_slug"]
+    assert len(repo_findings) == len(private_slugs)
+
+    mixed_redacted = redact_text(mixed_text, tier="strict")
+    for token in preserved_tokens:
+        assert token in mixed_redacted.redacted_text
+    for slug in private_slugs:
+        assert slug not in mixed_redacted.redacted_text
+    assert mixed_redacted.redacted_text.count("[REDACTED_REPO]") == len(private_slugs)
+    assert verify_redacted(mixed_redacted.redacted_text, tier="strict").passed is True

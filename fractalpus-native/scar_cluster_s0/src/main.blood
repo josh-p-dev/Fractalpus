@@ -110,6 +110,18 @@ priv fn lower_ascii_byte(b: u8) -> u8 {
     if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
 }
 
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < s.len()) {
+        out.push_byte(lower_ascii_byte(s.byte(i)))
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
 priv fn fnv1a_64(s: str) -> u64 {
     let h: u64 = 14695981039346656037u64
     let prime: u64 = 1099511628211u64
@@ -129,7 +141,7 @@ pub fn is_prose_noise(text: str) -> bool {
     if (trimmed.starts_with("#") || trimmed.starts_with(">") || trimmed.starts_with("---")) {
         return true
     }
-    let lower = trimmed.to_ascii_lower()
+    let lower = ascii_lower(trimmed)
     if (lower.contains("error")
         || lower.contains("exception")
         || lower.contains("failed")
@@ -150,7 +162,7 @@ pub fn is_prose_noise(text: str) -> bool {
 }
 
 pub fn normalize_error_signature(raw: str) -> str {
-    let s = raw.trim().to_ascii_lower()
+    let s = ascii_lower(raw.trim())
     if (s.is_empty()) {
         return ""
     }

@@ -11,8 +11,9 @@ import re
 import tempfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.merkle_provenance import (
     InclusionProof,
@@ -34,7 +35,7 @@ from .schema import (
     CartridgeVerificationViolation,
 )
 
-__all__ = ["verify_cartridge", "replay_ast_witnesses", "flush_verifier_telemetry"]
+__all__ = ["flush_verifier_telemetry", "replay_ast_witnesses", "verify_cartridge"]
 
 _TELEMETRY_QUEUE: queue.SimpleQueue[tuple[str, dict[str, Any]]] = queue.SimpleQueue()
 _TELEMETRY_COND = threading.Condition(threading.Lock())
@@ -51,7 +52,7 @@ def _telemetry_worker_loop() -> None:
             from fractalpus.octopus_ledger import emitter as _ledger_emitter
 
             _ledger_emitter.record_organ_activation(organ_id, **kwargs)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 - telemetry must fail open
             pass
         finally:
             with _TELEMETRY_COND:
@@ -1045,7 +1046,7 @@ def verify_cartridge(
                                 str(sig_hex).strip(),
                             )
                         )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - fail closed on verifier errors
                         verified = False
                         violations.append(
                             CartridgeVerificationViolation(
@@ -1141,7 +1142,7 @@ def verify_cartridge(
                 sec_idx = CARTRIDGE_MERKLE_SECTIONS.index(sec_name)
                 try:
                     proof_obj = InclusionProof.from_dict(raw_proof)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - fail closed on malformed proofs
                     m_ok = False
                     violations.append(
                         CartridgeVerificationViolation(

@@ -218,6 +218,8 @@ def _run_argv_detailed(
     cwd: Path,
     timeout_s: float,
 ) -> tuple[int, str, str, float, str]:
+    if not argv or not any(str(a) for a in argv):
+        return EXIT_ERROR, "", "Empty command argv (fail-closed)", 0.0, "infra"
     start = time.monotonic()
     try:
         proc = subprocess.run(
@@ -426,6 +428,17 @@ def confirm_failing_repro(
     """Confirm that the bug reproduces with a non-zero exit inside an isolated git sandbox."""
     root = Path(repo_root).resolve()
     ops_dir = (root / ".ops") if (root / ".ops").is_dir() else None
+    if not (timeout_s > 0):
+        return _finalize_repro_confirmation(
+            _build_repro_confirmation(
+                False,
+                "",
+                (),
+                (EXIT_ERROR, "", f"Invalid timeout_s: {timeout_s}", 0.0),
+                status="REPRO_INFRA_ERROR",
+            ),
+            ops_dir,
+        )
     argvs = _resolve_repro_argvs(receipt, repro_override)
     if not argvs or not any(argvs):
         return _finalize_repro_confirmation(
@@ -763,7 +776,7 @@ def _run_anti_theater_count(arm_path: Path, scripts_root: Path, timeout_s: float
         if isinstance(data, Mapping):
             return int(data.get("finding_count", 0)) + len(data.get("parse_errors", []))
     except json.JSONDecodeError:
-        pass
+        return 1
     return 0 if code == 0 else 1
 
 
@@ -975,7 +988,12 @@ def _score_single_arm(
 ) -> ChallengerArmScore:
     resolved_arm = Path(arm_path).resolve()
     diff_base = _resolve_arm_diff_base(resolved_arm, base_branch=ctx.base_branch, repo_root=ctx.repo_root)
-    repro_code, _, _, _, _, repro_err_kind = _execute_repro_sequence(resolved_arm, ctx.repro_argvs, ctx.timeout_s)
+    if ctx.repro_argvs:
+        repro_code, _, _, _, _, repro_err_kind = _execute_repro_sequence(resolved_arm, ctx.repro_argvs, ctx.timeout_s)
+        repro_fixed = repro_code == 0 and not repro_err_kind
+    else:
+        repro_code, repro_err_kind = EXIT_ERROR, "infra"
+        repro_fixed = False
     first_repro = ctx.repro_argvs[0] if ctx.repro_argvs else []
     tests_code, _, _, _ = _run_argv(
         _resolve_test_command(resolved_arm, first_repro, ctx.test_cmd),
@@ -992,7 +1010,7 @@ def _score_single_arm(
     )
     rails_ok, nc_passed, nc_total = _check_arm_immutable_rails(resolved_arm, diff_base, untracked)
     metrics = {
-        "repro_fixed": repro_code == 0 and not repro_err_kind,
+        "repro_fixed": repro_fixed,
         "repro_exit_code": repro_code,
         "tests_passed": tests_code == 0,
         "tests_exit_code": tests_code,

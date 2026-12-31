@@ -375,12 +375,14 @@ class FreshnessPolicy:
             entry.base_confidence
             * source_weight
             * age_factor
-            * (1.0 - pixel_penalty)
-            * (1.0 - focus_penalty)
-            * (1.0 - input_penalty)
+            * pixel_factor
+            * focus_factor
+            * input_factor
         )
 
         reasons: list[str] = []
+        if entry.base_confidence <= 0.0:
+            reasons.append("zero_base_confidence")
         if sig.pixel_delta_magnitude >= self.pixel_evict_threshold:
             reasons.append("pixel_delta_evict_threshold")
         if sig.focus_transitions >= self.focus_evict_threshold:
@@ -661,6 +663,33 @@ class FreshnessBoundedGroundingCache:
             if removed:
                 self._invalidations += 1
             return removed
+
+    def evict_entry(self, entry_id: str) -> bool:
+        """Alias for ``invalidate`` to remove an entry and its memoized decision."""
+        return self.invalidate(entry_id)
+
+    def prune_stale(
+        self,
+        *,
+        now_ts: float | None = None,
+        signals: FreshnessSignals | None = None,
+    ) -> list[str]:
+        """Evaluate all cached entries and remove those marked ``DECISION_EVICT_STALE``."""
+        with self._lock:
+            pruned: list[str] = []
+            for entry_id, (entry, stored_signals) in list(self._entries.items()):
+                sig = (
+                    signals
+                    if signals is not None
+                    else (stored_signals if stored_signals is not None else FreshnessSignals())
+                )
+                decision = self._policy.evaluate(entry, sig, now_ts=now_ts)
+                if decision.decision == DECISION_EVICT_STALE:
+                    self._entries.pop(entry_id, None)
+                    self._memo.pop(entry_id, None)
+                    self._evictions += 1
+                    pruned.append(entry_id)
+            return sorted(pruned)
 
     def clear(self) -> None:
         """Clear all stored entries and memoized decisions."""

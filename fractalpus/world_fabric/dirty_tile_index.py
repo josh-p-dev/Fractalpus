@@ -306,6 +306,12 @@ class DirtyTileIndex:
     def tile_size(self) -> int:
         return self._tile_size
 
+    @property
+    def frame_version(self) -> int:
+        """Return the current monotonic frame version under lock."""
+        with self._lock:
+            return self._frame_version
+
     def _remove_box_locked(self, box_id: str) -> None:
         self._boxes.pop(box_id, None)
         tiles = self._box_to_tiles.pop(box_id, None)
@@ -982,9 +988,9 @@ class SemanticTileDedupPipeline:
         )
 
         with self._lock:
-            current_version = self.tile_index._frame_version
+            current_version = self.tile_index.frame_version
             cached_version = self._tile_entries.get(tile_key)
-            if cached_version is not None and cached_version == current_version:
+            if cached_version is not None and cached_version <= current_version:
                 decision = self.freshness_cache.get_or_evaluate(
                     tile_key, signals=signals, now_ts=now_ts
                 )
@@ -998,7 +1004,7 @@ class SemanticTileDedupPipeline:
                         cost_usd=self._hit_cost_usd,
                         cold_baseline_latency_ms=self._cold_latency_ms,
                         cold_baseline_cost_usd=self._cold_cost_usd,
-                        entry_version=cached_version,
+                        entry_version=current_version,
                         current_version=current_version,
                         bytes_served=64,
                         cold_baseline_bytes=4096,

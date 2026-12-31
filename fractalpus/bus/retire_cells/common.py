@@ -157,7 +157,7 @@ def _finalize_budget_reservation_on_retire(
     target_ops: pathlib.Path,
 ) -> bool:
     """Finalize a launch budget reservation on retire, treating EXPIRED as a clean no-op."""
-    if passed_flag and _get_reservation_state_safe(budget_ledger, res_id) == "EXPIRED":
+    if _get_reservation_state_safe(budget_ledger, res_id) == "EXPIRED":
         return True
     try:
         ob.budget_finalize_launch(

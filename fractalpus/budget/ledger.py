@@ -224,7 +224,8 @@ _SCHEMA_SQL = (
         rolled_back_at REAL,
         expired_at REAL,
         rollback_reason TEXT,
-        owner_pid INTEGER
+        owner_pid INTEGER,
+        conversation_id TEXT
     )
     """,
     """
@@ -277,6 +278,7 @@ class ReservationHandle:
     lease_ttl_s: float
     expires_at: float
     window_id: str
+    conversation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,6 +504,28 @@ def _resolve_primary_git_common_dir(repo_root: Path) -> Path | None:
     return None
 
 
+def resolve_canonical_budget_db_path(db_path: Path | str) -> Path:
+    """Resolve a worktree ``.ops/budget_ledger.db`` path to the canonical primary repo DB."""
+    raw = str(db_path)
+    if raw == ":memory:" or raw.startswith("file::memory:"):
+        return Path(db_path)
+    p = Path(db_path)
+    if p.name != "budget_ledger.db" or p.parent.name != ".ops":
+        return p
+    env_primary_ops = os.environ.get("FRACTALPUS_PRIMARY_OPS_DIR", "").strip()
+    if env_primary_ops:
+        return Path(env_primary_ops).expanduser() / p.name
+    try:
+        resolved = p.expanduser().resolve()
+    except OSError:
+        resolved = p
+    if resolved.parent.name == ".ops":
+        common_git = _resolve_primary_git_common_dir(resolved.parent.parent)
+        if common_git is not None and common_git.name == ".git":
+            return common_git.parent / ".ops" / p.name
+    return p
+
+
 def _discover_peer_ledger_db_paths(
     db_path: Path,
     explicit_peers: Sequence[Path | str] = (),
@@ -631,6 +655,8 @@ class BudgetLedger:
         raw_db_str = str(db_path)
         self._is_memory = raw_db_str == ":memory:" or raw_db_str.startswith("file::memory:")
         if not self._is_memory:
+            if not _is_peer_proxy:
+                self._db_path = resolve_canonical_budget_db_path(self._db_path)
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._explicit_peer_db_paths: tuple[Path, ...] = tuple(
             Path(p) for p in (peer_db_paths or ())
@@ -724,6 +750,8 @@ class BudgetLedger:
         }
         if "owner_pid" not in cols:
             conn.execute("ALTER TABLE reservations ADD COLUMN owner_pid INTEGER")
+        if "conversation_id" not in cols:
+            conn.execute("ALTER TABLE reservations ADD COLUMN conversation_id TEXT")
 
     def _init_db(self) -> None:
         for attempt in range(self._max_busy_retries + 1):
@@ -938,6 +966,7 @@ class BudgetLedger:
                 SELECT reservation_id, estimated_usd, owner_pid
                 FROM reservations
                 WHERE state = 'RESERVED' AND owner_pid IS NOT NULL
+                  AND (conversation_id IS NULL OR TRIM(conversation_id) = '')
                 """
             ).fetchall()
         else:
@@ -946,6 +975,7 @@ class BudgetLedger:
                 SELECT reservation_id, estimated_usd, owner_pid
                 FROM reservations
                 WHERE scope_key = ? AND state = 'RESERVED' AND owner_pid IS NOT NULL
+                  AND (conversation_id IS NULL OR TRIM(conversation_id) = '')
                 """,
                 (scope_key,),
             ).fetchall()
@@ -1222,6 +1252,7 @@ class BudgetLedger:
         cap_usd: float | None = None,
         now: float | None = None,
         owner_pid: int | None = None,
+        conversation_id: str | None = None,
     ) -> ReservationHandle:
         _validate_non_empty_str("agent_id", agent_id)
         _validate_non_empty_str("scope_key", scope_key)
@@ -1229,7 +1260,17 @@ class BudgetLedger:
         ttl = _validate_float("lease_ttl_s", lease_ttl_s, allow_zero=False)
         cap_override = None if cap_usd is None else _to_decimal("cap_usd", cap_usd)
         fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
-        eff_pid = os.getpid() if owner_pid is None else _validate_int_non_negative("owner_pid", owner_pid)
+        eff_conv_id = (
+            conversation_id.strip()
+            if isinstance(conversation_id, str) and conversation_id.strip()
+            else None
+        )
+        if owner_pid is not None:
+            eff_pid: int | None = _validate_int_non_negative("owner_pid", owner_pid)
+        elif eff_conv_id is not None:
+            eff_pid = None
+        else:
+            eff_pid = os.getpid()
 
         def _op(conn: sqlite3.Connection) -> ReservationHandle:
             now_ts = time.time() if fixed_now is None else fixed_now
@@ -1256,8 +1297,9 @@ class BudgetLedger:
                 """
                 INSERT INTO reservations (
                     reservation_id, agent_id, scope_key, window_id,
-                    estimated_usd, state, lease_ttl_s, created_at, expires_at, owner_pid
-                ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?)
+                    estimated_usd, state, lease_ttl_s, created_at, expires_at,
+                    owner_pid, conversation_id
+                ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?)
                 """,
                 (
                     reservation_id,
@@ -1269,6 +1311,7 @@ class BudgetLedger:
                     now_ts,
                     expires_at,
                     eff_pid,
+                    eff_conv_id,
                 ),
             )
             return ReservationHandle(
@@ -1279,6 +1322,7 @@ class BudgetLedger:
                 lease_ttl_s=ttl,
                 expires_at=expires_at,
                 window_id=window_id,
+                conversation_id=eff_conv_id,
             )
 
         t0 = time.perf_counter()
@@ -1307,6 +1351,7 @@ class BudgetLedger:
         now: float | None = None,
         allow_zero: bool = False,
         owner_pid: int | None = None,
+        conversation_id: str | None = None,
     ) -> list[ReservationHandle]:
         """Atomically reserve budget across multiple scopes in a single transaction."""
         _validate_non_empty_str("agent_id", agent_id)
@@ -1328,7 +1373,17 @@ class BudgetLedger:
             for sk, cap_val in cap_overrides.items():
                 parsed_overrides[sk] = _to_decimal(f"cap_overrides[{sk!r}]", cap_val)
         fixed_now = None if now is None else _validate_float("now", now, allow_zero=True)
-        eff_pid = os.getpid() if owner_pid is None else _validate_int_non_negative("owner_pid", owner_pid)
+        eff_conv_id = (
+            conversation_id.strip()
+            if isinstance(conversation_id, str) and conversation_id.strip()
+            else None
+        )
+        if owner_pid is not None:
+            eff_pid: int | None = _validate_int_non_negative("owner_pid", owner_pid)
+        elif eff_conv_id is not None:
+            eff_pid = None
+        else:
+            eff_pid = os.getpid()
 
         def _op(conn: sqlite3.Connection) -> list[ReservationHandle]:
             now_ts = time.time() if fixed_now is None else fixed_now
@@ -1363,8 +1418,9 @@ class BudgetLedger:
                     """
                     INSERT INTO reservations (
                         reservation_id, agent_id, scope_key, window_id,
-                        estimated_usd, state, lease_ttl_s, created_at, expires_at, owner_pid
-                    ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?)
+                        estimated_usd, state, lease_ttl_s, created_at, expires_at,
+                        owner_pid, conversation_id
+                    ) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?)
                     """,
                     (
                         reservation_id,
@@ -1376,6 +1432,7 @@ class BudgetLedger:
                         now_ts,
                         expires_at,
                         eff_pid,
+                        eff_conv_id,
                     ),
                 )
                 handles.append(
@@ -1387,6 +1444,7 @@ class BudgetLedger:
                         lease_ttl_s=ttl,
                         expires_at=expires_at,
                         window_id=window_id,
+                        conversation_id=eff_conv_id,
                     )
                 )
             return handles

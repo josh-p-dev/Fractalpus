@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Literal
 
@@ -35,6 +36,121 @@ FAULT_TAXONOMY: tuple[str, ...] = (
 )
 
 _LEDGER_LOCK = threading.Lock()
+_HEX_DIGEST_RE = re.compile(r"^[0-9a-fA-F]{8,128}$")
+_SELF_GRADE_KEYWORDS = frozenset({"self", "self_graded", "builder", "failing_builder"})
+_FORBIDDEN_ASSIGNED_ROLES = frozenset({"builder", "failing_builder", "self", "self_repair"})
+_REQUIRED_RECEIPT_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "receipt_id",
+    "timestamp_utc",
+    "spec_id",
+    "fault_classification",
+    "failing_builder_cid",
+    "quarantined_test_targets",
+    "blocked_builder_edit_targets",
+    "expectation_digest",
+    "evidence_digest",
+    "repair_spec",
+    "reason",
+    "triage_source",
+    "prev_receipt_sha256",
+    "receipt_sha256",
+)
+
+
+def _is_valid_digest(val: Any) -> bool:
+    """Return True if *val* is a non-empty hex digest string of length 8..128."""
+    return isinstance(val, str) and bool(_HEX_DIGEST_RE.fullmatch(val))
+
+
+def _validate_independence(
+    *,
+    failing_builder_cid: str,
+    triage_source: str,
+    repair_spec: Mapping[str, Any],
+) -> list[str]:
+    """Validate that quarantine triage and repair assignment are independent of the failing builder."""
+    errors: list[str] = []
+    cid = str(failing_builder_cid).strip()
+    cid_lower = cid.lower()
+    source = str(triage_source).strip() if isinstance(triage_source, str) else ""
+    source_lower = source.lower()
+
+    if not source:
+        errors.append("missing_triage_source")
+    else:
+        if source_lower in _SELF_GRADE_KEYWORDS:
+            errors.append(f"self_graded_triage_source:{source}")
+        if cid_lower and (source_lower == cid_lower or cid_lower in source_lower):
+            errors.append("triage_source_matches_failing_builder")
+        if "tainted" in source_lower:
+            errors.append("tainted_triage_source")
+
+    if not isinstance(repair_spec, Mapping):
+        errors.append("repair_spec_not_a_mapping")
+        return errors
+
+    excluded = repair_spec.get("excluded_builder_cid")
+    if excluded is not None and str(excluded).strip() and str(excluded).strip() != cid:
+        errors.append("excluded_builder_cid_mismatch")
+
+    assigned_role = repair_spec.get("assigned_role")
+    if assigned_role is not None:
+        role_str = str(assigned_role).strip()
+        role_lower = role_str.lower()
+        if role_lower in _FORBIDDEN_ASSIGNED_ROLES or (cid_lower and role_lower == cid_lower):
+            errors.append(f"non_independent_assigned_role:{role_str}")
+
+    if repair_spec.get("tainted") is True:
+        errors.append("repair_spec_tainted")
+
+    return errors
+
+
+def _validate_receipt_record(rec: Mapping[str, Any]) -> list[str]:
+    """Validate schema, required fields, digests, taint status, and independence of a receipt."""
+    errors: list[str] = []
+    for field in _REQUIRED_RECEIPT_FIELDS:
+        if field not in rec:
+            errors.append(f"missing_field:{field}")
+            continue
+        val = rec[field]
+        if val is None or (isinstance(val, str) and not val.strip()) or (
+            isinstance(val, (list, tuple, dict)) and len(val) == 0
+        ):
+            errors.append(f"empty_field:{field}")
+
+    if rec.get("schema_version") != SCHEMA_VERSION_V1:
+        errors.append(f"unexpected_schema_version:{rec.get('schema_version')!r}")
+
+    if rec.get("fault_classification") != "defective_grader":
+        errors.append(f"unexpected_fault_classification:{rec.get('fault_classification')!r}")
+
+    if rec.get("tainted"):
+        errors.append("receipt_tainted")
+
+    if str(rec.get("status") or "").strip().lower() == "tainted":
+        errors.append("receipt_status_tainted")
+
+    if not _is_valid_digest(rec.get("expectation_digest")):
+        errors.append("invalid_expectation_digest")
+    if not _is_valid_digest(rec.get("evidence_digest")):
+        errors.append("invalid_evidence_digest")
+
+    errors.extend(
+        _validate_independence(
+            failing_builder_cid=str(rec.get("failing_builder_cid") or ""),
+            triage_source=str(rec.get("triage_source") or ""),
+            repair_spec=rec.get("repair_spec"),  # type: ignore[arg-type]
+        )
+    )
+
+    builder_family = str(rec.get("builder_model_family") or "").strip().lower()
+    grader_family = str(rec.get("grader_model_family") or "").strip().lower()
+    if builder_family and grader_family and builder_family == grader_family:
+        errors.append("same_family_non_independent")
+
+    return errors
 
 
 def _canonical_json(obj: Any) -> str:
@@ -189,6 +305,17 @@ def emit_quarantine_receipt(
     builder_cid = str(failing_builder_cid).strip()
     if not builder_cid:
         raise ValueError("failing_builder_cid must be a non-empty string")
+    if not _is_valid_digest(expectation_digest):
+        raise ValueError("expectation_digest must be a valid hex digest string (length 8..128)")
+    if not _is_valid_digest(evidence_digest):
+        raise ValueError("evidence_digest must be a valid hex digest string (length 8..128)")
+    indep_errors = _validate_independence(
+        failing_builder_cid=builder_cid,
+        triage_source=triage_source,
+        repair_spec=repair_spec,
+    )
+    if indep_errors:
+        raise ValueError(f"Independence validation failed: {', '.join(indep_errors)}")
 
     norm_targets = _coerce_target_tuple(test_targets)
     resolved = resolve_quarantine_ledger_path(repo_root=repo_root, ledger_path=ledger_path)
@@ -321,8 +448,8 @@ def verify_quarantine_ledger(
             errors.append(f"line_{line_no}:not_an_object")
             continue
 
-        if rec.get("schema_version") != SCHEMA_VERSION_V1:
-            errors.append(f"line_{line_no}:unexpected_schema_version:{rec.get('schema_version')!r}")
+        for rec_err in _validate_receipt_record(rec):
+            errors.append(f"line_{line_no}:{rec_err}")
 
         recorded_prev = str(rec.get("prev_receipt_sha256") or "")
         if recorded_prev != expected_prev:

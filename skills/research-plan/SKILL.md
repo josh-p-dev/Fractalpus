@@ -89,8 +89,14 @@ fractalpus plan-council status
 1. **AST Disjointness:** Every file/symbol cone appears in at most one lane in `plan.md` (`fractalpus architect cones`).
 2. **Graveyard & Scars Cleared:** Active scars and uninvalidated graveyard entries addressed explicitly.
 3. **Falsifiable Live Oracles (Zero `TDD_THEATER`):** Lock real CLI/E2E repro commands, hosted `jev-1.16.0` 3-outcome (`act`/`escalate`/`hold`) + `SS-09..SS-11` perturbation checks (`fractalpus perturbation audit`), and `DeliverableQAGate` (`fractalpus deliverable-qa verify`) — ban mock-tautologies, stub self-certification, and LOC-ceiling cement tests.
-4. **Honesty & Effectiveness Contract:** Plan targets real 5-state effectiveness (`attempted -> executed -> delivered -> consumed -> outcome_verified`) and distinguishes `unit_verified != live_verified`.
-5. **Board & Bucket-A Rails:** Every L2/L3 maps to `--epic <N> --issue <M>` via `fractalpus board`; zero credential/secret leaks, zero forbidden paths, zero banned models.
+4. **Mandatory Phase 1 Real-Target Feasibility Probe Gate (Fail-Closed):** Whenever a mission brief or plan references an external benchmark, evaluation suite, or Docker-based harness (e.g., `SWE-bench`, `OSWorld`, `WebArena`, `Terminal-Bench`, `GAIA`, `HumanEval`), you **MUST** run the local feasibility probe and gate before freezing `plan.md`:
+   ```bash
+   python -m fractalpus.research.feasibility_probe probe --target "<target>" --out .ops/feasibility_probe_receipt.json
+   python -m fractalpus.research.feasibility_probe gate --brief-file "<brief.md>" --plan-file "plan.md" --receipt .ops/feasibility_probe_receipt.json --json
+   ```
+   Plans proposing discrete-event simulation or synthetic proxy substitution fail closed (exit `2`) unless backed by a tamper-evident `FeasibilityProbeReceiptV1` with `real_target_feasible=false`, non-empty `blocking_reasons`, and non-empty `probe_commands`.
+5. **Honesty & Effectiveness Contract:** Plan targets real 5-state effectiveness (`attempted -> executed -> delivered -> consumed -> outcome_verified`) and distinguishes `unit_verified != live_verified`.
+6. **Board & Bucket-A Rails:** Every L2/L3 maps to `--epic <N> --issue <M>` via `fractalpus board`; zero credential/secret leaks, zero forbidden paths, zero banned models.
 
 ## 4. Phase 2 — Disjoint Build, Dual-Engine & Adversarial Verify
 1. Launch L2 -> Mode A L3 against frozen `plan.md`; optionally pair isolated disjoint worktrees via `fractalpus astra-pool run --manifest <astra_manifest.json>` (1-pass-per-PR cap for cross-family audits; see `[peer-reviewer](slashCommand;peer-reviewer)` and `[astra-sniper](slashCommand;astra-sniper)`). Rotate shifts via `fractalpus bus rebind --manifest <m> --parent-cid <cid>`.

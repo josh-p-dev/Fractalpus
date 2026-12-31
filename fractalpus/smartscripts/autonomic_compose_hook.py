@@ -9,6 +9,7 @@ Designed to be called by ``do_router`` / ``pre_invocation`` with:
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -67,6 +68,14 @@ def suggest_composition(
     try:
         if not isinstance(intent, str):
             return None
+        if isinstance(min_steps, bool) or not isinstance(min_steps, int) or min_steps < 1:
+            return None
+        if catalog is not None and (
+            isinstance(catalog, (str, bytes)) or not isinstance(catalog, Sequence)
+        ):
+            return None
+        if not isinstance(repo_root, (str, Path)):
+            return None
 
         cleaned = intent.strip()
         if _is_too_short_single_token(cleaned):
@@ -104,7 +113,18 @@ def suggest_composition(
             return None
 
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        est_cost = float(best.estimated_cost_usd)
+        est_latency = float(best.estimated_latency_ms)
+        if not (
+            math.isfinite(elapsed_ms)
+            and math.isfinite(est_cost)
+            and math.isfinite(est_latency)
+        ):
+            return None
+
         pack_ids = [n.pack_id for n in best.nodes]
+        if any(not isinstance(pid, str) or not pid.strip() for pid in pack_ids):
+            return None
         chain = " -> ".join(pack_ids)
         summary = f"Composable {len(pack_ids)}-step SmartScript ({best.strategy}): {chain}"
 
@@ -116,8 +136,8 @@ def suggest_composition(
             "pack_ids": pack_ids,
             "edges": [e.to_dict() for e in best.edges],
             "layers": [list(layer) for layer in best.layers],
-            "estimated_cost_usd": best.estimated_cost_usd,
-            "estimated_latency_ms": best.estimated_latency_ms,
+            "estimated_cost_usd": est_cost,
+            "estimated_latency_ms": est_latency,
             "solve_ms": elapsed_ms,
             "tier_used": "s0",
         }

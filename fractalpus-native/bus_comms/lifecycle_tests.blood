@@ -4074,3 +4074,69 @@ test "win83 & alias cure: retire resolves 8.3 short path or symlink alias and re
         assert !wt_list_out.stdout.contains("wt_secondary_alias")
     }
 }
+
+test "lifecycle retire --no-worktree-cleanup preserves worktree in dry-run and real retire" {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lc-no-wt-clean-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let repo_dir = std.path.join(root, "repo")
+        let wt_dir = std.path.join(root, "wt_keep_me")
+        let ops_dir = std.path.join(repo_dir, ".ops")
+        let shifts_dir = std.path.join(ops_dir, "shifts")
+        std.sys.Fs.make_dir_all(shifts_dir)?
+
+        run_git_fixture(repo_dir, ["init", "-b", "main"])?
+        run_git_fixture(repo_dir, ["config", "user.name", "Test User"])?
+        run_git_fixture(repo_dir, ["config", "user.email", "test@example.com"])?
+        write_text_file(std.path.join(repo_dir, "README.md"), "seed\n")?
+        run_git_fixture(repo_dir, ["add", "README.md"])?
+        run_git_fixture(repo_dir, ["commit", "-m", "seed"])?
+        run_git_fixture(repo_dir, ["worktree", "add", "-b", "wt-keep-branch", wt_dir.clone()])?
+        assert path_exists_quiet(wt_dir)
+
+        let card_path = std.path.join(shifts_dir, "cid-keep-wt.json")
+        let wt_json = wt_dir.replace("\\", "/")
+        write_text_file(
+            card_path,
+            "{\"conversation_id\":\"cid-keep-wt\",\"title\":\"Keep WT Card\",\"level\":\"L2\",\"status\":\"active\",\"pinned\":false,\"archived\":false,\"worktree_path\":\"$wt_json\"}",
+        )?
+
+        let rc_dry: u8 = 255u8
+        let out_dry = ""
+        let rc_real: u8 = 255u8
+        let out_real = ""
+        provide { EmptyRpcEnv, std.sys.Stdio.Capture } {
+            let (c1, o1, _) = run_lifecycle_captured_quiet([
+                "retire",
+                "--dry-run",
+                "--no-worktree-cleanup",
+                "--cid", "cid-keep-wt",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_dry = c1
+            out_dry = move o1
+            let (c2, o2, _) = run_lifecycle_captured_quiet([
+                "retire",
+                "--no-archive",
+                "--no-recursive",
+                "--no-worktree-cleanup",
+                "--cid", "cid-keep-wt",
+                "--ops-dir", ops_dir.clone(),
+                "--shifts-dir", shifts_dir.clone(),
+                "--repo-root", repo_dir.clone(),
+            ])
+            rc_real = c2
+            out_real = move o2
+        }
+        assert rc_dry == 0u8
+        assert out_dry.contains("\"would_prune_worktrees\":[]")
+        assert rc_real == 0u8
+        assert out_real.contains("\"pruned_worktrees\":0")
+        assert path_exists_quiet(wt_dir)
+        let card_after = std.sys.Fs.read_text(card_path)?
+        assert card_after.contains("\"retired\"")
+    }
+}

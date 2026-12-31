@@ -236,28 +236,118 @@ def _load_archive_cls() -> tuple[Any, Any]:
     return ArchiveEntry3D, MapElitesArchive3D
 
 
+def _quarantine_corrupt_archive(
+    archive_path: Path,
+    exc: BaseException,
+) -> dict[str, Any]:
+    """Move a corrupt archive aside and write a quarantine receipt."""
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    quarantine_path = Path(f"{archive_path}.corrupt.{ts}.quarantine")
+    size_bytes = 0
+    try:
+        size_bytes = archive_path.stat().st_size
+    except OSError:
+        pass
+    try:
+        os.replace(archive_path, quarantine_path)
+    except OSError:
+        data = archive_path.read_bytes()
+        quarantine_path.write_bytes(data)
+        with contextlib.suppress(OSError):
+            archive_path.unlink()
+    receipt = {
+        "original_path": str(archive_path),
+        "quarantine_path": str(quarantine_path),
+        "error": f"{type(exc).__name__}: {exc}",
+        "quarantined_utc": _utc_now_iso(),
+        "size_bytes": size_bytes,
+    }
+    receipt_path = Path(f"{quarantine_path}.receipt.json")
+    with contextlib.suppress(OSError):
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return receipt
+
+
 def _load_or_create_archive(
     archive_cls: Any,
     archive_path: Path | None,
     *,
     bins_per_axis: int = 4,
 ) -> Any:
-    if archive_path is not None and archive_path.is_file() and hasattr(archive_cls, "load_from_disk"):
+    if archive_path is not None and archive_path.is_file():
         try:
-            return archive_cls.load_from_disk(archive_path)
-        except Exception:
-            pass
-    return archive_cls(bins_per_axis=bins_per_axis)
+            raw_text = archive_path.read_text(encoding="utf-8")
+            raw_data = json.loads(raw_text)
+            if not isinstance(raw_data, dict):
+                raise ValueError("archive root must be a JSON object")
+            loaded_gen = int(raw_data.get("generation", 0))
+            if hasattr(archive_cls, "load_from_disk"):
+                archive = archive_cls.load_from_disk(archive_path)
+            else:
+                archive = archive_cls(bins_per_axis=bins_per_axis)
+            archive._cas_generation = loaded_gen
+            return archive
+        except Exception as exc:
+            receipt = _quarantine_corrupt_archive(archive_path, exc)
+            archive = archive_cls(bins_per_axis=bins_per_axis)
+            archive._cas_generation = 0
+            archive._quarantine_receipt = receipt
+            return archive
+    archive = archive_cls(bins_per_axis=bins_per_axis)
+    archive._cas_generation = 0
+    return archive
 
 
-def _save_archive_atomic(archive: Any, archive_path: Path) -> None:
+def _save_archive_atomic(
+    archive: Any,
+    archive_path: Path,
+    *,
+    expected_generation: int | None = None,
+) -> int:
+    """Persist archive with generation-checked atomic CAS (os.replace)."""
     archive_path.parent.mkdir(parents=True, exist_ok=True)
-    if hasattr(archive, "save_to_disk"):
-        archive.save_to_disk(archive_path)
-        return
-    tmp_path = archive_path.with_suffix(archive_path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(archive.to_dict(), indent=2) + "\n", encoding="utf-8")
-    tmp_path.replace(archive_path)
+    expected_gen = (
+        int(expected_generation)
+        if expected_generation is not None
+        else int(getattr(archive, "_cas_generation", 0))
+    )
+    if archive_path.is_file():
+        try:
+            disk_data = json.loads(archive_path.read_text(encoding="utf-8"))
+            if not isinstance(disk_data, dict):
+                raise ValueError("on-disk archive root is not a JSON object")
+            disk_gen = int(disk_data.get("generation", 0))
+        except Exception as exc:
+            raise RuntimeError(
+                f"archive_cas_unreadable_on_disk: {archive_path}: {exc}"
+            ) from exc
+        if disk_gen != expected_gen:
+            raise RuntimeError(
+                f"archive_cas_generation_mismatch: expected={expected_gen}, on_disk={disk_gen}"
+            )
+
+    next_gen = expected_gen + 1
+    payload = archive.to_dict() if hasattr(archive, "to_dict") else {}
+    if not isinstance(payload, dict):
+        raise ValueError("archive.to_dict() must return a dict")
+    payload = dict(payload)
+    payload["generation"] = next_gen
+
+    tmp_path = archive_path.parent / (
+        f".{archive_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, archive_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
+        raise
+
+    with contextlib.suppress(AttributeError, TypeError):
+        archive._cas_generation = next_gen
+    return next_gen
 
 
 def _check_immutable_before_promote(
@@ -332,6 +422,8 @@ class ShadowCycleReport:
     rejected_count: int
     inconclusive_count: int
     created_utc: str
+    archive_persisted: bool = True
+    archive_persist_error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -345,6 +437,8 @@ class ShadowCycleReport:
             "rejected_count": self.rejected_count,
             "inconclusive_count": self.inconclusive_count,
             "created_utc": self.created_utc,
+            "archive_persisted": self.archive_persisted,
+            "archive_persist_error": self.archive_persist_error,
         }
 
 
@@ -768,11 +862,14 @@ class ShadowRSIDaemon:
                 )
             )
 
+        archive_persisted = True
+        archive_persist_error = ""
         if not dry_run and resolved_archive_path is not None:
             try:
                 _save_archive_atomic(archive, resolved_archive_path)
-            except Exception:
-                pass
+            except Exception as exc:
+                archive_persisted = False
+                archive_persist_error = str(exc)
 
         promoted_count = sum(1 for p in proposals if p.verdict == "PROMOTE")
         rejected_count = sum(1 for p in proposals if p.verdict == "REJECT")
@@ -789,6 +886,8 @@ class ShadowRSIDaemon:
             rejected_count=rejected_count,
             inconclusive_count=inconclusive_count,
             created_utc=created_utc,
+            archive_persisted=archive_persisted,
+            archive_persist_error=archive_persist_error,
         )
 
         if not dry_run and output_dir is not None:
@@ -866,6 +965,7 @@ class ShadowRSIDaemon:
         )
         cycle_effective = (
             (not dry_run)
+            and archive_persisted
             and (report.record_count > 0)
             and (report.promoted_count > 0 or report.rejected_count > 0)
         )
@@ -879,11 +979,11 @@ class ShadowRSIDaemon:
                 after=(
                     f"cycle={cycle_id}:promoted={promoted_count}"
                     f":rejected={rejected_count}:inconclusive={inconclusive_count}"
-                    f":proposals={len(proposals)}"
+                    f":proposals={len(proposals)}:archive_persisted={archive_persisted}"
                 ),
                 receipt_id=cycle_id,
                 effective=cycle_effective,
-                crashed=False,
+                crashed=not archive_persisted,
                 provenance="live_execution",
                 dry_run=False,
                 ops_dir=derived_ops_dir,
@@ -897,6 +997,8 @@ class ShadowRSIDaemon:
                     "inconclusive_count": inconclusive_count,
                     "generations": num_generations,
                     "dry_run": False,
+                    "archive_persisted": archive_persisted,
+                    "archive_persist_error": archive_persist_error,
                 },
             )
 

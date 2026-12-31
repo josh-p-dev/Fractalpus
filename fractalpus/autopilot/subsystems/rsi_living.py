@@ -17,7 +17,17 @@ from typing import Any
 
 from fractalpus.quality import astra_scar_ingestor
 from fractalpus.rsi._io import suppress_rsi_telemetry
+from fractalpus.rsi.autonomous_loop_state import (
+    DEFAULT_LOOP_STATE_REL_PATH,
+    RSILoopPhase,
+    advance_loop_state,
+    is_scar_quarantined,
+    load_loop_state,
+    record_scar_oscillation,
+)
+from fractalpus.rsi.autopr import is_tier2_allowlisted
 from fractalpus.rsi.daemon import ShadowRSIDaemon
+from fractalpus.rsi.friction_gate_synthesizer import synthesize_pre_merge_gates
 from fractalpus.rsi.pareto_evolver import (
     enforce_mutation_firewall,
     harvest_execution_traces,
@@ -176,17 +186,82 @@ def _maybe_run_pending_tournament(
     }
 
 
+def _scar_identity(scar: Mapping[str, Any]) -> tuple[str, str]:
+    """Extract ``(scar_fingerprint, touched_glob)`` from a triaged scar mapping."""
+    fingerprint = str(
+        scar.get("fingerprint")
+        or scar.get("scar_id")
+        or scar.get("id")
+        or scar.get("signature")
+        or "unknown"
+    )
+    globs = scar.get("target_globs") or scar.get("touched_globs") or ()
+    if isinstance(globs, (list, tuple)) and globs:
+        touched_glob = str(globs[0])
+    else:
+        touched_glob = str(scar.get("touched_glob") or scar.get("path") or "*")
+    return fingerprint, touched_glob
+
+
+def _dispatch_actionable_scars(
+    *,
+    ops_dir: Path,
+    actionable_scars: list[Mapping[str, Any]],
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Optionally synthesize pre-merge gates and check Tier-2 allowlist for actionable scars."""
+    if dry_run or not actionable_scars:
+        return {
+            "status": "skipped" if dry_run else "idle",
+            "actionable_count": len(actionable_scars),
+            "tier2_allowlisted_targets": [],
+            "synthesized_gates_count": 0,
+        }
+
+    allowlisted_targets: list[str] = []
+    for scar in actionable_scars:
+        _, touched_glob = _scar_identity(scar)
+        if (
+            touched_glob != "*"
+            and is_tier2_allowlisted(touched_glob)
+            and touched_glob not in allowlisted_targets
+        ):
+            allowlisted_targets.append(touched_glob)
+
+    synthesized_gates_count = 0
+    if ops_dir.is_dir():
+        try:
+            synth = synthesize_pre_merge_gates(
+                [ops_dir],
+                min_occurrences=2,
+                ops_dir=ops_dir,
+            )
+            synthesized_gates_count = int(synth.get("synthesized_count", 0))
+        except Exception:  # noqa: BLE001
+            synthesized_gates_count = 0
+
+    return {
+        "status": "dispatched",
+        "actionable_count": len(actionable_scars),
+        "tier2_allowlisted_targets": allowlisted_targets,
+        "synthesized_gates_count": synthesized_gates_count,
+    }
+
+
 def run_rsi_living_tick(
     repo_root: Path | str,
     config: Mapping[str, Any] | None = None,
     *,
     dry_run: bool | None = None,
+    live_triage: bool | None = None,
 ) -> dict[str, Any]:
     """Execute one living RSI tick across mining, triage, guards, brief, and scars."""
     repo_path = Path(repo_root).resolve()
     ops_dir = repo_path / ".ops"
     rsi_dir = repo_path / RSI_DIR_REL_PATH
+    loop_state_path = repo_path / DEFAULT_LOOP_STATE_REL_PATH
     now_iso = _utc_iso()
+    cycle_id = f"rsi-{now_iso}"
 
     if dry_run is not None:
         effective_dry_run = bool(dry_run)
@@ -194,6 +269,22 @@ def run_rsi_living_tick(
         effective_dry_run = bool(config.get("dry_run", False))
     else:
         effective_dry_run = False
+
+    if live_triage is not None:
+        effective_live_triage = bool(live_triage)
+    elif isinstance(config, Mapping) and "live_triage" in config and config.get("live_triage") is not None:
+        effective_live_triage = bool(config.get("live_triage"))
+    else:
+        effective_live_triage = not effective_dry_run
+
+    loop_state, quarantine_receipt = load_loop_state(loop_state_path)
+    if not effective_dry_run:
+        loop_state = advance_loop_state(
+            loop_state_path,
+            next_phase=RSILoopPhase.OBSERVE,
+            cycle_id=cycle_id,
+            detail={"dry_run": effective_dry_run, "live_triage": effective_live_triage},
+        )
 
     telemetry_ctx: contextlib.AbstractContextManager[Any] = (
         suppress_rsi_telemetry() if effective_dry_run else contextlib.nullcontext()
@@ -231,7 +322,55 @@ def run_rsi_living_tick(
         findings = list(classified.get("findings") or [])
 
         scars = build_scars(findings, generated_utc=now_iso)
-        triaged_scars = triage_scars(scars, live=False)
+        triaged_scars = triage_scars(scars, live=effective_live_triage)
+
+        if not effective_dry_run:
+            loop_state = advance_loop_state(
+                loop_state_path,
+                next_phase=RSILoopPhase.DIAGNOSE,
+                cycle_id=cycle_id,
+                detail={
+                    "findings_count": len(findings),
+                    "scars_count": len(triaged_scars),
+                    "live_triage": effective_live_triage,
+                },
+            )
+
+        actionable_scars: list[Mapping[str, Any]] = []
+        quarantined_scar_keys: list[str] = []
+        for scar in triaged_scars:
+            if not isinstance(scar, Mapping):
+                continue
+            fp, glob = _scar_identity(scar)
+            if is_scar_quarantined(loop_state, scar_fingerprint=fp, touched_glob=glob):
+                quarantined_scar_keys.append(f"{fp}::{glob}")
+                continue
+            if scar.get("oscillated") is True:
+                osc = record_scar_oscillation(
+                    loop_state,
+                    scar_fingerprint=fp,
+                    touched_glob=glob,
+                )
+                if osc.get("quarantined"):
+                    quarantined_scar_keys.append(f"{fp}::{glob}")
+                    continue
+            actionable_scars.append(scar)
+
+        dispatch_summary = _dispatch_actionable_scars(
+            ops_dir=ops_dir,
+            actionable_scars=actionable_scars,
+            dry_run=effective_dry_run,
+        )
+        if not effective_dry_run and actionable_scars:
+            loop_state = advance_loop_state(
+                loop_state_path,
+                next_phase=RSILoopPhase.DISPATCH,
+                cycle_id=cycle_id,
+                detail={
+                    "actionable_scars_count": len(actionable_scars),
+                    "quarantined_scars_count": len(quarantined_scar_keys),
+                },
+            )
 
         code_guards = compile_code_guards(
             findings,
@@ -316,6 +455,16 @@ def run_rsi_living_tick(
             "disjointness_verified": bool(plan.get("disjointness_verified", False)),
         },
         "borax_tournament": tournament_state,
+        "live_triage": effective_live_triage,
+        "loop_state": {
+            "path": DEFAULT_LOOP_STATE_REL_PATH.as_posix(),
+            "phase": loop_state.phase,
+            "generation": loop_state.generation,
+            "cycle_id": loop_state.cycle_id,
+            "quarantined_scars_count": len(quarantined_scar_keys),
+            "corrupt_state_quarantined": quarantine_receipt is not None,
+        },
+        "dispatch": dispatch_summary,
         "persisted_files": [],
     }
 

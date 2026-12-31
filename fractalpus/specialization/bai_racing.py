@@ -118,6 +118,55 @@ def parse_bai_arm_key(arm_id: str) -> tuple[str, str, str]:
     return (str(arm_id).strip(), "unscoped", "unscoped")
 
 
+def _validate_finite_reward(value: Any, *, field_name: str = "score") -> float:
+    """Validate that a reward/score is a finite numeric value (rejecting bool/NaN/Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(  # noqa: TRY004
+            f"{field_name} must be a finite number (not bool), got {value!r}"
+        )
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return val
+
+
+def _validate_bai_hyperparams(
+    *,
+    alpha: Any,
+    rho: Any,
+    sigma: Any | None = None,
+    epsilon: Any = 0.0,
+) -> tuple[float, float, float | None, float]:
+    """Fail-closed validation for BAI hyperparameters (rejecting bool/non-finite/out-of-range)."""
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")  # noqa: TRY004
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or not (0.0 < alpha_f < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+
+    if isinstance(rho, bool) or not isinstance(rho, (int, float)):
+        raise ValueError(f"rho must be finite and > 0, got {rho!r}")  # noqa: TRY004
+    rho_f = float(rho)
+    if not math.isfinite(rho_f) or rho_f <= 0.0:
+        raise ValueError(f"rho must be finite and > 0, got {rho!r}")
+
+    sigma_f: float | None = None
+    if sigma is not None:
+        if isinstance(sigma, bool) or not isinstance(sigma, (int, float)):
+            raise ValueError(f"sigma must be finite and > 0, got {sigma!r}")
+        sigma_f = float(sigma)
+        if not math.isfinite(sigma_f) or sigma_f <= 0.0:
+            raise ValueError(f"sigma must be finite and > 0, got {sigma!r}")
+
+    if isinstance(epsilon, bool) or not isinstance(epsilon, (int, float)):
+        raise ValueError(f"epsilon must be finite and >= 0, got {epsilon!r}")  # noqa: TRY004
+    epsilon_f = float(epsilon)
+    if not math.isfinite(epsilon_f) or epsilon_f < 0.0:
+        raise ValueError(f"epsilon must be finite and >= 0, got {epsilon!r}")
+
+    return alpha_f, rho_f, sigma_f, epsilon_f
+
+
 def normal_mixture_cs_width(
     n: int,
     *,
@@ -129,20 +178,28 @@ def normal_mixture_cs_width(
 
         w(n) = sigma * sqrt(((n + rho) / n^2) * ln((n + rho) / (rho * delta_prime^2)))
     """
-    if n < 1:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
         raise ValueError(f"n must be >= 1, got {n!r}")
-    if not math.isfinite(sigma) or sigma <= 0.0:
+    if isinstance(sigma, bool) or not isinstance(sigma, (int, float)) or not math.isfinite(float(sigma)) or float(sigma) <= 0.0:
         raise ValueError(f"sigma must be finite and > 0, got {sigma!r}")
-    if not math.isfinite(rho) or rho <= 0.0:
+    if isinstance(rho, bool) or not isinstance(rho, (int, float)) or not math.isfinite(float(rho)) or float(rho) <= 0.0:
         raise ValueError(f"rho must be finite and > 0, got {rho!r}")
-    if not math.isfinite(delta_prime) or not (0.0 < delta_prime < 1.0):
+    if (
+        isinstance(delta_prime, bool)
+        or not isinstance(delta_prime, (int, float))
+        or not math.isfinite(float(delta_prime))
+        or not (0.0 < float(delta_prime) < 1.0)
+    ):
         raise ValueError(f"delta_prime must be in (0, 1), got {delta_prime!r}")
 
     n_f = float(n)
-    log_arg = (n_f + rho) / (rho * (delta_prime * delta_prime))
+    sigma_f = float(sigma)
+    rho_f = float(rho)
+    dp_f = float(delta_prime)
+    log_arg = (n_f + rho_f) / (rho_f * (dp_f * dp_f))
     if log_arg <= 1.0:
         return 0.0
-    return sigma * math.sqrt(((n_f + rho) / (n_f * n_f)) * math.log(log_arg))
+    return sigma_f * math.sqrt(((n_f + rho_f) / (n_f * n_f)) * math.log(log_arg))
 
 
 def calibrate_sigma_from_pilot(samples: Sequence[float] | Mapping[str, Sequence[float]]) -> float:
@@ -688,14 +745,13 @@ class NormalMixtureBAIRacer:
         enforce_placebo: bool = False,
         negative_ledger_path: str | Path | None = None,
     ) -> None:
-        if not math.isfinite(sigma) or sigma <= 0.0:
-            raise ValueError(f"sigma must be finite and > 0, got {sigma!r}")
-        if not math.isfinite(rho) or rho <= 0.0:
-            raise ValueError(f"rho must be finite and > 0, got {rho!r}")
-        if not math.isfinite(alpha) or not (0.0 < alpha < 1.0):
-            raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
-        if not math.isfinite(epsilon) or epsilon < 0.0:
-            raise ValueError(f"epsilon must be finite and >= 0, got {epsilon!r}")
+        alpha_f, rho_f, sigma_f, epsilon_f = _validate_bai_hyperparams(
+            alpha=alpha,
+            rho=rho,
+            sigma=sigma,
+            epsilon=epsilon,
+        )
+        assert sigma_f is not None
 
         if enforce_placebo:
             if placebo_arm_id is None:
@@ -718,10 +774,10 @@ class NormalMixtureBAIRacer:
         if not ordered:
             raise ValueError("arm_ids must contain at least one arm")
 
-        self.sigma: float = float(sigma)
-        self.rho: float = float(rho)
-        self.alpha: float = float(alpha)
-        self.epsilon: float = float(epsilon)
+        self.sigma: float = sigma_f
+        self.rho: float = rho_f
+        self.alpha: float = alpha_f
+        self.epsilon: float = epsilon_f
         self.enforce_placebo: bool = bool(enforce_placebo)
         self.placebo_arm_id: str | None = resolved_placebo
         self.negative_ledger_path: Path | None = (
@@ -949,9 +1005,7 @@ class NormalMixtureBAIRacer:
         """Record one live observation for ``arm_id`` and run anytime-valid elimination."""
         if arm_id not in self._arms:
             raise KeyError(f"Unknown arm_id: {arm_id!r}")
-        val = float(score)
-        if isinstance(score, bool) or not math.isfinite(val):
-            raise ValueError(f"score must be a finite float, got {score!r}")
+        val = _validate_finite_reward(score, field_name="score")
 
         obs_id = str(observation_id or "").strip()
         recorded_ids: set[str] = getattr(self, "_recorded_observation_ids", set())
@@ -1305,28 +1359,39 @@ def race_specialist_variants(
     if not variant_scores:
         raise ValueError("variant_scores must contain at least one variant")
 
-    if sigma is None:
-        calibrated = calibrate_sigma_from_pilot(variant_scores)
+    alpha_f, rho_f, sigma_f, epsilon_f = _validate_bai_hyperparams(
+        alpha=alpha,
+        rho=rho,
+        sigma=sigma,
+        epsilon=epsilon,
+    )
+
+    score_lists: dict[str, list[float]] = {
+        str(k): [
+            _validate_finite_reward(v, field_name=f"variant_scores[{k!r}]")
+            for v in seq
+        ]
+        for k, seq in variant_scores.items()
+    }
+
+    if sigma_f is None:
+        calibrated = calibrate_sigma_from_pilot(score_lists)
         effective_sigma = (
             float(calibrated) if (math.isfinite(calibrated) and calibrated > 0.0) else 0.5
         )
     else:
-        effective_sigma = float(sigma)
+        effective_sigma = sigma_f
 
     racer = NormalMixtureBAIRacer(
-        list(variant_scores.keys()),
+        list(score_lists.keys()),
         sigma=effective_sigma,
-        rho=rho,
-        alpha=alpha,
-        epsilon=epsilon,
+        rho=rho_f,
+        alpha=alpha_f,
+        epsilon=epsilon_f,
         placebo_arm_id=placebo_arm_id,
         enforce_placebo=enforce_placebo,
         negative_ledger_path=negative_ledger_path,
     )
-
-    score_lists: dict[str, list[float]] = {
-        str(k): [float(v) for v in seq] for k, seq in variant_scores.items()
-    }
     max_len = max((len(seq) for seq in score_lists.values()), default=0)
     evaluations_used = 0
 

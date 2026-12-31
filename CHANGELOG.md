@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.6] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 UX & feedback reliability cures, Ghost Hands Wave 2 Phase B consolidation & Stage A live proofs, and Swarm-ASI W1-2 / W2-1 / W2-2 / W3-2 & CI fixes (12 merged commits since `v5.21.5`, `1eae534b..8628b291`).
+
+### Fixed — P0 UX & Feedback Reliability
+- **README Box A+Z Auto-Invoke Syntax (`#5622`, `#5638`):** Enforced Box A+Z auto-invoke syntax inside prompt boxes, and replaced `--interactive` with 3-question non-interactive init in README Step 1 (`#5606`).
+- **`/fractalpus-feedback` 5-Layer Cure (`#5618`, `#5639`):** Wired CLI `interview`/`draft`/`list` subcommands, `SKILL.md` flags, SmartScript pack, v5.21 `.ops/` signals, and strict `repo_slug` redactor.
+- **Downstream Ergonomics & Vitals (`#5619`, `#5629`):** Fixed `/pp` auto-invoke discovery, `org_vitals` `gh_check` kwarg, and `auto_upgrade_cmd` lazy import.
+
+### Added & Changed — Ghost Hands Wave 2 & Stage A
+- **Wave 2 Phase B Consolidation (`#5511`, `#5605`):** Consolidated `safety_walls`, `orchestrator`, and `__init__` while exorcising legacy sprawl to `<10` core modules.
+- **Stage A Live Proofs (`#5510`, `#5620`; `#5512`, `#5617`):** Added StageA-1 cold unseen-app live execution proof and StageA-2 superlinear telemetry benchmark & making-of mosaic pack.
+
+### Added & Fixed — Swarm-ASI & CI
+- **Swarm-ASI W1-2 (`#5584`, `#5603`):** Direct Mode-A L3 sniper fast-lane, null-safe topology guard, and timeout write-cone fencing.
+- **Swarm-ASI W2-1 (`#5588`, `#5621`):** Autonomous closed-loop RSI state machine, live Jev triage, anti-pendulum, and scar non-resurrection.
+- **Swarm-ASI W2-2 (`#5589`, `#5607`):** Atomic live hot-swap, serving-process epoch ack, `plugin_lock` recovery, and canary rollback.
+- **Swarm-ASI W3-2 (`#5591`, `#5640`):** Unattended 60m autonomous RSI proof crucible and honesty ladder receipt.
+- **CI (`#5608`, `#5616`):** Disabled `setup-python` pip cache on docs-only PRs.
+
 ## [5.21.5] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, completing the UX Overhaul (`#5573` — 5/5) and Ghost Hands Wave 2 Phase A (`#5505` — 3/3) alongside 4/5 landed Swarm-ASI Wave 1 (`#5570`) milestones (12 merged commits since `v5.21.4`, `e007f672..4986ba2a`).

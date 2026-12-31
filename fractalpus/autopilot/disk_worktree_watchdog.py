@@ -894,6 +894,21 @@ class DiskWorktreeWatchdog:
             errors=errors,
         )
 
+    def reap_via_safe_reaper(
+        self,
+        *,
+        dry_run: bool = False,
+        base_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Delegate safe stale-worktree reaping to doctor_cells.worktrees_shifts."""
+        from fractalpus.doctor_cells.worktrees_shifts import reap_stale_worktrees
+
+        return reap_stale_worktrees(
+            self.repo_root,
+            base_ref=base_ref,
+            dry_run=dry_run,
+        )
+
 
 __all__ = [
     "DEFAULT_MIN_AGE_SECONDS",

@@ -404,8 +404,11 @@ class LedgerEntry:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LedgerEntry:
+        raw_seq = data["seq"]
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int):
+            raise ValueError(f"seq must be an integer, got {type(raw_seq).__name__}")
         return cls(
-            seq=int(data["seq"]),
+            seq=raw_seq,
             timestamp_utc=str(data["timestamp_utc"]),
             action_type=str(data["action_type"]),
             actor=str(data["actor"]),
@@ -710,7 +713,7 @@ def _cross_process_lock(lock_path: Path, timeout_s: float = 10.0) -> Iterator[No
             except OSError:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(
-                        f"Timed out acquiring ledger lock {lock_path} after {timeout_s}s"
+                        f"Timed out acquiring ledger lock {lock_path.name} after {timeout_s}s"
                     )
                 time.sleep(0.01)
         yield
@@ -826,7 +829,7 @@ class MerkleProvenanceLedger:
                 obj = json.loads(stripped)
             except json.JSONDecodeError as exc:
                 raise ValueError(
-                    f"Corrupt JSON on line {line_no} of {self.path}: {exc}"
+                    f"Corrupt JSON on line {line_no} of {self.path.name}: {exc}"
                 ) from exc
             entries.append(LedgerEntry.from_dict(obj))
         return entries
@@ -1286,7 +1289,7 @@ def append_hook_provenance_receipt(
                     obj = json.loads(stripped)
                 except json.JSONDecodeError as exc:
                     raise ValueError(
-                        f"Corrupt JSON on line {line_no} of {path}: {exc}"
+                        f"Corrupt JSON on line {line_no} of {path.name}: {exc}"
                     ) from exc
                 all_leaves.append(str(obj["leaf_hash"]))
                 prev_entry_hash = str(obj["entry_hash"])

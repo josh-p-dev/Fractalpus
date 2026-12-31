@@ -280,6 +280,7 @@ def _verify_entry_line(
     expected_seq: int,
     prev_entry_hash: str,
     frontier: MerkleFrontier,
+    seen_entry_hashes: set[str] | None = None,
 ) -> tuple[str | None, str | None, LedgerAuditResult | None]:
     """Validate one JSONL ledger line against chain state and Merkle frontier.
 
@@ -318,6 +319,9 @@ def _verify_entry_line(
         )
 
     if entry.seq != expected_seq:
+        seq_kind = (
+            "replayed/duplicate" if entry.seq < expected_seq else "skipped/non-contiguous"
+        )
         return (
             None,
             None,
@@ -326,7 +330,10 @@ def _verify_entry_line(
                 entry_count=expected_seq,
                 merkle_root=frontier.root(),
                 failure_seq=expected_seq,
-                reason=f"non-monotonic seq: expected {expected_seq}, got {entry.seq}",
+                reason=(
+                    f"non-monotonic seq ({seq_kind}): "
+                    f"expected {expected_seq}, got {entry.seq}"
+                ),
             ),
         )
 
@@ -378,6 +385,21 @@ def _verify_entry_line(
             ),
         )
 
+    if seen_entry_hashes is not None:
+        if entry.entry_hash in seen_entry_hashes:
+            return (
+                None,
+                None,
+                LedgerAuditResult(
+                    valid=False,
+                    entry_count=expected_seq,
+                    merkle_root=frontier.root(),
+                    failure_seq=expected_seq,
+                    reason=f"duplicate entry_hash (replay) at seq {expected_seq}",
+                ),
+            )
+        seen_entry_hashes.add(entry.entry_hash)
+
     expected_root = frontier.append(recomputed_leaf)
     if entry.merkle_root != expected_root:
         return (
@@ -407,6 +429,7 @@ def _verify_ledger_stream(
     """Stream and verify a JSONL provenance ledger in O(log N) memory."""
     prev_entry_hash = GENESIS_HASH
     frontier = MerkleFrontier()
+    seen_entry_hashes: set[str] = set()
     entry_count = 0
 
     with path.open("rb") as fh:
@@ -433,6 +456,7 @@ def _verify_ledger_stream(
                 expected_seq=entry_count,
                 prev_entry_hash=prev_entry_hash,
                 frontier=frontier,
+                seen_entry_hashes=seen_entry_hashes,
             )
             if err is not None:
                 return err, prev_entry_hash
@@ -534,7 +558,7 @@ def verify_ledger_file(
             entry_count=0,
             merkle_root=EMPTY_TREE_ROOT,
             failure_seq=None,
-            reason=f"ledger file not found: {path}",
+            reason=f"ledger file not found: {path.name}",
         )
 
     if expected_checkpoint is not None:
@@ -625,7 +649,7 @@ def _verify_ledger_incremental(
                     entry_count=0,
                     merkle_root=EMPTY_TREE_ROOT,
                     failure_seq=None,
-                    reason=f"ledger file not found: {path}",
+                    reason=f"ledger file not found: {path.name}",
                 ),
                 None,
             )
@@ -650,7 +674,7 @@ def _verify_ledger_incremental(
                 entry_count=0,
                 merkle_root=EMPTY_TREE_ROOT,
                 failure_seq=None,
-                reason=f"ledger file not found: {path}",
+                reason=f"ledger file not found: {path.name}",
             ),
             None,
         )
@@ -685,6 +709,7 @@ def _verify_ledger_incremental(
 
     frontier = MerkleFrontier()
     prev_entry_hash = GENESIS_HASH
+    seen_entry_hashes: set[str] = set()
     entry_count = 0
     bytes_read = 0
 
@@ -724,6 +749,7 @@ def _verify_ledger_incremental(
                 expected_seq=entry_count,
                 prev_entry_hash=prev_entry_hash,
                 frontier=frontier,
+                seen_entry_hashes=seen_entry_hashes,
             )
             if err is not None:
                 return err, None
@@ -798,6 +824,7 @@ def _verify_ledger_incremental(
                 expected_seq=entry_count,
                 prev_entry_hash=prev_entry_hash,
                 frontier=frontier,
+                seen_entry_hashes=seen_entry_hashes,
             )
             if err is not None:
                 return err, None
@@ -855,6 +882,8 @@ def verify_slsa_bundle(bundle: Mapping[str, Any]) -> VerificationResult:
             reason="mismatch between entries count and inclusion_proofs count",
         )
 
+    seen_seqs: set[int] = set()
+    seen_entry_hashes: set[str] = set()
     for idx, (raw_entry, raw_proof) in enumerate(zip(entries, proofs)):
         try:
             entry = LedgerEntry.from_dict(raw_entry)
@@ -864,6 +893,21 @@ def verify_slsa_bundle(bundle: Mapping[str, Any]) -> VerificationResult:
                 valid=False,
                 reason=f"malformed entry/proof at bundle index {idx}: {exc}",
             )
+
+        if entry.seq in seen_seqs:
+            return VerificationResult(
+                valid=False,
+                reason=f"duplicate seq (replay) in bundle at seq {entry.seq}",
+                details={"seq": entry.seq},
+            )
+        if entry.entry_hash in seen_entry_hashes:
+            return VerificationResult(
+                valid=False,
+                reason=f"duplicate entry_hash (replay) in bundle at seq {entry.seq}",
+                details={"seq": entry.seq},
+            )
+        seen_seqs.add(entry.seq)
+        seen_entry_hashes.add(entry.entry_hash)
 
         recomputed_leaf = hash_leaf(entry.core_dict())
         if recomputed_leaf != entry.leaf_hash:

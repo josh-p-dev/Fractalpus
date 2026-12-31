@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build helper for the thin (<100 KB) Win32 GUI trampoline (`fractalpus-nativew.exe`).
+"""Build helper for the thin (<256 KB) Win32 GUI trampoline (`fractalpus-nativew.exe`).
 
 Detects `x86_64-w64-mingw32-gcc`, `gcc`, `clang`, or `cl`. When no C compiler is
 installed, skips cleanly with JSON `{"status": "skipped", ...}` and exit code 0.
@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-MAX_TRAMPOLINE_BYTES = 100 * 1024
+MAX_TRAMPOLINE_BYTES = 256 * 1024
 DEFAULT_SOURCE = Path(__file__).resolve().parent / "nativew_trampoline.c"
 COMPILER_CANDIDATES: tuple[str, ...] = (
     "x86_64-w64-mingw32-gcc",

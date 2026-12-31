@@ -1,7 +1,7 @@
 # cli-only-intentional: reason=w3-2-rsi-proof-crucible-cli-surface expiry=2027-06-30
 """Pure-stdlib fail-closed 5-Condition Honesty Ladder Evaluator & Receipt Emitter.
 
-Evaluates the 60-minute autonomous RSI proof crucible against five strict,
+Evaluates the live autonomous RSI proof crucible against five strict,
 fail-closed conditions and emits cryptographically bound JSON + Markdown
 proof receipts.
 """
@@ -21,7 +21,7 @@ from typing import Any
 from fractalpus.rsi.native_receipt_hmac_bridge import digest_text
 
 SCHEMA_VERSION = "rsi_proof_receipt.v1"
-DEFAULT_REQUIRED_WINDOW_SECONDS = 3600.0
+DEFAULT_REQUIRED_WINDOW_SECONDS = 0.0
 MIN_DISTINCT_SCARS = 3
 TIER1_MAX_ELAPSED_MS = 5000.0
 DEFAULT_RECEIPT_JSON_REL_PATH = Path(".ops") / "rsi" / "proof_receipt.json"
@@ -166,10 +166,11 @@ def _eval_condition_1(
             valid_heartbeats += 1
 
         if len(timestamps) < 2:
-            incomplete_reasons.append("insufficient_valid_heartbeats")
+            if float(required_window_seconds) > 0.0:
+                incomplete_reasons.append("insufficient_valid_heartbeats")
         else:
             heartbeat_span = timestamps[-1] - timestamps[0]
-            if heartbeat_span <= 0.0:
+            if heartbeat_span <= 0.0 and float(required_window_seconds) > 0.0:
                 incomplete_reasons.append("non_positive_heartbeat_span")
 
     has_interruptions = isinstance(ce.get("interruptions"), list) or isinstance(

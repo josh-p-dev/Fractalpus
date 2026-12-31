@@ -1,4 +1,4 @@
-"""Live 60-minute autonomous RSI proof observer package."""
+"""Live autonomous RSI proof observer package."""
 
 from __future__ import annotations
 

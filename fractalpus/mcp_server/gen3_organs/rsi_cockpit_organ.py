@@ -10,7 +10,7 @@ from fractalpus.rsi_cockpit.live_proof_observer import observe_live_rsi_proof
 
 ORGAN_META: dict[str, Any] = {
     "name": "rsi_cockpit",
-    "description": "RSI cockpit status, live 60-min proof observer, and compounding snapshot.",
+    "description": "RSI cockpit status, live proof observer, and compounding snapshot.",
     "priority": 30,
     "tags": ("rsi", "cockpit", "metrics", "proof"),
 }

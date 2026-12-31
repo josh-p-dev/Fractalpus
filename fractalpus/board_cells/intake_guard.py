@@ -19,6 +19,7 @@ Design notes:
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Mapping, Sequence
@@ -260,6 +261,8 @@ def guard_outgoing_payload(
     home-directory path/username, or private-vault path raises
     ``IntakeGuardError`` listing only rule category names (zero leaked values).
     """
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError("action must be a non-empty string")
     result = scrub_payload(title, body)
     if block_on_violation and result.redactions:
         cats = ", ".join(result.redactions)
@@ -289,6 +292,21 @@ def _tokenize(text: str) -> frozenset[str]:
     return frozenset(t for t in tokens if t not in _STOPWORDS)
 
 
+def _parse_positive_int(value: Any) -> int | None:
+    """Return a positive ``int`` if ``value`` is a strict positive integer, else ``None``."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or not stripped.isdigit():
+            return None
+        parsed = int(stripped)
+        return parsed if parsed > 0 else None
+    return None
+
+
 def _fallback_dedup_candidates(
     title: str,
     body: str,
@@ -301,12 +319,10 @@ def _fallback_dedup_candidates(
     target_tokens = _tokenize(f"{title} {body}")
     candidates: list[dict[str, Any]] = []
     for issue in existing_issues:
-        raw_num = issue.get("number")
-        if raw_num is None:
+        if not isinstance(issue, Mapping):
             continue
-        try:
-            num = int(raw_num)
-        except (TypeError, ValueError):
+        num = _parse_positive_int(issue.get("number"))
+        if num is None:
             continue
         ex_title = str(issue.get("title") or "")
         ex_body = str(issue.get("body") or "")
@@ -342,6 +358,8 @@ def fetch_open_issues_for_dedup(
     """Best-effort fetch of open issues via ``run_gh_fn`` for Gear 1 dedup."""
     if not run_gh_fn or not repo:
         return []
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive integer")
     try:
         raw = run_gh_fn(
             [
@@ -352,7 +370,7 @@ def fetch_open_issues_for_dedup(
                 "--state",
                 "open",
                 "--limit",
-                str(max(1, int(limit))),
+                str(limit),
                 "--json",
                 "number,title,body,url,labels",
             ]
@@ -361,7 +379,12 @@ def fetch_open_issues_for_dedup(
             return []
         parsed = json.loads(raw)
         if isinstance(parsed, list):
-            return [item for item in parsed if isinstance(item, Mapping)]
+            return [
+                dict(item)
+                for item in parsed
+                if isinstance(item, Mapping)
+                and _parse_positive_int(item.get("number")) is not None
+            ]
         return []
     except Exception:
         return []
@@ -385,8 +408,20 @@ def check_duplicate_before_create(
     ``jev-1.16.0`` is unkeyed or unavailable. Raises ``DuplicateIssueError`` when
     a duplicate is detected unless ``allow_duplicate=True``.
     """
+    if not isinstance(title, str) or not isinstance(body, str):
+        raise TypeError("title and body must be strings")
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(threshold)
+        or not (0.0 <= float(threshold) <= 1.0)
+    ):
+        raise ValueError("threshold must be a finite number in [0.0, 1.0]")
+    if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0:
+        raise ValueError("top_n must be a positive integer")
+
     issues: list[Mapping[str, Any]] = (
-        list(existing_issues)
+        [item for item in existing_issues if isinstance(item, Mapping)]
         if existing_issues is not None
         else fetch_open_issues_for_dedup(repo, run_gh_fn=run_gh_fn)
     )

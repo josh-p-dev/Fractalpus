@@ -2251,6 +2251,18 @@ def _copy_plugin_tree(
         raise RuntimeError(
             f"Failed to stamp absolute Python in staged hooks.json: {stamp_res.get('error')}"
         )
+    try:
+        from fractalpus.native_cutover.hooks_rewriter import (
+            maybe_auto_cutover_hooks_json,
+        )
+
+        maybe_auto_cutover_hooks_json(
+            staged_hooks_json,
+            expected_version=version,
+            python_exe=python_exe or sys.executable,
+        )
+    except (ImportError, OSError, ValueError, RuntimeError):
+        pass
 
     marker_payload = {
         "managed": True,

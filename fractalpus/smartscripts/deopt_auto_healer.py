@@ -13,6 +13,7 @@ Refuses unsafe/unknown causes and tracked-file mutations fail-closed.
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import time
@@ -78,22 +79,34 @@ def scrub_machine_paths_from_slug(raw_slug: str) -> str:
     return cleaned or "unnamed-skill"
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Return True iff ``value`` is a non-bool int/float and finite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
 def compute_recommended_timeout_s(
     steps: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
     *,
     base_timeout_s: float = 15.0,
 ) -> float:
     """Compute a bounded ``recommended_timeout_s`` from step definitions using ``enumerate(steps)``."""
+    if not _is_finite_number(base_timeout_s) or float(base_timeout_s) <= 0.0:
+        raise ValueError(f"base_timeout_s must be a positive finite number, got {base_timeout_s!r}")
     total = float(base_timeout_s)
     if steps:
         for step_idx, step in enumerate(steps):
             _idx = step.get("step_index", step_idx)
-            step_t = step.get("timeout_s") or step.get("timeout_sec")
-            if isinstance(step_t, (int, float)) and not isinstance(step_t, bool) and step_t > 0:
+            step_t = step.get("timeout_s") if "timeout_s" in step else step.get("timeout_sec")
+            if step_t is not None:
+                if not _is_finite_number(step_t) or float(step_t) <= 0.0:
+                    raise ValueError(
+                        f"step[{_idx}] timeout must be a positive finite number, got {step_t!r}"
+                    )
                 total += float(step_t)
             else:
                 total += 5.0
-            _ = _idx
     return round(min(max(total, 5.0), 600.0), 3)
 
 
@@ -104,19 +117,23 @@ def dedup_pending_pre_invocation_notices(
     now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """Drop expired notices (TTL) and deduplicate repeated notice keys."""
+    if not _is_finite_number(ttl_seconds) or float(ttl_seconds) < 0.0:
+        raise ValueError(f"ttl_seconds must be a non-negative finite number, got {ttl_seconds!r}")
+    if now_ts is not None and not _is_finite_number(now_ts):
+        raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
     now = float(time.time() if now_ts is None else now_ts)
+    ttl = float(ttl_seconds)
     seen: set[str] = set()
     kept: list[dict[str, Any]] = []
     for notice in notices:
         if not isinstance(notice, dict):
             continue
-        ts = notice.get("ts") or notice.get("created_ts")
-        if (
-            isinstance(ts, (int, float))
-            and not isinstance(ts, bool)
-            and (now - float(ts)) > ttl_seconds
-        ):
-            continue
+        ts = notice.get("ts") if "ts" in notice else notice.get("created_ts")
+        if ts is not None:
+            if not _is_finite_number(ts):
+                continue
+            if (now - float(ts)) > ttl:
+                continue
         key = str(notice.get("key") or notice.get("notice_id") or notice.get("message") or "").strip()
         if not key or key in seen:
             continue
@@ -644,15 +661,27 @@ def record_shadow_failure_and_maybe_quarantine(
     failure_threshold: int = 2,
 ) -> dict[str, Any]:
     """Record a shadow verification failure and quarantine fail-closed on repeated failure."""
+    if (
+        isinstance(failure_threshold, bool)
+        or not isinstance(failure_threshold, int)
+        or failure_threshold < 1
+    ):
+        raise ValueError("failure_threshold must be a positive int")
     skill_dir = store_dir / skill_id
     skill_dir.mkdir(parents=True, exist_ok=True)
-    threshold = max(1, int(failure_threshold))
+    threshold = failure_threshold
     now = _utc_now_iso()
     receipt_path = skill_dir / "exec_receipts.jsonl"
 
     with _health_lock(skill_dir):
         health = _read_state_file(skill_dir / "health.json")
-        prev_count = int(health.get("shadow_failure_count") or 0)
+        raw_prev = health.get("shadow_failure_count")
+        if raw_prev is None:
+            prev_count = 0
+        elif isinstance(raw_prev, bool) or not isinstance(raw_prev, int) or raw_prev < 0:
+            raise ValueError(f"corrupt shadow_failure_count in health.json: {raw_prev!r}")
+        else:
+            prev_count = raw_prev
         new_count = prev_count + 1
         should_quarantine = new_count >= threshold
         health.update(

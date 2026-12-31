@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 from fractalpus.eval_firewall import (
@@ -61,6 +62,156 @@ _PROMOTIONS_LOG_FILENAME = "promotions.jsonl"
 _PRUNE_RECEIPTS_FILENAME = "prune_receipts.jsonl"
 _LINEAGE_REL_PATH = Path("rsi") / "lineage.jsonl"
 _EVOTRACE_REL_PATH = Path("rsi") / "evotrace_deleted_lines.jsonl"
+
+_HEX_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_LINEAGE_WIN_USER_PATH_RE = re.compile(
+    r"(?i)\b[a-z]:[\\/]users[\\/][a-z0-9._\- ]+[\\/]"
+)
+_LINEAGE_POSIX_USER_PATH_RE = re.compile(
+    r"(?:/home/[A-Za-z0-9._\-]+/|/Users/[A-Za-z0-9._\-]+/)"
+)
+
+
+def _find_host_path_leak(value: Any, *, field_path: str = "record") -> str | None:
+    """Return the first field path containing a Bucket-A host user path leak, or None."""
+    if isinstance(value, str):
+        if _LINEAGE_WIN_USER_PATH_RE.search(value):
+            return f"{field_path}:windows_user_path"
+        if _LINEAGE_POSIX_USER_PATH_RE.search(value):
+            return f"{field_path}:posix_user_path"
+        return None
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            k_leak = _find_host_path_leak(str(k), field_path=f"{field_path}.<key>")
+            if k_leak is not None:
+                return k_leak
+            v_leak = _find_host_path_leak(v, field_path=f"{field_path}.{k}")
+            if v_leak is not None:
+                return v_leak
+        return None
+    if isinstance(value, (list, tuple, set)):
+        for idx, item in enumerate(value):
+            leak = _find_host_path_leak(item, field_path=f"{field_path}[{idx}]")
+            if leak is not None:
+                return leak
+        return None
+    return None
+
+
+def _compute_lineage_provenance_digest(record: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 provenance digest for a DGM lineage record."""
+    payload = {
+        "schema_version": str(record.get("schema_version") or LINEAGE_SCHEMA_VERSION),
+        "mutation_id": str(record.get("mutation_id") or "").strip(),
+        "parent_mutation_id": record.get("parent_mutation_id"),
+        "parent_git_sha": record.get("parent_git_sha"),
+        "surface": record.get("surface"),
+        "target_paths": list(record.get("target_paths") or []),
+        "diff_sha256": record.get("diff_sha256"),
+        "eval_receipt_sha256": record.get("eval_receipt_sha256"),
+        "rollback_handle": record.get("rollback_handle"),
+        "status": str(record.get("status") or "recorded"),
+    }
+    return _io.sha256_canonical_json(payload)
+
+
+def verify_lineage_record(record: Mapping[str, Any]) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed validation of a single DGM lineage record's provenance and hygiene."""
+    reasons: list[str] = []
+    if not isinstance(record, Mapping):
+        return False, ("lineage_record_not_mapping",)
+
+    mutation_id = record.get("mutation_id")
+    if not isinstance(mutation_id, str) or not mutation_id.strip():
+        reasons.append("missing_or_empty_mutation_id")
+        mid = ""
+    else:
+        mid = mutation_id.strip()
+
+    ts_utc = record.get("ts_utc")
+    if not isinstance(ts_utc, str) or not ts_utc.strip():
+        reasons.append("missing_or_empty_ts_utc")
+
+    parent_id = record.get("parent_mutation_id")
+    if parent_id is not None:
+        if not isinstance(parent_id, str) or not parent_id.strip():
+            reasons.append("invalid_parent_mutation_id")
+        elif mid and parent_id.strip() == mid:
+            reasons.append("self_cycle_parent_mutation_id")
+
+    for hash_field in ("diff_sha256", "eval_receipt_sha256"):
+        raw_hash = record.get(hash_field)
+        if raw_hash is not None:
+            if not isinstance(raw_hash, str) or not _HEX_SHA256_RE.match(raw_hash.strip()):
+                reasons.append(f"invalid_{hash_field}")
+
+    recorded_digest = record.get("provenance_digest")
+    if recorded_digest is not None:
+        if not isinstance(recorded_digest, str) or not _HEX_SHA256_RE.match(recorded_digest.strip()):
+            reasons.append("invalid_provenance_digest")
+        else:
+            expected_digest = _compute_lineage_provenance_digest(record)
+            if recorded_digest.strip().lower() != expected_digest.lower():
+                reasons.append("provenance_digest_mismatch")
+
+    leak = _find_host_path_leak(record, field_path="lineage")
+    if leak is not None:
+        reasons.append(f"host_path_leak:{leak}")
+
+    return len(reasons) == 0, tuple(reasons)
+
+
+def verify_lineage_chain(
+    entries: Sequence[Mapping[str, Any]],
+) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed validation of a sequence of DGM lineage records.
+
+    Checks per-record provenance/hygiene, duplicate IDs, dangling parent links,
+    self-cycles, and multi-node cycles.
+    """
+    reasons: list[str] = []
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for idx, entry in enumerate(entries):
+        ok, entry_reasons = verify_lineage_record(entry)
+        if not ok:
+            for r in entry_reasons:
+                reasons.append(f"entry[{idx}]:{r}")
+            continue
+        mid = str(entry["mutation_id"]).strip()
+        if mid in by_id:
+            reasons.append(f"duplicate_mutation_id:{mid}")
+        by_id[mid] = entry
+
+    for mid, entry in by_id.items():
+        parent = entry.get("parent_mutation_id")
+        if parent is None:
+            continue
+        pid = str(parent).strip()
+        if pid not in by_id:
+            reasons.append(f"dangling_parent:{mid}->{pid}")
+
+    # Detect cycles across parent links using 3-color DFS (0=unvisited, 1=visiting, 2=done)
+    color: dict[str, int] = {}
+    for start in sorted(by_id):
+        if color.get(start, 0) != 0:
+            continue
+        node: str | None = start
+        trail: list[str] = []
+        while node is not None and node in by_id:
+            state = color.get(node, 0)
+            if state == 1:
+                reasons.append(f"lineage_cycle:{node}")
+                break
+            if state == 2:
+                break
+            color[node] = 1
+            trail.append(node)
+            parent = by_id[node].get("parent_mutation_id")
+            node = str(parent).strip() if isinstance(parent, str) and parent.strip() else None
+        for visited in trail:
+            color[visited] = 2
+
+    return len(reasons) == 0, tuple(dict.fromkeys(reasons))
 
 
 # ---------------------------------------------------------------------------
@@ -1932,6 +2083,11 @@ def record_lineage_entry(ops_dir: Path | str, entry: Mapping[str, Any]) -> dict[
         if k not in rec:
             rec[k] = v
 
+    rec["provenance_digest"] = _compute_lineage_provenance_digest(rec)
+    ok, reasons = verify_lineage_record(rec)
+    if not ok:
+        raise ValueError(f"invalid_lineage_entry: {','.join(reasons)}")
+
     raw_idem = str(entry.get("idempotency_key") or "").strip()
     if raw_idem:
         idem_key = raw_idem
@@ -2146,6 +2302,8 @@ __all__ = [
     "run_meta_rsi_loop",
     "run_paired_shadow_trial",
     "validate_mutation_proposal",
+    "verify_lineage_chain",
+    "verify_lineage_record",
     "verify_split_isolation",
     # Re-exported eval_firewall primitives
     "EvaluationReceipt",

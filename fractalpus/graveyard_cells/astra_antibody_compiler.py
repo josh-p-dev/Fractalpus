@@ -84,6 +84,28 @@ _FILENAME_TUPLE_ITEM_RE = re.compile(r"^[a-zA-Z0-9_.\-/]+$")
 _TREG_MIN_FIRINGS = 10
 _TREG_MAX_OVERRIDE_RATIO = 0.15
 
+_BUCKET_A_LEAK_RE = re.compile(
+    r"(?:"
+    r"[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/\s]+|"
+    r"(?<![\w.])/(?:Users|home)/[^/\s]+/|"
+    r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|xoxb-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{20,})"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_bucket_a_leak(value: Any) -> bool:
+    """Return True if *value* contains a machine-local home path or secret token prefix."""
+    if not isinstance(value, str) or not value:
+        return False
+    return bool(_BUCKET_A_LEAK_RE.search(value))
+
+
+def _rule_sort_key(rule: "AntibodyRuleV1") -> tuple[str, str, str]:
+    """Deterministic canonical ordering key for compiled antibody rules."""
+    return (rule.severity, rule.source, rule.rule_id)
+
 
 def _is_valid_sha256_digest(value: Any) -> bool:
     return isinstance(value, str) and bool(_SHA256_HEX_RE.match(value.strip()))
@@ -738,14 +760,29 @@ def compile_astra_findings(
             malformed += 1
             continue
 
+        if (
+            _has_bucket_a_leak(reason)
+            or _has_bucket_a_leak(pattern)
+            or _has_bucket_a_leak(ast_predicate)
+        ):
+            malformed += 1
+            continue
+
+        raw_expires = (
+            entry.get("expires_at")
+            or entry.get("expires_utc")
+            or entry.get("valid_to")
+        )
+        if raw_expires is not None and str(raw_expires).strip() and _parse_iso_utc(str(raw_expires)) is None:
+            malformed += 1
+            continue
+
         created_at, expires_at = _resolve_timestamps(
             entry.get("created_at")
             or entry.get("created_utc")
             or entry.get("valid_from")
             or entry.get("timestamp"),
-            entry.get("expires_at")
-            or entry.get("expires_utc")
-            or entry.get("valid_to"),
+            raw_expires,
             now=ref_now,
             default_ttl_days=default_ttl_days,
         )
@@ -787,6 +824,7 @@ def compile_astra_findings(
         rules_by_id[rule.rule_id] = len(active)
         active.append(rule)
 
+    active.sort(key=_rule_sort_key)
     return CompilationResult(
         active_rules=tuple(active),
         expired_rules_skipped=expired_skipped,
@@ -1214,14 +1252,29 @@ def compile_graveyard_scars(
             or f"Graveyard scar antibody for {pattern}"
         ).strip()
 
+        if (
+            _has_bucket_a_leak(reason)
+            or _has_bucket_a_leak(pattern)
+            or _has_bucket_a_leak(ast_predicate)
+        ):
+            malformed_skipped += 1
+            continue
+
+        raw_expires = (
+            merged.get("expires_at")
+            or merged.get("expires_utc")
+            or merged.get("valid_to")
+        )
+        if raw_expires is not None and str(raw_expires).strip() and _parse_iso_utc(str(raw_expires)) is None:
+            expired_skipped += 1
+            continue
+
         created_at, expires_at = _resolve_timestamps(
             merged.get("created_at")
             or merged.get("created_utc")
             or merged.get("valid_from")
             or merged.get("timestamp"),
-            merged.get("expires_at")
-            or merged.get("expires_utc")
-            or merged.get("valid_to"),
+            raw_expires,
             now=ref_now,
             default_ttl_days=entry_ttl_days,
         )
@@ -1263,6 +1316,7 @@ def compile_graveyard_scars(
         rules_by_id[rule.rule_id] = len(active)
         active.append(rule)
 
+    active.sort(key=_rule_sort_key)
     return CompilationResult(
         active_rules=tuple(active),
         expired_rules_skipped=expired_skipped,
@@ -1324,11 +1378,12 @@ def compile_antibodies(
             rules_by_id[rule.rule_id] = len(combined_rules)
             combined_rules.append(rule)
 
+    combined_rules.sort(key=_rule_sort_key)
     return CompilationResult(
         active_rules=tuple(combined_rules),
         expired_rules_skipped=expired_skipped,
         malformed_entries_skipped=malformed_skipped,
-        sources_loaded=tuple(sources),
+        sources_loaded=tuple(sorted(sources)),
     )
 
 

@@ -113,15 +113,24 @@ def stamp_repo_onboarding_version(
     eff_ver = str(version or _get_installed_version_safe()).strip().lstrip("vV")
     now_iso = _utc_now_iso()
     with _config_file_lock(state_path):
-        state = _read_json_dict(state_path)
+        state, _ = _read_json_dict_strict(state_path)
         state["schema_version"] = SCHEMA_VERSION
         if eff_ver:
             state["last_onboarded_version"] = eff_ver
         if repo_decisions:
             existing_dec = state.get("repo_decisions")
+            if "repo_decisions" in state and not isinstance(existing_dec, dict):
+                raise ValueError(
+                    f"Refusing to overwrite non-object 'repo_decisions' at {state_path}"
+                )
             dec_map: dict[str, Any] = dict(existing_dec) if isinstance(existing_dec, dict) else {}
             for oid, st in repo_decisions.items():
-                dec_map[str(oid)] = {"state": str(st), "decided_utc": now_iso}
+                st_norm = str(st or "").strip().lower()
+                if st_norm not in DECIDED_STATES:
+                    raise ValueError(
+                        f"Invalid consent state {st!r} for organ {oid!r}; expected one of {sorted(DECIDED_STATES)}"
+                    )
+                dec_map[str(oid)] = {"state": st_norm, "decided_utc": now_iso}
             state["repo_decisions"] = dec_map
         if auto_enabled_capabilities:
             state["auto_enabled_notice"] = {

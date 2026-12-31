@@ -8,6 +8,7 @@ the detector.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import time
@@ -57,9 +58,18 @@ class RepoSnapshot:
 
     def read_manifest(self, rel_path: str, max_bytes: int = 65536) -> str:
         normalized = rel_path.replace("\\", "/").lstrip("./")
+        if not normalized or ".." in normalized.split("/"):
+            return ""
         if normalized in self.manifest_cache:
             return self.manifest_cache[normalized]
         full = self.repo_root / normalized
+        try:
+            root_resolved = self.repo_root.resolve()
+            full_resolved = full.resolve()
+            if root_resolved != full_resolved and root_resolved not in full_resolved.parents:
+                return ""
+        except OSError:
+            return ""
         if not full.is_file():
             return ""
         try:
@@ -332,26 +342,37 @@ def run_blood_stack_detect_s0(
 
     by_id: dict[str, StackDetection] = {}
     detected_ids: list[str] = []
+
+    def _str_list(val: Any) -> list[str]:
+        return [str(x) for x in val] if isinstance(val, list) else []
+
     for item in data["stacks"]:
         if not isinstance(item, dict):
             continue
         stack_id = str(item.get("stack_id", "")).strip()
         if not stack_id:
             continue
+        try:
+            confidence = float(item.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if not math.isfinite(confidence):
+            confidence = 0.0
+        confidence = max(0.0, min(1.0, confidence))
         det = StackDetection(
             stack_id=stack_id,
             display_name=str(item.get("display_name", stack_id)),
-            confidence=float(item.get("confidence", 0.0)),
-            evidence_files=[str(x) for x in item.get("evidence_files", [])],
-            build_commands=[str(x) for x in item.get("build_commands", [])],
-            test_commands=[str(x) for x in item.get("test_commands", [])],
-            verify_commands=[str(x) for x in item.get("verify_commands", [])],
-            lint_commands=[str(x) for x in item.get("lint_commands", [])],
-            risk_globs=[str(x) for x in item.get("risk_globs", [])],
-            owned_globs=[str(x) for x in item.get("owned_globs", [])],
-            domain_cartridges=[str(x) for x in item.get("domain_cartridges", [])],
-            smartscripts=[str(x) for x in item.get("smartscripts", [])],
-            recommended_specialists=[str(x) for x in item.get("recommended_specialists", [])],
+            confidence=confidence,
+            evidence_files=_str_list(item.get("evidence_files")),
+            build_commands=_str_list(item.get("build_commands")),
+            test_commands=_str_list(item.get("test_commands")),
+            verify_commands=_str_list(item.get("verify_commands")),
+            lint_commands=_str_list(item.get("lint_commands")),
+            risk_globs=_str_list(item.get("risk_globs")),
+            owned_globs=_str_list(item.get("owned_globs")),
+            domain_cartridges=_str_list(item.get("domain_cartridges")),
+            smartscripts=_str_list(item.get("smartscripts")),
+            recommended_specialists=_str_list(item.get("recommended_specialists")),
         )
         by_id[stack_id] = det
         detected_ids.append(stack_id)

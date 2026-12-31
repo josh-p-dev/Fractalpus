@@ -8,6 +8,7 @@ installed wheel's ``share/fractalpus/smartscripts/packs`` data directory.
 from __future__ import annotations
 
 import copy
+import graphlib
 import hashlib
 import hmac
 import importlib.metadata
@@ -378,6 +379,26 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
             "error": f"unsupported schema_version {version!r}; supported: {supported}",
             "schema_version": version,
         }
+    if version == "smartscript.v2":
+        for key in ("steps", "nodes"):
+            raw_entries = manifest.get(key)
+            if raw_entries is None:
+                continue
+            if not isinstance(raw_entries, (list, tuple)):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_SCHEMA",
+                    "error": f"{key} must be a list or tuple",
+                    "schema_version": version,
+                }
+            for idx, item in enumerate(raw_entries):
+                if not isinstance(item, Mapping):
+                    return {
+                        "ok": False,
+                        "error_code": "INVALID_SCHEMA",
+                        "error": f"{key}[{idx}] must be an object",
+                        "schema_version": version,
+                    }
     if version == "smartscript.v2.1":
         if not _extract_pack_id(manifest):
             return {
@@ -413,6 +434,44 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
                     "ok": False,
                     "error_code": "INVALID_SCHEMA",
                     "error": f"step/node at index {idx} requires a non-empty action/id/name/kind",
+                    "schema_version": version,
+                }
+    entries_for_dag = manifest.get("steps") if isinstance(manifest.get("steps"), (list, tuple)) else manifest.get("nodes")
+    if isinstance(entries_for_dag, (list, tuple)) and entries_for_dag:
+        node_ids: set[str] = set()
+        for item in entries_for_dag:
+            if isinstance(item, Mapping):
+                nid = str(item.get("id") or item.get("node_id") or "").strip()
+                if nid:
+                    node_ids.add(nid)
+        if node_ids:
+            sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+            for item in entries_for_dag:
+                if not isinstance(item, Mapping):
+                    continue
+                nid = str(item.get("id") or item.get("node_id") or "").strip()
+                if not nid:
+                    continue
+                deps_raw = item.get("depends_on")
+                if deps_raw is None:
+                    sorter.add(nid)
+                    continue
+                if not isinstance(deps_raw, (list, tuple)) or any(not isinstance(d, str) for d in deps_raw):
+                    return {
+                        "ok": False,
+                        "error_code": "INVALID_SCHEMA",
+                        "error": f"step/node {nid!r} depends_on must be a list of strings",
+                        "schema_version": version,
+                    }
+                deps = [d.strip() for d in deps_raw if d.strip() in node_ids]
+                sorter.add(nid, *deps)
+            try:
+                list(sorter.static_order())
+            except graphlib.CycleError as exc:
+                return {
+                    "ok": False,
+                    "error_code": "CYCLE_DETECTED",
+                    "error": f"dependency cycle detected in pack manifest: {exc}",
                     "schema_version": version,
                 }
     return {"ok": True, "error_code": "", "error": "", "schema_version": version}
@@ -539,6 +598,14 @@ def dispatch_replay_envelope(
 ) -> dict[str, Any]:
     """Verify a pack manifest and emit a deterministic replay envelope digest (fail-closed)."""
     pack_id = _extract_pack_id(manifest)
+    schema_check = validate_pack_manifest(manifest)
+    if not schema_check["ok"]:
+        return _seal_error_result(
+            action="replay",
+            pack_id=pack_id,
+            error_code=str(schema_check["error_code"]),
+            error=str(schema_check["error"]),
+        )
     digest = expected_sha256 if expected_sha256 is not None else manifest.get("seal_sha256")
     if not isinstance(digest, str) or not digest:
         return _seal_error_result(

@@ -10,8 +10,26 @@ import hashlib
 import json
 import math
 import pathlib
+import re
 import sys
 from typing import Any, Sequence
+
+_BUCKET_A_LEAK_RE = re.compile(
+    r"(?:"
+    r"[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^\\/\s]+|"
+    r"(?<![\w.])/(?:Users|home)/[^/\s]+/|"
+    r"\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|xoxb-[A-Za-z0-9-]{16,}|AIza[0-9A-Za-z_-]{20,})"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_bucket_a_leak(value: Any) -> bool:
+    """Return True if *value* contains a machine-local home path or secret token prefix."""
+    if not isinstance(value, str) or not value:
+        return False
+    return bool(_BUCKET_A_LEAK_RE.search(value))
 
 from .file_lock import (
     GRAVEYARD_SCHEMA_VERSION,
@@ -237,7 +255,7 @@ def _infer_antibody_state(rec: dict[str, Any], *, now_dt: datetime) -> str:
     raw_vt = rec.get("valid_to") or rec.get("expires_utc")
     if _is_nonempty_str(raw_vt):
         vt_dt = _parse_iso_utc(raw_vt)
-        if vt_dt is not None and vt_dt <= now_dt:
+        if vt_dt is None or vt_dt <= now_dt:
             return "expired"
     firing = int(rec.get("firing_count") or 0)
     overrides = int(rec.get("override_count") or 0)
@@ -271,7 +289,7 @@ def _is_active_verified_scar(scar: dict[str, Any], *, now_dt: datetime) -> bool:
     raw_vt = scar.get("valid_to") or scar.get("expires_utc")
     if _is_nonempty_str(raw_vt):
         vt_dt = _parse_iso_utc(raw_vt)
-        if vt_dt is not None and vt_dt <= now_dt:
+        if vt_dt is None or vt_dt <= now_dt:
             return False
     firing = int(scar.get("firing_count") or 0)
     overrides = int(scar.get("override_count") or 0)
@@ -429,7 +447,11 @@ def _materialize_graveyard_scars(
                 raw_vt = scar.get("valid_to") or scar.get("expires_utc")
                 if _is_nonempty_str(raw_vt):
                     vt_dt = _parse_iso_utc(raw_vt)
-                    if vt_dt is not None and vt_dt <= eff_now:
+                    if vt_dt is None:
+                        scar["antibody_state"] = "expired"
+                        scar["status"] = "expired"
+                        scar["expiry_condition"] = "malformed_expiry_timestamp"
+                    elif vt_dt <= eff_now:
                         scar["antibody_state"] = "expired"
                         scar["status"] = "expired"
                         if not _is_nonempty_str(scar.get("expiry_condition")):
@@ -627,6 +649,31 @@ def _record_graveyard_scar_unlocked(
     if isinstance(e_value, bool) or not math.isfinite(float(e_value)):
         raise ValueError(f"Graveyard scar `e_value` must be a finite float (got {e_value!r}).")
     eff_e_value = float(e_value)
+
+    if ttl_days is not None:
+        if isinstance(ttl_days, bool) or not math.isfinite(float(ttl_days)) or float(ttl_days) <= 0:
+            raise ValueError(f"Graveyard scar `ttl_days` must be a finite positive number (got {ttl_days!r}).")
+
+    for field_name, field_val in (
+        ("summary", eff_symptom),
+        ("antibody_advice", antibody_advice),
+        ("do_instead", do_instead),
+        ("reason", reason),
+        ("boundary_conditions", boundary_conditions),
+        ("author", author),
+        ("repro_test_path", repro_test_path),
+        ("repo_scope", repo_scope),
+    ):
+        if _has_bucket_a_leak(field_val):
+            raise ValueError(
+                f"Bucket-A leak detected in graveyard scar `{field_name}`: machine-local path or secret forbidden."
+            )
+    receipt_values = [clean_receipt] if isinstance(clean_receipt, str) else list(clean_receipt)
+    for item in receipt_values:
+        if _has_bucket_a_leak(item):
+            raise ValueError(
+                "Bucket-A leak detected in graveyard scar `falsifying_receipt`: machine-local path or secret forbidden."
+            )
 
     clean_sb = str(superseded_by or "").strip() or None
     clean_supersedes = str(supersedes or "").strip()

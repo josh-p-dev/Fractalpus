@@ -55,6 +55,11 @@ from fractalpus.ghost_hands.mosaic_recorder import (
     SeatFrameInput,
     dispatch_mosaic_recorder,
 )
+from fractalpus.ghost_hands.native_yield_gate_bridge import (
+    evaluate_yield_gate,
+    evaluate_yield_gate_stdlib,
+    find_yield_gate_binary,
+)
 from fractalpus.ghost_hands.orchestrator import (
     GhostHandsOrchestrator,
     OrchestratorConfig,
@@ -215,8 +220,11 @@ __all__ = [
     "dispatch_perception",
     "dispatch_seat_runtime",
     "encode_png",
+    "evaluate_yield_gate",
+    "evaluate_yield_gate_stdlib",
     "extract_readonly_ax_elements",
     "fence_untrusted_web_content",
+    "find_yield_gate_binary",
     "ground_with_hosted_jev",
     "is_budget_error",
     "is_fenced_web_content",

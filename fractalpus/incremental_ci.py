@@ -17,6 +17,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCAN_DIRS = ("fractalpus", "scripts", "hooks", "tests")
 SKIP_TOP_DIRS = frozenset({
     ".git",
@@ -222,6 +224,7 @@ def discover_changed_files_checked(
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except OSError as exc:
             return sorted(changed), f"git_os_error:{' '.join(cmd)}:{exc}"
@@ -574,12 +577,23 @@ def _analyze_repo_graph(
     if use_cache and cache_file.is_file():
         try:
             raw = json.loads(cache_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and raw.get("cache_key") == cache_key:
-                graph = {k: set(v) for k, v in (raw.get("graph") or {}).items()}
+            if (
+                isinstance(raw, dict)
+                and raw.get("cache_key") == cache_key
+                and isinstance(raw.get("graph"), dict)
+                and isinstance(raw.get("edge_reasons"), dict)
+                and isinstance(raw.get("parse_errors", {}), dict)
+                and isinstance(raw.get("dynamic_import_files", {}), dict)
+                and all(
+                    isinstance(k, str) and isinstance(v, list) and all(isinstance(item, str) for item in v)
+                    for k, v in raw["graph"].items()
+                )
+            ):
+                graph = {k: set(v) for k, v in raw["graph"].items()}
                 edge_reasons = {
                     (k.split("\0", 1)[0], k.split("\0", 1)[1]): str(v)
-                    for k, v in (raw.get("edge_reasons") or {}).items()
-                    if "\0" in k
+                    for k, v in raw["edge_reasons"].items()
+                    if isinstance(k, str) and "\0" in k
                 }
                 result = {
                     "rel_paths": rel_paths,
@@ -734,13 +748,15 @@ def _analyze_repo_graph(
                 serializable = {
                     "cache_key": cache_key,
                     "graph_hash": graph_hash,
-                    "graph": {k: sorted(v) for k, v in graph.items()},
-                    "edge_reasons": {f"{s}\0{t}": r for (s, t), r in edge_reasons.items()},
-                    "parse_errors": parse_errors,
-                    "dynamic_import_files": dynamic_import_files,
+                    "graph": {k: sorted(v) for k, v in sorted(graph.items())},
+                    "edge_reasons": {
+                        f"{s}\0{t}": r for (s, t), r in sorted(edge_reasons.items())
+                    },
+                    "parse_errors": dict(sorted(parse_errors.items())),
+                    "dynamic_import_files": dict(sorted(dynamic_import_files.items())),
                 }
                 tmp_path = cache_dir / "ci_graph.json.tmp"
-                tmp_path.write_text(json.dumps(serializable), encoding="utf-8")
+                tmp_path.write_text(json.dumps(serializable, sort_keys=True), encoding="utf-8")
                 tmp_path.replace(cache_file)
             except OSError:
                 pass
@@ -846,6 +862,10 @@ def _make_receipt(
     rationale: str,
 ) -> dict[str, Any]:
     sorted_selected = sorted(selected_tests)
+    sorted_reasons = {
+        k: sorted(set(v))
+        for k, v in sorted(selection_reasons.items())
+    }
     total = len(all_tests)
     ratio = round(len(sorted_selected) / total, 4) if total else 0.0
     return {
@@ -859,7 +879,7 @@ def _make_receipt(
         "full_suite": fallback_full_suite,
         "fail_closed_reason": fail_closed_reason,
         "kill_switch_active": kill_switch_active,
-        "selection_reasons": selection_reasons,
+        "selection_reasons": sorted_reasons,
         "graph_hash": graph_hash,
         "cache_key": cache_key,
         "cache_hit": cache_hit,

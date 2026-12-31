@@ -11,6 +11,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -140,7 +141,8 @@ def _trip(
     now_s: float | None = None,
 ) -> BreakerResult:
     base_ts = time.time() if now_s is None else float(now_s)
-    ttl_s = max(0.0, float(expiry_s))
+    raw_expiry = float(expiry_s)
+    ttl_s = max(0.0, raw_expiry) if math.isfinite(raw_expiry) else 3600.0
     clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else f"{breaker} tripped ({code})"
     return BreakerResult(
         breaker=breaker,
@@ -628,12 +630,22 @@ def check_g3_freshness_contract(
                 now_s=current_ts,
             )
         age_s = current_ts - payload_ts
-        if age_s > float(max_age_s):
+        max_age_val = float(max_age_s)
+        if not math.isfinite(max_age_val) or max_age_val < 0.0:
             return _trip(
                 "G3",
                 "G3_CONTRACT_STALE",
-                f"Contract payload age {age_s:.2f}s exceeds max_age_s={float(max_age_s):.2f}s",
-                details={"timestamp_iso": timestamp_iso, "age_s": age_s, "max_age_s": float(max_age_s)},
+                f"Invalid max_age_s threshold: {max_age_s!r}",
+                details={"timestamp_iso": timestamp_iso, "age_s": age_s, "max_age_s": max_age_s},
+                expiry_s=expiry_s,
+                now_s=current_ts,
+            )
+        if not math.isfinite(age_s) or age_s > max_age_val:
+            return _trip(
+                "G3",
+                "G3_CONTRACT_STALE",
+                f"Contract payload age {age_s:.2f}s exceeds max_age_s={max_age_val:.2f}s",
+                details={"timestamp_iso": timestamp_iso, "age_s": age_s, "max_age_s": max_age_val},
                 expiry_s=expiry_s,
                 now_s=current_ts,
             )
@@ -999,7 +1011,10 @@ class SmartScriptCircuitBreaker:
             return False, "demoted"
         if self.state == "open":
             now = time.time() if now_s is None else float(now_s)
-            cooldown = max(0.0, float(self.policy.cooldown_s))
+            raw_cooldown = float(self.policy.cooldown_s)
+            if math.isnan(raw_cooldown):
+                return False, "open_cooldown"
+            cooldown = max(0.0, raw_cooldown)
             if self.opened_at_s is None or (now - self.opened_at_s) >= cooldown:
                 self.half_open_successes = 0
                 self._record_transition("half_open", "cooldown_elapsed", now_s=now)

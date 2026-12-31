@@ -974,6 +974,9 @@ class MultiRepoAutopilotHub:
         tick_fn: Callable[[Path, Mapping[str, Any]], dict[str, Any]] | None = None,
         use_adaptive_scheduler: bool = True,
         adaptive_scheduler: AdaptiveScheduler | None = None,
+        federation_hub_dir: Path | str | None = None,
+        enable_rsi_flywheel: bool = True,
+        enable_cross_repo_smartscript_sync: bool = True,
     ) -> None:
         self.paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
         self.poll_interval = max(0.05, float(poll_interval))
@@ -988,6 +991,14 @@ class MultiRepoAutopilotHub:
         else:
             self._scheduler = None
         self.scheduler = self._scheduler
+        self.federation_hub_dir = (
+            Path(federation_hub_dir).expanduser().resolve()
+            if federation_hub_dir is not None
+            else None
+        )
+        self.enable_rsi_flywheel = bool(enable_rsi_flywheel)
+        self.enable_cross_repo_smartscript_sync = bool(enable_cross_repo_smartscript_sync)
+        self.last_cross_repo_sync_receipt: dict[str, Any] | None = None
         self._stop_event = threading.Event()
         self._next_due: dict[str, float] = {}
         self._supervisors: dict[str, Any] = {}
@@ -1099,6 +1110,144 @@ class MultiRepoAutopilotHub:
                 repos[key]["updated_utc"] = utc_iso()
                 _save_registry(self.paths["state"], registry)
 
+    def _advance_repo_rsi_flywheel(
+        self,
+        repo_dir: Path,
+        *,
+        tick_count: int,
+    ) -> dict[str, Any]:
+        """Non-blockingly advance ``RSILoopStateV1`` for ``repo_dir`` (fail-open)."""
+        t0 = time.perf_counter()
+        try:
+            from fractalpus.autopilot.tick_organ_wiring import (
+                advance_rsi_flywheel_nonblocking,
+            )
+
+            return advance_rsi_flywheel_nonblocking(
+                repo_dir,
+                cycle_id=f"hub-tick-{tick_count}",
+                detail={"source": "multi_repo_hub", "tick_count": int(tick_count)},
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-open hub organ phase
+            return {
+                "ok": False,
+                "state_path": str(repo_dir / ".ops" / "rsi" / "loop_state.json"),
+                "phase": None,
+                "generation": None,
+                "error": f"{type(exc).__name__}: {exc}",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+
+    def _sync_enrolled_repos_smartscripts(
+        self,
+        repo_dirs: Sequence[Path],
+        *,
+        dry_run: bool = False,
+        signing_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Non-blockingly sync sanitized cross-repo SmartScripts across enrolled repos (fail-open)."""
+        t0 = time.perf_counter()
+        per_repo: list[dict[str, Any]] = []
+        total_imported = 0
+        total_skipped = 0
+        total_tampered = 0
+        total_violations = 0
+        hub_dir_str = str(self.federation_hub_dir or "")
+        try:
+            from fractalpus.federation_v2.cross_repo_compounding_hub import (
+                CrossRepoCompoundingHub,
+            )
+
+            hub = CrossRepoCompoundingHub(hub_dir=self.federation_hub_dir)
+            hub_dir_str = str(hub.hub_dir)
+            capsules_exist = hub.capsules_dir.is_dir()
+
+            for repo_dir in repo_dirs:
+                r0 = time.perf_counter()
+                try:
+                    enrolled = hub.is_repo_enrolled(repo_dir)
+                    if not enrolled and not dry_run:
+                        hub.enroll_repo(repo_dir)
+                        enrolled = True
+                    if dry_run or not enrolled or not capsules_exist:
+                        per_repo.append(
+                            {
+                                "repo_dir": str(repo_dir),
+                                "ok": True,
+                                "enrolled": enrolled,
+                                "imported_count": 0,
+                                "skipped_duplicate_count": 0,
+                                "rejected_tampered_count": 0,
+                                "rejected_violations_count": 0,
+                                "skipped_fast_path": True,
+                                "latency_ms": round((time.perf_counter() - r0) * 1000.0, 3),
+                            }
+                        )
+                        continue
+
+                    report = hub.import_smartscript_capsules(
+                        repo_dir,
+                        signing_key=signing_key,
+                        require_enrolled=True,
+                    )
+                    imp_n = len(report.imported)
+                    skip_n = len(report.skipped_duplicate)
+                    tamp_n = len(report.rejected_tampered)
+                    viol_n = len(report.rejected_violations)
+                    total_imported += imp_n
+                    total_skipped += skip_n
+                    total_tampered += tamp_n
+                    total_violations += viol_n
+                    per_repo.append(
+                        {
+                            "repo_dir": str(repo_dir),
+                            "ok": bool(report.ok),
+                            "enrolled": enrolled,
+                            "imported_count": imp_n,
+                            "skipped_duplicate_count": skip_n,
+                            "rejected_tampered_count": tamp_n,
+                            "rejected_violations_count": viol_n,
+                            "skipped_fast_path": False,
+                            "latency_ms": round((time.perf_counter() - r0) * 1000.0, 3),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001 — fail-open per repo
+                    per_repo.append(
+                        {
+                            "repo_dir": str(repo_dir),
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "latency_ms": round((time.perf_counter() - r0) * 1000.0, 3),
+                        }
+                    )
+
+            return {
+                "ok": all(bool(item.get("ok")) for item in per_repo),
+                "hub_dir": hub_dir_str,
+                "synced_repos_count": len(per_repo),
+                "total_imported": total_imported,
+                "total_skipped_duplicate": total_skipped,
+                "total_rejected_tampered": total_tampered,
+                "total_rejected_violations": total_violations,
+                "dry_run": bool(dry_run),
+                "per_repo": per_repo,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+        except Exception as exc:  # noqa: BLE001 — fail-open hub organ phase
+            return {
+                "ok": False,
+                "hub_dir": hub_dir_str,
+                "synced_repos_count": len(per_repo),
+                "total_imported": total_imported,
+                "total_skipped_duplicate": total_skipped,
+                "total_rejected_tampered": total_tampered,
+                "total_rejected_violations": total_violations,
+                "dry_run": bool(dry_run),
+                "per_repo": per_repo,
+                "error": f"{type(exc).__name__}: {exc}",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+
     def run_once(self) -> list[dict[str, Any]]:
         """Execute one due round-robin pass across all enrolled repositories with fault isolation."""
         if self._tick_fn is None:
@@ -1118,6 +1267,7 @@ class MultiRepoAutopilotHub:
 
         now = time.monotonic()
         receipts: list[dict[str, Any]] = []
+        ticked_repo_dirs: list[Path] = []
         tick_fn = self._tick_fn or self._default_tick
 
         for entry in repos:
@@ -1156,6 +1306,13 @@ class MultiRepoAutopilotHub:
                 errors = errors[-MAX_REPO_ERROR_HISTORY:]
                 LOGGER.exception("Hub fault-isolated tick error for repo %s", repo_dir)
 
+            rsi_flywheel_receipt: dict[str, Any] | None = None
+            if self.enable_rsi_flywheel:
+                rsi_flywheel_receipt = self._advance_repo_rsi_flywheel(
+                    repo_dir,
+                    tick_count=tick_count,
+                )
+
             duration_ms = (time.perf_counter() - started) * 1000.0
             self._next_due[key] = time.monotonic() + interval
 
@@ -1185,15 +1342,23 @@ class MultiRepoAutopilotHub:
             except (OSError, ValueError, TypeError) as exc:
                 LOGGER.warning("Failed to update hub registry for %s: %s", repo_dir, exc)
 
-            receipts.append(
-                {
-                    "repo_dir": str(repo_dir),
-                    "status": status,
-                    "tick_count": tick_count,
-                    "duration_ms": round(duration_ms, 3),
-                    "error_count": len(errors),
-                }
-            )
+            ticked_repo_dirs.append(repo_dir)
+            repo_receipt: dict[str, Any] = {
+                "repo_dir": str(repo_dir),
+                "status": status,
+                "tick_count": tick_count,
+                "duration_ms": round(duration_ms, 3),
+                "error_count": len(errors),
+            }
+            if rsi_flywheel_receipt is not None:
+                repo_receipt["rsi_flywheel"] = rsi_flywheel_receipt
+            receipts.append(repo_receipt)
+
+        if receipts and self.enable_cross_repo_smartscript_sync:
+            sync_receipt = self._sync_enrolled_repos_smartscripts(ticked_repo_dirs)
+            self.last_cross_repo_sync_receipt = sync_receipt
+            for item in receipts:
+                item["cross_repo_smartscript_sync"] = sync_receipt
 
         if receipts:
             if self._scheduler is not None:

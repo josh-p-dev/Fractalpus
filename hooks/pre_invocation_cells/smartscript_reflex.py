@@ -8,9 +8,13 @@ Provides:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import tempfile
+import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +45,9 @@ _REPO_ROOT_KEYS: tuple[str, ...] = (
 )
 
 _NOTICE_REL_PATH = Path(".ops") / "smartscripts" / "pending_pre_invocation_notices.json"
+_PENDING_NOTICES_LOCK_NAME = ".pending_pre_invocation_notices.lock"
+_PENDING_NOTICES_SCHEMA_VERSION = 1
+_MAX_ACKED_NOTICE_IDS = 512
 
 
 def _extract_text_from_content(content: Any) -> str:
@@ -99,19 +106,170 @@ def _format_notice(entry: Any) -> str:
     if isinstance(entry, str):
         return entry.strip()
     if isinstance(entry, dict):
-        for key in ("message", "text", "summary"):
+        for key in ("message", "text", "summary", "msg"):
             val = entry.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
+        skill_or_slug = entry.get("skill_id") or entry.get("slug") or entry.get("portal_id")
+        if isinstance(skill_or_slug, str) and skill_or_slug.strip():
+            action = str(entry.get("action") or "").strip()
+            kind = str(entry.get("kind") or "smartscript_notice").strip()
+            if action:
+                return f"[{kind}] {skill_or_slug.strip()} | Run: `{action}`"
+            return f"[{kind}] {skill_or_slug.strip()}"
     return ""
+
+
+@contextlib.contextmanager
+def _fallback_pending_notices_lock(
+    notices_path: Path,
+    *,
+    timeout_sec: float = 5.0,
+    stale_lock_sec: float = 30.0,
+) -> Iterator[Path]:
+    notices_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = notices_path.parent / _PENDING_NOTICES_LOCK_NAME
+    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    backoff_sec = 0.005
+    acquired = False
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()}:{time.time():.6f}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except (FileExistsError, PermissionError):
+            try:
+                st = lock_path.stat()
+                if (time.time() - st.st_mtime) >= max(0.1, float(stale_lock_sec)):
+                    try:
+                        lock_path.unlink()
+                        continue
+                    except OSError:
+                        pass
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
+            time.sleep(min(backoff_sec, max(0.001, deadline - time.monotonic())))
+            backoff_sec = min(backoff_sec * 1.5, 0.05)
+    try:
+        yield lock_path
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
+
+def _fallback_quarantine_corrupt_notices(notices_path: Path) -> Path | None:
+    if not notices_path.exists():
+        return None
+    quarantine_path = notices_path.with_name(
+        f"pending_pre_invocation_notices.corrupt.{int(time.time())}.{uuid.uuid4().hex[:12]}.json"
+    )
+    try:
+        os.replace(notices_path, quarantine_path)
+        return quarantine_path
+    except OSError:
+        return None
+
+
+def _fallback_atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(serialized)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _fallback_drain_pending_notices(root: Path) -> list[dict[str, Any]]:
+    notice_path = root / _NOTICE_REL_PATH
+    if not notice_path.exists():
+        return []
+    with _fallback_pending_notices_lock(notice_path):
+        if not notice_path.is_file():
+            return []
+        try:
+            data = json.loads(notice_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            _fallback_quarantine_corrupt_notices(notice_path)
+            return []
+
+        acked_ids: list[str] = []
+        if isinstance(data, dict):
+            raw_items = data.get("notices", [])
+            if not isinstance(raw_items, list):
+                _fallback_quarantine_corrupt_notices(notice_path)
+                return []
+            raw_acked = data.get("acked_ids", [])
+            if isinstance(raw_acked, list):
+                acked_ids = [str(x) for x in raw_acked if isinstance(x, str) and x.strip()]
+        elif isinstance(data, list):
+            raw_items = data
+        else:
+            _fallback_quarantine_corrupt_notices(notice_path)
+            return []
+
+        if not raw_items:
+            return []
+
+        acked_set = set(acked_ids)
+        drained: list[dict[str, Any]] = []
+        for item in raw_items:
+            if isinstance(item, dict):
+                nid = item.get("notice_id")
+                if isinstance(nid, str) and nid.strip():
+                    nid_clean = nid.strip()
+                    if nid_clean in acked_set:
+                        continue
+                    acked_set.add(nid_clean)
+                    acked_ids.append(nid_clean)
+                drained.append(item)
+            elif isinstance(item, str) and item.strip():
+                drained.append({"message": item.strip()})
+
+        _fallback_atomic_write_json(
+            notice_path,
+            {
+                "schema_version": _PENDING_NOTICES_SCHEMA_VERSION,
+                "notices": [],
+                "acked_ids": acked_ids[-_MAX_ACKED_NOTICE_IDS:],
+            },
+        )
+        return drained
 
 
 def drain_pending_notices(repo_root: Path) -> list[str]:
     """Atomically drain pending SmartScript notices for *repo_root*.
 
-    Reads and removes ``<repo_root>/.ops/smartscripts/pending_pre_invocation_notices.json``
-    using an atomic rename-then-read-then-unlink so notices are never re-emitted.
-    Fail-open on missing file, corrupted JSON, or OSError.
+    Uses the shared cross-process lock (``.pending_pre_invocation_notices.lock``)
+    and acked WAL semantics so concurrent writers and drainers suffer 0 lost
+    updates and 0 duplicate replays. Corrupt JSON is quarantined rather than
+    silently reset.
     """
     try:
         root = Path(repo_root)
@@ -119,35 +277,14 @@ def drain_pending_notices(repo_root: Path) -> list[str]:
         if not notice_path.exists():
             return []
 
-        draining_path = notice_path.with_name(
-            f".{notice_path.name}.draining.{os.getpid()}.{uuid.uuid4().hex}"
-        )
         try:
-            os.replace(notice_path, draining_path)
-        except OSError:
-            return []
+            from fractalpus.autopilot.subsystems.smartscript_crystallizer import (
+                drain_pending_pre_invocation_notices,
+            )
 
-        try:
-            raw_text = draining_path.read_text(encoding="utf-8")
-        finally:
-            try:
-                draining_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-        try:
-            data = json.loads(raw_text)
-        except (ValueError, TypeError):
-            return []
-
-        if isinstance(data, dict):
-            raw_items = data.get("notices")
-            if not isinstance(raw_items, list):
-                return []
-        elif isinstance(data, list):
-            raw_items = data
-        else:
-            return []
+            raw_items: list[Any] = drain_pending_pre_invocation_notices(root)
+        except ImportError:
+            raw_items = _fallback_drain_pending_notices(root)
 
         notices: list[str] = []
         for item in raw_items:

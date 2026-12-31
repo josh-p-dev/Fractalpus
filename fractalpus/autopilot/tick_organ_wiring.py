@@ -28,10 +28,18 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.ci.autonomous_ci_healer import run_ci_self_heal_tick
+from fractalpus.federation_v2.cross_repo_compounding_hub import CrossRepoCompoundingHub
 from fractalpus.routing.s2_floor_arbitrage import (
     AdaptiveConcurrencyGovernor,
     HeadroomSnapshot,
     S2FloorArbitrageActivator,
+)
+from fractalpus.rsi.autonomous_loop_state import (
+    DEFAULT_LOOP_STATE_REL_PATH,
+    RSILoopPhase,
+    advance_loop_state,
+    load_loop_state,
+    save_loop_state_cas,
 )
 from fractalpus.smartscripts.deopt_auto_healer import (
     ShadowChecker,
@@ -51,6 +59,161 @@ from fractalpus.vitals.live_hud_receipt_generator import (
 SCHEMA_VERSION = "1.0"
 DEFAULT_RECEIPT_REL = Path(".ops") / "autopilot_tick_organ_wiring_receipt.json"
 DEFAULT_HISTORY_REL = Path(".ops") / "autopilot_tick_organ_wiring_history.jsonl"
+
+RSI_PHASE_SEQUENCE: tuple[str, ...] = (
+    RSILoopPhase.OBSERVE,
+    RSILoopPhase.DIAGNOSE,
+    RSILoopPhase.DISPATCH,
+    RSILoopPhase.CI_VERIFY,
+    RSILoopPhase.AUTO_RELEASE,
+    RSILoopPhase.CANARY_HOTSWAP,
+    RSILoopPhase.DELTA_MEASURE,
+    RSILoopPhase.AUTO_RETIRE,
+)
+
+
+def _next_rsi_phase(current_phase: str) -> str:
+    """Return the next canonical RSI loop phase in the autonomous flywheel cycle."""
+    if current_phase == RSILoopPhase.QUARANTINE:
+        return RSILoopPhase.QUARANTINE
+    try:
+        idx = RSI_PHASE_SEQUENCE.index(current_phase)
+    except ValueError:
+        return RSILoopPhase.OBSERVE
+    return RSI_PHASE_SEQUENCE[(idx + 1) % len(RSI_PHASE_SEQUENCE)]
+
+
+def advance_rsi_flywheel_nonblocking(
+    repo_root: Path | str,
+    *,
+    loop_state_path: Path | str | None = None,
+    cycle_id: str | None = None,
+    detail: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Advance ``RSILoopStateV1`` by one phase non-blockingly and fail-open."""
+    t0 = time.perf_counter()
+    resolved_root = Path(repo_root).resolve()
+    target = (
+        Path(loop_state_path)
+        if loop_state_path is not None
+        else resolved_root / DEFAULT_LOOP_STATE_REL_PATH
+    )
+    try:
+        state, quarantine_receipt = load_loop_state(target)
+        prev_phase = state.phase
+        if prev_phase == RSILoopPhase.QUARANTINE:
+            if not target.exists():
+                state = save_loop_state_cas(state, target, expected_generation=state.generation)
+            return {
+                "ok": True,
+                "state_path": str(target),
+                "from_phase": prev_phase,
+                "to_phase": state.phase,
+                "phase": state.phase,
+                "generation": int(state.generation),
+                "cycle_id": state.cycle_id,
+                "quarantined_corrupt": quarantine_receipt is not None,
+                "skipped_quarantined": True,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+
+        next_phase = _next_rsi_phase(prev_phase)
+        next_state = advance_loop_state(
+            target,
+            next_phase=next_phase,
+            cycle_id=cycle_id,
+            detail=detail,
+        )
+        return {
+            "ok": True,
+            "state_path": str(target),
+            "from_phase": prev_phase,
+            "to_phase": next_state.phase,
+            "phase": next_state.phase,
+            "generation": int(next_state.generation),
+            "cycle_id": next_state.cycle_id,
+            "quarantined_corrupt": quarantine_receipt is not None,
+            "skipped_quarantined": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+    except Exception as exc:  # noqa: BLE001 — fail-open organ phase
+        return {
+            "ok": False,
+            "state_path": str(target),
+            "from_phase": None,
+            "to_phase": None,
+            "phase": None,
+            "generation": None,
+            "cycle_id": str(cycle_id or ""),
+            "error": f"{type(exc).__name__}: {exc}",
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+
+def sync_cross_repo_smartscripts_nonblocking(
+    repo_root: Path | str,
+    *,
+    federation_hub_dir: Path | str | None = None,
+    signing_key: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run sanitized cross-repo SmartScripts hub sync non-blockingly and fail-open."""
+    t0 = time.perf_counter()
+    resolved_root = Path(repo_root).resolve()
+    try:
+        hub = CrossRepoCompoundingHub(hub_dir=federation_hub_dir)
+        enrolled = hub.is_repo_enrolled(resolved_root)
+        if not enrolled and not dry_run:
+            hub.enroll_repo(resolved_root)
+            enrolled = True
+
+        if dry_run or not enrolled or not hub.capsules_dir.is_dir():
+            return {
+                "ok": True,
+                "hub_dir": str(hub.hub_dir),
+                "enrolled": enrolled,
+                "imported_count": 0,
+                "skipped_duplicate_count": 0,
+                "rejected_tampered_count": 0,
+                "rejected_violations_count": 0,
+                "total_scanned": 0,
+                "dry_run": bool(dry_run),
+                "skipped_fast_path": True,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+
+        report = hub.import_smartscript_capsules(
+            resolved_root,
+            signing_key=signing_key,
+            require_enrolled=True,
+        )
+        return {
+            "ok": bool(report.ok),
+            "hub_dir": str(hub.hub_dir),
+            "enrolled": enrolled,
+            "imported_count": len(report.imported),
+            "skipped_duplicate_count": len(report.skipped_duplicate),
+            "rejected_tampered_count": len(report.rejected_tampered),
+            "rejected_violations_count": len(report.rejected_violations),
+            "total_scanned": int(report.total_scanned),
+            "dry_run": False,
+            "skipped_fast_path": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+    except Exception as exc:  # noqa: BLE001 — fail-open organ phase
+        return {
+            "ok": False,
+            "hub_dir": str(federation_hub_dir or ""),
+            "enrolled": False,
+            "imported_count": 0,
+            "skipped_duplicate_count": 0,
+            "rejected_tampered_count": 0,
+            "rejected_violations_count": 0,
+            "total_scanned": 0,
+            "dry_run": bool(dry_run),
+            "error": f"{type(exc).__name__}: {exc}",
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
 
 
 def _utc_now(now_utc: datetime | None = None) -> datetime:
@@ -149,6 +312,8 @@ class AutopilotTickOrganWiring:
         s2_receipts_path: Path | str | None = None,
         s2_model_slug: str | None = None,
         governor: AdaptiveConcurrencyGovernor | None = None,
+        rsi_loop_state_path: Path | str | None = None,
+        federation_hub_dir: Path | str | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.worktree = Path(worktree).resolve() if worktree is not None else self.repo_root
@@ -171,6 +336,14 @@ class AutopilotTickOrganWiring:
         self.s2_receipts_path = Path(s2_receipts_path) if s2_receipts_path is not None else None
         self.s2_model_slug = s2_model_slug
         self.governor = governor or AdaptiveConcurrencyGovernor()
+        self.rsi_loop_state_path = (
+            Path(rsi_loop_state_path)
+            if rsi_loop_state_path is not None
+            else self.repo_root / DEFAULT_LOOP_STATE_REL_PATH
+        )
+        self.federation_hub_dir = (
+            Path(federation_hub_dir) if federation_hub_dir is not None else None
+        )
 
     def run_tick(
         self,
@@ -186,6 +359,10 @@ class AutopilotTickOrganWiring:
         ci_pending_failures: Sequence[Mapping[str, Any]] | None = None,
         ci_command_runner: Callable[..., Any] | None = None,
         ci_shadow_verifier: Callable[..., Any] | None = None,
+        rsi_cycle_id: str | None = None,
+        federation_hub_dir: Path | str | None = None,
+        federation_signing_key: str | None = None,
+        release_ms: float | None = None,
     ) -> dict[str, Any]:
         """Run all 3 wired organ phases, persist receipts atomically, and return the receipt."""
         now = _utc_now(now_utc)
@@ -335,7 +512,45 @@ class AutopilotTickOrganWiring:
             }
         ci_phase["latency_ms"] = round((time.perf_counter() - p4_start) * 1000.0, 3)
 
+        # Phase 5: Non-blocking RSI flywheel state advancement (fail-open)
+        rsi_phase = advance_rsi_flywheel_nonblocking(
+            self.repo_root,
+            loop_state_path=self.rsi_loop_state_path,
+            cycle_id=rsi_cycle_id,
+            detail={
+                "source": "autopilot_tick_organ_wiring",
+                "hud_ok": bool(hud_phase["ok"]),
+                "ci_processed": int(ci_phase.get("processed_count", 0) or 0),
+            },
+        )
+
+        # Phase 6: Non-blocking sanitized cross-repo SmartScripts hub sync (fail-open)
+        resolved_fed_hub = (
+            federation_hub_dir if federation_hub_dir is not None else self.federation_hub_dir
+        )
+        cross_repo_sync_phase = sync_cross_repo_smartscripts_nonblocking(
+            self.repo_root,
+            federation_hub_dir=resolved_fed_hub,
+            signing_key=federation_signing_key,
+            dry_run=dry_run,
+        )
+
         total_latency_ms = round((time.perf_counter() - tick_start) * 1000.0, 3)
+        hud_ms = float(hud_latency_ms or 0.0)
+        smartscript_ms = float(heal_latency_ms or 0.0)
+        ci_ms = float(ci_phase.get("latency_ms") or 0.0)
+        resolved_release_ms = float(release_ms) if release_ms is not None else 0.0
+        proprioception_timings: dict[str, float] = {
+            "hud_ms": hud_ms,
+            "smartscript_ms": smartscript_ms,
+            "ci_ms": ci_ms,
+            "release_ms": resolved_release_ms,
+            "s2_ms": float(s2_latency_ms or 0.0),
+            "rsi_flywheel_ms": float(rsi_phase.get("latency_ms") or 0.0),
+            "cross_repo_sync_ms": float(cross_repo_sync_phase.get("latency_ms") or 0.0),
+            "total_ms": float(total_latency_ms or 0.0),
+        }
+
         receipt: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "generated_utc": now.isoformat(),
@@ -344,17 +559,26 @@ class AutopilotTickOrganWiring:
             "verification_tier": verification_tier,
             "ok": bool(hud_phase["ok"]),
             "latency_ms": total_latency_ms,
+            "hud_ms": hud_ms,
+            "smartscript_ms": smartscript_ms,
+            "ci_ms": ci_ms,
+            "release_ms": resolved_release_ms,
+            "proprioception_timings": proprioception_timings,
             "receipt_path": str(self.receipt_path),
             "history_path": str(self.history_path),
             "hud_refresh": hud_phase,
             "smartscript_auto_heal": heal_phase,
             "s2_floor_arbitrage": s2_phase,
             "ci_self_heal_crystallization": ci_phase,
+            "rsi_flywheel": rsi_phase,
+            "cross_repo_smartscript_sync": cross_repo_sync_phase,
             "phases": {
                 "hud_refresh": hud_phase,
                 "smartscript_auto_heal": heal_phase,
                 "s2_floor_arbitrage": s2_phase,
                 "ci_self_heal_crystallization": ci_phase,
+                "rsi_flywheel": rsi_phase,
+                "cross_repo_smartscript_sync": cross_repo_sync_phase,
             },
         }
 
@@ -366,6 +590,10 @@ class AutopilotTickOrganWiring:
             "verification_tier": verification_tier,
             "ok": receipt["ok"],
             "latency_ms": total_latency_ms,
+            "hud_ms": hud_ms,
+            "smartscript_ms": smartscript_ms,
+            "ci_ms": ci_ms,
+            "release_ms": resolved_release_ms,
             "hud_unavailable_count": hud_unavailable_count,
             "smartscript_detected_count": heal_phase["detected_count"],
             "smartscript_healed_count": healed_count,
@@ -373,6 +601,9 @@ class AutopilotTickOrganWiring:
             "recommended_concurrency": recommended_concurrency,
             "ci_self_heal_processed_count": int(ci_phase.get("processed_count", 0) or 0),
             "ci_self_heal_crystallized_count": int(ci_phase.get("crystallized_count", 0) or 0),
+            "rsi_phase": rsi_phase.get("phase"),
+            "rsi_generation": rsi_phase.get("generation"),
+            "cross_repo_imported_count": int(cross_repo_sync_phase.get("imported_count", 0) or 0),
         }
         _append_history_line(self.history_path, history_summary)
         return receipt
@@ -389,6 +620,8 @@ def run_autopilot_tick_wiring(repo_root: Path | str, **kwargs: Any) -> dict[str,
         "s2_receipts_path",
         "s2_model_slug",
         "governor",
+        "rsi_loop_state_path",
+        "federation_hub_dir",
     }
     if "store_dir" in kwargs and "smartscript_store_dir" not in kwargs:
         kwargs = {**kwargs, "smartscript_store_dir": kwargs.pop("store_dir")}
@@ -452,10 +685,13 @@ def verify_tick_wiring(repo_root: Path | str, **kwargs: Any) -> dict[str, Any]:
 __all__ = [
     "DEFAULT_HISTORY_REL",
     "DEFAULT_RECEIPT_REL",
+    "RSI_PHASE_SEQUENCE",
     "SCHEMA_VERSION",
     "AutopilotTickOrganWiring",
     "TickWorkload",
+    "advance_rsi_flywheel_nonblocking",
     "read_last_tick_receipt",
     "run_autopilot_tick_wiring",
+    "sync_cross_repo_smartscripts_nonblocking",
     "verify_tick_wiring",
 ]

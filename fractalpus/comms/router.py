@@ -297,17 +297,26 @@ _VALID_ERROR_CLASS_VALUES = frozenset(member.value for member in ErrorClass)
 _STATUS_CODE_RE = re.compile(r"\b(?:http[/\s]*|status[\s:=]*)(\d{3})\b", re.IGNORECASE)
 
 
+def _validate_positive_int(name: str, value: Any) -> int:
+    """Validate that value is a strictly positive non-bool integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive int (got {value!r})")
+    return value
+
+
 def _extract_status_code_from_result(result: Any, error_text: str) -> int | None:
     """Extract an integer HTTP status code from a transport result dict or error text."""
     if isinstance(result, dict):
         for key in ("http_status", "status_code", "status", "code"):
             val = result.get(key)
-            if isinstance(val, int) and not isinstance(val, bool):
+            if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599:
                 return val
     if error_text:
         match = _STATUS_CODE_RE.search(error_text)
         if match:
-            return int(match.group(1))
+            code = int(match.group(1))
+            if 100 <= code <= 599:
+                return code
     return None
 
 
@@ -662,6 +671,7 @@ def route_envelope(
     shifts_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Route a CommsEnvelopeV1 according to priority, kind, and directory resolution."""
+    _validate_positive_int("milestone_batch_size", milestone_batch_size)
     env = _coerce_envelope(envelope)
     resolved_ops_dir = resolve_comms_ops_dir(ops_dir)
     active_transport = transport if transport is not None else default_live_transport
@@ -933,6 +943,9 @@ def send_comms_message(
     shifts_dirs: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Construct a CommsEnvelopeV1 and route it via route_envelope."""
+    _validate_positive_int("milestone_batch_size", milestone_batch_size)
+    if ttl_s is not None:
+        _validate_positive_int("ttl_s", ttl_s)
     envelope = make_envelope(
         to=to,
         kind=kind,

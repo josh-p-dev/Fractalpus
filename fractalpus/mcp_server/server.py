@@ -154,6 +154,8 @@ class MCPServer:
             "observed_upgrade_epoch": self._observed_upgrade_epoch,
             "observed_upgrade_epoch_sha256": self._observed_epoch_sha256 or None,
             "reload_required": self._reload_required,
+            "generation_state": "pending" if self._reload_required else "active",
+            "serving_pid": pid,
             "updated_utc": datetime.now(timezone.utc)
             .isoformat()
             .replace("+00:00", "Z"),
@@ -239,6 +241,24 @@ class MCPServer:
         self._upgrade_epoch = parsed_epoch
         self._reload_required = False
         return False
+
+    def refresh_generation(self) -> dict[str, Any]:
+        """Promote any observed ``upgrade_epoch.json`` to active and refresh live manifest."""
+        self.check_upgrade_epoch(emit_notification=False)
+        if self._observed_upgrade_epoch is not None:
+            self._upgrade_epoch = self._observed_upgrade_epoch
+        if self._observed_epoch_sha256:
+            self._last_epoch_sha256 = self._observed_epoch_sha256
+        self._reload_required = False
+        manifest_path = self.write_live_manifest(force=True)
+        return {
+            "upgrade_epoch": self._upgrade_epoch,
+            "upgrade_epoch_sha256": self._last_epoch_sha256 or None,
+            "reload_required": self._reload_required,
+            "generation_state": "active",
+            "serving_pid": os.getpid(),
+            "manifest_path": str(manifest_path) if manifest_path is not None else None,
+        }
 
     def drain_notifications(self) -> list[dict[str, Any]]:
         """Return and clear pending outbound JSON-RPC notifications."""

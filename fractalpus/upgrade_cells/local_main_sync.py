@@ -106,9 +106,11 @@ def is_excluded_plugin_relpath(
 
 
 def plugin_copy_ignore(directory: str, names: list[str]) -> set[str]:
-    """``shutil.copytree`` ignore callback excluding dev/build/worktree directories."""
+    """``shutil.copytree`` ignore callback excluding dev/build/worktree/tilde dirs."""
     _ = directory
-    return {name for name in names if name in PLUGIN_COPY_EXCLUDED_DIRS}
+    return {
+        name for name in names if name in PLUGIN_COPY_EXCLUDED_DIRS or name.startswith("~")
+    }
 
 
 def resolve_clean_staging_dir(

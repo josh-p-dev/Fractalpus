@@ -26,15 +26,14 @@ import time
 from typing import Any
 import zipfile
 
-from fractalpus.ghost_hands.binary_installer import (
-    DEFAULT_GITHUB_REPO,
-    EXPECTED_WINDOWS_BINARIES,
-    WINDOWS_BUNDLE_ASSET,
-    WINDOWS_STANDALONE_ASSETS,
-    resolve_release_asset_urls,
-    verify_installed_binaries,
-    verify_release_binary_manifest,
-)
+# Legacy ghost_hands.binary_installer retired in 8-module core reset.
+DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
+EXPECTED_WINDOWS_BINARIES: tuple[str, ...] = ("ghost-hands-cli.exe", "ghost-handsd.exe")
+WINDOWS_BUNDLE_ASSET = "fractalpus-ghost-hands-windows-x86_64.zip"
+WINDOWS_STANDALONE_ASSETS: dict[str, str] = {}
+resolve_release_asset_urls: Any = None
+verify_installed_binaries: Any = None
+verify_release_binary_manifest: Any = None
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.train_autopilot import CommandResult, CommandRunner, _default_runner
 

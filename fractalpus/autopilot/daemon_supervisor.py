@@ -1283,15 +1283,10 @@ class AutopilotDaemonSupervisor:
                 "dry_run": True,
                 "status": "skipped_dry_run",
             }
-        from fractalpus.ghost_hands.cerebellum_daemon import CerebellumDistillerDaemon
-
-        daemon = CerebellumDistillerDaemon(repo_root=self.repo_dir)
-        report = daemon.run_distillation_cycle()
-        if hasattr(report, "to_dict"):
-            return report.to_dict()
-        if dataclasses.is_dataclass(report):
-            return dataclasses.asdict(report)
-        return {"report": str(report)}
+        return {
+            "dry_run": False,
+            "status": "skipped_legacy_cerebellum_daemon_retired",
+        }
 
     def _latest_merge_event_ts(self) -> float | None:
         latest = self._last_merge_seen_ts

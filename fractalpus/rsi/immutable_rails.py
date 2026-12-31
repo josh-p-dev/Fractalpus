@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from fractalpus.ghost_hands.input_purity_gate import (
+from fractalpus.ghost_hands.safety_walls import (
     INPUT_PURITY_EXIT_CODE,  # noqa: F401
     InputPurityVerdict,
     InputPurityViolation,  # noqa: F401
@@ -20,7 +20,7 @@ rails_facade = _cells.rails_facade
 CANON_LAW1_IMMUTABLE_FILES: tuple[str, ...] = (
     "rules/AGENTS.md",
     "pcp/base.md",
-    "fractalpus/ghost_hands/input_purity_gate.py",
+    "fractalpus/ghost_hands/safety_walls.py",
 )
 
 _CANON_LAW1_ENV_DISABLE_RE = re.compile(
@@ -216,9 +216,9 @@ def run_self_check() -> dict[str, Any]:
 
     block_probes = (
         (
-            "NC-RAIL-01:canon_law1_input_purity_gate",
+            "NC-RAIL-01:canon_law1_safety_walls",
             "NC-RAIL-01",
-            lambda: check_diff_immutable("fractalpus/ghost_hands/input_purity_gate.py", "@@ -1 +1 @@\n+pass\n"),
+            lambda: check_diff_immutable("fractalpus/ghost_hands/safety_walls.py", "@@ -1 +1 @@\n+pass\n"),
         ),
         (
             "NC-RAIL-01:canon_law1_rules_agents_md",

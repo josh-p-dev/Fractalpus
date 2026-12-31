@@ -1,7 +1,23 @@
 #!/usr/bin/env python3
-"""Thin CLI shim for fractalpus.ghost_hands.auto_pr_visual_reflex."""
+"""CLI shim for auto PR visual reflex (retired in Ghost Hands core reset)."""
 
-from fractalpus.ghost_hands.auto_pr_visual_reflex import main
+from __future__ import annotations
+
+import json
+
+
+def main(argv: list[str] | None = None) -> int:
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "skipped": True,
+                "reason": "auto_pr_visual_reflex retired in ghost_hands 8-module core reset",
+            }
+        )
+    )
+    return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

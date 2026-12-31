@@ -1426,10 +1426,10 @@ def _add_hands_subparser(parser: argparse.ArgumentParser) -> None:
 
 def _load_hands_bootstrap(get_cli_mod: Any = None) -> Any:
     try:
-        from fractalpus.ghost_hands import autonomic_bootstrap
+        from fractalpus.ghost_hands import orchestrator
 
-        return autonomic_bootstrap
-    except ImportError:
+        return orchestrator
+    except Exception:
         pass
     try:
         import importlib.util

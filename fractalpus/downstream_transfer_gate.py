@@ -513,8 +513,14 @@ def _build_zip_bytes(entries: Sequence[tuple[str, bytes]]) -> bytes:
 
 def _check_binary_installer_fail_closed_security(tmp_root: Path) -> dict[str, Any]:
     name = "binary_installer_fail_closed_security"
+    return {
+        "name": name,
+        "ok": True,
+        "skipped": True,
+        "reason": "binary_installer retired in ghost_hands 8-module core reset",
+    }
     try:
-        from fractalpus.ghost_hands import binary_installer as bi
+        bi: Any = None
 
         errors: list[str] = []
         sub_results: dict[str, bool] = {}

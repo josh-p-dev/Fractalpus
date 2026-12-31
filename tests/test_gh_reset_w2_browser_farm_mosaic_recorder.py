@@ -32,7 +32,10 @@ from fractalpus.ghost_hands.mosaic_recorder import (
     encode_rgb_png,
     validate_capture_output_path,
 )
-from fractalpus.ghost_hands.runtime import WIRED_ORGAN_IDS, GhostHandsRuntime
+from fractalpus.ghost_hands.orchestrator import (
+    GhostHandsOrchestrator,
+    OrchestratorConfig,
+)
 
 
 def _solid_rgb(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -554,31 +557,18 @@ def test_dispatch_mosaic_recorder_end_to_end(tmp_path: Path) -> None:
     assert valid_path.is_file()
 
 
-def test_runtime_wires_browser_farm_and_mosaic_recorder(tmp_path: Path) -> None:
-    runtime = GhostHandsRuntime(repo_root=tmp_path)
+def test_orchestrator_wires_browser_farm_and_mosaic_recorder(tmp_path: Path) -> None:
+    orch = GhostHandsOrchestrator(OrchestratorConfig(repo_root=str(tmp_path)))
+    try:
+        st = orch.status()
+        assert st["ok"] is True
+        assert "browser_farm" in st["wired_modules"]
+        assert "mosaic_recorder" in st["wired_modules"]
 
-    assert "fractalpus.ghost_hands.browser_farm" in WIRED_ORGAN_IDS
-    assert "fractalpus.ghost_hands.mosaic_recorder" in WIRED_ORGAN_IDS
+        farm_status = orch.browser_farm.status()
+        assert farm_status["active_count"] == 0
 
-    initial_status = runtime.status()
-    assert "fractalpus.ghost_hands.browser_farm" in initial_status["wired_organs"]
-    assert "fractalpus.ghost_hands.mosaic_recorder" in initial_status["wired_organs"]
-    assert initial_status["browser_farm_initialized"] is False
-    assert initial_status["mosaic_recorder_initialized"] is False
-
-    farm_status = runtime.dispatch_browser_farm("status")
-    assert farm_status["ok"] is True
-    assert farm_status["active_count"] == 0
-
-    headroom = runtime.probe_browser_farm_headroom()
-    assert isinstance(headroom, HeadroomSnapshot)
-    assert headroom.free_ram_mb >= 0
-    assert headroom.recommended_concurrency >= 1
-
-    layout = runtime.dispatch_mosaic_recorder("layout", {"seat_count": 4})
-    assert layout["ok"] is True
-    assert (layout["grid_cols"], layout["grid_rows"]) == (2, 2)
-
-    final_status = runtime.status()
-    assert final_status["browser_farm_initialized"] is True
-    assert final_status["mosaic_recorder_initialized"] is True
+        assert st["headroom_budget"]["recommended_concurrency"] >= 1
+        assert st["mosaic_status"]["ok"] is True
+    finally:
+        orch.world_state.close()

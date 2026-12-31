@@ -29,19 +29,18 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
-from fractalpus.ghost_hands.gta1_grounding_judge import (
-    MonitorDpiGeometry,
-    RoiNormMilli,
-    roi_norm_milli_to_px_box,
-    verify_redacted_regions_black,
-)
-from fractalpus.ghost_hands.multimodal_critic import (
-    DeltaCritique,
-    DirectorTakeInput,
-    DirectorTakeRecord,
-    MultiTakeDirectorCriticResult,
-    run_multitake_director_critic_loop,
-)
+from fractalpus.ghost_hands.safety_walls import verify_redacted_regions_black
+
+# Legacy gta1_grounding_judge / multimodal_critic modules were retired in the
+# ghost_hands 8-module core reset.
+MonitorDpiGeometry: Any = Any
+RoiNormMilli: Any = Any
+roi_norm_milli_to_px_box: Any = None
+DeltaCritique: Any = Any
+DirectorTakeInput: Any = Any
+DirectorTakeRecord: Any = Any
+MultiTakeDirectorCriticResult: Any = Any
+run_multitake_director_critic_loop: Any = None
 from fractalpus.multimodal_qa.audio_gate import evaluate_audio_qa
 from fractalpus.multimodal_qa.types import (
     HOSTED_JEV_ALLOWED_PROVENANCES,

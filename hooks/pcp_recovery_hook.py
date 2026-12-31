@@ -184,16 +184,7 @@ def _load_autonomic_bootstrap() -> Any:
         except Exception as exc:
             _warn_degraded("autonomic_bootstrap.load", exc)
 
-    try:
-        from fractalpus.ghost_hands import autonomic_bootstrap as _mod
-
-        _AUTONOMIC_BOOTSTRAP_MOD = _mod
-        return _mod
-    except ImportError:
-        return None
-    except Exception as exc:
-        _warn_degraded("autonomic_bootstrap.import", exc)
-        return None
+    return None
 
 
 def build_ghost_hands_readiness_hint(ws_root: Path | None) -> str:

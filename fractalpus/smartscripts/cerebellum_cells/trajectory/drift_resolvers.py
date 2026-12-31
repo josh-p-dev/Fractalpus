@@ -262,18 +262,7 @@ def _lazy_import_grounding_cascade() -> tuple[dict[str, str], Any | None, Any | 
         "EXECUTION_KIND_LOCAL": "local_zero_cost",
         "EXECUTION_KIND_HOSTED_JEV": "hosted_api",
     }
-    try:
-        from fractalpus.ghost_hands import grounding_cascade as _gc
-
-        for key in list(constants.keys()):
-            val = getattr(_gc, key, None)
-            if isinstance(val, str) and val:
-                constants[key] = val
-        target_cls = getattr(_gc, "GroundingTarget", None)
-        cascade_cls = getattr(_gc, "TieredGroundingCascade", None)
-        return constants, target_cls, cascade_cls, None
-    except Exception as exc:
-        return constants, None, None, exc
+    return constants, None, None, ImportError("legacy grounding_cascade retired in ghost_hands core reset")
 
 
 def _extract_result_field(obj: Any, *names: str, default: Any = None) -> Any:

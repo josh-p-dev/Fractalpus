@@ -104,14 +104,14 @@ def write_cache(
     except Exception:
         return
 
-from fractalpus.ghost_hands.cdp_channel import (  # noqa: E402
-    CDPChannelManager,
-    OwnedBrowser,
-    TargetAllowlist,
-    WebSocketCDPTransport,
-    find_chromium_executable,
-)
-from fractalpus.ghost_hands.pool_scheduler import PoolScheduler  # noqa: E402
+# Legacy ghost_hands.cdp_channel and ghost_hands.pool_scheduler were consolidated
+# into the 8-module core (browser_farm / orchestrator / seat_runtime).
+CDPChannelManager: Any = None
+OwnedBrowser: Any = None
+TargetAllowlist: Any = None
+WebSocketCDPTransport: Any = None
+find_chromium_executable: Any = None
+PoolScheduler: Any = None
 from fractalpus.research.bitemporal_pyramid import (  # noqa: E402
     DEFAULT_PYRAMID_PATH,
     refresh_pyramid,

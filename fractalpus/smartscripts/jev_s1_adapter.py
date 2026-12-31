@@ -1933,13 +1933,8 @@ def propose_drift_heal(
 ) -> dict[str, Any]:
     """Propose a drift-heal patch using allowed wire types and optional visual grounding."""
     visual_grounding: Any = None
-    if image_input is not None and target_query is not None:
-        pyr = pyramid
-        if pyr is None:
-            from fractalpus.ghost_hands.jev_vision_pyramid import JevVisualPyramid
-
-            pyr = JevVisualPyramid()
-        visual_grounding = pyr.find_target(image_input, target_query)
+    if image_input is not None and target_query is not None and pyramid is not None:
+        visual_grounding = pyramid.find_target(image_input, target_query)
 
     questions = [
         {

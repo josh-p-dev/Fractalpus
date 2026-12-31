@@ -405,10 +405,10 @@ def reduce_g8_verdicts(
 
 
 def _default_headroom_probe() -> dict[str, Any]:
-    """Call ``fractalpus.ghost_hands.pool_scheduler.probe_live_host_headroom()``."""
-    from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
+    """Call ``fractalpus.ghost_hands.orchestrator.compute_headroom_budget()``."""
+    from fractalpus.ghost_hands.orchestrator import compute_headroom_budget
 
-    return dict(probe_live_host_headroom())
+    return dict(compute_headroom_budget())
 
 
 def resolve_adaptive_concurrency(

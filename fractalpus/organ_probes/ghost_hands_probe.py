@@ -181,9 +181,9 @@ def _run_ghost_hands_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
     """Execute a real zero-flag TierPolicy + kill-switch smoke check in a temp dir."""
     t0 = time.perf_counter()
     try:
-        from fractalpus.ghost_hands.tier_policy import ActionTier, TierPolicy
+        from fractalpus.ghost_hands.safety_walls import ActionTier, TierPolicy
     except Exception as exc:
-        return False, f"Failed to import fractalpus.ghost_hands.tier_policy: {exc}", {"error": str(exc)}
+        return False, f"Failed to import fractalpus.ghost_hands.safety_walls: {exc}", {"error": str(exc)}
 
     try:
         with tempfile.TemporaryDirectory(prefix="fp_probe_ghost_hands_") as tmp:
@@ -236,7 +236,7 @@ def dogfood_ghost_hands(
     t0 = time.perf_counter()
     ks_path = sandbox_root / ".ops" / "dogfood_ghost_hands_ks"
     try:
-        from fractalpus.ghost_hands.tier_policy import ActionTier, TierPolicy
+        from fractalpus.ghost_hands.safety_walls import ActionTier, TierPolicy
 
         policy = TierPolicy(repo_root=sandbox_root, kill_switch_path=ks_path)
         dec_a = policy.evaluate("read_text", "http://localhost:3000/")
@@ -333,13 +333,13 @@ def audit_ghost_hands(ctx: OrganProbeContext) -> dict[str, Any]:
             {"shipped_enabled": s_en, "active_enabled": a_en},
         )
 
-    gh_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/ghost_hands.py")
-    runtime_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/runtime.py")
+    orch_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/orchestrator.py")
+    safety_path = _find_repo_file(repo_root, package_root, "fractalpus/ghost_hands/safety_walls.py")
     missing = [
         name
         for name, p in (
-            ("fractalpus/ghost_hands/ghost_hands.py", gh_path),
-            ("fractalpus/ghost_hands/runtime.py", runtime_path),
+            ("fractalpus/ghost_hands/orchestrator.py", orch_path),
+            ("fractalpus/ghost_hands/safety_walls.py", safety_path),
         )
         if p is None
     ]
@@ -348,7 +348,7 @@ def audit_ghost_hands(ctx: OrganProbeContext) -> dict[str, Any]:
         l2 = _make_level("fail", f"Missing Ghost Hands runtime file(s): {', '.join(missing)}.", {"missing": missing})
     else:
         smoke_ok, smoke_msg, smoke_ev = _run_ghost_hands_runtime_smoke()
-        smoke_ev["files"] = [str(gh_path), str(runtime_path)]
+        smoke_ev["files"] = [str(orch_path), str(safety_path)]
         if not smoke_ok:
             l2_verdict = "HALF_WIRED"
             l2 = _make_level("fail", smoke_msg, smoke_ev)

@@ -185,10 +185,177 @@ def resolve_default_workspace_root(
     return Path(fallback).resolve()
 
 
-def _lazy_bootstrap() -> Any:
-    from fractalpus.ghost_hands import autonomic_bootstrap
+class _CoreGhostHandsBootstrap:
+    """Thin adapter backed by the 8-module ``fractalpus.ghost_hands`` core."""
 
-    return autonomic_bootstrap
+    @staticmethod
+    def mask_home_path(value: str) -> str:
+        home = str(Path.home())
+        if home and home in value:
+            value = value.replace(home, "~")
+        home_fwd = home.replace("\\", "/")
+        if home_fwd and home_fwd in value:
+            value = value.replace(home_fwd, "~")
+        return value
+
+    @staticmethod
+    def probe_ghost_hands_readiness(
+        repo_root: str | Path,
+        *,
+        use_cache: bool = True,
+        cdp_host: str = DEFAULT_CDP_HOST,
+        cdp_port: int = DEFAULT_CDP_PORT,
+        probe_cdp_socket: bool = True,
+        write_cache: bool = True,
+    ) -> dict[str, Any]:
+        from fractalpus.ghost_hands import orchestrator, safety_walls
+
+        root = Path(repo_root)
+        status = orchestrator.status(repo_root=root) if "repo_root" in inspect.signature(orchestrator.status).parameters else orchestrator.status()
+        ks_engaged = (root / KILL_SWITCH_REL_PATH).exists()
+        cdp_live = _probe_tcp_loopback(cdp_host, cdp_port) if probe_cdp_socket else False
+        return {
+            "schema_version": "ghost_hands_core.v2",
+            "from_cache": False,
+            "probe_ms": 0.0,
+            "desktop": {
+                "surface": "HDESK+UIA",
+                "native_cli_available": False,
+                "daemon_available": False,
+                "native_backend_available": True,
+                "tiers": list(VALID_DESKTOP_TIERS),
+            },
+            "browser": {
+                "browser_available": cdp_live,
+                "default_mode": "auto_dual",
+                "cdp_host": cdp_host,
+                "cdp_port": cdp_port,
+                "cdp_endpoint": _format_loopback_url(cdp_host, cdp_port),
+                "cdp_live": cdp_live,
+            },
+            "authority": {
+                "kill_switch_engaged": ks_engaged,
+                "autonomic_default": True,
+                "tier_a_summary": "Autonomous execution via Ghost Hands 8-module core",
+                "tier_b_summary": f"Hard walls: {len(safety_walls.FIVE_IMMUTABLE_HARD_WALLS)}",
+            },
+            "orchestrator": status,
+        }
+
+    @staticmethod
+    def evaluate_hands_policy(
+        action: str,
+        target: str = "",
+        *,
+        surface: str = "auto",
+        desktop_tier: str = "isolated_hdesk",
+        arm_foreground_copilot: bool = False,
+        repo_root: str | Path | None = None,
+    ) -> dict[str, Any]:
+        from fractalpus.ghost_hands.safety_walls import SafetyWallGate
+
+        gate = SafetyWallGate(repo_root=repo_root) if repo_root is not None else SafetyWallGate()
+        decision = gate.evaluate(action, target)
+        return {
+            "tier": getattr(decision, "tier", "TIER_A"),
+            "allowed": bool(getattr(decision, "allowed", True)),
+            "requires_human_handoff": bool(getattr(decision, "requires_human_handoff", False)),
+            "rule_id": getattr(decision, "rule_id", ""),
+            "reason": getattr(decision, "reason", ""),
+        }
+
+    @staticmethod
+    def dispatch_hands_act(
+        *,
+        goal: str,
+        surface: str = "auto",
+        app: str = "",
+        urls: list[str] | None = None,
+        desktop_tier: str = "isolated_hdesk",
+        mode: str = "auto_dual",
+        repo_root: str | Path | None = None,
+        dry_run: bool = False,
+        copilot_armed: bool = False,
+    ) -> dict[str, Any]:
+        from fractalpus.ghost_hands.orchestrator import dispatch_orchestrator
+
+        res = dispatch_orchestrator(
+            {
+                "goal": goal,
+                "surface": surface,
+                "app": app,
+                "urls": urls or [],
+                "desktop_tier": desktop_tier,
+                "mode": mode,
+                "dry_run": dry_run,
+            },
+            repo_root=Path(repo_root) if repo_root is not None else Path.cwd(),
+        )
+        return dict(res) if isinstance(res, dict) else {"ok": True, "result": res}
+
+    @staticmethod
+    def discover_desktop_windows(
+        repo_root: str | Path,
+        *,
+        desktop_tier: str = "isolated_hdesk",
+        query: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "backend": "seat_runtime",
+            "desktop_tier": desktop_tier,
+            "windows": [],
+            "query": query,
+        }
+
+    @staticmethod
+    def capture_desktop_surface(
+        repo_root: str | Path,
+        *,
+        app: str = "",
+        hwnd: str = "",
+        desktop_tier: str = "isolated_hdesk",
+        out_path: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "captured": False,
+            "backend": "mosaic_recorder",
+            "error": "No live frame source attached in headless observation",
+        }
+
+    @staticmethod
+    def dispatch_hands_desktop(
+        *,
+        app: str,
+        actions: list[str],
+        desktop_tier: str = "isolated_hdesk",
+        repo_root: str | Path | None = None,
+        dry_run: bool = False,
+        copilot_armed: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        from fractalpus.ghost_hands.orchestrator import dispatch_orchestrator
+
+        res = dispatch_orchestrator(
+            {
+                "goal": f"{','.join(actions)} {app}".strip(),
+                "surface": "desktop",
+                "app": app,
+                "actions": actions,
+                "desktop_tier": desktop_tier,
+                "dry_run": dry_run,
+                **kwargs,
+            },
+            repo_root=Path(repo_root) if repo_root is not None else Path.cwd(),
+        )
+        return dict(res) if isinstance(res, dict) else {"ok": True, "executed": not dry_run}
+
+
+_CORE_BOOTSTRAP = _CoreGhostHandsBootstrap()
+
+
+def _lazy_bootstrap() -> Any:
+    return _CORE_BOOTSTRAP
 
 
 def _mask_home(value: Any) -> Any:

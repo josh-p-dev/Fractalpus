@@ -349,12 +349,20 @@ def build_repo_snapshot(
 ) -> tuple[RepoSnapshot, list[tuple[str, int]]]:
     """Single-pass filesystem walk returning a ``RepoSnapshot`` and source-file size tuples."""
     root = Path(repo_root).resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"Repository root does not exist: {root}")
+    if not root.is_dir():
+        raise NotADirectoryError(f"Repository root is not a directory: {root}")
     rel_files: list[str] = []
     top_dirs: list[str] = []
     ext_counts: dict[str, int] = {}
     source_sizes: list[tuple[str, int]] = []
 
-    for dirpath, dirnames, filenames in os.walk(root):
+    def _on_walk_error(exc: OSError) -> None:
+        if exc.filename is not None and Path(exc.filename).resolve() == root:
+            raise exc
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
         rel_dir = os.path.relpath(dirpath, root)
         is_top = rel_dir == "."
 
@@ -397,7 +405,7 @@ def _compute_hotspots(
     top_n: int = 5,
 ) -> list[dict[str, Any]]:
     """Identify largest source files by LOC using fast byte-newline counting on top candidates."""
-    if not source_sizes:
+    if not source_sizes or top_n <= 0:
         return []
     # Only read the largest source files by byte size to keep profiling <3s
     candidates = sorted(source_sizes, key=lambda item: (-item[1], item[0]))[: top_n * 2]

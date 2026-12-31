@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ._common import EvalResult, _facade_attr
+from .speculative_merge_tree import run_speculative_cumulative_gate
 
 __all__ = [
     "_bisect_ghprits",
@@ -18,6 +19,7 @@ __all__ = [
     "_load_prs_json",
     "_record_merge_train_closed_loop_outcomes",
     "run_merge_train",
+    "run_speculative_cumulative_gate",
 ]
 
 
@@ -174,6 +176,7 @@ def run_merge_train(
     semantic_conflict_resolution: bool = True,
     ast_merge_driver: str = "auto",
     jev_drift_policy: str = "advisory",
+    speculative_cumulative_gate: bool = False,
 ) -> dict[str, Any]:
     """Execute the optimistic merge train and return a graveyard-ready receipt dict."""
     from ._common import _utc_now_iso as _common_utc_now_iso
@@ -204,6 +207,9 @@ def run_merge_train(
     bisect_ghprits_fn = _facade_attr("_bisect_ghprits", _bisect_ghprits)
     cleanup_wt_and_ref_fn = _facade_attr("_cleanup_worktree_and_ref", _ge_cleanup_worktree_and_ref)
     count_leaks_fn = _facade_attr("_count_leaks", _cc_count_leaks)
+    run_speculative_cumulative_gate_fn = _facade_attr(
+        "run_speculative_cumulative_gate", run_speculative_cumulative_gate
+    )
 
     ts_utc = utc_now_iso_fn()
     branch_list = [b.strip() for b in branches if b.strip()]
@@ -271,6 +277,11 @@ def run_merge_train(
         "semantic_resolutions": [],
         "semantic_merge_repair_packet": None,
         "jev_drift_result": None,
+        "speculative_cumulative_gate": {
+            "enabled": False,
+            "status": "skipped",
+            "reason": "dry_run" if dry_run else "disabled",
+        },
         "test_returncode": None,
         "test_stdout_tail": "",
         "test_stderr_tail": "",
@@ -305,6 +316,26 @@ def run_merge_train(
             receipt["clean_branches"] = [b for b in branch_list if b not in missing_branches]
             receipt["error_summary"] = f"branch ref(s) failed to resolve: {', '.join(missing_branches)}"
             return receipt
+
+        if speculative_cumulative_gate and not dry_run:
+            spec_res = run_speculative_cumulative_gate_fn(
+                repo_root=resolved_repo,
+                base_ref=base_ref,
+                pr_refs=branch_list,
+                verify_cmd=effective_test_cmd,
+                timeout=timeout,
+            )
+            receipt["speculative_cumulative_gate"] = spec_res.to_dict()
+            if not spec_res.ok:
+                receipt["status"] = "fail"
+                receipt["failure_stage"] = spec_res.failure_stage or "speculative_cumulative_gate"
+                receipt["culprit_branches"] = list(spec_res.quarantined_prs)
+                receipt["clean_branches"] = list(spec_res.clean_prs)
+                receipt["conflict_files"] = list(spec_res.conflict_files)
+                receipt["bisect_steps"] = spec_res.bisect_steps
+                receipt["bisect_trace"] = list(spec_res.bisect_trace)
+                receipt["error_summary"] = spec_res.diagnostic
+                return receipt
 
         subset_results: dict[tuple[str, ...], EvalResult] = {}
 

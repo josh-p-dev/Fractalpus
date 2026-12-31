@@ -169,12 +169,13 @@ def _locate_blood_detailed(
     exe = "blood.exe" if is_win else "blood"
     checked: list[str] = []
 
-    override = effective_env.get("BLOOD_BIN", "").strip()
-    if override:
-        p = Path(override)
-        checked.append(str(p))
-        if _is_existing_file(p):
-            return p, "env:BLOOD_BIN", checked
+    for env_key in ("FRACTALPUS_BLOOD_BIN", "BLOOD_BIN"):
+        override = effective_env.get(env_key, "").strip()
+        if override:
+            p = Path(override)
+            checked.append(str(p))
+            if _is_existing_file(p):
+                return p, f"env:{env_key}", checked
 
     for p in _scan_path_dirs(effective_env, exe, is_win):
         checked.append(str(p))

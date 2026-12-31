@@ -47,7 +47,7 @@ _DOMAIN_PROBE_ARGS: dict[str, tuple[str, ...]] = {
 def discover_unified_domains(repo_root: Path | str) -> tuple[str, ...]:
     """Return all unified native domains, including lifecycle & sys_ffi when present."""
     native = Path(repo_root).resolve() / "fractalpus-native"
-    return tuple([*UNIFIED_NATIVE_DOMAINS, *(d for d in OPTIONAL_UNIFIED_DOMAINS if (native / d).is_dir())])
+    return (*UNIFIED_NATIVE_DOMAINS, *(d for d in OPTIONAL_UNIFIED_DOMAINS if (native / d).is_dir()))
 
 
 def emit_native_blood_receipt(
@@ -56,7 +56,10 @@ def emit_native_blood_receipt(
     fallback_reason: str = "", phase: str = "runner", execution_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Emit honest `native_blood.<crate>` receipts with canonical `live_execution` provenance."""
-    from fractalpus.smartscripts.recorder import PROVENANCE_LIVE, emit_capability_ledger_event
+    from fractalpus.smartscripts.recorder import (
+        PROVENANCE_LIVE,
+        emit_capability_ledger_event,
+    )
 
     norm = _NON_ALNUM_RE.sub("_", str(crate).strip().lower()).strip("_") or "native"
     cap_id = f"native_blood.{norm}"
@@ -192,7 +195,10 @@ def audit_crate(crate: Path) -> dict[str, Any]:
 
 def resolve_blood_binary(repo_root: Path | str) -> Path | None:
     """Prefer explicit overrides and local installs. Never import code from --repo-root."""
-    local = Path(repo_root).resolve() / "fractalpus-native" / "toolchain"
+    from fractalpus.native_cutover.blood_path import _locate_blood_detailed
+
+    root = Path(repo_root).resolve()
+    local = root / "fractalpus-native" / "toolchain"
     bootstrap = _TOOLCHAIN / "bootstrap_blood.py"
     helper = runpy.run_path(str(bootstrap)) if bootstrap.is_file() else {}
     version = local / "BLOOD_VERSION"
@@ -208,36 +214,30 @@ def resolve_blood_binary(repo_root: Path | str) -> Path | None:
     else:
         pin = None
 
-    override = os.environ.get("FRACTALPUS_BLOOD_BIN") or os.environ.get("BLOOD_BIN")
-    resolved = (
-        helper["_resolve_blood_bin"](override) if helper else override or shutil.which("blood")
-    )
-    candidates = [resolved] if override else []
-    for directory in (local, local / "bin"):
-        candidates.extend([directory / "blood", directory / "blood.exe"])
-    candidates.extend([shutil.which("blood") if override else resolved, shutil.which("blood.exe")])
-    if os.name == "nt":
-        # Check standard Blood installer location and off-PATH integration root.
-        local_app = os.environ.get("LOCALAPPDATA")
-        if local_app:
-            candidates.append(Path(local_app) / "Programs/Blood/bin/blood.exe")
-        ops = Path(os.environ.get("FRACTALPUS_OPS_ROOT", "D:/Fractalpus-ops"))
-        candidates.append(ops / "research/blood/l2_b/bin/bin/blood.exe")
+    located, _source, checked = _locate_blood_detailed(repo_root=root)
+    candidates: list[Path] = []
+    if located is not None:
+        candidates.append(located)
+    for raw in checked:
+        p = Path(raw)
+        if p.is_file():
+            candidates.append(p)
 
     errors = []
     for candidate in dict.fromkeys(candidates):
-        if not candidate:
-            continue
-        exe = shutil.which(str(candidate))
-        if not exe:
-            continue
-        probe = _measure([str(Path(exe).resolve()), "--version"], _PROJECT)
+        exe = str(candidate.resolve())
+        probe = _measure([exe, "--version"], _PROJECT)
         words = (probe.get("stdout") or probe["stderr"]).split()
         if probe["returncode"] == 0 and words[:1] == ["blood"] and (not pin or words[1:2] == [pin]):
-            return Path(exe).resolve()
+            return Path(exe)
         errors.append(f"{exe}: {probe.get('stderr') or probe.get('stdout')}")
     if errors:
-        raise ValueError(f"No usable Blood compiler (pin {pin}): " + ", ".join(errors))
+        checked_summary = ", ".join(checked[:8])
+        raise ValueError(
+            f"No usable Blood compiler (pin {pin}): "
+            + ", ".join(errors)
+            + f" (checked: {checked_summary}; set FRACTALPUS_BLOOD_BIN or BLOOD_BIN to override)"
+        )
     return None
 
 
@@ -248,9 +248,13 @@ def _measure(argv: list[str], cwd: Path, *, timeout: float | None = None) -> dic
         if (llvm / "clang.exe").is_file():
             env["PATH"] = str(llvm) + os.pathsep + env.get("PATH", "")
     start = time.perf_counter_ns()
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
             argv,
+            check=False,
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -258,6 +262,7 @@ def _measure(argv: list[str], cwd: Path, *, timeout: float | None = None) -> dic
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            **kwargs,
         )
     except subprocess.TimeoutExpired:
         elapsed = (time.perf_counter_ns() - start) / 1_000_000

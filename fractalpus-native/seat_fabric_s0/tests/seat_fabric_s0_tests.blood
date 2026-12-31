@@ -338,3 +338,58 @@ test "fail-closed error paths and status counters" {
     assert(st_resp.total_granted == 1i64)
     assert(st_resp.total_expired == 1i64)
 }
+
+test "128 concurrent seats with zero cap and fair conflict arbitration" {
+    let arb = new_arbiter()
+    let i: i64 = 0i64
+    while (i < 128i64) {
+        let req = "{\"op\":\"acquire_lease\",\"agent_id\":\"agent-${i}\",\"seat_id\":\"seat-${i}\",\"desktop_id\":\"d-${i}\",\"ttl_ms\":10000,\"now_ms\":1000}"
+        let out = dispatch_json_line(mut arb, req)
+        let resp = std.json.decode<AcquireGrantedResponse>(out) catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(resp.ok && resp.status == "GRANTED")
+        assert(resp.lease.generation == i + 1i64)
+        i += 1i64
+    }
+    assert(arb.leases.len() == 128u64)
+    assert(arb.next_generation == 129i64)
+
+    // Interleaved conflicts across all 128 seats must not mutate state or generations
+    let c: i64 = 0i64
+    while (c < 16i64) {
+        let target = c * 8i64
+        let creq = "{\"op\":\"acquire_lease\",\"agent_id\":\"rival-${c}\",\"seat_id\":\"seat-${target}\",\"ttl_ms\":10000,\"now_ms\":1100}"
+        let cout = dispatch_json_line(mut arb, creq)
+        let cresp = std.json.decode<AcquireConflictResponse>(cout) catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(!cresp.ok && cresp.status == "LEASE_CONFLICT" && cresp.conflict_resource_kind == "seat")
+        c += 1i64
+    }
+    assert(arb.leases.len() == 128u64)
+    assert(arb.next_generation == 129i64)
+    assert(arb.total_conflicts == 16i64)
+}
+
+test "order_events deterministic sort across 128 events" {
+    let events: Vec<RingEvent> = []
+    let i: i64 = 127i64
+    while (i >= 0i64) {
+        events.push(RingEvent {
+            event_id: "ev-${i}"
+            timestamp_us: 1000i64 + i * 10i64
+            seq: i
+            seat_id: "seat-${i}"
+            kind: "action"
+            payload_hash: "h"
+        })
+        i -= 1i64
+    }
+    let resp = order_events(events.view_of(), .Some(1200i64))
+    assert(resp.ok)
+    assert(resp.pruned_count == 20i64)
+    assert(resp.ordered_events.len() == 108u64)
+    assert(resp.ordered_events[0u64].timestamp_us == 1200i64)
+    assert(resp.ordered_events[107u64].timestamp_us == 2270i64)
+}

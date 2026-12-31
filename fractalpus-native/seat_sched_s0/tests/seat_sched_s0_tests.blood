@@ -85,3 +85,76 @@ test "seat_sched_s0 cli version and self-test" {
 test "seat_sched_s0 decisions" {
     test_seat_sched_s0_decisions()
 }
+
+pub fn test_seat_sched_s0_multi_hundred_and_backpressure() {
+    // 128 active seats, requesting 150 -> admitted with zero invented cap
+    let high = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 128u64,
+        requested_seats: 150u64,
+        wait_age_seconds: 10.0,
+        ram_used_pct: 50.0,
+        cpu_used_pct: 40.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(high.ok)
+    assert(high.admitted)
+    assert(high.decision == "admit")
+    assert(high.allocated_desktop_index == 130u64)
+    assert(high.admitted_seats == 150u64)
+
+    // RAM throttle at 90% halves 120 requested seats to 60
+    let throttled = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 40u64,
+        requested_seats: 120u64,
+        wait_age_seconds: 25.0,
+        ram_used_pct: 90.0,
+        cpu_used_pct: 40.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(throttled.ok)
+    assert(throttled.decision == "throttle")
+    assert(throttled.reason == "ram_pressure")
+    assert(throttled.admitted_seats == 60u64)
+    assert(throttled.admitted)
+    assert(throttled.priority_score > high.priority_score)
+
+    // Critical CPU at 96% -> backoff with 0 admitted
+    let critical = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 100u64,
+        requested_seats: 120u64,
+        wait_age_seconds: 5.0,
+        ram_used_pct: 50.0,
+        cpu_used_pct: 96.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(critical.ok)
+    assert(!critical.admitted)
+    assert(critical.decision == "backoff")
+    assert(critical.reason == "cpu_pressure")
+    assert(critical.admitted_seats == 0u64)
+}
+
+test "seat_sched_s0 multi-hundred scale and backpressure" {
+    test_seat_sched_s0_multi_hundred_and_backpressure()
+}

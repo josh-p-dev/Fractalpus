@@ -1405,6 +1405,9 @@ class AutopilotDaemonSupervisor:
                 shifts_dir=str(self.shifts_dir),
                 dry_run=dry_run,
             )
+        if isinstance(result, dict):
+            result.setdefault("unexpected_reap_notifications", [])
+            result.setdefault("released_leases", [])
 
         # Autonomic periodic sweep of empty untitled timeout-zombie conversations (>= 5 min throttle).
         now_ts = float(self._clock())

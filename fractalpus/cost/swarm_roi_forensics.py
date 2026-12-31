@@ -97,6 +97,7 @@ _ROLE_KEYS: tuple[str, ...] = (
 )
 
 _MERGED_STATES = frozenset({"merged", "pr_merged", "landed"})
+_VERIFIED_STATES = frozenset({"verified", "unit_verified", "live_verified"})
 _FAILED_STATES = frozenset({
     "failed",
     "error",
@@ -328,8 +329,10 @@ def _new_bucket() -> dict[str, Any]:
         "attempts": 0,
         "retries": 0,
         "merged_prs": 0,
+        "verified_slices": 0,
         "failed_runs": 0,
         "metered": False,
+        "unmetered_attempts": 0,
         "first_seen_at": None,
         "last_seen_at": None,
         "idle_rotation_events": 0,
@@ -341,6 +344,7 @@ def _finalize_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
     attempts = int(bucket["attempts"])
     retries = int(bucket["retries"])
     merged_prs = int(bucket["merged_prs"])
+    verified_slices = int(bucket.get("verified_slices", 0))
     total_tokens = int(bucket["total_tokens"])
     spend_usd = round(float(bucket["spend_usd"]), 6)
 
@@ -366,6 +370,7 @@ def _finalize_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
         "attempts": attempts,
         "retries": retries,
         "merged_prs": merged_prs,
+        "verified_slices": verified_slices,
         "failed_runs": int(bucket["failed_runs"]),
         "retry_waste_ratio": round(retries / max(1, attempts), 4),
         "spend_per_merged_pr_usd": (
@@ -374,6 +379,13 @@ def _finalize_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
         "tokens_per_merged_pr": (
             round(total_tokens / merged_prs, 2) if merged_prs > 0 else None
         ),
+        "spend_per_verified_slice_usd": (
+            round(spend_usd / verified_slices, 6) if verified_slices > 0 else None
+        ),
+        "tokens_per_verified_slice": (
+            round(total_tokens / verified_slices, 2) if verified_slices > 0 else None
+        ),
+        "unmetered_attempts": int(bucket.get("unmetered_attempts", 0)),
         "first_seen_at": _format_iso_utc(first_dt) if isinstance(first_dt, datetime) else None,
         "last_seen_at": _format_iso_utc(last_dt) if isinstance(last_dt, datetime) else None,
         "duration_hours": duration_hours,
@@ -663,6 +675,15 @@ def _ingest_record(
     else:
         merged_prs = 0
 
+    if "verified_slices" in record and record.get("verified_slices") is not None:
+        verified_slices = _to_nonneg_int(record.get("verified_slices"))
+    elif "verified_slice_count" in record and record.get("verified_slice_count") is not None:
+        verified_slices = _to_nonneg_int(record.get("verified_slice_count"))
+    elif record.get("verified") is True or status in _VERIFIED_STATES:
+        verified_slices = 1
+    else:
+        verified_slices = 0
+
     if "failed_runs" in record and record.get("failed_runs") is not None:
         failed_runs = _to_nonneg_int(record.get("failed_runs"))
     elif "failure_count" in record and record.get("failure_count") is not None:
@@ -690,9 +711,12 @@ def _ingest_record(
         bucket["attempts"] += attempts
         bucket["retries"] += retries
         bucket["merged_prs"] += merged_prs
+        bucket["verified_slices"] += verified_slices
         bucket["failed_runs"] += failed_runs
         if metered:
             bucket["metered"] = True
+        else:
+            bucket["unmetered_attempts"] += attempts
         if is_idle_rotation:
             bucket["idle_rotation_events"] += 1
         if is_stuck_lane:

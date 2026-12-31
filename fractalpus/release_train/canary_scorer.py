@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -72,7 +73,13 @@ def _normalize_cli_discovery_errors(raw: Any) -> dict[str, Any]:
         count = 0 if raw else 1
         return {"present": True, "count": count, "errors": []}
     if isinstance(raw, int):
-        return {"present": True, "count": max(0, raw), "errors": []}
+        if raw < 0:
+            return {"present": True, "count": 1, "errors": [f"invalid_negative_count:{raw}"], "invalid": True}
+        return {"present": True, "count": raw, "errors": []}
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw < 0:
+            return {"present": True, "count": 1, "errors": [f"invalid_numeric_count:{raw}"], "invalid": True}
+        return {"present": True, "count": math.ceil(raw), "errors": []}
     if isinstance(raw, (list, tuple)):
         errs = [str(item) for item in raw if str(item).strip()]
         return {"present": True, "count": len(errs), "errors": errs}
@@ -80,7 +87,24 @@ def _normalize_cli_discovery_errors(raw: Any) -> dict[str, Any]:
         errs_raw = raw.get("errors")
         errs = [str(item) for item in errs_raw] if isinstance(errs_raw, (list, tuple)) else []
         count_raw = raw.get("count")
-        count = max(0, int(count_raw)) if isinstance(count_raw, int) and not isinstance(count_raw, bool) else len(errs)
+        if isinstance(count_raw, int) and not isinstance(count_raw, bool):
+            if count_raw < 0:
+                return {
+                    "present": True,
+                    "count": max(1, len(errs)),
+                    "errors": [*errs, f"invalid_negative_count:{count_raw}"],
+                    "invalid": True,
+                }
+            count = count_raw
+        elif isinstance(count_raw, float) and (not math.isfinite(count_raw) or count_raw < 0):
+            return {
+                "present": True,
+                "count": max(1, len(errs)),
+                "errors": [*errs, f"invalid_numeric_count:{count_raw}"],
+                "invalid": True,
+            }
+        else:
+            count = len(errs)
         return {"present": True, "count": count, "errors": errs}
     return {"present": True, "count": 1, "errors": [str(raw)]}
 
@@ -124,8 +148,30 @@ def _normalize_hook_latency(raw: Any, budget_ms: float) -> dict[str, Any]:
     try:
         latency_ms = float(val)
     except (TypeError, ValueError):
-        return {"present": False, "latency_ms": None, "budget_ms": budget_ms}
-    return {"present": True, "latency_ms": round(max(0.0, latency_ms), 2), "budget_ms": budget_ms}
+        return {
+            "present": True,
+            "latency_ms": None,
+            "budget_ms": budget_ms,
+            "invalid": True,
+            "invalid_reason": f"unparseable_latency:{val!r}",
+        }
+    if not math.isfinite(latency_ms):
+        return {
+            "present": True,
+            "latency_ms": None,
+            "budget_ms": budget_ms,
+            "invalid": True,
+            "invalid_reason": f"non_finite_latency:{val!r}",
+        }
+    if latency_ms < 0.0:
+        return {
+            "present": True,
+            "latency_ms": None,
+            "budget_ms": budget_ms,
+            "invalid": True,
+            "invalid_reason": f"negative_latency:{latency_ms}",
+        }
+    return {"present": True, "latency_ms": round(latency_ms, 2), "budget_ms": budget_ms}
 
 
 def _normalize_wheel_sha_parity(raw: Any) -> dict[str, Any]:
@@ -163,7 +209,14 @@ def score_release_canary(
     """
     raw = signals if isinstance(signals, dict) else {}
     budget_ms = float(hook_latency_budget_ms)
-    multiplier = max(1.0, float(rollback_latency_multiplier))
+    if not math.isfinite(budget_ms) or budget_ms <= 0.0:
+        raise ValueError(f"hook_latency_budget_ms must be finite and > 0, got {hook_latency_budget_ms!r}")
+    multiplier_raw = float(rollback_latency_multiplier)
+    if not math.isfinite(multiplier_raw) or multiplier_raw < 1.0:
+        raise ValueError(
+            f"rollback_latency_multiplier must be finite and >= 1.0, got {rollback_latency_multiplier!r}"
+        )
+    multiplier = multiplier_raw
 
     norm_cli = _normalize_cli_discovery_errors(raw.get("cli_discovery_errors"))
     norm_self_test = _normalize_native_self_test(raw.get("native_self_test"))
@@ -211,7 +264,12 @@ def score_release_canary(
             degraded_reasons.append(f"wire_mesh_breaker_unknown:{state}")
             penalty += 15.0
 
-    if norm_latency["present"] and norm_latency["latency_ms"] is not None:
+    if norm_latency["present"] and norm_latency.get("invalid"):
+        rollback_reasons.append(
+            f"hook_protojson_latency_invalid:{norm_latency.get('invalid_reason', 'invalid')}"
+        )
+        penalty += 35.0
+    elif norm_latency["present"] and norm_latency["latency_ms"] is not None:
         latency_ms = norm_latency["latency_ms"]
         critical_ms = budget_ms * multiplier
         if latency_ms > critical_ms:

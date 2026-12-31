@@ -491,7 +491,7 @@ def _eval_condition_4(bundle: Mapping[str, Any]) -> dict[str, Any]:
     incomplete_reasons: list[str] = []
 
     release_tag = _non_empty_str(la_raw.get("release_tag"))
-    target_generation = _non_empty_str(la_raw.get("target_generation"))
+    target_generation = _non_empty_id(la_raw.get("target_generation"))
     generation_digest = _non_empty_str(la_raw.get("generation_digest"))
     prior_generation_digest = _non_empty_str(la_raw.get("prior_generation_digest"))
 
@@ -540,7 +540,7 @@ def _eval_condition_4(bundle: Mapping[str, Any]) -> dict[str, Any]:
     elif reload_required is not False:
         violations.append("reload_required_not_false")
 
-    loaded_generation = _non_empty_str(la_raw.get("loaded_generation"))
+    loaded_generation = _non_empty_id(la_raw.get("loaded_generation"))
     if target_generation is not None and loaded_generation != target_generation:
         violations.append("loaded_generation_mismatch")
     elif loaded_generation is None:

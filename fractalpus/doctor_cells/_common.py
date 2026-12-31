@@ -6,17 +6,19 @@ zero network calls by default).
 
 from __future__ import annotations
 
-from contextvars import ContextVar
-from datetime import datetime, timezone
 import hashlib
 import importlib
 import json
 import os
-from pathlib import Path
 import site
 import subprocess
 import sys
+import tempfile
 import threading
+from collections.abc import Iterator
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 try:
@@ -65,6 +67,10 @@ COMMAND_NAME = "fractalpus doctor"
 DEFAULT_UPGRADE_LOCK_NAME = "fractalpus-upgrade.lock"
 DEFAULT_STALE_TTL_SECONDS = 600.0
 DEFAULT_WORKTREE_ALERT_THRESHOLD = 20
+DEFAULT_TMP_ENV_VAR = "FRACTALPUS_TMP_DIR"
+SKIP_DIR_NAMES: frozenset[str] = frozenset(
+    {".git", "__pycache__", "node_modules", "worktrees"}
+)
 
 CHECK_IDS: tuple[str, ...] = (
     "lock.upgrade_stale",
@@ -366,19 +372,80 @@ def _site_packages_dirs(plugins_dir: Path | None) -> list[Path]:
     return out
 
 
+def resolve_ops_tmp_dir(repo_root: Path | None = None, *, ensure: bool = False) -> Path:
+    """Resolve the writable ops scratch/temp directory.
+
+    Priority:
+    1. ``FRACTALPUS_TMP_DIR`` environment variable (when non-empty).
+    2. ``repo_root/.ops/fractalpus.json`` keys ``tmp_dir`` or ``ops_tmp_dir``.
+    3. ``repo_root/.ops/tmp`` when ``repo_root`` is provided.
+    4. ``Path(tempfile.gettempdir()) / "fractalpus-tmp"``.
+    """
+    resolved: Path | None = None
+    env_raw = os.environ.get(DEFAULT_TMP_ENV_VAR, "").strip()
+    if env_raw:
+        resolved = Path(env_raw).expanduser()
+    elif repo_root is not None:
+        cfg_data, cfg_err = _read_json(repo_root / ".ops" / "fractalpus.json")
+        if cfg_err is None and isinstance(cfg_data, dict):
+            for key in ("tmp_dir", "ops_tmp_dir"):
+                raw = cfg_data.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    resolved = Path(raw.strip()).expanduser()
+                    break
+        if resolved is None:
+            resolved = repo_root / ".ops" / "tmp"
+    if resolved is None:
+        resolved = Path(tempfile.gettempdir()) / "fractalpus-tmp"
+    if ensure:
+        resolved.mkdir(parents=True, exist_ok=True)
+    return resolved
+
+
+def should_skip_scan_path(
+    path: Path | str,
+    *,
+    skip_dir_names: frozenset[str] = SKIP_DIR_NAMES,
+) -> bool:
+    """Return True if ``path`` traverses any skipped directory or ``.ops/worktrees``."""
+    parts = Path(path).parts
+    for idx, part in enumerate(parts):
+        if part in skip_dir_names:
+            return True
+        if part == ".ops" and idx + 1 < len(parts) and parts[idx + 1] == "worktrees":
+            return True
+    return False
+
+
+def iter_repo_files(
+    root: Path,
+    *,
+    skip_dir_names: frozenset[str] = SKIP_DIR_NAMES,
+) -> Iterator[Path]:
+    """Yield files under ``root``, pruning skipped directories and ``.ops/worktrees``."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in skip_dir_names
+            and not (current.name == ".ops" and d == "worktrees")
+        ]
+        for filename in filenames:
+            yield current / filename
+
+
 _DISK_CACHE_LOCK = threading.Lock()
 
 
-def _disk_cache_path(name: str) -> Path:
-    import tempfile
-
+def _disk_cache_path(name: str, repo_root: Path | None = None) -> Path:
     safe = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in name)
-    return Path(tempfile.gettempdir()) / f"fractalpus-doctor-cache-{safe}.json"
+    return resolve_ops_tmp_dir(repo_root) / f"fractalpus-doctor-cache-{safe}.json"
 
 
-def _load_disk_cache(name: str) -> dict[str, Any]:
+def _load_disk_cache(name: str, repo_root: Path | None = None) -> dict[str, Any]:
     """Load an out-of-repo temp disk cache dict (strictly fail-open)."""
-    path = _disk_cache_path(name)
+    path = _disk_cache_path(name, repo_root=repo_root)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
@@ -386,12 +453,13 @@ def _load_disk_cache(name: str) -> dict[str, Any]:
         return {}
 
 
-def _save_disk_cache(name: str, payload: dict[str, Any]) -> None:
+def _save_disk_cache(name: str, payload: dict[str, Any], repo_root: Path | None = None) -> None:
     """Persist an out-of-repo temp disk cache dict atomically (strictly fail-open)."""
-    path = _disk_cache_path(name)
+    path = _disk_cache_path(name, repo_root=repo_root)
     with _DISK_CACHE_LOCK:
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+            path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, path)
         except Exception:

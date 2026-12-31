@@ -4,9 +4,27 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import ModuleType
+
+from fractalpus.doctor_cells._common import (
+    DEFAULT_TMP_ENV_VAR,
+    SKIP_DIR_NAMES,
+    iter_repo_files,
+    resolve_ops_tmp_dir,
+    should_skip_scan_path,
+)
+
+__all__ = [
+    "DEFAULT_TMP_ENV_VAR",
+    "SKIP_DIR_NAMES",
+    "get_cli_module",
+    "iter_repo_files",
+    "resolve_ops_tmp_dir",
+    "set_cli_module",
+    "should_skip_scan_path",
+]
 
 _CLI_MODULE: ModuleType | None = None
 

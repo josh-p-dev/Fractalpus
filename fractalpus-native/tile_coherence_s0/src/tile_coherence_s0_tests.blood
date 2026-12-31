@@ -120,3 +120,76 @@ pub fn test_coherent_and_invalid_verdicts() -> u8 {
     assert(stale_v.reason_codes.len() >= 4)
     0u8
 }
+
+pub fn test_wm3_tile_invalidation_and_dirty_propagation() -> u8 {
+    let v_force = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_force",
+        cache_gen: 1i64, frame_gen: 1i64, cache_epoch: 1i64, frame_epoch: 1i64,
+        cache_hash: "h1", frame_hash: "h1", ttl_ms: 100i64, age_ms: 10i64,
+        force_invalidate: true,
+    })
+    if (v_force.coherent || v_force.action != "invalidate") { return 1u8 }
+    if (v_force.reason_codes[0] != "FORCE_INVALIDATE") { return 2u8 }
+
+    let v_epoch = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_epoch",
+        cache_gen: 1i64, frame_gen: 1i64, cache_epoch: 1i64, frame_epoch: 2i64,
+        cache_hash: "h1", frame_hash: "h1", ttl_ms: 100i64, age_ms: 10i64,
+        force_invalidate: false,
+    })
+    if (v_epoch.coherent || v_epoch.reason_codes[0] != "EPOCH_MISMATCH") { return 3u8 }
+
+    let v_hash = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_hash",
+        cache_gen: 1i64, frame_gen: 1i64, cache_epoch: 1i64, frame_epoch: 1i64,
+        cache_hash: "h1", frame_hash: "h2", ttl_ms: 100i64, age_ms: 10i64,
+        force_invalidate: false,
+    })
+    if (v_hash.coherent || v_hash.reason_codes[0] != "HASH_MISMATCH") { return 4u8 }
+    0u8
+}
+
+pub fn test_wm3_tile_bounds_and_malformed() -> u8 {
+    let v_exact_ttl = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_ttl_eq",
+        cache_gen: 1i64, frame_gen: 1i64, cache_epoch: 1i64, frame_epoch: 1i64,
+        cache_hash: "h1", frame_hash: "h1", ttl_ms: 500i64, age_ms: 500i64,
+        force_invalidate: false,
+    })
+    if (!v_exact_ttl.coherent || v_exact_ttl.action != "hit") { return 1u8 }
+
+    let v_expired = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_ttl_over",
+        cache_gen: 1i64, frame_gen: 1i64, cache_epoch: 1i64, frame_epoch: 1i64,
+        cache_hash: "h1", frame_hash: "h1", ttl_ms: 500i64, age_ms: 501i64,
+        force_invalidate: false,
+    })
+    if (v_expired.coherent || v_expired.reason_codes[0] != "TTL_EXPIRED") { return 2u8 }
+
+    let v_neg = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_neg",
+        cache_gen: -1i64, frame_gen: -1i64, cache_epoch: 0i64, frame_epoch: 0i64,
+        cache_hash: "h1", frame_hash: "h1", ttl_ms: 0i64, age_ms: -2i64,
+        force_invalidate: false,
+    })
+    if (v_neg.coherent || v_neg.reason_codes.len() < 2) { return 3u8 }
+
+    provide { std.sys.Stdio.Capture } {
+        let rc_unknown = run_cli_args(["__unknown_wm3_cmd__"])
+        if (rc_unknown != 2u8) { return 4u8 }
+    }
+    0u8
+}
+
+pub fn test_wm3_tile_determinism() -> u8 {
+    let inp = TileCoherenceInput {
+        tile_id: "t_det",
+        cache_gen: 4i64, frame_gen: 4i64, cache_epoch: 2i64, frame_epoch: 2i64,
+        cache_hash: "abc", frame_hash: "abc", ttl_ms: 1000i64, age_ms: 250i64,
+        force_invalidate: false,
+    }
+    let v1 = evaluate_tile_coherence(inp.clone())
+    let v2 = evaluate_tile_coherence(inp)
+    if (v1.coherent != v2.coherent || v1.action != v2.action || v1.reason_codes[0] != v2.reason_codes[0]) { return 1u8 }
+    0u8
+}

@@ -122,3 +122,63 @@ pub fn test_fail_closed_json_defaults() {
     assert(decoded.human_input_age_ms == -1i64)
     assert(decoded.reason_codes[0] == "EMPTY_INPUT")
 }
+
+pub fn test_wm3_yield_transitions_and_threshold_boundaries() -> u8 {
+    let below = make_clear_yield_input()
+    below.human_input_age_ms = 1999i64
+    let v_below = evaluate_yield_gate(below)
+    if (v_below.allow || v_below.verdict != "yield" || v_below.reason_codes[0] != "RECENT_HUMAN_INPUT") { return 1u8 }
+
+    let at_eq = make_clear_yield_input()
+    at_eq.human_input_age_ms = 2000i64
+    let v_eq = evaluate_yield_gate(at_eq)
+    if (!v_eq.allow || v_eq.verdict != "allow") { return 2u8 }
+
+    let default_thr = make_clear_yield_input()
+    default_thr.yield_threshold_ms = 0i64
+    default_thr.human_input_age_ms = 1500i64
+    let v_def = evaluate_yield_gate(default_thr)
+    if (v_def.allow || v_def.verdict != "yield") { return 3u8 }
+
+    let neg_age = make_clear_yield_input()
+    neg_age.human_input_age_ms = -1i64
+    let v_neg = evaluate_yield_gate(neg_age)
+    if (!v_neg.allow || v_neg.verdict != "allow") { return 4u8 }
+    0u8
+}
+
+pub fn test_wm3_yield_walls_and_lease_rules() -> u8 {
+    let wall = make_clear_yield_input()
+    wall.emergency_stop = true
+    wall.human_input_age_ms = 50i64
+    let v_wall = evaluate_yield_gate(wall)
+    if (v_wall.allow || v_wall.verdict != "pause" || v_wall.reason_codes[0] != "EMERGENCY_STOP") { return 1u8 }
+
+    let read_no_lease = make_clear_yield_input()
+    read_no_lease.lease_active = false
+    read_no_lease.action_class = "read"
+    let v_read = evaluate_yield_gate(read_no_lease)
+    if (!v_read.allow || v_read.verdict != "allow") { return 2u8 }
+
+    let write_no_lease = make_clear_yield_input()
+    write_no_lease.lease_active = false
+    write_no_lease.action_class = "write"
+    let v_write = evaluate_yield_gate(write_no_lease)
+    if (v_write.allow || v_write.verdict != "yield" || v_write.reason_codes[0] != "LEASE_INACTIVE") { return 3u8 }
+    0u8
+}
+
+pub fn test_wm3_yield_determinism_and_fail_closed() -> u8 {
+    let inp = make_clear_yield_input()
+    inp.human_input_age_ms = 100i64
+    let v1 = evaluate_yield_gate(inp.clone())
+    let v2 = evaluate_yield_gate(inp)
+    if (v1.verdict != v2.verdict || v1.allow != v2.allow || v1.reason_codes[0] != v2.reason_codes[0]) { return 1u8 }
+
+    let fail_json = fail_safe_yield_json("MALFORMED_INPUT")
+    let decoded = std.json.decode<YieldGateVerdict>(fail_json) catch {
+        _ => return 2u8
+    }
+    if (decoded.ok || decoded.allow || decoded.verdict != "yield") { return 3u8 }
+    0u8
+}

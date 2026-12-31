@@ -2574,6 +2574,37 @@ def _has_real_downstream_consumption(mod_id: str, py_graph: dict[str, Any]) -> b
                     if new_syms:
                         seen_syms[consumer].update(new_syms)
                         queue.append((consumer, new_syms))
+    pkg_prefix = f"{mod_id.rsplit('.', 1)[0]}." if "." in mod_id else ""
+    if pkg_prefix:
+        mod_leaf = mod_id.rsplit(".", 1)[-1]
+        sources = py_graph.get("sources", {})
+        for sib_id, sib_src in sources.items():
+            if (
+                sib_id == mod_id
+                or not sib_id.startswith(pkg_prefix)
+                or sib_id in trees
+                or mod_leaf not in sib_src
+            ):
+                continue
+            try:
+                sib_tree = ast.parse(sib_src)
+            except SyntaxError:
+                continue
+            imported_names: set[str] = set()
+            for node in ast.walk(sib_tree):
+                if isinstance(node, ast.ImportFrom) and node.module == mod_id:
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_names.add(alias.asname or alias.name)
+            if not imported_names:
+                continue
+            for node in ast.walk(sib_tree):
+                if (
+                    isinstance(node, ast.Name)
+                    and node.id in imported_names
+                    and isinstance(node.ctx, ast.Load)
+                ):
+                    return True
     return False
 
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import platform
 import shutil
@@ -398,8 +399,10 @@ def probe_cuda_driver(
         memory_mb: int | None = None
         if len(parts) > 1:
             try:
-                memory_mb = int(float(parts[1]))
-            except ValueError:
+                parsed_mem = float(parts[1])
+                if math.isfinite(parsed_mem) and parsed_mem >= 0.0:
+                    memory_mb = int(parsed_mem)
+            except (TypeError, ValueError, OverflowError):
                 memory_mb = None
         if len(parts) > 2 and parts[2] and driver_version is None:
             driver_version = parts[2]
@@ -1002,8 +1005,24 @@ def probe_interpreter(
     raw_vram = payload.get("gpu_vram_mb")
     gpu_vram_mb = (
         int(raw_vram)
-        if isinstance(raw_vram, (int, float)) and not isinstance(raw_vram, bool) and raw_vram > 0
+        if (
+            isinstance(raw_vram, (int, float))
+            and not isinstance(raw_vram, bool)
+            and math.isfinite(float(raw_vram))
+            and raw_vram > 0
+        )
         else None
+    )
+    raw_gpu_count = payload.get("gpu_count", 0)
+    gpu_count = (
+        int(raw_gpu_count)
+        if (
+            isinstance(raw_gpu_count, (int, float))
+            and not isinstance(raw_gpu_count, bool)
+            and math.isfinite(float(raw_gpu_count))
+            and raw_gpu_count >= 0
+        )
+        else 0
     )
 
     return InterpreterProbe(
@@ -1032,7 +1051,7 @@ def probe_interpreter(
         runtime_coreml_verified=rt_coreml,
         runtime_onnx_verified=rt_onnx,
         gpu_name=payload.get("gpu_name"),
-        gpu_count=int(payload.get("gpu_count", 0) or 0),
+        gpu_count=gpu_count,
         gpu_vram_mb=gpu_vram_mb,
         required_packages=req_list,
         missing_packages=list(payload.get("missing_packages", [])),

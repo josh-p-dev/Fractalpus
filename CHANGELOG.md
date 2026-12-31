@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.21] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Epic `#6182` Autonomic GitHub Discussion Close-Loop Engine 3/3 (`#6214`, `#6239`, `#6248`), P0 `#6195` `install --mode copy --force` `~*` orphan elimination (`#6215`), P0 `#6201` `plan-council seal` bounded lock/subprocess/LLM timeout fix (`#6233`), Pure-Blood S0 organs (`#6117`, `#6119`, `#6121`, `#6199`, `#6200`), world-fabric bounds & coherence (`#6250`), CI bottleneck sensor & deterministic incremental CI graph (`#6226`), capsules airlock/attestation fail-closed guards (`#6232`), federation-meld consent-lock tests (`#6231`), Ghost Hands action descriptor walls & seat lease cleanup (`#6219`), world-state/probe guards (`#6218`), autopilot reviver/scheduler/latency hardening (`#6216`, `#6181`, `#6170`), recovery/disk reparse & stat checks (`#6213`), fleet/RSI/consolidation hardening (`#6194`, `#6193`, `#6190`, `#6180`, `#6171`), sniper cold-start metadata persistence (`#6174`), and desktop-pool/hardware behavioral tests (`#6167`) (27 merged commits since `v5.21.20`, `400b99ac..d4811229`).
+
+### Added — Discussion Close-Loop, Pure-Blood S0 Organs, World Fabric, RSI & Consolidation (`#6183`, `#6184`, `#6185`, `#6156`, `#6158`, `#5966`, `#5967`, `#5968`, `#6228`, `#6160`, `#6161`, `#6143`, `#6144`, `#6145`, `#6128`, `#6204`)
+- **Autonomic GitHub Discussion Close-Loop Engine (`#6183`, `#6184`, `#6185`, `#6214`, `#6239`, `#6248`):** Added autonomic discussion sync and Bucket-A receipt commenter, wired close-loop into CLI, lifecycle, and autopilot tick, and added behavioral security/wiring tests (P0 Epic `#6182` 3/3).
+- **Pure-Blood S0 `tile_cohere_s0` Organ (`#6156`, `#6200`):** Added Pure-Blood S0 `tile_cohere_s0` world-fabric organ.
+- **Pure-Blood S0 `yield_gate_s0` Gate (`#6158`, `#6199`):** Added Pure-Blood S0 Canon Law 1 human-yield safety gate.
+- **Pure-Blood S0 `pr_queue_rank_s0` & Bridge (`#5968`, `#6121`):** Added Pure-Blood S0 `pr_queue_rank_s0` merge-train organ and stdlib bridge.
+- **Pure-Blood S0 `diff_scope_s0` (`#5966`, `#6117`):** Added PB6-1 Pure-Blood S0 `diff_scope_s0`.
+- **Pure-Blood S0 `receipt_hmac_s0` & Bridge (`#5967`, `#6119`):** Added Pure-Blood S0 `receipt_hmac_s0` and bridge.
+- **World Fabric Bounds, Epoch Regression & Decay Coherence (`#6228`, `#6250`):** Added fail-closed bounds, epoch regression, and decay coherence checks.
+- **RSI `pareto_evolver` & Lineage Provenance Hardening (`#6160`, `#6161`, `#6190`, `#6193`):** Added fail-closed finite float/budget validation for `pareto_evolver` and hardened lineage provenance and ephemeral promoter rollback.
+- **Consolidation Belief-DAG & Finite Guards (`#6143`, `#6144`, `#6171`, `#6180`):** Hardened belief-DAG tx and safe retraction (BT-1) and added fail-closed finite guards with Shapley/supersession tests.
+- **Autopilot Multi-Repo Playbooks & Adaptive Scheduler (`#6145`, `#6181`):** Hardened multi-repo playbooks and adaptive scheduler.
+- **Federation-Meld & Desktop Pool / Hardware Tests (`#6204`, `#6128`, `#6231`, `#6167`):** Added behavioral/consent-lock tests for federation-meld and behavioral tests for fabric sync bridge and headroom broker.
+
+### Fixed — Install, Planner Council, CI, Capsules, Ghost Hands, Autopilot, Recovery, Fleet & Bus (`#6196`, `#6203`, `#6179`, `#6205`, `#6197`, `#6198`, `#6178`, `#6176`, `#6162`, `#6126`, `#6130`)
+- **`install` Stale `~*` Temp Dir Sweep (`#6196`, `#6215`):** Swept stale `~*` temp dirs in all 3 WinError 32 fallbacks (P0 `#6195`).
+- **`planner-council` Bounded Timeouts & Fail-Closed Seal (`#6203`, `#6233`):** Bounded lock/subprocess/LLM timeouts and failed closed on timeout (P0 `#6201`).
+- **CI Bottleneck Sensor & Deterministic Incremental CI Graph (`#6179`, `#6226`):** Added fail-closed bottleneck sensor and deterministic incremental CI graph.
+- **Capsules Airlock & Attestation Digest Guards (`#6205`, `#6232`):** Failed closed on missing or malformed airlock and attestation digests.
+- **Ghost Hands Action Descriptor Walls & Seat Lease Cleanup (`#6197`, `#6219`):** Added fail-closed action descriptor walls and seat lease cleanup.
+- **World-State & Probe Validation (`#6198`, `#6218`):** Added fail-closed epoch validation and non-finite probe guards.
+- **Autopilot Reviver Spool & Tick-Latency Guards (`#6178`, `#6130`, `#6216`, `#6170`):** Added fail-closed reviver inbox spool parsing, watchdog timeout resilience, tick-latency guard, and stuck-swarm detector precision.
+- **Recovery & Disk Reparse/Stat Checks (`#6176`, `#6213`):** Added fail-closed reparse/stat checks and disk probe error handling.
+- **Fleet State Loading & Convergence Parity (`#6162`, `#6194`):** Added fail-closed state loading and convergence parity checks.
+- **Bus Sniper Metadata Persistence (`#6126`, `#6174`):** Persisted sniper metadata in `cold_start_card` for L2 edit exemption.
+
+## [5.21.20] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 ASI-1..3 (`#6093`, `#6095`, `#6097`), P0 canary CPU-load-aware timeout & `timeout_seconds` alias (`#6138`), Mission Control heartbeat lag & tilde-path stripping (`#6102`), duplicate trajectory WAL fix (`#6148`), onboarding consent/preflight fail-closed hardening (`#6147`, `#6146`), intent-archaeology & prompt vault hardening (`#6135`, `#6134`), VOI planner & arena-v2 hardening (`#6132`, `#6124`), graveyard & calibration hardening (`#6129`, `#6127`), Ghost Hands Windows readiness probe & desktop pool telemetry lock (`#6092`, `#6100`), Merkle replay protection (`#6101`), federation consent guards (`#6099`), and scale-ops hygiene & tests (`#6098`, `#6096`) (20 merged commits since `v5.21.19`, `848b91c5..945ead10`).
+
+### Added — ASI-1..3, Mission Control, Ghost Hands, Intent Archaeology, Prompts, VOI, Graveyard & Merkle (`#6075`, `#6076`, `#6066`, `#6056`, `#6089`, `#6090`, `#6087`, `#6091`, `#6067`)
+- **Live Activation Receipt Metadata & MCP Refresh Generation (`#6075`, `#6093`):** Added live activation receipt metadata, MCP `refresh_generation`, and tilde ignore (ASI-1).
+- **RSI `record-chain` CLI & Causal Chains Status (`#6076`, `#6095`):** Wired `record-chain` CLI and `causal_chains` status count (ASI-2).
+- **Mission Control Heartbeat Lag & Repo Guard (`#6066`, `#6102`):** Surfaced heartbeat lag, guarded unreachable repos, and stripped tilde paths (MC-1).
+- **Ghost Hands Pure-Stdlib Windows Readiness Probe (`#6056`, `#6092`):** Added pure-stdlib Windows readiness probe.
+- **Intent Archaeology Airgap & `plan_compiler` Hardening (`#6089`, `#6135`):** Hardened airgap and `plan_compiler` fail-closed checks.
+- **Prompt Vault Integrity & Auto-Invoke Slug Resolution (`#6090`, `#6134`):** Hardened vault integrity and auto-invoke slug resolution (IA-2).
+- **VOI Planner Allocator Fail-Closed Validation (`#6087`, `#6132`):** Added fail-closed validation in allocator and multi-horizon VOI tests (AV-3).
+- **Graveyard `scar_store` & Antibody Compiler Hardening (`#6091`, `#6129`):** Hardened `scar_store` and antibody compiler.
+- **Merkle Fail-Closed Replay Protection (`#6067`, `#6101`):** Added fail-closed replay protection and Bucket-A path hygiene.
+
+### Fixed — Hooks, Onboarding, Crucibles, RSI, Arena-V2, Calibration, Desktop Pool, Federation & Scale-Ops (`#6105`, `#6109`, `#6108`, `#6111`, `#6077`, `#6086`, `#6085`, `#6064`, `#6068`, `#6065`, `#6061`, `#6063`)
+- **Duplicate `trajectory_wal.jsonl` Writes (`#6105`, `#6148`):** Eliminated duplicate dual-schema `trajectory_wal.jsonl` writes in hooks.
+- **Onboarding Consent State & Stack Adapter Hardening (`#6109`, `#6147`):** Hardened fail-closed consent state and stack adapter checks.
+- **Onboarding Greenfield Preflight & Profile Activation (`#6108`, `#6146`):** Hardened greenfield preflight and profile activation fail-closed checks.
+- **CPU-Load-Aware Canary Timeout & `timeout_seconds` Alias (`#6111`, `#6138`):** Added CPU-load-aware canary timeout and `timeout_seconds` alias in crucibles.
+- **RSI Real Measured Deltas in `ledger_bridge` & Proof Crucible (`#6077`, `#6097`):** Emitted real measured latency, cost, and effectiveness deltas (ASI-3).
+- **Arena-V2 E-Value Gate & Signed Leaderboard Integrity (`#6086`, `#6124`):** Hardened e-value gate and signed leaderboard integrity (AV-1).
+- **Calibration Conformal PID v2 & e-BH FDR Tests (`#6085`, `#6127`):** Added behavioral hardening tests for Conformal PID v2 and e-BH FDR.
+- **Desktop Pool Telemetry Counter Lock (`#6064`, `#6100`):** Snapshotted telemetry counters under lock and added behavioral tests.
+- **Federation V2 Outbound Consent Lock Guards (`#6068`, `#6099`):** Hardened outbound consent lock bypass guards and added sanitizer tests.
+- **Scale-Ops Silent Subprocess Kwargs (`#6065`, `#6061`, `#6098`):** Used silent subprocess kwargs in `lockfile_autorebase` and `btw_inbox` tests.
+- **Scale-Ops `git_lock_healer` & `provider_backoff` Tests (`#6063`, `#6096`):** Added behavioral tests for `git_lock_healer` and `provider_backoff`.
+
 ## [5.21.19] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Stop pheromone spam filtering (`#6084`), compact `status --fleet` cockpit & HUD organ audit fix (`#6082`), adaptive width-1 right-sizing (`#6081`), Blood-conversion audit & compounding scorecard determinism (`#6078`), `s2-floor` router banned-model fail-closed & monotonic telemetry (`#6074`), ROI forensics NaN/Inf/negative spend rejection (`#6072`), fail-closed exorcist classifier & safe compost manifest (`#6071`), contract schema pin validation (`#6070`), and grader quarantine & blind-witness independence (`#6069`) (9 merged commits since `v5.21.18`, `7f01a306..06d37caf`).

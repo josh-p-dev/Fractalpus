@@ -188,6 +188,29 @@ def _clamp_prob(p: float, eps: float = 1e-6) -> float:
     return max(eps, min(1.0 - eps, float(p)))
 
 
+def _validate_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number (not bool)")  # noqa: TRY004
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
+def _validate_non_negative_float(value: Any, name: str) -> float:
+    result = _validate_finite_float(value, name)
+    if result < 0.0:
+        raise ValueError(f"{name} must be >= 0.0, got {result!r}")
+    return result
+
+
+def _validate_probability(value: Any, name: str) -> float:
+    result = _validate_finite_float(value, name)
+    if result < 0.0 or result > 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {result!r}")
+    return result
+
+
 def _parse_finite_unit_prob(val: Any) -> float | None:
     if isinstance(val, bool):
         return 1.0 if val else 0.0
@@ -356,9 +379,10 @@ def _emit_voi_decision_effect(
 
 def shannon_entropy(p: float) -> float:
     """Exact binary Shannon entropy H(p) in bits."""
-    if p <= 0.0 or p >= 1.0:
+    p_val = _validate_probability(p, "p")
+    if p_val <= 0.0 or p_val >= 1.0:
         return 0.0
-    return -(p * math.log2(p) + (1.0 - p) * math.log2(1.0 - p))
+    return -(p_val * math.log2(p_val) + (1.0 - p_val) * math.log2(1.0 - p_val))
 
 
 def expected_information_gain(
@@ -372,11 +396,13 @@ def expected_information_gain(
     Y in {0, 1} is the scout observation with P(Y=1|Z=1) = sensitivity and
     P(Y=0|Z=0) = specificity.
     """
-    p_c = max(0.0, min(1.0, float(p)))
+    p_c = _validate_probability(p, "p")
+    s_raw = _validate_probability(sensitivity, "sensitivity")
+    c_raw = _validate_probability(specificity, "specificity")
     if p_c <= 0.0 or p_c >= 1.0:
         return 0.0
-    s = _clamp_prob(sensitivity)
-    c = _clamp_prob(specificity)
+    s = _clamp_prob(s_raw)
+    c = _clamp_prob(c_raw)
 
     p_y1 = p_c * s + (1.0 - p_c) * (1.0 - c)
     h_y = shannon_entropy(p_y1)
@@ -396,12 +422,14 @@ def expected_value_of_sample_information(
     Observing Y ~ Scout(sensitivity, specificity) yields posterior p_1 or p_0,
     reducing expected loss to impact_weight * E[min(p_post, 1 - p_post)].
     """
-    p_c = max(0.0, min(1.0, float(p)))
-    w = max(0.0, float(impact_weight))
+    p_c = _validate_probability(p, "p")
+    w = _validate_non_negative_float(impact_weight, "impact_weight")
+    s_raw = _validate_probability(sensitivity, "sensitivity")
+    c_raw = _validate_probability(specificity, "specificity")
     if w <= 0.0 or p_c <= 0.0 or p_c >= 1.0:
         return 0.0
-    s = _clamp_prob(sensitivity)
-    c = _clamp_prob(specificity)
+    s = _clamp_prob(s_raw)
+    c = _clamp_prob(c_raw)
 
     prior_loss = min(p_c, 1.0 - p_c)
     q1 = p_c * s + (1.0 - p_c) * (1.0 - c)
@@ -436,17 +464,39 @@ class ScoutTarget:
     token_accounting_method: str = "deterministic_bpe_proxy"
 
     def __post_init__(self) -> None:
-        self.prior_risk_prob = _clamp_prob(self.prior_risk_prob)
-        self.impact_weight = max(0.0, float(self.impact_weight))
-        self.estimated_tokens = max(1, int(self.estimated_tokens))
-        self.estimated_seconds = max(0.0, float(self.estimated_seconds))
-        self.prior_strength = max(0.5, float(self.prior_strength))
+        self.prior_risk_prob = _clamp_prob(
+            _validate_probability(self.prior_risk_prob, "prior_risk_prob")
+        )
+        self.impact_weight = _validate_non_negative_float(
+            self.impact_weight, "impact_weight"
+        )
+        if isinstance(self.estimated_tokens, bool) or not isinstance(
+            self.estimated_tokens, int
+        ):
+            raise ValueError("estimated_tokens must be a positive int (not bool)")  # noqa: TRY004
+        if self.estimated_tokens < 1:
+            raise ValueError(
+                f"estimated_tokens must be >= 1, got {self.estimated_tokens!r}"
+            )
+        self.estimated_seconds = _validate_non_negative_float(
+            self.estimated_seconds, "estimated_seconds"
+        )
+        ps = _validate_finite_float(self.prior_strength, "prior_strength")
+        if ps < 0.5:
+            raise ValueError(f"prior_strength must be >= 0.5, got {ps!r}")
+        self.prior_strength = ps
         if self.alpha is None or self.beta is None:
             self.alpha = self.prior_risk_prob * self.prior_strength
             self.beta = (1.0 - self.prior_risk_prob) * self.prior_strength
         else:
-            self.alpha = max(1e-6, float(self.alpha))
-            self.beta = max(1e-6, float(self.beta))
+            a = _validate_finite_float(self.alpha, "alpha")
+            b = _validate_finite_float(self.beta, "beta")
+            if a <= 0.0:
+                raise ValueError(f"alpha must be > 0.0, got {a!r}")
+            if b <= 0.0:
+                raise ValueError(f"beta must be > 0.0, got {b!r}")
+            self.alpha = max(1e-6, a)
+            self.beta = max(1e-6, b)
             self.prior_risk_prob = self.posterior_risk_prob
 
     @property
@@ -1108,11 +1158,21 @@ class VoIScoutAllocator:
         conformal_crc: Any | None = None,
     ) -> None:
         self._targets: dict[str, ScoutTarget] = {t.target_id: t for t in targets}
-        self.cost_per_1k_tokens = max(0.0, float(cost_per_1k_tokens))
-        self.cost_per_second = max(0.0, float(cost_per_second))
-        self.scout_sensitivity = _clamp_prob(scout_sensitivity)
-        self.scout_specificity = _clamp_prob(scout_specificity)
-        self.neighbor_coupling = max(0.0, min(1.0, float(neighbor_coupling)))
+        self.cost_per_1k_tokens = _validate_non_negative_float(
+            cost_per_1k_tokens, "cost_per_1k_tokens"
+        )
+        self.cost_per_second = _validate_non_negative_float(
+            cost_per_second, "cost_per_second"
+        )
+        self.scout_sensitivity = _clamp_prob(
+            _validate_probability(scout_sensitivity, "scout_sensitivity")
+        )
+        self.scout_specificity = _clamp_prob(
+            _validate_probability(scout_specificity, "scout_specificity")
+        )
+        self.neighbor_coupling = _validate_probability(
+            neighbor_coupling, "neighbor_coupling"
+        )
         self.use_jev = bool(use_jev)
         self.conformal_crc = conformal_crc
 

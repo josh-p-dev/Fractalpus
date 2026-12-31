@@ -13,13 +13,13 @@ blueprint, and emits:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import json
-from pathlib import Path
 import posixpath
 import re
-from typing import Any
 import uuid
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 from fractalpus.architect.wave_compiler import (
     BUS_MANIFEST_SCHEMA_VERSION,
@@ -135,6 +135,8 @@ def _render_execution_lane_brief(
 
 
 def _normalize_target_file(raw: str, repo_root: Path) -> str:
+    if not isinstance(raw, str):
+        raise TypeError(f"target_file entry must be a string, got {type(raw).__name__}: {raw!r}")
     cleaned = _normalize_repo_rel_path(raw)
     if not cleaned:
         raise ValueError(f"Empty target_file entry: {raw!r}")
@@ -187,6 +189,10 @@ def compile_intent_action_plan(
     # Load audit payload from argument or disk
     resolved_audit: Mapping[str, Any]
     if audit_payload is not None:
+        if not isinstance(audit_payload, Mapping):
+            raise ValueError(
+                f"audit_payload must be a Mapping, got {type(audit_payload).__name__}."
+            )
         resolved_audit = audit_payload
     else:
         src_path = Path(audit_json_path) if audit_json_path is not None else (airgap_dir / AUDIT_REPORT_JSON_FILENAME)
@@ -194,7 +200,12 @@ def compile_intent_action_plan(
             raise FileNotFoundError(
                 f"Audit report not found at {src_path}. Run `fractalpus recover-intent audit` first."
             )
-        resolved_audit = json.loads(src_path.read_text(encoding="utf-8-sig"))
+        loaded_audit = json.loads(src_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded_audit, Mapping):
+            raise ValueError(
+                f"Audit report at {src_path} must be a JSON object, got {type(loaded_audit).__name__}."
+            )
+        resolved_audit = loaded_audit
 
     if resolved_audit.get("ok") is False:
         raise ValueError(
@@ -213,8 +224,17 @@ def compile_intent_action_plan(
             f"Corpus mismatch: audit claims {claimed_total} record(s) but only {len(typed_prompts)} loaded."
         )
 
+    raw_requirements = resolved_audit.get("requirements")
+    if raw_requirements is not None and (
+        not isinstance(raw_requirements, Sequence)
+        or isinstance(raw_requirements, (str, bytes, bytearray))
+    ):
+        raise ValueError(
+            f"audit 'requirements' must be a sequence, got {type(raw_requirements).__name__}."
+        )
+
     all_reqs: list[RecoveredRequirementV1] = []
-    for item in resolved_audit.get("requirements") or ():
+    for item in raw_requirements or ():
         if isinstance(item, RecoveredRequirementV1):
             all_reqs.append(item)
         elif isinstance(item, Mapping):
@@ -228,19 +248,23 @@ def compile_intent_action_plan(
             + json.dumps(receipt_check["unverified_details"][:3])
         )
 
-    actionable_reqs = [r for r in all_reqs if r.verdict in ACTIONABLE_VERDICTS]
+    actionable_reqs = sorted(
+        (r for r in all_reqs if r.verdict in ACTIONABLE_VERDICTS),
+        key=lambda r: (str(r.priority), str(r.req_id)),
+    )
     realized_reqs = [r for r in all_reqs if r.verdict == VerdictState.REALIZED_LIVE]
 
-    # Collect rejected paths globally
-    rejected_paths: list[str] = []
+    # Collect rejected paths globally in deterministic order
+    rejected_set: set[str] = set()
     for rp in resolved_audit.get("rejected_paths") or ():
         s = str(rp).strip()
-        if s and s not in rejected_paths:
-            rejected_paths.append(s)
+        if s:
+            rejected_set.add(s)
     for req in all_reqs:
         for rp in req.rejected_paths:
-            if rp not in rejected_paths:
-                rejected_paths.append(rp)
+            if rp:
+                rejected_set.add(rp)
+    rejected_paths = sorted(rejected_set)
 
     # Gather target files per requirement (split existing vs net-new files; reject fileless/escapes)
     existing_targets: list[str] = []
@@ -413,6 +437,9 @@ def compile_intent_action_plan(
         if epic_issue is not None and str(epic_issue).strip().lstrip("#").isdigit():
             conv["epic_issue"] = int(str(epic_issue).strip().lstrip("#"))
         bus_conversations.append(conv)
+
+    public_lanes.sort(key=lambda item: (int(item["stage"]), str(item["slot"])))
+    bus_conversations.sort(key=lambda item: (int(item["stage"]), str(item["slot"])))
 
     # Build sanitized public-safe ACTION_PLAN.json (safe for GitHub issues / PR blueprints!)
     coverage_dict = (

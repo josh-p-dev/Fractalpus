@@ -452,7 +452,21 @@ def _build_attribution(
     cost_weight_usd: float,
     cost_weight_ms: float,
 ) -> ShapleyStepAttribution:
-    cost_penalty = cost_weight_usd * step.cost_usd + cost_weight_ms * step.cost_ms
+    shapley_value = _require_finite(shapley_value, f"shapley_value[{step.step_id!r}]")
+    std_error = _require_non_negative_finite(std_error, f"std_error[{step.step_id!r}]")
+    ci_low = _require_finite(ci_low, f"ci_low[{step.step_id!r}]")
+    ci_high = _require_finite(ci_high, f"ci_high[{step.step_id!r}]")
+    cost_penalty = _require_finite(
+        cost_weight_usd * step.cost_usd + cost_weight_ms * step.cost_ms,
+        f"cost_penalty[{step.step_id!r}]",
+    )
+    net_utility = _require_finite(shapley_value - cost_penalty, f"net_utility[{step.step_id!r}]")
+    net_utility_ci_low = _require_finite(
+        ci_low - cost_penalty, f"net_utility_ci_low[{step.step_id!r}]"
+    )
+    net_utility_ci_high = _require_finite(
+        ci_high - cost_penalty, f"net_utility_ci_high[{step.step_id!r}]"
+    )
     return ShapleyStepAttribution(
         step_id=step.step_id,
         organ_id=step.organ_id,
@@ -463,9 +477,9 @@ def _build_attribution(
         cost_ms=step.cost_ms,
         cost_usd=step.cost_usd,
         cost_penalty=cost_penalty,
-        net_utility=shapley_value - cost_penalty,
-        net_utility_ci_low=ci_low - cost_penalty,
-        net_utility_ci_high=ci_high - cost_penalty,
+        net_utility=net_utility,
+        net_utility_ci_low=net_utility_ci_low,
+        net_utility_ci_high=net_utility_ci_high,
     )
 
 
@@ -736,6 +750,7 @@ def audit_themis_consistency(
     flagged_reversals: list[str] = []
 
     for sid, attr in shapley_receipt.attributions.items():
+        phi = _require_finite(attr.shapley_value, f"attributions[{sid!r}].shapley_value")
         present_outcomes = [y for active, y in parsed if sid in active]
         absent_outcomes = [y for active, y in parsed if sid not in active]
         present_count = len(present_outcomes)
@@ -746,15 +761,15 @@ def audit_themis_consistency(
                 math.fsum(present_outcomes) / present_count
                 - math.fsum(absent_outcomes) / absent_count
             )
-            confounding_gap: float | None = obs_lift - attr.shapley_value
+            confounding_gap: float | None = obs_lift - phi
         else:
             obs_lift = None
             confounding_gap = None
 
         bystander_inflated = confounding_gap is not None and confounding_gap > threshold
         sign_reversed = obs_lift is not None and (
-            (obs_lift > tol and attr.shapley_value < -tol)
-            or (obs_lift < -tol and attr.shapley_value > tol)
+            (obs_lift > tol and phi < -tol)
+            or (obs_lift < -tol and phi > tol)
         )
 
         if bystander_inflated:
@@ -807,6 +822,10 @@ def recommend_skip_candidates(
             uncertain_steps.append(sid)
             continue
         attr = shapley_receipt.attributions[sid]
+        _require_finite(attr.shapley_value, f"attributions[{sid!r}].shapley_value")
+        _require_finite(attr.ci_high, f"attributions[{sid!r}].ci_high")
+        _require_finite(attr.net_utility, f"attributions[{sid!r}].net_utility")
+        _require_finite(attr.net_utility_ci_high, f"attributions[{sid!r}].net_utility_ci_high")
 
         if step.critical_protected:
             protected_bottlenecks.append(sid)

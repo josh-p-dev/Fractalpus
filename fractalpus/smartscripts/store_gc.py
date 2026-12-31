@@ -128,14 +128,27 @@ def _atomic_write_text(path: Path, text: str) -> Path:
     return path
 
 
-def _safe_read_json_dict(path: Path) -> dict[str, Any] | None:
+def _read_json_dict_checked(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read a JSON object from disk, distinguishing missing from corrupt/unreadable.
+
+    Returns ``(data, None)`` when valid, ``(None, None)`` when the file does not
+    exist, and ``(None, error_message)`` when the file exists but cannot be read
+    or does not decode to a JSON object.
+    """
     if not path.is_file():
-        return None
+        return None, None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-    return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError) as exc:
+        return None, f"unreadable or corrupt JSON in {path.name}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"expected JSON object in {path.name}, got {type(data).__name__}"
+    return data, None
+
+
+def _safe_read_json_dict(path: Path) -> dict[str, Any] | None:
+    data, _ = _read_json_dict_checked(path)
+    return data
 
 
 def _extract_step_text(step: Any) -> str:
@@ -323,7 +336,7 @@ def _find_manifest_files(skill_dir: Path) -> list[tuple[int | None, Path]]:
     except OSError:
         return []
     for child in children:
-        if not child.is_file():
+        if child.is_symlink() or not child.is_file():
             continue
         match = _VERSION_MANIFEST_RE.match(child.name)
         if match:
@@ -331,17 +344,18 @@ def _find_manifest_files(skill_dir: Path) -> list[tuple[int | None, Path]]:
     versioned.sort(key=lambda item: item[0])
     results: list[tuple[int | None, Path]] = [(ver, path) for ver, path in versioned]
     legacy = skill_dir / "manifest.json"
-    if legacy.is_file():
+    if legacy.is_file() and not legacy.is_symlink():
         results.append((None, legacy))
     return results
 
 
-def _load_primary_manifest_dict(skill_dir: Path) -> dict[str, Any] | None:
+def _load_primary_manifest_checked(skill_dir: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Load the primary manifest dict and report any corrupt/unreadable metadata."""
     version_files: dict[int, Path] = {}
     try:
         children = list(skill_dir.iterdir())
-    except OSError:
-        return None
+    except OSError as exc:
+        return None, f"failed to list skill directory: {exc}"
     for child in children:
         if not child.is_file():
             continue
@@ -349,8 +363,10 @@ def _load_primary_manifest_dict(skill_dir: Path) -> dict[str, Any] | None:
         if match:
             version_files[int(match.group(1))] = child
 
-    active_data = _safe_read_json_dict(skill_dir / "active.json") or {}
-    raw_active_ver = active_data.get("active_version")
+    active_data, active_err = _read_json_dict_checked(skill_dir / "active.json")
+    if active_err is not None:
+        return None, active_err
+    raw_active_ver = (active_data or {}).get("active_version")
     manifest_path: Path | None = None
     if type(raw_active_ver) is int and raw_active_ver in version_files:
         manifest_path = version_files[raw_active_ver]
@@ -359,8 +375,13 @@ def _load_primary_manifest_dict(skill_dir: Path) -> dict[str, Any] | None:
     elif (skill_dir / "manifest.json").is_file():
         manifest_path = skill_dir / "manifest.json"
     if manifest_path is None:
-        return None
-    return _safe_read_json_dict(manifest_path)
+        return None, None
+    return _read_json_dict_checked(manifest_path)
+
+
+def _load_primary_manifest_dict(skill_dir: Path) -> dict[str, Any] | None:
+    data, _ = _load_primary_manifest_checked(skill_dir)
+    return data
 
 
 def _compute_dir_age_days(
@@ -465,6 +486,20 @@ def repair_manifest_integrity(
     errors: list[dict[str, Any]] = []
 
     target_dir = Path(skill_dir)
+    if target_dir.is_symlink():
+        errors.append(
+            {
+                "skill_id": target_dir.name,
+                "path": str(target_dir),
+                "error": "refusing to repair symlinked skill directory",
+            }
+        )
+        return {
+            "repaired": repaired,
+            "skipped": skipped,
+            "tampered": tampered,
+            "errors": errors,
+        }
     if not target_dir.is_dir():
         return {
             "repaired": repaired,
@@ -811,8 +846,30 @@ def run_store_gc(
             continue
 
         scanned_count += 1
-        manifest_data = _load_primary_manifest_dict(entry)
-        active_data = _safe_read_json_dict(entry / "active.json")
+        active_data, active_err = _read_json_dict_checked(entry / "active.json")
+        if active_err is not None:
+            errors.append(
+                {
+                    "skill_id": entry.name,
+                    "path": str(entry / "active.json"),
+                    "error": active_err,
+                    "reason": "fail_closed_unreadable_metadata",
+                }
+            )
+            continue
+
+        manifest_data, manifest_err = _load_primary_manifest_checked(entry)
+        if manifest_err is not None:
+            errors.append(
+                {
+                    "skill_id": entry.name,
+                    "path": str(entry),
+                    "error": manifest_err,
+                    "reason": "fail_closed_unreadable_metadata",
+                }
+            )
+            continue
+
         is_protected = (
             _is_pinned(manifest_data)
             or _is_pinned(active_data)
@@ -883,7 +940,17 @@ def run_store_gc(
 
     changed = bool(noise_removed or ttl_removed or hashes_repaired)
     index_path = store_path / "capability_index.json"
-    if rebuild_index and not dry_run and (changed or not index_path.is_file()):
+    _, index_err = _read_json_dict_checked(index_path)
+    if index_err is not None and (dry_run or not rebuild_index):
+        errors.append(
+            {
+                "store_dir": str(store_dir),
+                "path": str(index_path),
+                "error": index_err,
+                "reason": "fail_closed_corrupt_index",
+            }
+        )
+    if rebuild_index and not dry_run and (changed or not index_path.is_file() or index_err is not None):
         try:
             from fractalpus.smartscripts.compiler import refresh_capability_index
 

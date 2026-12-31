@@ -1,6 +1,6 @@
 namespace seat_pressure_s0
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct PressureRequest {
     pub requested_seats: u64
     pub ram_used_pct: f64

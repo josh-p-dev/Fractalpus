@@ -12,15 +12,58 @@ import dataclasses
 import hashlib
 import hmac
 import json
+import math
 import threading
 from typing import Any
 
 _WITNESS_SCHEMA_VERSION = "1.0"
 
 
+def _validate_non_negative_float(name: str, value: Any) -> float:
+    """Validate that ``value`` is a finite, non-negative, non-boolean number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"{name} must be a finite non-negative number, got {type(value).__name__}"
+        )
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return result
+
+
+def _validate_non_negative_int(name: str, value: Any) -> int:
+    """Validate that ``value`` is a non-negative, non-boolean integer."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a non-negative int, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    return value
+
+
+def _safe_add_finite(name: str, current: float, delta: float) -> float:
+    """Add ``delta`` to ``current`` and raise ``ValueError`` on non-finite overflow."""
+    total = current + delta
+    if not math.isfinite(total):
+        raise ValueError(f"{name} overflowed to non-finite value: {total!r}")
+    return total
+
+
+def _clamp_ratio(value: float, low: float = 0.0, high: float = 1.0) -> float:
+    """Clamp a ratio to ``[low, high]``, returning ``0.0`` if non-finite."""
+    if not math.isfinite(value):
+        return 0.0
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
+
+
 def _compute_witness_sha256(payload: dict[str, Any]) -> str:
     """Compute canonical SHA-256 hex digest over a JSON-serializable payload."""
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
@@ -184,24 +227,55 @@ class ReadShareLedger:
         if not isinstance(cache_key, str) or not cache_key.strip():
             raise ValueError("cache_key must be a non-empty string")
 
+        lat = _validate_non_negative_float("latency_ms", latency_ms)
+        cost = _validate_non_negative_float("cost_usd", cost_usd)
+        cold_lat = _validate_non_negative_float(
+            "cold_baseline_latency_ms", cold_baseline_latency_ms
+        )
+        cold_cost = _validate_non_negative_float(
+            "cold_baseline_cost_usd", cold_baseline_cost_usd
+        )
+        b_served = _validate_non_negative_int("bytes_served", bytes_served)
+        b_cold = _validate_non_negative_int("cold_baseline_bytes", cold_baseline_bytes)
+        if entry_version is not None:
+            entry_version = _validate_non_negative_int("entry_version", entry_version)
+        if current_version is not None:
+            current_version = _validate_non_negative_int("current_version", current_version)
+        if (
+            entry_version is not None
+            and current_version is not None
+            and entry_version > current_version
+        ):
+            raise ValueError(
+                f"epoch version drift detected: entry_version ({entry_version}) "
+                f"> current_version ({current_version})"
+            )
+
         with self._lock:
+            new_total_latency_ms = _safe_add_finite(
+                "total_latency_ms", self._total_latency_ms, lat
+            )
+            new_total_cost_usd = _safe_add_finite(
+                "total_cost_usd", self._total_cost_usd, cost
+            )
+            new_total_cold_latency_ms = _safe_add_finite(
+                "total_cold_latency_ms", self._total_cold_latency_ms, cold_lat
+            )
+            new_total_cold_cost_usd = _safe_add_finite(
+                "total_cold_cost_usd", self._total_cold_cost_usd, cold_cost
+            )
+
             self._sequence += 1
             seq = self._sequence
             self._total_lookups += 1
 
             is_hit = bool(hit)
             is_write_back = bool(write_back)
-            lat = float(latency_ms)
-            cost = float(cost_usd)
-            cold_lat = float(cold_baseline_latency_ms)
-            cold_cost = float(cold_baseline_cost_usd)
 
-            self._total_latency_ms += lat
-            self._total_cost_usd += cost
-            self._total_cold_latency_ms += cold_lat
-            self._total_cold_cost_usd += cold_cost
-            b_served = max(0, int(bytes_served))
-            b_cold = max(0, int(cold_baseline_bytes))
+            self._total_latency_ms = new_total_latency_ms
+            self._total_cost_usd = new_total_cost_usd
+            self._total_cold_latency_ms = new_total_cold_latency_ms
+            self._total_cold_cost_usd = new_total_cold_cost_usd
             self._total_bytes_served += b_served
             self._total_cold_baseline_bytes += b_cold
 
@@ -295,23 +369,31 @@ class ReadShareLedger:
             stale = self._stale_read_faults
             valid_hits = hits - stale
 
-            hit_rate_n = (valid_hits / total) if total > 0 else 0.0
-            hit_rate_1 = (self._solo_hits / total) if total > 0 else 0.0
-            read_share_lift = hit_rate_n - hit_rate_1
-            cross_agent_reuse_ratio = (self._cross_agent_reuse_hits / hits) if hits > 0 else 0.0
-            latency_reduction_pct = (
+            hit_rate_n = _clamp_ratio((valid_hits / total) if total > 0 else 0.0)
+            hit_rate_1 = _clamp_ratio((self._solo_hits / total) if total > 0 else 0.0)
+            read_share_lift = _clamp_ratio(hit_rate_n - hit_rate_1, low=-1.0, high=1.0)
+            cross_agent_reuse_ratio = _clamp_ratio(
+                (self._cross_agent_reuse_hits / hits) if hits > 0 else 0.0
+            )
+            raw_latency_reduction_pct = (
                 ((self._total_cold_latency_ms - self._total_latency_ms) / self._total_cold_latency_ms)
                 * 100.0
                 if self._total_cold_latency_ms > 0.0
                 else 0.0
             )
-            cost_reduction_pct = (
+            latency_reduction_pct = (
+                raw_latency_reduction_pct if math.isfinite(raw_latency_reduction_pct) else 0.0
+            )
+            raw_cost_reduction_pct = (
                 ((self._total_cold_cost_usd - self._total_cost_usd) / self._total_cold_cost_usd)
                 * 100.0
                 if self._total_cold_cost_usd > 0.0
                 else 0.0
             )
-            coherency_fault_rate = (stale / hits) if hits > 0 else 0.0
+            cost_reduction_pct = (
+                raw_cost_reduction_pct if math.isfinite(raw_cost_reduction_pct) else 0.0
+            )
+            coherency_fault_rate = _clamp_ratio((stale / hits) if hits > 0 else 0.0)
             coherency_verified = stale == 0
 
             active_agents = len(self._active_agents_order)

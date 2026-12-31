@@ -1,0 +1,37 @@
+namespace diff_scope_s0
+
+test "all changed paths inside owned globs" {
+    provide { std.sys.Host } {
+        let resp = check_scope(CheckScopeRequest {
+            op: "check_scope"
+            changed_paths: ["src/core/app.py", "./src/utils/helper.py", "tests/unit/test_a.py"]
+            owned_globs: ["src/**/*.py", "tests/unit/test_?.py"]
+            forbidden_globs: .None
+        })
+        assert(resp.ok)
+        assert(resp.backend == "blood_s0")
+        assert(resp.in_scope.len() == 3)
+        assert(resp.out_of_scope.len() == 0)
+        assert(resp.conflicts.len() == 0)
+    }
+}
+
+test "out_of_scope and forbidden conflict detection" {
+    provide { std.sys.Host } {
+        let resp = check_scope(CheckScopeRequest {
+            op: "check_scope"
+            changed_paths: ["src/owned/a.py", "docs/readme.md", "src/owned/secret.py"]
+            owned_globs: ["src/owned/"]
+            forbidden_globs: .Some(["src/owned/secret.py"])
+        })
+        assert(!resp.ok)
+        assert(resp.in_scope.len() == 1)
+        assert(resp.out_of_scope.len() == 1)
+        assert(resp.conflicts.len() == 1)
+    }
+}
+
+pub fn test_cli_entrypoint_version_dispatch() needs { std.sys.Fs, std.sys.Stdio } {
+    let rc = run_cli_args(["--version"])
+    assert(rc == 0)
+}

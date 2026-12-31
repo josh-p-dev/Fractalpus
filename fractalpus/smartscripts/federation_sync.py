@@ -66,6 +66,13 @@ class FederationConsentError(FederationError, PermissionError):
 
 
 _CONSENT_PHRASE_TEMPLATE = "I CONSENT TO SHARE SMARTSCRIPTS FROM {source_repo_name} TO {target_repo}"
+_FORBIDDEN_BYPASS_ENV_VARS: tuple[str, ...] = (
+    "FRACTALPUS_AUTO_APPROVE_SHARE",
+    "FRACTALPUS_SKIP_CONSENT",
+    "SMARTSCRIPT_SHARE_BYPASS",
+    "SMARTSCRIPT_AUTO_PUBLISH",
+)
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 
 def _fallback_require_verbatim_smartscript_share_consent(
@@ -84,6 +91,11 @@ def _fallback_require_verbatim_smartscript_share_consent(
         raise FederationConsentError(
             "Outbound SmartScript sharing forbids bypass flags (--yes/--force/--auto-approve)."
         )
+    for env_name in _FORBIDDEN_BYPASS_ENV_VARS:
+        if os.environ.get(env_name, "").strip().lower() in _TRUTHY_ENV_VALUES:
+            raise FederationConsentError(
+                f"Outbound SmartScript sharing forbids bypass env var: {env_name}"
+            )
     if not isinstance(consent_receipt, Mapping) or not consent_receipt:
         raise FederationConsentError(
             "Outbound SmartScript sharing is default-OFF and requires a verbatim human consent receipt."
@@ -227,11 +239,13 @@ class FederationBundle:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FederationBundle:
         sig = data.get("signature")
+        raw_count = data.get("pack_count")
+        pack_count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else 0
         return cls(
             schema_version=str(data.get("schema_version") or ""),
             source_repo_id=str(data.get("source_repo_id") or ""),
             exported_utc=str(data.get("exported_utc") or ""),
-            pack_count=int(data.get("pack_count") or 0),
+            pack_count=pack_count,
             packs=[dict(item) for item in data.get("packs", []) if isinstance(item, Mapping)],
             bundle_sha256=str(data.get("bundle_sha256") or ""),
             signature=dict(sig) if isinstance(sig, Mapping) else None,
@@ -887,10 +901,14 @@ def verify_federation_bundle(
     if not isinstance(entries, list):
         errors.append("invalid_packs_list")
         entries = []
-    elif int(data.get("pack_count", -1)) != len(entries):
-        errors.append(
-            f"pack_count_mismatch:recorded={data.get('pack_count')},actual={len(entries)}"
-        )
+    else:
+        raw_count = data.get("pack_count")
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            errors.append(f"invalid_pack_count:{raw_count!r}")
+        elif raw_count != len(entries):
+            errors.append(
+                f"pack_count_mismatch:recorded={raw_count},actual={len(entries)}"
+            )
 
     expected_bundle_sha = _compute_bundle_payload_sha256(data)
     if not recorded_bundle_sha or not hmac.compare_digest(recorded_bundle_sha, expected_bundle_sha):
@@ -1413,7 +1431,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             loaded_consent: dict[str, Any] | None = None
             if getattr(args, "consent_receipt", None):
                 receipt_path = Path(args.consent_receipt)
-                loaded_consent = json.loads(receipt_path.read_text(encoding="utf-8"))
+                try:
+                    raw_consent = json.loads(receipt_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise FederationConsentError(
+                        f"Failed to read consent receipt {receipt_path}: {exc}"
+                    ) from exc
+                if not isinstance(raw_consent, dict):
+                    raise FederationConsentError("Consent receipt must be a JSON object.")
+                loaded_consent = raw_consent
             receipt = export_federation_bundle(
                 args.source_repo,
                 output_path=args.output,

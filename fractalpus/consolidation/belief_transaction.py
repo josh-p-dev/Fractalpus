@@ -179,7 +179,11 @@ class BeliefTransactionCoordinator:
         captured_at = format_utc_iso(datetime.now(timezone.utc))
         entries: dict[str, FileSnapshot] = {}
         for raw_path in target_paths:
+            if not str(raw_path).strip():
+                raise ValueError("Target file_path must be a non-empty path")
             path = Path(raw_path).resolve()
+            if path.exists() and path.is_dir():
+                raise ValueError(f"Target file_path must be a file, not a directory: {path}")
             key = str(path)
             if key in entries:
                 continue

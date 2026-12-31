@@ -15,8 +15,30 @@ from fractalpus.prompts.presets import BUILTIN_PRESETS, PromptPreset
 
 _VALID_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _PROMPT_REF_RE = re.compile(r"@prompt:([A-Za-z0-9_.-]+)")
+_BUCKET_A_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|/(?:Users|home)/[^/\s]+|~[\\/])",
+    re.IGNORECASE,
+)
 _SUPPORTED_EXTENSIONS = (".md", ".txt")
 _VALID_SCOPES = ("repo", "global", "builtin")
+
+
+def _contains_bucket_a_path(text: str) -> bool:
+    """Return True if *text* contains a machine-local host or drive path."""
+    return bool(text and _BUCKET_A_PATH_RE.search(text))
+
+
+def _ensure_within_dir(target: Path, base_dir: Path) -> Path:
+    """Fail closed if *target* resolves outside *base_dir*."""
+    resolved_base = base_dir.resolve()
+    resolved_target = target.resolve()
+    try:
+        resolved_target.relative_to(resolved_base)
+    except ValueError as exc:
+        raise ValueError(
+            f"Path traversal blocked: {target!r} escapes {base_dir!r}."
+        ) from exc
+    return resolved_target
 
 
 def estimate_tokens(text: str) -> int:
@@ -33,17 +55,22 @@ def format_token_estimate(tokens: int) -> str:
 
 def _validate_prompt_name(name: str) -> str:
     """Validate and normalize a prompt name, blocking path traversal."""
+    if "\x00" in name:
+        raise ValueError(f"Invalid prompt name {name!r}: null bytes are forbidden.")
     cleaned = name.strip()
     if (
         not cleaned
         or ".." in cleaned
         or "/" in cleaned
         or "\\" in cleaned
+        or ":" in cleaned
+        or cleaned.endswith(".")
+        or _contains_bucket_a_path(cleaned)
         or not _VALID_NAME_RE.match(cleaned)
     ):
         raise ValueError(
             f"Invalid prompt name {name!r}: must match [A-Za-z0-9][A-Za-z0-9_.-]* "
-            "and must not contain path separators or '..'."
+            "and must not contain path separators, drive prefixes, or '..'."
         )
     return cleaned
 
@@ -51,6 +78,8 @@ def _validate_prompt_name(name: str) -> str:
 def _parse_frontmatter(raw_text: str) -> tuple[str, tuple[str, ...], str]:
     """Parse optional YAML-like frontmatter, returning (summary, tags, body)."""
     normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if "\x00" in normalized:
+        raise ValueError("Malformed prompt content: null bytes are forbidden.")
     if not normalized.startswith("---\n"):
         return "", (), normalized
 
@@ -60,7 +89,7 @@ def _parse_frontmatter(raw_text: str) -> tuple[str, tuple[str, ...], str]:
             header_block = normalized[4:-4]
             body = ""
         else:
-            return "", (), normalized
+            raise ValueError("Malformed frontmatter: missing closing '---' delimiter.")
     else:
         header_block = normalized[4:end_idx]
         body = normalized[end_idx + 5 :]
@@ -75,14 +104,19 @@ def _parse_frontmatter(raw_text: str) -> tuple[str, tuple[str, ...], str]:
         key_lower = key.strip().lower()
         val_clean = val.strip().strip('"').strip("'")
         if key_lower == "summary":
+            if _contains_bucket_a_path(val_clean):
+                raise ValueError("Malformed frontmatter: summary contains a machine-local path.")
             summary = val_clean
         elif key_lower == "tags":
             inner = val_clean.strip("[]")
-            tags = [
+            parsed_tags = [
                 item.strip().strip('"').strip("'")
                 for item in inner.split(",")
                 if item.strip()
             ]
+            if any(_contains_bucket_a_path(tag) for tag in parsed_tags):
+                raise ValueError("Malformed frontmatter: tags contain a machine-local path.")
+            tags = parsed_tags
     return summary, tuple(tags), body
 
 
@@ -205,14 +239,15 @@ class PromptVault:
         )
         for path in files:
             try:
+                _ensure_within_dir(path, directory)
                 name = _validate_prompt_name(path.stem)
-            except ValueError:
+                raw = path.read_text(encoding="utf-8")
+                summary, tags, body = _parse_frontmatter(raw)
+            except (ValueError, OSError):
                 continue
             key = name.casefold()
             if key in entries:
                 continue
-            raw = path.read_text(encoding="utf-8")
-            summary, tags, body = _parse_frontmatter(raw)
             entries[key] = PromptEntry(
                 name=name,
                 content=body,
@@ -269,12 +304,17 @@ class PromptVault:
             auto_count = auto_result.count
             auto_commands = auto_result.converted_commands
 
+        if "\x00" in content or "\x00" in summary:
+            raise ValueError("Prompt content and summary must not contain null bytes.")
+        if _contains_bucket_a_path(summary):
+            raise ValueError("Prompt summary must not contain a machine-local path.")
+
         if summary and not normalized_content.startswith("---\n"):
             file_text = f"---\nsummary: {summary}\n---\n{normalized_content}"
         else:
             file_text = normalized_content
 
-        target_path = target_dir / f"{cleaned}.md"
+        target_path = _ensure_within_dir(target_dir / f"{cleaned}.md", target_dir)
         with target_path.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(file_text)
 
@@ -306,7 +346,8 @@ class PromptVault:
                 and path.suffix.lower() in _SUPPORTED_EXTENSIONS
                 and path.stem.casefold() == target_key
             ):
-                path.unlink()
+                safe_path = _ensure_within_dir(path, target_dir)
+                safe_path.unlink()
                 deleted = True
         return deleted
 

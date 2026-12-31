@@ -9,12 +9,9 @@ plus an in-module native-enabled deny-parity canary.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
@@ -23,8 +20,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Sequence
 import zipfile
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.hook_isolation_canary import (
     audit_hooks_pure_stdlib,
@@ -1513,7 +1515,7 @@ def _default_shared_blood_db() -> Path:
 
 def _write_sha256sums_for_binary(dir_path: Path, binary_name: str, digest_hex: str) -> Path:
     sums_path = dir_path / "SHA256SUMS.txt"
-    _atomic_write_bytes(sums_path, f"{digest_hex.lower()}  {binary_name}\n".encode("utf-8"))
+    _atomic_write_bytes(sums_path, f"{digest_hex.lower()}  {binary_name}\n".encode())
     return sums_path
 
 
@@ -2237,7 +2239,7 @@ def recycle_stale_mcp_processes(
                 recycled_pids.append(pid)
             else:
                 errors.append(f"failed_to_terminate_pid:{pid}")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             errors.append(f"pid:{pid}:{type(exc).__name__}:{exc}")
 
     return {
@@ -2390,6 +2392,268 @@ def _snapshot_dir_to_backup(live: Path, backup: Path) -> None:
             _rmtree_safe(tmp_backup)
         if retired is not None and retired.exists():
             _rmtree_safe(retired)
+
+
+_REENTRANT_LOCK_DEPTHS: dict[str, int] = {}
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if ``pid`` appears to be a live OS process."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            process_query_limited = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(process_query_limited, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                still_active = 259
+                return bool(ok and exit_code.value == still_active)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except (OSError, AttributeError, ValueError):
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _process_birth_time(pid: int) -> float | None:
+    """Return process creation timestamp in epoch seconds, or ``None`` if unavailable."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            process_query_limited = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(process_query_limited, False, int(pid))
+            if not handle:
+                return None
+            try:
+                creation = wintypes.FILETIME()
+                exit_t = wintypes.FILETIME()
+                kernel_t = wintypes.FILETIME()
+                user_t = wintypes.FILETIME()
+                ok = ctypes.windll.kernel32.GetProcessTimes(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_t),
+                    ctypes.byref(kernel_t),
+                    ctypes.byref(user_t),
+                )
+                if not ok:
+                    return None
+                raw_100ns = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                # Convert Windows FILETIME (1601-01-01) to Unix epoch seconds.
+                return (raw_100ns / 10_000_000.0) - 11_644_473_600.0
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except (OSError, AttributeError, ValueError):
+            return None
+    try:
+        stat_path = Path(f"/proc/{int(pid)}/stat")
+        if stat_path.is_file():
+            content = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = content.rfind(")")
+            if rparen != -1:
+                fields = content[rparen + 2 :].split()
+                if len(fields) > 19:
+                    return float(fields[19])
+    except OSError:
+        pass
+    return None
+
+
+def _read_lock_holder(lock_meta_path: Path) -> dict[str, Any] | None:
+    if not lock_meta_path.is_file():
+        return None
+    try:
+        data = json.loads(lock_meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _is_lock_holder_stale(holder: dict[str, Any] | None) -> bool:
+    if not isinstance(holder, dict):
+        return True
+    raw_pid = holder.get("pid")
+    if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+        return True
+    if not _is_pid_alive(raw_pid):
+        return True
+    recorded_birth = holder.get("birth_time")
+    if isinstance(recorded_birth, (int, float)):
+        current_birth = _process_birth_time(raw_pid)
+        if current_birth is not None and abs(current_birth - float(recorded_birth)) > 1.0:
+            return True
+    return False
+
+
+@contextmanager
+def _reentrant_plugin_lock(live_plugin: Path, *, timeout_s: float = 30.0):
+    """PID + birth-time-aware reentrant plugin lock wrapping ``plugin_lock``.
+
+    - Allows same-PID reentrant acquisition without self-deadlock.
+    - Never blind-steals a live foreign PID's lock.
+    - Recovers stale locks from dead PIDs or mismatched process birth-times (PID reuse).
+    """
+    state_dir = plugin_state_dir(live_plugin.parent)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_meta_path = state_dir / f"{live_plugin.name}.lock.json"
+    lock_key = os.path.normcase(str(lock_meta_path.resolve()))
+    my_pid = os.getpid()
+    my_birth = _process_birth_time(my_pid)
+
+    current_depth = _REENTRANT_LOCK_DEPTHS.get(lock_key, 0)
+    if current_depth > 0:
+        _REENTRANT_LOCK_DEPTHS[lock_key] = current_depth + 1
+        try:
+            holder = _read_lock_holder(lock_meta_path) or {}
+            holder.update(
+                {
+                    "pid": my_pid,
+                    "birth_time": my_birth,
+                    "depth": current_depth + 1,
+                    "updated_utc": _utc_now_iso(),
+                }
+            )
+            try:
+                tmp = lock_meta_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(holder, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, lock_meta_path)
+            except OSError:
+                pass
+            yield lock_meta_path
+        finally:
+            _REENTRANT_LOCK_DEPTHS[lock_key] = max(0, _REENTRANT_LOCK_DEPTHS.get(lock_key, 1) - 1)
+        return
+
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    while True:
+        holder = _read_lock_holder(lock_meta_path)
+        if holder is not None and holder.get("pid") != my_pid:
+            if _is_lock_holder_stale(holder):
+                try:
+                    lock_meta_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            elif time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Plugin lock held by live PID {holder.get('pid')} after {timeout_s:.1f}s: {lock_meta_path}"
+                )
+            else:
+                time.sleep(0.05)
+                continue
+        break
+
+    with plugin_lock(live_plugin):
+        _REENTRANT_LOCK_DEPTHS[lock_key] = 1
+        payload = {
+            "pid": my_pid,
+            "birth_time": my_birth,
+            "depth": 1,
+            "acquired_utc": _utc_now_iso(),
+        }
+        try:
+            tmp = lock_meta_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, lock_meta_path)
+        except OSError:
+            pass
+        try:
+            yield lock_meta_path
+        finally:
+            _REENTRANT_LOCK_DEPTHS.pop(lock_key, None)
+            try:
+                lock_meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def recover_interrupted_staging_generations(live_plugin: Path) -> list[str]:
+    """Remove interrupted staging/backup-tmp directories before serving or starting a new swap."""
+    state_dir = plugin_state_dir(live_plugin.parent)
+    if not state_dir.is_dir():
+        return []
+    removed: list[str] = []
+    prefix_staging = f"{live_plugin.name}.staging"
+    prefix_backup_tmp = f"{live_plugin.name}.backup-tmp."
+    for entry in state_dir.iterdir():
+        name = entry.name
+        if name.startswith((prefix_staging, prefix_backup_tmp)) or name.endswith(".gen-tmp"):
+            try:
+                if is_link(entry) or entry.is_file():
+                    entry.unlink(missing_ok=True)
+                elif entry.is_dir():
+                    _rmtree_safe(entry)
+                removed.append(str(entry))
+            except OSError:
+                pass
+    return removed
+
+
+def _stage_immutable_generation(
+    staged: Path,
+    live_plugin: Path,
+    *,
+    version: str,
+    short_sha: str,
+) -> dict[str, Any]:
+    """Stage ``staged`` into an immutable versioned generation directory + atomic pointer manifest.
+
+    Used when Windows sharing contention prevents atomic directory swap, avoiding any
+    partial/torn in-place file overwrite of ``live_plugin``.
+    """
+    state_dir = plugin_state_dir(live_plugin.parent)
+    generations_dir = state_dir / "generations"
+    generations_dir.mkdir(parents=True, exist_ok=True)
+    gen_id = f"{version}-{short_sha}-{time.time_ns()}"
+    gen_dir = generations_dir / gen_id
+    try:
+        staged.rename(gen_dir)
+    except OSError:
+        shutil.copytree(
+            staged,
+            gen_dir,
+            symlinks=False,
+            ignore=_ignore_top_level_runtime_dirs(staged),
+            copy_function=_copy_file_durable,
+        )
+        _rmtree_safe(staged)
+
+    pointer_path = state_dir / "active_generation.json"
+    pointer_payload = {
+        "schema_version": "1.0",
+        "pending_generation": gen_id,
+        "pending_generation_path": str(gen_dir),
+        "version": str(version),
+        "short_sha": str(short_sha),
+        "reload_required": True,
+        "updated_utc": _utc_now_iso(),
+    }
+    tmp_ptr = pointer_path.with_suffix(".json.tmp")
+    raw = (json.dumps(pointer_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp_ptr.write_bytes(raw)
+    os.replace(tmp_ptr, pointer_path)
+    return {
+        "generation_id": gen_id,
+        "generation_path": str(gen_dir),
+        "pointer_path": str(pointer_path),
+    }
 
 
 def _activate_staged_in_place_fallback(
@@ -2830,7 +3094,10 @@ def run_local_self_upgrade(
         evicted_shadows = evict_shadow_plugin_dirs(target_plugins_dir)
         if evicted_shadows:
             receipt["evicted_shadow_plugins"] = evicted_shadows
-        with plugin_lock(live_plugin):
+        with _reentrant_plugin_lock(live_plugin):
+            recovered_staging = recover_interrupted_staging_generations(live_plugin)
+            if recovered_staging:
+                receipt["recovered_interrupted_staging"] = recovered_staging
             if is_link(live_plugin):
                 # Do not destructively rename a linked dev slot; verify live target directly.
                 verify_info = _verify_plugin_slot(
@@ -2931,8 +3198,19 @@ def run_local_self_upgrade(
                         and not is_link(live_plugin)
                     ):
                         try:
-                            _activate_staged_in_place_fallback(staged, live_plugin, _verify_for_swap)
-                            receipt["swap_strategy"] = "in_place_winerror32_fallback"
+                            gen_info = _stage_immutable_generation(
+                                staged,
+                                live_plugin,
+                                version=version,
+                                short_sha=short_sha,
+                            )
+                            receipt["swap_strategy"] = "deferred_immutable_generation"
+                            receipt["deferred_due_to_lock"] = True
+                            receipt["staged_generation_id"] = gen_info["generation_id"]
+                            receipt["staged_generation_path"] = gen_info["generation_path"]
+                            receipt["generation_pointer_path"] = gen_info["pointer_path"]
+                            receipt["reload_required"] = True
+                            staged_created = False
                         except BaseException:
                             receipt["rolled_back"] = True
                             raise
@@ -3076,107 +3354,132 @@ def run_local_self_upgrade(
             if active_native_bin is not None:
                 receipt["native_path_sync"] = ensure_native_binary_on_path(active_native_bin)
 
-        # 4. Recycle stale/lagging fractalpus mcp serve processes if not already recycled pre-swap (e.g. linked slot).
-        _run_mcp_recycle_once()
-        receipt["live_swap_utc"] = _utc_now_iso()
-        receipt["ok"] = True
-        if wheel_info is not None:
-            receipt["wheel_name"] = wheel_info["wheel_name"]
-            receipt["wheel_sha256"] = wheel_info["wheel_sha256"]
-        elapsed_now = round(time.perf_counter() - t0, 3)
-        receipt["elapsed_s"] = elapsed_now
-        receipt["budget_seconds"] = DEFAULT_UPGRADE_BUDGET_SECONDS
-        receipt["within_budget_180s"] = elapsed_now < DEFAULT_UPGRADE_BUDGET_SECONDS
+            # 4. Recycle stale/lagging fractalpus mcp serve processes if not already recycled pre-swap (e.g. linked slot).
+            _run_mcp_recycle_once()
+            receipt["live_swap_utc"] = _utc_now_iso()
+            if wheel_info is not None:
+                receipt["wheel_name"] = wheel_info["wheel_name"]
+                receipt["wheel_sha256"] = wheel_info["wheel_sha256"]
+            elapsed_now = round(time.perf_counter() - t0, 3)
+            receipt["elapsed_s"] = elapsed_now
+            receipt["budget_seconds"] = DEFAULT_UPGRADE_BUDGET_SECONDS
+            receipt["within_budget_180s"] = elapsed_now < DEFAULT_UPGRADE_BUDGET_SECONDS
 
-        # 5. Atomically update .ops/live_release_activation_receipt.json, MCP upgrade epoch, and emit replan event.
-        prev_sha = _read_last_receipt_sha(root)
-        try:
-            from fractalpus.upgrade_cells.activation_receipt import (
-                build_activation_receipt,
-                write_activation_receipts,
-            )
+            # 5. Fenced UNDER _reentrant_plugin_lock: update activation receipt, lockfile sync,
+            #    monotonic CAS upgrade epoch (upgrader role only), and emit replan event.
+            prev_sha = _read_last_receipt_sha(root)
+            try:
+                from fractalpus.upgrade_cells.activation_receipt import (
+                    build_activation_receipt,
+                    write_activation_receipts,
+                )
 
-            py_map: dict[str, dict[str, Any]] = {}
-            for row in receipt.get("interpreters_verified") or []:
-                if isinstance(row, dict) and row.get("interpreter"):
-                    py_map[str(row["interpreter"])] = {
-                        "interpreter": str(row["interpreter"]),
-                        "ok": bool(row.get("ok")),
-                        "version": str(row.get("version") or version),
-                        "is_site_packages": bool(row.get("is_site_packages", not row.get("skipped_wheel"))),
-                        "error": str(row.get("error") or ""),
-                    }
-            act_receipt = build_activation_receipt(
-                activated_version=version,
-                activated_commit_sha=merge_sha,
-                python_site_packages=py_map,
-                plugin_json_version=version,
-                native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
-                recycled_mcp_pids=list(receipt.get("mcp_recycled_pids") or []),
-                activated_utc=str(receipt["live_swap_utc"]),
-                source="local_main",
-            )
-            receipt["activation_receipt_written"] = write_activation_receipts(
-                act_receipt,
-                repo_root=root,
-                plugins_dir=target_plugins_dir if receipt.get("slot_mode") == "copy" else None,
-            )
-            from fractalpus.upgrade_cells.local_main_sync import sync_ops_lockfile
+                py_map: dict[str, dict[str, Any]] = {}
+                for row in receipt.get("interpreters_verified") or []:
+                    if isinstance(row, dict) and row.get("interpreter"):
+                        py_map[str(row["interpreter"])] = {
+                            "interpreter": str(row["interpreter"]),
+                            "ok": bool(row.get("ok")),
+                            "version": str(row.get("version") or version),
+                            "is_site_packages": bool(row.get("is_site_packages", not row.get("skipped_wheel"))),
+                            "error": str(row.get("error") or ""),
+                        }
+                act_receipt = build_activation_receipt(
+                    activated_version=version,
+                    activated_commit_sha=merge_sha,
+                    python_site_packages=py_map,
+                    plugin_json_version=version,
+                    native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                    recycled_mcp_pids=list(receipt.get("mcp_recycled_pids") or []),
+                    activated_utc=str(receipt["live_swap_utc"]),
+                    source="local_main",
+                )
+                receipt["activation_receipt_written"] = write_activation_receipts(
+                    act_receipt,
+                    repo_root=root,
+                    plugins_dir=target_plugins_dir if receipt.get("slot_mode") == "copy" else None,
+                )
+                from fractalpus.upgrade_cells.local_main_sync import sync_ops_lockfile
 
-            receipt["lockfile_sync"] = sync_ops_lockfile(
-                root,
-                installed_version=version,
-                commit_sha=merge_sha,
-            )
-        except Exception as act_exc:
-            receipt["activation_receipt_error"] = f"{type(act_exc).__name__}: {act_exc}"
+                receipt["lockfile_sync"] = sync_ops_lockfile(
+                    root,
+                    installed_version=version,
+                    commit_sha=merge_sha,
+                )
+            except Exception as act_exc:  # noqa: BLE001
+                receipt["activation_receipt_error"] = f"{type(act_exc).__name__}: {act_exc}"
 
-        observed_epoch: int | None = None
-        try:
-            from fractalpus.mcp_server.live_state import (
-                stamp_mcp_server_live_epoch,
-                stamp_upgrade_epoch,
-            )
+            observed_epoch: int | None = None
+            skipped_unchanged = False
+            try:
+                from fractalpus.mcp_server.live_state import (
+                    read_upgrade_epoch,
+                    stamp_mcp_server_live_epoch,
+                    stamp_upgrade_epoch,
+                )
 
-            epoch_info = stamp_upgrade_epoch(
-                root,
-                version=version,
-                commit_sha=merge_sha,
-                native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
-                wheel_sha256=str(receipt.get("wheel_sha256") or ""),
-                source="local_self_upgrade",
-            )
-            observed_epoch = int(epoch_info["upgrade_epoch"])
-            receipt["observed_upgrade_epoch"] = observed_epoch
-            receipt["observed_upgrade_epoch_sha256"] = epoch_info["upgrade_epoch_sha256"]
-            stamp_mcp_server_live_epoch(
-                root,
-                observed_upgrade_epoch=observed_epoch,
-                observed_upgrade_epoch_sha256=epoch_info["upgrade_epoch_sha256"],
-                commit_sha=merge_sha,
-                native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
-                version=version,
-                mark_reload_required=False,
-            )
-        except Exception as ep_exc:
-            receipt["upgrade_epoch_error"] = f"{type(ep_exc).__name__}: {ep_exc}"
+                current_epoch_data = read_upgrade_epoch(root)
+                expected_epoch = 0
+                if isinstance(current_epoch_data, dict):
+                    raw_ep = current_epoch_data.get("upgrade_epoch")
+                    if isinstance(raw_ep, int) and not isinstance(raw_ep, bool) and raw_ep >= 0:
+                        expected_epoch = raw_ep
 
-        try:
-            evt = emit_self_upgrade_activated_event(
-                root,
-                version=version,
-                merge_commit_sha=merge_sha,
-                previous_commit_sha=prev_sha,
-                native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
-                observed_upgrade_epoch=observed_epoch,
-                elapsed_s=elapsed_now,
-                within_budget=bool(receipt["within_budget_180s"]),
-            )
-            receipt["replan_event_id"] = evt["event_id"]
-            receipt["replan_event_path"] = evt["event_path"]
-        except Exception as evt_exc:
-            receipt["replan_event_error"] = f"{type(evt_exc).__name__}: {evt_exc}"
-    except Exception as exc:
+                epoch_info = stamp_upgrade_epoch(
+                    root,
+                    version=version,
+                    commit_sha=merge_sha,
+                    native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                    wheel_sha256=str(receipt.get("wheel_sha256") or ""),
+                    expected_epoch=expected_epoch,
+                    skip_if_unchanged=True,
+                    pending_generation=True,
+                    source="local_self_upgrade",
+                )
+                observed_epoch = int(epoch_info["upgrade_epoch"])
+                skipped_unchanged = bool(epoch_info.get("skipped_unchanged"))
+                receipt["observed_upgrade_epoch"] = observed_epoch
+                receipt["observed_upgrade_epoch_sha256"] = epoch_info["upgrade_epoch_sha256"]
+                receipt["epoch_bump_skipped_unchanged"] = skipped_unchanged
+                stamp_mcp_server_live_epoch(
+                    root,
+                    observed_upgrade_epoch=observed_epoch,
+                    observed_upgrade_epoch_sha256=epoch_info["upgrade_epoch_sha256"],
+                    commit_sha=merge_sha,
+                    native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                    wheel_sha256=str(receipt.get("wheel_sha256") or ""),
+                    version=version,
+                    mark_reload_required=True,
+                    caller_role="upgrader",
+                )
+                receipt["reload_required"] = True
+            except Exception as ep_exc:
+                receipt["upgrade_epoch_error"] = f"{type(ep_exc).__name__}: {ep_exc}"
+                receipt["ok"] = False
+                raise RuntimeError(
+                    f"Upgrade epoch publication failed: {type(ep_exc).__name__}: {ep_exc}"
+                ) from ep_exc
+
+            # Only mark ok=True AFTER fenced monotonic CAS epoch publication succeeds.
+            receipt["ok"] = True
+
+            if not skipped_unchanged:
+                try:
+                    evt = emit_self_upgrade_activated_event(
+                        root,
+                        version=version,
+                        merge_commit_sha=merge_sha,
+                        previous_commit_sha=prev_sha,
+                        native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                        observed_upgrade_epoch=observed_epoch,
+                        elapsed_s=elapsed_now,
+                        within_budget=bool(receipt["within_budget_180s"]),
+                    )
+                    receipt["replan_event_id"] = evt["event_id"]
+                    receipt["replan_event_path"] = evt["event_path"]
+                except Exception as evt_exc:  # noqa: BLE001
+                    receipt["replan_event_error"] = f"{type(evt_exc).__name__}: {evt_exc}"
+    except Exception as exc:  # noqa: BLE001
         receipt["ok"] = False
         receipt["error"] = f"{type(exc).__name__}: {exc}"
     finally:
@@ -3212,7 +3515,7 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
             force=force,
             defer_if_active=defer_if_active,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         err_payload = {
             "ok": False,
             "error": f"{type(exc).__name__}: {exc}",

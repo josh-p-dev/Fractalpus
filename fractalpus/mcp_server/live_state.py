@@ -7,13 +7,13 @@ and SHA-256 digest into ``.ops/upgrade_epoch.json`` and ``.ops/mcp_server_live.j
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 UPGRADE_EPOCH_NAME = "upgrade_epoch.json"
@@ -117,20 +117,57 @@ def read_upgrade_epoch(repo_root: Path | str) -> dict[str, Any] | None:
     return _read_json_dict(root / ".ops" / UPGRADE_EPOCH_NAME)
 
 
-def _next_monotonic_epoch(existing: dict[str, Any] | None, requested: int | None) -> int:
-    if requested is not None and not isinstance(requested, bool) and int(requested) > 0:
-        return int(requested)
-    prev_val = None
+def read_mcp_server_live(repo_root: Path | str) -> dict[str, Any] | None:
+    """Read ``.ops/mcp_server_live.json`` if present and valid."""
+    root = Path(repo_root).expanduser().resolve()
+    return _read_json_dict(root / ".ops" / MCP_LIVE_MANIFEST_NAME)
+
+
+def _extract_epoch_int(existing: dict[str, Any] | None) -> int | None:
     if isinstance(existing, dict):
         for key in ("upgrade_epoch", "epoch"):
             cand = existing.get(key)
             if isinstance(cand, int) and not isinstance(cand, bool) and cand >= 0:
-                prev_val = cand
-                break
+                return cand
             if isinstance(cand, str) and cand.strip().isdigit():
-                prev_val = int(cand.strip())
-                break
+                return int(cand.strip())
+    return None
+
+
+def _next_monotonic_epoch(existing: dict[str, Any] | None, requested: int | None) -> int:
+    prev_val = _extract_epoch_int(existing)
+    if requested is not None and not isinstance(requested, bool) and int(requested) > 0:
+        req_int = int(requested)
+        if prev_val is not None and req_int < prev_val:
+            raise ValueError(
+                f"Monotonic epoch regression rejected: requested={req_int} < current={prev_val}"
+            )
+        return req_int
     return (prev_val + 1) if prev_val is not None else 1
+
+
+def _matches_artifact_identity(
+    existing: dict[str, Any] | None,
+    *,
+    commit_sha: str,
+    native_binary_sha256: str,
+    wheel_sha256: str,
+) -> bool:
+    if not isinstance(existing, dict):
+        return False
+    prev_epoch = _extract_epoch_int(existing)
+    if prev_epoch is None or prev_epoch <= 0:
+        return False
+    norm_commit = str(commit_sha or "").strip()
+    norm_native = str(native_binary_sha256 or "").strip().lower()
+    norm_wheel = str(wheel_sha256 or "").strip().lower()
+    if not (norm_commit or norm_native or norm_wheel):
+        return False
+    if norm_commit and str(existing.get("commit_sha") or "").strip() != norm_commit:
+        return False
+    if norm_native and str(existing.get("native_binary_sha256") or "").strip().lower() != norm_native:
+        return False
+    return not (norm_wheel and str(existing.get("wheel_sha256") or "").strip().lower() != norm_wheel)
 
 
 def stamp_upgrade_epoch(
@@ -141,23 +178,60 @@ def stamp_upgrade_epoch(
     native_binary_sha256: str = "",
     wheel_sha256: str = "",
     epoch: int | None = None,
+    expected_epoch: int | None = None,
+    skip_if_unchanged: bool = False,
+    pending_generation: bool = False,
     source: str = "local_self_upgrade",
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Atomically bump and persist ``.ops/upgrade_epoch.json`` with monotonic epoch & SHA-256."""
+    """Atomically bump and persist ``.ops/upgrade_epoch.json`` with monotonic CAS epoch & SHA-256."""
     root = Path(repo_root).expanduser().resolve()
     epoch_path = root / ".ops" / UPGRADE_EPOCH_NAME
     existing = _read_json_dict(epoch_path)
-    next_epoch = _next_monotonic_epoch(existing, epoch)
+    current_epoch = _extract_epoch_int(existing)
+
+    if expected_epoch is not None and not isinstance(expected_epoch, bool):
+        expected_int = int(expected_epoch)
+        actual_int = current_epoch if current_epoch is not None else 0
+        if actual_int != expected_int:
+            raise RuntimeError(
+                f"Upgrade epoch CAS mismatch: expected_epoch={expected_int}, actual_epoch={actual_int}"
+            )
+
     resolved_sha = str(commit_sha or "").strip() or resolve_head_commit_sha(root)
+    norm_native = str(native_binary_sha256 or "").strip().lower()
+    norm_wheel = str(wheel_sha256 or "").strip().lower()
+
+    if skip_if_unchanged and _matches_artifact_identity(
+        existing,
+        commit_sha=resolved_sha,
+        native_binary_sha256=norm_native,
+        wheel_sha256=norm_wheel,
+    ):
+        existing_raw = (json.dumps(existing, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        return {
+            "path": str(epoch_path),
+            "upgrade_epoch": int(current_epoch or 0),
+            "upgrade_epoch_sha256": compute_sha256_bytes(existing_raw),
+            "commit_sha": str(existing.get("commit_sha") or resolved_sha),
+            "native_binary_sha256": existing.get("native_binary_sha256"),
+            "wheel_sha256": existing.get("wheel_sha256"),
+            "version": str(existing.get("version") or version or "").strip(),
+            "updated_utc": str(existing.get("updated_utc") or ""),
+            "skipped_unchanged": True,
+        }
+
+    next_epoch = _next_monotonic_epoch(existing, epoch)
 
     payload: dict[str, Any] = {
         "schema_version": "1.0",
         "upgrade_epoch": next_epoch,
         "version": str(version or "").strip(),
         "commit_sha": resolved_sha,
-        "native_binary_sha256": str(native_binary_sha256 or "").strip().lower() or None,
-        "wheel_sha256": str(wheel_sha256 or "").strip().lower() or None,
+        "native_binary_sha256": norm_native or None,
+        "wheel_sha256": norm_wheel or None,
+        "generation_state": "pending" if pending_generation else "active",
+        "pending_generation": next_epoch if pending_generation else None,
         "source": str(source or "local_self_upgrade").strip() or "local_self_upgrade",
         "updated_utc": _utc_now_iso(),
     }
@@ -174,8 +248,10 @@ def stamp_upgrade_epoch(
         "upgrade_epoch_sha256": digest,
         "commit_sha": resolved_sha,
         "native_binary_sha256": payload["native_binary_sha256"],
+        "wheel_sha256": payload["wheel_sha256"],
         "version": payload["version"],
         "updated_utc": payload["updated_utc"],
+        "skipped_unchanged": False,
     }
 
 
@@ -186,10 +262,17 @@ def stamp_mcp_server_live_epoch(
     observed_upgrade_epoch_sha256: str,
     commit_sha: str = "",
     native_binary_sha256: str = "",
+    wheel_sha256: str = "",
     version: str = "",
     mark_reload_required: bool = False,
+    caller_role: str = "serving_process",
 ) -> dict[str, Any]:
-    """Atomically stamp non-null ``observed_upgrade_epoch`` + SHA-256 onto ``.ops/mcp_server_live.json``."""
+    """Atomically stamp non-null ``observed_upgrade_epoch`` + SHA-256 onto ``.ops/mcp_server_live.json``.
+
+    When ``caller_role == "upgrader"``, the caller may ONLY publish ``pending_generation`` /
+    ``target_generation`` with ``reload_required=True`` and CANNOT stamp serving-PID active
+    acknowledgement (``upgrade_epoch``, ``loaded_generation``, or ``serving_pid``).
+    """
     root = Path(repo_root).expanduser().resolve()
     manifest_path = root / ".ops" / MCP_LIVE_MANIFEST_NAME
     existing = _read_json_dict(manifest_path) or {
@@ -202,16 +285,30 @@ def stamp_mcp_server_live_epoch(
     }
 
     digest = str(observed_upgrade_epoch_sha256 or "").strip().lower()
-    existing["observed_upgrade_epoch"] = observed_upgrade_epoch
-    existing["observed_upgrade_epoch_sha256"] = digest or None
-    if not mark_reload_required:
-        existing["upgrade_epoch"] = observed_upgrade_epoch
-        existing["upgrade_epoch_sha256"] = digest or None
-    existing["reload_required"] = bool(mark_reload_required)
+    is_upgrader = str(caller_role or "").strip().lower() == "upgrader"
+    effective_reload_required = True if is_upgrader else bool(mark_reload_required)
+
+    if is_upgrader:
+        existing["pending_generation"] = observed_upgrade_epoch
+        existing["target_generation"] = observed_upgrade_epoch
+        existing["pending_upgrade_epoch_sha256"] = digest or None
+        existing["generation_state"] = "pending"
+    else:
+        existing["observed_upgrade_epoch"] = observed_upgrade_epoch
+        existing["observed_upgrade_epoch_sha256"] = digest or None
+        if not effective_reload_required:
+            existing["upgrade_epoch"] = observed_upgrade_epoch
+            existing["upgrade_epoch_sha256"] = digest or None
+            existing["loaded_generation"] = observed_upgrade_epoch
+            existing["generation_state"] = "active"
+            existing["pending_generation"] = None
+    existing["reload_required"] = effective_reload_required
     if commit_sha:
         existing["commit_sha"] = str(commit_sha).strip()
     if native_binary_sha256:
         existing["native_binary_sha256"] = str(native_binary_sha256).strip().lower()
+    if wheel_sha256:
+        existing["wheel_sha256"] = str(wheel_sha256).strip().lower()
     if version:
         existing["version"] = str(version).strip()
     existing["updated_utc"] = _utc_now_iso()
@@ -220,11 +317,68 @@ def stamp_mcp_server_live_epoch(
     return existing
 
 
+def ack_serving_process_generation(
+    repo_root: Path | str,
+    *,
+    loaded_generation: int | str,
+    loaded_generation_sha256: str,
+    commit_sha: str = "",
+    native_binary_sha256: str = "",
+    wheel_sha256: str = "",
+    version: str = "",
+    serving_pid: int | None = None,
+) -> dict[str, Any]:
+    """Acknowledge that the actual serving process has loaded ``loaded_generation``.
+
+    Transitions ``.ops/mcp_server_live.json`` from ``pending`` -> ``active``
+    (``reload_required=False``) and stamps the serving process's own ``serving_pid``
+    and loaded artifact digests.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    manifest_path = root / ".ops" / MCP_LIVE_MANIFEST_NAME
+    existing = _read_json_dict(manifest_path) or {
+        "schema_version": "1.0",
+        "server_name": "fractalpus",
+        "repo_root": str(root),
+        "tool_count": 0,
+        "tools": [],
+    }
+    pid_val = int(serving_pid) if serving_pid is not None else os.getpid()
+    digest = str(loaded_generation_sha256 or "").strip().lower()
+    now_iso = _utc_now_iso()
+
+    existing["pid"] = pid_val
+    existing["serving_pid"] = pid_val
+    existing["loaded_generation"] = loaded_generation
+    existing["observed_upgrade_epoch"] = loaded_generation
+    existing["observed_upgrade_epoch_sha256"] = digest or None
+    existing["upgrade_epoch"] = loaded_generation
+    existing["upgrade_epoch_sha256"] = digest or None
+    existing["pending_generation"] = None
+    existing["generation_state"] = "active"
+    existing["reload_required"] = False
+    existing["acknowledged_utc"] = now_iso
+    if commit_sha:
+        existing["commit_sha"] = str(commit_sha).strip()
+    if native_binary_sha256:
+        existing["native_binary_sha256"] = str(native_binary_sha256).strip().lower()
+    if wheel_sha256:
+        existing["wheel_sha256"] = str(wheel_sha256).strip().lower()
+    if version:
+        existing["version"] = str(version).strip()
+    existing["updated_utc"] = now_iso
+
+    _atomic_write_json(manifest_path, existing)
+    return existing
+
+
 __all__ = [
     "MCP_LIVE_MANIFEST_NAME",
     "UPGRADE_EPOCH_NAME",
+    "ack_serving_process_generation",
     "compute_sha256_bytes",
     "compute_sha256_file",
+    "read_mcp_server_live",
     "read_upgrade_epoch",
     "resolve_head_commit_sha",
     "stamp_mcp_server_live_epoch",

@@ -9,7 +9,7 @@ pub struct HealthReceipt {
     pub crypto_std_used: bool,
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct Rect {
     pub x1: f64,
     pub y1: f64,

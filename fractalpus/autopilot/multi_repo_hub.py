@@ -983,7 +983,9 @@ class MultiRepoAutopilotHub:
         self.poll_interval = max(0.05, float(poll_interval))
         self._tick_fn = tick_fn
         self.repo_tick_timeout = (
-            max(0.01, float(repo_tick_timeout)) if repo_tick_timeout is not None else None
+            max(0.01, float(repo_tick_timeout))
+            if repo_tick_timeout is not None
+            else self._default_repo_tick_timeout()
         )
         self.use_adaptive_scheduler = bool(use_adaptive_scheduler)
         if adaptive_scheduler is not None:
@@ -1253,6 +1255,16 @@ class MultiRepoAutopilotHub:
                 "error": f"{type(exc).__name__}: {exc}",
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
+
+    @staticmethod
+    def _default_repo_tick_timeout() -> float:
+        raw = str(os.environ.get("FRACTALPUS_HUB_REPO_TICK_TIMEOUT_S", "") or "").strip()
+        if raw:
+            try:
+                return max(0.01, float(raw))
+            except ValueError:
+                pass
+        return 30.0
 
     def _invoke_repo_tick_isolated(
         self,

@@ -139,7 +139,51 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
         raise
 
 
-def _append_jsonl(path: Path, event: dict[str, Any]) -> None:
+DEFAULT_JSONL_MAX_BYTES: int = 5 * 1024 * 1024
+DEFAULT_JSONL_BACKUP_COUNT: int = 3
+
+
+def _rotate_jsonl_if_needed(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    backup_count: int = DEFAULT_JSONL_BACKUP_COUNT,
+) -> bool:
+    """Rotate ``path`` when its size reaches ``max_bytes`` (default 5 MiB)."""
+    if max_bytes is None:
+        raw_env = str(os.environ.get("FRACTALPUS_HEARTBEAT_EVENTS_MAX_BYTES", "") or "").strip()
+        try:
+            max_bytes = int(raw_env) if raw_env else DEFAULT_JSONL_MAX_BYTES
+        except ValueError:
+            max_bytes = DEFAULT_JSONL_MAX_BYTES
+    if max_bytes <= 0 or not path.is_file():
+        return False
+    try:
+        if path.stat().st_size < max_bytes:
+            return False
+    except OSError:
+        return False
+
+    keep = max(1, int(backup_count))
+    for idx in range(keep, 0, -1):
+        src = path if idx == 1 else path.with_name(f"{path.name}.{idx - 1}")
+        dst = path.with_name(f"{path.name}.{idx}")
+        if src.is_file():
+            try:
+                os.replace(src, dst)
+            except OSError:
+                return False
+    return True
+
+
+def _append_jsonl(
+    path: Path,
+    event: dict[str, Any],
+    *,
+    max_bytes: int | None = None,
+    backup_count: int = DEFAULT_JSONL_BACKUP_COUNT,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _rotate_jsonl_if_needed(path, max_bytes=max_bytes, backup_count=backup_count)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(event, sort_keys=True) + "\n")

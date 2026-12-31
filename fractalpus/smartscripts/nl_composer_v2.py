@@ -112,6 +112,22 @@ _FORBIDDEN_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("forbidden_path_netrc", re.compile(r"(?:^|[\s/'\"\\~])\.netrc\b")),
 )
 
+# Bucket-A hygiene: detect machine-local host paths without embedding literal prefixes.
+_HOST_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "host_path_windows_users",
+        re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\+" + "Users" + r"\\+[^\s'\"<>|]+", re.IGNORECASE),
+    ),
+    (
+        "host_path_macos_users",
+        re.compile(r"(?<![A-Za-z0-9])/" + "Users" + r"/[A-Za-z0-9._-]+/"),
+    ),
+    (
+        "host_path_linux_home",
+        re.compile(r"(?<![A-Za-z0-9])/" + "home" + r"/[A-Za-z0-9._-]+/"),
+    ),
+)
+
 
 # ---------------------------------------------------------------------------
 # Typed Exceptions
@@ -328,6 +344,9 @@ def _scan_text_for_hazards(text: str, *, location: str) -> list[str]:
     for label, pattern in _FORBIDDEN_PATH_PATTERNS:
         if pattern.search(text):
             hits.append(f"{location}:forbidden_path:{label}")
+    for label, pattern in _HOST_PATH_PATTERNS:
+        if pattern.search(text):
+            hits.append(f"{location}:host_path:{label}")
     return hits
 
 
@@ -353,6 +372,7 @@ def validate_safety_rails(
     """
     shell_hits: list[str] = []
     path_hits: list[str] = []
+    host_path_hits: list[str] = []
 
     if isinstance(target, str):
         raw_hits = _scan_text_for_hazards(target, location="intent")
@@ -378,6 +398,8 @@ def validate_safety_rails(
     for hit in raw_hits:
         if ":forbidden_path:" in hit:
             path_hits.append(hit)
+        elif ":host_path:" in hit:
+            host_path_hits.append(hit)
         else:
             shell_hits.append(hit)
 
@@ -398,6 +420,15 @@ def validate_safety_rails(
                 f"Blocked forbidden path reference(s): {', '.join(path_hits)}"
                 if path_hits
                 else "No forbidden secret/key paths (.env, .ssh, id_rsa, etc.) found."
+            ),
+        },
+        {
+            "check": "s0_no_host_path_leakage",
+            "status": "fail" if host_path_hits else "pass",
+            "detail": (
+                f"Blocked machine-local host path leakage: {', '.join(host_path_hits)}"
+                if host_path_hits
+                else "No machine-local host paths found."
             ),
         },
     ]
@@ -704,7 +735,8 @@ def validate_composed_dag(
                 errors.append(f"Step {sid!r} 'depends_on' must be a list")
                 parsed_deps[sid] = []
 
-        for sid, deps in parsed_deps.items():
+        for sid in sorted(parsed_deps):
+            deps = sorted(set(parsed_deps[sid]))
             unknown = [d for d in deps if d not in all_step_ids]
             if unknown:
                 has_unknown_dep = True

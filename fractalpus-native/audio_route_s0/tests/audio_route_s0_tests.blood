@@ -1,6 +1,6 @@
 namespace audio_route_s0
 
-pub fn test_cli_live_entrypoint() {
+pub fn test_audio_route_s0_tests_cli_entrypoint() {
     let args = Vec<str>.new()
     args.push("--version")
     provide { std.sys.Stdio.Capture } {

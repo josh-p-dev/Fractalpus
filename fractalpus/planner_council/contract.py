@@ -1071,12 +1071,32 @@ class DisjointOwnershipProof:
         }
 
 
+def _is_dir_prefix_pattern(raw: str | Path) -> bool:
+    """Return True if raw explicitly designates a directory prefix via trailing slash."""
+    text = str(raw if raw is not None else "").strip().replace("\\", "/")
+    return text.endswith("/")
+
+
 def globs_can_overlap(glob_a: str, glob_b: str) -> tuple[bool, str]:
-    """Conservative overlap check between two repo-relative glob patterns."""
+    """Conservative overlap check between two repo-relative paths, directory prefixes, or globs."""
+    dir_a = _is_dir_prefix_pattern(glob_a)
+    dir_b = _is_dir_prefix_pattern(glob_b)
     norm_a = normalize_repo_path(glob_a)
     norm_b = normalize_repo_path(glob_b)
     if norm_a == norm_b:
         return (True, "exact_match")
+
+    if dir_a or dir_b:
+        pref_a = f"{norm_a}/"
+        pref_b = f"{norm_b}/"
+        if dir_a and (norm_b.startswith(pref_a) or pref_b.startswith(pref_a)):
+            return (True, "directory_prefix_overlap")
+        if dir_b and (norm_a.startswith(pref_b) or pref_a.startswith(pref_b)):
+            return (True, "directory_prefix_overlap")
+        if dir_a:
+            norm_a = f"{norm_a}/**"
+        if dir_b:
+            norm_b = f"{norm_b}/**"
 
     wild_a = _has_wildcard(norm_a)
     wild_b = _has_wildcard(norm_b)
@@ -1131,22 +1151,30 @@ def globs_can_overlap(glob_a: str, glob_b: str) -> tuple[bool, str]:
 
 
 def prove_disjoint_ownership(lane_globs: Mapping[str, Sequence[str]]) -> DisjointOwnershipProof:
-    """Prove that all lanes own pairwise disjoint glob sets."""
+    """Prove that all lanes own pairwise disjoint path/directory/glob sets."""
     sorted_lanes = sorted(str(lane).strip() for lane in lane_globs)
     normalized_lanes: dict[str, tuple[str, ...]] = {}
+    check_lanes: dict[str, tuple[str, ...]] = {}
     for raw_lane in sorted(lane_globs, key=lambda item: str(item).strip()):
         lane_key = str(raw_lane).strip()
         globs = lane_globs[raw_lane]
-        normalized_lanes[lane_key] = tuple(sorted({normalize_repo_path(g) for g in globs}))
+        norm_set: set[str] = set()
+        check_set: set[str] = set()
+        for g in globs:
+            norm = normalize_repo_path(g)
+            norm_set.add(norm)
+            check_set.add(f"{norm}/" if _is_dir_prefix_pattern(g) else norm)
+        normalized_lanes[lane_key] = tuple(sorted(norm_set))
+        check_lanes[lane_key] = tuple(sorted(check_set))
 
     conflicts: list[OwnershipConflict] = []
     lane_names = list(normalized_lanes.keys())
     for idx_a in range(len(lane_names)):
         lane_a = lane_names[idx_a]
-        pats_a = normalized_lanes[lane_a]
+        pats_a = check_lanes[lane_a]
         for idx_b in range(idx_a + 1, len(lane_names)):
             lane_b = lane_names[idx_b]
-            pats_b = normalized_lanes[lane_b]
+            pats_b = check_lanes[lane_b]
             for pat_a in pats_a:
                 for pat_b in pats_b:
                     overlaps, reason = globs_can_overlap(pat_a, pat_b)

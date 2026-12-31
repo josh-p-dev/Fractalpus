@@ -61,6 +61,7 @@ DEFAULT_LOCK_STALE_TTL_SECONDS = 600.0
 DEFAULT_LOCK_POLL_INTERVAL_SECONDS = 0.25
 
 _DEBRIS_RE = re.compile(r"^~+ractalpus-.*\.dist-info$", re.IGNORECASE)
+_STALE_TMP_ARTIFACT_RE = re.compile(r".+\.tmp\..+")
 
 
 class UpgradeLockError(RuntimeError):
@@ -304,6 +305,52 @@ def cleanup_pip_debris(site_packages_dirs: Iterable[Path] | None = None) -> list
                             RuntimeWarning,
                             stacklevel=2,
                         )
+    return removed
+
+
+def _default_native_artifact_dirs() -> list[Path]:
+    """Return safe default native binary directories when they exist."""
+    candidate = Path.home() / ".config" / "fractalpus" / "bin"
+    return [candidate] if candidate.is_dir() else []
+
+
+def cleanup_stale_tmp_artifacts(
+    directories: Iterable[Path] | None = None,
+    *,
+    min_age_seconds: float = 0.0,
+) -> list[str]:
+    """Best-effort removal of stale ``*.tmp.*`` native/temp artifact files.
+
+    Leaves non-``*.tmp.*`` files and directories untouched, respects
+    ``min_age_seconds`` when positive, and skips locked/in-use files with a
+    ``RuntimeWarning`` instead of raising. Returns the list of removed paths.
+    """
+    dirs = list(directories) if directories is not None else _default_native_artifact_dirs()
+    now = time.time()
+    min_age = max(0.0, float(min_age_seconds))
+    removed: list[str] = []
+    for raw_dir in dirs:
+        target_dir = Path(raw_dir)
+        if not target_dir.is_dir():
+            continue
+        for entry in target_dir.iterdir():
+            if not _STALE_TMP_ARTIFACT_RE.match(entry.name):
+                continue
+            try:
+                if entry.is_dir():
+                    continue
+                if min_age > 0.0:
+                    age = now - entry.stat().st_mtime
+                    if age < min_age:
+                        continue
+                entry.unlink()
+                removed.append(str(entry))
+            except OSError as exc:
+                warnings.warn(
+                    f"Skipped locked temp artifact {entry}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
     return removed
 
 

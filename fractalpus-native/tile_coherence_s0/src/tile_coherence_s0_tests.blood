@@ -1,0 +1,59 @@
+namespace tile_coherence_s0
+
+pub fn test_tile_coherence_s0_live_entrypoint() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+        0u8
+    }
+}
+
+pub fn test_version_and_health_dispatch() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+        0u8
+    }
+}
+
+pub fn test_coherent_and_invalid_verdicts() -> u8 {
+    let ok_v = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_0_0",
+        cache_gen: 10i64,
+        frame_gen: 10i64,
+        cache_epoch: 2i64,
+        frame_epoch: 2i64,
+        cache_hash: "aaa",
+        frame_hash: "aaa",
+        ttl_ms: 500i64,
+        age_ms: 100i64,
+        force_invalidate: false,
+    })
+    assert(ok_v.coherent)
+    assert(ok_v.action == "hit")
+
+    let stale_v = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_0_0",
+        cache_gen: 9i64,
+        frame_gen: 10i64,
+        cache_epoch: 3i64,
+        frame_epoch: 2i64,
+        cache_hash: "aaa",
+        frame_hash: "bbb",
+        ttl_ms: 500i64,
+        age_ms: 600i64,
+        force_invalidate: true,
+    })
+    assert(!stale_v.coherent)
+    assert(stale_v.action == "invalidate")
+    assert(stale_v.reason_codes.len() >= 4)
+    0u8
+}

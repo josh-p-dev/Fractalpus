@@ -72,6 +72,7 @@ Package {
         Dep { name: "wasapi_meter_s0", source: .Path { path: "../wasapi_meter_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "share_hit_s0", source: .Path { path: "../share_hit_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "uia_cache_s0", source: .Path { path: "../uia_cache_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "tile_coherence_s0", source: .Path { path: "../tile_coherence_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

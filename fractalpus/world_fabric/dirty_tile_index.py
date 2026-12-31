@@ -17,6 +17,9 @@ from typing import Any
 from fractalpus.world_fabric.native_dirty_hash_bridge import compute_dirty_hash_delta
 from fractalpus.world_fabric.native_hwnd_bounds_bridge import canonicalize_hwnd_bounds
 from fractalpus.world_fabric.native_tile_cohere_bridge import check_tile_coherence
+from fractalpus.world_fabric.native_tile_coherence_bridge import (
+    evaluate_tile_coherence,
+)
 
 VALID_SOURCES: frozenset[str] = frozenset({"uia", "som", "jev"})
 
@@ -758,6 +761,36 @@ class DirtyTileIndex:
             resolved_prev,
             tiles,
             prefer_blood=prefer_blood,
+        )
+
+    def validate_tile_coherence(
+        self,
+        tile_id: str,
+        *,
+        cache_gen: int,
+        frame_gen: int,
+        cache_epoch: int,
+        frame_epoch: int,
+        cache_hash: str,
+        frame_hash: str,
+        ttl_ms: int = 0,
+        age_ms: int = 0,
+        force_invalidate: bool = False,
+    ) -> dict[str, Any]:
+        """Validate cache coherence for a dirty tile via `tile_coherence_s0`."""
+        return evaluate_tile_coherence(
+            {
+                "tile_id": tile_id,
+                "cache_gen": cache_gen,
+                "frame_gen": frame_gen,
+                "cache_epoch": cache_epoch,
+                "frame_epoch": frame_epoch,
+                "cache_hash": cache_hash,
+                "frame_hash": frame_hash,
+                "ttl_ms": ttl_ms,
+                "age_ms": age_ms,
+                "force_invalidate": force_invalidate,
+            }
         )
 
     def snapshot_stats(self) -> dict[str, Any]:

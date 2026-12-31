@@ -1,0 +1,198 @@
+namespace tile_coherence_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct TileCoherenceInput {
+    pub tile_id: str
+    pub cache_gen: i64
+    pub frame_gen: i64
+    pub cache_epoch: i64
+    pub frame_epoch: i64
+    pub cache_hash: str
+    pub frame_hash: str
+    pub ttl_ms: i64
+    pub age_ms: i64
+    pub force_invalidate: bool
+}
+
+@derive(std.Json)
+priv struct TileCoherenceVerdict {
+    pub ok: bool
+    pub backend: str
+    pub tile_id: str
+    pub coherent: bool
+    pub action: str
+    pub reason_codes: Vec<str>
+    pub cache_gen: i64
+    pub frame_gen: i64
+    pub cache_epoch: i64
+    pub frame_epoch: i64
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn evaluate_tile_coherence(inp: TileCoherenceInput) -> TileCoherenceVerdict {
+    let reasons: Vec<str> = Vec.new()
+
+    if inp.force_invalidate {
+        reasons.push("FORCE_INVALIDATE")
+    }
+    if inp.cache_epoch < 0i64 || inp.frame_epoch < 0i64 || inp.cache_gen < 0i64 || inp.frame_gen < 0i64 {
+        reasons.push("INVALID_STAMP")
+    }
+    if inp.cache_epoch != inp.frame_epoch {
+        if inp.cache_epoch > inp.frame_epoch {
+            reasons.push("OUT_OF_ORDER_EPOCH")
+        } else {
+            reasons.push("EPOCH_MISMATCH")
+        }
+    }
+    if inp.cache_gen != inp.frame_gen {
+        if inp.cache_gen > inp.frame_gen {
+            reasons.push("OUT_OF_ORDER_GEN")
+        } else {
+            reasons.push("STALE_GENERATION")
+        }
+    }
+    if inp.cache_hash != inp.frame_hash {
+        reasons.push("HASH_MISMATCH")
+    }
+    if inp.age_ms < 0i64 {
+        reasons.push("INVALID_AGE")
+    } else if inp.ttl_ms > 0i64 && inp.age_ms > inp.ttl_ms {
+        reasons.push("TTL_EXPIRED")
+    }
+
+    let is_coherent = reasons.is_empty()
+    let action = if is_coherent { "hit" } else { "invalidate" }
+    if is_coherent {
+        reasons.push("COHERENT")
+    }
+
+    TileCoherenceVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        tile_id: inp.tile_id.clone(),
+        coherent: is_coherent,
+        action: action,
+        reason_codes: reasons,
+        cache_gen: inp.cache_gen,
+        frame_gen: inp.frame_gen,
+        cache_epoch: inp.cache_epoch,
+        frame_epoch: inp.frame_epoch,
+    }
+}
+
+priv fn fail_safe_verdict_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(TileCoherenceVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        tile_id: "",
+        coherent: false,
+        action: "invalidate",
+        reason_codes: reasons,
+        cache_gen: -1i64,
+        frame_gen: -1i64,
+        cache_epoch: -1i64,
+        frame_epoch: -1i64,
+    })
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: tile_coherence_s0 <--version|health|--health|eval>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("tile_coherence_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "tile_coherence_s0",
+            version: "0.1.0",
+            capabilities: ["tile_coherence_eval"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_verdict_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<TileCoherenceInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_verdict_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(evaluate_tile_coherence(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_verdict_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        let out = std.json.encode(ErrorResponse {
+            ok: false,
+            error: "unknown_command",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn test_cli_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    args.push("--version")
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

@@ -1,9 +1,10 @@
-"""60-minute autonomous RSI compounding proof crucible orchestrator.
+"""Live autonomous RSI compounding proof crucible orchestrator.
 
 Pure-stdlib orchestrator that:
 1. Evaluates existing RSI proof evidence or live ``.ops/`` state fail-closed via
    ``fractalpus.rsi.proof_receipt.evaluate_proof_bundle``.
-2. Runs a live continuous monotonic proof window, recording independent
+2. Runs an immediate, event-driven on-demand proof evaluation (or optional
+   monotonic proof window when ``window_minutes > 0``), recording independent
    heartbeats to ``.ops/rsi/proof_heartbeats.jsonl`` and atomic run state to
    ``.ops/rsi/proof_run_state.json``, executing Tier 1 and Tier 2 canaries,
    inspecting MCP live activation state, and persisting signed proof receipts.
@@ -505,7 +506,7 @@ def run_live_proof_crucible(
     run_tier2_fn: Callable[..., dict[str, Any]] | None = None,
     write_receipts: bool = True,
 ) -> dict[str, Any]:
-    """Run the continuous monotonic 60-minute RSI proof crucible and evaluate fail-closed."""
+    """Run the autonomous RSI proof crucible immediately on demand (or for an optional window) and evaluate fail-closed."""
     root = Path(repo_root).resolve()
     eff_ops = Path(ops_dir).resolve() if ops_dir is not None else root / ".ops"
     required_window_seconds = max(0.0, float(window_minutes) * 60.0)
@@ -699,7 +700,7 @@ def run_live_proof_crucible(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="60-minute autonomous RSI compounding proof crucible."
+        description="Live autonomous RSI compounding proof crucible."
     )
     parser.add_argument("--repo-root", default=".", help="Repository root path.")
     parser.add_argument("--ops-dir", default=None, help="Optional .ops directory override.")
@@ -707,7 +708,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--window-minutes",
         type=float,
         default=DEFAULT_WINDOW_MINUTES,
-        help="Required continuous execution window in minutes (default: 60.0).",
+        help="Optional continuous execution window in minutes (default: 0.0, immediate on-demand).",
     )
     parser.add_argument(
         "--heartbeat-interval",

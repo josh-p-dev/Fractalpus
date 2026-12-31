@@ -9,10 +9,12 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec
 from fractalpus.hooks_bench.native_hook_crucible import (
+    DEFAULT_DIRECT_BINARY_SLA_MS,
     DEFAULT_SLA_MS,
     evaluate_cross_os_parity,
     get_hook_bench_status,
     run_hook_latency_crucible,
+    run_zero_python_native_hook_audit,
 )
 
 
@@ -23,7 +25,7 @@ def register_parser(subparsers: Any) -> Any:
     )
     nested = parser.add_subparsers(dest="hook_bench_action", required=True)
 
-    p_run = nested.add_parser("run", help="Run hook latency crucible across all 4 hook events")
+    p_run = nested.add_parser("run", help="Run hook latency crucible across all 5 hook events")
     p_run.add_argument(
         "--iterations",
         type=int,
@@ -101,6 +103,45 @@ def register_parser(subparsers: Any) -> Any:
     )
     p_status.set_defaults(func=cmd_hook_bench)
 
+    p_audit = nested.add_parser(
+        "audit",
+        help="Audit zero-Python direct-native hook cutover across all 5 hook events",
+    )
+    p_audit.add_argument(
+        "--hooks-json",
+        default=None,
+        help="Path to hooks.json to audit for zero Python wrapper commands",
+    )
+    p_audit.add_argument(
+        "--iterations",
+        type=int,
+        default=10,
+        help="Measured iterations per hook event (default: 10)",
+    )
+    p_audit.add_argument(
+        "--p95-sla-ms",
+        type=float,
+        default=DEFAULT_DIRECT_BINARY_SLA_MS,
+        help=f"p95 latency SLA threshold in milliseconds (default: {DEFAULT_DIRECT_BINARY_SLA_MS})",
+    )
+    p_audit.add_argument(
+        "--native-bin",
+        default=None,
+        help="Explicit path to fractalpus-native binary",
+    )
+    p_audit.add_argument(
+        "--repo",
+        default=".",
+        help="Repository root directory (default: current directory)",
+    )
+    p_audit.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON audit receipt",
+    )
+    p_audit.set_defaults(func=cmd_hook_bench)
+
     parser.set_defaults(func=cmd_hook_bench)
     return parser
 
@@ -152,8 +193,57 @@ def _format_parity_text(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_audit_text(receipt: dict[str, Any]) -> str:
+    agg = receipt.get("aggregate") or {}
+    lines = [
+        (
+            f"hook-bench audit: status={receipt.get('status')} "
+            f"platform={receipt.get('platform')} p95_sla_ms={receipt.get('p95_sla_ms')}"
+        ),
+        (
+            f"  aggregate: samples={agg.get('samples')} p50={agg.get('p50_ms')}ms "
+            f"p95={agg.get('p95_ms')}ms p99={agg.get('p99_ms')}ms"
+        ),
+    ]
+    hooks_audit = receipt.get("hooks_json_audit")
+    if isinstance(hooks_audit, dict):
+        lines.append(
+            f"  hooks_json: status={hooks_audit.get('status')} "
+            f"total={hooks_audit.get('total_commands')} "
+            f"python_wrappers={hooks_audit.get('python_wrapper_count')}"
+        )
+    for ev_name, info in (receipt.get("events") or {}).items():
+        stats = info.get("stats") or {}
+        lines.append(
+            f"  {ev_name}: status={info.get('status')} protojson={info.get('protojson_valid')} "
+            f"p95={stats.get('p95_ms')}ms"
+        )
+    for diag in receipt.get("diagnostics") or []:
+        lines.append(f"  diagnostic: {diag}")
+    return "\n".join(lines)
+
+
 def cmd_hook_bench(args: argparse.Namespace) -> int:
     action = getattr(args, "hook_bench_action", None)
+    if action == "audit":
+        receipt = run_zero_python_native_hook_audit(
+            repo_root=args.repo,
+            hooks_json_path=args.hooks_json,
+            iterations=args.iterations,
+            p95_sla_ms=args.p95_sla_ms,
+            native_bin=args.native_bin,
+        )
+        if args.as_json:
+            print(json.dumps(receipt, indent=2, sort_keys=True))
+        else:
+            print(_format_audit_text(receipt))
+        status = receipt.get("status")
+        if status == "pass":
+            return 0
+        if status == "unavailable":
+            return 2
+        return 1
+
     if action == "status":
         report = get_hook_bench_status(repo_root=args.repo)
         if args.as_json:

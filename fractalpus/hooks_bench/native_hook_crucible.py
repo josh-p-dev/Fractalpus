@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -24,12 +25,14 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_SLA_MS = 2.0
+DEFAULT_DIRECT_BINARY_SLA_MS = 10.0
 
 HOOK_EVENTS: tuple[str, ...] = (
     "PreToolUse",
     "PostToolUse",
     "PreInvocation",
     "SessionStart",
+    "Stop",
 )
 
 EVENT_TO_NATIVE_SUBCMD: dict[str, str] = {
@@ -37,6 +40,7 @@ EVENT_TO_NATIVE_SUBCMD: dict[str, str] = {
     "PostToolUse": "post-tool-use",
     "PreInvocation": "pre-invocation",
     "SessionStart": "session-start",
+    "Stop": "stop",
 }
 
 # Verified against hooks/hook_daemon.py (_EVENT_ALIASES and _dispatch_event_in_process):
@@ -74,39 +78,53 @@ def normalize_platform(platform_name: str | None = None) -> str:
     return _PLATFORM_ALIASES.get(raw, raw)
 
 
+def _native_binary_filenames() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return ("fractalpus-nativew.exe", "fractalpus-native.exe")
+    return ("fractalpus-native",)
+
+
 def _native_binary_filename() -> str:
-    return "fractalpus-native.exe" if sys.platform == "win32" else "fractalpus-native"
+    return _native_binary_filenames()[0]
 
 
 def discover_native_binary(repo_root: str | Path | None = None) -> Path | None:
     """Dynamically locate the ``fractalpus-native`` binary without hardcoded paths.
 
-    Search order:
-    1. ``shutil.which("fractalpus-native")``
-    2. ``~/.local/bin/fractalpus-native[.exe]``
-    3. Repo-relative build targets under ``repo_root`` (when provided or cwd).
-    """
-    which_hit = shutil.which("fractalpus-native")
-    if which_hit:
-        candidate = Path(which_hit)
-        if candidate.is_file():
-            return candidate.resolve()
+    On Windows, prefers ``fractalpus-nativew.exe`` over ``fractalpus-native.exe``
+    when both exist in the same search tier.
 
-    exe_name = _native_binary_filename()
-    local_bin = Path.home() / ".local" / "bin" / exe_name
-    if local_bin.is_file():
-        return local_bin.resolve()
+    Search order:
+    1. ``shutil.which(...)``
+    2. ``~/.local/bin/<binary>``
+    3. Repo-relative build targets under ``repo_root`` (when provided).
+    """
+    exe_names = _native_binary_filenames()
+    for exe_name in exe_names:
+        stem = Path(exe_name).stem
+        which_hit = shutil.which(stem)
+        if which_hit:
+            candidate = Path(which_hit)
+            if candidate.is_file():
+                return candidate.resolve()
+
+    local_bin_dir = Path.home() / ".local" / "bin"
+    for exe_name in exe_names:
+        local_bin = local_bin_dir / exe_name
+        if local_bin.is_file():
+            return local_bin.resolve()
 
     if repo_root is not None:
         root = Path(repo_root).resolve()
-        for rel in (
-            Path("fractalpus-native") / "target" / "release" / exe_name,
-            Path("fractalpus-native") / "build" / exe_name,
-            Path("fractalpus-native") / "target" / "debug" / exe_name,
+        for rel_dir in (
+            Path("fractalpus-native") / "target" / "release",
+            Path("fractalpus-native") / "build",
+            Path("fractalpus-native") / "target" / "debug",
         ):
-            candidate = root / rel
-            if candidate.is_file():
-                return candidate.resolve()
+            for exe_name in exe_names:
+                candidate = root / rel_dir / exe_name
+                if candidate.is_file():
+                    return candidate.resolve()
 
     return None
 
@@ -116,7 +134,7 @@ def build_hook_event_payload(
     repo_root: str | Path | None = None,
     **overrides: Any,
 ) -> dict[str, Any]:
-    """Build a realistic valid JSON payload for one of the 4 supported hook events."""
+    """Build a realistic valid JSON payload for one of the 5 supported hook events."""
     cwd_str = str(Path(repo_root).resolve()) if repo_root is not None else "."
     if event_name == "PreToolUse":
         payload: dict[str, Any] = {
@@ -143,6 +161,12 @@ def build_hook_event_payload(
         payload = {
             "hook_event_name": "SessionStart",
             "source": "startup",
+            "cwd": cwd_str,
+        }
+    elif event_name == "Stop":
+        payload = {
+            "hook_event_name": "Stop",
+            "stop_hook_active": False,
             "cwd": cwd_str,
         }
     else:
@@ -330,6 +354,7 @@ def _benchmark_direct_binary_events(
                     capture_output=True,
                     check=False,
                     timeout=10.0,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
                 )
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{type(exc).__name__}: {exc}")
@@ -612,13 +637,244 @@ def evaluate_cross_os_parity(
     }
 
 
+_PYTHON_WRAPPER_RE = re.compile(
+    r"(?i)(?:^|[\s\"'/\\])(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)(?=$|[\s\"'])",
+)
+
+
+def _extract_hook_commands(hooks_data: Any) -> list[tuple[str, str]]:
+    """Extract ``(event_name, command)`` pairs from a parsed ``hooks.json`` structure."""
+    commands: list[tuple[str, str]] = []
+    if not isinstance(hooks_data, dict):
+        return commands
+
+    hooks_section = hooks_data.get("hooks", hooks_data)
+    if not isinstance(hooks_section, dict):
+        return commands
+
+    for event_name, entries in hooks_section.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            nested_hooks = entry.get("hooks")
+            if isinstance(nested_hooks, list):
+                for hook in nested_hooks:
+                    if isinstance(hook, dict) and isinstance(hook.get("command"), str):
+                        commands.append((str(event_name), hook["command"]))
+            elif isinstance(entry.get("command"), str):
+                commands.append((str(event_name), entry["command"]))
+    return commands
+
+
+def audit_hooks_json_zero_python(hooks_json_path: str | Path) -> dict[str, Any]:
+    """Audit a ``hooks.json`` file to verify zero Python wrapper commands.
+
+    Detects ``python``, ``python3``, ``python.exe``, ``python -B -c``, and ``py.exe``
+    invocations inside hook command strings.
+    """
+    path = Path(hooks_json_path)
+    if not path.is_file():
+        return {
+            "status": "missing",
+            "hooks_json": str(path),
+            "total_commands": 0,
+            "python_wrapper_count": 0,
+            "violations": [],
+            "passed": False,
+        }
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    commands = _extract_hook_commands(data)
+    violations: list[dict[str, str]] = []
+    for event_name, cmd in commands:
+        if _PYTHON_WRAPPER_RE.search(cmd):
+            violations.append({"event": event_name, "command": cmd})
+
+    passed = len(violations) == 0
+    return {
+        "status": "pass" if passed else "fail",
+        "hooks_json": str(path),
+        "total_commands": len(commands),
+        "python_wrapper_count": len(violations),
+        "violations": violations,
+        "passed": passed,
+    }
+
+
+def validate_protojson_stdout(stdout_bytes: bytes | str, returncode: int) -> dict[str, Any]:
+    """Validate that a native hook invocation returned exit code 0 and a JSON object."""
+    if returncode != 0:
+        return {
+            "valid": False,
+            "returncode": returncode,
+            "error": f"exit_{returncode}",
+            "parsed": None,
+        }
+    text = stdout_bytes.decode("utf-8", errors="replace") if isinstance(stdout_bytes, (bytes, bytearray)) else stdout_bytes
+    stripped = text.strip()
+    if not stripped:
+        return {
+            "valid": False,
+            "returncode": returncode,
+            "error": "empty_stdout",
+            "parsed": None,
+        }
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        return {
+            "valid": False,
+            "returncode": returncode,
+            "error": f"invalid_json: {exc.msg}",
+            "parsed": None,
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "valid": False,
+            "returncode": returncode,
+            "error": f"expected_json_object_got_{type(parsed).__name__}",
+            "parsed": None,
+        }
+    return {
+        "valid": True,
+        "returncode": returncode,
+        "error": None,
+        "parsed": parsed,
+    }
+
+
+def run_zero_python_native_hook_audit(
+    *,
+    repo_root: str | Path | None = None,
+    hooks_json_path: str | Path | None = None,
+    iterations: int = 10,
+    p95_sla_ms: float = DEFAULT_DIRECT_BINARY_SLA_MS,
+    native_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Audit direct-native hook cutover: zero-Python check, protojson, and p95 latency SLA.
+
+    If the native binary is unavailable on disk, returns ``status="unavailable"``
+    honestly with zero fabricated latency numbers.
+    """
+    if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations < 1:
+        raise ValueError(f"iterations must be a positive integer, got {iterations!r}")
+    if isinstance(p95_sla_ms, bool) or not isinstance(p95_sla_ms, (int, float)) or float(p95_sla_ms) <= 0:
+        raise ValueError(f"p95_sla_ms must be a positive number, got {p95_sla_ms!r}")
+
+    sla_val = float(p95_sla_ms)
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    hooks_audit = audit_hooks_json_zero_python(hooks_json_path) if hooks_json_path is not None else None
+    native_path = _resolve_native_binary(repo_root=root, native_bin=native_bin)
+
+    if native_path is None:
+        empty_stats = compute_latency_stats([])
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "timestamp_utc": _utc_now_iso(),
+            "platform": normalize_platform(),
+            "status": "unavailable",
+            "p95_sla_ms": sla_val,
+            "sla_passed": None,
+            "iterations": iterations,
+            "native_binary": None,
+            "hooks_json_audit": hooks_audit,
+            "events": {
+                ev: {
+                    "status": "unavailable",
+                    "sla_passed": None,
+                    "protojson_valid": None,
+                    "stats": dict(empty_stats),
+                    "errors": [],
+                }
+                for ev in HOOK_EVENTS
+            },
+            "aggregate": empty_stats,
+            "diagnostics": ["fractalpus-native binary was not found"],
+        }
+
+    events_out: dict[str, dict[str, Any]] = {}
+    all_samples: list[float] = []
+    diagnostics: list[str] = []
+
+    for event_name in HOOK_EVENTS:
+        subcmd = EVENT_TO_NATIVE_SUBCMD[event_name]
+        payload = build_hook_event_payload(event_name, repo_root=root)
+        payload_bytes = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        samples: list[float] = []
+        errors: list[str] = []
+        proto_ok = True
+
+        for _ in range(iterations):
+            t0_ns = time.perf_counter_ns()
+            try:
+                proc = subprocess.run(
+                    [str(native_path), "hooks", subcmd],
+                    input=payload_bytes,
+                    capture_output=True,
+                    check=False,
+                    timeout=10.0,
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{type(exc).__name__}: {exc}")
+                proto_ok = False
+                continue
+            elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+            proto = validate_protojson_stdout(proc.stdout or b"", proc.returncode)
+            if not proto["valid"]:
+                errors.append(f"protojson_error: {proto['error']}")
+                proto_ok = False
+                continue
+            samples.append(elapsed_ms)
+
+        stats = compute_latency_stats(samples)
+        all_samples.extend(samples)
+        p95 = stats["p95_ms"]
+        ev_pass = bool(stats["samples"] > 0 and proto_ok and p95 is not None and p95 <= sla_val and not errors)
+        events_out[event_name] = {
+            "status": "pass" if ev_pass else "fail",
+            "sla_passed": bool(stats["samples"] > 0 and p95 is not None and p95 <= sla_val),
+            "protojson_valid": proto_ok and stats["samples"] > 0,
+            "stats": stats,
+            "errors": errors,
+        }
+        if errors:
+            diagnostics.append(f"{event_name} encountered {len(errors)} error(s)")
+
+    aggregate = compute_latency_stats(all_samples)
+    agg_p95 = aggregate["p95_ms"]
+    all_events_pass = all(info["status"] == "pass" for info in events_out.values())
+    hooks_ok = True if hooks_audit is None else bool(hooks_audit.get("passed"))
+    sla_passed = bool(agg_p95 is not None and agg_p95 <= sla_val and all_events_pass)
+    overall_pass = bool(sla_passed and hooks_ok)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": _utc_now_iso(),
+        "platform": normalize_platform(),
+        "status": "pass" if overall_pass else "fail",
+        "p95_sla_ms": sla_val,
+        "sla_passed": sla_passed,
+        "iterations": iterations,
+        "native_binary": str(native_path),
+        "hooks_json_audit": hooks_audit,
+        "events": events_out,
+        "aggregate": aggregate,
+        "diagnostics": diagnostics,
+    }
+
+
 __all__ = [
     "DAEMON_SUPPORTED_EVENTS",
+    "DEFAULT_DIRECT_BINARY_SLA_MS",
     "DEFAULT_SLA_MS",
     "EVENT_TO_NATIVE_SUBCMD",
     "HOOK_EVENTS",
     "REQUIRED_PARITY_PLATFORMS",
     "SCHEMA_VERSION",
+    "audit_hooks_json_zero_python",
     "build_hook_event_payload",
     "compute_latency_stats",
     "discover_native_binary",
@@ -626,4 +882,6 @@ __all__ = [
     "get_hook_bench_status",
     "normalize_platform",
     "run_hook_latency_crucible",
+    "run_zero_python_native_hook_audit",
+    "validate_protojson_stdout",
 ]

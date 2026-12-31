@@ -242,7 +242,10 @@ pub fn classify_plan(req: PlanRequest) -> PlanResponse {
         let decision = "preserve"
         let reason = "non_fractalpus"
 
-        if (!matches_any_pattern(e.name, pats.view_of())) {
+        if (e.path.is_empty() || e.name.is_empty()) {
+            decision = "preserve"
+            reason = "malformed_entry"
+        } else if (!matches_any_pattern(e.name, pats.view_of())) {
             decision = "preserve"
             reason = "non_fractalpus"
         } else if (e.is_symlink_or_junction) {
@@ -256,6 +259,9 @@ pub fn classify_plan(req: PlanRequest) -> PlanResponse {
             if (e.has_git_marker || is_protected_overlap(entry_norm, prot_norms.view_of())) {
                 decision = "preserve"
                 reason = "protected_worktree"
+            } else if (req.now_ts < 0.0 || e.mtime_ts < 0.0 || (req.now_ts - e.mtime_ts) < 0.0) {
+                decision = "preserve"
+                reason = "invalid_timestamp"
             } else {
                 let age_sec = req.now_ts - e.mtime_ts
                 if (age_sec <= max_age) {

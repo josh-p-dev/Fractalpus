@@ -14,7 +14,9 @@ from ._common import _facade_attr
 
 def cmd_board(args: argparse.Namespace) -> int:
     from .lifecycle import is_container_issue as _is_container_issue
-    from .relations_and_leases import evaluate_peer_swarm_lanes as _evaluate_peer_swarm_lanes
+    from .relations_and_leases import (
+        evaluate_peer_swarm_lanes as _evaluate_peer_swarm_lanes,
+    )
 
     resolve_repo = _facade_attr("resolve_repo", _common.resolve_repo)
     cl = _facade_attr("config_loader", _common.config_loader)
@@ -305,23 +307,30 @@ def load_ops_shift_cards(ops_dir: str | pathlib.Path) -> list[dict[str, Any]]:
         done_path = card_path.parent / "DONE.json"
         done_present = False
         done_status = ""
+        done_malformed = False
         if done_path.is_file():
             done_present = True
             try:
                 done_raw = json.loads(done_path.read_text(encoding="utf-8-sig"))
                 if isinstance(done_raw, dict):
                     done_status = str(done_raw.get("status") or "").strip().lower()
+                else:
+                    done_malformed = True
             except (OSError, ValueError, TypeError):
-                pass
+                done_malformed = True
         if retired_utc and not status:
             status = "retired"
         elif not status and done_status:
             status = done_status
-        elif not status and done_present:
+        elif not status and done_present and not done_malformed:
             status = "completed"
         elif not status:
             status = "active"
-        is_terminal = bool(retired_utc) or done_present or status in _TERMINAL_CARD_STATUSES
+        is_terminal = (
+            bool(retired_utc)
+            or (done_present and not done_malformed)
+            or status in _TERMINAL_CARD_STATUSES
+        )
         cards.append({
             "path": str(card_path),
             "conversation_id": str(raw.get("conversation_id") or "").strip(),
@@ -331,6 +340,7 @@ def load_ops_shift_cards(ops_dir: str | pathlib.Path) -> list[dict[str, Any]]:
             "status": status,
             "retired_utc": retired_utc,
             "done_present": done_present,
+            "done_malformed": done_malformed,
             "is_terminal": is_terminal,
         })
     return cards

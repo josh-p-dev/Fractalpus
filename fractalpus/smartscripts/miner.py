@@ -172,8 +172,29 @@ def _compute_head_sha256(path: Path) -> str:
         return _sha256_bytes(fh.read(HEAD_HASH_BYTES))
 
 
+_WIN_DRIVE_RE = re.compile(r"[A-Za-z]:[\\/]+(?:[^\s\"'`\\/:]+[\\/])*")
+_POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])(?:/(?:home|Users)/[^/\s\"'`]+|~)(?:/[^\s\"'`/]+)*/?")
+_SHELL_BOILERPLATE_RE = re.compile(
+    r"\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-(?:noprofile|noninteractive|executionpolicy\s+\S+|command|c)\s+)*"
+    r"|\bcmd(?:\.exe)?\s+/c\s+"
+    r"|\b(?:bash|sh|zsh)\s+-c\s+"
+    r"|\b(?:set-location|cd|pushd|popd)\s+[^\s;&|]+\s*(?:;|&&)?\s*",
+    re.IGNORECASE,
+)
+
+
+def _strip_paths_and_boilerplate(text: str) -> str:
+    """Strip machine-local paths and shell boilerplate before slug crystallization."""
+    cleaned = str(text or "")
+    cleaned = _SHELL_BOILERPLATE_RE.sub(" ", cleaned)
+    cleaned = _POSIX_HOME_RE.sub(" ", cleaned)
+    cleaned = _WIN_DRIVE_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
 def _slugify(text: str, *, max_len: int = 48) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    cleaned = _strip_paths_and_boilerplate(text)
+    slug = re.sub(r"[^a-z0-9]+", "-", cleaned.lower()).strip("-")
     if not slug:
         slug = "motif"
     return slug[:max_len].strip("-") or "motif"

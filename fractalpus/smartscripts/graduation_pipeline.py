@@ -1056,8 +1056,19 @@ _WIN_HOME_RE = re.compile(
     r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"'`]+([\\/])?",
     re.IGNORECASE,
 )
+_WIN_DRIVE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+[^\s\"'`]+",
+    re.IGNORECASE,
+)
 _POSIX_HOME_RE = re.compile(
     r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'`]+(/)?"
+)
+_SHELL_BOILERPLATE_RE = re.compile(
+    r"^\s*(?:(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-[a-zA-Z]+\s+)*|"
+    r"cmd(?:\.exe)?\s+/c\s+|"
+    r"(?:bash|sh|zsh)\s+-c\s+|"
+    r"(?:set-location|cd|pushd|popd)\s+[^\s;&|]+\s*(?:;|&&)\s*)+",
+    re.IGNORECASE,
 )
 
 

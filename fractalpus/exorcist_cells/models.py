@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any, Protocol
+import uuid
 
 SCHEMA_VERSION = "1.0"
 
@@ -654,15 +656,142 @@ _ACTIVE_EXORCIST_OPS_DIR: contextvars.ContextVar[Path | None] = (
 )
 
 
+class _ExorcistDecisionEffectBuffer:
+    """Thread-safe batch buffer for exorcist ledger emissions inside a context."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: list[dict[str, Any]] = []
+
+    def append(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            self._entries.append(entry)
+
+    def drain(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self._entries:
+                return []
+            drained = self._entries
+            self._entries = []
+            return drained
+
+
+_ACTIVE_EXORCIST_BUFFER: contextvars.ContextVar[
+    _ExorcistDecisionEffectBuffer | None
+] = contextvars.ContextVar("exorcist_decision_effect_buffer", default=None)
+
+
+def _flush_exorcist_buffer(buf: _ExorcistDecisionEffectBuffer) -> int:
+    """Flush all buffered DecisionContractV1/DecisionEffectV1 entries in one batch per ledger."""
+    entries = buf.drain()
+    if not entries:
+        return 0
+    try:
+        from fractalpus.octopus_ledger import emitter as _em
+    except Exception:
+        return 0
+
+    grouped: dict[Path, list[dict[str, Any]]] = {}
+    fallback_entries: list[dict[str, Any]] = []
+
+    for entry in entries:
+        try:
+            ledger_path = _em.resolve_ledger_path(ops_dir=entry["ops_dir"])
+            exec_id = uuid.uuid4().hex
+            record = _em._build_record(
+                organ_id=entry["organ_id"],
+                event_type=entry["event_type"],
+                phase=entry["phase"],
+                latency_ms=0.0,
+                tokens_saved_est=0,
+                cost_usd_saved=0.0,
+                detail=entry["detail"],
+                execution_id=exec_id,
+                kind="organ",
+                ts_utc=_em._utc_now_iso(),
+                provenance=entry["provenance"],
+                execution_mode=None,
+                decision_contract=entry["decision_contract"],
+                decision_effect=entry["decision_effect"],
+            )
+            records = [record]
+            if entry["paired"] and record.get("event_type") == "effective":
+                inv_detail = dict(record.get("detail") or {})
+                inv_detail["decision_effect_state"] = "INVOKED"
+                inv_detail["operational_credit"] = 0.0
+                inv_detail.pop("downgraded_from", None)
+                inv_detail.pop("unverified_effective", None)
+                if not (
+                    isinstance(entry["detail"], dict)
+                    and entry["detail"].get("outcome_label")
+                ):
+                    inv_detail.pop("outcome_label", None)
+                if not (
+                    isinstance(entry["detail"], dict)
+                    and entry["detail"].get("evidence")
+                ):
+                    inv_detail.pop("evidence", None)
+                invoked_record = dict(
+                    record,
+                    event_id=uuid.uuid4().hex,
+                    event_type="invoked",
+                    effectiveness_state="executed",
+                    stage="invoked",
+                    state="invoked",
+                    execution_mode=record["execution_mode"],
+                    latency_ms=0.0,
+                    tokens_saved_est=0,
+                    cost_usd_saved=0.0,
+                    detail=inv_detail,
+                )
+                records.insert(0, invoked_record)
+            grouped.setdefault(ledger_path, []).extend(records)
+        except Exception:
+            fallback_entries.append(entry)
+
+    flushed = 0
+    for ledger_path, records in grouped.items():
+        try:
+            if _em._atomic_append_records(ledger_path, records):
+                flushed += len(records)
+        except Exception:
+            continue
+
+    for entry in fallback_entries:
+        try:
+            res = _em.record_organ_activation(
+                entry["organ_id"],
+                phase=entry["phase"],
+                invoked=True,
+                effective=entry["effective"],
+                provenance=entry["provenance"],
+                decision_contract=entry["decision_contract"],
+                decision_effect=entry["decision_effect"],
+                detail=entry["detail"],
+                ops_dir=entry["ops_dir"],
+            )
+            if res is not None:
+                flushed += 1
+        except Exception:
+            continue
+    return flushed
+
+
 @contextmanager
 def exorcist_ops_dir_context(ops_dir: str | Path | None) -> Iterator[None]:
-    """Scope the default ledger ops_dir for nested exorcist cell emissions."""
+    """Scope the default ledger ops_dir and batch emissions for nested exorcist cells."""
     target = Path(ops_dir) if ops_dir is not None else None
-    token = _ACTIVE_EXORCIST_OPS_DIR.set(target)
+    buf = _ExorcistDecisionEffectBuffer()
+    ops_token = _ACTIVE_EXORCIST_OPS_DIR.set(target)
+    buf_token = _ACTIVE_EXORCIST_BUFFER.set(buf)
     try:
         yield
     finally:
-        _ACTIVE_EXORCIST_OPS_DIR.reset(token)
+        try:
+            _flush_exorcist_buffer(buf)
+        finally:
+            _ACTIVE_EXORCIST_BUFFER.reset(buf_token)
+            _ACTIVE_EXORCIST_OPS_DIR.reset(ops_token)
 
 
 def emit_exorcist_decision_effect(
@@ -690,6 +819,7 @@ def emit_exorcist_decision_effect(
         if os.environ.get("FRACTALPUS_OPS_DIR")
         else (ops_dir if ops_dir is not None else _ACTIVE_EXORCIST_OPS_DIR.get())
     )
+    eff_bool = bool(effective)
     contract = {
         "schema_version": "DecisionContractV1",
         "producer_id": organ_id,
@@ -700,26 +830,55 @@ def emit_exorcist_decision_effect(
     effect = {
         "schema_version": "DecisionEffectV1",
         "producer_id": organ_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "claimed_state": "EFFECTIVE" if eff_bool else "INVOKED",
         "provenance": provenance,
         "crash_count": max(0, int(crash_count)),
         "behavioral_delta": {
-            "changed": bool(effective),
+            "changed": eff_bool,
             "before": str(before),
             "after": str(after),
             "receipt_id": str(receipt_id),
         },
     }
+    merged_detail = {"action": action, **(detail or {})}
+    phase = f"exorcist_cells:{action}"
+    event_type = "effective" if eff_bool else "invoked"
+    active_buf = _ACTIVE_EXORCIST_BUFFER.get()
+    if active_buf is not None:
+        active_buf.append(
+            {
+                "organ_id": organ_id,
+                "phase": phase,
+                "event_type": event_type,
+                "paired": eff_bool,
+                "effective": eff_bool,
+                "provenance": provenance,
+                "decision_contract": contract,
+                "decision_effect": effect,
+                "detail": merged_detail,
+                "ops_dir": eff_ops,
+            }
+        )
+        return {
+            "organ_id": organ_id,
+            "phase": phase,
+            "event_type": event_type,
+            "provenance": provenance,
+            "decision_contract": contract,
+            "decision_effect": effect,
+            "detail": merged_detail,
+            "buffered": True,
+        }
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"exorcist_cells:{action}",
+            phase=phase,
             invoked=True,
-            effective=bool(effective),
+            effective=eff_bool,
             provenance=provenance,
             decision_contract=contract,
             decision_effect=effect,
-            detail={"action": action, **(detail or {})},
+            detail=merged_detail,
             ops_dir=eff_ops,
         )
     except Exception:

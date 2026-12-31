@@ -99,7 +99,7 @@ When `ghost_hands` is enabled (`balanced`, `high`, `ultra-aggro`), browser and d
 
 ## 5. Optional Next Steps
 
-- **API keys (`[setup-keys](slashCommand;setup-keys)`):** Configure OpenRouter (`deepseek/deepseek-v4.1-flash-1214:floor`) and hosted Jev (`jev-1.16.0`, `https://api.typesafe.ai`) echo-free. Hosted Jev is a paid API; only local deterministic tools run offline at `$0`.
+- **API keys (`[setup-keys](slashCommand;setup-keys)`):** Configure OpenRouter (`deepseek/deepseek-v4.1-flash-1214:floor`) and the hosted Jev System-1 endpoint (`jev-1.16.0`) echo-free. Hosted Jev is a paid API; only local deterministic tools run offline at `$0`.
 - **Existing repos (`[recover-intent](slashCommand;recover-intent)` and `[exorcise](slashCommand;exorcise)`):** If this repo has prior agent rules or history (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`), recover original goals and audit for cruft before starting large refactors.
 - **Auto-upgrades (downstream repos only):** Opt in with `fractalpus auto-upgrade enable --interval-minutes 15` (or `--global`).
 - **Verify setup:** Run `fractalpus status`, `fractalpus doctor --fix`, `fractalpus capabilities --verify-live`, and `fractalpus playbook status --json`.

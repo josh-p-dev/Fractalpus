@@ -31,7 +31,8 @@ test "out_of_scope and forbidden conflict detection" {
     }
 }
 
-test "cli entrypoint version dispatch" {
+@test
+fn test_cli_entrypoint_version_dispatch() {
     provide { std.sys.Host } {
         let rc = run_cli_args(["--version"])
         assert(rc == 0)

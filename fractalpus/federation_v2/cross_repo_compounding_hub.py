@@ -87,7 +87,7 @@ _BINARY_MEDIA_PREFIXES: tuple[bytes, ...] = (
 # Redaction patterns (mirrors Bucket-A sanitizer rules)
 _WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?\r\n]+")
 _POSIX_USER_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt|srv)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?"
+    r"(?<![A-Za-z0-9_.-])(?:/(?:Users|home|mnt|srv)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?|/root(?:/[^\s\"'<>|]*)?(?![A-Za-z0-9_.-]))"
 )
 _UNC_PATH_RE = re.compile(r"(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -96,7 +96,7 @@ _PHONE_US_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:\+?1[-.\s]?)?(?:\(\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?![A-Za-z0-9])"
 )
 _INLINE_ASSIGN_RE = re.compile(
-    r"(?i)(\b(?:api_key|apikey|secret|password|passwd|access_token|auth_token|private_key|client_secret|token)\s*[:=]\s*['\"]?)([^\s'\",;}{]{4,})"
+    r"(?i)(\b(?:api_key|apikey|secret|secret_key|password|passwd|access_token|refresh_token|bearer_token|id_token|auth_token|private_key|client_secret|token)\s*[:=]\s*['\"]?)([^\s'\",;}{]{4,})"
 )
 _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
     {

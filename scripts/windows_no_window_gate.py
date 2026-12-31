@@ -35,6 +35,7 @@ STRICT_RUNTIME_ROOTS: tuple[str, ...] = (
     "fractalpus/autopilot",
     "fractalpus/upgrade_cells",
     "fractalpus/release_train",
+    "fractalpus/release_train.py",
     "fractalpus/smartscripts",
     "fractalpus/rsi",
     "fractalpus/ci_bottleneck_sensor.py",

@@ -182,6 +182,16 @@ ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
 )
 
 
+_ISOLATED_SUBSYSTEM_WORKER_CODE: str = (
+    "import importlib, json, sys; from pathlib import Path; "
+    "from fractalpus.autopilot.daemon_supervisor import install_daemon_silent_subprocess_guard; "
+    "install_daemon_silent_subprocess_guard(); "
+    "mod = importlib.import_module(sys.argv[1]); "
+    "fn = getattr(mod, sys.argv[2]); "
+    "res = fn(Path(sys.argv[3]), json.loads(sys.argv[4])); "
+    "print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))"
+)
+
 _ORIGINAL_SUBPROCESS_POPEN: Any = None
 
 
@@ -1911,18 +1921,11 @@ class AutopilotDaemonSupervisor:
                 and not dry_run
                 and isinstance(state, dict)
             ):
-                code = (
-                    "import importlib, json, sys; from pathlib import Path; "
-                    "mod = importlib.import_module(sys.argv[1]); "
-                    "fn = getattr(mod, sys.argv[2]); "
-                    "res = fn(Path(sys.argv[3]), json.loads(sys.argv[4])); "
-                    "print(json.dumps(res if isinstance(res, dict) else {'status': 'ok', 'result': res}))"
-                )
                 return self._run_killable_subprocess(
                     [
                         _resolve_windowless_executable(sys.executable),
                         "-c",
-                        code,
+                        _ISOLATED_SUBSYSTEM_WORKER_CODE,
                         run_fn.__module__,
                         run_fn.__name__,
                         str(self.repo_dir),

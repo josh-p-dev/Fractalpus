@@ -134,6 +134,8 @@ def test_ast_gate_live_cli_passes_on_swept_files() -> None:
         REPO_ROOT / "fractalpus" / "commands" / "autopilot_cmd.py",
         REPO_ROOT / "fractalpus" / "autopilot" / "heartbeat_cells" / "fast_ticks.py",
         REPO_ROOT / "fractalpus" / "scale_ops" / "git_lock_healer.py",
+        REPO_ROOT / "fractalpus" / "release_train.py",
+        REPO_ROOT / "fractalpus" / "autopilot" / "subsystems" / "release_train.py",
     ]
     proc, payload = _run_gate(targets)
 
@@ -302,3 +304,138 @@ def test_autopilot_cmd_start_detached_uses_windows_pythonw_executable(
 
     assert res["ok"] is True
     assert captured_cmd[0] == fake_pythonw
+
+
+def test_strict_runtime_roots_includes_release_train_module() -> None:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    try:
+        import windows_no_window_gate as gate
+    finally:
+        sys.path.remove(str(REPO_ROOT / "scripts"))
+
+    assert "fractalpus/release_train.py" in gate.STRICT_RUNTIME_ROOTS
+    for rel_root in gate.STRICT_RUNTIME_ROOTS:
+        assert (REPO_ROOT / rel_root).exists(), f"Missing strict runtime root: {rel_root}"
+
+
+def test_isolated_worker_bootstrap_installs_silent_popen_guard_before_import(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from fractalpus.autopilot.daemon_supervisor import _ISOLATED_SUBSYSTEM_WORKER_CODE
+
+    install_idx = _ISOLATED_SUBSYSTEM_WORKER_CODE.index("install_daemon_silent_subprocess_guard()")
+    import_idx = _ISOLATED_SUBSYSTEM_WORKER_CODE.index("importlib.import_module(sys.argv[1])")
+    assert install_idx < import_idx
+
+    probe_mod = tmp_path / "probe_silent_guard_mod.py"
+    probe_mod.write_text(
+        "import subprocess\n"
+        "GUARD_AT_IMPORT = bool(getattr(subprocess.Popen, '_fractalpus_silent_guard', False))\n"
+        "def run_probe(repo_dir, ctx):\n"
+        "    return {'guard_at_import': GUARD_AT_IMPORT}\n",
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), str(REPO_ROOT)])
+    env.pop("FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", None)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _ISOLATED_SUBSYSTEM_WORKER_CODE,
+            "probe_silent_guard_mod",
+            "run_probe",
+            str(tmp_path),
+            json.dumps({"dry_run": False}),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    if sys.platform == "win32":
+        assert payload["guard_at_import"] is True
+    else:
+        assert payload["guard_at_import"] is False
+
+
+def test_pythonw_init_auto_install_guard_is_scoped_and_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fractalpus
+
+    orig_popen = subprocess.Popen
+    monkeypatch.delenv("FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", raising=False)
+    try:
+        # Unset guard first if running under pythonw.exe already.
+        if getattr(subprocess.Popen, "_fractalpus_silent_guard", False):
+            subprocess.Popen = subprocess.Popen.__mro__[1]
+
+        assert (
+            fractalpus._maybe_install_pythonw_silent_popen_guard(
+                executable=r"C:\Python311\python.exe",
+                platform_name="nt",
+            )
+            is False
+        )
+        assert getattr(subprocess.Popen, "_fractalpus_silent_guard", False) is False
+
+        assert (
+            fractalpus._maybe_install_pythonw_silent_popen_guard(
+                executable="/usr/bin/pythonw.exe",
+                platform_name="posix",
+            )
+            is False
+        )
+        assert getattr(subprocess.Popen, "_fractalpus_silent_guard", False) is False
+
+        assert (
+            fractalpus._maybe_install_pythonw_silent_popen_guard(
+                executable=r"C:\Python311\pythonw.exe",
+                platform_name="nt",
+            )
+            is True
+        )
+        first_guarded = subprocess.Popen
+        assert getattr(first_guarded, "_fractalpus_silent_guard", False) is True
+
+        assert (
+            fractalpus._maybe_install_pythonw_silent_popen_guard(
+                executable=r"C:\Python311\pythonw.exe",
+                platform_name="nt",
+            )
+            is True
+        )
+        assert subprocess.Popen is first_guarded
+    finally:
+        subprocess.Popen = orig_popen
+
+
+def test_release_train_run_git_passes_silent_kwargs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fractalpus import release_train
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(release_train.subprocess, "run", _fake_run)
+    res = release_train._run_git(tmp_path, ["status", "--short"])
+    assert res.returncode == 0
+    if sys.platform == "win32":
+        kwargs = captured["kwargs"]
+        assert isinstance(kwargs, dict)
+        assert int(kwargs["creationflags"]) & WIN32_CREATE_NO_WINDOW

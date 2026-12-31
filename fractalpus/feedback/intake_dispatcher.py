@@ -65,14 +65,119 @@ def _load_dispatch_state(state_path: Path) -> dict[str, Any]:
     }
 
 
+_CLOSED_CARD_STATES: frozenset[str] = frozenset({"CLOSED", "RESOLVED"})
+_CLOSED_STATE_REASONS: frozenset[str] = frozenset({"RESOLVED", "DUPLICATE", "OUTDATED"})
+
+
 def _is_card_untriaged_founder(card: dict[str, Any]) -> bool:
     if card.get("trust_tier") != TRUST_TIER_SOLE_FOUNDER:
         return False
     if bool(card.get("triaged", False)):
         return False
-    if bool(card.get("closed", False)):
+    if bool(card.get("closed", False)) or bool(card.get("resolved", False)):
+        return False
+    state = str(card.get("state") or card.get("status") or "").strip().upper()
+    if state in _CLOSED_CARD_STATES:
+        return False
+    state_reason = str(card.get("state_reason") or "").strip().upper()
+    if state_reason in _CLOSED_STATE_REASONS:
         return False
     return not (card.get("linked_issue") or card.get("linked_epic"))
+
+
+def _is_card_closed_or_resolved(card: dict[str, Any]) -> bool:
+    if bool(card.get("closed", False)) or bool(card.get("resolved", False)):
+        return True
+    state = str(card.get("state") or card.get("status") or "").strip().upper()
+    if state in _CLOSED_CARD_STATES:
+        return True
+    state_reason = str(card.get("state_reason") or "").strip().upper()
+    return state_reason in _CLOSED_STATE_REASONS
+
+
+def prune_resolved_from_cache(
+    repo_root: str | Path,
+    discussion_numbers: list[int] | tuple[int, ...] | set[int] | None = None,
+    *,
+    reason: str = "RESOLVED",
+    remove_cards: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Prune closed/RESOLVED discussions from the local intake cache and dispatch state."""
+    root = Path(repo_root).expanduser()
+    intake_dir = root / INTAKE_DIR_RELPATH
+    state_path = root / DISPATCH_STATE_RELPATH
+    norm_reason = str(reason or "RESOLVED").strip().upper() or "RESOLVED"
+
+    target_nums: set[int] | None = None
+    if discussion_numbers is not None:
+        target_nums = {int(n) for n in discussion_numbers if int(n) > 0}
+
+    pruned_cards: list[int] = []
+    pruned_state_keys: list[str] = []
+
+    if intake_dir.is_dir():
+        for card_path in sorted(intake_dir.glob("discussion_*.json")):
+            card = _read_json_dict(card_path)
+            if not card:
+                continue
+            disc_num = _discussion_sort_key(card)
+            if disc_num <= 0:
+                continue
+            if target_nums is not None:
+                if disc_num not in target_nums:
+                    continue
+            elif not _is_card_closed_or_resolved(card):
+                continue
+
+            pruned_cards.append(disc_num)
+            if dry_run:
+                continue
+            if remove_cards:
+                try:
+                    card_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                updated_card = dict(card)
+                updated_card["closed"] = True
+                updated_card["resolved"] = True
+                updated_card["triaged"] = True
+                updated_card["state"] = "CLOSED"
+                updated_card["state_reason"] = norm_reason
+                updated_card["resolved_utc"] = _utc_now_iso()
+                _write_json_atomic(card_path, updated_card)
+
+    state = _load_dispatch_state(state_path)
+    dispatched_numbers: dict[str, Any] = dict(state["dispatched_numbers"])
+    keys_to_drop = {str(n) for n in pruned_cards}
+    if target_nums is not None:
+        keys_to_drop.update(str(n) for n in target_nums)
+
+    for key in sorted(keys_to_drop):
+        if key in dispatched_numbers:
+            pruned_state_keys.append(key)
+            if not dry_run:
+                dispatched_numbers.pop(key, None)
+
+    if not dry_run and pruned_state_keys and state_path.is_file():
+        _write_json_atomic(
+            state_path,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "dispatched_numbers": dispatched_numbers,
+                "updated_utc": _utc_now_iso(),
+            },
+        )
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "reason": norm_reason,
+        "pruned_cards": sorted(set(pruned_cards)),
+        "pruned_state_keys": sorted(set(pruned_state_keys)),
+        "state_path": str(state_path),
+    }
 
 
 def _discussion_sort_key(card: dict[str, Any]) -> int:
@@ -253,4 +358,5 @@ __all__ = [
     "dispatch_untriaged_intake_alerts",
     "find_untriaged_founder_discussions",
     "format_untriaged_banner",
+    "prune_resolved_from_cache",
 ]

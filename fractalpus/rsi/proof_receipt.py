@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w3-2-rsi-proof-crucible-cli-surface expiry=2027-06-30
 """Pure-stdlib fail-closed 5-Condition Honesty Ladder Evaluator & Receipt Emitter.
 
 Evaluates the 60-minute autonomous RSI proof crucible against five strict,

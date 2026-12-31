@@ -92,6 +92,7 @@ except ImportError:  # pragma: no cover - script-mode import fallback
 
 config_loader = _load_sibling_module("config_loader")
 _emit_summary = _load_sibling_module("summary_emitter").emit_summary
+MODEL_SLUG_GPT_6_3_ASTRA = str(getattr(config_loader, "MODEL_SLUG_GPT_6_3_ASTRA", "gpt-6.3-astra"))
 
 pcp_engine = _try_load_sibling_module("pcp_engine")
 jev_gates = _try_load_sibling_module("jev_gates")
@@ -123,7 +124,7 @@ def _ensure_codex_peer_sniper_model(
                 return slug
     except Exception:
         pass
-    return 'gpt-6.3-astra'
+    return MODEL_SLUG_GPT_6_3_ASTRA
 
 
 def _resolve_target_model_and_effort(cwd: Path, policy_root: Path) -> tuple[str, str]:
@@ -203,6 +204,126 @@ class PortableAstraReceipt:
     scar_harvest_count: int = 0
     scar_harvest_error: str | None = None
     scar_harvest_applied: bool = False
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    token_source: str | None = None
+
+
+def _coerce_nonneg_int(val: object) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int) and val >= 0:
+        return val
+    return None
+
+
+def _extract_usage_fields(obj: dict[str, Any]) -> dict[str, int] | None:
+    """Extract normalized token counts from a single usage mapping."""
+    in_tok = _coerce_nonneg_int(obj.get("input_tokens"))
+    if in_tok is None:
+        in_tok = _coerce_nonneg_int(obj.get("prompt_tokens"))
+    out_tok = _coerce_nonneg_int(obj.get("output_tokens"))
+    if out_tok is None:
+        out_tok = _coerce_nonneg_int(obj.get("completion_tokens"))
+    cached = _coerce_nonneg_int(obj.get("cached_input_tokens"))
+    if cached is None:
+        in_details = obj.get("input_tokens_details") or obj.get("prompt_tokens_details")
+        if isinstance(in_details, dict):
+            cached = _coerce_nonneg_int(in_details.get("cached_tokens"))
+    reasoning = _coerce_nonneg_int(obj.get("reasoning_tokens"))
+    if reasoning is None:
+        out_details = obj.get("output_tokens_details") or obj.get("completion_tokens_details")
+        if isinstance(out_details, dict):
+            reasoning = _coerce_nonneg_int(out_details.get("reasoning_tokens"))
+    if in_tok is None and out_tok is None and cached is None and reasoning is None:
+        return None
+    return {
+        "input_tokens": int(in_tok or 0),
+        "cached_input_tokens": int(cached or 0),
+        "output_tokens": int(out_tok or 0),
+        "reasoning_tokens": int(reasoning or 0),
+    }
+
+
+def parse_codex_usage_tokens(
+    raw_text: str,
+    *,
+    prompt_chars: int = 0,
+    output_chars: int = 0,
+) -> dict[str, Any]:
+    """Parse real Codex CLI JSON/JSONL usage telemetry, or fall back honestly to char estimation."""
+    summary_usage: dict[str, int] | None = None
+    event_usages: list[dict[str, int]] = []
+
+    for line in (raw_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{") or not stripped.endswith("}"):
+            continue
+        try:
+            obj = json.loads(stripped)
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        if isinstance(obj.get("total_token_usage"), dict):
+            parsed = _extract_usage_fields(obj["total_token_usage"])
+            if parsed is not None:
+                summary_usage = parsed
+            continue
+        info = obj.get("info")
+        if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
+            parsed = _extract_usage_fields(info["total_token_usage"])
+            if parsed is not None:
+                summary_usage = parsed
+            continue
+
+        usage_obj = obj.get("usage")
+        if not isinstance(usage_obj, dict):
+            resp = obj.get("response")
+            if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
+                usage_obj = resp["usage"]
+        if isinstance(usage_obj, dict):
+            parsed = _extract_usage_fields(usage_obj)
+            if parsed is not None:
+                event_usages.append(parsed)
+            continue
+
+        if any(k in obj for k in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens")):
+            parsed = _extract_usage_fields(obj)
+            if parsed is not None:
+                event_usages.append(parsed)
+
+    if summary_usage is not None:
+        return {**summary_usage, "token_source": "measured"}
+
+    if event_usages:
+        return {
+            "input_tokens": sum(u["input_tokens"] for u in event_usages),
+            "cached_input_tokens": sum(u["cached_input_tokens"] for u in event_usages),
+            "output_tokens": sum(u["output_tokens"] for u in event_usages),
+            "reasoning_tokens": sum(u["reasoning_tokens"] for u in event_usages),
+            "token_source": "measured",
+        }
+
+    if prompt_chars > 0 or output_chars > 0:
+        return {
+            "input_tokens": max(1, (prompt_chars + 3) // 4) if prompt_chars > 0 else 0,
+            "cached_input_tokens": 0,
+            "output_tokens": max(1, (output_chars + 3) // 4) if output_chars > 0 else 0,
+            "reasoning_tokens": 0,
+            "token_source": "estimated_from_chars",
+        }
+
+    return {
+        "input_tokens": None,
+        "cached_input_tokens": None,
+        "output_tokens": None,
+        "reasoning_tokens": None,
+        "token_source": None,
+    }
 
 
 def load_forbidden_patterns(cwd: Path, *, policy_root: Path | None = None) -> list[re.Pattern[str]]:
@@ -483,6 +604,11 @@ def _summarize_receipt(receipt: PortableAstraReceipt) -> dict[str, object]:
         "skipped": receipt.skipped,
         "error": receipt.error,
         "effort_reason": receipt.effort_reason,
+        "input_tokens": receipt.input_tokens,
+        "cached_input_tokens": receipt.cached_input_tokens,
+        "output_tokens": receipt.output_tokens,
+        "reasoning_tokens": receipt.reasoning_tokens,
+        "token_source": receipt.token_source,
     }
 
 
@@ -1417,6 +1543,11 @@ def main(argv_in: Sequence[str] | None = None) -> int:
                     file=sys.stderr,
                     flush=True,
                 )
+        token_usage = parse_codex_usage_tokens(
+            combined,
+            prompt_chars=len(prompt_text),
+            output_chars=len(fresh_output_text),
+        )
         m = _SESSION_ID_RE.search(combined)
         receipt = PortableAstraReceipt(
             mode=args.mode, model=args.model, effort=args.effort, codex_exe=str(codex_exe), cwd=str(cwd),
@@ -1428,6 +1559,11 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             scar_harvest_count=scar_harvest_count,
             scar_harvest_error=scar_harvest_error,
             scar_harvest_applied=scar_harvest_applied,
+            input_tokens=token_usage["input_tokens"],
+            cached_input_tokens=token_usage["cached_input_tokens"],
+            output_tokens=token_usage["output_tokens"],
+            reasoning_tokens=token_usage["reasoning_tokens"],
+            token_source=token_usage["token_source"],
         )
         if args.mode in VALID_MODES and (args.pass_index == 1 or args.gh_issue is not None):
             target_issue = args.gh_issue if args.gh_issue is not None else _detect_shift_card_issue(cwd)

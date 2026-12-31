@@ -110,6 +110,7 @@ def _run_hook_command(
     """Run a hooks.json command string with JSON stdin and no Windows console popup."""
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     env["FRACTALPUS_DISABLE_HOOK_DAEMON"] = "1"
     if disable_native:
         env["FRACTALPUS_DISABLE_NATIVE_HOOKS"] = "1"

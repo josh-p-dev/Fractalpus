@@ -82,6 +82,39 @@ def _log_stderr(prefix: str, detail: str) -> None:
         pass
 
 
+def _make_system_message_step(text: str) -> dict[str, Any]:
+    """Build an Antigravity-compliant injectSteps systemMessage entry."""
+    return {
+        "systemMessage": {
+            "systemMessage": text,
+            "metadata": {"user_markdown": text},
+        }
+    }
+
+
+def _normalize_inject_step(step: Any) -> dict[str, Any] | None:
+    """Ensure injectSteps entries satisfy Antigravity PreInvocationHookResult protojson."""
+    if not isinstance(step, dict):
+        return None
+    sm_obj = step.get("systemMessage")
+    if isinstance(sm_obj, dict):
+        text = str(sm_obj.get("systemMessage") or "")
+        meta = sm_obj.get("metadata")
+        if not isinstance(meta, dict):
+            meta = {"user_markdown": text}
+        elif not isinstance(meta.get("user_markdown"), str):
+            meta = {**meta, "user_markdown": text}
+        return {
+            **step,
+            "systemMessage": {
+                **sm_obj,
+                "systemMessage": text,
+                "metadata": meta,
+            },
+        }
+    return step
+
+
 def _is_deny_response(resp: Any) -> bool:
     if not isinstance(resp, dict):
         return False
@@ -382,7 +415,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
                 if urgent_inbox_ctx not in additional_contexts:
                     additional_contexts.append(urgent_inbox_ctx)
             else:
-                step = {"systemMessage": {"systemMessage": urgent_inbox_ctx}}
+                step = _make_system_message_step(urgent_inbox_ctx)
                 if step not in inject_steps:
                     inject_steps.append(step)
     except Exception as exc:  # noqa: BLE001
@@ -396,7 +429,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
                 if gh_hint not in additional_contexts:
                     additional_contexts.append(gh_hint)
             else:
-                step = {"systemMessage": {"systemMessage": gh_hint}}
+                step = _make_system_message_step(gh_hint)
                 if step not in inject_steps:
                     inject_steps.append(step)
     except Exception as exc:  # noqa: BLE001
@@ -468,37 +501,38 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
         return resp
 
     # Antigravity strict protojson PreInvocationHookResult:
-    # ONLY `injectSteps` and `terminationBehavior` are allowed at top level.
+    # ONLY `injectSteps` is allowed at top level (never emit `terminationBehavior`).
     # Fold any systemMessage / additionalContext (deduplicated) into injectSteps.
+    normalized_steps: list[dict[str, Any]] = []
     seen_step_texts: set[str] = set()
     for step in inject_steps:
-        if isinstance(step, dict):
-            sm_obj = step.get("systemMessage")
-            if isinstance(sm_obj, dict):
-                txt = sm_obj.get("systemMessage")
-                if isinstance(txt, str) and txt.strip():
-                    seen_step_texts.add(txt.strip())
+        norm = _normalize_inject_step(step)
+        if norm is None or norm in normalized_steps:
+            continue
+        normalized_steps.append(norm)
+        sm_obj = norm.get("systemMessage")
+        if isinstance(sm_obj, dict):
+            txt = sm_obj.get("systemMessage")
+            if isinstance(txt, str) and txt.strip():
+                seen_step_texts.add(txt.strip())
 
     unseen_sm = [m for m in system_messages if m not in seen_step_texts]
     folded_sm = "\n\n".join(unseen_sm).strip()
     if folded_sm and folded_sm not in seen_step_texts:
-        inject_steps.append({"systemMessage": {"systemMessage": folded_sm}})
+        normalized_steps.append(_make_system_message_step(folded_sm))
         seen_step_texts.add(folded_sm)
         seen_step_texts.update(unseen_sm)
 
     unseen_ac = [a for a in additional_contexts if a not in seen_step_texts]
     folded_ac = "\n\n".join(unseen_ac).strip()
     if folded_ac and folded_ac not in seen_step_texts:
-        inject_steps.append({"systemMessage": {"systemMessage": folded_ac}})
+        normalized_steps.append(_make_system_message_step(folded_ac))
         seen_step_texts.add(folded_ac)
         seen_step_texts.update(unseen_ac)
 
-    if not inject_steps:
+    if not normalized_steps:
         return {}
-    return {
-        "injectSteps": inject_steps,
-        "terminationBehavior": termination_behavior[0] if termination_behavior else "",
-    }
+    return {"injectSteps": normalized_steps}
 
 
 def _read_stdin_raw() -> str:

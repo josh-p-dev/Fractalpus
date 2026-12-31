@@ -857,10 +857,16 @@ def format_hook_response(
             return resp
         if msg:
             return {
-                "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
-                "terminationBehavior": "",
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": msg,
+                            "metadata": {"user_markdown": msg},
+                        }
+                    }
+                ],
             }
-        return {"injectSteps": [], "terminationBehavior": ""}
+        return {}
 
     if dec == "deny":
         if is_codex_or_claude:

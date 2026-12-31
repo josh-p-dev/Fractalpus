@@ -682,3 +682,103 @@ class FreshnessBoundedGroundingCache:
                 "cached_entries": len(self._entries),
                 "hit_rate": hit_rate,
             }
+
+
+@dataclass(frozen=True)
+class HostedJevPerceptionReceipt:
+    """Honest receipt for a hosted ``jev-1.16.0`` Vision perception call.
+
+    Enforces ``execution_mode="hosted_api"`` and ``is_local=False`` so callers
+    can never fabricate local or zero-cost Jev claims.
+    """
+
+    tile_key: str
+    frame_version: int
+    model_slug: str = MODEL_SLUG_JEV_1_16_0
+    execution_mode: str = "hosted_api"
+    is_local: bool = False
+    latency_ms: float = 0.0
+    cost_usd: float = 0.0
+    request_id: str = ""
+    receipt_sha256: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tile_key, str) or not self.tile_key.strip():
+            raise ValueError(f"tile_key must be a non-empty string, got {self.tile_key!r}")
+        if (
+            isinstance(self.frame_version, bool)
+            or not isinstance(self.frame_version, int)
+            or self.frame_version < 0
+        ):
+            raise ValueError(
+                f"frame_version must be a non-negative int, got {self.frame_version!r}"
+            )
+        if self.is_local:
+            raise ValueError(
+                "Hosted Jev honesty violation: jev-1.16.0 runs via hosted API only "
+                "(is_local=True is forbidden)"
+            )
+        if self.execution_mode != "hosted_api":
+            raise ValueError(
+                f"execution_mode must be 'hosted_api' for {MODEL_SLUG_JEV_1_16_0}, "
+                f"got {self.execution_mode!r}"
+            )
+        _validate_finite_non_negative_float("latency_ms", self.latency_ms)
+        _validate_finite_non_negative_float("cost_usd", self.cost_usd)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this hosted Jev receipt to a JSON-safe dictionary."""
+        return {
+            "tile_key": self.tile_key,
+            "frame_version": self.frame_version,
+            "model_slug": self.model_slug,
+            "execution_mode": self.execution_mode,
+            "is_local": self.is_local,
+            "latency_ms": self.latency_ms,
+            "cost_usd": self.cost_usd,
+            "request_id": self.request_id,
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+
+def build_hosted_jev_receipt(
+    tile_key: str,
+    frame_version: int,
+    *,
+    latency_ms: float = 0.0,
+    cost_usd: float = 0.0,
+    request_id: str = "",
+    model_slug: str = MODEL_SLUG_JEV_1_16_0,
+    execution_mode: str = "hosted_api",
+    is_local: bool = False,
+) -> HostedJevPerceptionReceipt:
+    """Construct a SHA-256-sealed honest receipt for a hosted ``jev-1.16.0`` call."""
+    import hashlib
+    import json
+
+    receipt = HostedJevPerceptionReceipt(
+        tile_key=tile_key,
+        frame_version=frame_version,
+        model_slug=model_slug,
+        execution_mode=execution_mode,
+        is_local=is_local,
+        latency_ms=latency_ms,
+        cost_usd=cost_usd,
+        request_id=request_id,
+    )
+    payload = {k: v for k, v in receipt.to_dict().items() if k != "receipt_sha256"}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    return HostedJevPerceptionReceipt(
+        tile_key=receipt.tile_key,
+        frame_version=receipt.frame_version,
+        model_slug=receipt.model_slug,
+        execution_mode=receipt.execution_mode,
+        is_local=receipt.is_local,
+        latency_ms=receipt.latency_ms,
+        cost_usd=receipt.cost_usd,
+        request_id=receipt.request_id,
+        receipt_sha256=digest,
+    )

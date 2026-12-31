@@ -5,6 +5,9 @@ description: Unleash unbounded parallel worktrees and stream-merge green PRs. (F
 
 # [megaswarm](slashCommand;megaswarm) — Two-Stage Emergent Parallel Orchestrator
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Universal, domain-agnostic parallel execution skill for any software, engineering, or creative repository. It eliminates static menus and arbitrary worker caps by grounding every wave in live repository context, a deterministic zero-overlap file ownership check, and live OS headroom.
 
 ## Non-Negotiable Invariants

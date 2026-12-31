@@ -693,6 +693,34 @@ def seal_plan_contract(
     return PlanContractV1.from_dict(draft)
 
 
+def validate_plan_seal_native(
+    *,
+    work_id: str,
+    expected_hash: str,
+    computed_hash: str,
+    council_seats: Sequence[str],
+    independent_verifier: str,
+    a2_skeptic_verdict: str,
+    required_quorum: int = 1,
+    force_reject: bool = False,
+) -> dict[str, Any]:
+    """Validate plan-council seal hash and quorum via `plan_seal_s0` native bridge."""
+    from fractalpus.planner_council.native_plan_seal_bridge import evaluate_plan_seal
+
+    return evaluate_plan_seal(
+        {
+            "work_id": str(work_id).strip(),
+            "expected_hash": str(expected_hash).strip().lower(),
+            "computed_hash": str(computed_hash).strip().lower(),
+            "council_seat_count": len(tuple(s for s in council_seats if str(s).strip())),
+            "required_quorum": int(required_quorum),
+            "has_independent_verifier": bool(str(independent_verifier).strip()),
+            "skeptic_verdict": str(a2_skeptic_verdict).strip().upper(),
+            "force_reject": bool(force_reject),
+        }
+    )
+
+
 @dataclass(frozen=True)
 class ContractVerificationResult:
     """Deterministic result from verify_plan_contract."""

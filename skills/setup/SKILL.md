@@ -5,6 +5,9 @@ description: Configure this repo, API keys, model presets, and gear limits. (Fra
 
 # [setup](slashCommand;setup) — Repo Init, API Keys, Model Presets & Gear Limits
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run setup-and-heal`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 One unified onboarding and configuration hub for Fractalpus: initialize any repository non-interactively, store optional API keys echo-free, and tune model tiers, automatic gear shifting, and gear envelopes with reversible dry-run diffs.
 
 **Works out of the box at `$0`:** All local orchestration and deterministic SmartScripts run offline with zero API keys required. Hosted `jev-1.16.0` (Typesafe AI) and OpenRouter `:floor` routing are optional paid/keyed enhancements.
@@ -24,7 +27,7 @@ Use `fractalpus/skill_prefs/emergent_interview.py` and `preference_learner` (`in
 - Choose scope: `repo` (`.ops/fractalpus.json`, `(Recommended)`), `global`, or `all_enrolled`.
 - Persist only non-secret defaults in `.ops/skill_prefs.json`:
   ```bash
-  fractalpus skill-config set setup --scope repo --mark-onboarded --json-patch '<json>'
+  fractalpus skill-config set setup --scope repo --mark-onboarded --set key=value
   ```
 
 ---

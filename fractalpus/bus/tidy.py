@@ -754,6 +754,66 @@ def reap_empty_untitled_orphans(
     }
 
 
+def _load_merged_pr_numbers(repo_root: str) -> set[int]:
+    """Load merged PR numbers from the local merge train log (zero network calls)."""
+    merged: set[int] = set()
+    if not str(repo_root or "").strip():
+        return merged
+    log_path = pathlib.Path(repo_root) / ".ops" / "autopilot" / "merge_train_v2.jsonl"
+    if not log_path.is_file():
+        return merged
+    try:
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            raw_prs = rec.get("merged_prs")
+            if not isinstance(raw_prs, list):
+                continue
+            for item in raw_prs:
+                if isinstance(item, int) and not isinstance(item, bool):
+                    merged.add(item)
+                elif isinstance(item, str) and item.strip().lstrip("#").isdecimal():
+                    merged.add(int(item.strip().lstrip("#")))
+                elif isinstance(item, dict):
+                    num = item.get("number") or item.get("pr") or item.get("pr_number")
+                    if isinstance(num, int) and not isinstance(num, bool):
+                        merged.add(num)
+    except OSError:
+        pass
+    return merged
+
+
+def _extract_linked_pr_number(conv: dict[str, Any], fields: dict[str, Any], card: dict[str, Any] | None) -> int | None:
+    """Extract a linked PR number from card, conversation annotations/metadata, or title."""
+    sources: list[dict[str, Any]] = []
+    if isinstance(card, dict):
+        sources.append(card)
+    for src in (conv, conv.get("metadata"), conv.get("annotations"), conv.get("state")):
+        if isinstance(src, dict):
+            sources.append(src)
+    for src in sources:
+        for key in ("pr_number", "pr", "linked_pr"):
+            val = src.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+            if isinstance(val, str):
+                cleaned = val.strip().lstrip("#")
+                if cleaned.isdecimal() and int(cleaned) > 0:
+                    return int(cleaned)
+    title = str(fields.get("title") or "")
+    m = re.search(r"\bPR\s*#?(\d+)\b", title, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    return None
+
+
 def _classify_retired_bus_orphan(
     conv: dict[str, Any],
     fields: dict[str, Any],
@@ -767,6 +827,7 @@ def _classify_retired_bus_orphan(
     retired_cards_by_cid: dict[str, dict[str, Any]],
     archived_conv_cids: set[str],
     ledger_cids: set[str],
+    merged_prs: set[int] | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed classifier for retired/orphaned subordinate bus conversations."""
     if not cid:
@@ -825,6 +886,12 @@ def _classify_retired_bus_orphan(
     protected = {str(x).strip().lower() for x in (protected_levels or ()) if str(x).strip()}
     is_protected_level = bool(level and level.lower() in protected)
 
+    # Smart tidy check: linked PR already merged
+    pr_merged_flag = bool(card and (card.get("pr_merged") is True or str(card.get("pr_state") or "").strip().upper() == "MERGED"))
+    linked_pr = _extract_linked_pr_number(conv, fields, card)
+    if not is_protected_level and (pr_merged_flag or (linked_pr is not None and merged_prs and linked_pr in merged_prs)):
+        return True, "linked_pr_merged"
+
     if active_card is not None and retired_card is None:
         if parent_is_archived_or_retired and not is_protected_level:
             return True, "orphaned_bus_child_parent_retired"
@@ -838,6 +905,8 @@ def _classify_retired_bus_orphan(
         return True, "bus_ledger_orphan"
     if _has_subordinate_bus_tag(fields) and not is_protected_level:
         return True, "bus_tagged_orphan_no_active_card"
+    if active_card is None and retired_card is None and _is_bus_conversation(fields, None) and not is_protected_level:
+        return True, "shift_card_vanished"
 
     return False, "not_bus_provenance"
 
@@ -881,6 +950,7 @@ def reap_retired_bus_orphans(
     dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=effective_repo)
     active_cards_by_cid, retired_cards_by_cid = _load_active_and_retired_cards(dirs, repo_root=effective_repo)
     ledger_cids = _load_bus_ledger_cids(dirs, repo_root=effective_repo)
+    merged_prs = _load_merged_pr_numbers(effective_repo)
 
     call_cs = getattr(org_bus, "call_cs", None)
     candidates: list[dict[str, Any]] = []
@@ -951,6 +1021,7 @@ def reap_retired_bus_orphans(
             retired_cards_by_cid=retired_cards_by_cid,
             archived_conv_cids=archived_conv_cids,
             ledger_cids=ledger_cids,
+            merged_prs=merged_prs,
         )
         if not approved:
             skipped.append({"conversation_id": cid, "reason": reason})

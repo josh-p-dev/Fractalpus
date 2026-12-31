@@ -1078,8 +1078,7 @@ def _should_use_fast_path(
         return True
     total_delta = int(diff_ctx.get("lines_added", 0)) + int(diff_ctx.get("lines_removed", 0))
     if (
-        len(changed_files) <= 2
-        and all(ext in _NON_CODE_EXTENSIONS for ext in exts)
+        all(ext in _NON_CODE_EXTENSIONS for ext in exts)
         and total_delta < 40
     ):
         return True

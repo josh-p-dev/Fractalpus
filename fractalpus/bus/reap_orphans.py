@@ -509,16 +509,200 @@ def evaluate_orphan_reap_s0(
     }
 
 
+def _is_pid_alive_safe(pid: int) -> bool:
+    """Best-effort OS process liveness probe for an exact positive PID."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _has_live_background_task(
+    card: Mapping[str, Any],
+    *,
+    dirs: list[pathlib.Path] | None = None,
+    repo_root: str = "",
+    now_ts: float | None = None,
+    active_log_grace_seconds: float = 600.0,
+) -> str | None:
+    """Return a skip reason if an IDLE child still has a live background task, log, PID, or hardware lease."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    cid = _card_cid(dict(card)) if isinstance(card, Mapping) else ""
+
+    # 1. Explicit task state on card
+    for key in ("background_tasks", "active_tasks", "tasks"):
+        tasks = card.get(key)
+        if not isinstance(tasks, list):
+            continue
+        for item in tasks:
+            if not isinstance(item, Mapping):
+                continue
+            st = str(item.get("status") or item.get("state") or "").strip().upper().removeprefix("TASK_STATE_")
+            if st in {"RUNNING", "IN_PROGRESS", "ACTIVE", "PENDING"}:
+                return "live_background_task"
+
+    # 2. Explicit live PID on card or nested task entries
+    for key in ("background_pid", "task_pid", "active_pid", "pid"):
+        if (pid := validate_exact_pid(card.get(key))) is not None and _is_pid_alive_safe(pid):
+            return "live_task_pid"
+
+    # 3. Active task log files
+    log_paths: list[pathlib.Path] = []
+    for key in ("active_log", "task_log", "log_path", "background_log"):
+        raw = str(card.get(key) or "").strip()
+        if raw:
+            log_paths.append(pathlib.Path(raw))
+    for lp in log_paths:
+        try:
+            if not _is_symlink_or_reparse(lp) and lp.is_file():
+                if (now - lp.stat().st_mtime) < max(0.0, active_log_grace_seconds):
+                    return "active_task_log"
+        except OSError:
+            continue
+
+    # 4. Active hardware leases on card or in .ops/leases/*.json
+    raw_leases = card.get("hardware_leases") or card.get("active_leases")
+    if isinstance(raw_leases, list) and any(bool(item) for item in raw_leases):
+        return "active_hardware_lease"
+    if cid:
+        ops_dirs: list[pathlib.Path] = []
+        if repo_root:
+            ops_dirs.append(pathlib.Path(repo_root) / ".ops")
+        for d in dirs or ():
+            parent = d.parent if d.name == "active" else d
+            if parent.name == "shifts" and parent.parent not in ops_dirs:
+                ops_dirs.append(parent.parent)
+        for ops_dir in ops_dirs:
+            leases_dir = ops_dir / "leases"
+            if not leases_dir.is_dir():
+                continue
+            try:
+                for lp in leases_dir.glob("*.json"):
+                    data = _read_json(lp)
+                    if not isinstance(data, dict):
+                        continue
+                    holder = str(data.get("owner_cid") or data.get("conversation_id") or data.get("cid") or data.get("holder") or "").strip()
+                    if holder != cid:
+                        continue
+                    exp = _parse_epoch_value(data.get("expires_at") or data.get("expires_epoch"))
+                    if exp is None or exp > now:
+                        return "active_hardware_lease"
+            except OSError:
+                continue
+
+    return None
+
+
+def _release_stuck_leases(
+    cid: str,
+    *,
+    repo_root: str = "",
+    dirs: list[pathlib.Path] | None = None,
+) -> list[str]:
+    """Release any stuck lease files held by a reaped child conversation."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        return []
+    released: list[str] = []
+    ops_dirs: list[pathlib.Path] = []
+    if repo_root:
+        ops_dirs.append(pathlib.Path(repo_root) / ".ops")
+    for d in dirs or ():
+        parent = d.parent if d.name == "active" else d
+        if parent.name == "shifts" and parent.parent not in ops_dirs:
+            ops_dirs.append(parent.parent)
+    for ops_dir in ops_dirs:
+        leases_dir = ops_dir / "leases"
+        if not leases_dir.is_dir():
+            continue
+        try:
+            for lp in sorted(leases_dir.glob("*.json")):
+                data = _read_json(lp)
+                if not isinstance(data, dict):
+                    continue
+                holder = str(data.get("owner_cid") or data.get("conversation_id") or data.get("cid") or data.get("holder") or "").strip()
+                if holder != clean_cid:
+                    continue
+                try:
+                    lp.unlink(missing_ok=True)
+                    released.append(str(lp))
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return released
+
+
+def _notify_child_reaped_unexpectedly(
+    card: Mapping[str, Any],
+    *,
+    reason: str,
+    cards_by_cid: Mapping[str, dict[str, Any]] | None = None,
+    released_leases: list[str] | None = None,
+    org_bus: Any = None,
+) -> list[str]:
+    """Push a high-priority [CHILD_REAPED_UNEXPECTEDLY] wakeup to BOTH parent L1 and L0."""
+    cid = _card_cid(dict(card)) if isinstance(card, Mapping) else ""
+    targets: list[str] = []
+    for key in ("parent_l1_cid", "l1_cid", "parent_conversation_id", "parent_cid", "l0_cid", "official_l0_cid"):
+        val = str(card.get(key) or "").strip()
+        if val and val != cid and val not in targets:
+            targets.append(val)
+    if cards_by_cid:
+        parent_cid = str(card.get("parent_conversation_id") or card.get("parent_cid") or "").strip()
+        if parent_cid and parent_cid in cards_by_cid:
+            pcard = cards_by_cid[parent_cid]
+            gp_cid = str(pcard.get("parent_conversation_id") or pcard.get("parent_cid") or "").strip()
+            if gp_cid and gp_cid != cid and gp_cid not in targets:
+                targets.append(gp_cid)
+        for other_cid, other_card in cards_by_cid.items():
+            if other_cid == cid or _is_terminal(other_card):
+                continue
+            lvl = _card_level(other_card)
+            if lvl in {"L0", "L1"} and other_cid not in targets:
+                targets.append(other_cid)
+
+    if not targets:
+        return []
+
+    msg = (
+        f"[CHILD_REAPED_UNEXPECTEDLY] Child conversation {cid} "
+        f"(level={_card_level(dict(card)) or 'UNKNOWN'}, slot={card.get('slot') or ''}) "
+        f"was reaped without DONE.json (reason={reason}, released_leases={len(released_leases or [])})."
+    )
+    notified: list[str] = []
+    send_fn = getattr(org_bus, "send_message", None)
+    call_cs = getattr(org_bus, "call_cs", None)
+    for recipient in targets:
+        try:
+            if callable(send_fn):
+                send_fn(recipient, msg)
+                notified.append(recipient)
+            elif callable(call_cs):
+                call_cs("SendMessage", {"recipient": recipient, "message": msg, "priority": "high"})
+                notified.append(recipient)
+        except Exception:
+            continue
+    return notified
+
+
 def _evaluate_antireap(
     card: dict[str, Any], *, live_state: str, has_done: bool, card_path: pathlib.Path | None,
     rebound_epochs: dict[str, float], now_ts: float, parent_card: dict[str, Any] | None = None,
     dirs: list[pathlib.Path] | None = None, extra_activity_ts: float = 0.0,
+    repo_root: str = "",
 ) -> str | None:
     ns = str(live_state or "").strip().upper().removeprefix("RUN_STATE_").strip()
     if ns == "RUNNING":
         return "running"
     if ns not in _NON_RUNNING_CONFIRMED_STATES:
         return "unknown"
+    if ns == "IDLE" and not has_done:
+        if (task_reason := _has_live_background_task(card, dirs=dirs, repo_root=repo_root, now_ts=now_ts)) is not None:
+            return task_reason
     for src in (card, parent_card):
         if not src:
             continue
@@ -782,7 +966,7 @@ def sweep_orphans(
     live_states = {cid: st.run_state for cid, st in snapshots.items()} | {cid: "RUNNING" for cid, s in summaries.items() if s.run_state == "RUNNING"}
     pinned = {cid for cid, st in (*summaries.items(), *snapshots.items()) if st.pinned} | {cid for cid, c in cards_by_cid.items() if c.get("pinned") or c.get("protected")}
     retired_cids = {cid for cid, c in cards_by_cid.items() if _is_terminal(c) and cid not in pinned and live_states.get(cid) in _NON_RUNNING_CONFIRMED_STATES}
-    skips: dict[str, list[str]] = {"running": [], "unknown": [], "rotation_grace": [], "idle_grace": [], "recheck": [], "dirty_wt": []}
+    skips: dict[str, list[str]] = {"running": [], "unknown": [], "rotation_grace": [], "idle_grace": [], "recheck": [], "dirty_wt": [], "live_background_task": [], "live_task_pid": [], "active_task_log": [], "active_hardware_lease": []}
 
     def _skip(k: str, cid: str) -> None:
         if cid not in skips[k]:
@@ -827,7 +1011,7 @@ def sweep_orphans(
         pcard = cards_by_cid.get(pcid) if pcid else None
         p_grace = (bool(pcid and pcid in newly_superseded) and grace_sec > 0.0) or _parent_in_rot_grace(pcard, now_ts=now_ts, grace_seconds=grace_sec)
         ls, has_done = str(live_states.get(cid, "")).strip().upper().removeprefix("RUN_STATE_").strip(), _done_sentinel_exists(card)
-        if (g := None if (dry_run and not ls) else _evaluate_antireap(card, live_state=ls, has_done=has_done, card_path=card_paths.get(cid), rebound_epochs=rebound_epochs, now_ts=now_ts, parent_card=pcard, dirs=dirs)) is not None:
+        if (g := None if (dry_run and not ls) else _evaluate_antireap(card, live_state=ls, has_done=has_done, card_path=card_paths.get(cid), rebound_epochs=rebound_epochs, now_ts=now_ts, parent_card=pcard, dirs=dirs, repo_root=repo_root)) is not None:
             _skip("rotation_grace" if (g == "idle_grace" and p_grace and pcid in retired_cids and not _is_protected_cos(card)) else g, cid)
             continue
         if ls not in _NON_RUNNING_CONFIRMED_STATES:
@@ -883,6 +1067,8 @@ def sweep_orphans(
                 candidates.append({"conversation_id": cid, "slot": "", "level": "", "parent_conversation_id": "", "title": title[:120], "run_state": live.run_state, "category": "workspace_orphan", "last_activity_epoch": live.activity, "reason": "workspace_orphan_no_card"})
 
     reaped, reaped_sup, reaped_zomb, reaped_ws, cards_stamped, errors = [], [], [], [], [], []
+    released_leases_all: list[str] = []
+    unexpected_reap_notifications: list[dict[str, Any]] = []
     apply_pin = getattr(org_bus, "_apply_conversation_pin", None)
     for cand in ([] if dry_run else candidates):
         cid, cat = cand["conversation_id"], cand.get("category", "orphan")
@@ -928,7 +1114,7 @@ def sweep_orphans(
             errors.append({"conversation_id": cid, "error": f"cannot verify rotation: {exc}"})
             continue
         fdone = _done_sentinel_exists(fresh_card)
-        if (g := _evaluate_antireap(fresh_card, live_state=fs.run_state, has_done=fdone, card_path=cpath, rebound_epochs=fresh_epochs, now_ts=time.time(), parent_card=fresh_parent, dirs=dirs, extra_activity_ts=fs.activity)) is not None:
+        if (g := _evaluate_antireap(fresh_card, live_state=fs.run_state, has_done=fdone, card_path=cpath, rebound_epochs=fresh_epochs, now_ts=time.time(), parent_card=fresh_parent, dirs=dirs, extra_activity_ts=fs.activity, repo_root=repo_root)) is not None:
             skips["recheck"].append(cid)
             _skip(g, cid)
             continue
@@ -939,6 +1125,23 @@ def sweep_orphans(
             apply_pin(cid, pinned=False, archived=True)
             reaped.append(cand)
             {"superseded_shift": reaped_sup, "zombie": reaped_zomb, "workspace_orphan": reaped_ws}.get(cat, []).append(cand)
+            if not fdone:
+                rel = _release_stuck_leases(cid, repo_root=repo_root, dirs=dirs)
+                released_leases_all.extend(rel)
+                notified = _notify_child_reaped_unexpectedly(
+                    fresh_card,
+                    reason=str(cand.get("reason") or cat),
+                    cards_by_cid=cards_by_cid,
+                    released_leases=rel,
+                    org_bus=org_bus,
+                )
+                if notified or rel:
+                    unexpected_reap_notifications.append({
+                        "conversation_id": cid,
+                        "reason": str(cand.get("reason") or cat),
+                        "notified": notified,
+                        "released_leases": rel,
+                    })
             if cat != "workspace_orphan":
                 stamped = _stamp_card_archived_on_disk(cid, dirs=scan_dirs, org_bus=org_bus, shifts_dir=shifts_dir, repo_root=repo_root, now_iso=now_iso)
                 cards_stamped.extend(sp for sp in stamped if sp not in cards_stamped)
@@ -951,7 +1154,7 @@ def sweep_orphans(
     errors.extend(prune_res["errors"])
     eff_ops = (pathlib.Path(repo_root) / ".ops") if repo_root else (pathlib.Path(shifts_dir).parent if shifts_dir else None)
     _emit_bus_decision_effect(action="sweep_orphans", effective=(not dry_run) and bool(reaped or prune_res["pruned_cards"] or cards_stamped), consumer_id="org_bus.reap_orphans_consumer", activation_mechanism="fractalpus.bus.reap_orphans:sweep_orphans", before=f"scanned:{len(cards)}", after=f"dry_run_found:{len(candidates)}" if dry_run else f"reaped:{len(reaped)}:pruned:{len(prune_res['pruned_cards'])}:stamped:{len(cards_stamped)}", receipt_id=f"reap_orphans:dry_run:{len(candidates)}" if dry_run else f"reap_orphans:{len(reaped)}:{len(prune_res['pruned_cards'])}", ops_dir=eff_ops, detail={"dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": len(reaped), "pruned_cards": len(prune_res["pruned_cards"]), "cards_stamped": len(cards_stamped), "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))})
-    return {"ok": True, "dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": reaped, "reaped_superseded_shifts": reaped_sup, "reaped_zombies": reaped_zomb, "reaped_workspace_orphans": reaped_ws, "would_reap": candidates if dry_run else [], "skipped_protected": skipped_protected, "skipped_running": skips["running"], "skipped_unknown": skips["unknown"], "skipped_rotation_grace": skips["rotation_grace"], "skipped_idle_grace": skips["idle_grace"], "skipped_recheck": skips["recheck"], "skipped_dirty_worktree": skips["dirty_wt"], "cards_stamped": cards_stamped, "skipped_manifests": prune_res["skipped_manifests"], "would_prune_cards": prune_res["would_prune_cards"], "pruned_cards": prune_res["pruned_cards"], "errors": errors}
+    return {"ok": True, "dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": reaped, "reaped_superseded_shifts": reaped_sup, "reaped_zombies": reaped_zomb, "reaped_workspace_orphans": reaped_ws, "would_reap": candidates if dry_run else [], "skipped_protected": skipped_protected, "skipped_running": skips["running"], "skipped_unknown": skips["unknown"], "skipped_rotation_grace": skips["rotation_grace"], "skipped_idle_grace": skips["idle_grace"], "skipped_recheck": skips["recheck"], "skipped_dirty_worktree": skips["dirty_wt"], "skipped_live_task": skips["live_background_task"] + skips["live_task_pid"] + skips["active_task_log"] + skips["active_hardware_lease"], "released_leases": released_leases_all, "unexpected_reap_notifications": unexpected_reap_notifications, "cards_stamped": cards_stamped, "skipped_manifests": prune_res["skipped_manifests"], "would_prune_cards": prune_res["would_prune_cards"], "pruned_cards": prune_res["pruned_cards"], "errors": errors}
 
 
 def _cmd_reap_orphans(args: Any) -> int:

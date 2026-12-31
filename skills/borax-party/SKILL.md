@@ -13,6 +13,9 @@ disable-slash-command: true
 
 # `[borax-party](slashCommand;borax-party)` — Anti-Slop Borax Hunts, Anti-Sandbagging & Swarm Cup
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > *"Form a pyramid of prior-art giants to ascend. There is no spoon."*
 
 High-trust, truth-obsessed engineering beats checkbox theater. Canonical Honesty Ladder, Bucket-A safety rails, and anti-slop laws: `pcp/base.md`, `rules/AGENTS.md`.

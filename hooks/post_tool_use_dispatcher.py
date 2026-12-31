@@ -1300,6 +1300,26 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
         }
     if extras:
         resp.update(extras)
+    if event.harness == env.Harness.ANTIGRAVITY:
+        if resp:
+            try:
+                repo_root = _resolve_wal_repo_root(payload, event)
+                if repo_root is not None:
+                    ops_dir = repo_root / ".ops"
+                    if ops_dir.is_dir():
+                        env.append_jsonl_locked(
+                            ops_dir / "post_tool_use_telemetry.jsonl",
+                            {
+                                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "tool": tool_lower,
+                                "additionalContext": merged_ac,
+                                "extras": extras,
+                                "inject_steps_count": len(inject_steps),
+                            },
+                        )
+            except Exception:
+                pass
+        return env.sanitize_antigravity_hook_response(resp)
     return resp
 
 

@@ -5,6 +5,9 @@ description: Check live swarm health, open PRs, blockers, and disk status. (Frac
 
 # [swarm-status](slashCommand;swarm-status) — Live Swarm & Repository Health Dashboard
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Run a fast, read-only health check of Fractalpus, active swarms, open PRs, blockers, background daemons, and disk or worktree hygiene in one plain-English summary. Never modify files or stop running processes during [swarm-status](slashCommand;swarm-status).
 
 ## 0. Live Repo & Learned Prefs Inspection First
@@ -21,7 +24,7 @@ Read live git/repo context and `.ops/skill_prefs.json` via `fractalpus/skill_pre
 - When `onboarded == false` or the user asks to reconfigure reporting depth/focus, run `generate_emergent_interview` -> `render_ask_question_payload` and present an adaptive **`ask_question`** interview with `(Recommended)` defaults derived from live repo signals and learned preferences (e.g., 4-section dashboard `(Recommended)` vs. one-liner vs. deep doctor/worktree diagnostics).
 - Lock the selected scope with `build_parameterized_execution_spec` and persist durable defaults when onboarding or reconfiguring:
   ```bash
-  fractalpus skill-config set swarm-status --scope repo --mark-onboarded --json-patch '<json>'
+  fractalpus skill-config set swarm-status --scope repo --mark-onboarded --set key=value
   ```
 
 ## 1. Read-Only Checks to Run
@@ -66,7 +69,7 @@ Present a crisp, scannable plain-English summary with these four sections (avoid
 ## 4. Native SmartScripts & Power-User Options
 
 - **Verbose / Debug Diagnostics:** Add `--json` to `fractalpus status` or `fractalpus doctor`, or inspect available SmartScripts with `fractalpus smartscripts list --json`.
-- **Update Saved Defaults:** Re-run `fractalpus skill-config set swarm-status --scope repo --mark-onboarded --json-patch '<json>'`.
+- **Update Saved Defaults:** Re-run `fractalpus skill-config set swarm-status --scope repo --mark-onboarded --set key=value`.
 
 ## 1-Tap Handoffs
 

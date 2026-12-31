@@ -11,6 +11,9 @@ disable-slash-command: true
 
 # Autonomic AST-Disjoint Wave Shattering (`shatter`)
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Autonomic First — Zero Babysitting:** Shattering is NOT a manual step you have to remember. During normal orchestration, `PreInvocation` and `fractalpus bus launch` / `fractalpus bus shatter` invoke `fractalpus.architect.wave_compiler.compile_parallel_wave` automatically to partition work into provably AST-disjoint slices with Stage-0 strangler-fig pre-splits before parallel execution begins.
 
 ## 1. Autonomic Path (Default — Runs Automatically)

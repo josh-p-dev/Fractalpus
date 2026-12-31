@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=ops smartscripts invoked via CLI and skill packs expiry=2027-06-30
 """Composable, downstream-portable ops SmartScripts for Fractalpus.
 
 Provides three deterministic + optional hosted-``jev-1.16.0`` hybrid ops
@@ -39,6 +40,15 @@ from fractalpus.smartscripts.jev_s1_adapter import (
     ask_s1_pack,
 )
 from fractalpus.smartscripts.pack_loader import load_declarative_packs_in_category
+from fractalpus.smartscripts.skill_ops_packs import (
+    SKILL_OPS_DISPATCH,
+    SKILL_OPS_SMARTSCRIPT_IDS,
+    list_skill_ops_pack_specs,
+    run_exorcise_fast,
+    run_feedback_collect,
+    run_setup_and_heal,
+    run_update_and_verify,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
@@ -46,11 +56,15 @@ __all__ = [
     "list_ops_pack_specs",
     "resolve_repo_slug",
     "run_ci_triage_sniper",
+    "run_exorcise_fast",
+    "run_feedback_collect",
     "run_humanize_briefing",
     "run_merge_train_autopilot",
     "run_ops_pack_skill",
     "run_podcast_compile",
+    "run_setup_and_heal",
     "run_shift_hygiene_reaper",
+    "run_update_and_verify",
 ]
 
 OPS_SMARTSCRIPT_IDS: tuple[str, ...] = (
@@ -59,6 +73,7 @@ OPS_SMARTSCRIPT_IDS: tuple[str, ...] = (
     "shift-hygiene-reaper",
     "humanize-briefing",
     "podcast-compile",
+    *SKILL_OPS_SMARTSCRIPT_IDS,
 )
 
 _DEFAULT_TIMEOUT_S = 15.0
@@ -1363,6 +1378,7 @@ def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
         "shift-hygiene-reaper": run_shift_hygiene_reaper,
         "humanize-briefing": run_humanize_briefing,
         "podcast-compile": run_podcast_compile,
+        **SKILL_OPS_DISPATCH,
     }
     fn = dispatch.get(skill_id)
     if fn is None:
@@ -1373,13 +1389,21 @@ def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
 
 
 def list_ops_pack_specs() -> list[dict[str, Any]]:
-    """Return metadata specifications for all ops SmartScripts loaded from JSON."""
+    """Return metadata specifications for all ops SmartScripts loaded from JSON and skill packs."""
     loaded = load_declarative_packs_in_category("ops")
     specs: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for sid in OPS_SMARTSCRIPT_IDS:
         if sid in loaded:
             specs.append(loaded[sid])
+            seen.add(sid)
     for sid, spec in loaded.items():
-        if sid not in OPS_SMARTSCRIPT_IDS:
+        if sid not in seen:
             specs.append(spec)
+            seen.add(sid)
+    for spec in list_skill_ops_pack_specs():
+        sid = str(spec.get("id") or "")
+        if sid and sid not in seen:
+            specs.append(spec)
+            seen.add(sid)
     return specs

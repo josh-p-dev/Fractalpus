@@ -1,0 +1,185 @@
+namespace plan_seal_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct PlanSealInput {
+    pub work_id: str
+    pub expected_hash: str
+    pub computed_hash: str
+    pub council_seat_count: i64
+    pub required_quorum: i64
+    pub has_independent_verifier: bool
+    pub skeptic_verdict: str
+    pub force_reject: bool
+}
+
+@derive(std.Json)
+priv struct PlanSealVerdict {
+    pub ok: bool
+    pub backend: str
+    pub work_id: str
+    pub sealed: bool
+    pub action: str
+    pub reason_codes: Vec<str>
+    pub council_seat_count: i64
+    pub required_quorum: i64
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn evaluate_plan_seal(inp: PlanSealInput) -> PlanSealVerdict {
+    let reasons: Vec<str> = Vec.new()
+
+    if inp.force_reject {
+        reasons.push("FORCE_REJECT")
+    }
+    if inp.work_id.trim().is_empty() {
+        reasons.push("EMPTY_WORK_ID")
+    }
+    if inp.expected_hash.trim().is_empty() || inp.computed_hash.trim().is_empty() {
+        reasons.push("MISSING_HASH")
+    } else if inp.expected_hash != inp.computed_hash {
+        reasons.push("HASH_MISMATCH")
+    }
+    if inp.required_quorum <= 0i64 || inp.council_seat_count < 0i64 {
+        reasons.push("INVALID_QUORUM")
+    } else if inp.council_seat_count < inp.required_quorum {
+        reasons.push("QUORUM_NOT_MET")
+    }
+    if !inp.has_independent_verifier {
+        reasons.push("MISSING_INDEPENDENT_VERIFIER")
+    }
+    let verdict = inp.skeptic_verdict.trim()
+    if verdict != "PASS" && verdict != "APPROVED" && verdict != "APPROVE" {
+        reasons.push("SKEPTIC_VERDICT_INVALID")
+    }
+
+    let is_sealed = reasons.is_empty()
+    let action = if is_sealed { "accept" } else { "reject" }
+    if is_sealed {
+        reasons.push("SEAL_VALID")
+    }
+
+    PlanSealVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        work_id: inp.work_id.clone(),
+        sealed: is_sealed,
+        action: action,
+        reason_codes: reasons,
+        council_seat_count: inp.council_seat_count,
+        required_quorum: inp.required_quorum,
+    }
+}
+
+priv fn fail_safe_verdict_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(PlanSealVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        work_id: "",
+        sealed: false,
+        action: "reject",
+        reason_codes: reasons,
+        council_seat_count: -1i64,
+        required_quorum: -1i64,
+    })
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: plan_seal_s0 <--version|health|--health|eval>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("plan_seal_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "plan_seal_s0",
+            version: "0.1.0",
+            capabilities: ["plan_seal_eval"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_verdict_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<PlanSealInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_verdict_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(evaluate_plan_seal(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_verdict_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        let out = std.json.encode(ErrorResponse {
+            ok: false,
+            error: "unknown_command",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn test_cli_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    args.push("--version")
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

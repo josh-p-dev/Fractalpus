@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.26] - 2026-12-31
+
+Patch release shipping 9 merged P0 PRs across Epics `TZ` (`#6730`), `UB` (`#6740`), and `UA` (`#6731`).
+
+### Fixed — Epic `TZ` (`#6730`): Exorcise Artificial Freezes, Invented Caps & File-Count Rot
+- **Immediate On-Demand RSI Proof (`#6732`, `#6749`):** Defaulted RSI proof evaluation to immediate on-demand (`0.0s` window), removing the artificial 60-minute freeze.
+- **Invented Caps Removed & Fast Exorcise (`#6734`, `#6752`):** Removed invented concurrency/batch/cadence defaults and switched `exorcist` harvesting to fast `git ls-files`.
+- **No File-Count Sniper Blocks (`#6733`, `#6753`):** Removed `sniper_max_files` hard blocks and file-count cutoffs from topology guards.
+
+### Fixed — Epic `UB` (`#6740`): Antigravity Protojson, Native Cutover SHA Sync & Lock-Free Endpoint Store
+- **Antigravity Protojson Contract (`#6741`, `#6751`):** Enforced valid protojson stdout schema for `PostToolUse` and `Stop` hooks.
+- **Atomic Native Cutover SHA-256 Sync (`#6742`, `#6758`):** Synced `SHA256SUMS.txt` atomically on native cutover with rate-limited stderr diagnostics.
+- **Lock-Free `_cs_endpoint_store` (`#6743`, `#6750`):** Converted `_cs_endpoint_store` publishing to lock-free atomic writes.
+
+### Added — Epic `UA` (`#6731`): Fractalpus-Native Skills, PS5.1 Quote-Proof CLI & `$0` Ops SmartScripts
+- **All 47 `SKILL.md` Overhaul (`#6736`, `#6755`):** Updated all 47 skills to Fractalpus-native delegate-by-level + SmartScript-first contracts.
+- **PowerShell 5.1 Quote-Proof JSON CLI (`#6735`, `#6757`):** Added resilient JSON arg parsing (`--set`, `--json-file`, `--json-b64`, stripped-JSON recovery).
+- **`$0` Skill Ops SmartScripts & L0 Guard (`#6739`, `#6759`):** Added 4 fast `$0` skill ops SmartScripts (`setup`/`update`/`exorcise`/`feedback`) and the L0 anti-ad-hoc guard.
+
+## [5.21.25] - 2026-12-31
+
+Patch release shipping 34 merged commits since `v5.21.24`, delivering the P0 Downstream Lifecycle Epic `TX` (`#6712`: `#6727`, `#6726`, `#6738`), the P1 Downstream Fidelity Epic `TY` (`#6722`–`#6724`: `#6725`, `#6728`, `#6729`), P0 anti-stall & upgrade hang fixes (`#6696`, `#6699`, `#6701`), Pure-Blood S0 World-Fabric organs (`tile_coherence_s0`, `uia_cache_s0`, `share_hit_s0`), and broad fail-closed hardening.
+
+### Fixed — P0 Downstream Lifecycle (`TX` `#6712`) & Fidelity (`TY` `#6722`–`#6724`)
+- **Hard-Kill Timers & Archived Send Guard (`#6713`, `#6727`):** Blocked one-shot wait timers and `send_message` calls to archived/retired children.
+- **Saturation Nudge & Active Shifts Scan (`#6714`, `#6726`):** Added ultra-aggro saturation nudge, `shifts/active` scan, and banned passive waiting phrasing in hooks/PCP.
+- **Orphan Reaper Cascade, Retire & Tidy (`#6715`, `#6738`):** Hardened orphan reaper cascade, retire, and tidy flows across `bus` and `autopilot`.
+- **Feedback Collector Fidelity (`#6722`, `#6725`):** Fixed 4 downstream metadata inaccuracies in `collector.py`.
+- **Multi-Python Parity Check (`#6723`, `#6729`):** Added multi-Python version parity check to `doctor` and `--owned-glob` regression test.
+- **DONE.json Auto-Population & E2E Test (`#6724`, `#6728`):** Hardened `DONE.json` auto-population and added installed downstream E2E coverage.
+
+### Fixed — P0 Anti-Stall, Upgrade Hang & Autopilot Resilience
+- **Upgrade Post-Commit Hang Fix (`#6679`, `#6696`):** Pruned stale worktrees from walks and added post-commit cleanup timeouts.
+- **O(active) Worktree Scan & Deadline (`#6680`, `#6699`):** Short-circuited worktree scans, memoized merge-base, and enforced fail-closed deadlines.
+- **CoS Liveness Check (`#6681`, `#6701`):** Verified CoS liveness before `yielded_to_cos` and aligned PCP safety-net cadence.
+
+### Added — Pure-Blood S0 World-Fabric Organs
+- **`tile_coherence_s0` (`#6223`, `#6257`), `uia_cache_s0` (`#6224`, `#6249`), and `share_hit_s0`:** Added pure-Blood S0 crates, Python bridges, and tests.
+
 ## [5.21.24] - 2026-12-31
 
 Patch release shipping 81 merged commits since `v5.21.23`, delivering the P0 `#5570` C5 ledger/telemetry fixes (`#6641`, `#6652`), Pure-Blood S0 Waves 9 & 13 (`headroom_s0`, `surface_id_s0`, `motif_hash_s0`, `focus_guard_s0`, `hwnd_bounds_s0`, `wasapi_meter_s0`), and broad fail-closed hardening across Autopilot, Bus, Comms, Ghost Hands, RSI, and SmartScripts.

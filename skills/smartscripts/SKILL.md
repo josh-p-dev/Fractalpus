@@ -11,6 +11,9 @@ disable-slash-command: true
 
 # `smartscripts` — Reusable Workflows (`smartscript.v2`)
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [guide](slashCommand;guide) or [fractalpus](slashCommand;fractalpus) instead. Kept for hook and agent references.
 
 Record, compile, shadow-verify, inspect, and run fast, SHA-256-sealed reusable workflows powered by **SmartScripts v2** (`fractalpus smartscripts`). Workflows combine deterministic local steps (`$0`, fast), optional hosted **`jev-1.16.0`** decision gates (`https://api.typesafe.ai/v1/systemone`, paid API — never local or `$0`), and optional OpenRouter `:floor` synthesis (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
@@ -29,7 +32,7 @@ Record, compile, shadow-verify, inspect, and run fast, SHA-256-sealed reusable w
    - Call `build_parameterized_execution_spec` to lock the selected workflow plan into an executable spec.
 3. Persist durable defaults when onboarding or reconfiguring:
    ```bash
-   fractalpus skill-config set smartscripts --scope repo --mark-onboarded --json-patch '<json>'
+   fractalpus skill-config set smartscripts --scope repo --mark-onboarded --set key=value
    ```
    *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
 

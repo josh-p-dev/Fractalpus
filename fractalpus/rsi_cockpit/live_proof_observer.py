@@ -1,4 +1,4 @@
-"""Read-only live 60-minute autonomous RSI proof observer.
+"""Read-only live autonomous RSI proof observer.
 
 Observes real-time RSI flywheel proof receipts (``scar -> diagnose -> fix ->
 gate -> release -> hot_swap -> re_measure``) from ``.ops/rsi/`` or a custom

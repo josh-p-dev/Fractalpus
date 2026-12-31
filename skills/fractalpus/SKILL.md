@@ -5,6 +5,9 @@ description: Start a pinned project lead to plan, run parallel teams, and build.
 
 # [fractalpus](slashCommand;fractalpus) — Start a Pinned `[L0]` Project Lead
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Use [fractalpus](slashCommand;fractalpus) (or `[fractalpus](slashCommand;fractalpus) <goal>`) from any normal chat to launch a dedicated, pinned `[L0]` project lead that owns your mission end-to-end and fans out parallel work.
 
 **Works out of the box at `$0`:** No API keys or paid add-ons are required to start. If you ever want optional hosted vision or extra model routing later, you can run [setup](slashCommand;setup) anytime.

@@ -28,6 +28,8 @@ __all__ = [
     "detect_harness",
     "parse_hook_event",
     "format_hook_response",
+    "ANTIGRAVITY_PROTOJSON_FIELDS",
+    "sanitize_antigravity_hook_response",
     "emit_response",
     "find_repo_root",
     "resolve_ops_dir",
@@ -870,6 +872,20 @@ def parse_hook_event(payload: dict[str, Any], default_event: str | None = None) 
     )
 
 
+ANTIGRAVITY_PROTOJSON_FIELDS: frozenset[str] = frozenset({
+    "systemMessage",
+    "decision",
+    "reason",
+})
+
+
+def sanitize_antigravity_hook_response(resp: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip non-protojson top-level fields for Antigravity hook stdout JSON."""
+    if not isinstance(resp, dict) or not resp:
+        return {}
+    return {k: v for k, v in resp.items() if k in ANTIGRAVITY_PROTOJSON_FIELDS}
+
+
 def format_hook_response(
     decision: str = "allow",
     reason: str = "",
@@ -939,6 +955,10 @@ def format_hook_response(
     resp = {"decision": dec or "allow"}
     if reason:
         resp["reason"] = reason
+    if h == Harness.ANTIGRAVITY and ev == EventType.POST_TOOL_USE:
+        if system_message:
+            resp["systemMessage"] = system_message
+        return resp
     if additional_context:
         resp["additionalContext"] = additional_context
     if system_message:

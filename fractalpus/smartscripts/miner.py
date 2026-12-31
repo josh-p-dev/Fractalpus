@@ -114,6 +114,17 @@ _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("billable_cloud", re.compile(r"\b(?:aws|gcloud|az)\s+(?:ec2|s3|rds|compute|billing|run|deploy|vm)\b", re.I)),
 )
 
+# Canon Law 1: reject hollowing shortcuts so only genuine OS hardware-write motifs crystallize.
+_CANON_LAW_1_HOLLOWING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("blender_background", re.compile(r"\bblender(?:\.exe)?\b[^\n]*(?:--background|\s-b\b)", re.IGNORECASE)),
+    ("bpy_bypass", re.compile(r"\bbpy\b", re.IGNORECASE)),
+    ("fluidsynth", re.compile(r"\bfluidsynth(?:\.exe)?\b", re.IGNORECASE)),
+    ("reaper_renderproject", re.compile(r"\breaper(?:\.exe)?\b[^\n]*-renderproject\b", re.IGNORECASE)),
+    ("cdp_runtime_evaluate", re.compile(r"\bruntime\.evaluate\b", re.IGNORECASE)),
+    ("wm_settext", re.compile(r"\bwm_settext\b", re.IGNORECASE)),
+    ("private_osc_rpc_bypass", re.compile(r"\b(?:osc_send|send_osc|osc_bypass|reaper_osc|rpc_bypass|jsonrpc_bypass|private_osc|private_rpc)\b", re.IGNORECASE)),
+)
+
 _READ_ONLY_TOOLS = frozenset({
     "read_file", "view_file", "view_file_outline", "list_dir", "grep_search",
     "find_by_name", "search", "inspect", "cat", "stat", "git_status", "git_diff",
@@ -313,6 +324,9 @@ def _classify_side_effect(steps: list[dict[str, Any]]) -> tuple[str, list[str]]:
     for label, pattern in _FORBIDDEN_PATTERNS:
         if pattern.search(combined):
             reasons.append(f"forbidden_side_effect:{label}")
+    for label, pattern in _CANON_LAW_1_HOLLOWING_PATTERNS:
+        if pattern.search(combined):
+            reasons.append(f"canon_law_1_hollowing:{label}")
 
     if reasons:
         return "unbounded", reasons
@@ -654,18 +668,28 @@ def _save_motifs_store(store_dir: Path, store_data: dict[str, Any]) -> Path:
     return path
 
 
+def _scrub_local_paths(text: str) -> str:
+    """Replace machine-local home/drive prefixes with portable placeholders (Bucket-A hygiene)."""
+    cleaned = str(text or "")
+    cleaned = _POSIX_HOME_RE.sub("<HOME>", cleaned)
+    cleaned = _WIN_DRIVE_RE.sub("<LOCAL_PATH>/", cleaned)
+    return cleaned
+
+
 def _build_motif_steps(representative: list[dict[str, Any]]) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = []
     for idx, ev in enumerate(representative):
+        raw_argv = ev.get("argv_template", [])
+        argv_template = [_scrub_local_paths(str(a)) for a in raw_argv] if isinstance(raw_argv, list) else []
         steps.append(
             {
                 "index": idx,
                 "tool_name": ev["tool_name"],
-                "signature": ev["signature"],
-                "command_skeleton": ev["command_skeleton"],
-                "argv_template": ev.get("argv_template", []),
-                "cwd_rel": ev.get("cwd_rel", ""),
-                "target_path_rel": ev.get("target_path_rel", ""),
+                "signature": _scrub_local_paths(ev["signature"]),
+                "command_skeleton": _scrub_local_paths(ev["command_skeleton"]),
+                "argv_template": argv_template,
+                "cwd_rel": _scrub_local_paths(ev.get("cwd_rel", "")),
+                "target_path_rel": _scrub_local_paths(ev.get("target_path_rel", "")),
             }
         )
     return steps
@@ -873,7 +897,7 @@ def mine_traces(
             }
         )
         motif_provenance: dict[str, Any] = {
-            "source_traces": str(traces_p),
+            "source_traces": traces_p.name,
             "mined_utc": _utc_now(),
             "cursor_byte_offset": new_offset,
             "schema_versions": sorted({ev["schema_version"] for occ in occurrences for ev in occ}),

@@ -40,6 +40,9 @@ from fractalpus.upgrade_cells.shadow_eviction import (
     is_missing_path_error,
     is_transient_lock_error,
 )
+from fractalpus.upgrade_cells.stale_egg_info_eviction import (
+    evict_stale_untracked_egg_info_dirs,
+)
 
 try:
     from fractalpus.doctor_cells.locks import _DEBRIS_RE as _PIP_DEBRIS_RE
@@ -1928,6 +1931,20 @@ def heal_dirty_install(
                     "skipped_missing": [],
                     "deferred": [],
                 },
+                "stale_egg_info": {
+                    "ok": True,
+                    "degraded": False,
+                    "dry_run": bool(dry_run),
+                    "repo_root": str(resolved_repo),
+                    "planned": [],
+                    "evicted": [],
+                    "skipped_tracked": [],
+                    "skipped_symlinks": [],
+                    "skipped_outside": [],
+                    "skipped_unverified": [],
+                    "skipped_missing": [],
+                    "failed": [],
+                },
                 "doctor": None,
             }
 
@@ -2106,6 +2123,17 @@ def heal_dirty_install(
         if not shadow_result.get("ok", True):
             errors.append(f"shadow_eviction_failed:{shadow_result.get('error', '')}")
 
+        # 5b. Stale untracked *.egg-info directory eviction (UD-3)
+        egg_info_result = evict_stale_untracked_egg_info_dirs(
+            resolved_repo,
+            dry_run=dry_run,
+            max_retries=max_retries,
+            retry_delay_s=retry_delay_s,
+            remove_fn=remove_fn,
+        )
+        if not egg_info_result.get("ok", True):
+            errors.append(f"stale_egg_info_eviction_failed:{len(egg_info_result.get('failed', []))}")
+
     # 6. Post-heal doctor verification (skipped in dry-run to avoid running executable hooks).
     doctor_summary: dict[str, Any] | None = None
     if run_doctor_check:
@@ -2155,6 +2183,7 @@ def heal_dirty_install(
         and lockfile_result["ok"]
         and hooks_result["ok"]
         and shadow_result["ok"]
+        and egg_info_result["ok"]
         and (True if doctor_summary is None else doctor_summary["ok"])
     )
 
@@ -2174,6 +2203,7 @@ def heal_dirty_install(
         "lockfile": lockfile_result,
         "hooks": hooks_result,
         "shadow_eviction": shadow_result,
+        "stale_egg_info": egg_info_result,
         "doctor": doctor_summary,
     }
     if receipt_path is not None:

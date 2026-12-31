@@ -119,7 +119,28 @@ def inspect_git_state(
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Inspect repository git initialization, mode, branch, commits, and dirtiness."""
-    root = Path(repo_root).expanduser().resolve()
+    raw_root = str(repo_root).strip()
+    if not raw_root:
+        return {
+            "initialized": False,
+            "mode": "non_git",
+            "branch": None,
+            "commit_count": 0,
+            "dirty": False,
+            "git_dir": None,
+            "error": "repo_root must be a non-empty directory path",
+        }
+    root = Path(raw_root).expanduser().resolve()
+    if not root.is_dir():
+        return {
+            "initialized": False,
+            "mode": "non_git",
+            "branch": None,
+            "commit_count": 0,
+            "dirty": False,
+            "git_dir": None,
+            "error": f"repo_root does not exist or is not a directory: {root}",
+        }
     rc, out, err = _run_git(root, ["rev-parse", "--is-inside-work-tree"], timeout=timeout)
     if rc != 0 or out.lower() != "true":
         return {
@@ -558,6 +579,10 @@ def run_greenfield_preflight(
     Returns a JSON-serializable report dict. Never mutates the workspace or
     host configuration directories, and never exposes API key values.
     """
+    import math
+
+    if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
     root = Path(repo_root).expanduser().resolve()
     git_info = inspect_git_state(root, timeout=timeout)
     mode = str(git_info["mode"])

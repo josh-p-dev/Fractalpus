@@ -71,3 +71,150 @@ test "lease_reap_s0 cli version and self-test" {
 test "lease_reap_s0 partition reasons" {
     test_lease_reap_s0_partition_reasons()
 }
+
+pub fn test_lease_reap_s0_boundary_and_precedence() {
+    let leases = Vec<lease_reap_s0.LeaseEntry>.new()
+    // exact boundary expires_at_ms == now_ms -> ttl_expired
+    leases.push(lease_reap_s0.LeaseEntry {
+        lease_id: "b-eq",
+        holder_cid: "cid-b1",
+        pid: 201u64,
+        expires_at_ms: 1000i64,
+        status: "active",
+        pid_alive: true,
+    })
+    // expires_at_ms == now_ms + 1 with status == "active" and pid_alive == true -> active
+    leases.push(lease_reap_s0.LeaseEntry {
+        lease_id: "b-plus1",
+        holder_cid: "cid-b2",
+        pid: 202u64,
+        expires_at_ms: 1001i64,
+        status: "active",
+        pid_alive: true,
+    })
+    // status == "released" takes precedence over dead_pid and ttl_expired
+    leases.push(lease_reap_s0.LeaseEntry {
+        lease_id: "p-released",
+        holder_cid: "cid-p1",
+        pid: 203u64,
+        expires_at_ms: 500i64,
+        status: "released",
+        pid_alive: false,
+    })
+    // status == "stale" takes precedence over dead_pid and ttl_expired
+    leases.push(lease_reap_s0.LeaseEntry {
+        lease_id: "p-stale",
+        holder_cid: "cid-p2",
+        pid: 204u64,
+        expires_at_ms: 500i64,
+        status: "stale",
+        pid_alive: false,
+    })
+    // pid_alive == false on "active" takes precedence over ttl_expired
+    leases.push(lease_reap_s0.LeaseEntry {
+        lease_id: "p-dead-over-ttl",
+        holder_cid: "cid-p3",
+        pid: 205u64,
+        expires_at_ms: 500i64,
+        status: "active",
+        pid_alive: false,
+    })
+
+    let resp = lease_reap_s0.partition_leases(lease_reap_s0.ReapRequest {
+        now_ms: 1000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.keep_count == 1u64)
+    assert(resp.reap_count == 4u64)
+    assert(resp.keep[0].lease_id == "b-plus1")
+    assert(resp.keep[0].reason == "active")
+    assert(resp.reap[0].lease_id == "b-eq")
+    assert(resp.reap[0].reason == "ttl_expired")
+    assert(resp.reap[1].lease_id == "p-released")
+    assert(resp.reap[1].reason == "already_released")
+    assert(resp.reap[2].lease_id == "p-stale")
+    assert(resp.reap[2].reason == "already_released")
+    assert(resp.reap[3].lease_id == "p-dead-over-ttl")
+    assert(resp.reap[3].reason == "dead_pid")
+}
+
+pub fn test_lease_reap_s0_empty_list() {
+    let leases = Vec<lease_reap_s0.LeaseEntry>.new()
+    let resp = lease_reap_s0.partition_leases(lease_reap_s0.ReapRequest {
+        now_ms: 1000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.keep_count == 0u64)
+    assert(resp.reap_count == 0u64)
+    assert(resp.keep.len() == 0u64)
+    assert(resp.reap.len() == 0u64)
+}
+
+pub fn test_lease_reap_s0_zero_invented_caps_1000() {
+    let leases = Vec<lease_reap_s0.LeaseEntry>.new()
+    let i: u64 = 0u64
+    while (i < 1000u64) {
+        let slot = i % 4u64
+        if (slot == 0u64) {
+            leases.push(lease_reap_s0.LeaseEntry {
+                lease_id: "l-active",
+                holder_cid: "cid-batch",
+                pid: 1000u64 + i,
+                expires_at_ms: 2000i64,
+                status: "active",
+                pid_alive: true,
+            })
+        } else if (slot == 1u64) {
+            leases.push(lease_reap_s0.LeaseEntry {
+                lease_id: "l-expired",
+                holder_cid: "cid-batch",
+                pid: 1000u64 + i,
+                expires_at_ms: 1000i64,
+                status: "active",
+                pid_alive: true,
+            })
+        } else if (slot == 2u64) {
+            leases.push(lease_reap_s0.LeaseEntry {
+                lease_id: "l-dead",
+                holder_cid: "cid-batch",
+                pid: 1000u64 + i,
+                expires_at_ms: 2000i64,
+                status: "active",
+                pid_alive: false,
+            })
+        } else {
+            leases.push(lease_reap_s0.LeaseEntry {
+                lease_id: "l-released",
+                holder_cid: "cid-batch",
+                pid: 1000u64 + i,
+                expires_at_ms: 2000i64,
+                status: "released",
+                pid_alive: true,
+            })
+        }
+        i += 1u64
+    }
+
+    let resp = lease_reap_s0.partition_leases(lease_reap_s0.ReapRequest {
+        now_ms: 1000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.keep_count == 250u64)
+    assert(resp.reap_count == 750u64)
+    assert(resp.keep.len() + resp.reap.len() == 1000u64)
+}
+
+test "lease_reap_s0 boundary and reason precedence" {
+    test_lease_reap_s0_boundary_and_precedence()
+}
+
+test "lease_reap_s0 empty lease list" {
+    test_lease_reap_s0_empty_list()
+}
+
+test "lease_reap_s0 zero invented caps 1000 leases" {
+    test_lease_reap_s0_zero_invented_caps_1000()
+}

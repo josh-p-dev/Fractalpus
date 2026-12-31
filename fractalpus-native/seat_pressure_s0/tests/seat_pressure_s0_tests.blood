@@ -29,7 +29,9 @@ pub fn test_seat_pressure_s0_decisions() {
     })
     assert(healthy.ok)
     assert(healthy.decision == "admit")
+    assert(healthy.reason == "healthy")
     assert(healthy.admitted_seats == 12u64)
+    assert(healthy.recommended_delay_ms == 0u64)
 
     let throttled = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
         requested_seats: 10u64,
@@ -42,7 +44,9 @@ pub fn test_seat_pressure_s0_decisions() {
         throttle_delay_ms: 250u64,
     })
     assert(throttled.decision == "throttle")
+    assert(throttled.reason == "ram_pressure")
     assert(throttled.admitted_seats == 5u64)
+    assert(throttled.recommended_delay_ms == 250u64)
 
     let backoff = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
         requested_seats: 8u64,
@@ -55,8 +59,187 @@ pub fn test_seat_pressure_s0_decisions() {
         throttle_delay_ms: 250u64,
     })
     assert(backoff.decision == "backoff")
+    assert(backoff.reason == "rate_limited_429")
     assert(backoff.admitted_seats == 0u64)
     assert(backoff.recommended_delay_ms == 1500u64)
+}
+
+pub fn test_seat_pressure_s0_thresholds_and_floors() {
+    let ram_exact = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 10u64,
+        ram_used_pct: 85.0,
+        cpu_used_pct: 40.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(ram_exact.decision == "throttle")
+    assert(ram_exact.reason == "ram_pressure")
+    assert(ram_exact.admitted_seats == 5u64)
+
+    let cpu_exact = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 10u64,
+        ram_used_pct: 40.0,
+        cpu_used_pct: 85.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(cpu_exact.decision == "throttle")
+    assert(cpu_exact.reason == "cpu_pressure")
+    assert(cpu_exact.admitted_seats == 5u64)
+
+    let both_hot = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 8u64,
+        ram_used_pct: 88.0,
+        cpu_used_pct: 90.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(both_hot.decision == "throttle")
+    assert(both_hot.reason == "ram_and_cpu_pressure")
+    assert(both_hot.admitted_seats == 4u64)
+
+    let critical_ram = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 16u64,
+        ram_used_pct: 95.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(critical_ram.decision == "throttle")
+    assert(critical_ram.reason == "ram_pressure")
+    assert(critical_ram.admitted_seats == 0u64)
+
+    let critical_cpu = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 16u64,
+        ram_used_pct: 20.0,
+        cpu_used_pct: 96.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(critical_cpu.decision == "throttle")
+    assert(critical_cpu.reason == "cpu_pressure")
+    assert(critical_cpu.admitted_seats == 0u64)
+
+    let single_seat = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 1u64,
+        ram_used_pct: 90.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(single_seat.decision == "throttle")
+    assert(single_seat.admitted_seats == 1u64)
+
+    let zero_seat = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 0u64,
+        ram_used_pct: 90.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(zero_seat.decision == "throttle")
+    assert(zero_seat.admitted_seats == 0u64)
+}
+
+pub fn test_seat_pressure_s0_overrides_and_backoff_variants() {
+    let retry_only = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 6u64,
+        ram_used_pct: 20.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 900u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(retry_only.decision == "backoff")
+    assert(retry_only.reason == "rate_limited_429")
+    assert(retry_only.admitted_seats == 0u64)
+    assert(retry_only.recommended_delay_ms == 900u64)
+
+    let flag_only = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 6u64,
+        ram_used_pct: 20.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: true,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 500u64,
+    })
+    assert(flag_only.decision == "backoff")
+    assert(flag_only.reason == "rate_limited_429")
+    assert(flag_only.admitted_seats == 0u64)
+    assert(flag_only.recommended_delay_ms == 500u64)
+
+    let custom_ram = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 10u64,
+        ram_used_pct: 70.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 65.0,
+        cpu_throttle_pct: 90.0,
+        throttle_delay_ms: 420u64,
+    })
+    assert(custom_ram.decision == "throttle")
+    assert(custom_ram.reason == "ram_pressure")
+    assert(custom_ram.admitted_seats == 5u64)
+    assert(custom_ram.recommended_delay_ms == 420u64)
+
+    let custom_cpu = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 10u64,
+        ram_used_pct: 20.0,
+        cpu_used_pct: 60.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 90.0,
+        cpu_throttle_pct: 55.0,
+        throttle_delay_ms: 777u64,
+    })
+    assert(custom_cpu.decision == "throttle")
+    assert(custom_cpu.reason == "cpu_pressure")
+    assert(custom_cpu.admitted_seats == 5u64)
+    assert(custom_cpu.recommended_delay_ms == 777u64)
+}
+
+pub fn test_seat_pressure_s0_no_invented_cap() {
+    let huge = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 100000u64,
+        ram_used_pct: 35.0,
+        cpu_used_pct: 25.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(huge.ok)
+    assert(huge.decision == "admit")
+    assert(huge.reason == "healthy")
+    assert(huge.admitted_seats == 100000u64)
+    assert(huge.recommended_delay_ms == 0u64)
 }
 
 test "seat_pressure_s0 cli version and self-test" {
@@ -65,4 +248,16 @@ test "seat_pressure_s0 cli version and self-test" {
 
 test "seat_pressure_s0 decisions" {
     test_seat_pressure_s0_decisions()
+}
+
+test "seat_pressure_s0 thresholds and floors" {
+    test_seat_pressure_s0_thresholds_and_floors()
+}
+
+test "seat_pressure_s0 overrides and backoff variants" {
+    test_seat_pressure_s0_overrides_and_backoff_variants()
+}
+
+test "seat_pressure_s0 no invented cap" {
+    test_seat_pressure_s0_no_invented_cap()
 }

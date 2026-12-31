@@ -7,10 +7,9 @@ balanced-delimiter scans plus crate-scoped ``blood check`` and ``blood test``
 
 from __future__ import annotations
 
-import os
+from collections.abc import Callable, Sequence
 from pathlib import Path
-import shutil
-from typing import Any, Callable, Sequence
+from typing import Any
 
 from fractalpus.autopilot.phase4_cells._shared import (
     SemanticViolation,
@@ -22,6 +21,7 @@ from fractalpus.autopilot.phase4_cells.syntax_scanners import (
     _check_conflict_markers,
     _scan_balanced_delimiters,
 )
+from fractalpus.native_cutover.blood_path import locate_blood
 
 
 def _resolve_blood_bin(blood_bin: Path | str | None = None) -> str | None:
@@ -29,11 +29,8 @@ def _resolve_blood_bin(blood_bin: Path | str | None = None) -> str | None:
     if blood_bin is not None:
         candidate = Path(blood_bin)
         return str(candidate) if candidate.is_file() else None
-    env_bin = os.environ.get("FRACTALPUS_BLOOD_BIN", "").strip()
-    if env_bin and Path(env_bin).is_file():
-        return env_bin
-    found = shutil.which("blood")
-    return found if found else None
+    found = locate_blood()
+    return str(found) if found is not None else None
 
 
 def _discover_blood_crates(repo_root: Path, blood_files: Sequence[str]) -> list[Path]:

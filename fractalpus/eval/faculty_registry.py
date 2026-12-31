@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -97,13 +98,32 @@ class FacultyRegistryEntry:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FacultyRegistryEntry:
+        if not isinstance(data, Mapping):
+            raise ValueError("faculty_registry_entry_must_be_mapping")
+        raw_version = data.get("version")
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version < 0:
+            raise ValueError("invalid_faculty_registry_version")
+        required_str_fields = (
+            "record_id",
+            "faculty_id",
+            "family",
+            "event_type",
+            "status",
+            "prev_digest",
+            "entry_digest",
+            "recorded_at",
+        )
+        for field in required_str_fields:
+            value = data.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"invalid_faculty_registry_field:{field}")
         return cls(
-            record_id=str(data["record_id"]),
-            faculty_id=str(data["faculty_id"]),
-            family=str(data["family"]),
-            version=int(data["version"]),
-            event_type=str(data["event_type"]),
-            status=str(data["status"]),
+            record_id=data["record_id"],
+            faculty_id=data["faculty_id"],
+            family=data["family"],
+            version=raw_version,
+            event_type=data["event_type"],
+            status=data["status"],
             faculty=dict(data["faculty"]) if isinstance(data.get("faculty"), Mapping) else None,
             calibration_summary=(
                 dict(data["calibration_summary"])
@@ -121,9 +141,9 @@ class FacultyRegistryEntry:
                 else None
             ),
             reason=str(data.get("reason") or ""),
-            prev_digest=str(data["prev_digest"]),
-            entry_digest=str(data["entry_digest"]),
-            recorded_at=str(data["recorded_at"]),
+            prev_digest=data["prev_digest"],
+            entry_digest=data["entry_digest"],
+            recorded_at=data["recorded_at"],
         )
 
 
@@ -154,13 +174,14 @@ class FacultyRegistry:
             return []
         entries: list[FacultyRegistryEntry] = []
         raw_text = self.path.read_text(encoding="utf-8")
-        for line in raw_text.splitlines():
+        for idx, line in enumerate(raw_text.splitlines(), start=1):
             stripped = line.strip()
             if not stripped:
                 continue
             parsed = json.loads(stripped)
-            if isinstance(parsed, Mapping):
-                entries.append(FacultyRegistryEntry.from_dict(parsed))
+            if not isinstance(parsed, Mapping):
+                raise ValueError(f"malformed_registry_entry_not_object:line_{idx}")
+            entries.append(FacultyRegistryEntry.from_dict(parsed))
         return entries
 
     def _append_unlocked(
@@ -248,6 +269,15 @@ class FacultyRegistry:
             faculty_dict["faculty_id"] = faculty_id
 
         effective_status = str(status or faculty_dict.get("status") or "candidate").strip().lower()
+        if calibration_summary is not None:
+            for val in calibration_summary.values():
+                if not isinstance(val, bool) and isinstance(val, (int, float)) and not math.isfinite(val):
+                    raise ValueError("non_finite_calibration_metric")
+            if effective_status == "active" and (
+                calibration_summary.get("consequential") is False
+                or calibration_summary.get("cosmetic_intelligence_detected") is True
+            ):
+                raise ValueError("unverified_faculty_promotion_denied")
         faculty_dict["family"] = family
         faculty_dict["status"] = effective_status
 
@@ -320,6 +350,12 @@ class FacultyRegistry:
         invariance_tolerance: float = 1.0,
     ) -> SwapSurvivalReport:
         """Run the #365 swap-out survival harness on a bundle across substrates."""
+        if (
+            isinstance(invariance_tolerance, bool)
+            or not isinstance(invariance_tolerance, (int, float))
+            or not math.isfinite(invariance_tolerance)
+        ):
+            raise ValueError("invalid_invariance_tolerance")
         return run_swap_survival_harness(
             bundle,
             benchmark_episodes,

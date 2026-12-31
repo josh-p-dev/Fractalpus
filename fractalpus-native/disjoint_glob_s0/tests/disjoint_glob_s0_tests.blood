@@ -111,3 +111,250 @@ test "glob vs glob overlap and non-overlap" {
         assert(r2.ok && !r2.disjoint_verified && r2.overlap_count == 1)
     }
 }
+
+test "recursive glob-star edge cases" {
+    provide { std.sys.Host } {
+        // ** matches zero or more directories against exact paths
+        let zero_seg: Vec<LaneInput> = [
+            LaneInput {
+                slot: "glob-lane"
+                files: .None
+                owned_globs: .Some(["src/**/*.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "top-file"
+                files: .Some(["src/main.py"])
+                owned_globs: .None
+                dependencies: .None
+            }
+        ]
+        let rz = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: zero_seg
+            active_locks: .None
+        })
+        assert(rz.ok && !rz.disjoint_verified && rz.overlap_count == 1)
+
+        // ** matches deep nested paths
+        let deep_seg: Vec<LaneInput> = [
+            LaneInput {
+                slot: "glob-lane"
+                files: .None
+                owned_globs: .Some(["src/**/*.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "deep-file"
+                files: .Some(["src/a/b/c/mod.py"])
+                owned_globs: .None
+                dependencies: .None
+            }
+        ]
+        let rd = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: deep_seg
+            active_locks: .None
+        })
+        assert(rd.ok && !rd.disjoint_verified && rd.overlap_count == 1)
+
+        // Overlapping recursive globs vs disjoint extensions
+        let overlap_rec: Vec<LaneInput> = [
+            LaneInput {
+                slot: "a"
+                files: .None
+                owned_globs: .Some(["src/**/*.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "b"
+                files: .None
+                owned_globs: .Some(["src/**/test_*.py"])
+                dependencies: .None
+            }
+        ]
+        let ro = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: overlap_rec
+            active_locks: .None
+        })
+        assert(ro.ok && !ro.disjoint_verified && ro.overlap_count == 1)
+
+        let disjoint_ext: Vec<LaneInput> = [
+            LaneInput {
+                slot: "a"
+                files: .None
+                owned_globs: .Some(["src/**/*.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "b"
+                files: .None
+                owned_globs: .Some(["src/**/*.rs"])
+                dependencies: .None
+            }
+        ]
+        let re = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: disjoint_ext
+            active_locks: .None
+        })
+        assert(re.ok && re.disjoint_verified && re.overlap_count == 0)
+
+        // Leading ** matches root and nested file
+        let leading_root: Vec<LaneInput> = [
+            LaneInput {
+                slot: "a"
+                files: .None
+                owned_globs: .Some(["**/config.toml"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "b"
+                files: .Some(["config.toml"])
+                owned_globs: .None
+                dependencies: .None
+            }
+        ]
+        let rlr = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: leading_root
+            active_locks: .None
+        })
+        assert(rlr.ok && !rlr.disjoint_verified && rlr.overlap_count == 1)
+    }
+}
+
+test "prefix collisions are strictly disjoint unless path boundary matches" {
+    provide { std.sys.Host } {
+        // src/app vs src/app2 and src/foo vs src/foo_bar must NOT collide
+        let sibling_prefixes: Vec<LaneInput> = [
+            LaneInput {
+                slot: "app"
+                files: .Some(["src/app", "src/foo"])
+                owned_globs: .None
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "app2"
+                files: .Some(["src/app2", "src/foo_bar", "src/app2/main.py", "src/foo_bar/util.py"])
+                owned_globs: .None
+                dependencies: .None
+            }
+        ]
+        let rsp = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: sibling_prefixes
+            active_locks: .None
+        })
+        assert(rsp.ok)
+        assert(rsp.disjoint_verified)
+        assert(rsp.overlap_count == 0)
+        assert(rsp.merge_conflict_count == 0)
+
+        // src/app vs src/app/main.py MUST collide as dir_prefix
+        let real_prefix: Vec<LaneInput> = [
+            LaneInput {
+                slot: "dir-owner"
+                files: .Some(["src/app"])
+                owned_globs: .None
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "file-owner"
+                files: .Some(["src/app/main.py"])
+                owned_globs: .None
+                dependencies: .None
+            }
+        ]
+        let rrp = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: real_prefix
+            active_locks: .None
+        })
+        assert(rrp.ok && !rrp.disjoint_verified && rrp.overlap_count == 1)
+    }
+}
+
+test "empty-set and degenerate path handling" {
+    provide { std.sys.Host } {
+        let empty_lanes: Vec<LaneInput> = []
+        let r0 = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: empty_lanes
+            active_locks: .None
+        })
+        assert(r0.ok)
+        assert(r0.lane_count == 0)
+        assert(r0.disjoint_verified)
+        assert(r0.overlap_count == 0)
+        assert(r0.lock_conflicts.len() == 0)
+        assert(r0.merge_conflict_count == 0)
+
+        let empty_owned: Vec<LaneInput> = [
+            LaneInput {
+                slot: "empty-a"
+                files: .None
+                owned_globs: .None
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "empty-b"
+                files: .Some(["", "   ", "/", "./"])
+                owned_globs: .Some([])
+                dependencies: .None
+            }
+        ]
+        let r1 = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: empty_owned
+            active_locks: .Some([])
+        })
+        assert(r1.ok)
+        assert(r1.lane_count == 2)
+        assert(r1.disjoint_verified)
+        assert(r1.overlap_count == 0)
+        assert(r1.lock_conflicts.len() == 0)
+    }
+}
+
+test "strict disjoint proof with mixed exact, dir, glob, and self-owned locks" {
+    provide { std.sys.Host } {
+        let lanes: Vec<LaneInput> = [
+            LaneInput {
+                slot: "l1"
+                files: .Some(["src/app/a.py", "src/foo/"])
+                owned_globs: .Some(["tests/app/**/*.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "l2"
+                files: .Some(["src/app2/b.py", "src/foo_bar/"])
+                owned_globs: .Some(["tests/app2/**/*.py"])
+                dependencies: .None
+            }
+            LaneInput {
+                slot: "l3"
+                files: .Some(["docs/guide.md"])
+                owned_globs: .Some(["scripts/*.sh"])
+                dependencies: .None
+            }
+        ]
+        let locks: Vec<ActiveLockInput> = [
+            ActiveLockInput { path: "src/app/a.py", owner: "l1" }
+            ActiveLockInput { path: "src/app2/b.py", owner: "l2" }
+            ActiveLockInput { path: "docs/guide.md", owner: "l3" }
+        ]
+        let resp = arbitrate_lanes(ArbitrateRequest {
+            op: "arbitrate"
+            lanes: lanes
+            active_locks: .Some(locks)
+        })
+        assert(resp.ok)
+        assert(resp.lane_count == 3)
+        assert(resp.disjoint_verified)
+        assert(resp.overlap_count == 0)
+        assert(resp.lock_conflicts.len() == 0)
+        assert(resp.merge_conflict_count == 0)
+    }
+}

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-import re
 from typing import Any
 
 from .evaluator_jev import JevSemanticEvaluator
@@ -34,6 +35,34 @@ def _slug_for_path(rel_path: str) -> str:
     return slug[:32] or "repo"
 
 
+def _is_safe_relative_path(raw_path: Any) -> bool:
+    if not isinstance(raw_path, str):
+        return False
+    stripped = raw_path.strip()
+    if not stripped or "\x00" in stripped:
+        return False
+    if stripped.startswith(("/", "\\")):
+        return False
+    if len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha():
+        return False
+    segments = re.split(r"[/\\]", stripped)
+    return ".." not in segments
+
+
+def _is_protected_confidence(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    try:
+        conf = float(value)
+    except (TypeError, ValueError):
+        return True
+    if not math.isfinite(conf):
+        return True
+    if conf < 0.0 or conf > 1.0:
+        return True
+    return conf >= 0.50
+
+
 def classify_three_buckets(
     judgments: Sequence[SemanticJudgment],
     evidence: EvidencePacket,
@@ -48,6 +77,57 @@ def classify_three_buckets(
     erosion_summaries: list[dict[str, Any]] = []
 
     for j in judgments:
+        if not isinstance(j, SemanticJudgment):
+            if isinstance(j, Mapping):
+                try:
+                    j = SemanticJudgment.from_mapping(j)
+                except (TypeError, ValueError, KeyError):
+                    bucket_a.append(
+                        {
+                            "bucket": BUCKET_KEEP_REAL_INVARIANT,
+                            "protected": True,
+                            "path": str(j.get("path", "")),
+                            "start_line": j.get("start_line", 0),
+                            "end_line": j.get("end_line", 0),
+                            "excerpt": str(j.get("excerpt", "")),
+                            "rationale": "fail-closed: malformed judgment mapping",
+                            "judgment_id": str(j.get("judgment_id", "")),
+                            "security_invariant_confidence": 1.0,
+                        }
+                    )
+                    continue
+            else:
+                bucket_a.append(
+                    {
+                        "bucket": BUCKET_KEEP_REAL_INVARIANT,
+                        "protected": True,
+                        "path": "",
+                        "start_line": 0,
+                        "end_line": 0,
+                        "excerpt": "",
+                        "rationale": "fail-closed: non-mapping judgment item",
+                        "judgment_id": "",
+                        "security_invariant_confidence": 1.0,
+                    }
+                )
+                continue
+
+        if not _is_safe_relative_path(j.path):
+            bucket_a.append(
+                {
+                    "bucket": BUCKET_KEEP_REAL_INVARIANT,
+                    "protected": True,
+                    "path": j.path,
+                    "start_line": j.start_line,
+                    "end_line": j.end_line,
+                    "excerpt": j.excerpt,
+                    "rationale": "fail-closed: blank or traversal path",
+                    "judgment_id": j.judgment_id,
+                    "security_invariant_confidence": j.security_invariant_confidence,
+                }
+            )
+            continue
+
         if j.intent_erosion_summary:
             erosion_summaries.append(
                 {
@@ -59,7 +139,9 @@ def classify_three_buckets(
             )
 
         # Fail-closed Bucket A protection: security invariants NEVER enter Bucket B.
-        if j.is_real_security_invariant or j.security_invariant_confidence >= 0.50:
+        if bool(j.is_real_security_invariant) or _is_protected_confidence(
+            j.security_invariant_confidence
+        ):
             bucket_a.append(
                 {
                     "bucket": BUCKET_KEEP_REAL_INVARIANT,
@@ -235,6 +317,8 @@ def _compute_exorcism_score(
 def _coerce_judgment(item: SemanticJudgment | Mapping[str, Any]) -> SemanticJudgment:
     if isinstance(item, SemanticJudgment):
         return item
+    if not isinstance(item, Mapping):
+        raise TypeError("Invalid judgment item: expected SemanticJudgment or Mapping")
     return SemanticJudgment.from_mapping(item)
 
 

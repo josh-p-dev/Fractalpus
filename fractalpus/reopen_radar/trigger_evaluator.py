@@ -345,6 +345,8 @@ def collect_wave_telemetry(
 
     if overrides:
         for key, value in overrides.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                continue
             merged_overrides[str(key)] = value
 
     snapshot, base_sources = collect_telemetry_snapshot(
@@ -423,14 +425,33 @@ class ReopenUnlockReceipt:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ReopenUnlockReceipt:
+        if not isinstance(data, Mapping):
+            raise TypeError("ReopenUnlockReceipt payload must be a mapping")
+        receipt_id = str(data.get("receipt_id") or "").strip()
+        hypothesis_id = str(data.get("hypothesis_id") or "").strip()
+        evaluated_at_utc = str(data.get("evaluated_at_utc") or "").strip()
+        if not receipt_id or not hypothesis_id or not evaluated_at_utc:
+            raise ValueError(
+                "ReopenUnlockReceipt requires non-empty receipt_id, hypothesis_id, and evaluated_at_utc"
+            )
+        raw_conditions = data.get("matched_conditions")
+        matched_conditions: tuple[dict[str, Any], ...] = (
+            tuple(dict(item) for item in raw_conditions if isinstance(item, Mapping))
+            if isinstance(raw_conditions, (list, tuple))
+            else ()
+        )
+        raw_measurements = data.get("measurements")
+        measurements = (
+            dict(raw_measurements) if isinstance(raw_measurements, Mapping) else {}
+        )
         return cls(
-            receipt_id=str(data["receipt_id"]),
-            hypothesis_id=str(data["hypothesis_id"]),
-            evaluated_at_utc=str(data["evaluated_at_utc"]),
+            receipt_id=receipt_id,
+            hypothesis_id=hypothesis_id,
+            evaluated_at_utc=evaluated_at_utc,
             previous_status=str(data.get("previous_status", "dormant")),
             new_status=str(data.get("new_status", "reopened_for_trial")),
-            matched_conditions=tuple(data.get("matched_conditions") or ()),
-            measurements=dict(data.get("measurements") or {}),
+            matched_conditions=matched_conditions,
+            measurements=measurements,
             evidence_citations=tuple(str(c) for c in (data.get("evidence_citations") or ())),
             source_paths=tuple(str(p) for p in (data.get("source_paths") or ())),
             summary=str(data.get("summary", "")),

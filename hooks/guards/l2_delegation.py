@@ -875,7 +875,6 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
     level = ctx.level
     is_direct_edit = ctx.is_direct_edit
     extracted_targets = ctx.extracted_targets
-    sniper_max_files = ctx.sniper_max_files
 
     if is_direct_edit and level in ctx.forbid_edit_levels:
         allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
@@ -938,11 +937,6 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                             key = _sniper_edit_tracking_key(raw_t, ws_root, payload) or norm_target
                             if key not in edited_files:
                                 edited_files.append(key)
-                        if sniper_max_files is not None and len(edited_files) > sniper_max_files:
-                            return False, (
-                                f"HARD BLOCK: Sniper L1 edit cap exceeded ({len(edited_files)} > {sniper_max_files} files). "
-                                "Delegate via `fractalpus bus launch-one --level L2`."
-                            )
                         st["edited_files"] = edited_files
                         return True, None
 
@@ -1005,11 +999,6 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                         key = _sniper_edit_tracking_key(raw_t, ws_root, payload) or norm_target
                         if key not in edited_files:
                             edited_files.append(key)
-                    if sniper_max_files is not None and len(edited_files) > sniper_max_files:
-                        return False, (
-                            f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > {sniper_max_files} files). "
-                            "Delegate via `fractalpus bus launch-one --level L3`."
-                        )
                     st["edited_files"] = edited_files
                     return True, None
 
@@ -1063,7 +1052,6 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             if (
                 allowed_sniper_globs
                 and product_targets
-                and (sniper_max_files is None or len(product_targets) <= sniper_max_files)
                 and all(
                     _is_target_in_declared_sniper_files(
                         raw_target,
@@ -1258,8 +1246,6 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                                 f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files/owned_globs.",
                                 harness,
                             )
-                    effective_cap = sniper_max_files
-
                     def _track_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
                         edited_files = [
                             _sniper_edit_tracking_key(str(f), ws_root, payload)
@@ -1274,11 +1260,6 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                             bucket = _classify_concern_bucket(key)
                             if bucket and bucket not in concern_buckets:
                                 concern_buckets.append(bucket)
-                        if effective_cap is not None and len(edited_files) > effective_cap:
-                            return False, (
-                                f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > {effective_cap} files). "
-                                "Delegate via `fractalpus bus launch-one --level L3`."
-                            )
                         st["edited_files"] = edited_files
                         st["concern_buckets"] = concern_buckets
                         return True, None

@@ -540,8 +540,8 @@ def build_resurrection_plan(
         except OSError as exc:
             return (path, None, exc)
 
-    if len(state_files) >= 32:
-        io_workers = max(2, int(os.cpu_count() or 2))
+    if len(state_files) > 1:
+        io_workers = min(len(state_files), max(2, int(os.cpu_count() or 2)))
         with concurrent.futures.ThreadPoolExecutor(max_workers=io_workers) as pool:
             loaded_cards = list(pool.map(_read_card, state_files))
     else:

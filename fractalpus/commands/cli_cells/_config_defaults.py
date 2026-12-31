@@ -122,7 +122,7 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "max_workers_per_l2": None,
         "max_parallel_l3_per_l2": None,
         "max_subagents_per_l3": None,
-        "l2_direct_edit_soft_limit": 2,
+        "l2_direct_edit_soft_limit": 0,
         "l2_enforce_mode": "nudge",
     },
     "planning": {

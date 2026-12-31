@@ -129,11 +129,14 @@ def load_fleet_repos(
     return result
 
 
+_PRUNE_WALK_DIRS = frozenset({"worktrees", ".worktrees", ".git", "__pycache__", "node_modules"})
+
+
 def scan_nul_corrupted_files(repo_path: Path) -> list[str]:
     """Recursively scan ``.ops/`` and ``.fractalpus/`` for files containing NUL bytes.
 
-    Skips known binary media/archive extensions and returns sorted POSIX-style
-    relative paths.
+    Skips known binary media/archive extensions as well as nested worktree and
+    cache directories, and returns sorted POSIX-style relative paths.
     """
     root = Path(repo_path)
     corrupted: list[str] = []
@@ -141,17 +144,19 @@ def scan_nul_corrupted_files(repo_path: Path) -> list[str]:
         base = root / subdir
         if not base.is_dir():
             continue
-        for entry in base.rglob("*"):
-            if not entry.is_file():
-                continue
-            if entry.suffix.lower() in _BINARY_SKIP_SUFFIXES:
-                continue
-            try:
-                data = entry.read_bytes()
-            except OSError:
-                continue
-            if b"\x00" in data:
-                corrupted.append(entry.relative_to(root).as_posix())
+        for dirpath, dirnames, filenames in os.walk(base, topdown=True):
+            dirnames[:] = [d for d in dirnames if d not in _PRUNE_WALK_DIRS]
+            parent = Path(dirpath)
+            for fname in filenames:
+                entry = parent / fname
+                if entry.suffix.lower() in _BINARY_SKIP_SUFFIXES:
+                    continue
+                try:
+                    data = entry.read_bytes()
+                except OSError:
+                    continue
+                if b"\x00" in data:
+                    corrupted.append(entry.relative_to(root).as_posix())
     corrupted.sort()
     return corrupted
 

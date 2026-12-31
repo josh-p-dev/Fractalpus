@@ -511,9 +511,13 @@ def _paths_overlap(a: Path, b: Path) -> bool:
         return False
 
 
+_PRUNE_WALK_DIRS = frozenset({"worktrees", ".worktrees", ".git", "__pycache__", "node_modules"})
+
+
 def _count_files(directory: Path) -> int:
     total = 0
-    for _, _, files in os.walk(directory):
+    for _, dirnames, files in os.walk(directory, topdown=True):
+        dirnames[:] = [d for d in dirnames if d not in _PRUNE_WALK_DIRS]
         total += len(files)
     return total
 

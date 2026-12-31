@@ -35,6 +35,7 @@ class WindowsReadinessSnapshot:
     gh_cli_available: bool
     orchestrator_exportable: bool
     yield_gate_ready: bool = True
+    focus_guard_ready: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -162,6 +163,25 @@ def probe_windows_readiness(
     except Exception:  # noqa: BLE001 - best-effort readiness check
         yield_gate_ok = False
 
+    try:
+        from fractalpus.ghost_hands.native_focus_guard_bridge import (
+            evaluate_focus_guard,
+        )
+
+        fg_verdict = evaluate_focus_guard(
+            {
+                "seat_id": "probe",
+                "lease_owner": "probe",
+                "requested_at_ms": 5000,
+                "last_human_input_ms": 1000,
+                "cooldown_ms": 2000,
+                "requires_focus": False,
+            }
+        )
+        focus_guard_ok = bool(fg_verdict.get("ok") and fg_verdict.get("allow"))
+    except Exception:  # noqa: BLE001 - best-effort readiness check
+        focus_guard_ok = False
+
     return WindowsReadinessSnapshot(
         platform=sys.platform,
         cpu_count=max(1, os.cpu_count() or 1),
@@ -171,4 +191,5 @@ def probe_windows_readiness(
         gh_cli_available=gh_path is not None,
         orchestrator_exportable=orchestrator_ok,
         yield_gate_ready=yield_gate_ok,
+        focus_guard_ready=focus_guard_ok,
     )

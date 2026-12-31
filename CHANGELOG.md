@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.3] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 zero-popup autopilot workers, default live hot-swap upgrades with `WinError 32` neutralization, Ghost Hands Wave 1 legacy CUL naming purge, and CI facade parity & README slash syntax updates (4 merged commits since `v5.21.2`, `d3ec88d5..b61ec387`).
+
+### Fixed — P0 Autopilot Workers & Local Upgrade
+- **P0 Zero-Popup Autopilot Workers (`#5565`, `#5566`):** Installed silent `CREATE_NO_WINDOW` `Popen` guard in `daemon_supervisor.py` `-c` isolated subsystem workers, `fractalpus/__init__.py` windowless `pythonw.exe` import guard, and `release_train.py` `CREATE_NO_WINDOW` + AST gate.
+- **Default Live Hot-Swap Upgrade (`#5560`, `#5563`):** `fractalpus upgrade --local-main` now hot-swaps live by default without deferring behind active shifts, neutralizes `WinError 32` shadow locks, and discovers all host Pythons including `Python313`.
+
+### Changed — Ghost Hands & CI / Docs
+- **Ghost Hands Wave 1 (`W1-2`, `#5530`):** 100% legacy CUL naming purge & `runtime.py` stub cleanup.
+- **CI Facade Parity & README Slash Syntax (`#5562`, `#5564`):** Replaced 400-LOC cement checks with facade parity verification and updated README feedback slash syntax.
+
 ## [5.21.2] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the P0 Zero-Popup Windows Native Cure for Blood `fractalpus-nativew.exe` (1 merged commit since `v5.21.1`, `1a3d5b31..77d48146`).

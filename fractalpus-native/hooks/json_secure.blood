@@ -910,22 +910,58 @@ priv fn format_post_tool_response(additional_context: str, comms_push_json: str,
 
 /// Pure (`needs {}`) PreInvocation JSON formatter.
 priv fn format_pre_invocation_response(msg: str, harness: Harness) -> str {
-    if msg.is_empty() {
+    format_pre_invocation_response_with_prompt(msg, "", "", harness)
+}
+
+/// Pure (`needs {}`) PreInvocation JSON formatter with optional Prompt Vault step.
+priv fn format_pre_invocation_response_with_prompt(
+    msg: str,
+    pv_msg: str,
+    pv_user_md: str,
+    harness: Harness,
+) -> str {
+    if msg.is_empty() && pv_msg.is_empty() {
         return "{}"
     }
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_byte(123)
     if is_codex_or_claude(harness) {
+        let combined = if !msg.is_empty() && !pv_msg.is_empty() {
+            "$msg\n\n$pv_msg"
+        } else if !msg.is_empty() {
+            msg
+        } else {
+            pv_msg
+        }
         out.push_str("\"hookSpecificOutput\":{")
         push_json_str_field(mut out, true, "hookEventName", "PreInvocation")
-        push_json_str_field(mut out, false, "additionalContext", msg)
+        push_json_str_field(mut out, false, "additionalContext", combined)
         out.push_byte(125)
-        push_json_str_field(mut out, false, "systemMessage", msg)
-        push_json_str_field(mut out, false, "additionalContext", msg)
+        push_json_str_field(mut out, false, "systemMessage", combined)
+        push_json_str_field(mut out, false, "additionalContext", combined)
     } else {
-        out.push_str("\"injectSteps\":[{\"systemMessage\":{")
-        push_json_str_field(mut out, true, "systemMessage", msg)
-        out.push_str("}}],\"terminationBehavior\":\"\"")
+        out.push_str("\"injectSteps\":[")
+        let first_step = true
+        if !msg.is_empty() {
+            out.push_str("{\"systemMessage\":{")
+            push_json_str_field(mut out, true, "systemMessage", msg)
+            out.push_str("}}")
+            first_step = false
+        }
+        if !pv_msg.is_empty() {
+            if !first_step {
+                out.push_byte(44)
+            }
+            out.push_str("{\"systemMessage\":{")
+            push_json_str_field(mut out, true, "systemMessage", pv_msg)
+            if !pv_user_md.is_empty() {
+                out.push_str(",\"metadata\":{")
+                push_json_str_field(mut out, true, "user_markdown", pv_user_md)
+                out.push_byte(125)
+            }
+            out.push_str("}}")
+        }
+        out.push_str("],\"terminationBehavior\":\"\"")
     }
     out.push_byte(125)
     out.to_str() ?? "{}"

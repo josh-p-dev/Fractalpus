@@ -1435,7 +1435,7 @@ priv fn run_post_tool_use() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clo
     emit_json_line("{}")
 }
 
-priv fn prepare_pre_invocation_payload(trimmed: str) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+priv fn prepare_pre_invocation_payload_with_global(trimmed: str, global_dir: str) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
     let .Some(root) = parse_json_opt(trimmed) else { return immediate_response("{}") }
     if root.is_empty() { return immediate_response("{}") }
     let event = extract_hook_event(root)
@@ -1450,13 +1450,22 @@ priv fn prepare_pre_invocation_payload(trimmed: str) -> HookDelivery needs { std
     if !stale_banner.is_empty() {
         msg = if msg.is_empty() { stale_banner } else { "$msg\n$stale_banner" }
     }
-    pending.output = format_pre_invocation_response(msg, event.harness)
+    let pv = evaluate_prompt_vault_pre_invocation(root, event, global_dir)
+    pending.output = format_pre_invocation_response_with_prompt(msg, pv.system_message, pv.user_markdown, event.harness)
     move pending
 }
 
-priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn prepare_pre_invocation_payload(trimmed: str) -> HookDelivery needs { std.sys.Fs, std.sys.Random } {
+    prepare_pre_invocation_payload_with_global(trimmed, "")
+}
+
+priv fn run_pre_invocation_with_global(global_dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     let .Some(raw) = read_stdin_text() else { return emit_json_line("{}") }
-    write_delivery(prepare_pre_invocation_payload(strip_utf8_bom(raw).trim()))
+    write_delivery(prepare_pre_invocation_payload_with_global(strip_utf8_bom(raw).trim(), global_dir))
+}
+
+priv fn run_pre_invocation() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    run_pre_invocation_with_global("")
 }
 
 test "PreInvocation: broken stdout keeps the pending L2 nudge for one successful retry" {

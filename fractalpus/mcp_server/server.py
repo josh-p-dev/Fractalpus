@@ -434,7 +434,10 @@ class MCPServer:
             return _result_response(req_id, {"tools": tools_out})
 
         if method == "resources/list":
-            return _result_response(req_id, {"resources": list_resources()})
+            self.repo_root = self._current_workspace()
+            return _result_response(
+                req_id, {"resources": list_resources(repo_root=self.repo_root)}
+            )
 
         if method == "resources/read":
             if not isinstance(params, dict):
@@ -459,7 +462,10 @@ class MCPServer:
                 return _error_response(req_id, JSONRPC_INVALID_PARAMS, str(exc))
 
         if method == "prompts/list":
-            return _result_response(req_id, {"prompts": list_prompts()})
+            self.repo_root = self._current_workspace()
+            return _result_response(
+                req_id, {"prompts": list_prompts(repo_root=self.repo_root)}
+            )
 
         if method == "prompts/get":
             if not isinstance(params, dict):

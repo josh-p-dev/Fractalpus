@@ -19,6 +19,8 @@ __all__ = [
 ]
 
 _PROMPT_KEYS: tuple[str, ...] = (
+    "lastUserInput",
+    "last_user_input",
     "prompt",
     "userPrompt",
     "user_prompt",
@@ -26,6 +28,35 @@ _PROMPT_KEYS: tuple[str, ...] = (
     "query",
     "input",
 )
+
+
+def _is_followup_invocation(payload: dict[str, Any]) -> bool:
+    """Return True when the payload represents a tool-followup invocation (> 0)."""
+    for key in ("invocationNum", "invocation_num"):
+        raw = payload.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            if int(raw) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _resolve_repo_root(payload: dict[str, Any], repo_root: Path | None) -> Path:
+    """Resolve repo root from explicit argument, payload cwd/workspacePaths, or cwd."""
+    if repo_root is not None:
+        return Path(repo_root)
+    raw_cwd = payload.get("cwd")
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        return Path(raw_cwd.strip())
+    workspace_paths = payload.get("workspacePaths")
+    if isinstance(workspace_paths, list) and workspace_paths:
+        first = workspace_paths[0]
+        if isinstance(first, str) and first.strip():
+            return Path(first.strip())
+    return Path.cwd()
 
 
 def _extract_text_from_content(content: Any) -> str:
@@ -96,12 +127,15 @@ def run_cell(payload: dict[str, Any], repo_root: Path | None = None) -> dict[str
         if not isinstance(payload, dict):
             return {}
 
+        if _is_followup_invocation(payload):
+            return {}
+
         text = _extract_prompt_text(payload)
         if "@prompt:" not in text:
             return {}
 
         prompt_vault_cls, format_token_estimate = _import_prompt_vault()
-        root = Path(repo_root) if repo_root is not None else Path.cwd()
+        root = _resolve_repo_root(payload, repo_root)
         vault = prompt_vault_cls(repo_root=root)
         resolution = vault.resolve_text(text)
 
@@ -138,14 +172,28 @@ def run_cell(payload: dict[str, Any], repo_root: Path | None = None) -> dict[str
             receipt_lines.append(msg)
             context_blocks.append(msg)
 
-        system_message = "\n".join(receipt_lines).strip()
+        user_markdown = "\n".join(receipt_lines).strip()
         additional_context = "\n\n".join(context_blocks).strip()
-        if not system_message and not additional_context:
+        if not user_markdown and not additional_context:
             return {}
 
+        combined_message = (
+            f"{user_markdown}\n\n{additional_context}".strip()
+            if user_markdown and additional_context
+            else (user_markdown or additional_context)
+        )
+
         return {
-            "systemMessage": system_message,
-            "additionalContext": additional_context,
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": combined_message,
+                        "metadata": {
+                            "user_markdown": user_markdown,
+                        },
+                    }
+                }
+            ]
         }
     except Exception:  # noqa: BLE001
         return {}

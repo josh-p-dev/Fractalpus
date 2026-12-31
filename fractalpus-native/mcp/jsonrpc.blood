@@ -230,16 +230,12 @@ priv fn initialize_result_json() -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"protocolVersion\":")
     std.json.push_str(mut out, PROTOCOL_VERSION)
-    out.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}},\"serverInfo\":{\"name\":")
+    out.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false},\"prompts\":{\"listChanged\":false}},\"serverInfo\":{\"name\":")
     std.json.push_str(mut out, SERVER_NAME)
     out.push_str(",\"version\":")
     std.json.push_str(mut out, SERVER_VERSION)
     out.push_str("}}")
     out.to_str() ?? "{}"
-}
-
-priv fn resources_list_result_json() -> str {
-    "{\"resources\":[{\"uri\":\"fractalpus://ops/current\",\"name\":\"CURRENT.md\",\"mimeType\":\"text/markdown\"},{\"uri\":\"fractalpus://ops/mission\",\"name\":\"MISSION.json\",\"mimeType\":\"application/json\"},{\"uri\":\"fractalpus://federation/consent\",\"name\":\"federation_consent.json\",\"mimeType\":\"application/json\"}]}"
 }
 
 priv fn extract_numeric_id(root: std.SecureMap<str, std.json.Value>) -> Option<i64> {
@@ -396,7 +392,67 @@ pub fn handle_jsonrpc_line_session(
     }
 
     if method == "resources/list" {
-        return .Some(encode_rpc_result(id_json, resources_list_result_json()))
+        let resolved_root = match resolve_workspace_root_with_env("", session, session.env_workspace_root, session.env_repo_root) {
+            .Ok(r) => r,
+            .Err(_) => session.explicit_server_root.clone(),
+        }
+        return .Some(encode_rpc_result(id_json, mcp_pv_resources_list_json(resolved_root, session.env_prompts_global_dir)))
+    }
+
+    if method == "resources/read" {
+        let params_val = match root.get_view_str("params") {
+            .Some(pv) => {
+                if !pv.is_object() {
+                    return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "params must be an object"))
+                }
+                pv
+            },
+            .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing params object")),
+        }
+        let uri = val_get_str(params_val, "uri", "").trim()
+        if uri.is_empty() {
+            return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing or invalid resource 'uri'"))
+        }
+        let resolved_root = match resolve_workspace_root_with_env("", session, session.env_workspace_root, session.env_repo_root) {
+            .Ok(r) => r,
+            .Err(_) => session.explicit_server_root.clone(),
+        }
+        match mcp_pv_resources_read_json(resolved_root, session.env_prompts_global_dir, uri) {
+            .Some(res_json) => return .Some(encode_rpc_result(id_json, res_json)),
+            .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Unknown resource URI: $uri")),
+        }
+    }
+
+    if method == "prompts/list" {
+        let resolved_root = match resolve_workspace_root_with_env("", session, session.env_workspace_root, session.env_repo_root) {
+            .Ok(r) => r,
+            .Err(_) => session.explicit_server_root.clone(),
+        }
+        return .Some(encode_rpc_result(id_json, mcp_pv_prompts_list_json(resolved_root, session.env_prompts_global_dir)))
+    }
+
+    if method == "prompts/get" {
+        let params_val = match root.get_view_str("params") {
+            .Some(pv) => {
+                if !pv.is_object() {
+                    return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "params must be an object"))
+                }
+                pv
+            },
+            .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing params object")),
+        }
+        let name = val_get_str(params_val, "name", "").trim()
+        if name.is_empty() {
+            return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Missing or invalid prompt 'name'"))
+        }
+        let resolved_root = match resolve_workspace_root_with_env("", session, session.env_workspace_root, session.env_repo_root) {
+            .Ok(r) => r,
+            .Err(_) => session.explicit_server_root.clone(),
+        }
+        match mcp_pv_prompts_get_json(resolved_root, session.env_prompts_global_dir, name) {
+            .Some(res_json) => return .Some(encode_rpc_result(id_json, res_json)),
+            .None => return .Some(encode_rpc_error(id_json, JSONRPC_INVALID_PARAMS, "Unknown prompt: $name")),
+        }
     }
 
     if method == "tools/call" {

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -77,6 +78,7 @@ __all__ = [
     "has_routing_input",
     "route_task_neural",
     "select_adaptive_topology",
+    "validate_mesh_routing_table",
     "validate_model_allowed",
 ]
 
@@ -149,6 +151,130 @@ def validate_model_allowed(model: str, *, tier: str = "model") -> str:
     if _is_banned_model(model):
         raise ValueError(f"Banned model rejected for {tier}: {model!r}")
     return str(model).strip()
+
+
+def _validate_peer_id(peer_id: Any, *, role: str = "peer") -> str:
+    if not isinstance(peer_id, str) or not peer_id.strip():
+        raise ValueError(f"Invalid {role} ID (must be non-empty string): {peer_id!r}")
+    return peer_id.strip()
+
+
+def _validate_route_weight(weight: Any, *, src: str, dst: str) -> float:
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise ValueError(  # noqa: TRY004
+            f"Invalid route weight from {src!r} to {dst!r} (must be finite non-negative number): {weight!r}"
+        )
+    w = float(weight)
+    if math.isnan(w) or math.isinf(w) or w < 0.0:
+        raise ValueError(
+            f"Invalid route weight from {src!r} to {dst!r} (must be finite non-negative number): {weight!r}"
+        )
+    return w
+
+
+def validate_mesh_routing_table(routing_table: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a mesh routing table fail-closed against structural and graph invariants.
+
+    Accepted input shapes:
+      - ``{"peers": [...], "routes": {peer: ...}}``
+      - ``{peer: {target: weight, ...}}``
+      - ``{peer: {"routes": {target: weight, ...} | [target, ...]}}``
+      - ``{peer: [target, ...]}``
+
+    Raises ``ValueError`` on non-Mapping or empty input/peer set, non-string or
+    empty peer IDs, orphan target references, invalid weights (empty, non-numeric,
+    boolean, negative, NaN, or Inf), self-loops, or any directed routing cycle
+    detected via 3-color DFS.
+    """
+    if not isinstance(routing_table, Mapping) or not routing_table:
+        raise ValueError("routing_table must be a non-empty Mapping")
+
+    if "peers" in routing_table and "routes" in routing_table:
+        raw_peers = routing_table["peers"]
+        raw_routes = routing_table["routes"]
+        if not isinstance(raw_peers, Sequence) or isinstance(raw_peers, (str, bytes)) or not raw_peers:
+            raise ValueError("routing_table['peers'] must be a non-empty sequence")
+        if not isinstance(raw_routes, Mapping):
+            raise ValueError("routing_table['routes'] must be a Mapping")
+        peers: set[str] = {_validate_peer_id(p, role="peer") for p in raw_peers}
+        route_map: Mapping[Any, Any] = raw_routes
+        for src in route_map:
+            src_id = _validate_peer_id(src, role="source peer")
+            if src_id not in peers:
+                raise ValueError(f"Unknown source peer not in declared peer set: {src_id!r}")
+    else:
+        peers = {_validate_peer_id(k, role="peer") for k in routing_table}
+        route_map = routing_table
+
+    if not peers:
+        raise ValueError("routing_table must declare at least one peer")
+
+    normalized: dict[str, dict[str, float]] = {p: {} for p in sorted(peers)}
+    edge_count = 0
+
+    for raw_src, raw_targets in route_map.items():
+        src = _validate_peer_id(raw_src, role="source peer")
+        if isinstance(raw_targets, Mapping) and "routes" in raw_targets:
+            targets_obj = raw_targets["routes"]
+        else:
+            targets_obj = raw_targets
+
+        if isinstance(targets_obj, Mapping):
+            for raw_dst, raw_weight in targets_obj.items():
+                dst = _validate_peer_id(raw_dst, role="target peer")
+                if dst not in peers:
+                    raise ValueError(
+                        f"Orphan target peer {dst!r} referenced by {src!r} is not in declared peer set"
+                    )
+                if dst == src:
+                    raise ValueError(f"Self-loop detected on peer {src!r}")
+                if raw_weight is None or (isinstance(raw_weight, str) and not raw_weight.strip()):
+                    raise ValueError(
+                        f"Empty route weight from {src!r} to {dst!r}: {raw_weight!r}"
+                    )
+                w = _validate_route_weight(raw_weight, src=src, dst=dst)
+                normalized[src][dst] = w
+                edge_count += 1
+        elif isinstance(targets_obj, Sequence) and not isinstance(targets_obj, (str, bytes)):
+            for raw_dst in targets_obj:
+                dst = _validate_peer_id(raw_dst, role="target peer")
+                if dst not in peers:
+                    raise ValueError(
+                        f"Orphan target peer {dst!r} referenced by {src!r} is not in declared peer set"
+                    )
+                if dst == src:
+                    raise ValueError(f"Self-loop detected on peer {src!r}")
+                if dst not in normalized[src]:
+                    normalized[src][dst] = 1.0
+                    edge_count += 1
+        else:
+            raise ValueError(  # noqa: TRY004
+                f"Invalid route entries for peer {src!r}: expected Mapping or Sequence, got {type(targets_obj).__name__}"
+            )
+
+    # 3-color DFS cycle detection: 0 = white (unvisited), 1 = gray (visiting), 2 = black (done)
+    color: dict[str, int] = {p: 0 for p in normalized}
+
+    def _dfs(node: str) -> None:
+        color[node] = 1
+        for nxt in normalized[node]:
+            nxt_color = color[nxt]
+            if nxt_color == 1:
+                raise ValueError(f"Directed routing cycle detected involving {node!r} -> {nxt!r}")
+            if nxt_color == 0:
+                _dfs(nxt)
+        color[node] = 2
+
+    for peer in normalized:
+        if color[peer] == 0:
+            _dfs(peer)
+
+    return {
+        "valid": True,
+        "peer_count": len(peers),
+        "edge_count": edge_count,
+        "normalized_routes": normalized,
+    }
 
 
 _MODEL_OVERRIDE_FIELDS: tuple[str, ...] = (
@@ -310,6 +436,8 @@ def select_adaptive_topology(
         coupling_score = float(raw_coupling)
     else:
         coupling_score = float(topo_features.get("coupling_score", 0.0))
+    if not math.isfinite(coupling_score):
+        raise ValueError(f"coupling_score must be finite, got {coupling_score!r}")
 
     shared_contracts = _parse_int_or_len(task.get("shared_contracts", 0))
     cross_subsystem_deps = _parse_int_or_len(

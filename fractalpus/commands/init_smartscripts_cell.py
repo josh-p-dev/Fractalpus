@@ -429,7 +429,6 @@ def _apply_post_init_keys_and_playbook(repo_dir: Path, *, is_json: bool) -> None
     """Fast (<5ms), zero-network, fail-soft key gitignore, playbook & status step."""
     try:
         from fractalpus.polyglot_onboard import (
-            RECOMMENDED_KEYS_SETUP_COMMAND,
             check_recommended_keys_presence,
             ensure_ghost_hands_gitignore,
         )
@@ -462,9 +461,9 @@ def _apply_post_init_keys_and_playbook(repo_dir: Path, *, is_json: bool) -> None
                 if not ok
             ]
             print(
-                f"[Keys] Optional: {', '.join(missing_names)} not set yet "
-                f"(offline fallback works out of the box). To add keys later, run: "
-                f"{RECOMMENDED_KEYS_SETUP_COMMAND}"
+                f"[Keys] Fractalpus works $0 out-of-the-box without API keys "
+                f"(optional: {', '.join(missing_names)} not set). "
+                "Add them anytime with '/setup-keys' or 'fractalpus keys set --both --prompt'."
             )
     except Exception:
         pass

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
 import re
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,10 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 _RECOMMENDED_PREFIX = "(Recommended) "
 _SMARTSCRIPT_SUFFIXES = {".json", ".yaml", ".yml", ".py"}
 _MAX_SCAR_TITLES = 12
+_ONBOARDING_SKILLS = {"init-org", "init", "fractalpus"}
+_WORKSPACE_SUBDIRS = ("crates", "packages", "apps", "services", "fractalpus-native", "src")
+_CAPABILITY_LEDGER_TAIL_BYTES = 256 * 1024
+_FAILED_OUTCOMES = {"failed", "fail", "error", "ineffective", "timeout", "blocked"}
 
 
 def _strip_recommended(value: str) -> str:
@@ -32,7 +38,7 @@ def _normalize_skill_name(skill_name: str) -> str:
 
 def _detect_languages(repo_root: Path) -> list[str]:
     languages: list[str] = []
-    markers: list[tuple[str, str]] = [
+    root_markers: list[tuple[str, str]] = [
         ("pyproject.toml", "Python"),
         ("setup.py", "Python"),
         ("Cargo.toml", "Rust"),
@@ -41,14 +47,44 @@ def _detect_languages(repo_root: Path) -> list[str]:
         ("go.mod", "Go"),
         ("Makefile", "C/Make"),
     ]
-    for filename, lang in markers:
+    workspace_markers: list[tuple[str, str]] = [
+        ("Cargo.toml", "Rust"),
+        ("pyproject.toml", "Python"),
+        ("package.json", "Node/TypeScript"),
+        ("tsconfig.json", "Node/TypeScript"),
+        ("go.mod", "Go"),
+    ]
+
+    for filename, lang in root_markers:
         if (repo_root / filename).exists() and lang not in languages:
             languages.append(lang)
 
-    if "Blood" not in languages and (
-        any(repo_root.glob("*.blood"))
-        or ((repo_root / "src").is_dir() and any((repo_root / "src").rglob("*.blood")))
-    ):
+    blood_found = any(repo_root.glob("*.blood"))
+
+    scan_dirs: list[Path] = []
+    for subdir_name in _WORKSPACE_SUBDIRS:
+        ws_dir = repo_root / subdir_name
+        if not ws_dir.is_dir():
+            continue
+        scan_dirs.append(ws_dir)
+        try:
+            for child in ws_dir.iterdir():
+                if child.is_dir() and not child.name.startswith("."):
+                    scan_dirs.append(child)
+        except OSError:
+            continue
+
+    for directory in scan_dirs:
+        for filename, lang in workspace_markers:
+            if lang not in languages and (directory / filename).exists():
+                languages.append(lang)
+        if not blood_found and any(directory.glob("*.blood")):
+            blood_found = True
+
+    if not blood_found and (repo_root / "src").is_dir():
+        blood_found = any((repo_root / "src").rglob("*.blood"))
+
+    if blood_found and "Blood" not in languages:
         languages.append("Blood")
 
     return languages
@@ -83,6 +119,56 @@ def _metadata_version() -> str:
         return "unknown"
 
 
+def _extract_scar_title(item: Any) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("title", "name", "summary", "scar", "slug", "id"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _extract_scars_from_json(path: Path) -> tuple[int, list[str]]:
+    if not path.is_file():
+        return 0, []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return 0, []
+
+    items: list[Any] = []
+    explicit_count = 0
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        for count_key in ("count", "total", "total_scars"):
+            raw_count = data.get(count_key)
+            if isinstance(raw_count, int) and raw_count > explicit_count:
+                explicit_count = raw_count
+        for list_key in ("scars", "items", "entries", "triaged", "records"):
+            raw_list = data.get(list_key)
+            if isinstance(raw_list, list):
+                items = raw_list
+                break
+        if not items and not explicit_count:
+            # Mapping of scar_id -> scar dict/str
+            for k, v in data.items():
+                if isinstance(v, (dict, str)):
+                    items.append(v if _extract_scar_title(v) else str(k))
+
+    titles: list[str] = []
+    for item in items:
+        if len(titles) >= _MAX_SCAR_TITLES:
+            break
+        title = _extract_scar_title(item)
+        if title and title not in titles:
+            titles.append(title)
+
+    return max(explicit_count, len(items)), titles
+
+
 def _scan_scars(ops_dir: Path) -> tuple[int, list[str]]:
     count = 0
     titles: list[str] = []
@@ -112,40 +198,130 @@ def _scan_scars(ops_dir: Path) -> tuple[int, list[str]]:
         except OSError:
             pass
 
+    for json_path in (
+        ops_dir / "rsi" / "scars_triaged_latest.json",
+        ops_dir / "rsi" / "astra_witness_scars.json",
+        ops_dir / "graveyard_scars_index.json",
+    ):
+        json_count, json_titles = _extract_scars_from_json(json_path)
+        if json_count:
+            count = max(count, json_count) if count else json_count
+        for t in json_titles:
+            if len(titles) >= _MAX_SCAR_TITLES:
+                break
+            if t not in titles:
+                titles.append(t)
+
     return count, titles
+
+
+def _count_capability_ledger_friction(ledger_path: Path) -> int:
+    if not ledger_path.is_file():
+        return 0
+    try:
+        size = ledger_path.stat().st_size
+        with ledger_path.open("rb") as fh:
+            if size > _CAPABILITY_LEDGER_TAIL_BYTES:
+                fh.seek(size - _CAPABILITY_LEDGER_TAIL_BYTES)
+                raw = fh.read()
+                # Drop potentially truncated first line
+                nl = raw.find(b"\n")
+                raw = raw[nl + 1 :] if nl != -1 else b""
+            else:
+                raw = fh.read()
+    except OSError:
+        return 0
+
+    count = 0
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            entry = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if (
+            entry.get("ok") is False
+            or entry.get("success") is False
+            or entry.get("effective") is False
+            or entry.get("failed") is True
+            or str(entry.get("status", "")).strip().lower() in _FAILED_OUTCOMES
+            or str(entry.get("outcome", "")).strip().lower() in _FAILED_OUTCOMES
+        ):
+            count += 1
+    return count
 
 
 def _count_friction_events(ops_dir: Path) -> int:
     total = 0
     if not ops_dir.is_dir():
         return 0
-    for pattern in ("friction*.jsonl", "hook_events*.jsonl"):
+    seen: set[Path] = set()
+    for pattern in ("friction*.jsonl", "hook_events*.jsonl", "hook_watchdog_events.jsonl"):
         for path in sorted(ops_dir.glob(pattern)):
-            if not path.is_file():
+            if not path.is_file() or path in seen:
                 continue
+            seen.add(path)
             try:
                 with path.open("r", encoding="utf-8", errors="replace") as fh:
                     total += sum(1 for line in fh if line.strip())
             except OSError:
                 continue
+
+    total += _count_capability_ledger_friction(ops_dir / "capability_ledger.jsonl")
     return total
 
 
 def _count_smartscripts(repo_root: Path, ops_dir: Path) -> int:
-    total = 0
+    file_total = 0
+    registry_total = 0
     for directory in (repo_root / "smartscripts", ops_dir / "smartscripts"):
         if not directory.is_dir():
             continue
         for entry in directory.iterdir():
-            if entry.is_file() and entry.suffix.lower() in _SMARTSCRIPT_SUFFIXES:
-                total += 1
-    return total
+            if entry.is_file():
+                if entry.name == "registry.json":
+                    try:
+                        data = json.loads(entry.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(data, list):
+                            registry_total += len(data)
+                        elif isinstance(data, dict):
+                            for key in ("scripts", "smartscripts", "entries", "items"):
+                                if isinstance(data.get(key), list):
+                                    registry_total += len(data[key])
+                                    break
+                            else:
+                                registry_total += len(data)
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                elif entry.suffix.lower() in _SMARTSCRIPT_SUFFIXES:
+                    file_total += 1
+            elif entry.is_dir() and not entry.name.startswith("."):
+                try:
+                    if any(
+                        sub.is_file() and sub.suffix.lower() in _SMARTSCRIPT_SUFFIXES
+                        for sub in entry.iterdir()
+                    ):
+                        file_total += 1
+                except OSError:
+                    continue
+    return max(file_total, registry_total)
 
 
 def _count_shift_handoffs(ops_dir: Path) -> int:
     if not ops_dir.is_dir():
         return 0
-    return sum(1 for p in ops_dir.glob("*HANDOFF*") if p.is_file())
+    total = sum(1 for p in ops_dir.glob("*HANDOFF*") if p.is_file())
+    handoffs_dir = ops_dir / "handoffs"
+    if handoffs_dir.is_dir():
+        try:
+            total += sum(1 for p in handoffs_dir.iterdir() if p.is_file())
+        except OSError:
+            pass
+    return total
 
 
 def _read_config_defaults(repo_root: Path, ops_dir: Path) -> tuple[str, str]:
@@ -174,40 +350,111 @@ def _read_config_defaults(repo_root: Path, ops_dir: Path) -> tuple[str, str]:
     return active_gear, autonomy_profile
 
 
-def _inspect_git(repo_root: Path) -> tuple[int, str]:
-    recent_commit_count = 0
-    active_branch = "unknown"
-    kw = windows_silent_subprocess_kwargs()
+def _detect_env_key_configured(repo_root: Path, key_name: str) -> bool:
+    """Return True if key_name is non-empty in environment or repo .env without exposing values."""
+    if os.environ.get(key_name, "").strip():
+        return True
+
+    env_path = repo_root / ".env"
+    if not env_path.is_file():
+        return False
 
     try:
-        branch_res = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            if "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            if name.strip() == key_name:
+                cleaned = value.strip().strip("'\"")
+                if cleaned:
+                    return True
+    except OSError:
+        return False
+
+    return False
+
+
+def _inspect_git(repo_root: Path) -> tuple[int, str, bool, list[str]]:
+    recent_commit_count = 0
+    active_branch = "unknown"
+    has_remote = False
+    hot_modules: list[str] = []
+    kw = windows_silent_subprocess_kwargs()
+
+    is_git_repo = False
+    try:
+        status_res = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain=v2", "--branch"],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
             **kw,
         )
-        if branch_res.returncode == 0 and branch_res.stdout.strip():
-            active_branch = branch_res.stdout.strip()
+        if status_res.returncode == 0:
+            is_git_repo = True
+            for line in status_res.stdout.splitlines():
+                if line.startswith("# branch.head "):
+                    branch_val = line[len("# branch.head ") :].strip()
+                    if branch_val:
+                        active_branch = branch_val
+                elif line.startswith("# branch.upstream ") and line[len("# branch.upstream ") :].strip():
+                    has_remote = True
     except (OSError, subprocess.SubprocessError):
         pass
+
+    if not is_git_repo:
+        return recent_commit_count, active_branch, has_remote, hot_modules
+
+    if not has_remote:
+        try:
+            remote_res = subprocess.run(
+                ["git", "-C", str(repo_root), "remote"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                **kw,
+            )
+            if remote_res.returncode == 0 and remote_res.stdout.strip():
+                has_remote = True
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     try:
         log_res = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-list", "--count", "HEAD"],
+            ["git", "-C", str(repo_root), "log", "-n", "12", "--name-only", "--format====%h|%s"],
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
             **kw,
         )
-        if log_res.returncode == 0 and log_res.stdout.strip().isdigit():
-            recent_commit_count = int(log_res.stdout.strip())
+        if log_res.returncode == 0 and log_res.stdout:
+            dir_counts: Counter[str] = Counter()
+            for raw_line in log_res.stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("==="):
+                    recent_commit_count += 1
+                    continue
+                rel = line.replace("\\", "/")
+                if "/" not in rel:
+                    continue
+                top_dir = rel.split("/", 1)[0].strip()
+                if top_dir:
+                    dir_counts[top_dir] += 1
+            hot_modules = [d for d, _ in dir_counts.most_common(5)]
     except (OSError, subprocess.SubprocessError):
         pass
 
-    return recent_commit_count, active_branch
+    return recent_commit_count, active_branch, has_remote, hot_modules
 
 
 @dataclass(frozen=True)
@@ -226,6 +473,12 @@ class ProjectContext:
     autonomy_profile: str = "balanced"
     recent_commit_count: int = 0
     active_branch: str = "unknown"
+    is_greenfield: bool = False
+    has_remote: bool = False
+    has_ops_config: bool = False
+    openrouter_key_configured: bool = False
+    jev_key_configured: bool = False
+    hot_modules: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -241,6 +494,12 @@ class ProjectContext:
             "autonomy_profile": self.autonomy_profile,
             "recent_commit_count": self.recent_commit_count,
             "active_branch": self.active_branch,
+            "is_greenfield": self.is_greenfield,
+            "has_remote": self.has_remote,
+            "has_ops_config": self.has_ops_config,
+            "openrouter_key_configured": self.openrouter_key_configured,
+            "jev_key_configured": self.jev_key_configured,
+            "hot_modules": list(self.hot_modules),
         }
 
 
@@ -256,7 +515,11 @@ def inspect_project_context(repo_root: Path) -> ProjectContext:
     smartscripts_count = _count_smartscripts(root, ops_dir)
     shift_handoffs_count = _count_shift_handoffs(ops_dir)
     active_gear, autonomy_profile = _read_config_defaults(root, ops_dir)
-    recent_commit_count, active_branch = _inspect_git(root)
+    recent_commit_count, active_branch, has_remote, hot_modules = _inspect_git(root)
+    is_greenfield = recent_commit_count == 0
+    has_ops_config = (ops_dir / "fractalpus.json").is_file()
+    openrouter_key_configured = _detect_env_key_configured(root, "OPENROUTER_API_KEY")
+    jev_key_configured = _detect_env_key_configured(root, "JEV_API_KEY")
 
     return ProjectContext(
         repo_name=root.name,
@@ -271,6 +534,12 @@ def inspect_project_context(repo_root: Path) -> ProjectContext:
         autonomy_profile=autonomy_profile,
         recent_commit_count=recent_commit_count,
         active_branch=active_branch,
+        is_greenfield=is_greenfield,
+        has_remote=has_remote,
+        has_ops_config=has_ops_config,
+        openrouter_key_configured=openrouter_key_configured,
+        jev_key_configured=jev_key_configured,
+        hot_modules=hot_modules,
     )
 
 
@@ -442,6 +711,75 @@ def _build_focus_areas_question(skill_name: str, context: ProjectContext) -> Int
                 "risk_mitigation — Validation gates and fallback plans",
             ]
         )
+    elif skill_name in {
+        "brainstorm",
+        "mega-plan",
+        "ship",
+        "guide",
+        "exorcise",
+        "recover-intent",
+        "ambitionmaxx",
+    }:
+        hot_label = ", ".join(context.hot_modules[:3]) if context.hot_modules else context.repo_name
+        lang_label = ", ".join(context.languages) if context.languages else "current stack"
+        scar_label = ", ".join(context.scar_titles[:2]) if context.scar_titles else "known failure modes"
+
+        if skill_name == "brainstorm":
+            candidates.extend(
+                [
+                    f"hot_module_ideas — Explore high-leverage ideas in {hot_label}",
+                    f"cross_stack_synergy — Bridge {lang_label} boundaries for cleaner UX",
+                    f"scar_turnaround — Turn {scar_label} into structural advantages",
+                ]
+            )
+        elif skill_name == "mega-plan":
+            candidates.extend(
+                [
+                    f"hot_module_waves — Sequence parallel waves across {hot_label}",
+                    f"stack_integration — Coordinate {lang_label} interfaces and contracts",
+                    f"scar_hardening — Bake gates against {scar_label} into the plan",
+                ]
+            )
+        elif skill_name == "ship":
+            candidates.extend(
+                [
+                    f"hot_module_verification — Gate and verify changes in {hot_label}",
+                    f"stack_build_gates — Run {lang_label} test, lint, and packaging checks",
+                    f"regression_guards — Confirm no regressions on {scar_label}",
+                ]
+            )
+        elif skill_name == "guide":
+            candidates.extend(
+                [
+                    f"hot_module_walkthrough — Walk through active work in {hot_label}",
+                    f"stack_onboarding — Explain {lang_label} layout and conventions",
+                    f"pitfall_avoidance — Highlight lessons from {scar_label}",
+                ]
+            )
+        elif skill_name == "exorcise":
+            candidates.extend(
+                [
+                    f"scar_root_causes — Eliminate recurring failures ({scar_label})",
+                    f"hot_module_cleanup — Remove dead code and debt in {hot_label}",
+                    f"stack_hygiene — Tighten {lang_label} invariants and safety gates",
+                ]
+            )
+        elif skill_name == "recover-intent":
+            candidates.extend(
+                [
+                    f"hot_module_history — Reconstruct intent from recent activity in {hot_label}",
+                    f"stack_architecture — Map {lang_label} boundaries and entrypoints",
+                    f"scar_lessons — Extract constraints implied by {scar_label}",
+                ]
+            )
+        else:  # ambitionmaxx
+            candidates.extend(
+                [
+                    f"hot_module_breakthrough — 10x upgrade for {hot_label}",
+                    f"stack_multiplier — Unlock new capabilities across {lang_label}",
+                    f"scar_elimination — Permanently obsolete {scar_label}",
+                ]
+            )
     else:
         candidates.extend(
             [
@@ -615,6 +953,115 @@ def _build_followup_round(
     )
 
 
+def _build_onboarding_round1_questions(context: ProjectContext) -> list[InterviewQuestion]:
+    """Build a crisp, plain-English, repo-aware 3-question Round 1 for onboarding skills."""
+    stack_label = ", ".join(context.languages) if context.languages else "no stack detected yet"
+
+    if context.is_greenfield:
+        autonomy_question = (
+            f"How much autonomy should Fractalpus have in {context.repo_name} "
+            f"(brand-new empty repo, 0 commits)?"
+        )
+        autonomy_rationale = (
+            f"Detected brand-new empty repo (0 commits; {stack_label}). "
+            "Balanced autonomy lets Fractalpus scaffold safely while checking in on risky actions."
+        )
+    else:
+        autonomy_question = (
+            f"How much autonomy should Fractalpus have in {context.repo_name} "
+            f"({stack_label}, {context.recent_commit_count} commits)?"
+        )
+        autonomy_rationale = (
+            f"Detected existing {stack_label} codebase ({context.recent_commit_count} commits "
+            f"on '{context.active_branch}'). Balanced autonomy keeps local work fast and safe."
+        )
+
+    autonomy_q = InterviewQuestion(
+        key="autonomy_profile",
+        question=autonomy_question,
+        options=_recommend(
+            "balanced — Auto-run safe local work; pause before risky or external actions",
+            [
+                "guided — Check in before multi-file edits or external actions",
+                "autonomous — Maximum parallel speed; pause only on destructive or payment walls",
+            ],
+        ),
+        is_multi_select=False,
+        rationale=autonomy_rationale,
+    )
+
+    if context.is_greenfield:
+        remote_hint = (
+            "a git remote is already connected"
+            if context.has_remote
+            else "no git remote yet (can be added later)"
+        )
+        setup_q = InterviewQuestion(
+            key="setup_mode",
+            question=f"How would you like to start {context.repo_name} ({remote_hint})?",
+            options=_recommend(
+                "scaffold_baseline — Capture your project vision, scaffold a clean baseline, and connect a git remote later",
+                [
+                    "goal_first — Write starter .ops/ config and jump straight into your first feature",
+                    "minimal_init — Write .ops/ config only and let you take the wheel",
+                ],
+            ),
+            is_multi_select=False,
+            rationale="Greenfield repo (0 commits) detected; scaffolding a clean baseline avoids boilerplate.",
+        )
+    else:
+        ops_hint = "existing .ops/ config found" if context.has_ops_config else "no .ops/ config yet"
+        setup_q = InterviewQuestion(
+            key="setup_mode",
+            question=(
+                f"How should Fractalpus onboard onto {context.repo_name} "
+                f"({stack_label}, {context.recent_commit_count} commits; {ops_hint})?"
+            ),
+            options=_recommend(
+                f"map_and_recover — Map the existing {stack_label} codebase, recover project intent, and initialize .ops/",
+                [
+                    "goal_first — Initialize .ops/ quickly and jump straight into a goal",
+                    "minimal_init — Write .ops/ config only without scanning commit history",
+                ],
+            ),
+            is_multi_select=False,
+            rationale=(
+                f"Existing repository ({context.recent_commit_count} commits) detected; "
+                "mapping code and recovering intent gives agents immediate context."
+            ),
+        )
+
+    missing_keys: list[str] = []
+    if not context.openrouter_key_configured:
+        missing_keys.append("OpenRouter")
+    if not context.jev_key_configured:
+        missing_keys.append("Jev")
+
+    if missing_keys:
+        keys_note = (
+            "Fractalpus works $0 out-of-the-box without API keys; "
+            f"optional {'/'.join(missing_keys)} keys can be added anytime via [setup-keys](slashCommand;setup-keys)."
+        )
+    else:
+        keys_note = "Optional OpenRouter and Jev API keys are already configured."
+
+    features_q = InterviewQuestion(
+        key="optional_features",
+        question=f"Which optional capabilities do you want enabled? ({keys_note})",
+        options=_recommend(
+            "ghost_hands — Browser & desktop automation (auto-pauses on logins, payments, and external posts)",
+            [
+                "background_autopilot — Periodic background health checks and shift handoffs",
+                "none — Keep setup minimal for now",
+            ],
+        ),
+        is_multi_select=True,
+        rationale=keys_note,
+    )
+
+    return [autonomy_q, setup_q, features_q]
+
+
 def generate_emergent_interview(
     skill_name: str,
     context: ProjectContext,
@@ -623,16 +1070,22 @@ def generate_emergent_interview(
 ) -> EmergentInterviewPlan:
     """Generate a tailored multi-round interview plan for any Fractalpus skill."""
     normalized = _normalize_skill_name(skill_name)
-    round1_questions = [
-        _build_depth_question(normalized, context),
-        _build_gearing_question(normalized, context),
-        _build_focus_areas_question(normalized, context),
-        *_build_skill_specific_round1_questions(normalized, context),
-    ]
+    if normalized in _ONBOARDING_SKILLS:
+        round1_questions = _build_onboarding_round1_questions(context)
+        round1_title = f"Quick setup for '{normalized}' ({context.repo_name})"
+    else:
+        round1_questions = [
+            _build_depth_question(normalized, context),
+            _build_gearing_question(normalized, context),
+            _build_focus_areas_question(normalized, context),
+            *_build_skill_specific_round1_questions(normalized, context),
+        ]
+        round1_title = f"Emergent preferences for '{normalized}' ({context.repo_name})"
+
     rounds = [
         InterviewRound(
             round_number=1,
-            title=f"Emergent preferences for '{normalized}' ({context.repo_name})",
+            title=round1_title,
             questions=round1_questions,
         )
     ]
@@ -718,6 +1171,30 @@ def build_parameterized_execution_spec(
         "context_summary": context.to_dict(),
         "raw_answers": dict(answers),
     }
+
+    if normalized in _ONBOARDING_SKILLS:
+        autonomy_profile = _extract_choice_key(
+            answers.get("autonomy_profile"),
+            context.autonomy_profile or "balanced",
+        )
+        setup_mode = _extract_choice_key(
+            answers.get("setup_mode"),
+            "scaffold_baseline" if context.is_greenfield else "map_and_recover",
+        )
+        optional_features = _extract_choice_list(answers.get("optional_features"))
+        init_command = f"fractalpus init --autonomy {autonomy_profile} --yes"
+        if context.openrouter_key_configured and context.jev_key_configured:
+            keys_note = "Optional OpenRouter and Jev API keys are already configured."
+        else:
+            keys_note = (
+                "Fractalpus works $0 out-of-the-box without API keys. "
+                "Optional OpenRouter/Jev keys can be added anytime via [setup-keys](slashCommand;setup-keys)."
+            )
+        spec["autonomy_profile"] = autonomy_profile
+        spec["setup_mode"] = setup_mode
+        spec["optional_features"] = optional_features
+        spec["init_command"] = init_command
+        spec["keys_note"] = keys_note
 
     if normalized in {"feedback", "fractalpus-feedback"}:
         effective_tier = redaction_tier if redaction_tier in {"standard", "strict", "paranoid"} else "standard"

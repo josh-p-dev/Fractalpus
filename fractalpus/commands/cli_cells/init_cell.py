@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import builtins
 import datetime as _dt
 import subprocess
 import sys
@@ -44,7 +45,9 @@ from fractalpus.commands.init_autonomy_picker import (
     resolve_autonomy_selection,
     run_interactive_autonomy_picker,
 )
-from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
+from fractalpus.infra.subprocess_util import (
+    headless_subprocess_kwargs as windows_silent_subprocess_kwargs,
+)
 from fractalpus.stack_profiler import profile_repo as _profile_stack_repo
 
 PRIORITY = 20
@@ -83,6 +86,102 @@ _OPS_GITIGNORE_ENTRIES: tuple[str, ...] = (
     "*.db-shm",
     "*.db-wal",
 )
+
+
+_GIT_INFO_EXCLUDE_ENTRIES: tuple[str, ...] = (
+    ".ops/",
+    "worktrees/",
+    "*.cul-capture.png",
+    "*.cul-capture.mp4",
+    "*.gh-capture.png",
+    "*.gh-capture.mp4",
+    "*.local.json",
+)
+
+
+def _resolve_git_info_exclude_path(repo_dir: Path) -> Path | None:
+    """Locate ``info/exclude`` for a standard git repo or linked git worktree."""
+    dot_git = repo_dir / ".git"
+    git_dir: Path | None = None
+    if dot_git.is_dir():
+        git_dir = dot_git
+    elif dot_git.is_file():
+        try:
+            raw = dot_git.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if stripped.lower().startswith("gitdir:"):
+                target = stripped[len("gitdir:") :].strip()
+                if target:
+                    candidate = Path(target)
+                    git_dir = candidate if candidate.is_absolute() else (repo_dir / candidate).resolve()
+                break
+    if git_dir is None or not git_dir.is_dir():
+        return None
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        try:
+            common_rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            if common_rel:
+                common_path = Path(common_rel)
+                common_dir = common_path if common_path.is_absolute() else (git_dir / common_path).resolve()
+                if common_dir.is_dir():
+                    git_dir = common_dir
+        except OSError:
+            pass
+    return git_dir / "info" / "exclude"
+
+
+def _ensure_git_info_exclude(repo_dir: Path) -> bool:
+    """Idempotently append Fractalpus local-only ignore patterns to ``.git/info/exclude``."""
+    exclude_path = _resolve_git_info_exclude_path(repo_dir)
+    if exclude_path is None:
+        return False
+    try:
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_text = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+        existing_lines = {
+            ln.strip()
+            for ln in existing_text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        }
+        missing = [entry for entry in _GIT_INFO_EXCLUDE_ENTRIES if entry not in existing_lines]
+        if not missing:
+            return False
+        prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+        header = "# Fractalpus local-only ignores (managed by fractalpus init)\n" if not existing_text else ""
+        _atomic_write_text(exclude_path, existing_text + prefix + header + "\n".join(missing) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def _is_interactive_stdin_available() -> bool:
+    """Return True when stdin is a real TTY or ``builtins.input`` is monkeypatched by tests."""
+    stdin = sys.stdin
+    if stdin is not None:
+        try:
+            if stdin.isatty():
+                if sys.platform == "win32":
+                    import ctypes
+                    import msvcrt
+
+                    try:
+                        handle = msvcrt.get_osfhandle(stdin.fileno())
+                        mode = ctypes.c_uint()
+                        if ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)) != 0:
+                            return True
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                else:
+                    return True
+        except Exception:
+            pass
+    if getattr(builtins.input, "__module__", None) != "builtins":
+        return True
+    return False
 
 
 def _sync_ops_gitignore(ops_dir: Path) -> bool:
@@ -237,6 +336,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     ops_dir = repo_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
+    git_exclude_path = _resolve_git_info_exclude_path(repo_dir)
+    _ensure_git_info_exclude(repo_dir)
+
     is_unborn, _head_detail = _cli_attr("_check_unborn_head", _check_unborn_head)(repo_dir)
     if is_unborn:
         if getattr(args, "bootstrap_main", False):
@@ -247,7 +349,7 @@ def cmd_init(args: argparse.Namespace) -> int:
                 encoding="utf-8",
                 errors="replace",
                 timeout=10,
-                **headless_subprocess_kwargs(),
+                **windows_silent_subprocess_kwargs(),
             )
             if boot_proc.returncode == 0:
                 print(f"[INIT] created initial baseline commit in {repo_dir}")
@@ -258,9 +360,8 @@ def cmd_init(args: argparse.Namespace) -> int:
                 )
         else:
             print(
-                f"[WARN] unborn HEAD (0 commits) detected in {repo_dir}; "
-                "run 'git commit --allow-empty -m \"chore: initial baseline\"' (or pass --bootstrap-main)",
-                file=sys.stderr,
+                f"[Init] Fresh repo (0 commits) detected in {repo_dir}; "
+                "continuing setup cleanly (make your first commit anytime, or pass --bootstrap-main)."
             )
 
     detected_gh = _cli_attr("_detect_github_repo", _detect_github_repo)(repo_dir)
@@ -272,6 +373,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     ops_runtime_dir = (args.ops_runtime_dir or "").strip()
 
     is_interactive = bool(getattr(args, "interactive", False)) and not bool(getattr(args, "yes", False))
+    if is_interactive and not _is_interactive_stdin_available():
+        print(
+            "[Init] Non-interactive terminal detected; using safe defaults. "
+            "Use 'fractalpus init --autonomy <careful|balanced|high|ultra-aggro> --yes' "
+            "to configure without prompts."
+        )
+        is_interactive = False
     if is_interactive:
         print(f"Fractalpus interactive setup for {repo_dir}")
         project_name = _prompt_with_default("Project name", project_name)
@@ -752,6 +860,20 @@ def cmd_init(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"[WARN] auto-consent/playbook onboarding skipped: {exc}", file=sys.stderr)
 
+    detected_stacks_label = (
+        ", ".join(s.display_name for s in stack_report.stacks)
+        if stack_report is not None and getattr(stack_report, "stacks", None)
+        else "general"
+    )
+    exclude_note = "clean .git/info/exclude" if git_exclude_path is not None else "non-git directory"
+    print(
+        f"\n[Summary] Ready! Profile: {autonomy_selection.profile} | Stack: {detected_stacks_label} | "
+        f"Config: .ops/fractalpus.json ({exclude_note})"
+    )
+    print(
+        "[Next Step] Run '/fractalpus' or '/status' to start working "
+        "(optional: run '/setup-keys' anytime to add OpenRouter/Jev keys)."
+    )
     print(f"Fractalpus initialized in {repo_dir}")
     return 0
 

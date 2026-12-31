@@ -2971,43 +2971,43 @@ def _build_recommended_untapped(
             "id": "guide",
             "title": "Interactive Capability Guide",
             "reason": f"Surface tailored workflows and untapped tools for {lang_label}.",
-            "launch_command": "/guide",
+            "launch_command": "[guide](slashCommand;guide)",
         },
         {
             "id": "pcp-ambitionmax",
             "title": "AmbitionMax Prompt Upgrade",
             "reason": "Elevate underspecified tasks into rigorous, verified execution plans.",
-            "launch_command": "/pcp @prompt:AmbitionMax",
+            "launch_command": "[pcp](slashCommand;pcp) @prompt:AmbitionMax",
         },
         {
             "id": "megaswarm",
             "title": "Disjoint Parallel MegaSwarm",
             "reason": f"Fan out independent workstreams across {lang_label} with disjoint file ownership.",
-            "launch_command": "/megaswarm",
+            "launch_command": "[megaswarm](slashCommand;megaswarm)",
         },
         {
             "id": "brainstorm",
             "title": "Divergent Brainstorm",
             "reason": "Explore alternative architectures before committing to an implementation.",
-            "launch_command": "/brainstorm",
+            "launch_command": "[brainstorm](slashCommand;brainstorm)",
         },
         {
             "id": "mega-plan",
             "title": "Structured Mega-Plan",
             "reason": "Decompose multi-subsystem goals into small, verifiable PR slices.",
-            "launch_command": "/mega-plan",
+            "launch_command": "[mega-plan](slashCommand;mega-plan)",
         },
         {
             "id": "anti-monkey-paw",
             "title": "Anti-Monkey-Paw Audit",
             "reason": "Catch silent shortcuts, brittle assumptions, and unintended side effects.",
-            "launch_command": "/anti-monkey-paw",
+            "launch_command": "[anti-monkey-paw](slashCommand;anti-monkey-paw)",
         },
         {
             "id": "pp",
             "title": "Prompt Preset Picker",
             "reason": "Apply curated prompt presets to sharpen task framing.",
-            "launch_command": "/pp",
+            "launch_command": "[pp](slashCommand;pp)",
         },
     ]
 
@@ -3026,7 +3026,7 @@ def _build_recommended_untapped(
                 "id": "fractalpus-feedback",
                 "title": "Continuous Feedback Loop",
                 "reason": "Capture friction and improvement ideas directly into the repo loop.",
-                "launch_command": "/fractalpus-feedback",
+                "launch_command": "[fractalpus-feedback](slashCommand;fractalpus-feedback)",
             }
         )
 
@@ -3104,7 +3104,7 @@ def render_capability_compass(
 
     lines: list[str] = [
         f"[CAPABILITY COMPASS] ({languages})",
-        "Try: /guide | /pp | /pcp @prompt:AmbitionMax | /megaswarm | /brainstorm | /mega-plan | /anti-monkey-paw | /fractalpus-feedback",
+        "Try: [guide](slashCommand;guide) | [pp](slashCommand;pp) | [pcp](slashCommand;pcp) @prompt:AmbitionMax | [megaswarm](slashCommand;megaswarm) | [brainstorm](slashCommand;brainstorm) | [mega-plan](slashCommand;mega-plan) | [anti-monkey-paw](slashCommand;anti-monkey-paw) | [fractalpus-feedback](slashCommand;fractalpus-feedback)",
         f"Discovered: {len(skills)} skills, {len(presets)} presets, {len(smartscripts)} smartscripts, {len(cli_commands)} CLI cmds.",
     ]
 

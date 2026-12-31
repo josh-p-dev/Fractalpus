@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -96,6 +97,28 @@ def test_surface_catalog_cli_live(tmp_path: Path) -> None:
     assert isinstance(repo_context, dict)
     assert "brainstorm" in json.dumps(repo_context)
 
+    recommended = catalog.get("recommended_untapped", [])
+    assert isinstance(recommended, list) and recommended
+    slash_cmds_seen: set[str] = set()
+    for entry in recommended:
+        assert isinstance(entry, dict)
+        launch_cmd = entry.get("launch_command", "")
+        assert isinstance(launch_cmd, str)
+        assert not re.search(r"(?<![A-Za-z0-9;])/guide\b", launch_cmd), (
+            f"Bare /guide found in launch_command: {launch_cmd}"
+        )
+        assert not re.search(r"(?<![A-Za-z0-9;])/megaswarm\b", launch_cmd), (
+            f"Bare /megaswarm found in launch_command: {launch_cmd}"
+        )
+        for match in re.finditer(r"\[([A-Za-z0-9_-]+)\]\(slashCommand;\1\)", launch_cmd):
+            slash_cmds_seen.add(match.group(1))
+    assert "guide" in slash_cmds_seen or any(
+        "[guide](slashCommand;guide)" in str(e.get("launch_command", "")) for e in recommended if isinstance(e, dict)
+    )
+    assert not any(
+        cmd.startswith("/") for cmd in slash_cmds_seen
+    ), f"Slash command links must not have leading '/': {slash_cmds_seen}"
+
 
 def test_capability_compass_token_budget(tmp_path: Path) -> None:
     if str(WORKTREE_ROOT) not in sys.path:
@@ -128,7 +151,11 @@ def test_capability_compass_token_budget(tmp_path: Path) -> None:
     out = render_capability_compass(tmp_repo, plugin_root=tmp_plugin, max_tokens=240)
     assert isinstance(out, str) and out.strip()
     assert estimate_tokens(out) < 250
-    assert "/guide" in out
+    assert "[guide](slashCommand;guide)" in out
+    assert not re.search(r"(?<![A-Za-z0-9;])/guide\b", out), f"Bare /guide found in compass: {out}"
+    assert re.search(r"\[([A-Za-z0-9_-]+)\]\(slashCommand;\1\)", out), (
+        f"Expected at least one [cmd](slashCommand;cmd) trigger in compass: {out}"
+    )
 
 
 def test_session_start_hook_self_test_and_compass(tmp_path: Path) -> None:
@@ -177,6 +204,7 @@ def test_session_start_hook_self_test_and_compass(tmp_path: Path) -> None:
     if not sys_msg:
         sys_msg = data.get("systemMessage", "")
     assert "[CAPABILITY COMPASS]" in sys_msg
+    assert "[guide](slashCommand;guide)" in sys_msg
 
     home_str = str(Path.home())
     compass_lines = [line for line in sys_msg.splitlines() if "CAPABILITY COMPASS" in line]
@@ -192,6 +220,8 @@ def test_guide_skill_frontmatter_and_references() -> None:
 
     assert meta.get("name") == "guide"
     assert meta.get("description", "").strip()
+    assert "[guide](slashCommand;guide)" in body
+    assert "[<cmd>](slashCommand;<cmd>)" in body
     assert "--surface-catalog" in body
     assert "emergent_interview.py" in body
     assert "ask_question" in body

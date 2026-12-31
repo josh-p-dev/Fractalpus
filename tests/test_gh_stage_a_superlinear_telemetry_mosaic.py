@@ -15,6 +15,7 @@ from fractalpus.ghost_hands.closed_loop_agent import (
 )
 from fractalpus.ghost_hands.mosaic_recorder import PrivacyRailError
 from scripts.ghost_hands_stage_a_telemetry import (
+    _parse_docker_host_port,
     main,
     run_stage_a_telemetry,
     run_superlinear_benchmark,
@@ -370,3 +371,12 @@ def test_script_zero_simulation_artifacts() -> None:
     assert re.search(r"^\s*_FRAME_HEIGHT\s*(?::[^=]+)?=\s*12\b", source, re.MULTILINE) is None
     assert "gear1_latency_ms" not in source
     assert "gear2_latency_ms" not in source
+
+
+def test_parse_docker_host_port() -> None:
+    """HTTP seat RPC port parser handles IPv4, wildcard, and IPv6 docker port output."""
+    assert _parse_docker_host_port("127.0.0.1:54321\n") == 54321
+    assert _parse_docker_host_port("0.0.0.0:49152\n[::]:49152\n") == 49152
+    assert _parse_docker_host_port("[::]:61000\n") == 61000
+    with pytest.raises(RuntimeError, match="Could not parse host port"):
+        _parse_docker_host_port("no-port-here")

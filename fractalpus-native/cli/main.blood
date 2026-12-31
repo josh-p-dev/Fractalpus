@@ -416,7 +416,6 @@ priv fn smoke_lock_path_s0() -> bool needs { std.sys.Fs } {
 priv fn smoke_scar_cluster_s0() -> bool needs { std.sys.Fs } {
     provide { std.sys.Stdio.Capture } {
         let code = scar_cluster_s0.run_cli_args(["--version"])
->>>>>>> origin/main
         code == 0u8
     }
 }

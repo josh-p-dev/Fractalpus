@@ -295,6 +295,48 @@ def _record_comms_push_receipt(
 
 _VALID_ERROR_CLASS_VALUES = frozenset(member.value for member in ErrorClass)
 _STATUS_CODE_RE = re.compile(r"\b(?:http[/\s]*|status[\s:=]*)(\d{3})\b", re.IGNORECASE)
+_DEAD_TARGET_STATUS_CODES = frozenset({404, 410})
+_DEAD_TARGET_ERROR_RE = re.compile(
+    r"\b(?:404|410|not[\s_-]*found|archived|retired|dead|terminated|gone|no\s+such\s+conversation)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_dead_target_failure(
+    result: Any,
+    error_text: str,
+    status_code: int | None,
+) -> bool:
+    """Return True when a transport failure indicates HTTP 404/410 or a dead/archived target."""
+    if status_code in _DEAD_TARGET_STATUS_CODES:
+        return True
+    if error_text and _DEAD_TARGET_ERROR_RE.search(error_text):
+        return True
+    if isinstance(result, dict):
+        reason = str(result.get("reason") or "").strip()
+        if reason and _DEAD_TARGET_ERROR_RE.search(reason):
+            return True
+    return False
+
+
+def _build_delivery_receipt(
+    *,
+    original_recipient: str,
+    fallback_ancestor: str | None = None,
+    status: str = "spooled",
+    http_status: int | None = None,
+    reason: str = "",
+    attempt_count: int = 0,
+) -> dict[str, Any]:
+    """Build a structured delivery receipt for push transport observability."""
+    return {
+        "original_recipient": str(original_recipient or ""),
+        "fallback_ancestor": str(fallback_ancestor) if fallback_ancestor else None,
+        "status": str(status),
+        "http_status": http_status,
+        "reason": redact_secret_text(str(reason or ""), max_len=240),
+        "attempt_count": int(attempt_count),
+    }
 
 
 def _validate_positive_int(name: str, value: Any) -> int:
@@ -496,14 +538,15 @@ def default_live_transport(
     err_text = str(err_detail)
     status_code = _extract_status_code_from_result(result, err_text)
     err_class = _classify_transport_error(None, err_text, status_code=status_code)
-    return _finish_transport(
-        {
-            "ok": False,
-            "transport": "unavailable",
-            "error": redact_secret_text(err_text, max_len=240),
-            "error_class": err_class.value,
-        }
-    )
+    err_payload: dict[str, Any] = {
+        "ok": False,
+        "transport": "unavailable",
+        "error": redact_secret_text(err_text, max_len=240),
+        "error_class": err_class.value,
+    }
+    if status_code is not None:
+        err_payload["http_status"] = status_code
+    return _finish_transport(err_payload)
 
 
 def _compute_delivery_state(
@@ -527,8 +570,9 @@ def _deliver_to_recipients(
     fallback_spool_key: str,
     ops_dir: Path,
     transport: Callable[[str, str, CommsEnvelopeV1], dict[str, Any]],
+    shifts_dirs: list[Path] | None = None,
 ) -> tuple[list[dict[str, Any]], int, int, bool]:
-    """Dispatch envelope to all resolved recipients, spooling any failures or unresolved roles."""
+    """Dispatch envelope to all resolved recipients, falling back on HTTP 404/dead targets."""
     push_text = envelope.render_push_text()
     deliveries: list[dict[str, Any]] = []
     pushed_count = 0
@@ -544,6 +588,14 @@ def _deliver_to_recipients(
             reason="unresolved_recipient",
             logical_key=spool_key,
         )
+        receipt = _build_delivery_receipt(
+            original_recipient=spool_key,
+            fallback_ancestor=None,
+            status="spooled",
+            http_status=None,
+            reason="unresolved_recipient",
+            attempt_count=0,
+        )
         deliveries.append(
             {
                 "recipient_key": spool_key,
@@ -551,14 +603,59 @@ def _deliver_to_recipients(
                 "state": "spooled_inbox",
                 "reason": "unresolved_recipient",
                 "spool": redact_payload(spool_res),
+                "delivery_receipt": receipt,
             }
         )
         return deliveries, 0, 1, False
 
+    def _find_next_fallback(
+        curr_rec: dict[str, Any],
+        curr_cid: str,
+        visited_cids: set[str],
+    ) -> dict[str, Any] | None:
+        synthetic_dead = {
+            "conversation_id": curr_cid,
+            "parent_cid": curr_rec.get("parent_cid") or curr_rec.get("parent_conversation_id") or "",
+            "parent_conversation_id": curr_rec.get("parent_conversation_id") or curr_rec.get("parent_cid") or "",
+            "status": "dead",
+        }
+        walked, _ = _walk_to_live_ancestors(
+            [synthetic_dead],
+            ops_dir=ops_dir,
+            shifts_dirs=shifts_dirs,
+        )
+        for cand in walked:
+            cand_cid = str(cand.get("conversation_id") or "").strip()
+            if (
+                cand_cid
+                and cand_cid not in visited_cids
+                and not _is_recipient_inactive(cand)
+            ):
+                return cand
+        l0_candidates = resolve_address(
+            "@l0",
+            sender_cid=envelope.sender_cid,
+            ops_dir=ops_dir,
+            shifts_dirs=shifts_dirs,
+        )
+        for cand in l0_candidates:
+            cand_cid = str(cand.get("conversation_id") or "").strip()
+            if (
+                cand_cid
+                and cand_cid not in visited_cids
+                and not _is_recipient_inactive(cand)
+            ):
+                annotated = dict(cand)
+                annotated["routed_via_ancestor_walk"] = True
+                annotated["fallback_to_l0"] = True
+                return annotated
+        return None
+
     for rec in recipients:
         cid = str(rec.get("conversation_id") or "").strip()
         logical_key = str(rec.get("logical_key") or cid or fallback_spool_key)
-        is_l0 = _is_l0_recipient(rec)
+        original_recipient = str(rec.get("original_inactive_cid") or cid or logical_key).strip()
+        used_fallback = bool(rec.get("routed_via_ancestor_walk"))
 
         if not cid:
             spool_res = spool_to_inbox(
@@ -569,6 +666,14 @@ def _deliver_to_recipients(
                 logical_key=logical_key,
             )
             spooled_count += 1
+            receipt = _build_delivery_receipt(
+                original_recipient=original_recipient,
+                fallback_ancestor=None,
+                status="spooled",
+                http_status=None,
+                reason="unresolved_cid",
+                attempt_count=0,
+            )
             deliveries.append(
                 {
                     "recipient_key": logical_key,
@@ -576,47 +681,84 @@ def _deliver_to_recipients(
                     "state": "spooled_inbox",
                     "reason": "unresolved_cid",
                     "spool": redact_payload(spool_res),
+                    "delivery_receipt": receipt,
                 }
             )
             continue
 
         if is_idempotency_key_acked(cid, envelope.idempotency_key, ops_dir=ops_dir):
+            receipt = _build_delivery_receipt(
+                original_recipient=original_recipient,
+                fallback_ancestor=cid if used_fallback else None,
+                status="delivered_fallback" if used_fallback else "delivered",
+                http_status=None,
+                reason="duplicate_suppressed",
+                attempt_count=0,
+            )
             deliveries.append(
                 {
                     "recipient_key": logical_key,
                     "conversation_id": cid,
                     "state": "duplicate_suppressed",
                     "duplicate": True,
+                    "delivery_receipt": receipt,
                 }
             )
             continue
 
-        try:
-            transport_res = transport(cid, push_text, envelope)
-        except Exception as exc:
-            err_class = _classify_transport_error(exc)
-            transport_res = {
-                "ok": False,
-                "transport": "error",
-                "error": redact_secret_text(str(exc), max_len=240),
-                "error_class": err_class.value,
-            }
+        curr_rec: dict[str, Any] | None = rec
+        visited_cids: set[str] = set()
+        attempt_count = 0
+        last_err_msg = "transport_failed"
+        last_status_code: int | None = None
+        last_err_class_value = "unknown"
+        delivered = False
 
-        if isinstance(transport_res, dict) and transport_res.get("ok") is True:
-            record_acked_idempotency_key(cid, envelope.idempotency_key, ops_dir=ops_dir)
-            pushed_count += 1
-            if is_l0:
-                woke_l0 = True
-            deliveries.append(
-                {
-                    "recipient_key": logical_key,
-                    "conversation_id": cid,
-                    "state": "pushed_live",
-                    "transport": str(transport_res.get("transport") or "live"),
-                    "result": redact_payload(transport_res),
+        while curr_rec is not None:
+            curr_cid = str(curr_rec.get("conversation_id") or "").strip()
+            if not curr_cid or curr_cid in visited_cids:
+                break
+            visited_cids.add(curr_cid)
+            attempt_count += 1
+
+            try:
+                transport_res = transport(curr_cid, push_text, envelope)
+            except Exception as exc:
+                err_class = _classify_transport_error(exc)
+                transport_res = {
+                    "ok": False,
+                    "transport": "error",
+                    "error": redact_secret_text(str(exc), max_len=240),
+                    "error_class": err_class.value,
                 }
-            )
-        else:
+
+            if isinstance(transport_res, dict) and transport_res.get("ok") is True:
+                record_acked_idempotency_key(curr_cid, envelope.idempotency_key, ops_dir=ops_dir)
+                pushed_count += 1
+                if _is_l0_recipient(curr_rec):
+                    woke_l0 = True
+                is_fallback = used_fallback or (curr_cid != original_recipient)
+                receipt = _build_delivery_receipt(
+                    original_recipient=original_recipient,
+                    fallback_ancestor=curr_cid if is_fallback else None,
+                    status="delivered_fallback" if is_fallback else "delivered",
+                    http_status=None,
+                    reason="ok_fallback" if is_fallback else "ok",
+                    attempt_count=attempt_count,
+                )
+                deliveries.append(
+                    {
+                        "recipient_key": str(curr_rec.get("logical_key") or curr_cid or logical_key),
+                        "conversation_id": curr_cid,
+                        "state": "pushed_live",
+                        "transport": str(transport_res.get("transport") or "live"),
+                        "result": redact_payload(transport_res),
+                        "delivery_receipt": receipt,
+                    }
+                )
+                delivered = True
+                break
+
             err_msg = (
                 str(transport_res.get("error") or "transport_failed")
                 if isinstance(transport_res, dict)
@@ -638,6 +780,20 @@ def _deliver_to_recipients(
                 err_class_value = _classify_transport_error(
                     None, err_msg, status_code=None
                 ).value
+
+            last_err_msg = err_msg
+            last_status_code = status_code
+            last_err_class_value = err_class_value
+
+            if _is_dead_target_failure(transport_res, err_msg, status_code):
+                next_rec = _find_next_fallback(curr_rec, curr_cid, visited_cids)
+                if next_rec is not None:
+                    used_fallback = True
+                    curr_rec = next_rec
+                    continue
+            break
+
+        if not delivered:
             spool_res = spool_to_inbox(
                 cid,
                 envelope,
@@ -646,19 +802,44 @@ def _deliver_to_recipients(
                 logical_key=logical_key,
             )
             spooled_count += 1
+            receipt = _build_delivery_receipt(
+                original_recipient=original_recipient,
+                fallback_ancestor=None,
+                status="spooled",
+                http_status=last_status_code,
+                reason=last_err_msg,
+                attempt_count=attempt_count,
+            )
             deliveries.append(
                 {
                     "recipient_key": logical_key,
                     "conversation_id": cid,
                     "state": "spooled_inbox",
                     "reason": "transport_failed",
-                    "error": redact_secret_text(err_msg, max_len=240),
-                    "error_class": err_class_value,
+                    "error": redact_secret_text(last_err_msg, max_len=240),
+                    "error_class": last_err_class_value,
                     "spool": redact_payload(spool_res),
+                    "delivery_receipt": receipt,
                 }
             )
 
     return deliveries, pushed_count, spooled_count, woke_l0
+
+
+def _summarize_delivery_receipt(deliveries: list[dict[str, Any]], to: str) -> dict[str, Any]:
+    """Return the primary structured delivery receipt from a list of deliveries."""
+    if deliveries:
+        first = deliveries[0].get("delivery_receipt")
+        if isinstance(first, dict):
+            return dict(first)
+    return _build_delivery_receipt(
+        original_recipient=to,
+        fallback_ancestor=None,
+        status="spooled",
+        http_status=None,
+        reason="no_deliveries",
+        attempt_count=0,
+    )
 
 
 def route_envelope(
@@ -864,6 +1045,7 @@ def route_envelope(
             fallback_spool_key=fallback_spool_key,
             ops_dir=resolved_ops_dir,
             transport=active_transport,
+            shifts_dirs=shifts_dirs,
         )
         delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
         return _finish(
@@ -875,6 +1057,7 @@ def route_envelope(
                 "priority": env.priority.value,
                 "to": env.to,
                 "delivery_state": delivery_state,
+                "delivery_receipt": _summarize_delivery_receipt(deliveries, env.to),
                 "deliveries": deliveries,
                 "woke_l0": woke_l0,
                 "fallback_to_l0": fallback_to_l0,
@@ -903,6 +1086,7 @@ def route_envelope(
         fallback_spool_key=env.to,
         ops_dir=resolved_ops_dir,
         transport=active_transport,
+        shifts_dirs=shifts_dirs,
     )
     delivery_state = _compute_delivery_state(deliveries, pushed_count, spooled_count)
     return _finish(
@@ -914,6 +1098,7 @@ def route_envelope(
             "priority": env.priority.value,
             "to": env.to,
             "delivery_state": delivery_state,
+            "delivery_receipt": _summarize_delivery_receipt(deliveries, env.to),
             "deliveries": deliveries,
             "woke_l0": woke_l0,
             "fallback_to_l0": False,

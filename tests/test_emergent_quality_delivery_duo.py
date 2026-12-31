@@ -48,7 +48,7 @@ DUO_IDS = ("anti-monkey-paw", "ship")
 SLASH_COMMAND_LINK_RE = re.compile(r"\[([a-z0-9-]+)\]\(slashCommand;\1\)")
 BARE_SLASH_CMD_RE = re.compile(
     r"(?<![A-Za-z0-9_./;-])/"
-    r"(?:anti-monkey-paw|ship|brainstorm|mega-plan|megaswarm|ambition-max|"
+    r"(?:anti-monkey-paw|ship|brainstorm|mega-plan|megaswarm|ambitionmaxx|"
     r"pcp|pp|guide|status|upgrade|fractalpus-feedback)"
     r"(?![A-Za-z0-9_.-])"
 )

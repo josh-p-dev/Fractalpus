@@ -69,7 +69,7 @@ Every audit report must:
 ## 5. 1-Tap Contextual Handoffs
 
 - Ready to land after all dual-blade findings are resolved and verified: [ship](slashCommand;ship)
-- Push from minimum compliance to a first-principles, complete design: [ambition-max](slashCommand;ambition-max)
+- Push from minimum compliance to a first-principles, complete design: [ambitionmaxx](slashCommand;ambitionmaxx)
 - Fan out parallel fixes or multi-angle verification across disjoint files: [megaswarm](slashCommand;megaswarm)
 - Persist the Anti-Monkey-Paw ethos across context compactions: [pcp](slashCommand;pcp) @prompt:AntiMonkeyPaw
 - Manage or refine reusable audit prompts: [pp](slashCommand;pp)

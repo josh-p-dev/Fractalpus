@@ -37,7 +37,7 @@ Each imported prompt is normalized to BOM-less UTF-8 with `\n` (LF) line endings
 ## 3. Interactive Drawer: Bare `[pp](slashCommand;pp)` (No Arguments)
 Invoking [pp](slashCommand;pp) with no arguments launches the emergent Prompt Vault browser using `fractalpus/skill_prefs/emergent_interview.py` and native `ask_question` prompts to:
 - **Browse** saved `@prompt:<Name>` entries and built-in presets:
-  - `@prompt:AmbitionMax`
+  - `@prompt:AmbitionMaxx`
   - `@prompt:AntiMonkeyPaw`
   - `@prompt:StrictVerifier`
 - **Inspect** full prompt text, token estimate (`~N tok`), and source (user-saved vs. built-in preset).
@@ -61,7 +61,7 @@ fractalpus prompt import "./Prompts"
 [pp](slashCommand;pp)
 
 # Reuse a saved prompt directly in a post-compaction anchor
-[pcp](slashCommand;pcp) @prompt:AmbitionMax Keep pushing until verified live
+[pcp](slashCommand;pcp) @prompt:AmbitionMaxx Keep pushing until verified live
 ```
 
 ## 5. Prompt Vault CLI Reference

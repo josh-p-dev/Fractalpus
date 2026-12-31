@@ -2974,10 +2974,10 @@ def _build_recommended_untapped(
             "launch_command": "[guide](slashCommand;guide)",
         },
         {
-            "id": "pcp-ambitionmax",
-            "title": "AmbitionMax Prompt Upgrade",
+            "id": "pcp-ambitionmaxx",
+            "title": "AmbitionMaxx Prompt Upgrade",
             "reason": "Elevate underspecified tasks into rigorous, verified execution plans.",
-            "launch_command": "[pcp](slashCommand;pcp) @prompt:AmbitionMax",
+            "launch_command": "[pcp](slashCommand;pcp) @prompt:AmbitionMaxx",
         },
         {
             "id": "megaswarm",
@@ -3035,7 +3035,7 @@ def _build_recommended_untapped(
         cid = item["id"].lower()
         if cid in invoked or f"/{cid}" in invoked:
             continue
-        if cid == "pcp-ambitionmax" and "ambitionmax" in invoked and "ambitionmax" in preset_names:
+        if cid == "pcp-ambitionmaxx" and ("ambitionmaxx" in invoked or "/ambitionmaxx" in invoked) and "ambitionmaxx" in preset_names:
             continue
         if cid in skill_names and cid in invoked:
             continue
@@ -3104,7 +3104,7 @@ def render_capability_compass(
 
     lines: list[str] = [
         f"[CAPABILITY COMPASS] ({languages})",
-        "Try: [guide](slashCommand;guide) | [pp](slashCommand;pp) | [pcp](slashCommand;pcp) @prompt:AmbitionMax | [megaswarm](slashCommand;megaswarm) | [brainstorm](slashCommand;brainstorm) | [mega-plan](slashCommand;mega-plan) | [anti-monkey-paw](slashCommand;anti-monkey-paw) | [fractalpus-feedback](slashCommand;fractalpus-feedback)",
+        "Try: [guide](slashCommand;guide) | [pp](slashCommand;pp) | [pcp](slashCommand;pcp) @prompt:AmbitionMaxx | [ambitionmaxx](slashCommand;ambitionmaxx) | [megaswarm](slashCommand;megaswarm) | [brainstorm](slashCommand;brainstorm) | [mega-plan](slashCommand;mega-plan) | [anti-monkey-paw](slashCommand;anti-monkey-paw) | [fractalpus-feedback](slashCommand;fractalpus-feedback)",
         f"Discovered: {len(skills)} skills, {len(presets)} presets, {len(smartscripts)} smartscripts, {len(cli_commands)} CLI cmds.",
     ]
 

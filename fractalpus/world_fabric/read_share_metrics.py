@@ -12,10 +12,32 @@ import dataclasses
 import hashlib
 import hmac
 import json
+import math
 import threading
 from typing import Any
 
 _WITNESS_SCHEMA_VERSION = "1.0"
+
+
+def _validate_non_negative_float(name: str, value: Any) -> float:
+    """Validate that ``value`` is a finite, non-negative, non-boolean number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"{name} must be a finite non-negative number, got {type(value).__name__}"
+        )
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return result
+
+
+def _validate_non_negative_int(name: str, value: Any) -> int:
+    """Validate that ``value`` is a non-negative, non-boolean integer."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a non-negative int, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    return value
 
 
 def _compute_witness_sha256(payload: dict[str, Any]) -> str:
@@ -184,6 +206,21 @@ class ReadShareLedger:
         if not isinstance(cache_key, str) or not cache_key.strip():
             raise ValueError("cache_key must be a non-empty string")
 
+        lat = _validate_non_negative_float("latency_ms", latency_ms)
+        cost = _validate_non_negative_float("cost_usd", cost_usd)
+        cold_lat = _validate_non_negative_float(
+            "cold_baseline_latency_ms", cold_baseline_latency_ms
+        )
+        cold_cost = _validate_non_negative_float(
+            "cold_baseline_cost_usd", cold_baseline_cost_usd
+        )
+        b_served = _validate_non_negative_int("bytes_served", bytes_served)
+        b_cold = _validate_non_negative_int("cold_baseline_bytes", cold_baseline_bytes)
+        if entry_version is not None:
+            entry_version = _validate_non_negative_int("entry_version", entry_version)
+        if current_version is not None:
+            current_version = _validate_non_negative_int("current_version", current_version)
+
         with self._lock:
             self._sequence += 1
             seq = self._sequence
@@ -191,17 +228,11 @@ class ReadShareLedger:
 
             is_hit = bool(hit)
             is_write_back = bool(write_back)
-            lat = float(latency_ms)
-            cost = float(cost_usd)
-            cold_lat = float(cold_baseline_latency_ms)
-            cold_cost = float(cold_baseline_cost_usd)
 
             self._total_latency_ms += lat
             self._total_cost_usd += cost
             self._total_cold_latency_ms += cold_lat
             self._total_cold_cost_usd += cold_cost
-            b_served = max(0, int(bytes_served))
-            b_cold = max(0, int(cold_baseline_bytes))
             self._total_bytes_served += b_served
             self._total_cold_baseline_bytes += b_cold
 

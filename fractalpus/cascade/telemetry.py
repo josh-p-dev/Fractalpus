@@ -591,6 +591,8 @@ def compute_pareto_frontier(points: Sequence[Mapping[str, Any]]) -> dict[str, An
     """
     normalized: list[dict[str, Any]] = []
     for raw in points:
+        if not isinstance(raw, Mapping):
+            continue
         entry = dict(raw)
         entry["cost_usd"] = _safe_nonneg_float(raw.get("cost_usd"))
         entry["latency_ms"] = _safe_nonneg_float(raw.get("latency_ms"))
@@ -1325,6 +1327,8 @@ def collect_cascade_telemetry(
 
 def build_bounded_telemetry_snapshot(telemetry: Mapping[str, Any]) -> dict[str, Any]:
     """Return a fixed-shape, deterministic, zero-subprocess snapshot from telemetry."""
+    if not isinstance(telemetry, Mapping):
+        raise TypeError("telemetry must be a mapping")
     raw_tiers = telemetry.get("tiers")
     tiers_map = raw_tiers if isinstance(raw_tiers, Mapping) else {}
     tier_summaries: dict[str, dict[str, Any]] = {}

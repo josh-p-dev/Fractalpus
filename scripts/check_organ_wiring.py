@@ -563,6 +563,23 @@ def _resolve_relative_import(package: str, level: int, module: str | None) -> st
 
 def _declares_cell_registration(tree: ast.Module, package: str) -> str | None:
     """Return parent registry package when module self-registers as a cell."""
+    if package == "fractalpus.mcp_server.gen3_organs":
+        has_meta = False
+        has_handle = False
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "ORGAN_META" for t in node.targets)
+            ) or (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "ORGAN_META"
+            ):
+                has_meta = True
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "handle":
+                has_handle = True
+        if has_meta and has_handle:
+            return package
     rules: dict[str, tuple[str, str, str]] = {
         "fractalpus.commands": ("COMMAND_SPEC", "CommandSpec", "register_command"),
         "fractalpus.bus": ("BUS_COMMAND_SPEC", "BusCommandSpec", "register_bus_command"),

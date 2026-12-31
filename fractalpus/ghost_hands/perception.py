@@ -1,0 +1,705 @@
+# cli-only-intentional: reason=Wave 2 perception foundation wired via gh-seat-runtime CLI; runner seam lands in Wave 2.2 expiry=2027-06-30
+"""Ghost Hands clean-room perception layer.
+
+Provides:
+- Pure-Python stdlib 8-bit RGB/RGBA PNG encoder and decoder (scanline filters
+  0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth) with optional Pillow fast path.
+- Normalized frame capture helper.
+- Canon Law 1 read-only accessibility tree extraction.
+- Dynamic Set-of-Marks (SoM) indexing from live bounding boxes.
+- Hard ``#000000`` pixel-level redaction of sensitive regions.
+- Real pixel-by-pixel delta computation (no hardcoded ratios).
+- Hosted Jev grounding client wrapper with mandatory pre-transport redaction
+  and honest ``execution_kind="hosted_api"`` receipts.
+- CLI entrypoint (``status``, ``pixel-delta``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import os
+import struct
+import sys
+import urllib.error
+import urllib.request
+import zlib
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.ghost_hands.seat_runtime import (
+    CanonLawViolationError,
+    CapturedFrame,
+    SeatSurface,
+)
+from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_FORBIDDEN_AX_ACTIONS: frozenset[str] = frozenset(
+    {
+        "write",
+        "mutate",
+        "set_value",
+        "set_text",
+        "set_focus",
+        "invoke",
+        "click",
+        "type",
+        "ax_write",
+        "uia_write",
+        "dom_inject",
+        "script_inject",
+    }
+)
+_FORBIDDEN_AX_FLAGS: frozenset[str] = frozenset(
+    {
+        "allow_write",
+        "mutate",
+        "write",
+        "write_mode",
+        "allow_mutation",
+        "set_value",
+        "set_text",
+    }
+)
+_DEFAULT_JEV_ENDPOINT = "https://api.jev.ai/v1/ground"
+
+__all__ = [
+    "AxElement",
+    "JevGroundingReceipt",
+    "PixelDeltaResult",
+    "SomAnnotationResult",
+    "SomMark",
+    "build_som_index",
+    "capture_normalized_frame",
+    "compute_pixel_delta",
+    "decode_png",
+    "dispatch_perception",
+    "encode_png",
+    "extract_readonly_ax_elements",
+    "ground_with_hosted_jev",
+    "main",
+    "redact_sensitive_regions",
+]
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def encode_png(
+    width: int,
+    height: int,
+    pixels: bytes,
+    *,
+    channels: int = 4,
+) -> bytes:
+    """Encode raw 8-bit RGB (channels=3) or RGBA (channels=4) bytes into a valid PNG."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"PNG dimensions must be positive, got {width}x{height}")
+    if channels not in (3, 4):
+        raise ValueError(f"Unsupported channel count {channels}; expected 3 or 4")
+    expected_len = width * height * channels
+    if len(pixels) != expected_len:
+        raise ValueError(
+            f"Pixel buffer length {len(pixels)} does not match {expected_len} "
+            f"({width}x{height}x{channels})"
+        )
+
+    color_type = 6 if channels == 4 else 2
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+
+    stride = width * channels
+    raw_scanlines = bytearray()
+    for y in range(height):
+        raw_scanlines.append(0)  # Filter type 0 (None)
+        start = y * stride
+        raw_scanlines.extend(pixels[start : start + stride])
+
+    compressed = zlib.compress(bytes(raw_scanlines))
+    return (
+        _PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", compressed)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _decode_png_pillow(png_bytes: bytes) -> tuple[int, int, int, bytearray] | None:
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            mode = img.mode
+            if mode == "RGBA":
+                channels = 4
+            elif mode == "RGB":
+                channels = 3
+            else:
+                img = img.convert("RGBA")
+                channels = 4
+            width, height = img.size
+            return width, height, channels, bytearray(img.tobytes())
+    except (OSError, ValueError, SyntaxError):
+        return None
+
+
+def _decode_png_pure(png_bytes: bytes) -> tuple[int, int, int, bytearray]:
+    if not png_bytes.startswith(_PNG_SIGNATURE):
+        raise ValueError("Invalid PNG signature")
+
+    pos = len(_PNG_SIGNATURE)
+    width = 0
+    height = 0
+    bit_depth = 0
+    color_type = 0
+    idat_parts: list[bytes] = []
+    seen_ihdr = False
+
+    while pos + 8 <= len(png_bytes):
+        length = struct.unpack(">I", png_bytes[pos : pos + 4])[0]
+        chunk_type = png_bytes[pos + 4 : pos + 8]
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end + 4 > len(png_bytes):
+            raise ValueError("Truncated PNG chunk")
+        data = png_bytes[data_start:data_end]
+        pos = data_end + 4
+
+        if chunk_type == b"IHDR":
+            if length != 13:
+                raise ValueError(f"Invalid IHDR chunk length: {length}")
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", data
+            )
+            if bit_depth != 8:
+                raise ValueError(f"Unsupported PNG bit depth: {bit_depth}")
+            if color_type not in (2, 6):
+                raise ValueError(f"Unsupported PNG color type: {color_type}")
+            if comp != 0 or filt != 0 or interlace != 0:
+                raise ValueError("Unsupported PNG compression/filter/interlace mode")
+            seen_ihdr = True
+        elif chunk_type == b"IDAT":
+            idat_parts.append(data)
+        elif chunk_type == b"IEND":
+            break
+
+    if not seen_ihdr or width <= 0 or height <= 0:
+        raise ValueError("PNG missing valid IHDR chunk")
+    if not idat_parts:
+        raise ValueError("PNG missing IDAT image data")
+
+    channels = 4 if color_type == 6 else 3
+    stride = width * channels
+    decompressed = zlib.decompress(b"".join(idat_parts))
+    expected_raw = height * (1 + stride)
+    if len(decompressed) < expected_raw:
+        raise ValueError("Decompressed PNG data is shorter than expected")
+
+    pixels = bytearray(height * stride)
+    prev_row = bytearray(stride)
+
+    offset = 0
+    for y in range(height):
+        filter_type = decompressed[offset]
+        offset += 1
+        row_in = decompressed[offset : offset + stride]
+        offset += stride
+        row_out = bytearray(stride)
+
+        if filter_type == 0:  # None
+            row_out[:] = row_in
+        elif filter_type == 1:  # Sub
+            for i in range(stride):
+                left = row_out[i - channels] if i >= channels else 0
+                row_out[i] = (row_in[i] + left) & 0xFF
+        elif filter_type == 2:  # Up
+            for i in range(stride):
+                row_out[i] = (row_in[i] + prev_row[i]) & 0xFF
+        elif filter_type == 3:  # Average
+            for i in range(stride):
+                left = row_out[i - channels] if i >= channels else 0
+                up = prev_row[i]
+                row_out[i] = (row_in[i] + ((left + up) >> 1)) & 0xFF
+        elif filter_type == 4:  # Paeth
+            for i in range(stride):
+                left = row_out[i - channels] if i >= channels else 0
+                up = prev_row[i]
+                up_left = prev_row[i - channels] if i >= channels else 0
+                row_out[i] = (row_in[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            raise ValueError(f"Unsupported PNG scanline filter type: {filter_type}")
+
+        dst_start = y * stride
+        pixels[dst_start : dst_start + stride] = row_out
+        prev_row = row_out
+
+    return width, height, channels, pixels
+
+
+def decode_png(png_bytes: bytes) -> tuple[int, int, int, bytearray]:
+    """Decode an 8-bit RGB or RGBA PNG into ``(width, height, channels, pixels)``."""
+    if not isinstance(png_bytes, (bytes, bytearray, memoryview)):
+        raise TypeError("png_bytes must be bytes-like")
+    data = bytes(png_bytes)
+    pil_result = _decode_png_pillow(data)
+    if pil_result is not None:
+        return pil_result
+    return _decode_png_pure(data)
+
+
+def capture_normalized_frame(surface: SeatSurface) -> CapturedFrame:
+    """Capture a frame from ``surface`` and verify PNG dimensions and SHA-256."""
+    frame = surface.capture_frame()
+    width, height, _channels, _pixels = decode_png(frame.png_bytes)
+    digest = hashlib.sha256(frame.png_bytes).hexdigest()
+    return CapturedFrame(
+        png_bytes=frame.png_bytes,
+        width=width,
+        height=height,
+        seat_id=frame.seat_id,
+        surface_kind=frame.surface_kind,
+        timestamp_ns=frame.timestamp_ns,
+        frame_sha256=digest,
+        origin_px=frame.origin_px,
+        dpi_scale=frame.dpi_scale,
+    )
+
+
+@dataclass(frozen=True)
+class AxElement:
+    """Read-only snapshot of an accessibility tree node."""
+
+    element_id: str
+    role: str
+    name: str
+    bbox: tuple[int, int, int, int]
+    enabled: bool = True
+    focused: bool = False
+    readonly: bool = True
+
+
+def _normalize_bbox(raw_bbox: Any) -> tuple[int, int, int, int]:
+    if isinstance(raw_bbox, dict):
+        x1 = int(raw_bbox.get("x1", raw_bbox.get("left", raw_bbox.get("x", 0))))
+        y1 = int(raw_bbox.get("y1", raw_bbox.get("top", raw_bbox.get("y", 0))))
+        if "x2" in raw_bbox or "right" in raw_bbox:
+            x2 = int(raw_bbox.get("x2", raw_bbox.get("right", x1)))
+        else:
+            x2 = x1 + int(raw_bbox.get("width", raw_bbox.get("w", 0)))
+        if "y2" in raw_bbox or "bottom" in raw_bbox:
+            y2 = int(raw_bbox.get("y2", raw_bbox.get("bottom", y1)))
+        else:
+            y2 = y1 + int(raw_bbox.get("height", raw_bbox.get("h", 0)))
+        return (x1, y1, x2, y2)
+    if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+        return (int(raw_bbox[0]), int(raw_bbox[1]), int(raw_bbox[2]), int(raw_bbox[3]))
+    return (0, 0, 0, 0)
+
+
+def _check_ax_node_readonly(node: dict[str, Any]) -> None:
+    for key in _FORBIDDEN_AX_FLAGS:
+        if node.get(key) is True:
+            raise CanonLawViolationError(
+                f"Canon Law 1 violation: AX tree contains forbidden flag '{key}=True'"
+            )
+    action = node.get("action")
+    if isinstance(action, str) and action.strip().lower() in _FORBIDDEN_AX_ACTIONS:
+        raise CanonLawViolationError(
+            f"Canon Law 1 violation: AX tree contains forbidden action '{action}'"
+        )
+    if node.get("readonly") is False:
+        raise CanonLawViolationError(
+            "Canon Law 1 violation: AX tree node requested writable mode (readonly=False)"
+        )
+
+
+def extract_readonly_ax_elements(
+    ax_tree: dict[str, Any],
+    *,
+    allow_write: bool = False,
+    mutate: bool = False,
+) -> list[AxElement]:
+    """Flatten an accessibility tree into read-only ``AxElement`` records.
+
+    Raises ``CanonLawViolationError`` if any write/mutation directive is present.
+    """
+    if allow_write or mutate:
+        raise CanonLawViolationError(
+            "Canon Law 1 violation: accessibility tree access is strictly read-only"
+        )
+    if not isinstance(ax_tree, dict):
+        raise TypeError("ax_tree must be a dict")
+
+    _check_ax_node_readonly(ax_tree)
+    elements: list[AxElement] = []
+
+    def _visit(node: dict[str, Any], path: str) -> None:
+        _check_ax_node_readonly(node)
+        role = str(node.get("role", "unknown"))
+        name = str(node.get("name", ""))
+        node_id = str(node.get("element_id") or node.get("id") or path)
+        bbox = _normalize_bbox(node.get("bbox") or node.get("bounds") or node.get("rect"))
+        if node.get("role") or node.get("name") or node.get("bbox") or node.get("bounds"):
+            elements.append(
+                AxElement(
+                    element_id=node_id,
+                    role=role,
+                    name=name,
+                    bbox=bbox,
+                    enabled=bool(node.get("enabled", True)),
+                    focused=bool(node.get("focused", False)),
+                    readonly=True,
+                )
+            )
+        children = node.get("children") or node.get("elements") or ()
+        if isinstance(children, (list, tuple)):
+            for idx, child in enumerate(children):
+                if isinstance(child, dict):
+                    _visit(child, f"{path}.{idx}")
+
+    _visit(ax_tree, "root")
+    return elements
+
+
+@dataclass(frozen=True)
+class SomMark:
+    """A single dynamically computed Set-of-Marks entry."""
+
+    mark_id: int
+    element_id: str
+    role: str
+    name: str
+    bbox: tuple[int, int, int, int]
+    center: tuple[int, int]
+
+
+@dataclass(frozen=True)
+class SomAnnotationResult:
+    """Indexed Set-of-Marks mapping bound to a specific captured frame."""
+
+    frame_sha256: str
+    width: int
+    height: int
+    marks: list[SomMark]
+    lookup: dict[int, SomMark]
+
+
+def build_som_index(
+    frame: CapturedFrame,
+    ax_elements: Sequence[AxElement],
+) -> SomAnnotationResult:
+    """Build a 1-based Set-of-Marks index with live centers derived from bboxes."""
+    marks: list[SomMark] = []
+    lookup: dict[int, SomMark] = {}
+    for idx, elem in enumerate(ax_elements, start=1):
+        x1, y1, x2, y2 = elem.bbox
+        cx = round((x1 + x2) / 2.0)
+        cy = round((y1 + y2) / 2.0)
+        mark = SomMark(
+            mark_id=idx,
+            element_id=elem.element_id,
+            role=elem.role,
+            name=elem.name,
+            bbox=(x1, y1, x2, y2),
+            center=(cx, cy),
+        )
+        marks.append(mark)
+        lookup[idx] = mark
+
+    return SomAnnotationResult(
+        frame_sha256=frame.frame_sha256,
+        width=frame.width,
+        height=frame.height,
+        marks=marks,
+        lookup=lookup,
+    )
+
+
+def _normalize_region(
+    region: tuple[int, int, int, int] | dict[str, int],
+    width: int,
+    height: int,
+) -> tuple[int, int, int, int]:
+    x1, y1, x2, y2 = _normalize_bbox(region)
+    if x1 > x2:
+        x1, x2 = x2, x1
+    if y1 > y2:
+        y1, y2 = y2, y1
+    x1 = max(0, min(width, x1))
+    x2 = max(0, min(width, x2))
+    y1 = max(0, min(height, y1))
+    y2 = max(0, min(height, y2))
+    return (x1, y1, x2, y2)
+
+
+def redact_sensitive_regions(
+    png_bytes: bytes,
+    regions: Sequence[tuple[int, int, int, int] | dict[str, int]],
+) -> bytes:
+    """Paint solid ``#000000`` pixels over each sensitive region and re-encode PNG."""
+    width, height, channels, pixels = decode_png(png_bytes)
+    if not regions:
+        return encode_png(width, height, bytes(pixels), channels=channels)
+
+    stride = width * channels
+    for region in regions:
+        x1, y1, x2, y2 = _normalize_region(region, width, height)
+        for y in range(y1, y2):
+            row_offset = y * stride
+            for x in range(x1, x2):
+                px = row_offset + x * channels
+                pixels[px] = 0
+                pixels[px + 1] = 0
+                pixels[px + 2] = 0
+                if channels == 4:
+                    pixels[px + 3] = 255
+
+    return encode_png(width, height, bytes(pixels), channels=channels)
+
+
+@dataclass(frozen=True)
+class PixelDeltaResult:
+    """Exact pixel-level delta between two PNG frames."""
+
+    changed_ratio: float
+    changed_pixels: int
+    total_pixels: int
+    changed_bbox: tuple[int, int, int, int] | None
+    before_sha256: str
+    after_sha256: str
+
+
+def compute_pixel_delta(before_png: bytes, after_png: bytes) -> PixelDeltaResult:
+    """Compare two PNG frames pixel-by-pixel across RGB channels."""
+    w1, h1, c1, p1 = decode_png(before_png)
+    w2, h2, c2, p2 = decode_png(after_png)
+    if w1 != w2 or h1 != h2:
+        raise ValueError(
+            f"Frame dimensions do not match for pixel delta: {w1}x{h1} vs {w2}x{h2}"
+        )
+
+    before_sha = hashlib.sha256(bytes(before_png)).hexdigest()
+    after_sha = hashlib.sha256(bytes(after_png)).hexdigest()
+    total_pixels = w1 * h1
+
+    changed_pixels = 0
+    min_x = w1
+    min_y = h1
+    max_x = -1
+    max_y = -1
+
+    for y in range(h1):
+        row1 = y * w1 * c1
+        row2 = y * w2 * c2
+        for x in range(w1):
+            i1 = row1 + x * c1
+            i2 = row2 + x * c2
+            if p1[i1] != p2[i2] or p1[i1 + 1] != p2[i2 + 1] or p1[i1 + 2] != p2[i2 + 2]:
+                changed_pixels += 1
+                min_x = min(min_x, x)
+                max_x = max(max_x, x)
+                min_y = min(min_y, y)
+                max_y = max(max_y, y)
+
+    changed_bbox = (min_x, min_y, max_x, max_y) if changed_pixels > 0 else None
+    changed_ratio = changed_pixels / total_pixels if total_pixels > 0 else 0.0
+
+    return PixelDeltaResult(
+        changed_ratio=changed_ratio,
+        changed_pixels=changed_pixels,
+        total_pixels=total_pixels,
+        changed_bbox=changed_bbox,
+        before_sha256=before_sha,
+        after_sha256=after_sha,
+    )
+
+
+@dataclass(frozen=True)
+class JevGroundingReceipt:
+    """Honest receipt for a hosted Jev Vision grounding call."""
+
+    model: str
+    execution_kind: str
+    redaction_applied: bool
+    redacted_regions_count: int
+    frame_sha256: str
+    redacted_frame_sha256: str
+    target_mark_id: int | None
+    confidence: float
+    raw_response: dict[str, Any] = field(default_factory=dict)
+
+
+def _default_jev_transport(
+    payload: dict[str, Any],
+    *,
+    api_key: str,
+    endpoint: str = _DEFAULT_JEV_ENDPOINT,
+) -> dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Hosted Jev API HTTP {exc.code}: {detail}") from exc
+
+
+def ground_with_hosted_jev(
+    frame: CapturedFrame,
+    prompt: str,
+    *,
+    sensitive_regions: Sequence[tuple[int, int, int, int] | dict[str, int]] = (),
+    ax_elements: Sequence[AxElement] = (),
+    transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    api_key: str | None = None,
+    endpoint: str | None = None,
+) -> JevGroundingReceipt:
+    """Ground a prompt against ``frame`` via the hosted Jev API.
+
+    Always applies ``#000000`` redaction to ``sensitive_regions`` before
+    constructing the outbound payload.
+    """
+    redacted_png = redact_sensitive_regions(frame.png_bytes, sensitive_regions)
+    redacted_sha = hashlib.sha256(redacted_png).hexdigest()
+    som = build_som_index(frame, ax_elements) if ax_elements else None
+
+    payload: dict[str, Any] = {
+        "model": MODEL_SLUG_JEV_1_16_0,
+        "prompt": prompt,
+        "image_png_b64": base64.b64encode(redacted_png).decode("ascii"),
+        "frame_sha256": frame.frame_sha256,
+        "redacted_frame_sha256": redacted_sha,
+        "width": frame.width,
+        "height": frame.height,
+        "marks": [
+            {
+                "mark_id": m.mark_id,
+                "element_id": m.element_id,
+                "role": m.role,
+                "name": m.name,
+                "bbox": list(m.bbox),
+                "center": list(m.center),
+            }
+            for m in (som.marks if som else ())
+        ],
+    }
+
+    if transport is not None:
+        raw_response = transport(payload)
+    else:
+        resolved_key = api_key or os.environ.get("JEV_API_KEY", "")
+        resolved_endpoint = endpoint or os.environ.get("JEV_API_ENDPOINT", _DEFAULT_JEV_ENDPOINT)
+        if not resolved_key:
+            raise RuntimeError(
+                "Hosted Jev API key not configured (set JEV_API_KEY or pass api_key/transport)"
+            )
+        raw_response = _default_jev_transport(
+            payload,
+            api_key=resolved_key,
+            endpoint=resolved_endpoint,
+        )
+
+    target_mark_id = raw_response.get("target_mark_id")
+    if target_mark_id is not None:
+        target_mark_id = int(target_mark_id)
+    confidence = float(raw_response.get("confidence", 0.0))
+
+    return JevGroundingReceipt(
+        model=MODEL_SLUG_JEV_1_16_0,
+        execution_kind="hosted_api",
+        redaction_applied=len(sensitive_regions) > 0,
+        redacted_regions_count=len(sensitive_regions),
+        frame_sha256=frame.frame_sha256,
+        redacted_frame_sha256=redacted_sha,
+        target_mark_id=target_mark_id,
+        confidence=confidence,
+        raw_response=dict(raw_response),
+    )
+
+
+def dispatch_perception(action: str, **kwargs: Any) -> dict[str, Any]:
+    """Dispatch a perception action and return a JSON-serializable dict."""
+    if action == "status":
+        return {
+            "ok": True,
+            "module": "fractalpus.ghost_hands.perception",
+            "model": MODEL_SLUG_JEV_1_16_0,
+            "execution_kind": "hosted_api",
+            "png_codec": "pure_python_stdlib",
+            "readonly_ax_enforced": True,
+        }
+    if action == "pixel-delta":
+        before_path = kwargs.get("before")
+        after_path = kwargs.get("after")
+        if not before_path or not after_path:
+            raise ValueError("pixel-delta requires 'before' and 'after' PNG file paths")
+        before_bytes = Path(before_path).read_bytes()
+        after_bytes = Path(after_path).read_bytes()
+        delta = compute_pixel_delta(before_bytes, after_bytes)
+        return {
+            "ok": True,
+            "changed_ratio": delta.changed_ratio,
+            "changed_pixels": delta.changed_pixels,
+            "total_pixels": delta.total_pixels,
+            "changed_bbox": list(delta.changed_bbox) if delta.changed_bbox is not None else None,
+            "before_sha256": delta.before_sha256,
+            "after_sha256": delta.after_sha256,
+        }
+    raise ValueError(f"Unknown perception action: {action!r}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="perception",
+        description="Ghost Hands clean-room perception CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="Show perception module status")
+    delta_parser = sub.add_parser("pixel-delta", help="Compute real pixel delta between two PNGs")
+    delta_parser.add_argument("before", help="Path to before PNG")
+    delta_parser.add_argument("after", help="Path to after PNG")
+
+    args = parser.parse_args(argv)
+    if args.command == "status":
+        result = dispatch_perception("status")
+    elif args.command == "pixel-delta":
+        result = dispatch_perception("pixel-delta", before=args.before, after=args.after)
+    else:
+        return 2
+
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

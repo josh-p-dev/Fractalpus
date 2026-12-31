@@ -7,6 +7,7 @@ Pure Python 3.10+ stdlib module. Designed for PEP 420 implicit namespace package
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as _dt
 import hashlib
@@ -16,10 +17,13 @@ import math
 import os
 import platform as _platform
 import re
+import secrets
 import stat
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+import threading
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -608,9 +612,10 @@ class NativeReleaseManifest:
     generated_utc: str
     commit_sha: str
     entries: tuple[PlatformBinaryEntry, ...]
+    generation_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "version": self.version,
             "blood_toolchain_version": self.blood_toolchain_version,
@@ -618,6 +623,9 @@ class NativeReleaseManifest:
             "commit_sha": self.commit_sha,
             "entries": [entry.to_dict() for entry in self.entries],
         }
+        if self.generation_id:
+            payload["generation_id"] = self.generation_id
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NativeReleaseManifest:
@@ -634,6 +642,7 @@ class NativeReleaseManifest:
             generated_utc=str(data["generated_utc"]),
             commit_sha=str(data.get("commit_sha", "")),
             entries=entries,
+            generation_id=str(data.get("generation_id", "")),
         )
 
     def entry_for(self, target: str, platform: str) -> PlatformBinaryEntry | None:
@@ -901,6 +910,200 @@ def refresh_dual_sha256sums(
         "installed_name": installed_name,
         "sha256": digest,
         "updated_files": updated_files,
+    }
+
+
+_SLOT_LOCKS_GUARD = threading.Lock()
+_SLOT_THREAD_LOCKS: dict[str, threading.RLock] = {}
+SLOT_LOCK_FILENAME: str = ".fractalpus-native-manifest.lock"
+
+
+def _get_slot_thread_lock(slot_dir: Path) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(str(slot_dir)))
+    with _SLOT_LOCKS_GUARD:
+        lock = _SLOT_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _SLOT_THREAD_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def slot_manifest_lock(
+    slot_dir: Path | str,
+    *,
+    timeout_seconds: float = 30.0,
+) -> Iterator[Path]:
+    """Acquire an in-process and cross-process advisory lock for a native binary slot."""
+    root = Path(slot_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / SLOT_LOCK_FILENAME
+    tlock = _get_slot_thread_lock(root)
+    with tlock:
+        fh = lock_path.open("a+b")
+        locked = False
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        try:
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out acquiring slot manifest lock: {lock_path}"
+                        )
+                    time.sleep(0.02)
+            yield lock_path
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def generate_manifest_generation_id() -> str:
+    """Return a unique, monotonically ordered generation identifier."""
+    stamp = _dt.datetime.now(tz=_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"gen-{stamp}-{secrets.token_hex(6)}"
+
+
+def atomic_cocommit_slot_manifests(
+    slot_dir: Path | str,
+    *,
+    target: str,
+    platform_name: str,
+    sha256: str | None = None,
+    version: str = "0.0.0",
+    commit_sha: str = "",
+    generation_id: str | None = None,
+    include_prefixed_sums: bool = True,
+    include_main_sums: bool = True,
+    extra_entries: Mapping[str, str] | None = None,
+    binary_path: Path | str | None = None,
+    timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Atomically co-commit SHA256SUMS and unified manifest for a slot under a per-slot lock.
+
+    Computes the actual SHA-256 of the binary in ``slot_dir`` when present, assigns a
+    matching ``generation_id``, and atomically replaces both sums files and
+    ``fractalpus-native-unified-manifest.json`` via temp-file + ``os.replace``.
+    """
+    validated_target = _validate_target(target)
+    validated_platform = _validate_platform(platform_name)
+    asset_name = asset_name_for(validated_target, validated_platform)
+    installed_name = installed_binary_name(validated_target, validated_platform)
+    root = Path(slot_dir)
+    bin_candidate = Path(binary_path) if binary_path is not None else root / installed_name
+    gen_id = (generation_id or "").strip() or generate_manifest_generation_id()
+
+    with slot_manifest_lock(root, timeout_seconds=timeout_seconds):
+        size_bytes = 0
+        abi_fmt = ""
+        if bin_candidate.is_file():
+            digest = sha256_file(bin_candidate)
+            size_bytes = bin_candidate.stat().st_size
+            abi_fmt = _detect_abi_format(bin_candidate)
+        elif sha256 is not None:
+            digest = _validate_sha256_hex(sha256, context="sha256")
+        else:
+            raise ValueError(
+                f"Cannot co-commit slot manifests without existing binary or sha256: {bin_candidate}"
+            )
+
+        sums_targets: list[Path] = []
+        if include_prefixed_sums:
+            sums_targets.append(root / SHA256SUMS_FILENAME)
+        if include_main_sums:
+            sums_targets.append(root / MAIN_RELEASE_SHA256SUMS_FILENAME)
+
+        updated_sums_files: list[str] = []
+        for sums_path in sums_targets:
+            merged_pairs: dict[str, str] = {}
+            if sums_path.is_file():
+                try:
+                    existing = parse_sha256sums(sums_path)
+                except (OSError, ValueError):
+                    existing = {}
+                merged_pairs.update(existing)
+            merged_pairs[asset_name] = digest
+            merged_pairs[installed_name] = digest
+            if extra_entries:
+                for extra_name, extra_digest in extra_entries.items():
+                    merged_pairs[_validate_safe_filename(str(extra_name))] = _validate_sha256_hex(
+                        str(extra_digest), context=f"checksum for {extra_name}"
+                    )
+            write_sha256sums(merged_pairs, sums_path)
+            updated_sums_files.append(str(sums_path))
+
+        manifest_path = root / UNIFIED_MANIFEST_FILENAME
+        existing_entries: list[PlatformBinaryEntry] = []
+        if manifest_path.is_file():
+            try:
+                old_manifest = NativeReleaseManifest.load_json(manifest_path)
+                existing_entries = [
+                    e
+                    for e in old_manifest.entries
+                    if not (e.target == validated_target and e.platform == validated_platform)
+                ]
+            except (OSError, ValueError):
+                existing_entries = []
+
+        new_entry = PlatformBinaryEntry(
+            target=validated_target,
+            platform=validated_platform,
+            asset_name=asset_name,
+            installed_name=installed_name,
+            sha256=digest,
+            size_bytes=size_bytes,
+            blood_version=BLOOD_TOOLCHAIN_VERSION,
+            abi_format=abi_fmt,
+        )
+        manifest = NativeReleaseManifest(
+            schema_version=SCHEMA_VERSION,
+            version=version,
+            blood_toolchain_version=BLOOD_TOOLCHAIN_VERSION,
+            generated_utc=_utc_now_iso(),
+            commit_sha=commit_sha,
+            entries=(*existing_entries, new_entry),
+            generation_id=gen_id,
+        )
+        manifest.write_json(manifest_path)
+
+    return {
+        "ok": True,
+        "slot": str(root),
+        "generation_id": gen_id,
+        "target": validated_target,
+        "platform": validated_platform,
+        "asset_name": asset_name,
+        "installed_name": installed_name,
+        "sha256": digest,
+        "size_bytes": size_bytes,
+        "updated_sums_files": updated_sums_files,
+        "manifest_path": str(manifest_path),
     }
 
 

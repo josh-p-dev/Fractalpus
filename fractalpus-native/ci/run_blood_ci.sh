@@ -555,8 +555,35 @@ build_release_bin() {
     exit 1
   fi
 
+  local size_before size_after strip_tool strip_flag
+  size_before="$(wc -c < "${dest}" | tr -d '[:space:]')"
+  strip_tool=""
+  if command -v llvm-strip >/dev/null 2>&1; then
+    strip_tool="llvm-strip"
+  elif command -v strip >/dev/null 2>&1; then
+    strip_tool="strip"
+  fi
+  if [ "${HOST_OS}" = "macos" ]; then
+    strip_flag="-S"
+  else
+    strip_flag="--strip-debug"
+  fi
+  if [ -n "${strip_tool}" ]; then
+    if "${strip_tool}" "${strip_flag}" "${dest}" >/dev/null 2>&1; then
+      size_after="$(wc -c < "${dest}" | tr -d '[:space:]')"
+      echo "Stripped ${bin_name} with ${strip_tool} ${strip_flag}: ${size_before} -> ${size_after} bytes"
+    else
+      size_after="${size_before}"
+      echo "WARN: strip failed-open for ${bin_name} (tool=${strip_tool}, flag=${strip_flag}); keeping ${size_before} bytes"
+    fi
+  else
+    size_after="${size_before}"
+    echo "INFO: no llvm-strip/strip found; leaving ${bin_name} unstripped (${size_before} bytes)"
+  fi
+
   chmod +x "${dest}"
-  echo "Built ${dest}"
+  printf '| Binary size: %s | %s -> %s bytes |\n' "${bin_name}" "${size_before}" "${size_after}" > "${TMP_WORK}/build_${bin_name}.size"
+  echo "Built ${dest} (${size_after} bytes)"
 }
 
 T0="$(date +%s)"
@@ -582,6 +609,13 @@ wait "${PID_BUILD_SS}" || BUILD_SS_RC=$?
 
 cat "${TMP_WORK}/build_cli.log"
 cat "${TMP_WORK}/build_ss.log"
+
+if [ -f "${TMP_WORK}/build_fractalpus_cli.size" ]; then
+  cat "${TMP_WORK}/build_fractalpus_cli.size" >> "${SUMMARY_ROWS_FILE}"
+fi
+if [ -f "${TMP_WORK}/build_smartscripts.size" ]; then
+  cat "${TMP_WORK}/build_smartscripts.size" >> "${SUMMARY_ROWS_FILE}"
+fi
 
 if [ "${BUILD_CLI_RC}" -ne 0 ] || [ "${BUILD_SS_RC}" -ne 0 ]; then
   echo "ERROR: Phase 2 parallel release build failed (cli_rc=${BUILD_CLI_RC}, smartscripts_rc=${BUILD_SS_RC})" >&2

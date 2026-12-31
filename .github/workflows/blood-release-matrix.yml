@@ -193,6 +193,7 @@ jobs:
           import pathlib
           import shutil
           import subprocess
+          import sys
           import tempfile
 
           blood_bin = os.environ.get("BLOOD_BIN", "").strip()
@@ -244,7 +245,68 @@ jobs:
 
               if not out_path.is_file() or out_path.stat().st_size == 0:
                   raise SystemExit(f"Expected built binary missing or empty: {out_path}")
-              print(f"Built {out_path.name} ({out_path.stat().st_size} bytes)")
+
+              size_before = out_path.stat().st_size
+              strip_tool = shutil.which("llvm-strip") or shutil.which("strip")
+              strip_flag = "-S" if sys.platform == "darwin" else "--strip-debug"
+              if strip_tool:
+                  strip_proc = subprocess.run(
+                      [strip_tool, strip_flag, str(out_path)],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  size_after = out_path.stat().st_size if out_path.is_file() else 0
+                  if strip_proc.returncode == 0 and size_after > 0:
+                      print(
+                          f"Stripped {out_path.name} with {pathlib.Path(strip_tool).name} {strip_flag}: "
+                          f"{size_before} -> {size_after} bytes (delta {size_after - size_before:+d})"
+                      )
+                  else:
+                      print(
+                          f"WARN: strip failed-open for {out_path.name} "
+                          f"(tool={strip_tool}, flag={strip_flag}, rc={strip_proc.returncode}): "
+                          f"{strip_proc.stderr.strip()}"
+                      )
+              else:
+                  size_after = size_before
+                  print(f"INFO: no llvm-strip/strip found; leaving {out_path.name} unstripped ({size_before} bytes)")
+
+              print(f"Built {out_path.name} ({size_after} bytes)")
+          PY
+
+      - name: Report native binary sizes
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import os
+          import pathlib
+
+          platform = os.environ["PLATFORM"]
+          dist_dir = (pathlib.Path.cwd() / "dist-native").resolve()
+          binaries = sorted(p for p in dist_dir.iterdir() if p.is_file())
+          if not binaries:
+              raise SystemExit(f"No built native binaries found in {dist_dir}")
+
+          lines = [
+              f"### Native Binary Sizes ({platform})",
+              "",
+              "| Binary | Bytes | MiB |",
+              "| --- | ---: | ---: |",
+          ]
+          for path in binaries:
+              size_bytes = path.stat().st_size
+              size_mib = size_bytes / (1024 * 1024)
+              lines.append(f"| `{path.name}` | {size_bytes} | {size_mib:.2f} |")
+              print(f"SIZE {path.name}: {size_bytes} bytes ({size_mib:.2f} MiB)")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n\n")
           PY
 
       - name: Smoke-test built native binaries

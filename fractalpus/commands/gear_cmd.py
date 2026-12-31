@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
+import re
 import sys
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec, register_command
@@ -21,6 +23,8 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "_resolve_gear_ledger_path",
     "cmd_gear_show",
     "cmd_gear_set",
+    "cmd_gear_interview",
+    "cmd_gear_apply_spec",
 )
 
 
@@ -100,7 +104,7 @@ def _build_ban_check_config(
     if user_cfg_path.is_file():
         try:
             ban_sources.append(cli._read_json(user_cfg_path).get("banned_models"))
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
     if include_effective and target_path is not None:
         inferred_repo = target_path.parent.parent if target_path.parent.name == ".ops" else target_path.parent
@@ -282,7 +286,7 @@ def cmd_preset(args: argparse.Namespace) -> int:
     base = cli._read_json(target) if target.is_file() else cli._load_base_config(plugin_root)
     merged = cli._deep_merge(base, preset_data)
     preset_label = preset_path.stem
-    merged["preset"] = preset_label[len("preset-") :] if preset_label.startswith("preset-") else preset_label
+    merged["preset"] = preset_label.removeprefix("preset-")
     ban_check_cfg = _build_ban_check_config(
         plugin_root,
         merged,
@@ -433,6 +437,645 @@ def cmd_gear_set(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_gear_error(
+    message: str,
+    *,
+    emit_json: bool,
+    code: int,
+    to_stderr: bool = False,
+) -> int:
+    if emit_json:
+        stream = sys.stderr if to_stderr else sys.stdout
+        print(json.dumps({"ok": False, "error": message, "applied": False}, indent=2), file=stream)
+    else:
+        print(f"error: {message}", file=sys.stderr)
+    return code
+
+
+def _load_json_payload(
+    *,
+    json_str: str | None,
+    file_path: str | None,
+    label: str,
+) -> dict[str, Any]:
+    raw_text: str | None = None
+    if json_str is not None:
+        raw_text = json_str
+    elif file_path is not None:
+        if file_path == "-":
+            raw_text = sys.stdin.read()
+        else:
+            p = Path(file_path).expanduser()
+            if not p.is_file():
+                raise ValueError(f"{label} file not found: {p}")
+            raw_text = p.read_text(encoding="utf-8-sig")
+    if raw_text is None:
+        raise ValueError(f"missing {label}: pass --{label}-file or --{label}-json")
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise TypeError(f"{label} must be a JSON object")
+    return parsed
+
+
+def _resolve_apply_spec_target(
+    *,
+    scope: str,
+    config_arg: str | None,
+    repo_dir: Path,
+    plugin_root: Path,
+    emit_json: bool,
+) -> Path | None:
+    cli = get_cli_module()
+    if config_arg:
+        return cli._resolve_writable_or_error(
+            config_arg=config_arg,
+            repo_arg=str(repo_dir),
+            emit_json=emit_json,
+        )
+    if scope == "global":
+        user_env = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
+        target = (
+            Path(user_env).expanduser().resolve()
+            if user_env
+            else (Path.home() / ".config" / "fractalpus" / "config.json").resolve()
+        )
+        try:
+            target.relative_to(plugin_root.resolve())
+        except ValueError:
+            return target
+        _emit_gear_error(
+            f"refusing to write global config inside plugin root: {target}",
+            emit_json=emit_json,
+            code=2,
+        )
+        return None
+    return cli._resolve_writable_or_error(
+        config_arg=None,
+        repo_arg=str(repo_dir),
+        emit_json=emit_json,
+    )
+
+
+def _refresh_agents_md_tiers(repo_dir: Path, models: dict[str, str]) -> bool:
+    agents_md = repo_dir / "AGENTS.md"
+    if not agents_md.is_file():
+        return False
+    start_marker = "<!-- FRACTALPUS:MANAGED:START -->"
+    end_marker = "<!-- FRACTALPUS:MANAGED:END -->"
+    raw = agents_md.read_text(encoding="utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    s_idx = raw.find(start_marker)
+    e_idx = raw.find(end_marker)
+    if s_idx == -1 or e_idx == -1 or e_idx <= s_idx:
+        return False
+    block_start = s_idx + len(start_marker)
+    prefix = raw[:block_start]
+    managed_block = raw[block_start:e_idx]
+    suffix = raw[e_idx:]
+
+    tier_updates = (
+        ("L0", models.get("l0")),
+        ("L1", models.get("l1")),
+        ("L2", models.get("l2")),
+        ("Workers", models.get("worker")),
+    )
+    updated_block = managed_block
+    changed = False
+    for label, model_val in tier_updates:
+        if not isinstance(model_val, str) or not model_val.strip():
+            continue
+        pattern = re.compile(rf"(?m)^(- \*\*{re.escape(label)} \()[^)]*(\)(?:\*\*:\s*|:\*\*\s*))")
+        new_block, count = pattern.subn(rf"\g<1>{model_val.strip()}\g<2>", updated_block, count=1)
+        if count and new_block != updated_block:
+            updated_block = new_block
+            changed = True
+
+    if not changed:
+        return False
+
+    new_content = prefix + updated_block + suffix
+    fd, tmp_name = tempfile.mkstemp(prefix=".AGENTS.", suffix=".tmp", dir=str(agents_md.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(new_content)
+        os.replace(tmp_name, agents_md)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def cmd_gear_interview(args: argparse.Namespace) -> int:
+    """Emit emergent model-gearing interview rounds or a compiled execution spec."""
+    from fractalpus.skill_prefs.emergent_interview import (
+        inspect_project_context,
+        render_ask_question_payload,
+    )
+    from fractalpus.skill_prefs.model_gearing_interview import (
+        build_model_gearing_execution_spec,
+        generate_model_gearing_interview,
+    )
+
+    emit_json = bool(getattr(args, "json", False))
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    cfg_path = Path(args.config).expanduser().resolve() if args.config else None
+    hub_dir = getattr(args, "hub_dir", None)
+
+    answers: dict[str, Any] = {}
+    if getattr(args, "answers_json", None) is not None or getattr(args, "answers_file", None) is not None:
+        try:
+            answers = _load_json_payload(
+                json_str=getattr(args, "answers_json", None),
+                file_path=getattr(args, "answers_file", None),
+                label="answers",
+            )
+        except (ValueError, TypeError, json.JSONDecodeError, OSError) as exc:
+            return _emit_gear_error(str(exc), emit_json=emit_json, code=2)
+
+    context = inspect_project_context(repo_dir)
+    if getattr(args, "build_spec", False):
+        spec = build_model_gearing_execution_spec(
+            context,
+            answers,
+            repo_root=repo_dir,
+            config_path=cfg_path,
+            hub_dir=hub_dir,
+        )
+        if emit_json:
+            print(json.dumps(spec, indent=2))
+        else:
+            print(spec["summary_text"])
+        return 0
+
+    plan = generate_model_gearing_interview(
+        context,
+        prior_answers=answers or None,
+        repo_root=repo_dir,
+        config_path=cfg_path,
+        hub_dir=hub_dir,
+    )
+    round_sel = str(getattr(args, "round", "all") or "all").strip().lower()
+    if round_sel in ("1", "2"):
+        target_num = int(round_sel)
+        selected_rounds = [r for r in plan.rounds if r.round_number == target_num]
+    else:
+        selected_rounds = list(plan.rounds)
+
+    if getattr(args, "ask_question_payload", False):
+        payload: list[dict[str, Any]] = []
+        for rnd in selected_rounds:
+            payload.extend(render_ask_question_payload(rnd))
+        if emit_json:
+            print(json.dumps({"skill_name": plan.skill_name, "round": round_sel, "questions": payload}, indent=2))
+        else:
+            for item in payload:
+                print(f"- {item['question']}")
+                for opt in item["options"]:
+                    print(f"    * {opt}")
+        return 0
+
+    if emit_json:
+        out = plan.to_dict()
+        if round_sel in ("1", "2"):
+            out["rounds"] = [r.to_dict() for r in selected_rounds]
+        print(json.dumps(out, indent=2))
+        return 0
+
+    for rnd in selected_rounds:
+        print(f"Round {rnd.round_number}: {rnd.title}")
+        for q in rnd.questions:
+            print(f"  [{q.key}] {q.question}")
+            for opt in q.options:
+                print(f"    - {opt}")
+    return 0
+
+
+def _prepare_target_gearing_update(
+    *,
+    cli: Any,
+    gs: Any,
+    plugin_root: Path,
+    repo_dir: Path,
+    target: Path,
+    scope: str,
+    spec: dict[str, Any],
+    model_tier_keys: tuple[str, ...],
+    compute_diff_lines_fn: Any,
+    render_diff_fn: Any,
+    dry_run: bool,
+) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
+    """Build and fail-closed validate a single repo's config update without writing."""
+    effective_cfg = cli._load_effective_config(
+        repo_dir=repo_dir if scope in ("repo", "all_enrolled") else None,
+        config_path=target if target.is_file() else None,
+    )
+    cfg = cli._read_json(target) if target.is_file() else cli._load_base_config(plugin_root)
+
+    before_models = cli._with_l3_model_defaults(cli._get_models_dict(effective_cfg))
+    before_gs_raw = effective_cfg.get("gear_state") if isinstance(effective_cfg.get("gear_state"), dict) else {}
+    before_gs = {
+        "auto_transmission": bool(before_gs_raw.get("auto_transmission", True)),
+        "default": str(before_gs_raw.get("active_gear") or before_gs_raw.get("default") or "cruise"),
+        "active_gear": str(before_gs_raw.get("active_gear") or before_gs_raw.get("default") or "cruise"),
+        "min_gear": str(before_gs_raw.get("min_gear") or "eco"),
+        "max_gear": str(before_gs_raw.get("max_gear") or "overdrive"),
+    }
+    before_bm = cli._merge_banned_models(effective_cfg.get("banned_models"))
+
+    # Merge banned_models updates into target cfg
+    bm_spec = spec.get("banned_models")
+    if isinstance(bm_spec, dict):
+        mode = str(bm_spec.get("mode") or "keep").strip().lower()
+        add_u = [str(s).strip() for s in (bm_spec.get("add_universal") or []) if str(s).strip()]
+        rem_u = {str(s).strip().lower() for s in (bm_spec.get("remove_universal") or []) if str(s).strip()}
+        cur_bm = cfg.get("banned_models") if isinstance(cfg.get("banned_models"), dict) else {}
+        cur_univ = [str(s).strip() for s in (cur_bm.get("universal_substrings") or []) if str(s).strip()]
+        cur_child = [str(s).strip() for s in (cur_bm.get("child_only_substrings") or []) if str(s).strip()]
+        if mode == "replace":
+            new_univ = list(add_u)
+            bm_new = dict(cur_bm)
+            bm_new["universal_substrings"] = new_univ
+            bm_new["child_only_substrings"] = cur_child
+            cfg["banned_models"] = bm_new
+        elif mode == "merge" or add_u or rem_u:
+            new_univ = [s for s in cur_univ if s.lower() not in rem_u]
+            seen = {s.lower() for s in new_univ}
+            for item in add_u:
+                if item.lower() not in seen:
+                    seen.add(item.lower())
+                    new_univ.append(item)
+            bm_new = dict(cur_bm)
+            bm_new["universal_substrings"] = new_univ
+            bm_new["child_only_substrings"] = cur_child
+            cfg["banned_models"] = bm_new
+
+    # Merge gear_state updates and validate envelope ordering
+    gs_spec = spec.get("gear_state")
+    if gs_spec is not None and not isinstance(gs_spec, dict):
+        return None, (2, "spec.gear_state must be a JSON object")
+    cur_gs = dict(cfg.get("gear_state")) if isinstance(cfg.get("gear_state"), dict) else {}
+    if isinstance(gs_spec, dict):
+        if "auto_transmission" in gs_spec:
+            cur_gs["auto_transmission"] = bool(gs_spec["auto_transmission"])
+        for g_key in ("default", "active_gear", "min_gear", "max_gear"):
+            if g_key in gs_spec and gs_spec[g_key] is not None:
+                cur_gs[g_key] = str(gs_spec[g_key]).strip().lower()
+        if "active_gear" in gs_spec and "default" not in gs_spec:
+            cur_gs["default"] = cur_gs["active_gear"]
+        elif "default" in gs_spec and "active_gear" not in gs_spec:
+            cur_gs["active_gear"] = cur_gs["default"]
+    cfg["gear_state"] = cur_gs
+
+    validate_fn = getattr(gs, "validate_gear_name", None)
+    val_cfg = cli._deep_merge(effective_cfg, {"gear_state": cur_gs})
+    for g_key in ("default", "active_gear", "min_gear", "max_gear"):
+        g_val = cur_gs.get(g_key)
+        if g_val is None:
+            continue
+        if callable(validate_fn):
+            try:
+                try:
+                    validate_fn(str(g_val), cfg=val_cfg)
+                except TypeError:
+                    validate_fn(str(g_val))
+            except ValueError as exc:
+                return None, (2, str(exc))
+    min_g = str(cur_gs.get("min_gear") or "eco")
+    max_g = str(cur_gs.get("max_gear") or "overdrive")
+    active_g = str(cur_gs.get("active_gear") or cur_gs.get("default") or "cruise")
+    try:
+        try:
+            gs.clamp_gear(active_g, min_gear=min_g, max_gear=max_g, cfg=val_cfg)
+        except TypeError:
+            gs.clamp_gear(active_g, min_gear=min_g, max_gear=max_g)
+    except ValueError as exc:
+        return None, (2, str(exc))
+
+    # Merge models updates
+    models_spec = spec.get("models")
+    if models_spec is not None and not isinstance(models_spec, dict):
+        return None, (2, "spec.models must be a JSON object")
+    models_key = "models" if isinstance(cfg.get("models"), dict) or "model_tiers" not in cfg else "model_tiers"
+    cur_models = dict(cfg.get(models_key) or {})
+    if isinstance(models_spec, dict):
+        for tier in model_tier_keys:
+            if tier in models_spec and models_spec[tier] is not None:
+                cleaned = str(models_spec[tier]).strip()
+                if not cleaned:
+                    return None, (2, f"spec.models.{tier} must be a non-empty model string")
+                cur_models[tier] = cleaned
+    cfg[models_key] = cur_models
+
+    # Fail-closed banned-model validation across EVERY tier (both --dry-run and apply!)
+    ban_check_cfg = _build_ban_check_config(
+        plugin_root,
+        cfg,
+        target_path=target,
+        include_effective=True,
+    )
+    config_loader_mod = cli._load_script_module("config_loader", plugin_root=plugin_root)
+    is_model_banned_fn = (
+        getattr(config_loader_mod, "is_model_banned", None)
+        if config_loader_mod is not None
+        else None
+    )
+    for tier in model_tier_keys:
+        val = cur_models.get(tier)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        cleaned = val.strip()
+        allow_l0 = tier in ("l0", "peer_sniper")
+        if callable(is_model_banned_fn):
+            res = is_model_banned_fn(cleaned, allow_l0=allow_l0, cfg=ban_check_cfg)
+            banned, hit = (bool(res[0]), res[1]) if isinstance(res, tuple) else (bool(res), None)
+            if banned:
+                msg = (
+                    f"model {cleaned!r} for tier '{tier}' matches banned substring {hit!r}"
+                    if hit is not None
+                    else f"model {cleaned!r} for tier '{tier}' is banned by effective config"
+                )
+                return None, (1, msg)
+        else:
+            hit = cli._find_banned_substring(cleaned, ban_check_cfg, allow_l0=allow_l0)
+            if hit is not None:
+                return None, (1, f"model {cleaned!r} for tier '{tier}' matches banned substring {hit!r}")
+
+    after_models = cli._with_l3_model_defaults(cli._get_models_dict(cfg))
+    after_gs = {
+        "auto_transmission": bool(cur_gs.get("auto_transmission", True)),
+        "default": str(cur_gs.get("default") or active_g),
+        "active_gear": active_g,
+        "min_gear": min_g,
+        "max_gear": max_g,
+    }
+    after_bm = cli._merge_banned_models(cfg.get("banned_models"))
+    before_snap = {"models": before_models, "gear_state": before_gs, "banned_models": before_bm}
+    after_snap = {"models": after_models, "gear_state": after_gs, "banned_models": after_bm}
+
+    diff_lines = compute_diff_lines_fn(before_snap, after_snap)
+    summary_text = render_diff_fn(
+        before_snap,
+        after_snap,
+        target_path=target,
+        scope=scope,
+        dry_run=dry_run,
+    )
+    return {
+        "repo_dir": repo_dir,
+        "repo_name": repo_dir.name,
+        "target": target,
+        "cfg": cfg,
+        "before": before_snap,
+        "after": after_snap,
+        "after_models": after_models,
+        "diff_lines": diff_lines,
+        "summary_text": summary_text,
+    }, None
+
+
+def _resolve_enrolled_target_repos(
+    *,
+    hub_dir: str | None,
+    explicit_repo: str | None,
+    target_repos: list[str] | None,
+) -> list[Path]:
+    """Resolve deduplicated existing target repo directories for ``all_enrolled`` scope."""
+    entries: list[dict[str, Any]] = []
+    try:
+        from fractalpus.autopilot.multi_repo_hub import list_enrolled_repos
+
+        raw_entries = list_enrolled_repos(hub_dir=hub_dir)
+        if isinstance(raw_entries, list):
+            entries = [e for e in raw_entries if isinstance(e, dict)]
+    except Exception:  # noqa: BLE001
+        entries = []
+
+    out: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(raw_path: Any) -> None:
+        if raw_path is None:
+            return
+        text = str(raw_path).strip()
+        if not text:
+            return
+        try:
+            cand = Path(text).expanduser().resolve()
+        except (OSError, ValueError):
+            return
+        if not cand.is_dir():
+            return
+        key = os.path.normcase(str(cand)) if os.name == "nt" else str(cand)
+        if key not in seen:
+            seen.add(key)
+            out.append(cand)
+
+    for entry in entries:
+        _add(entry.get("repo_dir") or entry.get("repo_root") or entry.get("path"))
+    if explicit_repo:
+        _add(explicit_repo)
+    for raw_t in target_repos or []:
+        _add(raw_t)
+    return out
+
+
+def cmd_gear_apply_spec(args: argparse.Namespace) -> int:
+    """Validate and dry-run or atomically apply a ``model-gearing`` execution spec."""
+    from fractalpus.skill_prefs.model_gearing_interview import (
+        MODEL_TIER_KEYS,
+        _compute_diff_lines,
+        normalize_gearing_scope,
+        render_model_gearing_diff,
+        render_multi_repo_gearing_table,
+    )
+
+    cli = get_cli_module()
+    gs = _import_gear_shifting()
+    emit_json = bool(getattr(args, "json", False))
+
+    try:
+        spec = _load_json_payload(
+            json_str=getattr(args, "spec_json", None),
+            file_path=getattr(args, "spec_file", None),
+            label="spec",
+        )
+    except (ValueError, TypeError, json.JSONDecodeError, OSError) as exc:
+        return _emit_gear_error(str(exc), emit_json=emit_json, code=2)
+
+    raw_scope_input = str(getattr(args, "scope", None) or spec.get("scope") or "repo").strip().lower()
+    if raw_scope_input not in ("repo", "global", "all_enrolled", "all-enrolled", "enrolled"):
+        return _emit_gear_error(
+            f"invalid scope {raw_scope_input!r}; expected 'repo', 'global', or 'all_enrolled'",
+            emit_json=emit_json,
+            code=2,
+        )
+    raw_scope = normalize_gearing_scope(raw_scope_input, default="repo")
+    plugin_root = cli.find_plugin_root()
+    dry_run = bool(getattr(args, "dry_run", False))
+    refresh_flag = bool(getattr(args, "refresh_agents_md", False)) or bool(spec.get("refresh_agents_md", False))
+
+    if raw_scope == "all_enrolled":
+        target_repos = _resolve_enrolled_target_repos(
+            hub_dir=getattr(args, "hub_dir", None),
+            explicit_repo=getattr(args, "repo", None),
+            target_repos=getattr(args, "target_repo", None),
+        )
+        if not target_repos:
+            return _emit_gear_error(
+                "no existing enrolled target repositories found for scope 'all_enrolled'",
+                emit_json=emit_json,
+                code=2,
+                to_stderr=True,
+            )
+
+        # PHASE 1 — ALL-OR-NOTHING FAIL-CLOSED VALIDATION BEFORE WRITING ANY REPO
+        prepared: list[dict[str, Any]] = []
+        for t_repo in target_repos:
+            t_path = _resolve_apply_spec_target(
+                scope="repo",
+                config_arg=None,
+                repo_dir=t_repo,
+                plugin_root=plugin_root,
+                emit_json=False,
+            )
+            if t_path is None:
+                return _emit_gear_error(
+                    f"refusing to write config for target repo {t_repo}",
+                    emit_json=emit_json,
+                    code=2,
+                    to_stderr=True,
+                )
+            plan_item, err = _prepare_target_gearing_update(
+                cli=cli,
+                gs=gs,
+                plugin_root=plugin_root,
+                repo_dir=t_repo,
+                target=t_path,
+                scope="all_enrolled",
+                spec=spec,
+                model_tier_keys=MODEL_TIER_KEYS,
+                compute_diff_lines_fn=_compute_diff_lines,
+                render_diff_fn=render_model_gearing_diff,
+                dry_run=dry_run,
+            )
+            if err is not None or plan_item is None:
+                code, msg = err if err is not None else (1, "validation failed")
+                return _emit_gear_error(
+                    f"[{t_repo.name}] {msg} (aborted all_enrolled; zero files written)",
+                    emit_json=emit_json,
+                    code=code,
+                    to_stderr=True,
+                )
+            prepared.append(plan_item)
+
+        # PHASE 2 — DRY-RUN OR ATOMIC APPLY
+        target_results: list[dict[str, Any]] = []
+        for plan_item in prepared:
+            t_repo = plan_item["repo_dir"]
+            t_path = plan_item["target"]
+            diff_lines = plan_item["diff_lines"]
+            has_changes = bool(
+                diff_lines
+                and not (len(diff_lines) == 1 and str(diff_lines[0]).lower().startswith("no changes"))
+            )
+            agents_updated = False
+            if not dry_run:
+                cli._atomic_write_json(t_path, plan_item["cfg"])
+                if refresh_flag:
+                    agents_updated = _refresh_agents_md_tiers(t_repo, plan_item["after_models"])
+            status = (
+                "unchanged"
+                if not has_changes
+                else ("dry-run" if dry_run else "applied")
+            )
+            target_results.append(
+                {
+                    "repo_dir": str(t_repo),
+                    "repo_name": plan_item["repo_name"],
+                    "target_path": str(t_path),
+                    "applied": not dry_run,
+                    "agents_md_updated": agents_updated,
+                    "status": status,
+                    "diff_lines": diff_lines,
+                    "summary_text": plan_item["summary_text"],
+                    "before": plan_item["before"],
+                    "after": plan_item["after"],
+                }
+            )
+
+        table_text = render_multi_repo_gearing_table(target_results, dry_run=dry_run)
+        receipt = {
+            "ok": True,
+            "dry_run": dry_run,
+            "applied": not dry_run,
+            "scope": "all_enrolled",
+            "targets": target_results,
+            "table": table_text,
+            "summary_text": table_text,
+        }
+        if emit_json:
+            print(json.dumps(receipt, indent=2))
+        else:
+            print(table_text)
+        return 0
+
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    target = _resolve_apply_spec_target(
+        scope=raw_scope,
+        config_arg=getattr(args, "config", None),
+        repo_dir=repo_dir,
+        plugin_root=plugin_root,
+        emit_json=emit_json,
+    )
+    if target is None:
+        return 2
+
+    plan_item, err = _prepare_target_gearing_update(
+        cli=cli,
+        gs=gs,
+        plugin_root=plugin_root,
+        repo_dir=repo_dir,
+        target=target,
+        scope=raw_scope,
+        spec=spec,
+        model_tier_keys=MODEL_TIER_KEYS,
+        compute_diff_lines_fn=_compute_diff_lines,
+        render_diff_fn=render_model_gearing_diff,
+        dry_run=dry_run,
+    )
+    if err is not None or plan_item is None:
+        code, msg = err if err is not None else (1, "validation failed")
+        return _emit_gear_error(msg, emit_json=emit_json, code=code)
+
+    agents_md_updated = False
+    if not dry_run:
+        cli._atomic_write_json(target, plan_item["cfg"])
+        if refresh_flag and raw_scope == "repo":
+            agents_md_updated = _refresh_agents_md_tiers(repo_dir, plan_item["after_models"])
+
+    receipt = {
+        "ok": True,
+        "dry_run": dry_run,
+        "applied": not dry_run,
+        "scope": raw_scope,
+        "target_path": str(target),
+        "agents_md_updated": agents_md_updated,
+        "diff_lines": plan_item["diff_lines"],
+        "summary_text": plan_item["summary_text"],
+        "before": plan_item["before"],
+        "after": plan_item["after"],
+    }
+    if emit_json:
+        print(json.dumps(receipt, indent=2))
+    else:
+        print(plan_item["summary_text"])
+        if not dry_run and agents_md_updated:
+            print(f"Refreshed managed model-tier summary in {repo_dir / 'AGENTS.md'}")
+    return 0
+
+
 def register_models_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
     p_models = subparsers.add_parser("models", help="Inspect or update model tiers in one command.")
     models_sub = p_models.add_subparsers(dest="models_command", required=True)
@@ -493,6 +1136,66 @@ def register_gear_parser(subparsers: argparse._SubParsersAction[argparse.Argumen
     p_g_set.add_argument("--config", help="Explicit target config JSON path.")
     p_g_set.add_argument("--json", action="store_true", help="Output JSON.")
     p_g_set.set_defaults(func=cmd_gear_set)
+
+    p_g_interview = gear_sub.add_parser(
+        "interview",
+        help="Generate adaptive model-gearing interview rounds or a compiled execution spec.",
+    )
+    p_g_interview.add_argument("--repo", help="Repository directory to inspect.")
+    p_g_interview.add_argument("--config", help="Explicit config JSON path.")
+    p_g_interview.add_argument("--hub-dir", dest="hub_dir", help="Optional multi-repo autopilot hub directory for enrolled repo discovery.")
+    p_g_interview.add_argument("--answers-json", dest="answers_json", help="Inline JSON object of prior/selected answers.")
+    p_g_interview.add_argument("--answers-file", dest="answers_file", help="Path to JSON file of answers (or '-' for stdin).")
+    p_g_interview.add_argument("--round", choices=("1", "2", "all"), default="all", help="Interview round to emit.")
+    p_g_interview.add_argument(
+        "--ask-question-payload",
+        dest="ask_question_payload",
+        action="store_true",
+        help="Output Antigravity ask_question compatible payloads.",
+    )
+    p_g_interview.add_argument(
+        "--build-spec",
+        dest="build_spec",
+        action="store_true",
+        help="Compile answers into a deterministic apply-spec JSON object.",
+    )
+    p_g_interview.add_argument("--json", action="store_true", help="Output JSON.")
+    p_g_interview.set_defaults(func=cmd_gear_interview)
+
+    p_g_apply = gear_sub.add_parser(
+        "apply-spec",
+        help="Validate and dry-run or atomically apply a model-gearing execution spec.",
+    )
+    p_g_apply.add_argument("--spec-file", dest="spec_file", help="Path to spec JSON file (or '-' for stdin).")
+    p_g_apply.add_argument("--spec-json", dest="spec_json", help="Inline spec JSON object.")
+    p_g_apply.add_argument(
+        "--scope",
+        choices=("repo", "global", "all_enrolled"),
+        default=None,
+        help="Override config save scope (repo, global, or all_enrolled).",
+    )
+    p_g_apply.add_argument("--repo", help="Repository directory for repo-scoped config and AGENTS.md refresh.")
+    p_g_apply.add_argument(
+        "--hub-dir",
+        dest="hub_dir",
+        help="Optional multi-repo autopilot hub directory for all_enrolled discovery.",
+    )
+    p_g_apply.add_argument(
+        "--target-repo",
+        dest="target_repo",
+        action="append",
+        help="Explicit target repository directory for all_enrolled (repeatable).",
+    )
+    p_g_apply.add_argument("--config", help="Explicit target config JSON path.")
+    p_g_apply.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview before/after diff without writing.")
+    p_g_apply.add_argument(
+        "--refresh-agents-md",
+        dest="refresh_agents_md",
+        action="store_true",
+        help="Refresh managed model-tier summary inside repo AGENTS.md.",
+    )
+    p_g_apply.add_argument("--json", action="store_true", help="Output JSON.")
+    p_g_apply.set_defaults(func=cmd_gear_apply_spec)
     return p_gear
 
 

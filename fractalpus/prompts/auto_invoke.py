@@ -42,6 +42,7 @@ CANONICAL_FRACTALPUS_COMMANDS: frozenset[str] = frozenset(
         "init-org",
         "mega-plan",
         "megaswarm",
+        "model-gearing",
         "pcp",
         "podcast",
         "pp",

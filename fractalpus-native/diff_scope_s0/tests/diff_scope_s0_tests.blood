@@ -30,3 +30,10 @@ test "out_of_scope and forbidden conflict detection" {
         assert(resp.conflicts.len() == 1)
     }
 }
+
+test "cli entrypoint version dispatch" {
+    provide { std.sys.Host } {
+        let rc = run_cli_args(["--version"])
+        assert(rc == 0)
+    }
+}

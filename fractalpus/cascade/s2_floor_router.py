@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -81,11 +82,13 @@ class ProviderCooldownTracker:
         now: float | None = None,
     ) -> float:
         current = time.time() if now is None else float(now)
-        delay = (
-            float(retry_after_s)
-            if retry_after_s is not None and retry_after_s >= 0.0
-            else DEFAULT_RETRY_AFTER_FALLBACK_SECONDS
-        )
+        if not math.isfinite(current) or current < 0.0:
+            current = time.time()
+        delay = DEFAULT_RETRY_AFTER_FALLBACK_SECONDS
+        if retry_after_s is not None:
+            parsed_delay = float(retry_after_s)
+            if math.isfinite(parsed_delay) and parsed_delay >= 0.0:
+                delay = parsed_delay
         until = current + delay
         with self._lock:
             existing = self._cooldown_until.get(model, 0.0)
@@ -97,6 +100,8 @@ class ProviderCooldownTracker:
 
     def remaining_seconds(self, model: str, now: float | None = None) -> float:
         current = time.time() if now is None else float(now)
+        if not math.isfinite(current) or current < 0.0:
+            current = time.time()
         with self._lock:
             until = self._cooldown_until.get(model)
             if until is None:
@@ -169,8 +174,11 @@ class TierHysteresisController:
         if num_tiers < 1:
             raise ValueError("num_tiers must be >= 1")
         current_ts = time.monotonic() if now is None else float(now)
+        if not math.isfinite(current_ts) or current_ts < 0.0:
+            current_ts = time.monotonic()
         max_idx = num_tiers - 1
         with self._lock:
+            current_ts = max(current_ts, self._last_transition_ts)
             prev_idx = min(self._current_tier_index, max_idx)
             transitioned = False
             direction = "none"
@@ -229,7 +237,10 @@ class TierHysteresisController:
 
     def snapshot(self, now: float | None = None) -> dict[str, Any]:
         current_ts = time.monotonic() if now is None else float(now)
+        if not math.isfinite(current_ts) or current_ts < 0.0:
+            current_ts = time.monotonic()
         with self._lock:
+            current_ts = max(current_ts, self._last_transition_ts)
             dwell_remaining = (
                 max(0.0, self._dwell_seconds - (current_ts - self._last_transition_ts))
                 if self._current_tier_index > 0
@@ -356,7 +367,46 @@ def _is_openrouter_key_configured() -> bool:
         return False
 
 
-def _build_fallback_tiers(primary_model: str, extra: Sequence[str] | None = None) -> tuple[str, ...]:
+def _get_banned_substrings(repo_root: Path | str | None = None) -> tuple[str, ...]:
+    """Read lowercased banned model substrings from Fractalpus config."""
+    try:
+        from fractalpus.config_loader import load_config
+
+        root = _resolve_repo_root(repo_root)
+        cfg = load_config(repo_root=root)
+        if not isinstance(cfg, Mapping):
+            return ()
+        raw = cfg.get("banned_models")
+        items: Any = ()
+        if isinstance(raw, Mapping):
+            items = raw.get("universal_substrings", ())
+        elif isinstance(raw, (list, tuple, set)):
+            items = raw
+        if not isinstance(items, (list, tuple, set)):
+            return ()
+        return tuple(
+            str(s).strip().lower()
+            for s in items
+            if str(s).strip()
+        )
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return ()
+
+
+def _is_banned_model(model: str, banned_substrings: Sequence[str]) -> bool:
+    """Return True if ``model`` contains any lowercased banned substring."""
+    if not banned_substrings:
+        return False
+    low = model.lower()
+    return any(sub in low for sub in banned_substrings if sub)
+
+
+def _build_fallback_tiers(
+    primary_model: str,
+    extra: Sequence[str] | None = None,
+    *,
+    banned_substrings: Sequence[str] = (),
+) -> tuple[str, ...]:
     candidates: list[str] = [primary_model]
     if extra:
         candidates.extend(str(m).strip() for m in extra if str(m).strip())
@@ -373,7 +423,11 @@ def _build_fallback_tiers(primary_model: str, extra: Sequence[str] | None = None
     for item in candidates:
         if item and item not in seen:
             seen.add(item)
+            if _is_banned_model(item, banned_substrings):
+                continue
             deduped.append(item)
+    if banned_substrings and not deduped:
+        raise ValueError("All fallback tier candidates are banned or invalid")
     return tuple(deduped)
 
 
@@ -461,7 +515,11 @@ def resolve_s2_floor_config(repo_root: Path | str | None = None) -> dict[str, An
     # Enforce lowest-price provider sorting for :floor arbitrage.
     provider_sort = "price"
     transport_ready = _is_openrouter_key_configured()
-    fallback_tiers = _build_fallback_tiers(model)
+    banned_substrings = _get_banned_substrings(root)
+    try:
+        fallback_tiers = _build_fallback_tiers(model, banned_substrings=banned_substrings)
+    except ValueError:
+        fallback_tiers = ()
 
     return {
         "model": model,
@@ -560,8 +618,7 @@ def route_s2_floor(
     cfg = resolve_s2_floor_config(root)
     model = str(cfg["model"])
     provider_sort = str(cfg["provider_sort"])
-    tiers = _build_fallback_tiers(model, fallback_models)
-    tracker = cooldown_tracker if cooldown_tracker is not None else _DEFAULT_COOLDOWN_TRACKER
+    banned_substrings = _get_banned_substrings(root)
     cache_key = _compute_cache_key(
         model=model,
         provider_sort=provider_sort,
@@ -569,6 +626,31 @@ def route_s2_floor(
         system=system,
         task_kind=task_kind,
     )
+    try:
+        tiers = _build_fallback_tiers(
+            model, fallback_models, banned_substrings=banned_substrings
+        )
+    except ValueError as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return S2FloorRouteResult(
+            ok=False,
+            text="",
+            model=model,
+            provider_sort=provider_sort,
+            cache_hit=False,
+            cache_key=cache_key,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            frontier_baseline_usd=0.0,
+            arbitrage_saved_usd=0.0,
+            latency_ms=latency_ms,
+            provenance=provenance or "banned_model_guard",
+            error=str(exc),
+            quality_score=quality_score,
+            daily_budget_usd=None,
+        )
+    tracker = cooldown_tracker if cooldown_tracker is not None else _DEFAULT_COOLDOWN_TRACKER
     cache_path = _cache_dir(root) / f"{cache_key}.json"
     ledger_path = _routing_ledger_path(root)
 

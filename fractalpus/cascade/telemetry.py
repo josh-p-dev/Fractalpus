@@ -168,6 +168,15 @@ def _format_iso_utc(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def validate_cascade_tier(tier: str) -> str:
+    """Validate that ``tier`` is a supported cascade tier identifier (fail-closed)."""
+    if not isinstance(tier, str) or tier not in CASCADE_TIERS:
+        raise ValueError(
+            f"Unsupported cascade tier: {tier!r}. Expected one of {CASCADE_TIERS}."
+        )
+    return tier
+
+
 def _parse_cutoff(since: str, ref_now: datetime) -> datetime | None:
     if not isinstance(since, str) or since not in VALID_SINCE_WINDOWS:
         raise ValueError(
@@ -303,10 +312,18 @@ def _extract_latency_ms(record: Mapping[str, Any]) -> float | None:
 
 
 def _summarize_latencies(values: list[float]) -> dict[str, Any]:
-    count = len(values)
+    filtered = [
+        float(v)
+        for v in values
+        if isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(float(v))
+        and float(v) >= 0.0
+    ]
+    count = len(filtered)
     if count == 0:
         return {"count": 0, "total": 0.0, "avg": 0.0, "p50": 0.0, "p95": 0.0}
-    ordered = sorted(values)
+    ordered = sorted(filtered)
     total = sum(ordered)
     p50_idx = min(count - 1, max(0, math.ceil(0.50 * count) - 1))
     p95_idx = min(count - 1, max(0, math.ceil(0.95 * count) - 1))
@@ -1318,11 +1335,11 @@ def build_bounded_telemetry_snapshot(telemetry: Mapping[str, Any]) -> dict[str, 
         lat_map = lat if isinstance(lat, Mapping) else {}
         tier_summaries[tier_name] = {
             "observed": bool(t_map.get("observed", False)),
-            "calls": int(t_map.get("calls") or 0),
-            "realized_spend_usd": round(float(t_map.get("realized_spend_usd") or 0.0), 8),
+            "calls": _safe_nonneg_int(t_map.get("calls")),
+            "realized_spend_usd": round(_safe_nonneg_float(t_map.get("realized_spend_usd")), 8),
             "cost_metered": bool(t_map.get("cost_metered", False)),
-            "p50_ms": round(float(lat_map.get("p50") or 0.0), 3),
-            "p95_ms": round(float(lat_map.get("p95") or 0.0), 3),
+            "p50_ms": round(_safe_nonneg_float(lat_map.get("p50")), 3),
+            "p95_ms": round(_safe_nonneg_float(lat_map.get("p95")), 3),
         }
 
     reconciliation = telemetry.get("reconciliation")
@@ -1341,11 +1358,11 @@ def build_bounded_telemetry_snapshot(telemetry: Mapping[str, Any]) -> dict[str, 
         "observed": bool(telemetry.get("observed", False)),
         "tiers": tier_summaries,
         "double_counting_prevented_count": dcp_count,
-        "verifiable_savings_total_requests": int(sav_map.get("total_requests") or 0),
+        "verifiable_savings_total_requests": _safe_nonneg_int(sav_map.get("total_requests")),
         "verifiable_savings_arbitrage_saved_usd": round(
-            float(sav_map.get("arbitrage_saved_usd") or 0.0), 8
+            _safe_nonneg_float(sav_map.get("arbitrage_saved_usd")), 8
         ),
-        "pareto_frontier_count": int(par_map.get("frontier_count") or 0),
+        "pareto_frontier_count": _safe_nonneg_int(par_map.get("frontier_count")),
         "subprocess_used": False,
     }
 
@@ -1358,4 +1375,5 @@ __all__ = [
     "collect_cascade_telemetry",
     "compute_pareto_frontier",
     "summarize_verifiable_savings",
+    "validate_cascade_tier",
 ]

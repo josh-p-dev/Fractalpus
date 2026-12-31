@@ -43,6 +43,10 @@ from fractalpus.smartscripts.deopt_auto_healer import (
     shadow_verify_preconditions,
     synthesize_repair_plan,
 )
+from fractalpus.smartscripts.drift_recompiler import (
+    auto_recompile_drifted_packs,
+    scan_drifted_packs,
+)
 from fractalpus.smartscripts.recorder import atomic_append_jsonl
 
 __all__ = [
@@ -142,6 +146,10 @@ class FleetHealReport:
     duration_ms: float = 0.0
     skipped_fast_path: bool = False
     crystallized_ci_skills: list[str] = field(default_factory=list)
+    drifted_before: list[str] = field(default_factory=list)
+    recompiled: list[str] = field(default_factory=list)
+    recompile_failed: list[str] = field(default_factory=list)
+    recompile_outcomes: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,6 +167,10 @@ class FleetHealReport:
             "duration_ms": self.duration_ms,
             "skipped_fast_path": self.skipped_fast_path,
             "crystallized_ci_skills": list(self.crystallized_ci_skills),
+            "drifted_before": list(self.drifted_before),
+            "recompiled": list(self.recompiled),
+            "recompile_failed": list(self.recompile_failed),
+            "recompile_outcomes": [dict(item) for item in self.recompile_outcomes],
         }
 
 
@@ -487,7 +499,9 @@ def heal_fleet_smartscripts(
 
     crystallized_ci_skills = list(discover_crystallized_ci_smartscripts(resolved_store))
     degraded_before = detect_degraded_smartscripts(resolved_store)
-    if not degraded_before:
+    drifted_packs = scan_drifted_packs(resolved_store, repo_root=resolved_repo)
+    drifted_before = [report.skill_id for report in drifted_packs]
+    if not degraded_before and not drifted_packs:
         duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return FleetHealReport(
             repo_root=str(resolved_repo),
@@ -504,6 +518,10 @@ def heal_fleet_smartscripts(
             duration_ms=duration_ms,
             skipped_fast_path=True,
             crystallized_ci_skills=crystallized_ci_skills,
+            drifted_before=[],
+            recompiled=[],
+            recompile_failed=[],
+            recompile_outcomes=[],
         )
 
     candidate_worktrees = (
@@ -642,8 +660,27 @@ def heal_fleet_smartscripts(
         healed.append(skill_id)
         outcomes.append(outcome.to_dict())
 
+    recompiled: list[str] = []
+    recompile_failed: list[str] = []
+    recompile_outcomes: list[dict[str, Any]] = []
+    if drifted_packs:
+        raw_recompile_outcomes = auto_recompile_drifted_packs(
+            resolved_store,
+            repo_root=resolved_repo,
+            dry_run=dry_run,
+            provenance=resolved_provenance,
+            drifted_reports=drifted_packs,
+        )
+        for rc_outcome in raw_recompile_outcomes:
+            recompile_outcomes.append(rc_outcome.to_dict())
+            if rc_outcome.promoted:
+                recompiled.append(rc_outcome.skill_id)
+            elif not dry_run:
+                recompile_failed.append(rc_outcome.skill_id)
+
     degraded_after = detect_degraded_smartscripts(resolved_store)
     duration_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    scanned_count = len(set(degraded_before) | set(drifted_before))
 
     receipt_path: str | None = None
     if not dry_run:
@@ -657,7 +694,7 @@ def heal_fleet_smartscripts(
                 "provenance": resolved_provenance,
                 "repo_root": str(resolved_repo),
                 "store_dir": str(resolved_store),
-                "scanned": len(degraded_before),
+                "scanned": scanned_count,
                 "degraded_before": list(degraded_before),
                 "healed": list(healed),
                 "refused": list(refused),
@@ -665,6 +702,10 @@ def heal_fleet_smartscripts(
                 "dry_run": dry_run,
                 "duration_ms": duration_ms,
                 "crystallized_ci_skills": list(crystallized_ci_skills),
+                "drifted_before": list(drifted_before),
+                "recompiled": list(recompiled),
+                "recompile_failed": list(recompile_failed),
+                "recompile_outcomes": [dict(item) for item in recompile_outcomes],
             },
         )
         receipt_path = str(receipt_file)
@@ -672,7 +713,7 @@ def heal_fleet_smartscripts(
     return FleetHealReport(
         repo_root=str(resolved_repo),
         store_dir=str(resolved_store),
-        scanned=len(degraded_before),
+        scanned=scanned_count,
         degraded_before=degraded_before,
         healed=healed,
         refused=refused,
@@ -684,6 +725,10 @@ def heal_fleet_smartscripts(
         duration_ms=duration_ms,
         skipped_fast_path=False,
         crystallized_ci_skills=crystallized_ci_skills,
+        drifted_before=drifted_before,
+        recompiled=recompiled,
+        recompile_failed=recompile_failed,
+        recompile_outcomes=recompile_outcomes,
     )
 
 

@@ -31,13 +31,26 @@ from fractalpus.ghost_hands.seat_runtime import (
 from fractalpus.ghost_hands.seat_runtime import NativeWindowsVirtualDesktopSeat
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
-from scripts.run_ghost_hands_stage_a_proof import run_stage_a_proof
+from scripts.run_ghost_hands_stage_a_proof import (
+    bgr_buffer_to_png_rgb,
+    run_stage_a_proof,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "run_ghost_hands_stage_a_proof.py"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 REQUIRED_MANIFEST_KEYS = frozenset(
-    {"seat_id", "label", "png_path", "gear", "latency_ms", "pixel_delta_ratio"}
+    {
+        "seat_id",
+        "label",
+        "capture_source",
+        "before_png",
+        "after_png",
+        "png_path",
+        "gear",
+        "latency_ms",
+        "pixel_delta_ratio",
+    }
 )
 
 
@@ -59,6 +72,7 @@ def _assert_receipt_contract(receipt: dict, *, expected_min_apps: int, expected_
     assert isinstance(unseen_apps, list)
     assert len(unseen_apps) >= expected_min_apps
     for app in unseen_apps:
+        assert app["capture_source"] == "portable_synthetic"
         assert app["pixel_delta_ratio"] > 0.0
         before_bytes = _assert_valid_png_file(app["before_png"])
         after_bytes = _assert_valid_png_file(app["after_png"])
@@ -69,12 +83,16 @@ def _assert_receipt_contract(receipt: dict, *, expected_min_apps: int, expected_
     assert isinstance(chrome_profiles, list)
     assert len(chrome_profiles) >= expected_profiles
     for profile in chrome_profiles:
+        assert profile["capture_source"] == "portable_synthetic"
         assert profile["hardware_action_verified"] is True
+        _assert_valid_png_file(profile["before_png"])
+        _assert_valid_png_file(profile["after_png"])
         png_path = profile.get("png_path") or profile.get("frame_png")
         assert png_path, f"Chrome profile entry missing PNG path: {profile}"
         _assert_valid_png_file(png_path)
 
     popup = receipt["popup_recovery"]
+    assert popup["capture_source"] == "portable_synthetic"
     assert popup["popup_recovered"] is True
     assert popup["hard_wall_paused"] is True
     assert popup["hard_wall_dispatched"] is False
@@ -99,6 +117,9 @@ def _assert_receipt_contract(receipt: dict, *, expected_min_apps: int, expected_
     assert len(manifest) >= expected_min_apps
     for entry in manifest:
         assert REQUIRED_MANIFEST_KEYS.issubset(entry.keys())
+        assert entry["capture_source"] == "portable_synthetic"
+        _assert_valid_png_file(entry["before_png"])
+        _assert_valid_png_file(entry["after_png"])
         _assert_valid_png_file(entry["png_path"])
 
 
@@ -290,3 +311,39 @@ def test_zero_overfit_no_tested_app_mentions_in_ghost_hands(tmp_path: Path) -> N
             assert not pattern.search(text_lower), (
                 f"Overfit violation: tested app token {token!r} found in {py_file}"
             )
+
+
+def _read_png_dimensions(png_bytes: bytes) -> tuple[int, int]:
+    assert png_bytes.startswith(PNG_SIGNATURE)
+    w = int.from_bytes(png_bytes[16:20], "big")
+    h = int.from_bytes(png_bytes[20:24], "big")
+    return w, h
+
+
+def test_bgr_buffer_to_png_rgb_channel_swap_stride_orientation_and_downscale() -> None:
+    # 1. 3x2 image: row_bytes=9, 4-byte aligned stride=12 (3 bytes padding per row).
+    # Top row: pure Blue in BGR (255, 0, 0) -> RGB (0, 0, 255).
+    # Bottom row: pure Red in BGR (0, 0, 255) -> RGB (255, 0, 0).
+    top_row = bytes([255, 0, 0] * 3) + b"\x99\x88\x77"
+    bot_row = bytes([0, 0, 255] * 3) + b"\x66\x55\x44"
+    bgr_top_down = top_row + bot_row
+    png_td = bgr_buffer_to_png_rgb(bgr_top_down, 3, 2, stride=12, top_down=True)
+    assert _read_png_dimensions(png_td) == (3, 2)
+
+    expected_rgb = bytes([0, 0, 255] * 3 + [255, 0, 0] * 3)
+    expected_png = encode_png_rgb(3, 2, expected_rgb)
+    assert compute_pixel_delta_ratio(png_td, expected_png) == 0.0
+
+    # 2. Bottom-up DIB with rows reversed should match the exact same RGB image.
+    bgr_bottom_up = bot_row + top_row
+    png_bu = bgr_buffer_to_png_rgb(bgr_bottom_up, 3, 2, stride=12, top_down=False)
+    assert compute_pixel_delta_ratio(png_bu, expected_png) == 0.0
+
+    # 3. Downscaling to max_width/max_height preserves aspect ratio and stays within bounds.
+    w, h = 800, 600
+    stride = ((w * 3 + 3) // 4) * 4
+    buf = bytearray(stride * h)
+    png_scaled = bgr_buffer_to_png_rgb(buf, w, h, stride=stride, max_width=640, max_height=360)
+    out_w, out_h = _read_png_dimensions(png_scaled)
+    assert out_w <= 640 and out_h <= 360
+    assert out_w == 480 and out_h == 360

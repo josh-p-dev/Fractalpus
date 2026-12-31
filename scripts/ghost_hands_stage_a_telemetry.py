@@ -21,7 +21,6 @@ Invariants:
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import io
 import json
@@ -34,6 +33,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -822,89 +823,86 @@ def _run_portable_concurrency_level(
         fabric.close()
 
 
-def _docker_capture_png(container_name: str, display: str) -> bytes:
-    proc = subprocess.run(
-        [
-            "docker",
-            "exec",
-            container_name,
-            "python3",
-            "/opt/ghost_seat/seat_controller.py",
-            "capture-png",
-            "--display",
-            display,
-            "--base64",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-        **windows_silent_subprocess_kwargs(),
+def _parse_docker_host_port(raw_output: str) -> int:
+    """Parse the host TCP port from ``docker port <container> <port>/tcp`` output."""
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        port_str = line.rsplit(":", 1)[-1].strip()
+        if port_str.isdigit():
+            port = int(port_str)
+            if 1 <= port <= 65535:
+                return port
+    raise RuntimeError(f"Could not parse host port from docker port output: {raw_output!r}")
+
+
+def _seat_http_post_json(
+    base_url: str,
+    path: str,
+    payload: Mapping[str, Any],
+    *,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    body = json.dumps(dict(payload)).encode("utf-8")
+    req = urllib.request.Request(
+        url=f"{base_url.rstrip('/')}{path}",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"docker capture-png failed on {display} (rc={proc.returncode}): {proc.stderr.strip()}"
-        )
-    payload = json.loads(proc.stdout.strip().splitlines()[-1])
-    if not payload.get("ok") or not payload.get("png_base64"):
-        raise RuntimeError(f"docker capture-png returned error on {display}: {payload}")
-    return base64.b64decode(payload["png_base64"])
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read().decode("utf-8")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, Mapping):
+        raise TypeError(f"Seat RPC {path} returned non-object JSON: {parsed!r}")
+    return dict(parsed)
 
 
-def _docker_send_click(container_name: str, display: str, x: int, y: int) -> dict[str, Any]:
-    proc = subprocess.run(
-        [
-            "docker",
-            "exec",
-            container_name,
-            "python3",
-            "/opt/ghost_seat/seat_controller.py",
-            "send-input",
-            "--display",
-            display,
-            "--kind",
-            "click",
-            "--x",
-            str(int(x)),
-            "--y",
-            str(int(y)),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-        **windows_silent_subprocess_kwargs(),
+def _seat_http_post_png(
+    base_url: str,
+    path: str,
+    payload: Mapping[str, Any],
+    *,
+    timeout_s: float = 30.0,
+) -> bytes:
+    body = json.dumps(dict(payload)).encode("utf-8")
+    req = urllib.request.Request(
+        url=f"{base_url.rstrip('/')}{path}",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
     )
-    if proc.returncode != 0:
-        return {
-            "ok": False,
-            "driver": "x11_xdotool",
-            "display": display,
-            "error": proc.stderr.strip() or proc.stdout.strip(),
-        }
-    try:
-        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-        return dict(parsed) if isinstance(parsed, Mapping) else {"ok": True, "driver": "x11_xdotool"}
-    except json.JSONDecodeError:
-        return {"ok": True, "driver": "x11_xdotool", "display": display}
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data = resp.read()
+    if not data:
+        raise RuntimeError(f"Seat RPC {path} returned empty PNG payload")
+    return data
 
 
-def _terminate_popen(proc: subprocess.Popen[Any] | None) -> None:
-    if proc is None:
-        return
-    try:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
-    except OSError:
-        pass
+def _wait_for_seat_http_health(
+    base_url: str,
+    *,
+    timeout_s: float = 20.0,
+    poll_interval_s: float = 0.1,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    health_url = f"{base_url.rstrip('/')}/health"
+    wait_event = threading.Event()
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(health_url, timeout=2.0) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(payload, Mapping) and payload.get("ok") is True:
+                        return
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            last_error = exc
+        wait_event.wait(poll_interval_s)
+    raise RuntimeError(
+        f"Seat HTTP server at {health_url} did not become healthy within {timeout_s}s: {last_error}"
+    )
 
 
 def _run_live_concurrency_level(
@@ -931,8 +929,6 @@ def _run_live_concurrency_level(
     intents = _build_intent_pool(steps_per_agent)
     viewport_hash = f"{seat_width}x{seat_height}-v1"
     container_name = f"fractalpus-stage-a-n{concurrency}-{uuid.uuid4().hex[:8]}"
-    serve_procs: list[subprocess.Popen[str]] = []
-    gui_procs: list[subprocess.Popen[str]] = []
     lock = threading.Lock()
     call_ids: list[str] = []
     token_totals = {"in": 0, "out": 0}
@@ -949,12 +945,17 @@ def _run_live_concurrency_level(
                 "docker",
                 "run",
                 "-d",
+                "--rm",
                 "--name",
                 container_name,
-                "--entrypoint",
-                "sleep",
+                "-p",
+                "127.0.0.1:0:8765",
                 docker_image,
-                "infinity",
+                "serve-http",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "8765",
             ],
             capture_output=True,
             text=True,
@@ -968,68 +969,47 @@ def _run_live_concurrency_level(
                 f"{run_proc.stderr.strip()}"
             )
 
+        port_proc = subprocess.run(
+            ["docker", "port", container_name, "8765/tcp"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if port_proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to discover host port for {container_name}: {port_proc.stderr.strip()}"
+            )
+        host_port = _parse_docker_host_port(port_proc.stdout)
+        base_url = f"http://127.0.0.1:{host_port}"
+        _wait_for_seat_http_health(base_url, timeout_s=20.0, poll_interval_s=0.1)
+
         displays: list[str] = []
         for seat_idx in range(concurrency):
             display = f":{base_display + seat_idx}"
             displays.append(display)
-            serve_proc = subprocess.Popen(
-                [
-                    "docker",
-                    "exec",
-                    "-i",
-                    container_name,
-                    "python3",
-                    "/opt/ghost_seat/seat_controller.py",
-                    "serve-seat",
-                    "--display",
-                    display,
-                    "--width",
-                    str(seat_width),
-                    "--height",
-                    str(seat_height),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **windows_silent_subprocess_kwargs(),
+            start_resp = _seat_http_post_json(
+                base_url,
+                "/seat/start",
+                {
+                    "display": display,
+                    "width": seat_width,
+                    "height": seat_height,
+                    "app_cmd": [
+                        "python3",
+                        "-c",
+                        _X11_GUI_APP_CODE,
+                        str(seat_width),
+                        str(seat_height),
+                        str(seat_idx),
+                    ],
+                    "wait_ready": True,
+                },
+                timeout_s=30.0,
             )
-            serve_procs.append(serve_proc)
-            ready_raw = serve_proc.stdout.readline() if serve_proc.stdout is not None else ""
-            if not ready_raw.strip():
-                stderr_txt = serve_proc.stderr.read() if serve_proc.stderr is not None else ""
-                raise RuntimeError(f"Xvfb seat {display} exited before ready: {stderr_txt.strip()}")
-            ready_json = json.loads(ready_raw)
-            if not ready_json.get("ok"):
-                raise RuntimeError(f"Xvfb seat {display} failed readiness: {ready_json}")
-
-            gui_proc = subprocess.Popen(
-                [
-                    "docker",
-                    "exec",
-                    "-i",
-                    container_name,
-                    "env",
-                    f"DISPLAY={display}",
-                    "python3",
-                    "-c",
-                    _X11_GUI_APP_CODE,
-                    str(seat_width),
-                    str(seat_height),
-                    str(seat_idx),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                **windows_silent_subprocess_kwargs(),
-            )
-            gui_procs.append(gui_proc)
-            gui_ready = gui_proc.stdout.readline().strip() if gui_proc.stdout is not None else ""
-            if gui_ready != "READY":
-                stderr_txt = gui_proc.stderr.read() if gui_proc.stderr is not None else ""
-                raise RuntimeError(
-                    f"X11 tkinter app on {display} did not report READY (got {gui_ready!r}): "
-                    f"{stderr_txt.strip()}"
-                )
+            if not start_resp.get("ok"):
+                raise RuntimeError(f"Seat {display} failed to start via HTTP RPC: {start_resp}")
 
         start_wall = time.perf_counter()
 
@@ -1039,13 +1019,13 @@ def _run_live_concurrency_level(
             agent_idx: int,
         ) -> tuple[list[tuple[ClosedLoopStepResult, float]], bytes, bytes, float | None, float | None]:
             display = displays[agent_idx]
-            before_sample_png = _docker_capture_png(container_name, display)
+            before_sample_png = _seat_http_post_png(base_url, "/seat/capture", {"display": display})
             after_sample_png: bytes | None = None
             sample_delta: float | None = None
             sample_lat_ms: float | None = None
 
             def _observer() -> ObservationFrame:
-                png = _docker_capture_png(container_name, display)
+                png = _seat_http_post_png(base_url, "/seat/capture", {"display": display})
                 return ObservationFrame(
                     hwnd=3000 + agent_idx,
                     window_title=f"GhostSeat-{agent_idx}",
@@ -1063,7 +1043,17 @@ def _run_live_concurrency_level(
                 else:
                     cx = seat_width // 2
                     cy = seat_height // 2
-                return _docker_send_click(container_name, display, cx, cy)
+                return _seat_http_post_json(
+                    base_url,
+                    "/seat/input",
+                    {
+                        "display": display,
+                        "kind": "mouse_click",
+                        "x": cx,
+                        "y": cy,
+                        "button": "left",
+                    },
+                )
 
             def _jev_vision(
                 redacted_png: bytes,
@@ -1116,15 +1106,20 @@ def _run_live_concurrency_level(
                 spec = InputActionSpec(intent=intent, action_type="click")
                 t0 = time.perf_counter()
                 res = agent.step(spec)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                t1 = time.perf_counter()
+                elapsed_ms = (t1 - t0) * 1000.0
+                with lock:
+                    step_spans.append((t0, t1))
                 if after_sample_png is None and res.delta is not None and res.delta.pixel_delta_ratio > 0.0:
-                    after_sample_png = _docker_capture_png(container_name, display)
+                    after_sample_png = _seat_http_post_png(
+                        base_url, "/seat/capture", {"display": display}
+                    )
                     sample_delta = float(res.delta.pixel_delta_ratio)
                     sample_lat_ms = elapsed_ms
                 records.append((res, elapsed_ms))
 
             if after_sample_png is None:
-                after_sample_png = _docker_capture_png(container_name, display)
+                after_sample_png = _seat_http_post_png(base_url, "/seat/capture", {"display": display})
             return records, before_sample_png, after_sample_png, sample_delta, sample_lat_ms
 
         worker_outputs: list[
@@ -1186,10 +1181,6 @@ def _run_live_concurrency_level(
         )
         return run_data, snapshots
     finally:
-        for proc in gui_procs:
-            _terminate_popen(proc)
-        for proc in serve_procs:
-            _terminate_popen(proc)
         subprocess.run(
             ["docker", "rm", "-f", container_name],
             capture_output=True,

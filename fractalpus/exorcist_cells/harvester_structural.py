@@ -26,7 +26,6 @@ from .harvester_config import (
 from .harvester_docs import (
     _harvest_instruction_docs,
     _iter_repo_files,
-    _read_bounded_text,
 )
 from .harvester_git import _harvest_git_archaeology
 from .models import (
@@ -50,6 +49,14 @@ from .models import (
     emit_exorcist_decision_effect,
     exorcist_ops_dir_context,
 )
+
+
+def _read_text_no_hash(path: Path, *, max_chars: int) -> str:
+    """Read UTF-8 text bounded to max_chars without computing a SHA-256 digest."""
+    text = path.read_bytes().decode("utf-8", errors="replace")
+    if max_chars > 0 and len(text) > max_chars:
+        return text[:max_chars]
+    return text
 
 
 def _harvest_structural_inventory(
@@ -119,7 +126,7 @@ def _harvest_structural_inventory(
 
         if suffix == ".json" and name_lower not in _LOCKFILE_BASENAMES_LOWER:
             try:
-                text, _b, _s, _t, _o = _read_bounded_text(fpath, max_chars=max_doc_chars)
+                text = _read_text_no_hash(fpath, max_chars=max_doc_chars)
             except OSError:
                 continue
             _harvest_json_numeric_constants(rel, text, hardcoded_nums)
@@ -127,7 +134,7 @@ def _harvest_structural_inventory(
 
         if suffix == ".toml" and name_lower not in _LOCKFILE_BASENAMES_LOWER:
             try:
-                text, _b, _s, _t, _o = _read_bounded_text(fpath, max_chars=max_doc_chars)
+                text = _read_text_no_hash(fpath, max_chars=max_doc_chars)
             except OSError:
                 continue
             _harvest_toml_numeric_constants(rel, text, hardcoded_nums)
@@ -135,7 +142,7 @@ def _harvest_structural_inventory(
 
         if suffix in _JS_TS_EXTENSIONS:
             try:
-                text, _b, _s, _t, _o = _read_bounded_text(fpath, max_chars=max_doc_chars)
+                text = _read_text_no_hash(fpath, max_chars=max_doc_chars)
             except OSError:
                 continue
             lines = text.splitlines()
@@ -172,7 +179,7 @@ def _harvest_structural_inventory(
 
         if suffix == ".rs":
             try:
-                text, _b, _s, _t, _o = _read_bounded_text(fpath, max_chars=max_doc_chars)
+                text = _read_text_no_hash(fpath, max_chars=max_doc_chars)
             except OSError:
                 continue
             lines = text.splitlines()
@@ -224,9 +231,9 @@ def _harvest_structural_inventory(
         lines = text.splitlines()
         is_test = _is_test_path(rel)
         module_name = _module_name_from_rel_py(rel)
-        local_imports = _collect_local_imports(tree, module_name)
 
         if is_test:
+            local_imports = _collect_local_imports(tree, module_name)
             test_count = 0
             assert_count = 0
             mock_count = 0
@@ -260,12 +267,18 @@ def _harvest_structural_inventory(
 
         if fpath.stem not in {"__init__", "__main__"} and module_name:
             prod_py_modules[module_name] = rel
-        prod_py_imports[rel] = local_imports
         pkg_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
-        if _has_dynamic_loader_pattern(tree):
-            dynamic_loader_packages.add(pkg_dir)
         if _is_self_registering_module(tree):
             self_registering_modules.add(rel)
+
+        local_imports_list: list[str] = []
+        local_imports_seen: set[str] = set()
+        found_dynamic_loader = False
+
+        def _add_import(name: str) -> None:
+            if name and name not in local_imports_seen:
+                local_imports_seen.add(name)
+                local_imports_list.append(name)
 
         def _cap_const_name(expr: ast.AST) -> str | None:
             if isinstance(expr, ast.Name) and _UPPER_CONST_RE.match(expr.id):
@@ -340,10 +353,47 @@ def _harvest_structural_inventory(
                 self.fn_abstract_stack.pop()
                 self.fn_stack.pop()
 
+            def visit_Import(self, node: ast.Import) -> None:
+                for alias in node.names:
+                    _add_import(alias.name)
+
+            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+                if node.level > 0:
+                    pkg_parts = module_name.split(".")[:-1]
+                    up = node.level - 1
+                    if up > 0:
+                        pkg_parts = pkg_parts[:-up] if up <= len(pkg_parts) else []
+                    base = ".".join(pkg_parts)
+                    if node.module:
+                        full = f"{base}.{node.module}" if base else node.module
+                        _add_import(full)
+                        for alias in node.names:
+                            if alias.name != "*":
+                                _add_import(f"{full}.{alias.name}")
+                    else:
+                        for alias in node.names:
+                            if alias.name != "*":
+                                full = f"{base}.{alias.name}" if base else alias.name
+                                _add_import(full)
+                elif node.module:
+                    _add_import(node.module)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            _add_import(f"{node.module}.{alias.name}")
+
             def visit_Call(self, node: ast.Call) -> None:
+                nonlocal found_dynamic_loader
+                func = node.func
+                if not found_dynamic_loader:
+                    if isinstance(func, ast.Attribute):
+                        if func.attr in {"glob", "rglob", "iterdir", "iter_modules", "import_module"}:
+                            found_dynamic_loader = True
+                    elif isinstance(func, ast.Name):
+                        if func.id in {"iter_modules", "import_module", "__import__"}:
+                            found_dynamic_loader = True
                 if (
-                    isinstance(node.func, ast.Name)
-                    and node.func.id == "min"
+                    isinstance(func, ast.Name)
+                    and func.id == "min"
                     and len(node.args) >= 2
                 ):
                     cap_ref: str | None = None
@@ -487,8 +537,23 @@ def _harvest_structural_inventory(
                 self.generic_visit(node)
 
         _PyVisitor().visit(tree)
+        prod_py_imports[rel] = sorted(local_imports_list)
+        if found_dynamic_loader:
+            dynamic_loader_packages.add(pkg_dir)
 
-    # Neutral local import graph across non-test .py modules
+    # Neutral local import graph across non-test .py modules (O(total imports))
+    exact_or_prefix_importers: dict[str, set[str]] = {}
+    stem_importers: dict[str, set[str]] = {}
+    for other_rel, other_imports in prod_py_imports.items():
+        for imp in other_imports:
+            stem_importers.setdefault(imp.rsplit(".", 1)[-1], set()).add(other_rel)
+            parts = imp.split(".")
+            prefix = parts[0]
+            exact_or_prefix_importers.setdefault(prefix, set()).add(other_rel)
+            for part in parts[1:]:
+                prefix = f"{prefix}.{part}"
+                exact_or_prefix_importers.setdefault(prefix, set()).add(other_rel)
+
     unreferenced: list[dict[str, Any]] = []
     for mod_name, rel_path in sorted(prod_py_modules.items(), key=lambda kv: kv[1]):
         pkg_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
@@ -499,23 +564,10 @@ def _harvest_structural_inventory(
         ):
             continue
         stem = mod_name.split(".")[-1]
-        importer_count = 0
-        for other_rel, other_imports in prod_py_imports.items():
-            if other_rel == rel_path:
-                continue
-            matched = False
-            for imp in other_imports:
-                if (
-                    imp == mod_name
-                    or imp.startswith(mod_name + ".")
-                    or imp == stem
-                    or imp.endswith("." + stem)
-                ):
-                    matched = True
-                    break
-            if matched:
-                importer_count += 1
-        if importer_count == 0:
+        has_importer = any(
+            o != rel_path for o in exact_or_prefix_importers.get(mod_name, ())
+        ) or any(o != rel_path for o in stem_importers.get(stem, ()))
+        if not has_importer:
             unreferenced.append(
                 {
                     "path": rel_path,

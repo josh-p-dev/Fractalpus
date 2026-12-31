@@ -52,20 +52,80 @@ def _clamp_ratio(value: float, low: float = 0.0, high: float = 1.0) -> float:
     return value
 
 
+def _parse_non_negative_int(value: Any, field_name: str) -> int:
+    """Parse a non-negative integer, rejecting booleans, non-finite floats, and negatives."""
+    if isinstance(value, bool):
+        raise TypeError(f"{field_name} must be an integer, not bool")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{field_name} must be finite")
+        if not value.is_integer():
+            raise ValueError(f"{field_name} must be an integer")
+        parsed = int(value)
+    elif isinstance(value, int):
+        parsed = value
+    else:
+        raise TypeError(f"{field_name} must be an integer")
+    if parsed < 0:
+        raise ValueError(f"{field_name} must be non-negative")
+    return parsed
+
+
+def _parse_finite_float(value: Any, field_name: str) -> float:
+    """Parse a non-negative finite float, rejecting booleans, NaN, Inf, and negatives."""
+    if isinstance(value, bool):
+        raise TypeError(f"{field_name} must be a number, not bool")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"{field_name} must be a finite number") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{field_name} must be finite")
+    if parsed < 0.0:
+        raise ValueError(f"{field_name} must be non-negative")
+    return parsed
+
+
+def _fail(error: str) -> dict[str, Any]:
+    """Return a safe failure payload with zeroed standard metric defaults."""
+    return {
+        "ok": False,
+        "backend": "python_stdlib_fallback",
+        "error": error,
+        "valid_hits": 0,
+        "hit_rate_n": 0.0,
+        "hit_rate_1": 0.0,
+        "read_share_lift": 0.0,
+        "cross_agent_reuse_ratio": 0.0,
+        "fan_out_multiplier": 1.0,
+        "latency_reduction_pct": 0.0,
+        "cost_reduction_pct": 0.0,
+        "coherency_fault_rate": 0.0,
+        "coherency_verified": False,
+        "bytes_saved": 0,
+        "is_superlinear": False,
+    }
+
+
 def score_read_share_metrics_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
     """Exact-parity pure-stdlib fallback for ``read_share_metrics_s0 score``."""
-    total = max(0, int(payload.get("total_lookups", 0)))
-    hits = max(0, int(payload.get("hits", 0)))
-    stale = max(0, int(payload.get("stale_read_faults", 0)))
-    reuse = max(0, int(payload.get("cross_agent_reuse_hits", 0)))
-    solo = max(0, int(payload.get("solo_hits", 0)))
-    unique = max(0, int(payload.get("unique_keys", 0)))
-    total_lat = float(payload.get("total_latency_ms", 0.0))
-    cold_lat = float(payload.get("total_cold_latency_ms", 0.0))
-    total_cost = float(payload.get("total_cost_usd", 0.0))
-    cold_cost = float(payload.get("total_cold_cost_usd", 0.0))
-    bytes_served = max(0, int(payload.get("bytes_served", 0)))
-    cold_bytes = max(0, int(payload.get("cold_baseline_bytes", 0)))
+    if not isinstance(payload, dict):
+        return _fail("payload must be a dict")
+    try:
+        total = _parse_non_negative_int(payload.get("total_lookups", 0), "total_lookups")
+        hits = _parse_non_negative_int(payload.get("hits", 0), "hits")
+        stale = _parse_non_negative_int(payload.get("stale_read_faults", 0), "stale_read_faults")
+        reuse = _parse_non_negative_int(payload.get("cross_agent_reuse_hits", 0), "cross_agent_reuse_hits")
+        solo = _parse_non_negative_int(payload.get("solo_hits", 0), "solo_hits")
+        unique = _parse_non_negative_int(payload.get("unique_keys", 0), "unique_keys")
+        total_lat = _parse_finite_float(payload.get("total_latency_ms", 0.0), "total_latency_ms")
+        cold_lat = _parse_finite_float(payload.get("total_cold_latency_ms", 0.0), "total_cold_latency_ms")
+        total_cost = _parse_finite_float(payload.get("total_cost_usd", 0.0), "total_cost_usd")
+        cold_cost = _parse_finite_float(payload.get("total_cold_cost_usd", 0.0), "total_cold_cost_usd")
+        bytes_served = _parse_non_negative_int(payload.get("bytes_served", 0), "bytes_served")
+        cold_bytes = _parse_non_negative_int(payload.get("cold_baseline_bytes", 0), "cold_baseline_bytes")
+    except (TypeError, ValueError) as exc:
+        return _fail(str(exc))
 
     valid_hits = max(0, hits - stale)
     hit_rate_n = _clamp_ratio(_safe_div(float(valid_hits), float(total)))
@@ -74,10 +134,15 @@ def score_read_share_metrics_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
     cross_agent_reuse_ratio = _clamp_ratio(_safe_div(float(reuse), float(hits)))
     fan_out_multiplier = (1.0 + (float(reuse) / float(unique))) if unique > 0 else 1.0
     latency_reduction_pct = ((cold_lat - total_lat) / cold_lat) * 100.0 if cold_lat > 0.0 else 0.0
+    if not math.isfinite(latency_reduction_pct):
+        latency_reduction_pct = 0.0
     cost_reduction_pct = ((cold_cost - total_cost) / cold_cost) * 100.0 if cold_cost > 0.0 else 0.0
+    if not math.isfinite(cost_reduction_pct):
+        cost_reduction_pct = 0.0
     coherency_fault_rate = _clamp_ratio(_safe_div(float(stale), float(hits)))
     coherency_verified = stale == 0
     bytes_saved = max(0, cold_bytes - bytes_served)
+    is_superlinear = bool(fan_out_multiplier > 1.0 and read_share_lift > 0.0 and coherency_verified)
 
     return {
         "ok": True,
@@ -93,6 +158,7 @@ def score_read_share_metrics_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
         "coherency_fault_rate": coherency_fault_rate,
         "coherency_verified": coherency_verified,
         "bytes_saved": bytes_saved,
+        "is_superlinear": is_superlinear,
     }
 
 

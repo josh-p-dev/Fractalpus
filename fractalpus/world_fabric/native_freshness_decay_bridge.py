@@ -215,6 +215,40 @@ def score_freshness_decay_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
             elapsed_seconds = now_ts - cached_at
         else:
             elapsed_seconds = 0.0
+
+        entry_epoch_raw = payload.get("entry_epoch")
+        current_epoch_raw = payload.get("current_epoch")
+        entry_epoch = (
+            _parse_non_negative_int("entry_epoch", entry_epoch_raw)
+            if entry_epoch_raw is not None
+            else None
+        )
+        current_epoch = (
+            _parse_non_negative_int("current_epoch", current_epoch_raw)
+            if current_epoch_raw is not None
+            else None
+        )
+        if entry_epoch is not None and current_epoch is not None:
+            if entry_epoch > current_epoch:
+                return _fail(
+                    f"entry_epoch ({entry_epoch}) must be <= current_epoch ({current_epoch})"
+                )
+            if entry_epoch < current_epoch:
+                return {
+                    "ok": True,
+                    "backend": "python_stdlib_fallback",
+                    "decision": _DECISION_EVICT_STALE,
+                    "effective_confidence": 0.0,
+                    "base_confidence": base_confidence,
+                    "source_weight": source_weight,
+                    "age_factor": 0.0,
+                    "pixel_penalty": 0.0,
+                    "focus_penalty": 0.0,
+                    "input_penalty": 0.0,
+                    "elapsed_seconds": 0.0,
+                    "reason": "stale_epoch",
+                    "error": "",
+                }
     except (TypeError, ValueError) as exc:
         return _fail(str(exc))
 
@@ -328,6 +362,7 @@ def evaluate_entry_freshness(
     *,
     policy: Any | None = None,
     now_ts: float | None = None,
+    current_epoch: int | None = None,
     prefer_native: bool = True,
 ) -> dict[str, Any]:
     """Convert ``CachedGroundingEntry`` / signals / policy into a payload and score it."""
@@ -372,5 +407,11 @@ def evaluate_entry_freshness(
 
     if now_ts is not None:
         payload["now_ts"] = now_ts
+
+    entry_epoch = getattr(entry, "epoch", None)
+    if entry_epoch is not None:
+        payload["entry_epoch"] = entry_epoch
+    if current_epoch is not None:
+        payload["current_epoch"] = current_epoch
 
     return score_freshness_decay(payload, prefer_native=prefer_native)

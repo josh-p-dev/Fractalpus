@@ -687,9 +687,10 @@ def infer_goal_ports(
     else:
         goal_outputs = []
 
-    # If nothing crossed the strong threshold, fall back to the highest non-zero match.
+    # If nothing crossed the strong threshold, fall back to the highest non-zero match
+    # using the same (-score, port_name) tie-breaking as ranked_outputs.
     if not goal_outputs and port_scores:
-        best_score, best_port = max((s, p) for p, s in port_scores.items())
+        best_port, best_score = min(port_scores.items(), key=lambda kv: (-kv[1], kv[0]))
         if best_score > 0.0:
             goal_outputs.append(best_port)
 

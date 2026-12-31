@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.7] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering clean-wheel & Windows host hardening, PreInvocation hook + Blood `prompt_vault.blood` fixes, routing economy & exit-code telemetry calibration, Phase 1 real-target feasibility probe gate, lossless shift ergonomics, and Swarm-ASI W3-1 completing 9/9 Epic `#5570` milestones (8 merged commits since `v5.21.6`, `1d2888fd..53159697`).
+
+### Fixed — Clean-Wheel, Routing Telemetry & Windows Host Hardening
+- **Clean-Wheel `scripts.config_loader` Guard (`#5654`, `#5672`):** Guarded top-level `scripts.config_loader` imports in `fractalpus/ghost_hands/{closed_loop_agent,perception}.py` with `HOSTED_JEV_MODEL_ID` fallback (4/4 CI + 3-OS Live Smoke green).
+- **Windows Atomic Replace & Upgrade Hygiene (`#5627`, `#5669`):** WinError 5 atomic-replace/lock backoff, `~*` & `.lock.lock` `doctor` debris hygiene, polyglot HUD `release_version`, and downstream dirty-tree upgrade sync.
+- **PreInvocation Hook Polish & Blood `prompt_vault.blood` (`#5623`, `#5665`):** Cured 3 live `PreInvocation` hook noise bugs across Python + `fractalpus-native/hooks/prompt_vault.blood` (triggers fresh Blood native binaries).
+- **Plan Contract & Pre-Boilerplate Ghost Hands Intent (`#5631`, `#5670`):** Honored `plan_contract_gate` config and stripped pre-boilerplate Ghost Hands intent.
+- **Routing Economy & Exit-Code Telemetry (`#5632`, `#5675`):** Calibrated routing economy and propagated real outcome & exit-code telemetry.
+
+### Added — Swarm-ASI 9/9 Complete, Feasibility Probe Gate & Lossless Shift Ergonomics
+- **Swarm-ASI W3-1 (`#5590`, `#5667`):** Closed-loop Autopilot RSI flywheel, hub deadlock cure, self-re-exec, and SmartScripts hub sync (completing 9/9 Epic `#5570` milestones).
+- **Phase 1 Real-Target Feasibility Probe Gate (`#5635`, `#5666`):** Added Phase 1 real-target feasibility probe gate for research planning.
+- **Lossless Shift Rotate & Rebind (`#5628`, `#5664`):** Lossless `shift rotate`/hygiene, `rebind` depth discovery, `status` split-brain cure, and UTF-8 BOM `DONE.json` handling.
+
 ## [5.21.6] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 UX & feedback reliability cures, Ghost Hands Wave 2 Phase B consolidation & Stage A live proofs, and Swarm-ASI W1-2 / W2-1 / W2-2 / W3-2 & CI fixes (12 merged commits since `v5.21.5`, `1eae534b..8628b291`).

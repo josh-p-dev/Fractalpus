@@ -10,7 +10,7 @@ test "version_and_health_cli" {
 }
 
 test "score_share_hit_behavioral" {
-    let res = share_hit_s0.score_share_hit(ShareHitInput {
+    let res = score_share_hit(ShareHitInput {
         total_lookups: 10i64,
         hits: 8i64,
         stale_read_faults: 1i64,

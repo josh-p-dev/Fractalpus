@@ -9,17 +9,33 @@ from fractalpus.docs_sync.s0_facts import _render_slash_commands
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-TRACKED_PROMPT_COMMANDS = (
-    "fractalpus-feedback",
-    "submit-feedback",
-    "recover-intent",
-    "fractalpus",
-    "exorcise",
-    "grill-me",
-    "podcast",
-    "swarm",
-    "goal",
+BUILTIN_ANTIGRAVITY_COMMANDS: frozenset[str] = frozenset(
+    {
+        "boost",
+        "browser",
+        "compact",
+        "goal",
+        "grill-me",
+        "learn",
+        "plan",
+        "schedule",
+        "swarm",
+        "teamwork",
+    }
 )
+
+
+def _discover_tracked_prompt_commands() -> tuple[str, ...]:
+    discovered: set[str] = set(BUILTIN_ANTIGRAVITY_COMMANDS)
+    skills_dir = REPO_ROOT / "skills"
+    if skills_dir.is_dir():
+        for skill_md in skills_dir.glob("*/SKILL.md"):
+            if skill_md.is_file():
+                discovered.add(skill_md.parent.name)
+    return tuple(sorted(discovered, key=len, reverse=True))
+
+
+TRACKED_PROMPT_COMMANDS = _discover_tracked_prompt_commands()
 
 BARE_PROMPT_CMD_RE = re.compile(
     r"(?<![A-Za-z0-9_;./-])/(?:"
@@ -148,3 +164,41 @@ def test_prompt_blocks_across_docs_use_slash_command_auto_invoke_links() -> None
 
     assert canonical_hits >= 1, "Expected at least one canonical [cmd](slashCommand;cmd) in doc prompt blocks"
     assert not violations, "Found bare /cmd tokens in copy-paste prompt blocks:\n" + "\n".join(violations)
+
+
+def test_readme_start_here_prompts_have_no_bare_cmds_and_include_v521_flagships() -> None:
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    start_here_match = re.search(r"^##\s+.*Start Here.*$", readme_text, flags=re.MULTILINE | re.IGNORECASE)
+    assert start_here_match is not None, "README.md must contain a Start Here section"
+
+    rest = readme_text[start_here_match.start() :]
+    next_h2 = re.search(r"^##\s+", rest[len(start_here_match.group(0)) :], flags=re.MULTILINE)
+    section_text = (
+        rest[: len(start_here_match.group(0)) + next_h2.start()] if next_h2 is not None else rest
+    )
+
+    blocks = _iter_prompt_blocks(section_text)
+    assert blocks, "Expected copy-paste prompt blocks in README.md Start Here section"
+
+    violations: list[str] = []
+    canonical_cmds: set[str] = set()
+    for start_line, body in blocks:
+        for match in BARE_PROMPT_CMD_RE.finditer(body):
+            violations.append(f"README.md Start Here (block +{start_line}): bare {match.group(0)!r}")
+        for match in CANONICAL_LINK_RE.finditer(body):
+            canonical_cmds.add(match.group(1))
+
+    assert not violations, "Found bare /cmd tokens in README.md Start Here prompts:\n" + "\n".join(violations)
+
+    expected_flagships = {
+        "ambitionmaxx",
+        "brainstorm",
+        "mega-plan",
+        "megaswarm",
+        "anti-monkey-paw",
+        "ship",
+    }
+    missing = expected_flagships - canonical_cmds
+    assert not missing, (
+        f"README.md Start Here prompts missing canonical v5.21+ flagship commands: {sorted(missing)}"
+    )

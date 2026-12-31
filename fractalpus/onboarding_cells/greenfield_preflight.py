@@ -16,6 +16,7 @@ Guarantees:
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -113,12 +114,42 @@ def _resolve_git_dir(repo_root: Path, reported_git_dir: str) -> Path | None:
     return None
 
 
+def _is_valid_timeout(timeout: Any) -> bool:
+    """Return True iff *timeout* is a finite positive int/float (excluding bool)."""
+    return (
+        isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and math.isfinite(timeout)
+        and timeout > 0
+    )
+
+
 def inspect_git_state(
     repo_root: Path | str,
     *,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Inspect repository git initialization, mode, branch, commits, and dirtiness."""
+    if not isinstance(repo_root, (str, Path)):
+        return {
+            "initialized": False,
+            "mode": "non_git",
+            "branch": None,
+            "commit_count": 0,
+            "dirty": False,
+            "git_dir": None,
+            "error": f"repo_root must be a str or Path, got {type(repo_root).__name__}",
+        }
+    if not _is_valid_timeout(timeout):
+        return {
+            "initialized": False,
+            "mode": "non_git",
+            "branch": None,
+            "commit_count": 0,
+            "dirty": False,
+            "git_dir": None,
+            "error": f"timeout must be a finite positive number, got {timeout!r}",
+        }
     raw_root = str(repo_root).strip()
     if not raw_root:
         return {
@@ -198,7 +229,7 @@ def _normalize_exclude_line(line: str) -> str:
 
 def inspect_git_exclude(git_dir: Path | str | None) -> dict[str, Any]:
     """Inspect ``<git_dir>/info/exclude`` for ``.ops/`` and worktree ignore rules."""
-    if git_dir is None:
+    if not isinstance(git_dir, (str, Path)) or not str(git_dir).strip():
         return {
             "path": None,
             "exists": False,
@@ -255,9 +286,22 @@ def inspect_git_exclude(git_dir: Path | str | None) -> dict[str, Any]:
 
 def inspect_polyglot_stacks(repo_root: Path | str) -> list[dict[str, Any]]:
     """Detect polyglot repository stacks via ``fractalpus.onboarding_cells.adapters``."""
-    root = Path(repo_root).expanduser().resolve()
-    index = build_repo_file_index(root)
-    detections = detect_polyglot_stacks(root, index=index)
+    if not isinstance(repo_root, (str, Path)):
+        return []
+    raw_root = str(repo_root).strip()
+    if not raw_root:
+        return []
+    try:
+        root = Path(raw_root).expanduser().resolve()
+    except (OSError, ValueError):
+        return []
+    if not root.is_dir():
+        return []
+    try:
+        index = build_repo_file_index(root)
+        detections = detect_polyglot_stacks(root, index=index)
+    except (OSError, ValueError, TypeError):
+        return []
     return [det.to_dict() for det in detections]
 
 
@@ -304,10 +348,21 @@ def inspect_api_keys(
     providers: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Inspect API key presence ONLY (never stores, returns, or logs values)."""
-    effective_env: Mapping[str, str] = os.environ if env is None else env
-    effective_providers = DEFAULT_API_KEY_PROVIDERS if providers is None else providers
+    if env is None:
+        effective_env: Mapping[str, str] = os.environ
+    elif isinstance(env, Mapping):
+        effective_env = env
+    else:
+        effective_env = {}
 
-    sec_path = Path(secrets_path).expanduser() if secrets_path is not None else None
+    if providers is None:
+        effective_providers: Mapping[str, Sequence[str]] = DEFAULT_API_KEY_PROVIDERS
+    elif isinstance(providers, Mapping):
+        effective_providers = providers
+    else:
+        effective_providers = {}
+
+    sec_path = Path(secrets_path).expanduser() if isinstance(secrets_path, (str, Path)) else None
     secrets_file_exists = bool(sec_path is not None and sec_path.is_file())
     secrets_keys = (
         _read_secret_key_names_present(sec_path) if secrets_file_exists and sec_path is not None else set()
@@ -317,16 +372,22 @@ def inspect_api_keys(
     present_count = 0
 
     for provider_id, var_names in effective_providers.items():
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            continue
+        if isinstance(var_names, (str, bytes)) or not isinstance(var_names, Sequence):
+            clean_vars: list[str] = []
+        else:
+            clean_vars = [v for v in var_names if isinstance(v, str) and v.strip()]
         matched_var: str | None = None
         source = "none"
-        for var in var_names:
+        for var in clean_vars:
             raw_val = effective_env.get(var)
             if raw_val is not None and str(raw_val).strip():
                 matched_var = var
                 source = "env"
                 break
         if matched_var is None:
-            for var in var_names:
+            for var in clean_vars:
                 if var in secrets_keys:
                     matched_var = var
                     source = "secrets_file"
@@ -336,7 +397,7 @@ def inspect_api_keys(
             present_count += 1
         provider_reports[provider_id] = {
             "present": is_present,
-            "env_vars_checked": list(var_names),
+            "env_vars_checked": clean_vars,
             "matched_var": matched_var,
             "source": source,
         }
@@ -344,7 +405,7 @@ def inspect_api_keys(
     return {
         "providers": provider_reports,
         "present_count": present_count,
-        "total_count": len(effective_providers),
+        "total_count": len(provider_reports),
         "any_present": present_count > 0,
         "secrets_file_exists": secrets_file_exists,
     }
@@ -579,11 +640,14 @@ def run_greenfield_preflight(
     Returns a JSON-serializable report dict. Never mutates the workspace or
     host configuration directories, and never exposes API key values.
     """
-    import math
-
-    if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+    if not isinstance(repo_root, (str, Path)):
+        raise TypeError(f"repo_root must be a str or Path, got {type(repo_root).__name__}")
+    raw_root = str(repo_root).strip()
+    if not raw_root:
+        raise ValueError("repo_root must be a non-empty directory path")
+    if not _is_valid_timeout(timeout):
         raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
-    root = Path(repo_root).expanduser().resolve()
+    root = Path(raw_root).expanduser().resolve()
     git_info = inspect_git_state(root, timeout=timeout)
     mode = str(git_info["mode"])
     git_exclude = inspect_git_exclude(git_info.get("git_dir"))
@@ -617,6 +681,8 @@ def run_greenfield_preflight(
 
 def render_greenfield_preflight_summary(report: Mapping[str, Any]) -> str:
     """Render a concise plain-English summary of a preflight report."""
+    if not isinstance(report, Mapping):
+        report = {}
     repo_root = str(report.get("repo_root", ""))
     mode = str(report.get("mode", "unknown"))
     readiness = str(report.get("readiness_status", "unknown"))
@@ -624,15 +690,23 @@ def render_greenfield_preflight_summary(report: Mapping[str, Any]) -> str:
     git_exclude = (
         report.get("git_exclude") if isinstance(report.get("git_exclude"), Mapping) else {}
     )
-    stacks = report.get("stacks") if isinstance(report.get("stacks"), Sequence) else ()
+    raw_stacks = report.get("stacks")
+    stacks = (
+        raw_stacks
+        if isinstance(raw_stacks, Sequence) and not isinstance(raw_stacks, (str, bytes))
+        else ()
+    )
     api_keys = report.get("api_keys") if isinstance(report.get("api_keys"), Mapping) else {}
     plugin_manifests = (
         report.get("plugin_manifests")
         if isinstance(report.get("plugin_manifests"), Mapping)
         else {}
     )
+    raw_next_steps = report.get("next_steps")
     next_steps = (
-        report.get("next_steps") if isinstance(report.get("next_steps"), Sequence) else ()
+        raw_next_steps
+        if isinstance(raw_next_steps, Sequence) and not isinstance(raw_next_steps, (str, bytes))
+        else ()
     )
 
     stack_names = [
@@ -643,7 +717,8 @@ def render_greenfield_preflight_summary(report: Mapping[str, Any]) -> str:
     stacks_text = ", ".join(stack_names) if stack_names else "none detected"
 
     branch = git_info.get("branch") or "none"
-    commits = int(git_info.get("commit_count", 0))
+    raw_commits = git_info.get("commit_count", 0)
+    commits = raw_commits if isinstance(raw_commits, int) and not isinstance(raw_commits, bool) else 0
     dirty_text = "dirty" if git_info.get("dirty") else "clean"
     git_text = (
         f"initialized (branch={branch}, commits={commits}, {dirty_text})"
@@ -654,7 +729,12 @@ def render_greenfield_preflight_summary(report: Mapping[str, Any]) -> str:
     if git_exclude.get("ready"):
         exclude_text = "ready (.ops/ and worktrees/ ignored)"
     else:
-        missing = ", ".join(git_exclude.get("missing_patterns") or [".ops/", "worktrees/"])
+        raw_missing = git_exclude.get("missing_patterns")
+        if isinstance(raw_missing, Sequence) and not isinstance(raw_missing, (str, bytes)):
+            missing_list = [str(p) for p in raw_missing if isinstance(p, str) and p.strip()]
+        else:
+            missing_list = []
+        missing = ", ".join(missing_list or [".ops/", "worktrees/"])
         exclude_text = f"incomplete (missing: {missing})"
 
     providers = (
@@ -668,7 +748,9 @@ def render_greenfield_preflight_summary(report: Mapping[str, Any]) -> str:
     keys_text = ", ".join(key_parts) if key_parts else "none checked"
 
     if plugin_manifests.get("checked"):
-        plugins_text = f"{int(plugin_manifests.get('count', 0))} manifest(s)"
+        raw_count = plugin_manifests.get("count", 0)
+        count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) else 0
+        plugins_text = f"{count} manifest(s)"
         if plugin_manifests.get("fractalpus_plugin_found"):
             plugins_text += " (fractalpus found)"
     else:

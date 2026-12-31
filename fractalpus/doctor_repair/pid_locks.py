@@ -57,12 +57,17 @@ def is_pid_alive(pid: int) -> bool:
 def _inspect_lockfile(path: Path) -> tuple[int | None, dict[str, Any], bool]:
     """Inspect a lockfile and return ``(pid, meta, was_torn_json)``."""
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+        raw_bytes = path.read_bytes()
     except OSError:
         return None, {}, False
-    if not raw:
+    if not raw_bytes:
         return None, {}, False
     is_json_file = path.suffix.lower() == ".json"
+    if b"\x00" in raw_bytes:
+        return None, {}, is_json_file
+    raw = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None, {}, False
     is_json_shaped = raw.startswith(("{", "["))
     was_torn_json = False
     if is_json_shaped or is_json_file:
@@ -77,14 +82,22 @@ def _inspect_lockfile(path: Path) -> tuple[int | None, dict[str, Any], bool]:
                 if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                     return val, obj, False
                 if isinstance(val, str) and val.strip().isdigit():
-                    return int(val.strip()), obj, False
+                    parsed = int(val.strip())
+                    if parsed > 0:
+                        return parsed, obj, False
             return None, obj, False
     if raw.isdigit():
-        return int(raw), {}, was_torn_json
+        parsed = int(raw)
+        return (parsed if parsed > 0 else None), {}, was_torn_json
     m = _PID_RE.search(raw)
     if m:
+        # Reject negative numbers like "-123" or "pid=-123" so they are never misread as positive PIDs.
+        start = m.start(1)
+        if start > 0 and raw[start - 1] == "-":
+            return None, {}, was_torn_json
         try:
-            return int(m.group(1)), {}, was_torn_json
+            parsed = int(m.group(1))
+            return (parsed if parsed > 0 else None), {}, was_torn_json
         except ValueError:
             return None, {}, was_torn_json
     return None, {}, was_torn_json

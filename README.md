@@ -20,7 +20,7 @@
       <p>Type <strong><code>/fractalpus</code></strong> in any Antigravity chat to spin up a dedicated project lead (<code>[L0]</code>), or paste a setup prompt below.</p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.21.3" src="https://img.shields.io/badge/version-5.21.3-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+        <img alt="Version: 5.21.4" src="https://img.shields.io/badge/version-5.21.4-7e22ce?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
       </p>
@@ -108,7 +108,7 @@ Run an aggressive [exorcise](slashCommand;exorcise) audit during Phase 1 before 
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.3/fractalpus-5.21.3-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.4/fractalpus-5.21.4-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
 fractalpus doctor                   # verify hooks, rules, and environment health
@@ -250,11 +250,11 @@ Run [fractalpus-feedback](slashCommand;fractalpus-feedback) in this repository t
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.21.3` | `pyproject.toml` |
+| **Version** | `v5.21.4` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `256` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `39` (`21` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `74` | `scripts/*.py` |
+| **Live Scripts** | `76` | `scripts/*.py` |
 | **Core Python Modules** | `1743` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `52` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |

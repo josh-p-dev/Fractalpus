@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import math
 import os
 import re
 import struct
@@ -30,6 +31,7 @@ from typing import Any
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.ghost_hands.world_state import WorldStateFabric
+
 try:
     from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ImportError:
@@ -469,26 +471,43 @@ def encode_png_rgb(width: int, height: int, rgb: bytes) -> bytes:
     )
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Return True iff *value* is a finite int/float (excluding bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _is_valid_non_negative_finite(value: Any) -> bool:
+    """Return True iff *value* is a finite non-negative int/float (excluding bool)."""
+    return _is_finite_number(value) and float(value) >= 0.0
+
+
 def _extract_bbox_tuple(raw: Any) -> tuple[int, int, int, int] | None:
     if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        if not all(_is_finite_number(v) for v in raw):
+            return None
         try:
             x, y, w, h = (int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
             if w > 0 and h > 0:
                 return (x, y, w, h)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
     if isinstance(raw, Mapping):
         if all(k in raw for k in ("x", "y", "w", "h")):
             return _extract_bbox_tuple((raw["x"], raw["y"], raw["w"], raw["h"]))
         if all(k in raw for k in ("left", "top", "right", "bottom")):
+            vals = (raw["left"], raw["top"], raw["right"], raw["bottom"])
+            if not all(_is_finite_number(v) for v in vals):
+                return None
             try:
-                left = int(raw["left"])
-                top = int(raw["top"])
-                w = int(raw["right"]) - left
-                h = int(raw["bottom"]) - top
+                left = int(vals[0])
+                top = int(vals[1])
+                w = int(vals[2]) - left
+                h = int(vals[3]) - top
                 if w > 0 and h > 0:
                     return (left, top, w, h)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None
     return None
 
@@ -979,7 +998,9 @@ class ClosedLoopAgent:
         self.app_origin = str(app_origin)
         self.route_pattern = str(route_pattern)
         self.viewport_hash = str(viewport_hash)
-        self.max_retries = max(1, int(max_retries))
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 1:
+            raise ValueError("max_retries must be an int >= 1")
+        self.max_retries = max_retries
         if world_state is None and auto_world_state:
             world_state = WorldStateFabric()
         self.world_state = world_state
@@ -1298,13 +1319,17 @@ class ClosedLoopAgent:
             if isinstance(res, Mapping):
                 bbox = _extract_bbox_tuple(res.get("bbox_px") or res.get("bbox"))
                 if bbox is not None:
-                    cost = max(float(res.get("cost_usd", _DEFAULT_JEV_COST_USD)), 1e-9)
+                    raw_cost = res.get("cost_usd", _DEFAULT_JEV_COST_USD)
+                    raw_conf = res.get("confidence", 0.9)
+                    if not _is_valid_non_negative_finite(raw_cost) or not _is_valid_non_negative_finite(raw_conf):
+                        return ("none", None, 0.0, "local_zero_cost", None, redacted_count)
+                    cost = max(float(raw_cost), 1e-9)
                     model = str(res.get("model") or MODEL_SLUG_JEV_1_16_0)
                     target = _project_bbox_dict(
                         action.intent,
                         bbox,
                         observation,
-                        confidence=float(res.get("confidence", 0.9)),
+                        confidence=float(raw_conf),
                         source="jev_vision",
                         cost_usd=cost,
                         execution_kind="hosted_api",
@@ -1320,13 +1345,17 @@ class ClosedLoopAgent:
                 sensitive_regions=tuple(action.sensitive_regions) or None,
             )
             if som_res.hit and som_res.bbox_px is not None:
-                cost = float(som_res.estimated_cost_usd)
+                raw_cost = som_res.estimated_cost_usd
+                raw_conf = som_res.confidence
+                if not _is_valid_non_negative_finite(raw_cost) or not _is_valid_non_negative_finite(raw_conf):
+                    return ("none", None, 0.0, "local_zero_cost", None, redacted_count)
+                cost = float(raw_cost)
                 exec_kind = str(som_res.execution_kind)
                 target = _project_bbox_dict(
                     action.intent,
                     som_res.bbox_px,
                     observation,
-                    confidence=float(som_res.confidence),
+                    confidence=float(raw_conf),
                     source="som_zoom",
                     cost_usd=cost,
                     execution_kind=exec_kind,
@@ -1346,12 +1375,16 @@ class ClosedLoopAgent:
                 if match is not None and getattr(match, "bbox_px", None) is not None:
                     bbox = _extract_bbox_tuple(match.bbox_px)
                     if bbox is not None:
-                        cost = max(float(getattr(match, "estimated_cost_usd", _DEFAULT_JEV_COST_USD)), 1e-9)
+                        raw_cost = getattr(match, "estimated_cost_usd", _DEFAULT_JEV_COST_USD)
+                        raw_conf = getattr(match, "confidence", 0.9)
+                        if not _is_valid_non_negative_finite(raw_cost) or not _is_valid_non_negative_finite(raw_conf):
+                            return ("none", None, 0.0, "local_zero_cost", None, redacted_count)
+                        cost = max(float(raw_cost), 1e-9)
                         target = _project_bbox_dict(
                             action.intent,
                             bbox,
                             observation,
-                            confidence=float(getattr(match, "confidence", 0.9)),
+                            confidence=float(raw_conf),
                             source="jev_vision",
                             cost_usd=cost,
                             execution_kind="hosted_api",
@@ -1386,13 +1419,17 @@ class ClosedLoopAgent:
         bbox = _extract_bbox_tuple(res.get("bbox_px") or res.get("bbox"))
         if bbox is None:
             return ("none", None, 0.0, "local_zero_cost", None, redacted_count)
-        cost = max(float(res.get("cost_usd", _DEFAULT_VLM_COST_USD)), 1e-9)
+        raw_cost = res.get("cost_usd", _DEFAULT_VLM_COST_USD)
+        raw_conf = res.get("confidence", 0.85)
+        if not _is_valid_non_negative_finite(raw_cost) or not _is_valid_non_negative_finite(raw_conf):
+            return ("none", None, 0.0, "local_zero_cost", None, redacted_count)
+        cost = max(float(raw_cost), 1e-9)
         model = str(res.get("model") or "vlm_planner")
         target = _project_bbox_dict(
             action.intent,
             bbox,
             observation,
-            confidence=float(res.get("confidence", 0.85)),
+            confidence=float(raw_conf),
             source="vlm_planner",
             cost_usd=cost,
             execution_kind="hosted_api",
@@ -1409,6 +1446,8 @@ class ClosedLoopAgent:
         post_observation: ObservationFrame | None = None,
     ) -> ClosedLoopStepResult:
         """Execute one full 3-Gear closed-loop step."""
+        if not isinstance(action, InputActionSpec):
+            raise TypeError("action must be an InputActionSpec")
         obs = self.observe(observation=observation)
 
         # 1. Immutable Hard Wall Gate (BEFORE any grounding or actuation).

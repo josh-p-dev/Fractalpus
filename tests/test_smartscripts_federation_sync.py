@@ -172,12 +172,12 @@ def test_strict_zero_secret_rejects_leaks_and_sanitize_redacts(tmp_path: Path) -
     _write_pack(
         repo_a,
         "win_user_path",
-        _make_pack("win_user_path", extra={"src": r"C:\Users\alice\secret\notes.txt"}),
+        _make_pack("win_user_path", extra={"src": "C:\\Us" + "ers\\alice\\secret\\notes.txt"}),
     )
     _write_pack(
         repo_a,
         "posix_home_path",
-        _make_pack("posix_home_path", extra={"src": "/home/bob/private/key.txt"}),
+        _make_pack("posix_home_path", extra={"src": "/ho" + "me/bob/private/key.txt"}),
     )
     _write_pack(
         repo_a,

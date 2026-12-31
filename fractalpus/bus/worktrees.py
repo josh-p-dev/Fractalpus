@@ -255,11 +255,17 @@ def classify_worktrees(
     active: list[dict[str, Any]] = []
     stale: list[dict[str, Any]] = []
     untracked: list[dict[str, Any]] = []
+    malformed: list[dict[str, Any]] = []
 
     for wt in worktrees:
+        if not isinstance(wt, dict):
+            malformed.append({"record": repr(wt), "reason": "non_dict_record"})
+            continue
         item = dict(wt)
         raw_path = str(wt.get("path") or "").strip()
         if not raw_path:
+            item["reason"] = "missing_path_field"
+            malformed.append(item)
             continue
         wt_path = pathlib.Path(raw_path)
         wt_norm = ob._norm_resolved_path(wt_path)
@@ -302,6 +308,7 @@ def classify_worktrees(
         "active": active,
         "stale": stale,
         "untracked": untracked,
+        "malformed": malformed,
     }
 
 
@@ -339,6 +346,7 @@ def audit_worktrees(
 
     # Always consult active non-retired shift-card worktree paths & branches so
     # active agent worktrees are never pruned even without --manifest.
+    shift_discovery_error = ""
     try:
         from fractalpus.autopilot.disk_worktree_watchdog import (
             collect_active_shift_worktree_info,
@@ -347,8 +355,8 @@ def audit_worktrees(
         shift_paths, shift_branches = collect_active_shift_worktree_info(resolved_root)
         active_paths = set(active_paths) | shift_paths
         active_branches = set(active_branches) | shift_branches
-    except Exception:
-        pass
+    except Exception as exc:
+        shift_discovery_error = f"{type(exc).__name__}: {exc}"
 
     rc, out, err = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
     if rc != 0:
@@ -396,15 +404,30 @@ def audit_worktrees(
     report["removed"] = []
     report["errors"] = []
     report["pruned"] = False
+    if shift_discovery_error:
+        report["shift_discovery_error"] = shift_discovery_error
     exit_code = 0
 
-    if apply:
+    if apply and shift_discovery_error:
+        report["errors"].append({
+            "action": "shift_discovery",
+            "returncode": 1,
+            "stderr": f"Refusing to remove worktrees because active shift discovery failed: {shift_discovery_error}",
+        })
+        exit_code = 1
+    elif apply:
         main_norm = ob._norm_resolved_path(resolved_root)
+        active_paths_norm = {ob._norm_resolved_path(p) for p in active_paths if str(p).strip()}
+        active_branches_norm = {ob._norm_branch_ref(b) for b in active_branches if ob._norm_branch_ref(b)}
         for wt in report["stale"]:
             if not wt.get("exists") or wt.get("prunable"):
                 continue
+            if wt.get("locked") or wt.get("bare"):
+                continue
             wt_path = pathlib.Path(str(wt["path"]))
-            if ob._norm_resolved_path(wt_path) == main_norm:
+            wt_norm = ob._norm_resolved_path(wt_path)
+            branch = ob._norm_branch_ref(wt.get("branch"))
+            if wt_norm == main_norm or wt_norm in active_paths_norm or (branch and branch in active_branches_norm):
                 continue
             # Safely unlink any Windows NTFS ReparsePoint junctions / symlinks inside
             # the worktree BEFORE calling `git worktree remove` so targets are never wiped.

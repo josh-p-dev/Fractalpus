@@ -22,16 +22,29 @@ def _assert_protojson_only(payload: dict) -> None:
     assert not extra, f"Non-protojson top-level keys emitted: {sorted(extra)}"
 
 
-def test_format_hook_response_strips_additional_context_for_antigravity_post_tool_use() -> None:
+def test_format_hook_response_strictly_empty_for_antigravity_post_tool_use() -> None:
     resp = env.format_hook_response(
         decision="allow",
         harness=env.Harness.ANTIGRAVITY,
         event_type=env.EventType.POST_TOOL_USE,
         additional_context="ctx should not appear on stdout",
-        system_message="visible message",
+        system_message="visible message should not appear on stdout",
     )
-    _assert_protojson_only(resp)
-    assert resp == {"decision": "allow", "systemMessage": "visible message"}
+    assert resp == {}
+
+
+def test_format_hook_response_preserves_non_antigravity_post_tool_use() -> None:
+    resp = env.format_hook_response(
+        decision="allow",
+        harness=env.Harness.CODEX,
+        event_type=env.EventType.POST_TOOL_USE,
+        additional_context="ctx preserved for codex",
+        system_message="sys preserved for codex",
+    )
+    assert resp["decision"] == "allow"
+    assert resp["additionalContext"] == "ctx preserved for codex"
+    assert resp["systemMessage"] == "sys preserved for codex"
+    assert resp["hookSpecificOutput"]["additionalContext"] == "ctx preserved for codex"
 
 
 def test_sanitize_antigravity_hook_response_strips_telemetry_keys() -> None:
@@ -63,8 +76,17 @@ def test_composition_reflex_post_tool_use_antigravity_protojson(tmp_path: Path) 
         },
         "toolResult": {"exit_code": 0},
     }
-    resp = reflex.handle_event(payload, repo_root=tmp_path, recurrence_threshold=2, persist_reflex=False)
-    _assert_protojson_only(resp)
+    resp1 = reflex.handle_event(payload, repo_root=tmp_path, recurrence_threshold=2, persist_reflex=True)
+    assert resp1 == {}
+    resp2 = reflex.handle_event(payload, repo_root=tmp_path, recurrence_threshold=2, persist_reflex=True)
+    assert resp2 == {}
+
+    notices_path = tmp_path / ".ops" / "smartscripts" / "pending_pre_invocation_notices.json"
+    assert notices_path.is_file()
+    notices_data = json.loads(notices_path.read_text(encoding="utf-8"))
+    notices = notices_data.get("notices", [])
+    assert notices, "Expected buffered PreInvocation notice from PostToolUse advisory"
+    assert any("[COMPOSITION-REFLEX]" in str(n.get("advisory", "")) for n in notices)
 
 
 def test_post_tool_use_dispatcher_antigravity_protojson_and_telemetry(tmp_path: Path) -> None:
@@ -80,7 +102,7 @@ def test_post_tool_use_dispatcher_antigravity_protojson_and_telemetry(tmp_path: 
         "toolResult": {"exit_code": 0, "output": "hello"},
     }
     resp = dispatcher.dispatch_post_tool_use(payload, allow_native=False)
-    _assert_protojson_only(resp)
+    assert resp == {}
 
 
 def test_stop_hook_subprocess_stdout_protojson_and_telemetry(tmp_path: Path) -> None:

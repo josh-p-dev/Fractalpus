@@ -1046,6 +1046,24 @@ def handle_event(
         idx = get_portal_index(ws_root, check_mtime=True)
         match = idx.match(cmd_text)
         if match is not None:
+            if harness == Harness.ANTIGRAVITY and event_type == EventType.POST_TOOL_USE:
+                if persist_reflex:
+                    try:
+                        _append_pending_notice_locked(
+                            ws_root,
+                            {
+                                "notice_id": uuid.uuid4().hex,
+                                "portal_id": match.portal_id,
+                                "summary": match.nudge,
+                                "advisory": match.nudge,
+                                "source": "composition_reflex_post_tool_use",
+                                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            },
+                            replace_by_key="portal_id",
+                        )
+                    except (OSError, TimeoutError):
+                        pass
+                return {}
             return format_hook_response(
                 decision="allow",
                 harness=harness,
@@ -1061,6 +1079,25 @@ def handle_event(
         )
         receipt = controller.observe(cmd_text)
         if receipt.advisory:
+            if harness == Harness.ANTIGRAVITY and event_type == EventType.POST_TOOL_USE:
+                if persist_reflex:
+                    try:
+                        portal_id = receipt.draft.portal_id if receipt.draft is not None else f"reflex-{receipt.fingerprint}"
+                        _append_pending_notice_locked(
+                            ws_root,
+                            {
+                                "notice_id": uuid.uuid4().hex,
+                                "portal_id": portal_id,
+                                "summary": receipt.advisory,
+                                "advisory": receipt.advisory,
+                                "source": "composition_reflex_post_tool_use",
+                                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            },
+                            replace_by_key="portal_id",
+                        )
+                    except (OSError, TimeoutError):
+                        pass
+                return {}
             return format_hook_response(
                 decision="allow",
                 harness=harness,

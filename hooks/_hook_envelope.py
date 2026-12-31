@@ -926,6 +926,9 @@ def format_hook_response(
             }
         return {}
 
+    if h == Harness.ANTIGRAVITY and ev == EventType.POST_TOOL_USE:
+        return {}
+
     if dec == "deny":
         if is_codex_or_claude:
             hso: dict[str, Any] = {
@@ -955,10 +958,6 @@ def format_hook_response(
     resp = {"decision": dec or "allow"}
     if reason:
         resp["reason"] = reason
-    if h == Harness.ANTIGRAVITY and ev == EventType.POST_TOOL_USE:
-        if system_message:
-            resp["systemMessage"] = system_message
-        return resp
     if additional_context:
         resp["additionalContext"] = additional_context
     if system_message:

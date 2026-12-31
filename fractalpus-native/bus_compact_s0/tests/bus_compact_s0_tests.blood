@@ -183,3 +183,66 @@ test "events array request parsing and run_cli_args live entrypoint" {
         assert(resp.compacted_jsonl.contains("\"n\":3"))
     }
 }
+
+test "compaction idempotency, invariants, and delimiter-collision safety" {
+    provide { std.sys.Host } {
+        let j = """
+            {"sender":"a|b","topic":"c","seq":1,"msg":"ab-c-1"}
+            {"sender":"a","topic":"b|c","seq":1,"msg":"a-bc-1"}
+            {"sender":"a|b","topic":"c","seq":2,"msg":"ab-c-2"}
+            {"sender":"a","topic":"b|c","seq":2,"msg":"a-bc-2"}
+            {"sender":"w1","topic":"t","kind":"DONE","seq":9}
+            """
+        let r1 = match (compact_jsonl(j, .None, false)) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(r1.input_events == r1.output_events + r1.coalesced_events)
+        assert(r1.bytes_saved == r1.bytes_in - r1.bytes_out)
+        assert(r1.output_events == 3)
+        assert(r1.coalesced_events == 2)
+        assert(r1.preserved_terminals == 1)
+        assert(r1.compacted_jsonl.contains("\"msg\":\"ab-c-2\""))
+        assert(r1.compacted_jsonl.contains("\"msg\":\"a-bc-2\""))
+
+        // Idempotency: compacting already-compacted output is a fixed point.
+        let r2 = match (compact_jsonl(r1.compacted_jsonl, .None, false)) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(r2.compacted_jsonl == r1.compacted_jsonl)
+        assert(r2.coalesced_events == 0)
+        assert(r2.output_events == r1.output_events)
+        assert(r2.preserved_terminals == r1.preserved_terminals)
+        assert(r2.bytes_saved == 0)
+    }
+}
+
+test "malformed request JSON fails closed and empty jsonl is deterministic" {
+    provide { std.sys.Host } {
+        assert(parse_request_json("") is .None)
+        assert(parse_request_json("{not-json") is .None)
+        assert(parse_request_json("[]") is .None)
+        assert(parse_request_json("{\"op\":123}") is .None)
+
+        let empty_res = match (compact_jsonl("   \n\t\r\n", .None, true)) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(empty_res.ok)
+        assert(empty_res.input_events == 0)
+        assert(empty_res.output_events == 0)
+        assert(empty_res.coalesced_events == 0)
+        assert(empty_res.malformed_lines == 0)
+        assert(empty_res.compacted_jsonl == "")
+    }
+}

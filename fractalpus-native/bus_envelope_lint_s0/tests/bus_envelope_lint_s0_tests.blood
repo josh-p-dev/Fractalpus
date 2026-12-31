@@ -41,3 +41,87 @@ test "bus_envelope_lint_s0_dispatch_envelope_and_card" {
     assert(card_resp.valid)
     assert(card_resp.errors.len() == 0)
 }
+
+test "bus_envelope_lint_s0_malformed_envelope_rejection" {
+    // Whitespace-only required fields and tab/newline in IDs.
+    let resp = lint_envelope(EnvelopePayload {
+        id: "   "
+        sender: "bad\tsender"
+        recipient: "bad\nrecipient"
+        kind: "  "
+        priority: "p0-invalid"
+        timestamp: "2026-12-31"
+        body: ""
+        raw_line_bytes: 0
+    })
+    assert(resp.ok)
+    assert(!resp.valid)
+    assert(resp.errors.len() == 6)
+    assert(resp.errors[0] == "missing_field:id")
+    assert(resp.errors[1] == "malformed_id:sender")
+    assert(resp.errors[2] == "malformed_id:recipient")
+    assert(resp.errors[3] == "missing_field:kind")
+    assert(resp.errors[4] == "invalid_priority:p0-invalid")
+    assert(resp.errors[5] == "invalid_timestamp:2026-12-31")
+}
+
+test "bus_envelope_lint_s0_malformed_card_and_level_ceiling" {
+    let bad_level = lint_card(CardPayload {
+        slot: "  "
+        cid: "cid\twith\ttab"
+        level: "L4"
+        role: "   "
+        updated_utc: "not-a-timestamp"
+        status: "active"
+    })
+    assert(bad_level.ok)
+    assert(!bad_level.valid)
+    assert(bad_level.errors.len() == 5)
+    assert(bad_level.errors[0] == "missing_field:slot")
+    assert(bad_level.errors[1] == "malformed_id:cid")
+    assert(bad_level.errors[2] == "invalid_level:L4")
+    assert(bad_level.errors[3] == "missing_field:role")
+    assert(bad_level.errors[4] == "invalid_timestamp:not-a-timestamp")
+}
+
+test "bus_envelope_lint_s0_deterministic_valid_matrix" {
+    let kinds: Vec<str> = [
+        "message",
+        "handoff",
+        "status",
+        "blocker",
+        "result",
+        "directive",
+        "heartbeat",
+        "alert",
+        "receipt",
+    ]
+    for k in kinds {
+        let r = lint_envelope(EnvelopePayload {
+            id: "id-1"
+            sender: "s1"
+            recipient: "r1"
+            kind: k.clone()
+            priority: ""
+            timestamp: "2026-12-31 12:00:00Z"
+            body: ""
+            raw_line_bytes: 0
+        })
+        assert(r.valid)
+        assert(r.errors.len() == 0)
+    }
+
+    let levels: Vec<str> = ["L0", "L1", "L2", "L3"]
+    for lvl in levels {
+        let r = lint_card(CardPayload {
+            slot: "s-1"
+            cid: "c-1"
+            level: lvl.clone()
+            role: "blood_worker"
+            updated_utc: "2026-12-31T12:00:00Z"
+            status: "active"
+        })
+        assert(r.valid)
+        assert(r.errors.len() == 0)
+    }
+}

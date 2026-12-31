@@ -644,6 +644,13 @@ class NativeHotPathDispatcher:
         if reason == "env_opt_out":
             fallback_action = "dispatch_env_opt_out"
             fallback_effective = True
+        fallback_detail: dict[str, Any] = {
+            "domain": domain,
+            "used_native": False,
+            "fallback_reason": reason,
+        }
+        if reason == "env_opt_out":
+            fallback_detail["outcome"] = "noop"
         _emit_dispatcher_decision_effect(
             action=fallback_action,
             before=f"dispatch_pending:{domain}",
@@ -654,11 +661,7 @@ class NativeHotPathDispatcher:
                 reason.startswith("native_os_error") or reason == "native_timeout"
             ),
             ops_dir=self.ledger_path.parent,
-            detail={
-                "domain": domain,
-                "used_native": False,
-                "fallback_reason": reason,
-            },
+            detail=fallback_detail,
         )
         return DispatchResult(
             value=value,
@@ -1153,6 +1156,14 @@ class NativeHotPathDispatcher:
                 if verdict_verified_parity
                 else f"native_unverified:{domain}"
             )
+            success_detail: dict[str, Any] = {
+                "domain": domain,
+                "used_native": True,
+                "binary_sha256": actual_sha256,
+                "verdict_verified_parity": verdict_verified_parity,
+            }
+            if not effect_effective:
+                success_detail["outcome"] = "noop"
             _emit_dispatcher_decision_effect(
                 action=effect_action,
                 before=f"dispatch_pending:{domain}",
@@ -1160,12 +1171,7 @@ class NativeHotPathDispatcher:
                 receipt_id=f"dispatch:{domain}:{actual_sha256[:12]}",
                 effective=effect_effective,
                 ops_dir=self.ledger_path.parent,
-                detail={
-                    "domain": domain,
-                    "used_native": True,
-                    "binary_sha256": actual_sha256,
-                    "verdict_verified_parity": verdict_verified_parity,
-                },
+                detail=success_detail,
             )
             return DispatchResult(
                 value=parsed_value,

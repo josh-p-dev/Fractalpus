@@ -102,6 +102,44 @@ _CELL_BUILD_PARSER = _CELLS_MOD.resolve_symbol("_build_parser")
 _CELL_MAIN = _CELLS_MOD.resolve_symbol("main")
 
 
+def emit_anti_sandbag_telemetry(
+    result: dict[str, Any],
+    *,
+    ledger_path: pathlib.Path | str | None = None,
+    execution_id: str | None = None,
+    elapsed_ms: float = 0.0,
+) -> dict[str, Any] | None:
+    """Emit capability ledger telemetry for an anti-sandbag auditor run.
+
+    Records ``detail={"outcome": "noop", ...}`` on clean zero-finding passes
+    while preserving real finding/failure outcomes and counts otherwise.
+    """
+    if ledger_path is None:
+        return None
+    from fractalpus.octopus_reflexes.ledger import emit_organ_receipt
+
+    passed = result.get("passed") is True
+    summary = result.get("summary")
+    summary_dict = summary if isinstance(summary, dict) else {}
+    total_findings = int(summary_dict.get("total_findings") or 0)
+    is_clean_noop = passed and total_findings == 0
+
+    detail: dict[str, Any] = {
+        "passed": passed,
+        "total_findings": total_findings,
+    }
+    if is_clean_noop:
+        detail["outcome"] = "noop"
+    return emit_organ_receipt(
+        ledger_path,
+        organ="anti_sandbag_auditor",
+        execution_id=execution_id or f"anti-sandbag:{'pass' if passed else 'fail'}:{total_findings}",
+        elapsed_ms=elapsed_ms,
+        effective=not is_clean_noop,
+        detail=detail,
+    )
+
+
 def audit_repo(
     repo_root: pathlib.Path | str = ".",
     *,
@@ -114,6 +152,8 @@ def audit_repo(
     offline: bool = False,
     allow_live_network: bool | None = None,
     enable_astra: bool = True,
+    ledger_path: pathlib.Path | str | None = None,
+    execution_id: str | None = None,
 ) -> dict[str, Any]:
     """Run deterministic structural audit + default-ON 4-System Frontier Inquisitor."""
     result = _CELL_AUDIT_REPO(
@@ -129,6 +169,12 @@ def audit_repo(
     if pcp_only or not frontier:
         result["intelligence_tier"] = "offline_structural_fallback_degraded"
         result["frontier_inquisition"] = None
+        if ledger_path is not None:
+            emit_anti_sandbag_telemetry(
+                result,
+                ledger_path=ledger_path,
+                execution_id=execution_id,
+            )
         return result
 
     eff_live = (
@@ -150,6 +196,12 @@ def audit_repo(
         raise ValueError("frontier inquisition missing valid intelligence_tier")
     result["frontier_inquisition"] = inquisition
     result["intelligence_tier"] = tier
+    if ledger_path is not None:
+        emit_anti_sandbag_telemetry(
+            result,
+            ledger_path=ledger_path,
+            execution_id=execution_id,
+        )
     return result
 
 

@@ -320,9 +320,11 @@ class CrossAppSmartScriptComposer:
     ) -> tuple[str, dict[str, Any]]:
         if self._s2_planner_fn is not None:
             result = self._s2_planner_fn(goal, app_summaries)
-            if isinstance(result, Mapping):
-                return "injected_s2_planner", dict(result)
-            return "injected_s2_planner", {}
+            if not isinstance(result, Mapping):
+                raise ValueError(
+                    f"s2_planner_fn must return a Mapping, got {type(result).__name__}"
+                )
+            return "injected_s2_planner", dict(result)
 
         api_key = self._openrouter_api_key or os.environ.get("OPENROUTER_API_KEY", "").strip()
         if allow_live_s2 and api_key:
@@ -438,7 +440,14 @@ class CrossAppSmartScriptComposer:
             app_summaries,
             allow_live_s2=allow_live_s2,
         )
-        s2_actions = s2_plan.get("actions", {}) if isinstance(s2_plan, Mapping) else {}
+        if isinstance(s2_plan, Mapping) and "actions" in s2_plan and s2_plan["actions"] is not None:
+            if not isinstance(s2_plan["actions"], Mapping):
+                raise ValueError(
+                    f"s2_plan['actions'] must be a Mapping, got {type(s2_plan['actions']).__name__}"
+                )
+            s2_actions = s2_plan["actions"]
+        else:
+            s2_actions = {}
         tier_b_triggers = _detect_tier_b_triggers(goal)
 
         nodes: list[DagNode] = []
@@ -649,7 +658,7 @@ class CrossAppSmartScriptComposer:
         round_tripped = DagPlan.from_dict(compiled.to_dict())
         dag_sha256 = round_tripped.canonical_hash()
 
-        return CompositionReceipt(
+        receipt = CompositionReceipt(
             plan=round_tripped,
             dag_sha256=dag_sha256,
             planner_mode=planner_mode,
@@ -661,6 +670,87 @@ class CrossAppSmartScriptComposer:
             proof_gates=tuple(proof_gates),
             handoffs=tuple(handoffs),
         )
+        verify_cross_app_handoffs(receipt)
+        return receipt
+
+
+def verify_cross_app_handoffs(receipt: CompositionReceipt) -> dict[str, Any]:
+    """Fail-closed validator for cross-app handoff specs in a CompositionReceipt."""
+    nodes_by_id: dict[str, DagNode] = {node.id: node for node in receipt.plan.nodes}
+    seen_handoff_ids: set[str] = set()
+    handoff_ids: list[str] = []
+
+    for idx, h in enumerate(receipt.handoffs):
+        for field_name in (
+            "handoff_id",
+            "from_step_id",
+            "to_step_id",
+            "from_app_id",
+            "to_app_id",
+            "artifact_name",
+        ):
+            val = getattr(h, field_name, None)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"handoffs[{idx}].{field_name} must be a non-empty string"
+                )
+
+        if ".." in h.artifact_name or "/" in h.artifact_name or "\\" in h.artifact_name:
+            raise ValueError(
+                f"handoffs[{idx}].artifact_name contains disallowed path traversal: {h.artifact_name!r}"
+            )
+
+        if h.handoff_id in seen_handoff_ids:
+            raise ValueError(f"Duplicate handoff_id {h.handoff_id!r}")
+        seen_handoff_ids.add(h.handoff_id)
+
+        if h.from_step_id == h.to_step_id:
+            raise ValueError(
+                f"Self-handoff detected for step {h.from_step_id!r} (handoff_id={h.handoff_id!r})"
+            )
+
+        if h.from_step_id not in nodes_by_id:
+            raise ValueError(
+                f"handoffs[{idx}].from_step_id {h.from_step_id!r} not found in plan nodes"
+            )
+        if h.to_step_id not in nodes_by_id:
+            raise ValueError(
+                f"handoffs[{idx}].to_step_id {h.to_step_id!r} not found in plan nodes"
+            )
+
+        from_node = nodes_by_id[h.from_step_id]
+        to_node = nodes_by_id[h.to_step_id]
+
+        if from_node.spec.get("app_id") != h.from_app_id:
+            raise ValueError(
+                f"handoffs[{idx}].from_app_id {h.from_app_id!r} does not match "
+                f"node {h.from_step_id!r} app_id {from_node.spec.get('app_id')!r}"
+            )
+        if to_node.spec.get("app_id") != h.to_app_id:
+            raise ValueError(
+                f"handoffs[{idx}].to_app_id {h.to_app_id!r} does not match "
+                f"node {h.to_step_id!r} app_id {to_node.spec.get('app_id')!r}"
+            )
+
+        if from_node.spec.get("handoff_out") != h.artifact_name:
+            raise ValueError(
+                f"handoffs[{idx}].artifact_name {h.artifact_name!r} does not match "
+                f"node {h.from_step_id!r} handoff_out {from_node.spec.get('handoff_out')!r}"
+            )
+        handoff_in = to_node.spec.get("handoff_in", [])
+        if not isinstance(handoff_in, Sequence) or isinstance(handoff_in, (str, bytes)) or h.artifact_name not in handoff_in:
+            raise ValueError(
+                f"handoffs[{idx}].artifact_name {h.artifact_name!r} not listed in "
+                f"node {h.to_step_id!r} handoff_in"
+            )
+
+        handoff_ids.append(h.handoff_id)
+
+    return {
+        "ok": True,
+        "handoff_count": len(receipt.handoffs),
+        "handoff_ids": handoff_ids,
+    }
 
 
 __all__ = [
@@ -675,6 +765,7 @@ __all__ = [
     "TierBGate",
     "compose_cross_app_smartscript",
     "validate_canon_law_1",
+    "verify_cross_app_handoffs",
 ]
 
 

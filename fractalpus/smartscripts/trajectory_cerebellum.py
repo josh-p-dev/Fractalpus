@@ -181,6 +181,149 @@ def crystallize_cerebellum_workflows(
     )
 
 
+def validate_step_graph(
+    steps: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fail-closed validator for a trajectory step DAG."""
+    if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence):
+        raise _CerebellumError(
+            f"steps must be a non-empty sequence, got {type(steps).__name__}"
+        )
+    if not steps:
+        raise _CerebellumError("steps must be a non-empty sequence")
+
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, step in enumerate(steps):
+        if not isinstance(step, Mapping):
+            raise _CerebellumError(
+                f"steps[{idx}] must be a mapping, got {type(step).__name__}"
+            )
+        raw_id = step.get("step_id") if "step_id" in step else step.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise _CerebellumError(
+                f"steps[{idx}] must have a non-empty string 'step_id' (or 'id')"
+            )
+        step_id = raw_id.strip()
+        if step_id in seen_ids:
+            raise _CerebellumError(f"Duplicate step_id {step_id!r}")
+        seen_ids.add(step_id)
+
+        raw_deps = step.get("depends_on", ())
+        if raw_deps is None:
+            deps: tuple[str, ...] = ()
+        elif isinstance(raw_deps, (str, bytes)) or not isinstance(raw_deps, Sequence):
+            raise _CerebellumError(
+                f"steps[{idx}].depends_on must be a sequence of step IDs, got {type(raw_deps).__name__}"
+            )
+        else:
+            dep_list: list[str] = []
+            for d_idx, dep in enumerate(raw_deps):
+                if not isinstance(dep, str) or not dep.strip():
+                    raise _CerebellumError(
+                        f"steps[{idx}].depends_on[{d_idx}] must be a non-empty string"
+                    )
+                dep_id = dep.strip()
+                if dep_id == step_id:
+                    raise _CerebellumError(
+                        f"Self-dependency detected for step_id {step_id!r}"
+                    )
+                dep_list.append(dep_id)
+            deps = tuple(dep_list)
+
+        copied = dict(step)
+        copied["step_id"] = step_id
+        copied["depends_on"] = deps
+        normalized.append(copied)
+
+    # Validate unknown dependencies and cycles via Kahn's topological sort
+    in_degree: dict[str, int] = {item["step_id"]: 0 for item in normalized}
+    dependents: dict[str, list[str]] = {item["step_id"]: [] for item in normalized}
+    for item in normalized:
+        sid = item["step_id"]
+        for dep_id in item["depends_on"]:
+            if dep_id not in seen_ids:
+                raise _CerebellumError(
+                    f"Step {sid!r} depends on unknown step_id {dep_id!r}"
+                )
+            dependents[dep_id].append(sid)
+            in_degree[sid] += 1
+
+    queue: list[str] = [sid for sid, deg in in_degree.items() if deg == 0]
+    visited = 0
+    while queue:
+        current = queue.pop(0)
+        visited += 1
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    if visited != len(normalized):
+        raise _CerebellumError("Cycle detected in trajectory step graph")
+
+    return normalized
+
+
+def score_trajectory_replay(
+    expected_steps: Sequence[Mapping[str, Any]],
+    actual_steps: Sequence[Mapping[str, Any]],
+    *,
+    step_key: str = "action",
+) -> dict[str, Any]:
+    """Deterministically score an actual trajectory replay against expected steps."""
+    expected_norm = validate_step_graph(expected_steps)
+    actual_norm = validate_step_graph(actual_steps)
+
+    expected_by_id = {s["step_id"]: s for s in expected_norm}
+    actual_by_id = {s["step_id"]: s for s in actual_norm}
+
+    expected_ids = set(expected_by_id)
+    actual_ids = set(actual_by_id)
+    shared_ids = expected_ids & actual_ids
+
+    missing_step_ids = sorted(expected_ids - actual_ids)
+    extra_step_ids = sorted(actual_ids - expected_ids)
+    mismatched_step_ids = sorted(
+        sid
+        for sid in shared_ids
+        if expected_by_id[sid].get(step_key) != actual_by_id[sid].get(step_key)
+    )
+    matched_count = len(shared_ids) - len(mismatched_step_ids)
+
+    expected_shared_order = [s["step_id"] for s in expected_norm if s["step_id"] in shared_ids]
+    actual_shared_order = [s["step_id"] for s in actual_norm if s["step_id"] in shared_ids]
+    order_match = expected_shared_order == actual_shared_order
+
+    expected_count = len(expected_norm)
+    actual_count = len(actual_norm)
+    exact_match = (
+        not missing_step_ids
+        and not extra_step_ids
+        and not mismatched_step_ids
+        and order_match
+    )
+
+    denom = max(expected_count, actual_count)
+    ratio = matched_count / denom if denom > 0 else 0.0
+    if not order_match:
+        ratio *= 0.8
+    replay_score = round(min(1.0, max(0.0, ratio)), 6)
+
+    result: dict[str, Any] = {
+        "expected_count": expected_count,
+        "actual_count": actual_count,
+        "matched_count": matched_count,
+        "missing_step_ids": missing_step_ids,
+        "extra_step_ids": extra_step_ids,
+        "mismatched_step_ids": mismatched_step_ids,
+        "order_match": order_match,
+        "exact_match": exact_match,
+        "replay_score": replay_score,
+    }
+    return validate_trajectory_metrics(result)
+
+
 _CRYSTALLIZATION_EXPORTS: tuple[str, ...] = (
     "CrystallizationReceipt",
     "CrystallizationReport",
@@ -192,8 +335,10 @@ _CRYSTALLIZATION_EXPORTS: tuple[str, ...] = (
     "normalize_trajectory_steps",
     "require_finite_number",
     "require_positive_int",
+    "score_trajectory_replay",
     "scrub_trajectory_steps",
     "scrub_trajectory_text",
+    "validate_step_graph",
     "validate_trajectory_metrics",
     "verify_zero_leaks",
 )

@@ -124,6 +124,21 @@ def _cmd_session_start_budget(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_handoffs(args: argparse.Namespace) -> int:
+    from fractalpus.skills_mesh.handoff_auditor import (
+        audit_handoffs,
+        format_handoff_audit_report,
+    )
+
+    repo_path = _validate_repo_dir(args.repo)
+    report = audit_handoffs(repo_root=repo_path)
+    if args.as_json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    else:
+        print(format_handoff_audit_report(report))
+    return 0 if report.ok else 1
+
+
 def _print_help_to_stderr(args: argparse.Namespace) -> None:
     parser = getattr(args, "_prompt_audit_parser", None)
     if isinstance(parser, argparse.ArgumentParser):
@@ -143,6 +158,13 @@ def register_parser(
         "prompt-audit",
         help=_COMMAND_HELP,
     )
+    parser.add_argument(
+        "--handoffs",
+        action="store_true",
+        default=False,
+        help="Run the Cross-Harness Dual-Surface & *maxx Handoff Auditor.",
+    )
+    _add_common_args(parser)
     parser.set_defaults(func=cmd_prompt_audit, _prompt_audit_parser=parser)
     sub = parser.add_subparsers(dest="prompt_audit_subcommand", metavar="<subcommand>")
 
@@ -172,6 +194,8 @@ def register_parser(
 
 def cmd_prompt_audit(args: argparse.Namespace) -> int:
     handler = getattr(args, "prompt_audit_handler", None)
+    if getattr(args, "handoffs", False):
+        handler = _cmd_handoffs
     if handler is None:
         _print_help_to_stderr(args)
         return 2

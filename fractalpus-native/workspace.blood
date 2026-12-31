@@ -63,6 +63,7 @@ Workspace {
     "tile_cohere_s0",
     "play_lint_s0",
     "seat_pressure_s0",
+    "hdesk_lease_s0",
   ],
   toolchain: "0.0.23",
 }

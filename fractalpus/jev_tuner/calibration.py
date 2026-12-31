@@ -70,13 +70,17 @@ def _validate_eps(eps: float) -> float:
 
 def _clamp_prob(p: float, eps: float = 0.0) -> float:
     val = _require_finite_float(p, "Probability")
+    if val < 0.0 or val > 1.0:
+        raise ValueError(f"Probability must be in [0.0, 1.0], got {p!r}")
     if eps > 0.0:
         eps_f = _validate_eps(eps)
         return min(1.0 - eps_f, max(eps_f, val))
-    return min(1.0, max(0.0, val))
+    return val
 
 
 def _extract_gold(case: Mapping[str, Any]) -> Any:
+    if not isinstance(case, Mapping):
+        raise TypeError(f"Case record must be a mapping, got {type(case).__name__}")
     for key in ("gold", "label", "expected", "target"):
         if key in case:
             return case[key]
@@ -86,9 +90,11 @@ def _extract_gold(case: Mapping[str, Any]) -> Any:
 
 
 def _extract_binary_prob(probs: Mapping[str, float]) -> float:
-    if not probs:
+    if not isinstance(probs, Mapping) or not probs:
         raise ValueError("Probabilities mapping must not be empty")
-    lower_map = {str(k).strip().lower(): float(v) for k, v in probs.items()}
+    lower_map = {
+        str(k).strip().lower(): _clamp_prob(v) for k, v in probs.items()
+    }
     for key in ("yes", "true", "positive", "1", "pass", "approve", "ok"):
         if key in lower_map:
             return _clamp_prob(lower_map[key])
@@ -172,6 +178,10 @@ def multiclass_brier_score(
 
     total = 0.0
     for pd, gold in zip(prob_dicts, gold_labels):
+        if not isinstance(pd, Mapping) or not pd:
+            raise ValueError("Each probability dict in multiclass_brier_score must be a non-empty mapping")
+        for v in pd.values():
+            _clamp_prob(v)
         gold_str = str(gold)
         row_sum = 0.0
         for c in cls_list:
@@ -318,6 +328,8 @@ def item_brier_loss(result: Any, case: Mapping[str, Any]) -> float:
     """
     gold = _extract_gold(case)
     probs = result.probabilities
+    if not isinstance(probs, Mapping) or not probs:
+        raise ValueError("Probabilities mapping must not be empty")
     if _use_binary_mode([result], [case]):
         p = _extract_binary_prob(probs)
         y = float(_to_binary_label(gold))

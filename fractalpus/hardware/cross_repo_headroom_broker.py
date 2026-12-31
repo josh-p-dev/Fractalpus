@@ -930,10 +930,16 @@ def recommend_wave_concurrency(
 
     effective_ram_mb = fair_ram_share_mb if fair_ram_share_mb is not None else hw.ram_available_mb
     ram_budget_agents: int | None = None
+    ram_exhausted = False
     if effective_ram_mb is not None and ram_per_agent_mb > 0.0:
         reserve = max(0.0, min(0.95, float(ram_headroom_reserve_ratio)))
         usable_ram = max(0.0, float(effective_ram_mb) * (1.0 - reserve))
-        ram_budget_agents = max(1, int(usable_ram // float(ram_per_agent_mb)))
+        if float(effective_ram_mb) <= 0.0 or usable_ram < float(ram_per_agent_mb):
+            ram_budget_agents = 0
+            ram_exhausted = True
+            should_backpressure = True
+        else:
+            ram_budget_agents = int(usable_ram // float(ram_per_agent_mb))
 
     effective_vram_mb = fair_vram_share_mb if fair_vram_share_mb is not None else hw.vram_free_mb
     vram_budget_agents: int | None = None
@@ -962,6 +968,28 @@ def recommend_wave_concurrency(
         rate_limit_budget_agents = max(1, int(req / rate_penalty))
         pacing_multiplier = round(max(pacing_multiplier, rate_penalty), 4)
         should_backpressure = True
+
+    if ram_exhausted or hw.pressure_level == PRESSURE_CRITICAL:
+        return WaveConcurrencyRecommendation(
+            requested_agents=req,
+            recommended_concurrency=0,
+            batch_size=0,
+            pressure_level=hw.pressure_level,
+            pressure_score=hw.pressure_score,
+            active_tenants=tenants,
+            limiting_factor="ram" if ram_exhausted else "pressure",
+            pacing_multiplier=pacing_multiplier,
+            retry_after_seconds=retry_after,
+            should_backpressure=True,
+            fair_ram_share_mb=fair_ram_share_mb,
+            fair_vram_share_mb=fair_vram_share_mb,
+            fair_cpu_share_pct=round(float(fair_cpu_share_pct), 2),
+            ram_budget_agents=ram_budget_agents,
+            vram_budget_agents=vram_budget_agents,
+            cpu_budget_agents=cpu_budget_agents,
+            rate_limit_budget_agents=rate_limit_budget_agents,
+            snapshot=hw,
+        )
 
     pressure_budget_agents: int | None = None
     if hw.pressure_level != PRESSURE_AMPLE and pacing_multiplier > 1.0:

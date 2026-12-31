@@ -55,6 +55,15 @@ def _redact_diag(text: str, max_len: int = 240) -> str:
     return one_line[:max_len]
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
 def _warn_degraded(context: str, exc: BaseException) -> None:
     """Emit a concise, single-line, secret-redacted degradation warning to stderr."""
     global _IN_WARN_DEGRADED
@@ -64,6 +73,11 @@ def _warn_degraded(context: str, exc: BaseException) -> None:
         return
     _IN_WARN_DEGRADED = True
     try:
+        if hasattr(sys.stderr, "reconfigure"):
+            try:
+                sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
         env = _HOOK_ENVELOPE_MOD
         if env is None and not context.startswith("hook_envelope."):
             env = _get_hook_envelope()
@@ -288,13 +302,8 @@ def build_portal_skill_reflex_hint(ws_root: Path | None, task_context: str = "")
 
 
 def _emit_response(payload: dict[str, Any], *, flush: bool = True) -> None:
-    env = _get_hook_envelope()
-    if env is not None:
-        emit_fn = getattr(env, "emit_response", None)
-        if callable(emit_fn):
-            emit_fn(payload, flush=flush)
-            return
-    sys.stdout.write(json.dumps(payload))
+    _ensure_utf8_stdio()
+    sys.stdout.write(json.dumps(payload, ensure_ascii=True))
     if flush:
         sys.stdout.flush()
 
@@ -2775,6 +2784,7 @@ def _run_self_test() -> int:
 
 
 def main() -> None:
+    _ensure_utf8_stdio()
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
     try:

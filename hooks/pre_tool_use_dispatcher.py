@@ -109,8 +109,22 @@ def _redact_single_line(text: str, max_len: int = 220) -> str:
     return " ".join(redacted.splitlines()).strip()
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
 def _log_stderr(prefix: str, detail: str) -> None:
     try:
+        if hasattr(sys.stderr, "reconfigure"):
+            try:
+                sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
         sys.stderr.write(f"[pre_tool_use_dispatcher] {prefix}: {_redact_single_line(detail)}\n")
         sys.stderr.flush()
     except Exception:
@@ -1754,13 +1768,19 @@ def _read_stdin_raw() -> str:
 
 
 def _emit_utf8_json(payload: dict[str, Any]) -> None:
-    """Emit valid UTF-8 JSON with LF newline even under `python -I` on Windows cp1252."""
+    """Emit valid UTF-8/ASCII JSON with LF newline even under `python -I` on Windows cp1252."""
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+    line = json.dumps(payload, ensure_ascii=True) + "\n"
     buf = getattr(sys.stdout, "buffer", None)
     if buf is not None:
-        buf.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf.write(line.encode("utf-8"))
         buf.flush()
     else:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.write(line)
         sys.stdout.flush()
 
 
@@ -1951,6 +1971,7 @@ def _start_wall_watchdog(
 
 
 def main() -> int:
+    _ensure_utf8_stdio()
     _install_memory_ceiling()
     response_started = [False]
     watchdog = _start_wall_watchdog(response_started_ref=response_started)

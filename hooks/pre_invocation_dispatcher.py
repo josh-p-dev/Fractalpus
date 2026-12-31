@@ -74,8 +74,22 @@ def _redact_single_line(text: str, max_len: int = 220) -> str:
     return " ".join(redacted.splitlines()).strip()
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
 def _log_stderr(prefix: str, detail: str) -> None:
     try:
+        if hasattr(sys.stderr, "reconfigure"):
+            try:
+                sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
         sys.stderr.write(f"[pre_invocation_dispatcher] {prefix}: {_redact_single_line(detail)}\n")
         sys.stderr.flush()
     except Exception:  # noqa: BLE001, S110
@@ -549,6 +563,7 @@ def _read_stdin_raw() -> str:
 
 
 def main() -> int:
+    _ensure_utf8_stdio()
     env = _get_envelope()
     try:
         raw = _read_stdin_raw()

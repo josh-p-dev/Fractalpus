@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.scale_ops.native_git_lock_bridge import probe_git_locks
 from fractalpus.subprocess_utils import (
     build_powershell_command,
     windows_silent_subprocess_kwargs,
@@ -433,6 +434,24 @@ def heal_git_locks(
     except Exception as exc:  # noqa: BLE001
         probe_error = str(exc) or exc.__class__.__name__
 
+    native_probe_summary: dict[str, Any] | None = None
+    if probe_error is None:
+        # Advisory native S0 pre-probe (graceful fallback on any error; Python loop remains fail-closed SSOT).
+        try:
+            native_probe_summary = probe_git_locks(
+                repo_root,
+                stale_after_seconds=stale_after_seconds,
+                now_epoch_seconds=now,
+                live_git_pids=live_pids,
+            )
+        except Exception:  # noqa: BLE001
+            native_probe_summary = None
+    native_backend_tag = (
+        f" [probe={native_probe_summary.get('backend', 'unknown')}]"
+        if isinstance(native_probe_summary, dict) and native_probe_summary.get("ok")
+        else ""
+    )
+
     receipts: list[LockHealReceipt] = []
     removed_count = 0
     skipped_count = 0
@@ -559,7 +578,7 @@ def heal_git_locks(
                 age_seconds=age_seconds,
                 reason=(
                     f"removed stale lock ({age_seconds:.2f}s > {stale_after_seconds:.2f}s) "
-                    "with zero live git processes"
+                    f"with zero live git processes{native_backend_tag}"
                 ),
                 live_git_pids=(),
             )

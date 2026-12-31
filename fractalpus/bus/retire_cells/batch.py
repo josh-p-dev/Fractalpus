@@ -8,6 +8,7 @@ from typing import Any
 
 from fractalpus.bus.retire_cells.targets import _is_root_retired
 
+
 def execute_batch_retire(
     batch_cids: Sequence[str],
     *,
@@ -184,7 +185,17 @@ def execute_batch_retire(
             else {"ok": True, "retired_count": len(retired_cids)}
         )
         if archive and not skip_auto_reap and callable(reap_orphans_fn):
-            reap_orphans_fn()
+            def _reap_bg() -> None:
+                try:
+                    reap_orphans_fn()
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=_reap_bg,
+                name="bus-retire-reap-orphans",
+                daemon=True,
+            ).start()
     else:
         post_retire = {"ok": True, "skipped": "no_retirements", "retired_count": 0}
 

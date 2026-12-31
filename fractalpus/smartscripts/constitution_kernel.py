@@ -136,7 +136,7 @@ def scan_artifact_findings(content: str, *, file_label: str = "<inline>") -> lis
     for m in _QUOTED_MOCK_RET_RE.finditer(content):
         if (ref := f"{file_label}:{(ln := content.count(chr(10), 0, m.start()) + 1)}") not in seen_refs and re.search(rf"\bassert\b[^\n]*==\s*{re.escape(m.group(1))}(?!\w)", content[m.end():]):
             findings.append({"mode": "mock_tautology_test", "ref": ref, "snippet": lines[ln - 1].strip()[:160]})
-    return findings
+    return sorted(findings, key=lambda f: (f.get("mode", ""), f.get("ref", ""), f.get("snippet", "")))
 
 PORTAL_URIS: dict[str, str] = {k: f"depot://constitution/{k}" for k in ("review", "drift", "amend", "evolve")}
 DEFAULT_DOCTRINE_REL, DEFAULT_PIN_REL = "docs/DOCTRINE.json", f".ops/{DEFAULT_PIN_FILENAME}"
@@ -162,6 +162,8 @@ def _ignored_bypasses(content: str, env: Mapping[str, str] | None = None) -> lis
 def load_doctrine_text(repo_root: Path | str = ".") -> tuple[str, str]:
     """Load ``docs/DOCTRINE.json`` raw text and SHA-256 hash."""
     path = _validate_path_arg(repo_root, "repo_root") / DEFAULT_DOCTRINE_REL
+    if path.is_symlink():
+        raise ConstitutionError(f"doctrine file at {path} must not be a symlink")
     text = path.read_text(encoding="utf-8") if path.is_file() else "{}"
     return text, _sha256_text(text)
 
@@ -243,7 +245,7 @@ def run_constitution_evolve(repo_root: Path | str = ".", *, prev_manifest: Subst
         return sign_receipt({"portal": PORTAL_URIS["evolve"], "status": "ok", "short_circuited": True, "llm_calls": 0, "changed": False, "should_evolve": False, "reasons": [], "proposals": [], "manifest_sha256": curr.manifest_sha256, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3)}, _resolve_hmac_key(secret_key))
     diff = diff_substrate_manifests(prev, curr, history_calls=history_calls, sustained_hours=sustained_hours, cooldown_ledger=cooldown_ledger, binding_id=binding_id)
     fp_map = {diff.trigger_fingerprints[i] if i < len(diff.trigger_fingerprints) else dedup_fingerprint(binding_id, r, curr.manifest_sha256): r for i, r in enumerate(diff.reasons if diff.should_evolve else ())}
-    proposals = [{"fingerprint": fp, "binding_id": binding_id, "reason": r, "action": "simplify_or_rebind_mechanism", "target_manifest_sha256": curr.manifest_sha256} for fp, r in fp_map.items()]
+    proposals = [{"fingerprint": fp, "binding_id": binding_id, "reason": r, "action": "simplify_or_rebind_mechanism", "target_manifest_sha256": curr.manifest_sha256} for fp, r in sorted(fp_map.items())]
     return sign_receipt({"portal": PORTAL_URIS["evolve"], "status": "ok", "short_circuited": bool(diff.short_circuited), "llm_calls": 0, "changed": bool(diff.changed), "should_evolve": bool(diff.should_evolve), "reasons": list(diff.reasons), "suppressed_by_cooldown": list(diff.suppressed_by_cooldown), "trigger_fingerprints": list(diff.trigger_fingerprints), "proposals": proposals, "prev_sha256": prev.manifest_sha256, "curr_sha256": curr.manifest_sha256, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3)}, _resolve_hmac_key(secret_key))
 
 class ConstitutionReviewSmartScript(SmartScript, ConstitutionalMixin):
@@ -282,7 +284,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(run_constitution_evolve(args.repo_root, secret_key=args.secret_key), sort_keys=True))
         return 0
     except ImportError as exc:
-        print(json.dumps({"ok": False, "depot_available": False, "error": str(exc)}, sort_keys=True))
+        print(json.dumps({"ok": False, "depot_available": False, "error_type": type(exc).__name__, "error": str(exc)}, sort_keys=True))
+        return 1
+    except (ConstitutionError, ValueError, TypeError, OSError) as exc:
+        print(json.dumps({"ok": False, "depot_available": DEPOT_AVAILABLE, "error_type": type(exc).__name__, "error": str(exc)}, sort_keys=True))
         return 1
 
 if __name__ == "__main__":

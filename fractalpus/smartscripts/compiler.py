@@ -16,10 +16,11 @@ import os
 import pprint
 import re
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.smartscripts._primitives import (
     CompilationGateError,
@@ -33,19 +34,19 @@ from fractalpus.smartscripts._primitives import (
 from fractalpus.vitals.common import SEMVER_3_0_0
 
 __all__ = [
+    "DEFAULT_FRACTALPUS_VERSION_COMPAT",
     "SEMVER_3_1_0",
     "SEMVER_4_0_0",
-    "DEFAULT_FRACTALPUS_VERSION_COMPAT",
-    "default_fractalpus_version_compat",
-    "SmartScriptStep",
+    "SmartScriptCompiler",
     "SmartScriptManifest",
-    "validate_step_safety",
+    "SmartScriptStep",
+    "compile_action_trajectories",
+    "default_fractalpus_version_compat",
     "generate_script_source",
     "mint_patched_version",
     "refresh_capability_index",
-    "SmartScriptCompiler",
-    "compile_action_trajectories",
     "seal_cerebellum_playbook",
+    "validate_step_safety",
     "verify_sealed_playbook",
 ]
 
@@ -195,7 +196,7 @@ def default_fractalpus_version_compat(current_version: str | None = None) -> str
             from fractalpus import __version__ as _pkg_version
 
             current_version = _pkg_version
-        except Exception:
+        except ImportError:
             current_version = SEMVER_3_0_0
     parsed = _parse_version_tuple(current_version)
     cur_major = parsed[0] if parsed else 3
@@ -718,15 +719,21 @@ def validate_step_safety(step: SmartScriptStep) -> tuple[bool, str]:
         return False, f"step {step.step_index}: retry_max must be a non-negative int"
     if isinstance(step.avg_tokens_used, bool) or type(step.avg_tokens_used) is not int or step.avg_tokens_used < 0:
         return False, f"step {step.step_index}: avg_tokens_used must be a non-negative int"
+    if not isinstance(step.step_kind, str) or not step.step_kind.strip():
+        return False, f"step {step.step_index}: step_kind must be a non-empty str"
+    if not isinstance(step.modality, str) or not step.modality.strip():
+        return False, f"step {step.step_index}: modality must be a non-empty str"
+    if not isinstance(step.action, str) or not step.action.strip():
+        return False, f"step {step.step_index}: action must be a non-empty str"
     if step.params is None:
         params: dict[str, Any] = {}
     elif isinstance(step.params, dict):
         params = step.params
     else:
         return False, f"step {step.step_index}: params must be a dict, got {type(step.params).__name__}"
-    if params.get("shell") is True:
+    if bool(params.get("shell")):
         return False, f"step {step.step_index}: shell=True is forbidden"
-    if _FORBIDDEN_ACTION_RE.search(step.action or ""):
+    if _FORBIDDEN_ACTION_RE.search(step.action):
         return False, f"step {step.step_index}: eval/exec in action is forbidden"
     for key in ("command", "code", "expr", "script"):
         val = params.get(key)
@@ -1607,6 +1614,10 @@ class SmartScriptCompiler:
         heal_reason: str = "",
         heal_patch: dict[str, Any] | None = None,
     ) -> tuple[SmartScriptManifest, str]:
+        if not isinstance(workflow_name, str) or not workflow_name.strip():
+            raise ValueError(
+                f"workflow_name must be a non-empty str, got {workflow_name!r}"
+            )
         matching = [t for t in trajectories if t.workflow_name == workflow_name]
         seen_ids: set[str] = set()
         verified: list[Any] = []

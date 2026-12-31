@@ -10,18 +10,18 @@ Pure Python standard library only.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import re
 import time
-from typing import Any, Iterator
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.jev_receipts import ReceiptPrivacyError, validate_receipt_privacy
 
@@ -192,7 +192,7 @@ def _redact_hook_text(text: str) -> str:
         from fractalpus.stigmergic_board import sanitize_public_text  # type: ignore[attr-defined]
 
         return str(sanitize_public_text(text))
-    except Exception:
+    except (ImportError, AttributeError, TypeError, ValueError):
         redacted = text
         for pat in _HOOK_REDACT_PATTERNS:
             redacted = pat.sub("[REDACTED]", redacted)
@@ -374,6 +374,32 @@ def validate_provenance_payload(payload: Mapping[str, Any]) -> None:
         raise ReceiptPrivacyError("; ".join(violations))
 
 
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a string, got {type(value).__name__}")
+    return value
+
+
+def _require_nonneg_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field_name} must be an integer, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{field_name} must be non-negative, got {value}")
+    return value
+
+
+def _require_sha256_hex(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a string, got {type(value).__name__}")
+    if len(value) != 64:
+        raise ValueError(f"{field_name} must be 64 hex characters, got length {len(value)}")
+    try:
+        bytes.fromhex(value)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be valid hexadecimal") from exc
+    return value
+
+
 @dataclass(frozen=True)
 class LedgerEntry:
     """A single cryptographically chained action-provenance record."""
@@ -404,19 +430,21 @@ class LedgerEntry:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LedgerEntry:
-        raw_seq = data["seq"]
-        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int):
-            raise ValueError(f"seq must be an integer, got {type(raw_seq).__name__}")
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected mapping for LedgerEntry, got {type(data).__name__}")
+        raw_payload = data["payload"]
+        if not isinstance(raw_payload, Mapping):
+            raise TypeError(f"payload must be a mapping, got {type(raw_payload).__name__}")
         return cls(
-            seq=raw_seq,
-            timestamp_utc=str(data["timestamp_utc"]),
-            action_type=str(data["action_type"]),
-            actor=str(data["actor"]),
-            payload=dict(data["payload"]),
-            prev_entry_hash=str(data["prev_entry_hash"]),
-            leaf_hash=str(data["leaf_hash"]),
-            entry_hash=str(data["entry_hash"]),
-            merkle_root=str(data["merkle_root"]),
+            seq=_require_nonneg_int(data["seq"], "seq"),
+            timestamp_utc=_require_str(data["timestamp_utc"], "timestamp_utc"),
+            action_type=_require_str(data["action_type"], "action_type"),
+            actor=_require_str(data["actor"], "actor"),
+            payload=dict(raw_payload),
+            prev_entry_hash=_require_sha256_hex(data["prev_entry_hash"], "prev_entry_hash"),
+            leaf_hash=_require_sha256_hex(data["leaf_hash"], "leaf_hash"),
+            entry_hash=_require_sha256_hex(data["entry_hash"], "entry_hash"),
+            merkle_root=_require_sha256_hex(data["merkle_root"], "merkle_root"),
         )
 
 
@@ -441,14 +469,28 @@ class InclusionProof:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> InclusionProof:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected mapping for InclusionProof, got {type(data).__name__}")
         raw_siblings = data.get("siblings", [])
-        siblings = tuple((str(pair[0]), str(pair[1])) for pair in raw_siblings)
+        if not isinstance(raw_siblings, (list, tuple)):
+            raise TypeError(
+                f"siblings must be a list or tuple, got {type(raw_siblings).__name__}"
+            )
+        siblings_list: list[tuple[str, str]] = []
+        for idx, pair in enumerate(raw_siblings):
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"siblings[{idx}] must be a 2-element list or tuple")
+            side = pair[0]
+            if side not in ("left", "right"):
+                raise ValueError(f"siblings[{idx}][0] must be 'left' or 'right', got {side!r}")
+            digest = _require_sha256_hex(pair[1], f"siblings[{idx}][1]")
+            siblings_list.append((side, digest))
         return cls(
-            seq=int(data["seq"]),
-            tree_size=int(data["tree_size"]),
-            leaf_hash=str(data["leaf_hash"]),
-            merkle_root=str(data["merkle_root"]),
-            siblings=siblings,
+            seq=_require_nonneg_int(data["seq"], "seq"),
+            tree_size=_require_nonneg_int(data["tree_size"], "tree_size"),
+            leaf_hash=_require_sha256_hex(data["leaf_hash"], "leaf_hash"),
+            merkle_root=_require_sha256_hex(data["merkle_root"], "merkle_root"),
+            siblings=tuple(siblings_list),
         )
 
 
@@ -473,12 +515,22 @@ class ConsistencyProof:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ConsistencyProof:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected mapping for ConsistencyProof, got {type(data).__name__}")
+        raw_hashes = data.get("proof_hashes", [])
+        if not isinstance(raw_hashes, (list, tuple)):
+            raise TypeError(
+                f"proof_hashes must be a list or tuple, got {type(raw_hashes).__name__}"
+            )
+        proof_hashes = tuple(
+            _require_sha256_hex(h, f"proof_hashes[{idx}]") for idx, h in enumerate(raw_hashes)
+        )
         return cls(
-            old_size=int(data["old_size"]),
-            new_size=int(data["new_size"]),
-            old_root=str(data["old_root"]),
-            new_root=str(data["new_root"]),
-            proof_hashes=tuple(str(h) for h in data.get("proof_hashes", [])),
+            old_size=_require_nonneg_int(data["old_size"], "old_size"),
+            new_size=_require_nonneg_int(data["new_size"], "new_size"),
+            old_root=_require_sha256_hex(data["old_root"], "old_root"),
+            new_root=_require_sha256_hex(data["new_root"], "new_root"),
+            proof_hashes=proof_hashes,
         )
 
 
@@ -496,11 +548,13 @@ class ChainCheckpoint:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ChainCheckpoint:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected mapping for ChainCheckpoint, got {type(data).__name__}")
         return cls(
-            tree_size=int(data["tree_size"]),
-            merkle_root=str(data["merkle_root"]),
-            last_entry_hash=str(data["last_entry_hash"]),
-            byte_offset=int(data["byte_offset"]),
+            tree_size=_require_nonneg_int(data["tree_size"], "tree_size"),
+            merkle_root=_require_sha256_hex(data["merkle_root"], "merkle_root"),
+            last_entry_hash=_require_sha256_hex(data["last_entry_hash"], "last_entry_hash"),
+            byte_offset=_require_nonneg_int(data["byte_offset"], "byte_offset"),
         )
 
 
@@ -550,26 +604,26 @@ class ReleaseMerkleBundle:
             raise TypeError(f"Expected mapping for ReleaseMerkleBundle, got {type(data).__name__}")
         raw_order = data.get("leaf_order")
         if not isinstance(raw_order, (list, tuple)):
-            raise ValueError("leaf_order must be a list or tuple of strings")
+            raise TypeError("leaf_order must be a list or tuple of strings")
         leaf_order = tuple(str(name) for name in raw_order)
 
         raw_leaves = data.get("leaves")
         if not isinstance(raw_leaves, Mapping):
-            raise ValueError("leaves must be a mapping")
+            raise TypeError("leaves must be a mapping")
         leaves: dict[str, dict[str, Any]] = {}
         for k, v in raw_leaves.items():
             if not isinstance(v, Mapping):
-                raise ValueError(f"leaf payload for {k!r} must be a mapping")
+                raise TypeError(f"leaf payload for {k!r} must be a mapping")
             leaves[str(k)] = dict(v)
 
         raw_leaf_hashes = data.get("leaf_hashes")
         if not isinstance(raw_leaf_hashes, Mapping):
-            raise ValueError("leaf_hashes must be a mapping")
+            raise TypeError("leaf_hashes must be a mapping")
         leaf_hashes = {str(k): str(v) for k, v in raw_leaf_hashes.items()}
 
         raw_proofs = data.get("inclusion_proofs")
         if not isinstance(raw_proofs, Mapping):
-            raise ValueError("inclusion_proofs must be a mapping")
+            raise TypeError("inclusion_proofs must be a mapping")
         inclusion_proofs: dict[str, InclusionProof] = {}
         for k, v in raw_proofs.items():
             if isinstance(v, InclusionProof):
@@ -577,11 +631,11 @@ class ReleaseMerkleBundle:
             elif isinstance(v, Mapping):
                 inclusion_proofs[str(k)] = InclusionProof.from_dict(v)
             else:
-                raise ValueError(f"inclusion_proof for {k!r} must be an InclusionProof or mapping")
+                raise TypeError(f"inclusion_proof for {k!r} must be an InclusionProof or mapping")
 
         raw_tree_size = data["tree_size"]
         if isinstance(raw_tree_size, bool) or not isinstance(raw_tree_size, int):
-            raise ValueError("tree_size must be an integer")
+            raise TypeError("tree_size must be an integer")
 
         return cls(
             schema_version=str(data["schema_version"]),
@@ -609,7 +663,7 @@ def build_release_merkle_tree(
         if not isinstance(raw_name, str) or not raw_name.strip():
             raise ValueError(f"Invalid leaf name: {raw_name!r}")
         if not isinstance(raw_payload, Mapping):
-            raise ValueError(
+            raise TypeError(
                 f"Leaf payload for {raw_name!r} must be a mapping, got {type(raw_payload).__name__}"
             )
         name_violations = scan_hard_privacy_rail(raw_name)
@@ -746,7 +800,10 @@ def record_provenance_decision(
     **evidence: Any,
 ) -> dict[str, Any] | None:
     """Record an observed transition. No decision means invocation only."""
-    from fractalpus.effective_work import DECISION_CONTRACT_SCHEMA, DECISION_EFFECT_SCHEMA
+    from fractalpus.effective_work import (
+        DECISION_CONTRACT_SCHEMA,
+        DECISION_EFFECT_SCHEMA,
+    )
     from fractalpus.octopus_ledger import record_organ_activation
 
     contract = {

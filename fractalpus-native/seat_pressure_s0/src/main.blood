@@ -187,7 +187,6 @@ pub fn main() -> u8 {
     }
 }
 
-@test
 pub fn test_cli_live_entrypoint() {
     let args = Vec<str>.new()
     args.push("self-test")

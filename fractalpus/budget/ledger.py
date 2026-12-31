@@ -2889,18 +2889,20 @@ def rollup_settlement_events(
     events: Sequence[Mapping[str, Any]],
     *,
     source: str = "events",
+    fail_closed: bool = False,
 ) -> SettlementRollupReport:
     """Delegate settlement event rollup to the ``ledger_cells.settlement_rollup`` cell."""
-    return _rollup_settlement_events(events, source=source)
+    return _rollup_settlement_events(events, source=source, fail_closed=fail_closed)
 
 
 def rollup_settlement_sqlite(
     db_path: str | Path,
     *,
     table: str = "reservations",
+    fail_closed: bool = False,
 ) -> SettlementRollupReport:
     """Delegate read-only SQLite settlement rollup to the ``ledger_cells.settlement_rollup`` cell."""
-    return _rollup_settlement_sqlite(db_path, table=table)
+    return _rollup_settlement_sqlite(db_path, table=table, fail_closed=fail_closed)
 
 
 def settlement_rollup_to_dict(report: SettlementRollupReport) -> dict[str, Any]:

@@ -4,9 +4,9 @@ description: Composable 3-gear GitHub Issues & Mega-Epics organ (Blood S0 scrubb
 disable-slash-command: true
 ---
 
-# `/gh-portal` — Composable 3-Gear GitHub Issues & Mega-Epics Organ
+# `[gh-portal](slashCommand;gh-portal)` — Composable 3-Gear GitHub Issues & Mega-Epics Organ
 
-Pipe wave friction, sanitized `/recover-intent` blueprints, `/exorcise` rescue plans, or structured architecture notes straight into `fractalpus gh-portal` with fail-closed public/private airlock scrubbing, calibrated S1 duplicate/atomicity screening, and `--dry-run` preview safety.
+Pipe wave friction, sanitized `[recover-intent](slashCommand;recover-intent)` blueprints, `[exorcise](slashCommand;exorcise)` rescue plans, or structured architecture notes straight into `fractalpus gh-portal` with fail-closed public/private airlock scrubbing, calibrated S1 duplicate/atomicity screening, and `--dry-run` preview safety.
 
 ## Composable 3-Gear Yin-Yang Architecture
 - **Gear 0 (Blood / Stdlib S0 — `$0`, fail-closed):**
@@ -18,12 +18,12 @@ Pipe wave friction, sanitized `/recover-intent` blueprints, `/exorcise` rescue p
   - `score_atomicity_and_priority_jev`: cyclically-permuted `Choice` priority (`p0`/`p1`/`p2`, position-bias immune) + `Noul` atomicity scoring.
   - Hosted-Jev honesty: calls Typesafe's hosted HTTPS API with verifiable receipts; fails open to explicit `gear_used="S0_fallback"` when offline or unkeyed.
 - **Gear 2A (Embedded S2 — Uncapped OpenRouter `deepseek/deepseek-v4.1-flash-1214:floor`, fail-open):**
-  - `plan_mega_epic`: decomposes messy intent or sanitized `/recover-intent` blueprints into a validated `MegaEpicPlanV1` JSON tree with native sub-issues and disjoint file slices.
+  - `plan_mega_epic`: decomposes messy intent or sanitized `[recover-intent](slashCommand;recover-intent)` blueprints into a validated `MegaEpicPlanV1` JSON tree with native sub-issues and disjoint file slices.
   - Uses `deepseek/deepseek-v4.1-flash-1214:floor` (`provider.sort="price"`, **ZERO `max_tokens`**, **ZERO `effort="none"` reasoning caps**, **ZERO artificial `$1`/`$25` USD caps** — never `:nitro`/`sort="throughput"` cost sabotage). Offline deterministic `S0_fallback` is always honestly labeled and never misrepresented as S2 synthesis.
 
 ## End-to-End Autonomic Cross-Organism Pipeline (Rev 82 — Zero Babysitting)
-`gh-portal` self-triggers across wave friction, CI bottleneck sensors (`ci_bottleneck_sensor`), `/exorcise` rescue plans, and sanitized `/recover-intent` blueprints so the user never babysits manual ticket grooming:
-1. **Sanitized Intake:** Feed `/recover-intent` sanitized blueprints, `/exorcise` rescue slices, or raw wave friction into `fractalpus gh-portal plan --input - --repo <owner/repo> --json`.
+`gh-portal` self-triggers across wave friction, CI bottleneck sensors (`ci_bottleneck_sensor`), `[exorcise](slashCommand;exorcise)` rescue plans, and sanitized `[recover-intent](slashCommand;recover-intent)` blueprints so the user never babysits manual ticket grooming:
+1. **Sanitized Intake:** Feed `[recover-intent](slashCommand;recover-intent)` sanitized blueprints, `[exorcise](slashCommand;exorcise)` rescue slices, or raw wave friction into `fractalpus gh-portal plan --input - --repo <owner/repo> --json`.
 2. **AST Disjointness Check:** Run `fractalpus architect cones` on planned `disjoint_files` to guarantee `#unlimited` conflict-free parallel execution (zero invented `MAX_WORKERS` caps).
 3. **Dry-Run Airlock Preview & Mint:** Inspect scrubbed JSON and argv via `fractalpus gh-portal mint-epic --input - --dry-run --json`, then mint live native GitHub Epics & Sub-Issues (`fractalpus board link` semantics, non-clobbering `replace_parent=False`).
 4. **Dispatch & Sharded Closeout:** Launch lanes via `fractalpus bus launch --manifest` / `wave_compile` (`fractalpus bus launch-sniper` for isolated `<= 20`-file fixes) and close out through sharded `@cos-1..@cos-N` merge trains (`fractalpus ship-sharded route` / `verify` -> `fractalpus board close`).
@@ -31,7 +31,7 @@ Pipe wave friction, sanitized `/recover-intent` blueprints, `/exorcise` rescue p
 ## Pipeable CLI Examples
 
 ```bash
-# 1. Plan a Mega-Epic from stdin (or sanitized /recover-intent blueprint) & preview minting
+# 1. Plan a Mega-Epic from stdin (or sanitized [recover-intent](slashCommand;recover-intent) blueprint) & preview minting
 cat sanitized_blueprint.md \
   | fractalpus gh-portal plan --input - --repo owner/repo --json \
   | fractalpus gh-portal mint-epic --input - --repo owner/repo --dry-run --json

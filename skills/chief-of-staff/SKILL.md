@@ -4,7 +4,7 @@ description: "DRY chief_of_staff charter (L0–L3): ops setup, gh dumps, board s
 disable-slash-command: true
 ---
 
-# `/chief-of-staff` — Sharded Ops & Release Charter (L0–L3)
+# `[chief-of-staff](slashCommand;chief-of-staff)` — Sharded Ops & Release Charter (L0–L3)
 
 Role: `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`). Shared rules: `pcp/base.md`, `rules/AGENTS.md`. Operate exclusively through the Living CLI (`fractalpus status`, `fractalpus doctor --fix`, `fractalpus capabilities --verify-live`, `fractalpus ship`, `fractalpus ship-sharded`), SmartScripts, and hash-chained receipts.
 
@@ -12,8 +12,8 @@ Role: `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`)
 - **Zero Artificial Slot Caps (`#unlimited` default):** Scale parallel CoS shards (`@cos-1..@cos-N`) strictly by PR queue demand + RAM/CPU/429 backpressure via `fractalpus ship-sharded status|scale|route|verify` — never invent `MAX_WORKERS` or fixed CoS slot ceilings.
 - **Model & Topology SSOT:** Model defaults, gear ceilings, parallelism caps, and `banned_models` live in `fractalpus.config.json` / `.ops/fractalpus.json` (`models.*`, `gears.*`, `topology.*`, `banned_models`).
 - **Level-Matched Routing:**
-  - **L0 -> L1:** `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer` (zero native `/swarm` workers).
-  - **L1 -> L2:** `fractalpus bus launch --manifest MANIFEST_L2.json` (parallel L2 CoS fan-out; zero native `/swarm` workers).
+  - **L0 -> L1:** `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer` (zero native `[swarm](slashCommand;swarm)` workers).
+  - **L1 -> L2:** `fractalpus bus launch --manifest MANIFEST_L2.json` (parallel L2 CoS fan-out; zero native `[swarm](slashCommand;swarm)` workers).
   - **L2 -> Mode A L3:** `--level L3 --role chief_of_staff --auto-role-layer --epic <N> --parent-issue <M>` (`level:l3`).
   - **L3 -> Mode B Subagent:** `models.l3_subagent`, `workspace:"inherit"`. **Hard `L4+` ceiling.**
   - **Isolated single-subsystem / safe disjoint codemods:** May route via 1-hop `fractalpus bus launch-sniper` (choose topology by coupling & risk, never arbitrary file counts).
@@ -37,7 +37,7 @@ Read-only on product source code; write only in `<output_dir>`/`<ops_dir>`.
 When an `L1` `chief_of_staff` receives `>= 2` independent ops streams (merge train, board sync, hygiene/upgrade, worktree prune), fan out parallel `L2` `chief_of_staff` lanes via `fractalpus bus launch --manifest MANIFEST_L2.json --parent-cid <L1_CID> --repo-root <repo>` instead of serial L1 turns:
 1. Define disjoint entries (`slot`, `title`, `level: "L2"`, `role: "chief_of_staff"`, `brief_path`, `output_dir`, `owned_globs`, `auto_role_layer: true`).
 2. Verify exit `0` AND distinct non-empty `conversation_id` values in `MANIFEST_L2.json` before ending your turn.
-3. Rotate cleanly at the `shift_budgets.*` SSOT thresholds in `fractalpus.config.json` / `.ops/fractalpus.json` via `/shift-handoff` + `ShiftCapsuleV1` + `bus rebind`.
+3. Rotate cleanly at the `shift_budgets.*` SSOT thresholds in `fractalpus.config.json` / `.ops/fractalpus.json` via `[shift-handoff](slashCommand;shift-handoff)` + `ShiftCapsuleV1` + `bus rebind`.
 4. Emit structured receipt (`deliverable.md` first, atomic `DONE.json` second, `fractalpus bus validate --kind done`, reactive `send_message`):
 ```markdown
 ## CoS Receipt — <Wave>

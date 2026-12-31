@@ -5,7 +5,7 @@ description: >-
   your terminal, shell history, or git.
 ---
 
-# `/setup-keys` — Secure Local API Key Setup
+# `[setup-keys](slashCommand;setup-keys)` — Secure Local API Key Setup
 
 Store API keys for **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214:floor`) and **Jev** (`jev-1.16.0`) safely on Windows, macOS, and Linux. Keys are entered echo-free via Python's `getpass.getpass()` and are never printed to chat, logs, or git.
 

@@ -8,7 +8,7 @@ triggers: ["recover-intent", "brownfield", "prompt-archaeology", "intent-audit"]
 cli_verb: "fractalpus recover-intent"
 ---
 
-# `/recover-intent` — Recover Original Project Goals
+# `[recover-intent](slashCommand;recover-intent)` — Recover Original Project Goals
 
 Mine repo-scoped prompt history from local coding tools (Antigravity, Claude Code, Codex CLI) and check it against live wired code to find dropped goals, stubbed features, and recurring friction — while keeping raw prompts strictly private and local.
 
@@ -98,4 +98,4 @@ Planning runs the public airgap gate before writing `.ops/intent_archaeology/ACT
   ```bash
   fractalpus recover-intent run --repo-root . --audit-json .ops/intent_archaeology/audit_report.json --parent-cid <CID> --execute --json
   ```
-- **Verify live behavior:** Use `/ghost-hands` for interactive UI/browser flows (captures stay private under `.ops/captures/`), run `fractalpus deliverable-qa verify` when sealing deliverables, and re-run `fractalpus recover-intent audit` to confirm targeted gaps are now `REALIZED_LIVE`.
+- **Verify live behavior:** Use `[ghost-hands](slashCommand;ghost-hands)` for interactive UI/browser flows (captures stay private under `.ops/captures/`), run `fractalpus deliverable-qa verify` when sealing deliverables, and re-run `fractalpus recover-intent audit` to confirm targeted gaps are now `REALIZED_LIVE`.

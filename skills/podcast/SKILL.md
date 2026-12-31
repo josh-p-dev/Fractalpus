@@ -6,7 +6,7 @@ description: >-
   interactive first-run setup.
 ---
 
-# `/podcast` — Zero-Slop Multi-Host Podcast & Voice Memo Studio
+# `[podcast](slashCommand;podcast)` — Zero-Slop Multi-Host Podcast & Voice Memo Studio
 
 Turn any repository, git history, active swarm wave, or custom topic into a crisp, zero-slop multi-host podcast or solo voice memo — powered by the modular 6-stage `podcast-studio` SmartScript and local (`$0` Kokoro-82M / OS voice) or cloud (Gemini 3.8 Multi-Speaker, OpenAI, ElevenLabs) TTS.
 
@@ -20,7 +20,7 @@ Turn any repository, git history, active swarm wave, or custom topic into a cris
    *(If the CLI is older or uninitialized, fall back gracefully to asking the user directly.)*
 
 2. **Interactive mini-onboarding via native Antigravity `ask_question` UI:**
-   - Trigger when `onboarded == false`, when the user runs bare `/podcast` with no durable config yet, or when the user asks to `"configure"` / `"change settings"`.
+   - Trigger when `onboarded == false`, when the user runs bare `[podcast](slashCommand;podcast)` with no durable config yet, or when the user asks to `"configure"` / `"change settings"`.
    - Fetch the tailored onboarding plan (automatically skipping any knob the user already specified in their prompt):
      ```bash
      fractalpus skill-config onboard-plan podcast --prompt "<user text>" --repo-root . --json
@@ -44,7 +44,7 @@ Turn any repository, git history, active swarm wave, or custom topic into a cris
 
 3. **Natural-language overrides & reconfiguration on repeat runs:**
    - Once onboarded, repeat runs use saved defaults immediately without nagging.
-   - One-off natural-language requests (e.g. `"/podcast 5-min solo voice memo on today's git log"` or `"/podcast 3 hosts, brutal honesty, 15-25 min, Gemini cloud TTS, cover this week's commits"`) apply cleanly for that episode only.
+   - One-off natural-language requests (e.g. `"[podcast](slashCommand;podcast) 5-min solo voice memo on today's git log"` or `"[podcast](slashCommand;podcast) 3 hosts, brutal honesty, 15-25 min, Gemini cloud TTS, cover this week's commits"`) apply cleanly for that episode only.
    - Saying `"make my default 3 hosts and Gemini TTS"` updates durable config via `fractalpus skill-config set podcast --scope repo --json-patch '<json>'`.
 
 ## 2. Inspect Available TTS Engines & Modular SmartScript

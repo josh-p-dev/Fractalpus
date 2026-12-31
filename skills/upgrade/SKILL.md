@@ -5,7 +5,7 @@ description: >-
   release, fix broken multi-Python or stale MCP installs, and verify doctor passes.
 ---
 
-# `/upgrade` — Check, Upgrade & Verify Fractalpus
+# `[upgrade](slashCommand;upgrade)` — Check, Upgrade & Verify Fractalpus
 
 Keep Fractalpus up to date with automatic rollback protection, checksum verification, multi-Python sync, and post-upgrade health checks.
 

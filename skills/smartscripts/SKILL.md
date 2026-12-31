@@ -8,7 +8,7 @@ triggers: ["smartscripts", "hunt-smartscripts", "compose-now", "auto-composer"]
 cli_verb: "fractalpus smartscripts"
 ---
 
-# `/smartscripts` — Reusable Workflows (`smartscript.v2`)
+# `[smartscripts](slashCommand;smartscripts)` — Reusable Workflows (`smartscript.v2`)
 
 Record, compile, shadow-verify, inspect, and run fast, SHA-256-sealed reusable workflows powered by **SmartScripts v2** (`fractalpus smartscripts`). Workflows combine deterministic local steps (`$0`, fast), optional hosted **`jev-1.16.0`** decision gates (`https://api.typesafe.ai/v1/systemone`, paid API — never local or `$0`), and optional OpenRouter `:floor` synthesis (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
 
@@ -76,7 +76,7 @@ fractalpus smartscripts graduate <SKILL_ID> --dry-run --json
 
 ## 3. Flagship Showcase: `podcast-studio`
 
-See **`smartscripts/packs/podcast-studio.smartscript.json`** — our flagship 6-stage modular SmartScript powering `/podcast` (`stage_1_research_swarm` -> `stage_2_humanizer_showrunner` -> `stage_3_anti_slop_gate` -> `stage_4_cuesheet_compile` -> `stage_5_tts_render` -> `stage_6_master_and_qa`):
+See **`smartscripts/packs/podcast-studio.smartscript.json`** — our flagship 6-stage modular SmartScript powering `[podcast](slashCommand;podcast)` (`stage_1_research_swarm` -> `stage_2_humanizer_showrunner` -> `stage_3_anti_slop_gate` -> `stage_4_cuesheet_compile` -> `stage_5_tts_render` -> `stage_6_master_and_qa`):
 
 ```bash
 fractalpus podcast smartscript --show --json

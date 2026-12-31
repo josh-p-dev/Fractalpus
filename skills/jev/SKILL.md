@@ -9,7 +9,7 @@ cli_verb: "fractalpus jev"
 disable-slash-command: true
 ---
 
-# `/jev` — Agent-Native Jev 1.16.0 LTSafe System-One Mastery
+# `[jev](slashCommand;jev)` — Agent-Native Jev 1.16.0 LTSafe System-One Mastery
 
 > **Model:** `jev-1.16.0` (LTSafe through `2028-12-16`) · **Hosted API:** `https://api.typesafe.ai/v1/systemone` (paid hosted HTTPS service — **never** local, in-process, or `$0` execution)
 > **Pricing:** **`$0.021 / 1M` input tokens** (50% promo through **`2026-12-31 UTC`**), **`$0.042 / 1M` input tokens** standard from `2027-01-01 UTC`, **`$0` free output tokens**.
@@ -32,7 +32,7 @@ MIT-licensed TypeSafe AI documentation vendored in [`docs/reference/jev/`](../..
 | [`docs/reference/jev/llms.txt`](../../docs/reference/jev/llms.txt) | Full upstream `docs.typesafe.ai` page index |
 
 ## 2. Rev 82 Autonomic Brain & Core Law: LLM Proposes · Jev Judges · Blood S0 Counts/Verifies
-- **Rev 82 Autonomic Triggering (Zero Babysitting):** Hosted `jev-1.16.0` S1 gates fire autonomously at runtime/wave/tool boundaries (hooks, routing, PR triage, visual QA, 7-Noul sandbag inquisition, and `SS-09..SS-11` CI audits) paired with **Blood S0** pre-filtering/counting and **`$0.02/1M` DeepSeek `:floor` S2** proposals/escalations — never waiting on a shelf for a human `/jev` command.
+- **Rev 82 Autonomic Triggering (Zero Babysitting):** Hosted `jev-1.16.0` S1 gates fire autonomously at runtime/wave/tool boundaries (hooks, routing, PR triage, visual QA, 7-Noul sandbag inquisition, and `SS-09..SS-11` CI audits) paired with **Blood S0** pre-filtering/counting and **`$0.02/1M` DeepSeek `:floor` S2** proposals/escalations — never waiting on a shelf for a human `[jev](slashCommand;jev)` command.
 1. **LLM / parser / CV proposes** candidates deterministically or via uncapped embedded OpenRouter `:floor` S2 (`fractalpus intel` / `HyperSquadRunner`).
 2. **Hosted `jev-1.16.0` judges** narrow, atomic questions batched in parallel over shared `state` (paying for `state` once) and returns RLCD-calibrated probabilities.
 3. **Blood S0 / Python code counts, thresholds, permutes, and verifies** all arithmetic, dates, geometry, and side effects.
@@ -59,7 +59,7 @@ MIT-licensed TypeSafe AI documentation vendored in [`docs/reference/jev/`](../..
   - **`SS-11` (Non-Degenerate 3-Outcome + SS-31 Credit):** All three bands (`act` / `escalate` / `hold`) must be genuinely reachable and earn evidence-backed effectiveness credit.
 
 ## 4. Live-Auto Default, Honest Hosted Receipts & Vision Provenance (Bucket-A)
-- **Live-Auto by Default (Zero Offline Cosplay!):** Whenever configured (`/setup-keys` / `JEV_API_KEY`), invoke hosted `jev-1.16.0` live automatically. **NEVER** silently substitute a deterministic fallback or mock stub and label it `jev_system1` or `live_verified`. If keys or network are unavailable, explicitly tag `deterministic_fallback` / degraded.
+- **Live-Auto by Default (Zero Offline Cosplay!):** Whenever configured (`[setup-keys](slashCommand;setup-keys)` / `JEV_API_KEY`), invoke hosted `jev-1.16.0` live automatically. **NEVER** silently substitute a deterministic fallback or mock stub and label it `jev_system1` or `live_verified`. If keys or network are unavailable, explicitly tag `deterministic_fallback` / degraded.
 - **Tamper-Evident Receipt Ledger (`.ops/jev_receipts.jsonl`):** Every live call appends a hash-chained receipt (`answered_model`, `call_id`, `input_tokens`, `latency_ms`, `cost_provenance: "hosted_api_receipt"`), verified via `fractalpus.jev_receipts.verify_receipt_chain` and `fractalpus capabilities --verify-live`.
 - **Vision Provenance & Privacy Compliance:** Every multimodal vision call enforces `validate_capture_provenance` (`repo_static_asset` vs private desktop/browser capture) and `mask_sensitive_image_rects` before egress. Real captures stay strictly private under `.ops/captures/` (excluded from git; never committed or published).
 
@@ -112,4 +112,4 @@ Use the empirical tuning loop whenever labeled outcomes accumulate for a Jev `1.
   4. **Brier / F1 / SS-31 Threshold Calibration:** sweeps candidate thresholds optimizing utility (`f1 - 0.15 * missed_prevented_failures`) alongside Brier score, precision, and recall. Pass `--no-promote` to evaluate without promoting.
 - **`fractalpus jev-craft rollback --node <id>`** atomically restores the previous `N-1` snapshot (`previous_snapshot`) from the receipt and records the restored hash (exit code `0` on success, `1` if missing).
 
-Cross-wire Jev packs into `/smartscripts` (`jev_s1` DAG nodes), `/borax-party` & `/exorcise` (7-Noul Frontier Sandbag Inquisitor), `/ghost-hands` (`fractalpus hands` visual grounding), and `/rsi-loop` (`evo-daemon` & `crystallize` ConformalGate).
+Cross-wire Jev packs into `[smartscripts](slashCommand;smartscripts)` (`jev_s1` DAG nodes), `[borax-party](slashCommand;borax-party)` & `[exorcise](slashCommand;exorcise)` (7-Noul Frontier Sandbag Inquisitor), `[ghost-hands](slashCommand;ghost-hands)` (`fractalpus hands` visual grounding), and `[rsi-loop](slashCommand;rsi-loop)` (`evo-daemon` & `crystallize` ConformalGate).

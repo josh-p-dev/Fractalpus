@@ -3,7 +3,7 @@ name: fractalpus-feedback
 description: Run an adaptive project-context feedback interview, gather read-only evidence via the downstream-feedback SmartScript, redact sensitive data locally, and save a reviewable draft under .ops/feedback/.
 ---
 
-# Fractalpus Feedback (`/fractalpus-feedback`)
+# Fractalpus Feedback (`[fractalpus-feedback](slashCommand;fractalpus-feedback)`)
 
 Collect structured, actionable feedback from this project to help improve Fractalpus — **100% locally first, zero automatic external submission**.
 
@@ -56,4 +56,4 @@ Display BOTH of the following for the user to inspect:
 
 Then explicitly tell the user:
 
-> "Review the redacted report carefully (and edit it if you'd like). Nothing has been sent externally. If you're happy with it and want to share it publicly to help improve Fractalpus for everyone, run `/submit-feedback`."
+> "Review the redacted report carefully (and edit it if you'd like). Nothing has been sent externally. If you're happy with it and want to share it publicly to help improve Fractalpus for everyone, run `[submit-feedback](slashCommand;submit-feedback)`."

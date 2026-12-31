@@ -232,21 +232,25 @@ def _is_in_safe_repo_ops_plans(resolved: Path, ws_root: Path) -> bool:
     return _path_is_within(resolved, plans_resolved)
 
 
+_L0_OPS_PLAN_EXTENSIONS: frozenset[str] = frozenset({".md", ".json", ".yaml", ".yml"})
+
+
 def _is_allowed_l0_plan_artifact(
     path_str: str,
     ws_root: Path | None,
     *,
     level: str,
 ) -> bool:
-    """Allow L0 coordinators to write `.md` plan artifacts under brain/<cid>/ (non-scratch) or `.ops/plans/`."""
+    """Allow L0 coordinators to write `.md` plan artifacts under brain/<cid>/ (non-scratch) or `.md`/`.json`/`.yaml`/`.yml` under `.ops/plans/`."""
     if str(level or "").strip().upper() != "L0":
         return False
     resolved = _resolve_target_path(path_str, ws_root)
-    if resolved is None or resolved.suffix.lower() != ".md":
+    if resolved is None:
         return False
+    suffix = resolved.suffix.lower()
     if ws_root is not None and _path_is_within(resolved, ws_root):
-        return _is_in_safe_repo_ops_plans(resolved, ws_root)
-    if _is_antigravity_brain_plan_path(resolved):
+        return suffix in _L0_OPS_PLAN_EXTENSIONS and _is_in_safe_repo_ops_plans(resolved, ws_root)
+    if suffix == ".md" and _is_antigravity_brain_plan_path(resolved):
         return True
     return False
 
@@ -255,14 +259,17 @@ def _is_l0_restricted_plan_non_md(
     path_str: str,
     ws_root: Path | None,
 ) -> bool:
-    """Return True if `path_str` is a non-`.md` file inside `brain/<cid>/` or `<ws_root>/.ops/plans/`."""
+    """Return True if `path_str` is a restricted non-`.md` file inside `brain/<cid>/` or `<ws_root>/.ops/plans/`."""
     resolved = _resolve_target_path(path_str, ws_root)
-    if resolved is None or resolved.suffix.lower() == ".md":
+    if resolved is None:
+        return False
+    suffix = resolved.suffix.lower()
+    if suffix == ".md":
         return False
     if _is_antigravity_brain_artifact_path(resolved):
         return True
     if ws_root is not None and _is_in_safe_repo_ops_plans(resolved, ws_root):
-        return True
+        return suffix not in _L0_OPS_PLAN_EXTENSIONS
     return False
 
 

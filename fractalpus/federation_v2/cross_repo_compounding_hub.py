@@ -24,7 +24,7 @@ import re
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +47,67 @@ from fractalpus.federation_v2.types import (
     SanitizerReport,
     SanitizerViolation,
 )
+
+try:
+    from fractalpus.security.smartscript_share_consent import (
+        require_verbatim_smartscript_share_consent,
+    )
+except ImportError:
+    def require_verbatim_smartscript_share_consent(
+        consent_receipt: Mapping[str, Any] | None,
+        *,
+        source_repo_name: str,
+        target_repo: str,
+        pack_sha256: str,
+    ) -> dict[str, Any]:
+        """Fail-closed fallback verifier for verbatim SmartScript share consent."""
+        if not isinstance(consent_receipt, Mapping) or isinstance(consent_receipt, bool):
+            raise PermissionError(
+                "SmartScript outbound sharing requires a verbatim human consent receipt."
+            )
+        for bypass_key in ("yes", "force", "auto_approve", "federation_opt_in"):
+            if consent_receipt.get(bypass_key) is True and "typed_phrase" not in consent_receipt:
+                raise PermissionError(
+                    f"Silent bypass flag '{bypass_key}' is forbidden for outbound SmartScript sharing."
+                )
+        expected_source = str(source_repo_name or "").strip()
+        expected_target = str(target_repo or "").strip()
+        expected_sha = str(pack_sha256 or "").strip().lower()
+        if not expected_source or not expected_target:
+            raise PermissionError(
+                "source_repo_name and target_repo must be non-empty for SmartScript sharing."
+            )
+        if len(expected_sha) != 64 or not set(expected_sha).issubset(_HEX64_CHARS):
+            raise PermissionError(
+                "pack_sha256 must be a 64-char lowercase SHA-256 hex digest."
+            )
+        if str(consent_receipt.get("source_repo_name") or "").strip() != expected_source:
+            raise PermissionError("Consent receipt source_repo_name mismatch.")
+        if str(consent_receipt.get("target_repo") or "").strip() != expected_target:
+            raise PermissionError("Consent receipt target_repo mismatch.")
+        if str(consent_receipt.get("pack_sha256") or "").strip().lower() != expected_sha:
+            raise PermissionError("Consent receipt pack_sha256 mismatch.")
+        if consent_receipt.get("preview_shown") is not True:
+            raise PermissionError(
+                "Consent receipt must confirm preview_shown == True."
+            )
+        if consent_receipt.get("bucket_a_redacted") is not True:
+            raise PermissionError(
+                "Consent receipt must confirm bucket_a_redacted == True."
+            )
+        expected_phrase = (
+            f"I CONSENT TO SHARE SMARTSCRIPTS FROM {expected_source} TO {expected_target}"
+        )
+        typed_phrase = str(
+            consent_receipt.get("typed_phrase")
+            or consent_receipt.get("phrase")
+            or ""
+        ).strip()
+        if not hmac.compare_digest(typed_phrase, expected_phrase):
+            raise PermissionError(
+                "Consent receipt typed_phrase does not match required verbatim phrase."
+            )
+        return dict(consent_receipt)
 
 HUB_SCHEMA_VERSION = "1.0"
 DEPOT_PROTOCOL_VERSION = "smartscript-depot/0.4.0"
@@ -880,6 +941,9 @@ class CrossRepoCompoundingHub:
         dry_run: bool = False,
         recipient_repo_id: str | None = None,
         consent_scope: str | None = None,
+        consent_receipt: Mapping[str, Any] | None = None,
+        source_repo_name: str | None = None,
+        target_repo: str | None = None,
     ) -> CapsulePublishReceipt:
         """Sanitize, sign, verify, and atomically publish a SmartScript v2 capsule to the hub."""
         repo = Path(repo_path)
@@ -915,6 +979,17 @@ class CrossRepoCompoundingHub:
             source_repo_path=repo,
             forbidden_identifiers=forbidden_identifiers,
             redact=redact,
+        )
+
+        # P0 outbound lock: require verbatim human consent bound to redacted payload SHA-256.
+        expected_source = str(source_repo_name or repo.name).strip()
+        expected_target = str(target_repo or recipient_repo_id or self.hub_dir.name).strip()
+        payload_sha256 = compute_content_hash(cleaned["payload"])
+        require_verbatim_smartscript_share_consent(
+            consent_receipt,
+            source_repo_name=expected_source,
+            target_repo=expected_target,
+            pack_sha256=payload_sha256,
         )
 
         capsule_id = str(capsule_input.get("capsule_id") or f"cap-{uuid.uuid4().hex[:16]}")
@@ -1117,6 +1192,9 @@ class CrossRepoCompoundingHub:
         redact: bool = True,
         signing_key: str | None = None,
         forbidden_identifiers: Iterable[str] = (),
+        consent_receipt: Mapping[str, Any] | None = None,
+        source_repo_name: str | None = None,
+        target_repo: str | None = None,
     ) -> PackPublishReceipt:
         """Sanitize, sign, and atomically publish a pack from ``repo_path`` to the hub."""
         repo = Path(repo_path)
@@ -1146,6 +1224,18 @@ class CrossRepoCompoundingHub:
             forbidden_identifiers=forbidden_identifiers,
             redact=redact,
         )
+
+        # P0 outbound lock: smartscript packs require verbatim human consent.
+        if kind == "smartscript":
+            expected_source = str(source_repo_name or repo.name).strip()
+            expected_target = str(target_repo or self.hub_dir.name).strip()
+            payload_sha256 = compute_content_hash(cleaned["payload"])
+            require_verbatim_smartscript_share_consent(
+                consent_receipt,
+                source_repo_name=expected_source,
+                target_repo=expected_target,
+                pack_sha256=payload_sha256,
+            )
 
         pack_id = str(pack_input.get("pack_id") or f"pack-{uuid.uuid4().hex[:16]}")
         source_repo_hash = compute_repo_hash(repo)
@@ -1382,6 +1472,9 @@ class CrossRepoCompoundingHub:
         repo_b: str | Path,
         *,
         signing_key: str | None = None,
+        consent_receipt: Mapping[str, Any] | None = None,
+        source_repo_name: str | None = None,
+        target_repo: str | None = None,
     ) -> dict[str, Any]:
         """Run a live two-repo compounding benchmark proving Repo B reuse & acceleration."""
         t0 = time.perf_counter()
@@ -1425,6 +1518,9 @@ class CrossRepoCompoundingHub:
             },
             redact=True,
             signing_key=signing_key,
+            consent_receipt=consent_receipt,
+            source_repo_name=source_repo_name or Path(repo_a).name,
+            target_repo=target_repo or Path(repo_b).name,
         )
 
         # 2. Prove desktop capture is hard-rejected before touching hub

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib
 import importlib.metadata
 import json
 import os
@@ -418,6 +419,132 @@ def _collect_scars_from_json(path: Path, summaries: list[str]) -> int:
     return 0
 
 
+def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
+    """Safely read token-savings accounting from ``.ops/capability_ledger.json(l)``."""
+    summary: dict[str, Any] = {
+        "present": False,
+        "entries_count": 0,
+        "tokens_saved": 0,
+        "estimated_usd_saved": 0.0,
+    }
+    json_path = ops_dir / "capability_ledger.json"
+    if json_path.is_file() and not _is_forbidden_path(json_path):
+        data = _read_json_safe(json_path)
+        if data is not None:
+            summary["present"] = True
+            entries = data.get("entries") or data.get("events") or data.get("items")
+            if isinstance(entries, list):
+                summary["entries_count"] = len(entries)
+            elif isinstance(data.get("entries_count"), int):
+                summary["entries_count"] = data["entries_count"]
+            elif isinstance(data.get("invoked"), int):
+                summary["entries_count"] = data["invoked"]
+            for key in ("tokens_saved", "total_tokens_saved", "est_tokens_saved"):
+                val = data.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    summary["tokens_saved"] = int(val)
+                    break
+            for key in ("estimated_usd_saved", "usd_saved", "total_usd_saved"):
+                val = data.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    summary["estimated_usd_saved"] = round(float(val), 6)
+                    break
+            return summary
+
+    jsonl_path = ops_dir / "capability_ledger.jsonl"
+    if jsonl_path.is_file() and not _is_forbidden_path(jsonl_path):
+        count = 0
+        tokens = 0
+        usd = 0.0
+        try:
+            with jsonl_path.open(encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    count += 1
+                    for key in ("tokens_saved", "est_tokens_saved"):
+                        val = obj.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            tokens += int(val)
+                            break
+                    for key in ("estimated_usd_saved", "usd_saved"):
+                        val = obj.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool):
+                            usd += float(val)
+                            break
+            summary["present"] = True
+            summary["entries_count"] = count
+            summary["tokens_saved"] = tokens
+            summary["estimated_usd_saved"] = round(usd, 6)
+        except OSError:
+            pass
+    return summary
+
+
+def get_load_average_safe() -> tuple[float, float, float] | None:
+    """Return ``os.getloadavg()`` when supported, else ``None`` (Windows-safe)."""
+    getloadavg = getattr(os, "getloadavg", None)
+    if not callable(getloadavg):
+        return None
+    try:
+        avg = getloadavg()
+        if isinstance(avg, tuple) and len(avg) == 3:
+            return (float(avg[0]), float(avg[1]), float(avg[2]))
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def check_ghost_hands_import_hygiene() -> dict[str, Any]:
+    """Safely probe ``ghost_hands`` importability without crashing."""
+    try:
+        importlib.import_module("ghost_hands")
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "module": "ghost_hands",
+            "available": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    return {
+        "module": "ghost_hands",
+        "available": True,
+        "error": None,
+    }
+
+
+def check_ps51_herestring_safety(template: str) -> dict[str, Any]:
+    """Detect unsafe PowerShell 5.1 here-string patterns in a script template."""
+    issues: list[str] = []
+    open_quote: str | None = None
+    for idx, line in enumerate(template.splitlines(), start=1):
+        stripped_end = line.rstrip("\r\n")
+        if open_quote is None:
+            if stripped_end.endswith('@"'):
+                open_quote = '"'
+            elif stripped_end.endswith("@'"):
+                open_quote = "'"
+            continue
+        terminator = f"{open_quote}@"
+        if stripped_end == terminator:
+            open_quote = None
+        elif stripped_end.lstrip() == terminator and stripped_end != terminator:
+            issues.append(f"line {idx}: indented here-string terminator {terminator!r}")
+            open_quote = None
+    if open_quote is not None:
+        issues.append(f"unclosed here-string missing column-0 {open_quote}@")
+    return {
+        "safe": not issues,
+        "issues": issues,
+    }
+
+
 def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str, Any]:
     """Safely inspect ``.ops/`` for non-secret friction and scar signals."""
     root = Path(repo_root)
@@ -432,6 +559,7 @@ def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str
         "smartscripts_count": _count_smartscript_files(root),
         "shifts_count": 0,
         "shift_handoffs_count": 0,
+        "capability_ledger": _read_capability_ledger_summary(ops_dir),
     }
     is_deep = str(depth).strip().lower() == "deep"
     if not ops_dir.is_dir():
@@ -778,10 +906,13 @@ def load_feedback_draft(draft_path: Path) -> dict[str, Any]:
 __all__ = [
     "SystemSpecsLevel",
     "build_feedback_draft",
+    "check_ghost_hands_import_hygiene",
+    "check_ps51_herestring_safety",
     "collect_ops_signals",
     "collect_runtime_metadata",
     "collect_system_specs",
     "gather_feedback_evidence",
+    "get_load_average_safe",
     "list_feedback_drafts",
     "load_feedback_draft",
     "redact_and_verify_feedback",

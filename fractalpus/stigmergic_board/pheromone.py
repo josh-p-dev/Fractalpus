@@ -12,6 +12,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -269,6 +270,11 @@ def normalize_scope(scope: str) -> str:
     return result
 
 
+def _utc_iso_from_epoch(ts: float) -> str:
+    """Format a Unix epoch timestamp as an ISO-8601 UTC string with trailing ``Z``."""
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def _clamp_strength(value: float) -> float:
     """Enforce the mathematical unit-interval [0.0, 1.0] invariant on strength.
 
@@ -480,6 +486,7 @@ class Pheromone:
             "author_cid": self.author_cid,
             "worktree_id": self.worktree_id,
             "created_at": self.created_at,
+            "valid_from_utc": _utc_iso_from_epoch(self.created_at),
             "ttl_seconds": self.ttl_seconds,
             "strength": self.strength,
             "access_count": self.access_count,

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.10] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the Desktop Pool Gen-3 organs & watchable mosaic telemetry (`#5697`, `#5698`, `#5699`), World-Fabric adaptive freshness decay & multi-agent read-share coherency (`#5658`, `#5659`), Skills Mesh dynamic skill-graph validator & cross-harness Dual-Surface/`*maxx` handoff auditor (`#5720`, `#5721`), zero-leak prompt vault & `/pcp` compounding telemetry (`#5722`), post-release live canary scorer (`#5723`), and RSI DP-3 native bin test isolation & wheel install timeout retries (`#5715`) (10 merged commits since `v5.21.9`, `c5c0923a..d498c6d3`).
+
+### Added — Desktop Pool Gen-3 Organs & World-Fabric Coherency (`#5697`, `#5698`, `#5699`, `#5658`, `#5659`)
+- **DP-1 Disjoint Seat-Pool Scheduler (`#5697`, `#5741`):** Added disjoint seat-pool scheduler and Gen-3 organ for multi-seat desktop pool orchestration.
+- **World-Fabric Multi-Seat Cache Bridge (`#5698`, `#5739`):** Added World-Fabric multi-seat cache bridge and Gen-3 organ.
+- **Watchable Mosaic Pool Telemetry & Desktop-1 Guard (`#5699`, `#5740`):** Added watchable mosaic pool telemetry and Desktop-1 isolation guard.
+- **World-Fabric Freshness & Coherency (`#5658`, `#5724`; `#5659`, `#5727`):** Added adaptive freshness decay & Jev-box confidence scorer (WF-2) and multi-agent read-share telemetry with coherency witness.
+
+### Added — Skills Mesh, Prompt Vault Telemetry & Release Canary (`#5720`, `#5721`, `#5722`, `#5723`)
+- **Skills Mesh Topology & Handoff Auditing (`#5720`, `#5737`; `#5721`, `#5738`):** Added dynamic skill-graph & handoff topology validator and cross-harness Dual-Surface & `*maxx` handoff auditor.
+- **Zero-Leak Prompt Vault & `/pcp` Telemetry (`#5722`, `#5743`):** Added zero-leak vault usage and `/pcp` compounding telemetry.
+- **Post-Release Live Canary Scorer (`#5723`, `#5742`):** Added post-release live canary scorer to the release train.
+
+### Fixed — RSI Native Bin Tests & Wheel Install Resilience (`#5715`)
+- **RSI DP-3 Isolation & Retries (`#5715`, `#5736`):** Isolated DP-3 native bin tests, honored hook-helper markers, and added retries for wheel install timeouts.
+
 ## [5.21.9] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the emergent `/model-gearing` configurator, completing all 3/3 Portable Packs & Cartridges (`#5656`) and 3/3 Cross-Repo RSI Transfer Proof (`#5609`) milestones, and fixing the P0 autopilot isolated worker `SyntaxError`, native `wire_mesh` auto-repair & `*w` targets, and Ghost Hands reflex precision (8 merged commits since `v5.21.8`, `1aa00bc4..80a6b4cd`).

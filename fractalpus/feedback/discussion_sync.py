@@ -77,11 +77,61 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _split_repo_slug(repo_slug: str) -> tuple[str, str] | None:
+_GITHUB_REMOTE_RE = re.compile(
+    r"(?:^git@github\.com:|github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+
+
+def _split_repo_slug(repo_slug: str | None) -> tuple[str, str] | None:
+    if not isinstance(repo_slug, str):
+        return None
     parts = repo_slug.strip().split("/", 1)
     if len(parts) != 2 or not parts[0] or not parts[1]:
         return None
     return parts[0], parts[1]
+
+
+def _resolve_repo_slug(repo_slug: str | None, repo_root: Path) -> str:
+    """Resolve ``owner/name`` from explicit arg, repo configs, or git origin remote."""
+    if isinstance(repo_slug, str):
+        stripped = repo_slug.strip()
+        if _split_repo_slug(stripped) is not None:
+            return stripped
+
+    for rel in (Path(".ops") / "fractalpus.json", Path("fractalpus.config.json")):
+        cfg_path = repo_root / rel
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            continue
+        if isinstance(data, dict):
+            github_cfg = data.get("github")
+            if isinstance(github_cfg, dict):
+                candidate = github_cfg.get("repo")
+                if isinstance(candidate, str) and _split_repo_slug(candidate) is not None:
+                    return candidate.strip()
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except OSError:
+        return ""
+    if getattr(proc, "returncode", 1) == 0:
+        remote_url = (getattr(proc, "stdout", "") or "").strip()
+        match = _GITHUB_REMOTE_RE.search(remote_url)
+        if match is not None:
+            candidate = match.group(1).strip()
+            if _split_repo_slug(candidate) is not None:
+                return candidate
+
+    return ""
 
 
 def is_sole_founder_discussion(
@@ -225,12 +275,15 @@ def fetch_discussion_by_number(
 
 
 def fetch_owner_open_discussions(
-    repo_slug: str = DEFAULT_REPO_SLUG,
+    repo_slug: str | None = DEFAULT_REPO_SLUG,
     *,
     limit: int = 25,
     runner: Any = None,
 ) -> list[dict[str, Any]]:
     """Fetch open GitHub Discussions authored strictly by the sole-founder OWNER."""
+    if _split_repo_slug(repo_slug) is None:
+        return []
+    assert isinstance(repo_slug, str)
     from fractalpus.feedback.discussion_ingestor import (
         _extract_discussion_fields,
         fetch_github_discussions,
@@ -459,7 +512,7 @@ def format_closeout_comment(
 def sync_discussions(
     *,
     repo_root: str | Path,
-    repo_slug: str = DEFAULT_REPO_SLUG,
+    repo_slug: str | None = DEFAULT_REPO_SLUG,
     discussions: Sequence[dict[str, Any]] | None = None,
     fetcher: Any = None,
     runner: Any = None,
@@ -470,12 +523,27 @@ def sync_discussions(
     """Sync open sole-founder discussions and optionally post intake receipts."""
     from fractalpus.feedback.discussion_ingestor import _extract_discussion_fields
 
+    root_path = Path(repo_root).expanduser()
+    resolved_slug = _resolve_repo_slug(repo_slug, root_path)
+
+    if discussions is None and fetcher is None and not resolved_slug:
+        return {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "repo_slug": "",
+            "reason": "missing_repo_slug",
+            "accepted_count": 0,
+            "rejected_non_owner": 0,
+            "skipped_closed": 0,
+            "comments": [],
+        }
+
     if discussions is not None:
         raw_items = list(discussions)
     elif fetcher is not None:
-        raw_items = list(fetcher(repo_slug, limit=limit) or ())
+        raw_items = list(fetcher(resolved_slug, limit=limit) or ())
     else:
-        raw_items = fetch_owner_open_discussions(repo_slug, limit=limit, runner=runner)
+        raw_items = fetch_owner_open_discussions(resolved_slug, limit=limit, runner=runner)
 
     accepted: list[dict[str, Any]] = []
     rejected_non_owner = 0
@@ -507,7 +575,7 @@ def sync_discussions(
                 body=body,
                 kind="intake",
                 dedup_key=f"intake:{fields['discussion_number']}",
-                repo_slug=repo_slug,
+                repo_slug=resolved_slug,
                 discussion_id=fields["discussion_id"],
                 author_login=fields["author_login"],
                 author_association=fields["author_association"],
@@ -533,7 +601,7 @@ def sync_discussions(
     return {
         "ok": True,
         "dry_run": bool(dry_run),
-        "repo_slug": repo_slug,
+        "repo_slug": resolved_slug,
         "accepted_count": len(accepted),
         "rejected_non_owner": rejected_non_owner,
         "skipped_closed": skipped_closed,

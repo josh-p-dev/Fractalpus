@@ -376,7 +376,13 @@ def main() -> None:
             )
             return
         payload = parsed
-        _hook_envelope.emit_response(handle_payload(payload))
+        resp = handle_payload(payload)
+        if (
+            _hook_envelope.detect_harness(payload) == _hook_envelope.Harness.ANTIGRAVITY
+            and _extract_tool_info(payload)[0] is not None
+        ):
+            resp = _hook_envelope.sanitize_antigravity_hook_response(resp)
+        _hook_envelope.emit_response(resp)
     except (json.JSONDecodeError, ValueError) as exc:
         detail = _hook_envelope.redact_secret_text(f"{type(exc).__name__}: {exc}", max_len=200)
         sys.stderr.write(f"[fractal_topology_guard] ERROR: malformed JSON on stdin: {detail}\n")

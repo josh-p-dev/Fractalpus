@@ -1456,3 +1456,48 @@ def verify_deliverable_qa(
     )
     _emit_ledger_best_effort(kind, ok, deduped_errors)
     return receipt
+
+
+def evaluate_incumbent_promotion_gate(
+    *,
+    incumbent_metric: float | None,
+    candidate_metric: float,
+    direction: str = "higher_is_better",
+    correctness_passed: bool,
+    anti_monkey_paw_passed: bool,
+    total_budget_s: float | None = None,
+    elapsed_s: float | None = None,
+    safe_swap_lock_fraction: float = 0.15,
+    final_verification_window_s: float = 180.0,
+    verified_safe_swap: bool = False,
+    is_rollback: bool = False,
+    verification_receipt: Mapping[str, Any] | None = None,
+    reason: str = "",
+) -> Any:
+    """Delegate incumbent promotion and clock-budget checks to ``incumbent_ratchet``."""
+    from fractalpus.quality.incumbent_ratchet import (
+        evaluate_clock_budget,
+        evaluate_promotion,
+    )
+
+    clock_status = None
+    if total_budget_s is not None and elapsed_s is not None:
+        clock_status = evaluate_clock_budget(
+            total_budget_s,
+            elapsed_s,
+            safe_swap_lock_fraction=safe_swap_lock_fraction,
+            final_verification_window_s=final_verification_window_s,
+        )
+
+    return evaluate_promotion(
+        incumbent_metric=incumbent_metric,
+        candidate_metric=candidate_metric,
+        direction=direction,
+        correctness_passed=correctness_passed,
+        anti_monkey_paw_passed=anti_monkey_paw_passed,
+        clock_status=clock_status,
+        verified_safe_swap=verified_safe_swap,
+        is_rollback=is_rollback,
+        verification_receipt=verification_receipt,
+        reason=reason,
+    )

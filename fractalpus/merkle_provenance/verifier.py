@@ -1193,3 +1193,260 @@ def _verify_release_merkle_bundle(
             "merkle_root": recomputed_root,
         },
     )
+
+
+def _verify_audit_jsonl_chain(
+    path: Path,
+    *,
+    expected_genesis: str,
+) -> tuple[list[dict[str, Any]] | None, VerificationResult | None]:
+    """Verify a replayable audit-bundle JSONL hash chain offline."""
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        return None, VerificationResult(
+            valid=False,
+            reason=f"failed reading {path.name}: {exc}",
+        )
+
+    if not raw_bytes:
+        return [], None
+
+    if not raw_bytes.endswith(b"\n"):
+        return None, VerificationResult(
+            valid=False,
+            reason=f"truncated or malformed JSONL (missing trailing newline) in {path.name}",
+        )
+
+    prev_entry_hash = expected_genesis
+    entries: list[dict[str, Any]] = []
+    for seq, raw_line in enumerate(raw_bytes.splitlines()):
+        try:
+            obj = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return None, VerificationResult(
+                valid=False,
+                reason=f"corrupt JSONL entry in {path.name} at seq {seq}: {exc}",
+                details={"file": path.name, "seq": seq},
+            )
+        if not isinstance(obj, dict):
+            return None, VerificationResult(
+                valid=False,
+                reason=f"expected JSON object in {path.name} at seq {seq}",
+                details={"file": path.name, "seq": seq},
+            )
+        if obj.get("seq") != seq or isinstance(obj.get("seq"), bool):
+            return None, VerificationResult(
+                valid=False,
+                reason=f"non-sequential seq in {path.name}: expected {seq}, got {obj.get('seq')!r}",
+                details={"file": path.name, "seq": seq},
+            )
+        if obj.get("prev_entry_hash") != prev_entry_hash:
+            return None, VerificationResult(
+                valid=False,
+                reason=f"hash-chain break in {path.name} at seq {seq}",
+                details={"file": path.name, "seq": seq},
+            )
+        payload = obj.get("payload")
+        if not isinstance(payload, Mapping):
+            return None, VerificationResult(
+                valid=False,
+                reason=f"invalid payload mapping in {path.name} at seq {seq}",
+                details={"file": path.name, "seq": seq},
+            )
+        core = {
+            "seq": seq,
+            "prev_entry_hash": prev_entry_hash,
+            "payload": dict(payload),
+        }
+        recomputed_leaf = hash_leaf(core)
+        if obj.get("leaf_hash") != recomputed_leaf:
+            return None, VerificationResult(
+                valid=False,
+                reason=f"leaf_hash mismatch in {path.name} at seq {seq}",
+                details={"file": path.name, "seq": seq},
+            )
+        recomputed_entry_hash = compute_entry_hash(prev_entry_hash, recomputed_leaf)
+        if obj.get("entry_hash") != recomputed_entry_hash:
+            return None, VerificationResult(
+                valid=False,
+                reason=f"entry_hash mismatch in {path.name} at seq {seq}",
+                details={"file": path.name, "seq": seq},
+            )
+        prev_entry_hash = recomputed_entry_hash
+        entries.append(obj)
+
+    return entries, None
+
+
+def verify_audit_bundle(bundle_dir: Path | str) -> VerificationResult:
+    """Verify a replayable hash-chained audit bundle completely offline."""
+    import hashlib
+
+    from fractalpus.merkle_provenance.audit_bundle_exporter import (
+        AUDIT_BUNDLE_SCHEMA_VERSION,
+        CONTENT_BUNDLE_FILES,
+        INTERVENTION_LOG_FILENAME,
+        MANIFEST_FILENAME,
+        REQUIRED_BUNDLE_FILES,
+        TRAJECTORY_GRAPH_FILENAME,
+        compute_bundle_merkle_root,
+        is_human_intervention_event,
+    )
+
+    root = Path(bundle_dir)
+    if not root.is_dir():
+        return VerificationResult(
+            valid=False,
+            reason=f"audit bundle directory not found: {root.name}",
+        )
+
+    missing = [name for name in REQUIRED_BUNDLE_FILES if not (root / name).is_file()]
+    if missing:
+        return VerificationResult(
+            valid=False,
+            reason=f"missing required audit bundle files: {', '.join(missing)}",
+            details={"missing_files": missing},
+        )
+
+    try:
+        manifest = json.loads((root / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return VerificationResult(
+            valid=False,
+            reason=f"corrupt {MANIFEST_FILENAME}: {exc}",
+        )
+
+    if not isinstance(manifest, Mapping):
+        return VerificationResult(
+            valid=False,
+            reason=f"{MANIFEST_FILENAME} must contain a JSON object",
+        )
+
+    if manifest.get("schema_version") != AUDIT_BUNDLE_SCHEMA_VERSION:
+        return VerificationResult(
+            valid=False,
+            reason=f"unsupported audit bundle schema_version: {manifest.get('schema_version')!r}",
+        )
+
+    if manifest.get("genesis_hash") != GENESIS_HASH:
+        return VerificationResult(
+            valid=False,
+            reason="manifest genesis_hash does not match GENESIS_HASH",
+        )
+
+    file_digests = manifest.get("file_digests")
+    if not isinstance(file_digests, Mapping):
+        return VerificationResult(
+            valid=False,
+            reason="manifest file_digests must be a mapping",
+        )
+
+    expected_files = sorted(CONTENT_BUNDLE_FILES)
+    if sorted(file_digests.keys()) != expected_files:
+        return VerificationResult(
+            valid=False,
+            reason="manifest file_digests keys do not match expected bundle files",
+            details={"expected": expected_files, "actual": sorted(file_digests.keys())},
+        )
+
+    manifest_files = manifest.get("files")
+    if not isinstance(manifest_files, list) or manifest_files != expected_files:
+        return VerificationResult(
+            valid=False,
+            reason="manifest files list does not match sorted expected bundle files",
+        )
+
+    for name in expected_files:
+        actual_digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
+        expected_digest = file_digests[name]
+        if actual_digest != expected_digest:
+            return VerificationResult(
+                valid=False,
+                reason=f"SHA-256 digest mismatch for {name}",
+                details={
+                    "file": name,
+                    "expected_sha256": expected_digest,
+                    "actual_sha256": actual_digest,
+                },
+            )
+
+    recomputed_root = compute_bundle_merkle_root(file_digests)
+    if manifest.get("bundle_merkle_root") != recomputed_root:
+        return VerificationResult(
+            valid=False,
+            reason="bundle_merkle_root mismatch",
+            details={
+                "expected_root": manifest.get("bundle_merkle_root"),
+                "computed_root": recomputed_root,
+            },
+        )
+
+    intervention_entries, err = _verify_audit_jsonl_chain(
+        root / INTERVENTION_LOG_FILENAME,
+        expected_genesis=GENESIS_HASH,
+    )
+    if err is not None:
+        return err
+    assert intervention_entries is not None
+
+    trajectory_entries, err = _verify_audit_jsonl_chain(
+        root / TRAJECTORY_GRAPH_FILENAME,
+        expected_genesis=GENESIS_HASH,
+    )
+    if err is not None:
+        return err
+    assert trajectory_entries is not None
+
+    actual_human_count = sum(
+        1 for entry in intervention_entries if is_human_intervention_event(entry["payload"])
+    )
+    manifest_human_count = manifest.get("human_interventions_during_trial")
+    if (
+        isinstance(manifest_human_count, bool)
+        or not isinstance(manifest_human_count, int)
+        or manifest_human_count != actual_human_count
+    ):
+        return VerificationResult(
+            valid=False,
+            reason="human_interventions_during_trial count mismatch",
+            details={
+                "manifest_count": manifest_human_count,
+                "actual_count": actual_human_count,
+            },
+        )
+
+    expected_zero_proof = actual_human_count == 0
+    if manifest.get("zero_intervention_proof") is not expected_zero_proof:
+        return VerificationResult(
+            valid=False,
+            reason="zero_intervention_proof flag mismatch",
+            details={
+                "manifest_flag": manifest.get("zero_intervention_proof"),
+                "expected_flag": expected_zero_proof,
+                "human_interventions_during_trial": actual_human_count,
+            },
+        )
+
+    if manifest.get("intervention_count") != len(intervention_entries):
+        return VerificationResult(
+            valid=False,
+            reason="intervention_count mismatch",
+        )
+    if manifest.get("trajectory_node_count") != len(trajectory_entries):
+        return VerificationResult(
+            valid=False,
+            reason="trajectory_node_count mismatch",
+        )
+
+    return VerificationResult(
+        valid=True,
+        reason="ok",
+        details={
+            "bundle_merkle_root": recomputed_root,
+            "intervention_count": len(intervention_entries),
+            "trajectory_node_count": len(trajectory_entries),
+            "human_interventions_during_trial": actual_human_count,
+            "zero_intervention_proof": expected_zero_proof,
+        },
+    )

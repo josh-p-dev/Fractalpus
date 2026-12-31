@@ -30,6 +30,25 @@ def _clean_str(value: Any) -> str:
     return str(value).strip()
 
 
+def _resolve_conversation_id(
+    conversation_id: str = "",
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve conversation_id from explicit arg, metadata, or environment."""
+    resolved = _clean_str(conversation_id)
+    if resolved:
+        return resolved
+    if isinstance(metadata, Mapping):
+        resolved = _clean_str(metadata.get("conversation_id"))
+        if resolved:
+            return resolved
+    for env_key in ("FRACTALPUS_CONVERSATION_ID", "FRACTALPUS_CID", "CONVERSATION_ID"):
+        resolved = _clean_str(os.environ.get(env_key))
+        if resolved:
+            return resolved
+    return ""
+
+
 def _optional_bool(value: Any) -> bool | None:
     if isinstance(value, bool):
         return value
@@ -160,7 +179,7 @@ def record_routing_ledger_outcome(
         "utilized_behavior_verified": True,
         "reward": 1.0 if ok else 0.0,
         "token_cost_usd": cost,
-        "conversation_id": _clean_str(conversation_id),
+        "conversation_id": _resolve_conversation_id(conversation_id, metadata),
         "wave_id": _clean_str(wave_id),
         "branches": [str(b) for b in branches],
         "timestamp_utc": _utc_now_iso(),
@@ -354,7 +373,7 @@ def record_decision_contract(
         identified_consumer=_clean_str(identified_consumer),
         activation_mechanism=_clean_str(activation_mechanism),
         default_on=bool(default_on),
-        conversation_id=_clean_str(conversation_id),
+        conversation_id=_resolve_conversation_id(conversation_id, metadata),
         timestamp_utc=_clean_str(timestamp_utc) or _utc_now_iso(),
         metadata=_copy_metadata(metadata),
     )
@@ -409,7 +428,7 @@ def record_decision_effect(
         behavioral_delta_score=final_score,
         claimed_state=_clean_str(claimed_state) or "INVOKED",
         provenance=_clean_str(provenance) or "live_execution",
-        conversation_id=_clean_str(conversation_id),
+        conversation_id=_resolve_conversation_id(conversation_id, metadata),
         timestamp_utc=_clean_str(timestamp_utc) or _utc_now_iso(),
         metadata=_copy_metadata(metadata),
     )

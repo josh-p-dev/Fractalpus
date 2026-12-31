@@ -793,8 +793,16 @@ def _classify_retired_bus_orphan(
         parent_cid = _extract_parent_conv_id(conv)
 
     parent_retired_card = retired_cards_by_cid.get(parent_cid) if parent_cid else None
+    parent_level = (
+        _normalize_bus_level(_card_level(parent_retired_card), default="")
+        if parent_retired_card
+        else ""
+    )
+    # Only L0 -> L0 shift rotations preserve descendants under the retired parent.
+    # Never trace past a retired/archived L1 or L2 parent to keep IDLE children alive.
     parent_rotated = bool(
         parent_retired_card
+        and parent_level == "l0"
         and (parent_retired_card.get("successor_cid") or parent_retired_card.get("successor_conversation_id"))
     )
     parent_is_archived_or_retired = (

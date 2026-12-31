@@ -34,7 +34,7 @@ Use `fractalpus.skill_prefs.emergent_interview` to shape targeted, minimal disco
 - Offer concise options mapped directly to discovered untapped superpowers — never generic filler.
 
 ### 4. Consent Gate & Ready-to-Run 1-Tap Launch Commands
-This navigator is **read-only (dry-run)** by default; never trigger mutating workflows without the user choosing one. Present every next step using exact `slashCommand;<cmd>` 1-tap links limited to the 14 visible Fractalpus commands:
+This navigator is **read-only (dry-run)** by default; never trigger mutating workflows without the user choosing one. Present every next step using exact `slashCommand;<cmd>` 1-tap links limited to the 15 visible Fractalpus commands:
 
 - [fractalpus](slashCommand;fractalpus) — Start a pinned project lead
 - [megaswarm](slashCommand;megaswarm) — Unleash unbounded parallel worktrees
@@ -48,6 +48,7 @@ This navigator is **read-only (dry-run)** by default; never trigger mutating wor
 - [plan](slashCommand;plan) — Recover intent and build a disjoint roadmap
 - [prompts](slashCommand;prompts) — Compose SmartScripts and `@prompt:` presets
 - [feedback](slashCommand;feedback) — Share local-only workflow feedback
+- [depot-contribute](slashCommand;depot-contribute) — Prepare consent-gated SmartScript contributions
 - [podcast](slashCommand;podcast) — Turn your repo or topic into a multi-host podcast
 - [guide](slashCommand;guide) — Re-run repo-aware workflow discovery
 

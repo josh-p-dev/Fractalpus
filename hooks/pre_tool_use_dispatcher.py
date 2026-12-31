@@ -1335,6 +1335,14 @@ def _run_post_native_autonomic_guards(
     """Run post-native autonomic anti-bypass guards (fail-safe on import/runtime errors)."""
     merged_adv: dict[str, Any] | None = None
     try:
+        rc_mod = _load_guard_cell("root_checkout_guard")
+        rc_res = rc_mod.evaluate_pre_tool_use(payload, event=event)
+        if _is_deny_response(rc_res):
+            return rc_res
+    except Exception as exc:
+        _log_stderr("root_checkout_guard degraded", f"{type(exc).__name__}: {exc}")
+
+    try:
         gh_mod = _load_guard_cell("github_mention_guard")
         gh_res = gh_mod.evaluate_pre_tool_use(payload, event=event)
         if _is_deny_response(gh_res):

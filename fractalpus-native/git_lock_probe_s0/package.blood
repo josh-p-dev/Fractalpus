@@ -1,0 +1,6 @@
+Package {
+    name: "git_lock_probe_s0"
+    version: "0.1.0"
+    entry: "git_lock_probe_s0.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+}

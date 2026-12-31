@@ -1,0 +1,64 @@
+namespace receipt_digest_s0
+
+priv fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+
+    let empty = verify_jsonl_chain("")
+    assert(empty.ok)
+    assert(empty.valid)
+    assert(empty.entry_count == 0u64)
+    assert(empty.engine == "receipt_digest_s0")
+    assert(empty.backend == "native_blood_s0")
+    assert(empty.used_native)
+}
+
+test "cli live entrypoint and empty chain" {
+    provide { std.sys.Host } {
+        test_cli_live_entrypoint()
+    }
+}
+
+test "sha256 standard vectors" {
+    assert(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "valid two-entry hash chain" {
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let leaf0 = sha256_hex("leaf0")
+    let e0_opt = hash_node_hex(genesis, leaf0)
+    assert(e0_opt is .Some(_))
+    if (e0_opt is .Some(e0)) {
+        let leaf1 = sha256_hex("leaf1")
+        let e1_opt = hash_node_hex(e0, leaf1)
+        assert(e1_opt is .Some(_))
+        if (e1_opt is .Some(e1)) {
+            let line0 = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\"}"
+            let line1 = "{\"seq\":1,\"prev_entry_hash\":\"${e0}\",\"leaf_hash\":\"${leaf1}\",\"entry_hash\":\"${e1}\"}"
+            let resp = verify_jsonl_chain("${line0}\n${line1}\n")
+            assert(resp.ok)
+            assert(resp.valid)
+            assert(resp.entry_count == 2u64)
+            assert(resp.last_entry_hash == e1)
+            assert(resp.failure_seq == -1i64)
+        }
+    }
+}
+
+test "broken link and invalid json rejected" {
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let leaf0 = sha256_hex("leaf0")
+    let bad_prev = "1111111111111111111111111111111111111111111111111111111111111111"
+    let broken = "{\"seq\":0,\"prev_entry_hash\":\"${bad_prev}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${genesis}\"}"
+    let r1 = verify_jsonl_chain(broken)
+    assert(r1.ok)
+    assert(!r1.valid)
+    assert(r1.error_code == "BROKEN_CHAIN_LINK")
+
+    let r2 = verify_jsonl_chain("{not-json}\n")
+    assert(r2.ok)
+    assert(!r2.valid)
+    assert(r2.error_code == "INVALID_JSON")
+}

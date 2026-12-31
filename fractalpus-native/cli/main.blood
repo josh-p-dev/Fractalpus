@@ -311,6 +311,13 @@ priv fn smoke_seat_fabric_s0() -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn smoke_git_lock_probe_s0() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = git_lock_probe_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -394,6 +401,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_worktree_diff_s0() { passed_crates.push("worktree_diff_s0") }
     if smoke_budget_ledger_s0() { passed_crates.push("budget_ledger_s0") }
     if smoke_seat_fabric_s0() { passed_crates.push("seat_fabric_s0") }
+    if smoke_git_lock_probe_s0() { passed_crates.push("git_lock_probe_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -512,6 +520,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "worktree-diff-s0" | "worktree_diff_s0" => worktree_diff_s0.run_cli(tail.view_of()),
         "budget-ledger-s0" | "budget_ledger_s0" => budget_ledger_s0.run_cli_args(tail.view_of()),
         "seat-fabric-s0" | "seat_fabric_s0" => seat_fabric_s0.run_cli_args(tail.view_of()),
+        "git-lock-probe-s0" | "git_lock_probe_s0" => git_lock_probe_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

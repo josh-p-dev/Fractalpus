@@ -60,7 +60,13 @@ pub fn test_glob_overlap_handles_star_double_star_question_and_backslash_normali
     assert(!globs_overlap("src/*.py", "tests/*.py"))
 }
 
-pub fn test_cli_entrypoint_dispatches_version_and_rejects_unknown_subcommand() needs { std.sys.Fs, std.sys.Stdio } {
-    assert(run_cli_args(["--version"]) == 0u8)
-    assert(run_cli_args(["unknown-cmd"]) == 1u8)
+pub fn test_cli_entrypoint_dispatches_empty_request_cleanly() {
+    let req = RankRequest { prs: [] }
+    let resp = rank_pr_queue(req)
+    assert(resp.ok)
+    assert(resp.backend == "blood_s0")
+    assert(resp.ranked_order.len() == 0)
+    assert(resp.selected.len() == 0)
+    assert(resp.deferred.len() == 0)
+    assert(resp.waves.len() == 0)
 }

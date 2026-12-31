@@ -276,6 +276,29 @@ def _require_finite_float(value: Any, name: str) -> float:
     return out
 
 
+def _finite_non_negative_float(value: Any, *, default: float = 0.0) -> float:
+    """Return ``float(value)`` if non-bool, finite, and ``>= 0.0``; else ``default``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        return default
+    return out
+
+
+def _non_negative_int_or_none(value: Any) -> int | None:
+    """Return ``int(value)`` if non-bool non-negative int/integral finite float; else ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer() or value < 0.0:
+            return None
+        return int(value)
+    return None
+
+
 def _validate_max_char_budget(max_char_budget: int) -> int:
     if (
         isinstance(max_char_budget, bool)
@@ -408,6 +431,14 @@ def harvest_execution_traces(
     max_tail_bytes: int = 262144,
 ) -> TraceReflectionBundle:
     """Harvest cognitive traces, role outcomes, graveyard entries, and holdout diagnostics."""
+    if (
+        isinstance(max_tail_bytes, bool)
+        or not isinstance(max_tail_bytes, int)
+        or max_tail_bytes < 0
+    ):
+        raise ValueError(
+            f"max_tail_bytes must be a non-negative integer, got {max_tail_bytes!r}"
+        )
     resolved_root = Path(repo_root).resolve()
     resolved_ops = (
         Path(ops_dir).resolve() if ops_dir is not None else (resolved_root / ".ops")
@@ -631,14 +662,21 @@ def reflect_with_jev(
     answered_model = getattr(decision, "answered_model", None)
     requested_model = getattr(decision, "requested_model", None)
     model = str(answered_model or requested_model) if (answered_model or requested_model) else None
-    input_tokens = getattr(decision, "input_tokens", None)
-    output_tokens = getattr(decision, "output_tokens", None)
-    latency_ms = float(getattr(decision, "latency_ms", 0.0) or 0.0)
+    input_tokens = _non_negative_int_or_none(getattr(decision, "input_tokens", None))
+    output_tokens = _non_negative_int_or_none(getattr(decision, "output_tokens", None))
+    latency_ms = _finite_non_negative_float(getattr(decision, "latency_ms", 0.0), default=0.0)
     raw_answer = getattr(decision, "answer", None)
 
     est_cost_usd: float | None = None
     if input_tokens is not None or output_tokens is not None:
-        est_cost_usd = estimate_hosted_jev_cost_usd(input_tokens, output_tokens)
+        raw_cost = estimate_hosted_jev_cost_usd(input_tokens, output_tokens)
+        if (
+            not isinstance(raw_cost, bool)
+            and isinstance(raw_cost, (int, float))
+            and math.isfinite(float(raw_cost))
+            and float(raw_cost) >= 0.0
+        ):
+            est_cost_usd = float(raw_cost)
 
     has_live_receipt = status == "ok" and bool(call_id)
     evidence_class = (

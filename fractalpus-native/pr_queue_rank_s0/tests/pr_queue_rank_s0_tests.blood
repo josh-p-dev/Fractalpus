@@ -1,6 +1,6 @@
 namespace pr_queue_rank_s0
 
-test "priority ranking orders by ci_green priority risk age and pr_number" {
+pub fn test_priority_ranking_orders_by_ci_priority_risk_age_and_pr_number() {
     let req = RankRequest {
         prs: [
             RankPrInput { pr_number: 10, priority: 5, age_seconds: 100, ci_green: false, risk_score: 1, files: ["a.py"] }
@@ -24,7 +24,7 @@ test "priority ranking orders by ci_green priority risk age and pr_number" {
     assert(resp.waves.len() == 1)
 }
 
-test "disjoint wave packing defers overlapping prs with sorted unique overlaps" {
+pub fn test_disjoint_wave_packing_defers_overlapping_prs_with_sorted_unique_overlaps() {
     let req = RankRequest {
         prs: [
             RankPrInput { pr_number: 1, priority: 10, age_seconds: 10, ci_green: true, risk_score: 0, files: ["src/core.py", "src/util.py"] }
@@ -49,7 +49,7 @@ test "disjoint wave packing defers overlapping prs with sorted unique overlaps" 
     assert(resp.deferred[1].overlap[0] == "src/*.py")
 }
 
-test "glob overlap handles star double star question and backslash normalization" {
+pub fn test_glob_overlap_handles_star_double_star_question_and_backslash_normalization() {
     assert(globs_overlap("src/a.py", "src/a.py"))
     assert(!globs_overlap("src/a.py", "src/b.py"))
     assert(globs_overlap("src/*.py", "src/foo.py"))
@@ -60,10 +60,9 @@ test "glob overlap handles star double star question and backslash normalization
     assert(!globs_overlap("src/*.py", "tests/*.py"))
 }
 
-test "cli entrypoint dispatches version and rejects unknown subcommand" {
+pub fn test_cli_entrypoint_dispatches_version_and_rejects_unknown_subcommand() {
     provide { std.sys.Host } {
         assert(run_cli_args(["--version"]) == 0u8)
         assert(run_cli_args(["unknown-cmd"]) == 1u8)
     }
 }
-

@@ -36,6 +36,43 @@ def _optional_bool(value: Any) -> bool | None:
     return None
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+
+def _require_non_negative_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite non-negative float")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite non-negative float") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative float")
+    return parsed
+
+
+def _optional_strict_finite_float(
+    value: Any,
+    name: str,
+    *,
+    non_negative: bool = False,
+) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite float")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite float") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be a finite float")
+    if non_negative and parsed < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative float")
+    return parsed
+
+
 def _optional_finite_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -104,7 +141,7 @@ def record_routing_ledger_outcome(
 ) -> dict[str, Any]:
     """Append a routing outcome record to ``routing_ledger.jsonl`` and return its dict."""
     ok = bool(passed)
-    cost = _optional_finite_float(token_cost_usd)
+    cost = _require_non_negative_finite_float(token_cost_usd, "token_cost_usd")
     payload: dict[str, Any] = {
         "schema_version": "1.0",
         "event": "routing_outcome",
@@ -122,7 +159,7 @@ def record_routing_ledger_outcome(
         "independent_verifier_passed": ok,
         "utilized_behavior_verified": True,
         "reward": 1.0 if ok else 0.0,
-        "token_cost_usd": max(0.0, cost) if cost is not None else 0.0,
+        "token_cost_usd": cost,
         "conversation_id": _clean_str(conversation_id),
         "wave_id": _clean_str(wave_id),
         "branches": [str(b) for b in branches],
@@ -349,9 +386,9 @@ def record_decision_effect(
     if not clean_id:
         raise ValueError("decision_id must be non-empty")
 
-    lat = _optional_finite_float(latency_ms)
-    cost = _optional_finite_float(token_cost_usd)
-    parsed_score = _optional_finite_float(behavioral_delta_score)
+    lat = _optional_strict_finite_float(latency_ms, "latency_ms", non_negative=True)
+    cost = _optional_strict_finite_float(token_cost_usd, "token_cost_usd", non_negative=True)
+    parsed_score = _optional_strict_finite_float(behavioral_delta_score, "behavioral_delta_score")
     if parsed_score is None:
         final_score = compute_behavioral_delta_score(
             ci_passed=ci_passed,
@@ -423,8 +460,8 @@ def join_decision_ledger(
                     continue
                 total_lines += 1
                 try:
-                    raw = json.loads(stripped)
-                except json.JSONDecodeError:
+                    raw = json.loads(stripped, parse_constant=_reject_json_constant)
+                except ValueError:
                     corrupt_lines += 1
                     continue
                 if not isinstance(raw, dict):
@@ -436,11 +473,19 @@ def join_decision_ledger(
                     continue
                 kind = _classify_record(raw)
                 if kind == "contract":
-                    normalized = DecisionContractV1.from_dict(raw).to_dict()
+                    try:
+                        normalized = DecisionContractV1.from_dict(raw).to_dict()
+                    except ValueError:
+                        corrupt_lines += 1
+                        continue
                     contracts.append(normalized)
                     contracts_by_id[decision_id] = normalized
                 elif kind == "effect":
-                    normalized = DecisionEffectV1.from_dict(raw).to_dict()
+                    try:
+                        normalized = DecisionEffectV1.from_dict(raw).to_dict()
+                    except ValueError:
+                        corrupt_lines += 1
+                        continue
                     effects.append(normalized)
                     latest_effect_by_id[decision_id] = normalized
                 else:

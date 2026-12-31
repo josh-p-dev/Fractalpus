@@ -60,9 +60,7 @@ pub fn test_glob_overlap_handles_star_double_star_question_and_backslash_normali
     assert(!globs_overlap("src/*.py", "tests/*.py"))
 }
 
-pub fn test_cli_entrypoint_dispatches_version_and_rejects_unknown_subcommand() {
-    provide { std.sys.Host } {
-        assert(run_cli_args(["--version"]) == 0u8)
-        assert(run_cli_args(["unknown-cmd"]) == 1u8)
-    }
+pub fn test_cli_entrypoint_dispatches_version_and_rejects_unknown_subcommand() needs { std.sys.Fs, std.sys.Stdio } {
+    assert(run_cli_args(["--version"]) == 0u8)
+    assert(run_cli_args(["unknown-cmd"]) == 1u8)
 }

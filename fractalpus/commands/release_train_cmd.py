@@ -21,8 +21,9 @@ subcommands:
   changelog  Generate structured or Markdown changelog for unreleased commits.
   run        Evaluate and optionally execute a micro-release (dry-run by default).
   tick       Evaluate release triggers and optionally cut a micro-release.
-  enable     Enable continuous micro-releases in .ops/fractalpus.json.
-  disable    Disable continuous micro-releases in .ops/fractalpus.json.
+  enable         Enable continuous micro-releases in .ops/fractalpus.json.
+  disable        Disable continuous micro-releases in .ops/fractalpus.json.
+  rollback-plan  Build a deterministic non-destructive forward-revert hotfix plan.
 
 Run `fractalpus release-train <subcommand> --help` for subcommand options.
 """
@@ -278,6 +279,63 @@ def _handle_disable(argv: list[str]) -> int:
     return 0
 
 
+def _handle_rollback_plan(argv: list[str]) -> int:
+    parser = _ReleaseTrainParser(prog="fractalpus release-train rollback-plan")
+    _add_common_args(parser)
+    parser.add_argument(
+        "--bad-sha",
+        dest="bad_shas",
+        action="append",
+        required=True,
+        help="Bad commit SHA to forward-revert (repeatable).",
+    )
+    parser.add_argument(
+        "--release-tag",
+        default=None,
+        help="Optional degraded release tag (e.g. v3.12.4).",
+    )
+    parser.add_argument(
+        "--changed-file",
+        dest="changed_files",
+        action="append",
+        default=[],
+        help="Explicitly declare an affected file path (repeatable).",
+    )
+    parser.add_argument(
+        "--workspace",
+        dest="workspaces",
+        action="append",
+        default=[],
+        help="Downstream enrolled workspace path to include in upgrade steps (repeatable).",
+    )
+    parser.add_argument(
+        "--inspect-git",
+        action="store_true",
+        help="Inspect changed files for each --bad-sha via git diff-tree.",
+    )
+    args = parser.parse_args(argv)
+    from fractalpus.release_train.rollback_planner import (
+        build_rollback_plan,
+        render_rollback_checklist,
+        validate_non_destructive_plan,
+    )
+
+    plan = build_rollback_plan(
+        args.bad_shas,
+        release_tag=args.release_tag,
+        changed_files=args.changed_files,
+        downstream_workspaces=args.workspaces,
+        inspect_git=args.inspect_git,
+        repo_root=Path(args.repo_root),
+    )
+    validate_non_destructive_plan(plan)
+    if args.json:
+        _emit(plan.to_dict(), True)
+    else:
+        print(render_rollback_checklist(plan), end="")
+    return 0
+
+
 _SUBCOMMAND_HANDLERS = {
     "status": _handle_status,
     "plan": _handle_plan,
@@ -286,6 +344,7 @@ _SUBCOMMAND_HANDLERS = {
     "tick": _handle_tick,
     "enable": _handle_enable,
     "disable": _handle_disable,
+    "rollback-plan": _handle_rollback_plan,
 }
 
 

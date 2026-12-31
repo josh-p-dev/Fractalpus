@@ -167,7 +167,44 @@ _collect_epistemic_hint = _pcp_cell._collect_epistemic_hint
 build_rsi_scorecard_banner = _pcp_cell.build_rsi_scorecard_banner
 
 
+SESSION_START_BUDGET_MS = 800.0
 _VITALS_BANNER_CACHE: tuple[Path, float, str] | None = None
+_VITALS_STAT_CACHE: dict[str, tuple[tuple[tuple[int, int] | None, ...], str]] = {}
+_CONSENT_NOTICE_CACHE: dict[str, tuple[tuple[tuple[int, int] | None, ...], str]] = {}
+_FOUNDER_DISCUSSIONS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], str]] = {}
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _resolve_session_start_budget_ms(budget_ms: float | None = None) -> float:
+    if budget_ms is not None:
+        try:
+            val = float(budget_ms)
+            return max(0.0, val) if val == val and val != float("inf") else SESSION_START_BUDGET_MS
+        except (TypeError, ValueError):
+            return SESSION_START_BUDGET_MS
+    raw = os.environ.get("FRACTALPUS_SESSION_START_BUDGET_MS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            return max(0.0, val) if val == val and val != float("inf") else SESSION_START_BUDGET_MS
+        except (TypeError, ValueError):
+            return SESSION_START_BUDGET_MS
+    return SESSION_START_BUDGET_MS
+
+
+def _remaining_budget_ms(deadline: float) -> float:
+    return (deadline - time.monotonic()) * 1000.0
+
+
+def _budget_has_room(deadline: float, min_ms: float = 0.0) -> bool:
+    return _remaining_budget_ms(deadline) > min_ms
 
 _CONSENT_ORGAN_META_STDLIB: tuple[tuple[str, str, str], ...] = (
     ("openrouter_s2_floor", "OpenRouter :floor Swarm Brain", "~2c/1M input tokens (OpenRouter pay-as-you-go)"),
@@ -230,11 +267,22 @@ def _is_repo_organ_enabled_stdlib(repo_cfg: dict[str, Any], oid: str) -> bool:
 
 
 def _read_pending_consent_onboarding_notice(ws_root: Path, ops_dir: Path) -> str:
-    """Pure-stdlib (<3ms) Seam 4 check emitting ``[CONSENT_ONBOARDING_DUE]`` once until decided."""
+    """Pure-stdlib (<3ms, stat-cached) Seam 4 check emitting ``[CONSENT_ONBOARDING_DUE]`` once until decided."""
     marker_path = ops_dir / "PENDING_CONSENT_ONBOARDING.json"
     state_path = ops_dir / "onboarding_state.json"
+    repo_cfg_path = ops_dir / "fractalpus.json"
     user_cfg_override = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
     user_cfg_path = Path(user_cfg_override).expanduser() if user_cfg_override else (Path.home() / ".fractalpus" / "config.json")
+    sig_tuple = (
+        _stat_sig(marker_path),
+        _stat_sig(state_path),
+        _stat_sig(repo_cfg_path),
+        _stat_sig(user_cfg_path),
+    )
+    cache_key = f"{ops_dir}|{user_cfg_path}"
+    cached = _CONSENT_NOTICE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig_tuple:
+        return cached[1]
 
     def _safe_load_dict(path: Path) -> dict[str, Any]:
         if not path.is_file():
@@ -367,7 +415,9 @@ def _read_pending_consent_onboarding_notice(ws_root: Path, ops_dir: Path) -> str
             "or `record --organ <id> --state declined|deferred` to stop asking forever):\n"
             + "\n".join(unasked_lines)
         )
-    return "\n".join(notice_parts)
+    result = "\n".join(notice_parts)
+    _CONSENT_NOTICE_CACHE[cache_key] = (sig_tuple, result)
+    return result
 
 
 def _read_jsonl_tail_rows(path: Path, *, max_bytes: int = 32768) -> list[dict[str, Any]]:
@@ -536,10 +586,16 @@ def build_boot_dashboard_strip(
 
 
 def _read_cached_vitals_banner(ws_root: Path) -> str:
-    """Read a cached org-vitals banner strictly from `.ops/` JSON (<2ms, pure stdlib)."""
+    """Read a cached org-vitals banner strictly from `.ops/` JSON (<2ms, pure stdlib, stat-cached)."""
     ops_dir = Path(ws_root) / ".ops"
-    for name in ("org_vitals_cache.json", "vitals_cache.json"):
-        path = ops_dir / name
+    p1 = ops_dir / "org_vitals_cache.json"
+    p2 = ops_dir / "vitals_cache.json"
+    sig_tuple = (_stat_sig(p1), _stat_sig(p2))
+    cache_key = str(ops_dir)
+    cached = _VITALS_STAT_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig_tuple:
+        return cached[1]
+    for path in (p1, p2):
         try:
             if not path.is_file():
                 continue
@@ -550,10 +606,15 @@ def _read_cached_vitals_banner(ws_root: Path) -> str:
             continue
         banner = raw.get("banner")
         if isinstance(banner, str) and banner.strip():
-            return banner.strip()[:320]
+            result = banner.strip()[:320]
+            _VITALS_STAT_CACHE[cache_key] = (sig_tuple, result)
+            return result
         summary = raw.get("summary")
         if isinstance(summary, str) and summary.strip():
-            return f"[VITALS CACHE] {summary.strip()}"[:320]
+            result = f"[VITALS CACHE] {summary.strip()}"[:320]
+            _VITALS_STAT_CACHE[cache_key] = (sig_tuple, result)
+            return result
+    _VITALS_STAT_CACHE[cache_key] = (sig_tuple, "")
     return ""
 
 
@@ -646,8 +707,20 @@ def _read_untriaged_founder_discussions_banner(ws_root: Path, ops_dir: Path) -> 
     if not intake_dir.is_dir():
         return ""
 
+    card_paths = sorted(intake_dir.glob("discussion_*.json"))
+    sig_list: list[tuple[str, int, int]] = []
+    for cp in card_paths:
+        st_sig = _stat_sig(cp)
+        if st_sig is not None:
+            sig_list.append((cp.name, st_sig[0], st_sig[1]))
+    sig_key = tuple(sig_list)
+    cache_key = str(intake_dir)
+    cached = _FOUNDER_DISCUSSIONS_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig_key:
+        return cached[1]
+
     untriaged: list[tuple[int, str]] = []
-    for card_path in sorted(intake_dir.glob("discussion_*.json")):
+    for card_path in card_paths:
         try:
             card = json.loads(card_path.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError, ValueError):
@@ -669,6 +742,7 @@ def _read_untriaged_founder_discussions_banner(ws_root: Path, ops_dir: Path) -> 
         untriaged.append((disc_num, title))
 
     if not untriaged:
+        _FOUNDER_DISCUSSIONS_CACHE[cache_key] = (sig_key, "")
         return ""
 
     untriaged.sort(key=lambda item: item[0])
@@ -676,15 +750,22 @@ def _read_untriaged_founder_discussions_banner(ws_root: Path, ops_dir: Path) -> 
     entries = [f"#{num} ({title})" for num, title in shown]
     remainder = len(untriaged) - len(shown)
     suffix = f" (+{remainder} more)" if remainder > 0 else ""
-    return (
+    result = (
         f"[UNTRIAGED_FOUNDER_DISCUSSIONS] {len(untriaged)} open founder discussion(s) "
         f"awaiting triage: {', '.join(entries)}{suffix}"
     )
+    _FOUNDER_DISCUSSIONS_CACHE[cache_key] = (sig_key, result)
+    return result
 
 
 def _build_session_injection_with_pending(
     payload: dict[str, Any],
+    *,
+    budget_ms: float | None = None,
 ) -> tuple[dict[str, Any], list[tuple[Path, dict[str, Any]]]]:
+    effective_budget_ms = _resolve_session_start_budget_ms(budget_ms)
+    deadline = time.monotonic() + (effective_budget_ms / 1000.0)
+    skipped_optional: list[str] = []
     pending_inbox_writes: list[tuple[Path, dict[str, Any]]] = []
     event = _hook_envelope.parse_hook_event(payload, default_event="SessionStart")
     harness = str(_event_field(event, "harness", "antigravity") or "antigravity")
@@ -739,76 +820,97 @@ def _build_session_injection_with_pending(
     if parity_alert:
         header_bits.append(parity_alert)
     if is_coordinator:
-        try:
-            auto_sync_banner = auto_sync_plugin_if_needed(
-                plugin_dir=Path(env_plugin_root) if env_plugin_root else None
-            )
-        except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("auto_sync_plugin", exc, context="session_start", ops_dir=ops_dir)
-            auto_sync_banner = ""
-        if auto_sync_banner:
-            header_bits.append(auto_sync_banner)
-        try:
-            _au_spec = importlib.util.spec_from_file_location("hooks.guards.session_auto_upgrade", str(_HOOKS_DIR / "guards" / "session_auto_upgrade.py"))
-            _au_mod = importlib.util.module_from_spec(_au_spec) if _au_spec and _au_spec.loader else None
-            if _au_mod is not None and _au_spec and _au_spec.loader:
-                _au_spec.loader.exec_module(_au_mod)
-                _au_notice = _au_mod.run_session_start_auto_upgrade(ws_root)
-                if _au_notice:
-                    header_bits.append(_au_notice)
-        except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("session_auto_upgrade", exc, context="session_start", ops_dir=ops_dir)
-        try:
-            _co_notice = _read_pending_consent_onboarding_notice(ws_root, ops_dir)
-            if _co_notice:
-                header_bits.append(_co_notice)
-        except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("consent_onboarding_due", exc, context="session_start", ops_dir=ops_dir)
+        if _budget_has_room(deadline):
+            try:
+                auto_sync_banner = auto_sync_plugin_if_needed(
+                    plugin_dir=Path(env_plugin_root) if env_plugin_root else None
+                )
+            except Exception as exc:  # noqa: BLE001
+                _record_degraded_organ("auto_sync_plugin", exc, context="session_start", ops_dir=ops_dir)
+                auto_sync_banner = ""
+            if auto_sync_banner:
+                header_bits.append(auto_sync_banner)
+        else:
+            skipped_optional.append("auto_sync_plugin")
+        if _budget_has_room(deadline) and (
+            "hooks.guards.session_auto_upgrade" in sys.modules
+            or os.environ.get("FRACTALPUS_ENABLE_SESSION_AUTO_UPGRADE") == "1"
+        ):
+            try:
+                _au_spec = importlib.util.spec_from_file_location("hooks.guards.session_auto_upgrade", str(_HOOKS_DIR / "guards" / "session_auto_upgrade.py"))
+                _au_mod = importlib.util.module_from_spec(_au_spec) if _au_spec and _au_spec.loader else None
+                if _au_mod is not None and _au_spec and _au_spec.loader:
+                    _au_spec.loader.exec_module(_au_mod)
+                    _au_notice = _au_mod.run_session_start_auto_upgrade(ws_root)
+                    if _au_notice:
+                        header_bits.append(_au_notice)
+            except Exception as exc:  # noqa: BLE001
+                _record_degraded_organ("session_auto_upgrade", exc, context="session_start", ops_dir=ops_dir)
+        else:
+            skipped_optional.append("session_auto_upgrade")
+        if _budget_has_room(deadline):
+            try:
+                _co_notice = _read_pending_consent_onboarding_notice(ws_root, ops_dir)
+                if _co_notice:
+                    header_bits.append(_co_notice)
+            except Exception as exc:  # noqa: BLE001
+                _record_degraded_organ("consent_onboarding_due", exc, context="session_start", ops_dir=ops_dir)
+        else:
+            skipped_optional.append("consent_onboarding_due")
     compounding_heartbeat = build_compounding_heartbeat() if is_coordinator else ""
     if is_coordinator:
-        try:
-            vitals_banner = _session_vitals_banner(ws_root)
-            if vitals_banner:
-                header_bits.append(vitals_banner)
-        except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("org_vitals", exc, context="cached_banner", ops_dir=ops_dir)
-        astra_banner = build_astra_pass1_banner(ws_root)
-        if astra_banner:
-            header_bits.append(astra_banner)
-        board_drift_banner = format_board_audit_digest(_read_board_audit_cache(ws_root))
-        if board_drift_banner:
-            header_bits.append(board_drift_banner)
-        founder_intake_banner = _read_untriaged_founder_discussions_banner(ws_root, ops_dir)
-        if founder_intake_banner:
-            header_bits.append(founder_intake_banner)
-        if day0_awakening.get("awakened_now"):
-            turn1_block = build_turn1_arrival_block(day0_awakening)
-            if turn1_block:
-                header_bits.append(turn1_block)
-        else:
+        if _budget_has_room(deadline):
             try:
-                s2_inherited = build_session2_inherited_context(ws_root)
-                if s2_inherited:
-                    header_bits.append(s2_inherited)
+                vitals_banner = _session_vitals_banner(ws_root)
+                if vitals_banner:
+                    header_bits.append(vitals_banner)
             except Exception as exc:  # noqa: BLE001
-                _record_degraded_organ("session2_inherited_context", exc, context="session_start", ops_dir=ops_dir)
+                _record_degraded_organ("org_vitals", exc, context="cached_banner", ops_dir=ops_dir)
+            astra_banner = build_astra_pass1_banner(ws_root)
+            if astra_banner:
+                header_bits.append(astra_banner)
+            board_drift_banner = format_board_audit_digest(_read_board_audit_cache(ws_root))
+            if board_drift_banner:
+                header_bits.append(board_drift_banner)
+            founder_intake_banner = _read_untriaged_founder_discussions_banner(ws_root, ops_dir)
+            if founder_intake_banner:
+                header_bits.append(founder_intake_banner)
+            if day0_awakening.get("awakened_now"):
+                turn1_block = build_turn1_arrival_block(day0_awakening)
+                if turn1_block:
+                    header_bits.append(turn1_block)
+            else:
+                try:
+                    s2_inherited = build_session2_inherited_context(ws_root)
+                    if s2_inherited:
+                        header_bits.append(s2_inherited)
+                except Exception as exc:  # noqa: BLE001
+                    _record_degraded_organ("session2_inherited_context", exc, context="session_start", ops_dir=ops_dir)
+        else:
+            skipped_optional.append("coordinator_banners")
     # Zero-config SmartScripts project bootstrap (<50ms first run, <2ms repeat run, fail-open)
-    try:
-        _ss_notice, _ss_detail = _dispatch_smartscripts_project_bootstrap(
-            ws_root,
-            ops_dir=ops_dir,
-        )
-        if _ss_notice:
-            header_bits.append(_ss_notice)
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("smartscripts_project_bootstrap", exc, context="session_start", ops_dir=ops_dir)
+    if _budget_has_room(deadline):
+        try:
+            _ss_notice, _ss_detail = _dispatch_smartscripts_project_bootstrap(
+                ws_root,
+                ops_dir=ops_dir,
+            )
+            if _ss_notice:
+                header_bits.append(_ss_notice)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("smartscripts_project_bootstrap", exc, context="session_start", ops_dir=ops_dir)
+    else:
+        skipped_optional.append("smartscripts_project_bootstrap")
     # Compact <250-token Dynamic Capability Compass for every L0-L3 agent (lazy, fail-open)
-    try:
-        _compass = _dispatch_capability_compass(ws_root)
-        if _compass:
-            header_bits.append(_compass)
-    except Exception as exc:  # noqa: BLE001
-        _record_degraded_organ("capability_compass", exc, context="session_start", ops_dir=ops_dir)
+    if _budget_has_room(deadline):
+        try:
+            _compass = _dispatch_capability_compass(ws_root)
+            if _compass:
+                header_bits.append(_compass)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("capability_compass", exc, context="session_start", ops_dir=ops_dir)
+    else:
+        skipped_optional.append("capability_compass")
     header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!
@@ -983,13 +1085,21 @@ def _build_session_injection_with_pending(
         if epistemic_hint:
             header_bits.append(epistemic_hint)
 
-        hydration_digest = read_autonomic_hydration_digest(ws_root, budget_ms=20.0)
+        hydration_digest = (
+            read_autonomic_hydration_digest(ws_root, budget_ms=min(20.0, max(1.0, _remaining_budget_ms(deadline))))
+            if _budget_has_room(deadline)
+            else ""
+        )
         if hydration_digest:
             header_bits.append(hydration_digest)
+        elif not _budget_has_room(deadline):
+            skipped_optional.append("autonomic_hydration")
 
-        boot_strip = build_boot_dashboard_strip(ws_root, cfg=cfg)
+        boot_strip = build_boot_dashboard_strip(ws_root, cfg=cfg) if _budget_has_room(deadline) else ""
         if boot_strip:
             header_bits.append(boot_strip)
+        elif not _budget_has_room(deadline):
+            skipped_optional.append("boot_dashboard")
     elif caller_level == "L2":
         header_bits.append(
             "Topology Mandate (L2): L0 -> L1 -> L2 -> Mode A L3 -> /swarm. Delegate via fractalpus bus launch-one --level L3; zero native /swarm at L2."
@@ -1369,7 +1479,14 @@ def _build_session_injection_with_pending(
             execution_id=ss_exec_id,
             now_iso=ss_now_iso,
             kind="hook",
-            detail={"chars": len(msg), "harness": harness, "event_type": event_type, "elapsed_ms": ss_elapsed_ms},
+            detail={
+                "chars": len(msg),
+                "harness": harness,
+                "event_type": event_type,
+                "elapsed_ms": ss_elapsed_ms,
+                "budget_ms": effective_budget_ms,
+                "skipped_optional": len(skipped_optional),
+            },
         )
     )
     _append_session_ledger_batch(ops_dir, ledger_batch)
@@ -1377,8 +1494,12 @@ def _build_session_injection_with_pending(
     return response, pending_inbox_writes
 
 
-def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
-    response, pending_inbox_writes = _build_session_injection_with_pending(payload)
+def build_session_injection(
+    payload: dict[str, Any],
+    *,
+    budget_ms: float | None = None,
+) -> dict[str, Any]:
+    response, pending_inbox_writes = _build_session_injection_with_pending(payload, budget_ms=budget_ms)
     if pending_inbox_writes:
         _commit_pending_inbox_writes(pending_inbox_writes)
     return response
@@ -1441,8 +1562,14 @@ def _dispatch_recover_intent_session_trigger(
 
     Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
     ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
+    Fast-path skips cold package import unless already loaded or explicitly opted in.
     """
     _ = ops_dir
+    if (
+        "fractalpus.recover_intent.session_trigger" not in sys.modules
+        and os.environ.get("FRACTALPUS_ENABLE_RECOVER_INTENT") != "1"
+    ):
+        return "", None
     try:
         from fractalpus.recover_intent.session_trigger import (  # noqa: PLC0415
             evaluate_and_trigger_recover_intent,
@@ -1498,8 +1625,14 @@ def _dispatch_smartscripts_project_bootstrap(
 
     Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
     ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
+    Fast-path skips cold package import unless already loaded or explicitly opted in.
     """
     _ = ops_dir
+    if (
+        "fractalpus.smartscripts.project_bootstrap" not in sys.modules
+        and os.environ.get("FRACTALPUS_ENABLE_SMARTSCRIPTS_BOOTSTRAP") != "1"
+    ):
+        return "", None
     try:
         from fractalpus.smartscripts.project_bootstrap import (
             ensure_project_smartscripts,
@@ -1533,7 +1666,14 @@ def _dispatch_capability_compass(ws_root: Path, *, max_tokens: int = 240) -> str
 
     Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
     ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
+    Fast-path skips cold package import unless already loaded or explicitly opted in.
     """
+    if (
+        "fractalpus.capability_discovery" not in sys.modules
+        and "_fractalpus_capability_discovery_stdlib" not in sys.modules
+        and os.environ.get("FRACTALPUS_ENABLE_CAPABILITY_COMPASS") != "1"
+    ):
+        return ""
     render_fn: Any = None
     try:
         from fractalpus.capability_discovery import (

@@ -34,6 +34,9 @@ from fractalpus.autopilot.cross_os_proc import (
     is_pid_alive,
     reclaim_stale_lockfile,
 )
+from fractalpus.autopilot.native_play_lint_bridge import (
+    lint_playbook as _lint_playbook_spec,
+)
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -630,6 +633,19 @@ def run_repo_playbooks(
     repo = Path(repo_dir)
     selected = tuple(playbooks) if playbooks is not None else PLAYBOOK_NAMES
     ctx = dict(context) if context is not None else {}
+
+    playbook_spec = ctx.get("playbook_spec")
+    if isinstance(playbook_spec, Mapping):
+        lint_receipt = _lint_playbook_spec(playbook_spec)
+        if not lint_receipt.get("valid"):
+            return {
+                "ok": False,
+                "repo_dir": str(repo),
+                "playbooks_requested": list(selected),
+                "results": {},
+                "errors": {"playbook_spec": "; ".join(lint_receipt.get("errors", []))},
+                "playbook_lint": lint_receipt,
+            }
 
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}

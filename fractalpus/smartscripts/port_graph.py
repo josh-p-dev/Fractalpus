@@ -37,6 +37,7 @@ __all__ = [
     "load_port_catalog",
     "normalize_pack_node",
     "register_port_subtype",
+    "validate_port_graph",
 ]
 
 PLAN_SCHEMA_VERSION = "smartscript.v2"
@@ -336,16 +337,42 @@ class PortSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PortSpec:
-        raw_type = data.get("schema_type") or data.get("type") or "Any"
-        schema_type = _canonicalize_type(str(raw_type))
-        raw_port = data.get("port") or data.get("name") or _port_name_for_type(schema_type)
-        required = bool(data.get("required", True))
-        description = str(data.get("description") or "")
+        if not isinstance(data, Mapping):
+            raise TypeError("PortSpec payload must be a mapping")
+        if "schema_type" in data and data["schema_type"] is not None:
+            raw_type = data["schema_type"]
+            if not isinstance(raw_type, str) or not raw_type.strip():
+                raise ValueError("PortSpec.schema_type must be a non-empty string")
+        elif "type" in data and data["type"] is not None:
+            raw_type = data["type"]
+            if not isinstance(raw_type, str) or not raw_type.strip():
+                raise ValueError("PortSpec.type must be a non-empty string")
+        else:
+            raw_type = "Any"
+        schema_type = _canonicalize_type(raw_type)
+        if "port" in data and data["port"] is not None:
+            raw_port = data["port"]
+            if not isinstance(raw_port, str) or not raw_port.strip():
+                raise ValueError("PortSpec.port must be a non-empty string")
+        elif "name" in data and data["name"] is not None:
+            raw_port = data["name"]
+            if not isinstance(raw_port, str) or not raw_port.strip():
+                raise ValueError("PortSpec.name must be a non-empty string")
+        else:
+            raw_port = _port_name_for_type(schema_type)
+        raw_required = data.get("required", True)
+        if not isinstance(raw_required, bool):
+            raise TypeError("PortSpec.required must be a boolean")
+        raw_description = data.get("description", "")
+        if raw_description is None:
+            raw_description = ""
+        elif not isinstance(raw_description, str):
+            raise ValueError("PortSpec.description must be a string")
         return cls(
-            port=str(raw_port).strip(),
+            port=raw_port.strip(),
             schema_type=schema_type,
-            required=required,
-            description=description,
+            required=raw_required,
+            description=raw_description,
         )
 
 
@@ -404,6 +431,24 @@ class PortEdge:
             "to_port": self.to_port,
             "schema_type": self.schema_type,
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PortEdge:
+        if not isinstance(data, Mapping):
+            raise TypeError("PortEdge payload must be a mapping")
+        parsed: dict[str, str] = {}
+        for field_name in ("from_node", "from_port", "to_node", "to_port", "schema_type"):
+            raw = data.get(field_name)
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"PortEdge.{field_name} must be a non-empty string")
+            parsed[field_name] = raw.strip()
+        return cls(
+            from_node=parsed["from_node"],
+            from_port=parsed["from_port"],
+            to_node=parsed["to_node"],
+            to_port=parsed["to_port"],
+            schema_type=_canonicalize_type(parsed["schema_type"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -1322,3 +1367,261 @@ def find_composition_paths(
 
     ranked.sort(key=lambda item: item[0])
     return [plan for _, plan in ranked[:max_plans]]
+
+
+def _graph_validation_error(
+    error_code: str,
+    error: str,
+    *,
+    node_count: int = 0,
+    edge_count: int = 0,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error_code": error_code,
+        "error": error,
+        "node_count": node_count,
+        "edge_count": edge_count,
+        "layers": [],
+    }
+
+
+def _parse_validated_ports(
+    raw_ports: Any,
+    *,
+    node_id: str,
+    direction: str,
+) -> tuple[dict[str, PortSpec] | None, str | None]:
+    if raw_ports is None:
+        return {}, None
+    if not isinstance(raw_ports, (list, tuple)):
+        return None, f"node {node_id!r} {direction} must be a list or tuple"
+    by_name: dict[str, PortSpec] = {}
+    for idx, item in enumerate(raw_ports):
+        if isinstance(item, PortSpec):
+            spec = item
+        elif isinstance(item, Mapping):
+            try:
+                spec = PortSpec.from_dict(item)
+            except (TypeError, ValueError) as exc:
+                return None, f"node {node_id!r} {direction}[{idx}] invalid: {exc}"
+        else:
+            return None, f"node {node_id!r} {direction}[{idx}] must be a PortSpec or mapping"
+        if not spec.port or not spec.schema_type:
+            return None, f"node {node_id!r} {direction}[{idx}] requires non-empty port and schema_type"
+        if spec.port in by_name:
+            return None, f"DUPLICATE_PORT:node {node_id!r} has duplicate {direction} port {spec.port!r}"
+        by_name[spec.port] = spec
+    return by_name, None
+
+
+def validate_port_graph(
+    nodes: Sequence[PackPortNode | CompositionPlanNode | Mapping[str, Any]],
+    edges: Sequence[PortEdge | Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Fail-closed pure-stdlib validation of a SmartScript port graph.
+
+    Validates:
+    - ``nodes`` and ``edges`` container/item payload types (no silent coercion).
+    - Unique node IDs and unique per-node ``consumes``/``produces`` port names.
+    - Unique directed edges ``(from_node, from_port, to_node, to_port)``.
+    - No dangling node or port references (``"__input__"`` allowed as source).
+    - Strict port type compatibility via :func:`is_port_compatible`.
+    - Acyclicity via :class:`graphlib.TopologicalSorter`.
+    """
+    if not isinstance(nodes, (list, tuple)):
+        return _graph_validation_error("INVALID_SCHEMA", "nodes must be a list or tuple")
+    if not isinstance(edges, (list, tuple)):
+        return _graph_validation_error("INVALID_SCHEMA", "edges must be a list or tuple")
+
+    consumes_by_node: dict[str, dict[str, PortSpec]] = {}
+    produces_by_node: dict[str, dict[str, PortSpec]] = {}
+
+    for idx, item in enumerate(nodes):
+        if isinstance(item, PackPortNode):
+            node_id = item.pack_id.strip() if isinstance(item.pack_id, str) else ""
+            raw_consumes: Any = item.consumes
+            raw_produces: Any = item.produces
+        elif isinstance(item, CompositionPlanNode):
+            node_id = item.node_id.strip() if isinstance(item.node_id, str) else ""
+            raw_consumes = item.consumes
+            raw_produces = item.produces
+        elif isinstance(item, Mapping):
+            raw_id = item.get("node_id")
+            if raw_id is None:
+                raw_id = item.get("id")
+            if raw_id is None:
+                raw_id = item.get("pack_id")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                return _graph_validation_error(
+                    "INVALID_SCHEMA",
+                    f"nodes[{idx}] requires a non-empty string node_id/id/pack_id",
+                )
+            node_id = raw_id.strip()
+            raw_consumes = item.get("consumes")
+            raw_produces = item.get("produces")
+        else:
+            return _graph_validation_error(
+                "INVALID_SCHEMA",
+                f"nodes[{idx}] must be a node object or mapping",
+            )
+
+        if not node_id:
+            return _graph_validation_error(
+                "INVALID_SCHEMA",
+                f"nodes[{idx}] has empty node_id",
+            )
+        if node_id in consumes_by_node:
+            return _graph_validation_error(
+                "DUPLICATE_NODE_ID",
+                f"duplicate node_id {node_id!r}",
+                node_count=len(consumes_by_node),
+            )
+
+        consumes_map, err = _parse_validated_ports(raw_consumes, node_id=node_id, direction="consumes")
+        if err is not None or consumes_map is None:
+            code = "DUPLICATE_PORT" if err and err.startswith("DUPLICATE_PORT:") else "INVALID_SCHEMA"
+            msg = err.removeprefix("DUPLICATE_PORT:") if err else "invalid consumes"
+            return _graph_validation_error(code, msg, node_count=len(consumes_by_node))
+
+        produces_map, err = _parse_validated_ports(raw_produces, node_id=node_id, direction="produces")
+        if err is not None or produces_map is None:
+            code = "DUPLICATE_PORT" if err and err.startswith("DUPLICATE_PORT:") else "INVALID_SCHEMA"
+            msg = err.removeprefix("DUPLICATE_PORT:") if err else "invalid produces"
+            return _graph_validation_error(code, msg, node_count=len(consumes_by_node))
+
+        consumes_by_node[node_id] = consumes_map
+        produces_by_node[node_id] = produces_map
+
+    node_count = len(consumes_by_node)
+    seen_edges: set[tuple[str, str, str, str]] = set()
+    preds: dict[str, set[str]] = {nid: set() for nid in consumes_by_node}
+
+    for idx, raw_edge in enumerate(edges):
+        if isinstance(raw_edge, PortEdge):
+            edge_data = raw_edge.to_dict()
+            try:
+                edge = PortEdge.from_dict(edge_data)
+            except (TypeError, ValueError) as exc:
+                return _graph_validation_error(
+                    "INVALID_SCHEMA",
+                    f"edges[{idx}] invalid: {exc}",
+                    node_count=node_count,
+                    edge_count=len(seen_edges),
+                )
+        elif isinstance(raw_edge, Mapping):
+            try:
+                edge = PortEdge.from_dict(raw_edge)
+            except (TypeError, ValueError) as exc:
+                return _graph_validation_error(
+                    "INVALID_SCHEMA",
+                    f"edges[{idx}] invalid: {exc}",
+                    node_count=node_count,
+                    edge_count=len(seen_edges),
+                )
+        else:
+            return _graph_validation_error(
+                "INVALID_SCHEMA",
+                f"edges[{idx}] must be a PortEdge or mapping",
+                node_count=node_count,
+                edge_count=len(seen_edges),
+            )
+
+        edge_key = (edge.from_node, edge.from_port, edge.to_node, edge.to_port)
+        if edge_key in seen_edges:
+            return _graph_validation_error(
+                "DUPLICATE_EDGE",
+                f"duplicate edge {edge.from_node}.{edge.from_port} -> {edge.to_node}.{edge.to_port}",
+                node_count=node_count,
+                edge_count=len(seen_edges),
+            )
+
+        if edge.from_node != "__input__" and edge.from_node not in produces_by_node:
+            return _graph_validation_error(
+                "DANGLING_NODE",
+                f"edge source node {edge.from_node!r} does not exist",
+                node_count=node_count,
+                edge_count=len(seen_edges),
+            )
+        if edge.to_node not in consumes_by_node:
+            return _graph_validation_error(
+                "DANGLING_NODE",
+                f"edge target node {edge.to_node!r} does not exist",
+                node_count=node_count,
+                edge_count=len(seen_edges),
+            )
+
+        cons_spec = consumes_by_node[edge.to_node].get(edge.to_port)
+        if cons_spec is None:
+            return _graph_validation_error(
+                "DANGLING_PORT",
+                f"target node {edge.to_node!r} has no consumes port {edge.to_port!r}",
+                node_count=node_count,
+                edge_count=len(seen_edges),
+            )
+
+        if edge.from_node != "__input__":
+            prod_spec = produces_by_node[edge.from_node].get(edge.from_port)
+            if prod_spec is None:
+                return _graph_validation_error(
+                    "DANGLING_PORT",
+                    f"source node {edge.from_node!r} has no produces port {edge.from_port!r}",
+                    node_count=node_count,
+                    edge_count=len(seen_edges),
+                )
+            if not is_port_compatible(prod_spec.schema_type, cons_spec.schema_type):
+                return _graph_validation_error(
+                    "INCOMPATIBLE_PORT_TYPE",
+                    (
+                        f"incompatible port types: {edge.from_node}.{edge.from_port} "
+                        f"({prod_spec.schema_type}) -> {edge.to_node}.{edge.to_port} "
+                        f"({cons_spec.schema_type})"
+                    ),
+                    node_count=node_count,
+                    edge_count=len(seen_edges),
+                )
+
+        if not is_port_compatible(edge.schema_type, cons_spec.schema_type):
+            return _graph_validation_error(
+                "INCOMPATIBLE_PORT_TYPE",
+                (
+                    f"edge schema_type {edge.schema_type!r} is incompatible with "
+                    f"{edge.to_node}.{edge.to_port} ({cons_spec.schema_type})"
+                ),
+                node_count=node_count,
+                edge_count=len(seen_edges),
+            )
+
+        seen_edges.add(edge_key)
+        if edge.from_node != "__input__":
+            preds[edge.to_node].add(edge.from_node)
+
+    sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+    for nid, deps in preds.items():
+        sorter.add(nid, *sorted(deps))
+
+    layers: list[list[str]] = []
+    try:
+        sorter.prepare()
+        while sorter.is_active():
+            ready = sorted(sorter.get_ready())
+            if not ready:
+                break
+            layers.append(ready)
+            sorter.done(*ready)
+    except graphlib.CycleError as exc:
+        return _graph_validation_error(
+            "CYCLE_DETECTED",
+            f"cycle detected in port graph: {exc}",
+            node_count=node_count,
+            edge_count=len(seen_edges),
+        )
+
+    return {
+        "ok": True,
+        "error_code": "",
+        "error": "",
+        "node_count": node_count,
+        "edge_count": len(seen_edges),
+        "layers": layers,
+    }

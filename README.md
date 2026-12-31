@@ -321,7 +321,7 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 | :--- | :--- | :--- |
 | **Version** | `v5.21.14` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `210` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `46` (`14` human `/` commands) | `skills/*/SKILL.md` |
+| **Bundled Skills** | `47` (`15` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `81` | `scripts/*.py` |
 | **Core Python Modules** | `1571` | `fractalpus/**/*.py` |
@@ -333,7 +333,7 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 46 skills · 62 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 47 skills · 62 Blood crates)</summary>
 
 - **Native Blood Crates (62):** `architect` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `backoff_window_s0` · `budget_ledger_s0` · `bus` · `bus_comms` · `bus_compact_s0` · `bus_dispatch` · `bus_router_s0`
   `bus_status_fast` · `cli` · `cli_doctor_fast` · `conflict_cone_s0` · `contract_verify_s0` · `cutover_oracle_s0` · `dirty_tile_s0` · `disjoint_glob_s0` · `disk_reap_s0` · `doctrine_gate_s0` · `hook_policy_s0` · `hooks`
@@ -343,10 +343,10 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
   `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (46):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/exorcise` · `/feedback` · `/fractalpus` · `/fractalpus-feedback` · `/gh-board`
-  `/gh-portal` · `/ghost-hands` · `/guide` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/mega-plan` · `/megaswarm` · `/model-gearing` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/plan`
-  `/podcast` · `/pp` · `/prompts` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/ship` · `/smartscripts` · `/status` · `/submit-feedback`
-  `/swarm-status` · `/update` · `/upgrade`
+- **Skills (47):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/depot-contribute` · `/exorcise` · `/feedback` · `/fractalpus`
+  `/fractalpus-feedback` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/guide` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/mega-plan` · `/megaswarm` · `/model-gearing` · `/ops-delegate`
+  `/pcp` · `/peer-reviewer` · `/plan` · `/podcast` · `/pp` · `/prompts` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/ship` · `/smartscripts`
+  `/status` · `/submit-feedback` · `/swarm-status` · `/update` · `/upgrade`
 
 </details>
 

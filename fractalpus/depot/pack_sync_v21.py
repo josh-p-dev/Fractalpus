@@ -67,7 +67,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "PACK-HOST-WIN-USER-PATH",
-        re.compile(r"[A-Za-z]:(?:\\|/)Users(?:\\|/)[^\\/\s\"']+"),
+        re.compile(r"[A-Za-z]:(?:\\+|/)Users(?:\\+|/)[^\\/\s\"']+"),
         "Machine-local Windows user path detected in pack payload",
     ),
     (
@@ -452,8 +452,20 @@ def validate_and_normalize_pack_v21(
         metadata=metadata,
     )
 
-    declared_sha = expected_sha256 or pack.get("sha256") or pack.get("provenance_sha256")
-    if declared_sha is not None and str(declared_sha).strip():
+    if expected_sha256 is not None:
+        declared_sha: Any = expected_sha256
+        has_declared_sha = True
+    elif "sha256" in pack and pack["sha256"] is not None:
+        declared_sha = pack["sha256"]
+        has_declared_sha = True
+    elif "provenance_sha256" in pack and pack["provenance_sha256"] is not None:
+        declared_sha = pack["provenance_sha256"]
+        has_declared_sha = True
+    else:
+        declared_sha = None
+        has_declared_sha = False
+
+    if has_declared_sha:
         expected_norm = _normalize_sha256_or_raise(str(declared_sha))
         if not hmac.compare_digest(actual_sha256, expected_norm):
             raise PackTamperError(

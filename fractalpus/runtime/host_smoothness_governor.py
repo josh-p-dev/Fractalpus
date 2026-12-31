@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from fractalpus.runtime.unattended_hygiene import validate_exact_pid
+
 if TYPE_CHECKING:
     from typing_extensions import Self
 
@@ -403,11 +405,12 @@ class JobObjectGuard:
             raise ctypes.WinError(ctypes.get_last_error())
 
     def assign_pid(self, pid: int) -> None:
-        """Open a process by PID and assign it to this Job Object."""
+        """Open a process by validated exact PID and assign it to this Job Object."""
+        validated_pid = validate_exact_pid(pid)
         if sys.platform != "win32":
             return
         handle = _kernel32.OpenProcess(
-            PROCESS_SET_INFORMATION | PROCESS_TERMINATE, False, int(pid)
+            PROCESS_SET_INFORMATION | PROCESS_TERMINATE, False, validated_pid
         )
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -105,8 +107,10 @@ class _SweepMixin:
         self,
         all_cards_by_cid: dict[str, dict[str, Any]],
         cards: list[dict[str, Any]],
+        *,
+        deadline: float | None = None,
     ) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-        """Wire parent->children edges across shift cards and manifests."""
+        """Wire parent->children edges across active shift cards and manifests."""
         cw_fn = _f("card_worktree", card_worktree)
         inspect_fn = _f("_inspect_lane_transcript", _inspect_lane_transcript)
         read_json = _f("_read_json", _read_json)
@@ -145,18 +149,21 @@ class _SweepMixin:
                 "signal": signal,
             }
 
-        manifest_queue: list[dict[str, Any]] = list(all_cards_by_cid.values())
-        for c in cards:
-            if c["cid"] not in all_cards_by_cid:
-                manifest_queue.append(c)
+        # Seed manifest traversal from active cards only so retired/archived trees
+        # are never repeatedly deep-scanned (O(active_cards)).
+        manifest_queue: deque[dict[str, Any]] = deque(cards)
         processed_manifest_cids: set[str] = set()
         while manifest_queue:
-            parent_card = manifest_queue.pop(0)
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            parent_card = manifest_queue.popleft()
             p_cid = str(parent_card.get("cid") or "").strip()
             if not p_cid or p_cid in processed_manifest_cids:
                 continue
             processed_manifest_cids.add(p_cid)
             for child_entry in self._extract_manifest_children(parent_card):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 c_cid = child_entry["cid"]
                 if not c_cid or c_cid == p_cid:
                     continue
@@ -165,26 +172,34 @@ class _SweepMixin:
                     children_by_parent[p_cid].append(c_cid)
                 if c_cid in card_meta:
                     continue
+                if c_cid in inactive_entries_by_cid:
+                    inactive_entries_by_cid[c_cid] = {
+                        **inactive_entries_by_cid[c_cid],
+                        **child_entry,
+                    }
+                    continue
                 loaded_child: dict[str, Any] = {}
                 child_card_path: Path | None = None
                 raw_cp = child_entry.get("card_path") or child_entry.get("shift_card")
-                if raw_cp:
+                if c_cid in all_cards_by_cid:
+                    loaded_child = all_cards_by_cid[c_cid]
+                    raw_existing_cp = loaded_child.get("_card_path")
+                    if raw_existing_cp:
+                        child_card_path = Path(str(raw_existing_cp))
+                elif raw_cp and not self._is_entry_completed_or_inactive(child_entry):
                     resolved_cp = self._resolve_manifest_path(raw_cp, parent_card)
                     if resolved_cp is not None:
                         child_card_path = resolved_cp
                         data = read_json(resolved_cp, None)
                         if isinstance(data, dict):
                             loaded_child = data
-                elif c_cid in all_cards_by_cid:
-                    loaded_child = all_cards_by_cid[c_cid]
-                    raw_existing_cp = loaded_child.get("_card_path")
-                    if raw_existing_cp:
-                        child_card_path = Path(str(raw_existing_cp))
-                elif (self.shifts_dir / f"{c_cid}.json").is_file():
-                    child_card_path = self.shifts_dir / f"{c_cid}.json"
-                    data = read_json(child_card_path, None)
-                    if isinstance(data, dict):
-                        loaded_child = data
+                elif not self._is_entry_completed_or_inactive(child_entry):
+                    candidate_cp = self.shifts_dir / f"{c_cid}.json"
+                    if candidate_cp.is_file():
+                        child_card_path = candidate_cp
+                        data = read_json(candidate_cp, None)
+                        if isinstance(data, dict):
+                            loaded_child = data
 
                 merged_child = {**loaded_child, **child_entry, "cid": c_cid}
                 if child_card_path is not None:
@@ -194,8 +209,6 @@ class _SweepMixin:
                 ):
                     existing_inact = inactive_entries_by_cid.get(c_cid, {})
                     inactive_entries_by_cid[c_cid] = {**existing_inact, **merged_child}
-                    if c_cid not in processed_manifest_cids:
-                        manifest_queue.append(merged_child)
                     continue
 
                 c_worktree = cw_fn(merged_child)
@@ -399,8 +412,13 @@ class _SweepMixin:
         post_child_done_grace_protected = 0
         standing_by_protected = 0
 
+        budget_sec = float(getattr(self, "sweep_budget_sec", 20.0))
+        deadline = (time.monotonic() + budget_sec) if budget_sec > 0 else None
+        budget_exceeded = False
+        budget_skipped_cards = 0
+
         children_by_parent, card_meta, inactive_entries_by_cid = self._build_sweep_graph(
-            all_cards_by_cid, cards
+            all_cards_by_cid, cards, deadline=deadline
         )
         proc_check_cache: dict[str, bool] = {}
 
@@ -436,9 +454,9 @@ class _SweepMixin:
             observed_at = self.clock() if refresh else now
             latest_ts = explicit_fn(root_card, observed_at)
             visited: set[str] = {root_cid}
-            queue: list[str] = list(children_by_parent.get(root_cid, ()))
+            queue: deque[str] = deque(children_by_parent.get(root_cid, ()))
             while queue:
-                desc_cid = queue.pop(0)
+                desc_cid = queue.popleft()
                 if desc_cid in visited:
                     continue
                 visited.add(desc_cid)
@@ -464,7 +482,11 @@ class _SweepMixin:
                         queue.append(nxt)
             return sorted(live), latest_ts
 
-        for card in cards:
+        for idx, card in enumerate(cards):
+            if deadline is not None and time.monotonic() >= deadline:
+                budget_exceeded = True
+                budget_skipped_cards = len(cards) - idx
+                break
             cid = card["cid"]
             meta = card_meta[cid]
             worktree = meta["worktree"]
@@ -648,6 +670,8 @@ class _SweepMixin:
             "post_child_done_grace_protected": post_child_done_grace_protected,
             "standing_by_protected": standing_by_protected,
             "false_reaps": sum(1 for event in actions if event.get("false_reap")),
+            "budget_exceeded": budget_exceeded,
+            "budget_skipped_cards": budget_skipped_cards,
             "actions": actions,
             "governor": gov,
             "disk_hygiene": disk_hygiene,

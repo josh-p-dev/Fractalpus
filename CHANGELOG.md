@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.33] - 2026-12-31
+
+Landmark **Operation FOOM** release shipping **39 merged PRs** since `v5.21.32` — including `F1`–`F5` (direct-Blood `hooks.json` cutover, zero-stutter Pure-Blood Autopilot Hub, Blood-fronted CLI & native MCP, `<100 KB` Win32 GUI trampoline + fail-open strip + `.old.*` auto-purge, incremental `<1s` guards & leak-proof worktree reaper), `VQ #7041`, `VM #7009`, and P0 discussion cache reconciliation (`#7111` / `#7130`).
+
+### Added — Operation FOOM `F1`–`F5` (Blood-Native Speed, Zero Stutter & Hygiene)
+- **`F1` Direct-Blood `hooks.json` Cutover (`#7080`, `#7081`, `#7083`, `#7124`, `#7126`, `#7129`):** Rewrite all 5 `hooks.json` sections to invoke the direct native Blood binary; add zero-Python `hook-bench` audit and parity tests.
+- **`F2` Zero-Stutter Pure-Blood Autopilot Hub (`#7086`, `#7087`, `#7088`, `#7115`, `#7121`, `#7125`):** Cut over `autopilot start` to native Blood `hub-run` daemon with `sys_ffi` background priority, adaptive idle backoff, game-detect auto-pause, and fixed `0.25s` interval clamp.
+- **`F3` Blood-Fronted CLI & Native MCP (`#7090`, `#7092`, `#7093`, `#7116`, `#7120`, `#7128`):** Route `status`, `doctor`, `bus`, `board`, and `mcp` fast paths through the native Blood front-door CLI with fallback telemetry and native MCP server cutover.
+- **`F4` Thin `<100 KB` Win32 GUI Trampoline & Auto-Purge (`#7095`, `#7096`, `#7097`, `#7117`, `#7122`, `#7127`):** Replace duplicate 15.95 MB `fractalpus-nativew.exe` with a thin `<100 KB` Win32 GUI trampoline, add fail-open strip + binary size telemetry + S0 stem audit, and auto-purge stale `.old.*` native binaries during upgrade.
+- **`F5` Incremental `<1s` Guards & Leak-Proof Worktree Reaper (`#7046`, `#7102`, `#7112`, `#7118`, `#7119`, `#7123`):** Add `--changed-files` / `--git-diff` incremental guard modes, safe worktree reaper, ops tmp offload / worktree scan skip helpers, and sub-second `session-start` fast-path caches.
+
+### Fixed — P0 Discussion Cache Reconciliation & Reliability
+- **Discussion Intake Reconciliation (`#7111`, `#7130`):** Reconcile cached `.ops/feedback/intake/discussion_*.json` cards against closed GitHub state so `SessionStart` clears closed founder discussions.
+- **Linked-Worktree `.git` Resolution, Zero-Stall Comms & Bus Retire (`#7045`, `#7047`, `#7051`, `#7104`, `#7105`, `#7106`):** Validate linked-worktree `.git` file resolution in PR gate, harden push transport with HTTP 404 fallback, and defer non-critical post-retire telemetry under 2s.
+- **Merge Train Parallelization & Memoization (`#7049`, `#7052`, `#7107`, `#7110`):** Parallelize branch SHA resolution & bisect halves with `CREATE_NO_WINDOW` and memoize speculative merge-tree, gate inputs, and terminal CI status.
+
+### Added — Ghost Hands, SmartScripts & Pure-Blood S0 Suites (`VM`, `VQ`, `VP`, `VU`)
+- **World-Ring SHM, Input Lease Arbiter & Tier B Safety (`#6987`, `#6988`, `#7030`, `#7033`, `#7068`, `#7070`, `#7072`, `#7109`, `#7113`, `#7114`):** Zero-copy multi-reader fanout, human-input yield, crash-safe per-seat Tier B consent pause/resume, live visual QA, local-only mosaic privacy, and Canon Law 1 suite.
+- **SmartScripts & Pure-Blood S0 Parity (`#6939`, `#6942`, `#7010`, `#7013`, `#7014`, `#7020`, `#7025`, `#7026`, `#7027`, `#7028`, `#7029`, `#7031`, `#7042`, `#7044`, `#7048`, `#7050`, `#7054`, `#7082`, `#7085`, `#7091`, `#7099`, `#7103`, `#7108`, `#7131`):** Expand parity coverage across `epoch_stamp_s0`, `budget_ledger_s0`, `hook_policy_s0`, `inject_filter_s0`, `train_queue_s0`, `pr_queue_rank_s0`, `bus_compact_s0`, `bus_envelope_lint_s0`, `surface_id_s0`, `tile_cohere_s0`, `headroom_s0`, `backoff_window_s0`, `airlock_hash_s0`, `meld_sync_s0`, `audio_route_s0`, and `wasapi_meter_s0`.
+
 ## [5.21.32] - 2026-12-31
 
 Patch release shipping 21 merged PRs since `v5.21.31`, including P0 Shift 35 RSI cures (`VF #6966`, 3/3), `UZ-3` clean `PreToolUse` stdout (`#7006`), `VE`/`VH`/`VI` SmartScripts & Ghost Hands contracts, Pure-Blood S0 suites (`VG`, `VD`), and `VJ-3`/`VK-2`/`VK-3` world-state scaling.

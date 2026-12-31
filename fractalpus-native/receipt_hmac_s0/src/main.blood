@@ -948,7 +948,7 @@ pub fn verify_jsonl_chain(jsonl: str, hmac_key: str) -> VerifyChainResponse {
     let n = bytes.len()
     let start: u64 = 0u64
     let seq: u64 = 0u64
-    let prev_hash = genesis.clone()
+    let prev_hash = genesis
 
     while start < n {
         let end = start

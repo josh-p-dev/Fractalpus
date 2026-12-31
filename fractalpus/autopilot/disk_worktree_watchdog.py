@@ -563,8 +563,20 @@ class DiskWorktreeWatchdog:
             return 0.0
         return max(0.0, now_ts - newest_mtime)
 
-    def list_worktrees(self, *, base_ref: str = "HEAD") -> list[WorktreeRecord]:
-        """Parse ``git worktree list --porcelain`` and classify each worktree."""
+    def list_worktrees(
+        self,
+        *,
+        base_ref: str = "HEAD",
+        scan_deadline_seconds: float | None = None,
+    ) -> list[WorktreeRecord]:
+        """Parse ``git worktree list --porcelain`` and classify each worktree.
+
+        Uses O(active) cheap local short-circuits before spawning per-worktree
+        ``git`` subprocesses, memoizes ``merge-base`` lookups by HEAD SHA, and
+        fails closed (``scan_budget_deferred``) if *scan_deadline_seconds* expires
+        so large worktree directories never trigger 30s tick timeouts or 60s
+        lease-eviction storms.
+        """
         proc = self._run_git(["worktree", "list", "--porcelain"])
         if proc.returncode != 0:
             return []
@@ -617,6 +629,12 @@ class DiskWorktreeWatchdog:
         all_active_paths = self.active_worktree_paths | shift_active_paths
         base_head = self._resolve_ref(base_ref)
         now_ts = time.time()
+        deadline = (
+            time.monotonic() + max(0.0, float(scan_deadline_seconds))
+            if scan_deadline_seconds is not None
+            else None
+        )
+        merged_cache: dict[str, bool] = {}
 
         records: list[WorktreeRecord] = []
         for idx, entry in enumerate(raw_entries):
@@ -656,6 +674,19 @@ class DiskWorktreeWatchdog:
                 protected_reason = "active_worktree"
             elif not exists:
                 protected_reason = "missing_directory"
+            elif (
+                not is_retired_shift
+                and self.min_age_seconds > 0.0
+                and age_seconds is not None
+                and age_seconds < self.min_age_seconds
+            ):
+                protected_reason = "recent_worktree"
+            elif branch and base_head and head == base_head:
+                protected_reason = "fresh_branch_no_commits"
+            elif deadline is not None and time.monotonic() >= deadline:
+                # Fail-closed: defer remaining uninspected worktrees instead of
+                # stalling past the repo tick timeout and triggering eviction storms.
+                protected_reason = "scan_budget_deferred"
             else:
                 dirty_state = self._classify_worktree_dirty(wt_path)
                 is_dirty = dirty_state == "dirty"
@@ -663,18 +694,14 @@ class DiskWorktreeWatchdog:
                 if is_dirty:
                     protected_reason = "dirty_worktree"
                 else:
-                    is_merged = self._is_commit_merged(head, base_ref)
+                    if head in merged_cache:
+                        is_merged = merged_cache[head]
+                    else:
+                        is_merged = self._is_commit_merged(head, base_ref)
+                        if head:
+                            merged_cache[head] = is_merged
                     if not is_merged:
                         protected_reason = "unmerged_worktree"
-                    elif (
-                        not is_retired_shift
-                        and self.min_age_seconds > 0.0
-                        and age_seconds is not None
-                        and age_seconds < self.min_age_seconds
-                    ):
-                        protected_reason = "recent_worktree"
-                    elif branch and base_head and head == base_head:
-                        protected_reason = "fresh_branch_no_commits"
 
             records.append(
                 WorktreeRecord(
@@ -738,10 +765,14 @@ class DiskWorktreeWatchdog:
         *,
         dry_run: bool = False,
         base_ref: str = "HEAD",
+        scan_deadline_seconds: float | None = None,
     ) -> WatchdogSweepReceipt:
         """Reclaim clean, already-merged stale worktrees via ``git worktree remove``."""
         disk = self.check_disk_headroom()
-        records = self.list_worktrees(base_ref=base_ref)
+        records = self.list_worktrees(
+            base_ref=base_ref,
+            scan_deadline_seconds=scan_deadline_seconds,
+        )
 
         stale_candidates: list[str] = []
         removed: list[str] = []

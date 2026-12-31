@@ -279,21 +279,30 @@ def _stage_depot_v040_substrate(sd: Any, work_repo: Path) -> dict[str, Any]:
         getattr(cert, "certificate_sha256", None)
         if cert is not None
         else cert_dict.get("certificate_sha256")
-    ) or _sha256_json(cert_dict)
+    )
+    cert_sha256_str = str(cert_sha256).strip() if isinstance(cert_sha256, str) else ""
+    if not cert_sha256_str and cert_dict:
+        cert_sha256_str = _sha256_json(cert_dict)
 
     depot.close()
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    substrate_ok = (
+        alg_value == (5, 8)
+        and cert_verified
+        and bool(cert_sha256_str)
+        and executor is not None
+    )
     return {
-        "status": "ok" if (alg_value == (5, 8) and cert_verified and executor is not None) else "failed",
+        "status": "ok" if substrate_ok else "failed",
         "latency_ms": latency_ms,
         "algebra_result": list(alg_value) if isinstance(alg_value, tuple) else alg_value,
         "depot_version": getattr(sd, "__version__", None),
         "proof_certificate": {
             "verified": cert_verified,
-            "certificate_sha256": cert_sha256,
+            "certificate_sha256": cert_sha256_str,
             "schema_version": cert_dict.get("schema_version", "StaticProofCertificateV1"),
         },
-        "sha256": cert_sha256,
+        "sha256": cert_sha256_str,
     }
 
 

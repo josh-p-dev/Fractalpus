@@ -996,6 +996,20 @@ def prepare_graduation(
     if prov_lower == "synthetic_test" or prov_lower not in {"live_execution", "live", "provenance_live"}:
         blocking_reasons.append("synthetic_provenance_rejected")
 
+    health_state = str(meta.get("health_state") or "healthy").strip().lower()
+    if health_state in {
+        "degraded",
+        "quarantined",
+        "retired",
+        "disabled",
+        "inactive",
+        "broken",
+        "failed",
+    }:
+        blocking_reasons.append(f"unhealthy_state:{health_state}")
+    if str(meta.get("last_deopt_code") or "").strip().upper() == "SCHEMA_ABI_MISMATCH":
+        blocking_reasons.append("deopt_abi_mismatch")
+
     rail_violations = _check_immutable_rails(meta)
     blocking_reasons.extend(rail_violations)
 

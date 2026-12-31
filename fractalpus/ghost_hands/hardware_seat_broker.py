@@ -177,7 +177,7 @@ class HardwareSeatBroker:
         self._world_state: dict[str, WorldStateEntry] = {}
         self._revision = 0
         self._dispatch_log: list[dict[str, Any]] = []
-        self._reaper: OrphanHwndHdeskSweeper | None = None
+        self._sweeper: OrphanHwndHdeskSweeper | None = None
         self._state_path = Path(state_path) if state_path is not None else None
         if self._state_path is not None and self._state_path.exists():
             self._load_state_locked()
@@ -294,7 +294,7 @@ class HardwareSeatBroker:
     def reap_leaked_seats(
         self,
         *,
-        reaper: OrphanHwndHdeskSweeper | None = None,
+        sweeper: OrphanHwndHdeskSweeper | None = None,
         stale_ttl_ms: float | None = None,
         now_ms: int | None = None,
         pid_liveness_probe: Callable[[int], bool] | None = None,
@@ -307,19 +307,19 @@ class HardwareSeatBroker:
             OrphanWindowRecord,
         )
 
-        if reaper is not None:
-            active_reaper = reaper
+        if sweeper is not None:
+            active_sweeper = sweeper
         elif pid_liveness_probe is not None or focus_guard is not None:
-            active_reaper = OrphanHwndHdeskSweeper(
+            active_sweeper = OrphanHwndHdeskSweeper(
                 pid_liveness_probe=pid_liveness_probe,
                 focus_guard=focus_guard,
             )
         else:
-            if self._reaper is None:
-                self._reaper = OrphanHwndHdeskSweeper()
-            active_reaper = self._reaper
+            if self._sweeper is None:
+                self._sweeper = OrphanHwndHdeskSweeper()
+            active_sweeper = self._sweeper
 
-        probe = pid_liveness_probe or active_reaper._pid_liveness_probe
+        probe = pid_liveness_probe or active_sweeper._pid_liveness_probe
         effective_now_ms = _now_ms() if now_ms is None else int(now_ms)
 
         with self._lock:
@@ -354,7 +354,7 @@ class HardwareSeatBroker:
             else:
                 retained_ids.append(lease.seat_id)
 
-        orphan_report = active_reaper.reap_sweep(
+        orphan_report = active_sweeper.reap_sweep(
             orphan_windows=orphan_windows,
             stale_hdesks=stale_hdesks,
             now_ms=effective_now_ms,
@@ -363,7 +363,7 @@ class HardwareSeatBroker:
 
         reaped_ids: list[str] = []
         for lease in leaked_leases:
-            if not active_reaper.is_protected_desktop(lease.desktop_name):
+            if not active_sweeper.is_protected_desktop(lease.desktop_name):
                 self.release_seat(lease.seat_id)
                 reaped_ids.append(lease.seat_id)
             else:

@@ -152,7 +152,7 @@ GHOST_HANDS_NOT_READY_HINT = (
     "or launch a CDP browser to run fractalpus hands (desktop|act|browse|status)."
 )
 
-_CUL_MODULE_NAMES = (
+_GHOST_HANDS_MODULE_NAMES = (
     "desktop_matrix", "ghost_hands", "tier_policy", "real_browser_bridge",
     "web_swarm", "native_bridge", "cdp_channel", "hybrid_dispatch", "modality_router",
 )
@@ -476,7 +476,7 @@ def _discover_modules() -> dict[str, bool]:
     if "fractalpus.ghost_hands" in sys.modules:
         import importlib.util
 
-        for name in _CUL_MODULE_NAMES:
+        for name in _GHOST_HANDS_MODULE_NAMES:
             try:
                 result[name] = importlib.util.find_spec(f"fractalpus.ghost_hands.{name}") is not None
             except (ImportError, ModuleNotFoundError, ValueError):
@@ -484,7 +484,7 @@ def _discover_modules() -> dict[str, bool]:
         return result
 
     pkg_dir = Path(__file__).resolve().parent
-    for name in _CUL_MODULE_NAMES:
+    for name in _GHOST_HANDS_MODULE_NAMES:
         try:
             present = (pkg_dir / f"{name}.py").is_file() or (pkg_dir / name / "__init__.py").is_file()
         except OSError:

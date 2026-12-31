@@ -70,7 +70,7 @@ __all__ = [
     "is_hosted_jev_configured",
     "GhostHandsTier",
     "GhostHandsRouteStats",
-    "CulRouteResult",
+    "GhostHandsRouteResult",
     "GhostHandsModalityRouter",
     "make_modality_router_adapters",
     "build_ghost_hands_facade",
@@ -432,7 +432,7 @@ class GhostHandsRouteStats:
 
 
 @dataclass
-class CulRouteResult:
+class GhostHandsRouteResult:
     """Result returned by :meth:`GhostHandsModalityRouter.route`."""
 
     selected_tier: GhostHandsTier | None
@@ -597,7 +597,7 @@ class GhostHandsModalityRouter:
         surface: str = "browser",
         prefer_vision_s1: bool | None = None,
         _prechecked_policy: bool = False,
-    ) -> CulRouteResult:
+    ) -> GhostHandsRouteResult:
         """Route *query* across deterministic Tiers 0-2 and optional paid Tier 3."""
         consumer_id = "fractalpus.ghost_hands.ghost_hands.modality_consumer"
         activation_mechanism = "fractalpus/ghost_hands/ghost_hands.py:act_universal"
@@ -700,7 +700,7 @@ class GhostHandsModalityRouter:
         surface: str = "browser",
         prefer_vision_s1: bool | None = None,
         _prechecked_policy: bool = False,
-    ) -> CulRouteResult:
+    ) -> GhostHandsRouteResult:
         """Internal routing implementation wrapped by :meth:`route`."""
         stats = GhostHandsRouteStats()
         self._set_last_stats(stats)
@@ -823,7 +823,7 @@ class GhostHandsModalityRouter:
                         stats.escalation_reason = reason_str
                         pending_dom_url = target_url
                     elif not _completed_fetch(engine_res, target_url):
-                        return CulRouteResult(
+                        return GhostHandsRouteResult(
                             None, None, stats, error=GhostHandsError("Unverified Blood browser response")
                         )
                     else:
@@ -832,7 +832,7 @@ class GhostHandsModalityRouter:
                         stats.tier01_engine_calls += 1
                         stats.attempts += 1
                         stats.selected_tier = GhostHandsTier.CACHED_LOCATOR
-                        return CulRouteResult(GhostHandsTier.CACHED_LOCATOR, engine_res, stats)
+                        return GhostHandsRouteResult(GhostHandsTier.CACHED_LOCATOR, engine_res, stats)
 
         min_conf = (
             self.default_min_confidence
@@ -850,7 +850,7 @@ class GhostHandsModalityRouter:
         )
         vision_attempted = False
 
-        def _try_vision_tier(*, first_class: bool = False) -> CulRouteResult | None:
+        def _try_vision_tier(*, first_class: bool = False) -> GhostHandsRouteResult | None:
             nonlocal last_error, vision_attempted
             if not (allow_vision and self.vision_handler is not None) or vision_attempted:
                 return None
@@ -891,7 +891,7 @@ class GhostHandsModalityRouter:
                     raise
                 if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
                     last_error = exc
-                    return CulRouteResult(
+                    return GhostHandsRouteResult(
                         selected_tier=None,
                         value=None,
                         stats=stats,
@@ -982,7 +982,7 @@ class GhostHandsModalityRouter:
                     )
 
             stats.estimated_cost_usd = reported_cost
-            return CulRouteResult(
+            return GhostHandsRouteResult(
                 selected_tier=None if vision_unsuccessful else GhostHandsTier.VISION_FALLBACK,
                 value=value,
                 stats=stats,
@@ -1074,7 +1074,7 @@ class GhostHandsModalityRouter:
                         stats.demoted_to_cli_fs = True
                         stats.cerebellum_playbook_id = playbook_id
                         stats.selected_tier = GhostHandsTier.CACHED_LOCATOR
-                        return CulRouteResult(
+                        return GhostHandsRouteResult(
                             selected_tier=GhostHandsTier.CACHED_LOCATOR,
                             value=demoted_value,
                             stats=stats,
@@ -1153,7 +1153,7 @@ class GhostHandsModalityRouter:
                     )
                     stats.selected_tier = GhostHandsTier.CACHED_LOCATOR
                     stats.element_hit = True
-                    return CulRouteResult(
+                    return GhostHandsRouteResult(
                         selected_tier=GhostHandsTier.CACHED_LOCATOR,
                         value=value,
                         stats=stats,
@@ -1201,7 +1201,7 @@ class GhostHandsModalityRouter:
                         raise
                 else:
                     stats.selected_tier = GhostHandsTier.A11Y_TREE
-                    return CulRouteResult(
+                    return GhostHandsRouteResult(
                         selected_tier=GhostHandsTier.A11Y_TREE,
                         value=value,
                         stats=stats,
@@ -1255,7 +1255,7 @@ class GhostHandsModalityRouter:
                         if allow_vision:
                             stats.escalations += 1
                         else:
-                            return CulRouteResult(
+                            return GhostHandsRouteResult(
                                 selected_tier=None,
                                 value=None,
                                 stats=stats,
@@ -1268,7 +1268,7 @@ class GhostHandsModalityRouter:
                     if pending_dom_url is not None:
                         escalate, _ = _extract_engine_escalation(value)
                         if escalate or not _completed_fetch(value, pending_dom_url):
-                            return CulRouteResult(
+                            return GhostHandsRouteResult(
                                 None, None, stats, error=GhostHandsError("Unverified Tier-2 browser response")
                             )
                         if not stats.tier_affinity_hit and getattr(
@@ -1281,7 +1281,7 @@ class GhostHandsModalityRouter:
                         stats.engine_tier = "chrome_tier2"
                         stats.tier2_engine_calls += 1
                     stats.selected_tier = GhostHandsTier.STRUCTURED_DOM
-                    return CulRouteResult(
+                    return GhostHandsRouteResult(
                         selected_tier=GhostHandsTier.STRUCTURED_DOM,
                         value=value,
                         stats=stats,
@@ -1328,7 +1328,7 @@ class GhostHandsModalityRouter:
                         if allow_vision:
                             stats.escalations += 1
                         else:
-                            return CulRouteResult(
+                            return GhostHandsRouteResult(
                                 selected_tier=None,
                                 value=None,
                                 stats=stats,
@@ -1339,7 +1339,7 @@ class GhostHandsModalityRouter:
                         raise
                 else:
                     stats.selected_tier = GhostHandsTier.STRUCTURED_DOM
-                    return CulRouteResult(
+                    return GhostHandsRouteResult(
                         selected_tier=GhostHandsTier.STRUCTURED_DOM,
                         value=value,
                         stats=stats,
@@ -1352,7 +1352,7 @@ class GhostHandsModalityRouter:
         if vision_res is not None:
             return vision_res
 
-        return CulRouteResult(
+        return GhostHandsRouteResult(
             selected_tier=None,
             value=None,
             stats=stats,
@@ -1377,7 +1377,7 @@ class GhostHandsModalityRouter:
         action: str | None = None,
         surface: str = "browser",
         prefer_vision_s1: bool | None = None,
-    ) -> CulRouteResult:
+    ) -> GhostHandsRouteResult:
         """Async wrapper running :meth:`route` in a worker thread."""
         return await asyncio.to_thread(
             self.route,

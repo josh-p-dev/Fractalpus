@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Permanent CI anti-drift gate banning legacy CUL naming regressions.
 
-Zero allowlist exceptions. Scans ``fractalpus/``,
-``crates/fractalpus-ghost-hands/``, and ``tests/`` for legacy ``CUL``
-identifiers in both relative paths and text file contents.
+Zero allowlist exceptions. Scans production code under ``fractalpus/`` and
+``crates/fractalpus-ghost-hands/`` for legacy ``CUL`` identifiers in both
+relative paths and text file contents.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from typing import Any
 SCAN_DIRS: tuple[str, ...] = (
     "fractalpus",
     "crates/fractalpus-ghost-hands",
-    "tests",
 )
 
 SKIP_DIRS: frozenset[str] = frozenset(

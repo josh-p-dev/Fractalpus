@@ -257,9 +257,9 @@ def _discover_ghost_hands_cli(explicit_path: Path | None = None) -> Path | None:
         return explicit_path if explicit_path.exists() else None
 
     with contextlib.suppress(ImportError, OSError, RuntimeError):
-        from fractalpus.ghost_hands.desktop_matrix import discover_cul_cli
+        from fractalpus.ghost_hands.desktop_matrix import discover_ghost_hands_cli
 
-        discovered = discover_cul_cli()
+        discovered = discover_ghost_hands_cli()
         if discovered is not None and Path(discovered).exists():
             return Path(discovered)
 

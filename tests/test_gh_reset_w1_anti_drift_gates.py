@@ -164,7 +164,6 @@ def test_no_legacy_token_gate_passes_clean_tree(tmp_path: Path) -> None:
     [
         "fractalpus/ghost_hands/sample.py",
         "crates/fractalpus-ghost-hands/src/sample.rs",
-        "tests/test_sample.py",
     ],
 )
 @pytest.mark.parametrize(

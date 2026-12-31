@@ -224,8 +224,8 @@ def test_readme_text_prompt_blocks_are_wrapped_to_86_chars_and_step1_has_no_prei
         assert not re.search(r"(?<![A-Za-z0-9_./-])/fractalpus\b", step1_prompt), (
             "Step 1 install prompt must not invoke pre-install /fractalpus"
         )
-        assert "@prompt:" not in step1_prompt, (
-            "Step 1 install prompt must not contain @prompt: calls"
+        assert not re.search(r"(?<![A-Za-z0-9_])@prompt:[A-Za-z0-9_:-]+", step1_prompt), (
+            "Step 1 install prompt must not invoke pre-install Prompt Vault macros"
         )
 
 

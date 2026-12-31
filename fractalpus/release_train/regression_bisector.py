@@ -88,8 +88,17 @@ def _evaluate_predicate(
     if callable(predicate):
         raw = predicate(worktree_path)
         if isinstance(raw, tuple):
-            passed = bool(raw[0])
-            exit_code = int(raw[1])
+            if (
+                len(raw) != 2
+                or not isinstance(raw[0], bool)
+                or not isinstance(raw[1], int)
+                or isinstance(raw[1], bool)
+            ):
+                raise ValueError(
+                    "callable predicate tuple result must be (bool, int)"
+                )
+            passed = raw[0]
+            exit_code = raw[1]
         else:
             passed = bool(raw)
             exit_code = 0 if passed else 1
@@ -150,6 +159,7 @@ def bisect_regression(
 
     if timeout_seconds is not None and (
         isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
         or not math.isfinite(float(timeout_seconds))
         or float(timeout_seconds) <= 0.0
     ):

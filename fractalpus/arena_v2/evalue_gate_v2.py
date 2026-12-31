@@ -419,6 +419,21 @@ class AxisSpec:
         w = _validate_finite_float("weight", self.weight)
         if w <= 0.0:
             raise ValueError(f"weight for axis {self.name!r} must be > 0, got {self.weight!r}")
+        margin_f = _validate_finite_float("margin", self.margin)
+        if not (-1.0 < margin_f < 1.0):
+            raise ValueError(
+                f"margin for axis {self.name!r} must be in (-1, 1), got {self.margin!r}"
+            )
+        reg_tol_f = _validate_finite_float("regression_tolerance", self.regression_tolerance)
+        if not (0.0 <= reg_tol_f < 1.0):
+            raise ValueError(
+                f"regression_tolerance for axis {self.name!r} must be in [0, 1), "
+                f"got {self.regression_tolerance!r}"
+            )
+        if self.scale is not None:
+            scale_f = _validate_finite_float("scale", self.scale)
+            if scale_f <= 0.0:
+                raise ValueError(f"scale for axis {self.name!r} must be > 0, got {self.scale!r}")
         if self.hard_floor is not None:
             _validate_finite_float("hard_floor", self.hard_floor)
 
@@ -687,7 +702,12 @@ class MultiMetricEValueGateV2:
         prom_family = self.alpha if self.one_sided else half_alpha
         reg_family = half_alpha
         if self.alpha_spending == "weighted":
-            total_w = sum(spec.weight for spec in self._specs.values())
+            total_w = sum(
+                _validate_finite_float(f"weight[{spec.name}]", spec.weight)
+                for spec in self._specs.values()
+            )
+            if not math.isfinite(total_w) or total_w <= 0.0:
+                raise ValueError(f"total axis weight must be finite and > 0, got {total_w!r}")
             return {
                 name: (
                     prom_family * (spec.weight / total_w),
@@ -711,6 +731,14 @@ class MultiMetricEValueGateV2:
         reg_alphas = {name: reg_family / float(m - idx) for idx, name in enumerate(reg_order)}
         return {name: (prom_alphas[name], reg_alphas[name]) for name in self._specs}
 
+    def _is_valid_evalue(self, value: Any) -> bool:
+        return (
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(float(value))
+            and float(value) >= 0.0
+        )
+
     def _holm_crossed(
         self,
         alphas: Mapping[str, tuple[float, float]],
@@ -718,11 +746,18 @@ class MultiMetricEValueGateV2:
         is_promote: bool,
     ) -> dict[str, bool]:
         """Apply sequential Holm step-down stopping, halting on first non-crossing rank."""
+
+        def _sort_key(n: str) -> float:
+            raw = (
+                self._martingales[n].e_promote
+                if is_promote
+                else self._martingales[n].e_regress
+            )
+            return float(raw) if self._is_valid_evalue(raw) else -1.0
+
         order = sorted(
             self._specs.keys(),
-            key=(lambda n: self._martingales[n].e_promote)
-            if is_promote
-            else (lambda n: self._martingales[n].e_regress),
+            key=_sort_key,
             reverse=True,
         )
         crossed: dict[str, bool] = {}
@@ -735,7 +770,10 @@ class MultiMetricEValueGateV2:
                 if is_promote
                 else self._martingales[name].e_regress
             )
-            if not stopped and val >= thresh:
+            if not self._is_valid_evalue(val):
+                crossed[name] = not is_promote
+                stopped = True
+            elif not stopped and val >= thresh:
                 crossed[name] = True
             else:
                 stopped = True
@@ -758,10 +796,10 @@ class MultiMetricEValueGateV2:
 
         for name, verdict in axis_verdicts.items():
             spec = self._specs[name]
-            if not math.isfinite(verdict.e_promote) or verdict.e_promote < 0.0:
+            if not self._is_valid_evalue(verdict.e_promote):
                 any_regression = True
                 reasons.append(f"invalid_evalue:{name}:e_promote={verdict.e_promote!r}")
-            if not math.isfinite(verdict.e_regress) or verdict.e_regress < 0.0:
+            if not self._is_valid_evalue(verdict.e_regress):
                 any_regression = True
                 reasons.append(f"invalid_evalue:{name}:e_regress={verdict.e_regress!r}")
             if verdict.hard_floor_violated:
@@ -813,8 +851,8 @@ class MultiMetricEValueGateV2:
             a_prom, a_reg = alphas[name]
             thresh_prom = self._promote_threshold(a_prom)
             thresh_reg = 1.0 / a_reg
-            prom_valid = math.isfinite(mg.e_promote) and mg.e_promote >= 0.0
-            reg_valid = math.isfinite(mg.e_regress) and mg.e_regress >= 0.0
+            prom_valid = self._is_valid_evalue(mg.e_promote)
+            reg_valid = self._is_valid_evalue(mg.e_regress)
             prom_crossed = (
                 False
                 if not prom_valid

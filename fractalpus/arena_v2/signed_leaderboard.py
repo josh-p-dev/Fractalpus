@@ -118,8 +118,8 @@ def _resolve_signing_key(signing_key: str | None) -> str | None:
 
 
 def _validate_finite(name: str, value: float) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite number, not bool: {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
     fval = float(value)
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite, got {value!r}")
@@ -453,8 +453,14 @@ class SignedLeaderboardEntry:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SignedLeaderboardEntry:
+        raw_index = data["entry_index"]
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+            raise ValueError(f"entry_index must be an int, got {raw_index!r}")
+        raw_hmac = data.get("hmac_sha256")
+        if raw_hmac is not None and not isinstance(raw_hmac, str):
+            raise ValueError(f"hmac_sha256 must be a string or None, got {raw_hmac!r}")
         return cls(
-            entry_index=int(data["entry_index"]),
+            entry_index=raw_index,
             release_tag=str(data["release_tag"]),
             commit_sha=str(data["commit_sha"]),
             recorded_utc=str(data["recorded_utc"]),
@@ -463,11 +469,7 @@ class SignedLeaderboardEntry:
             evidence_class=str(data["evidence_class"]),
             prev_hash=str(data["prev_hash"]),
             entry_hash=str(data["entry_hash"]),
-            hmac_sha256=(
-                str(data["hmac_sha256"])
-                if data.get("hmac_sha256") is not None
-                else None
-            ),
+            hmac_sha256=raw_hmac,
         )
 
 

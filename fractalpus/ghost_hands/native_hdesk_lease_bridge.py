@@ -61,12 +61,16 @@ def classify_hdesk_lease(
     duplicate: bool = False,
 ) -> str:
     """Deterministically classify a virtual desktop / HDESK lease."""
-    desktop_name = str(entry.get("desktop_name", ""))
-    if desktop_name in {"", "default", "Default"}:
+    desktop_name = str(entry.get("desktop_name", "")).strip()
+    if not desktop_name or desktop_name.lower() == "default":
         return "non_isolated_default_desktop"
     if not bool(entry.get("isolated", False)):
         return "not_isolated"
-    if int(entry.get("expires_at_ms", 0)) <= now_ms:
+    try:
+        expires_at_ms = int(entry.get("expires_at_ms", 0))
+    except (TypeError, ValueError):
+        return "ttl_expired"
+    if expires_at_ms <= now_ms:
         return "ttl_expired"
     if duplicate:
         return "duplicate_desktop"
@@ -83,20 +87,38 @@ def validate_hdesk_leases_python(
     seen_desktops: set[str] = set()
 
     for raw in leases:
+        if not isinstance(raw, dict):
+            rejected.append(
+                {
+                    "lease_id": "",
+                    "holder_cid": "",
+                    "desktop_name": "",
+                    "window_station": "",
+                    "isolated": False,
+                    "expires_at_ms": 0,
+                    "valid": False,
+                    "reason": "non_isolated_default_desktop",
+                }
+            )
+            continue
+        try:
+            expires_at_ms = int(raw.get("expires_at_ms", 0))
+        except (TypeError, ValueError):
+            expires_at_ms = 0
         entry = {
             "lease_id": str(raw.get("lease_id", "")),
             "holder_cid": str(raw.get("holder_cid", "")),
             "desktop_name": str(raw.get("desktop_name", "")),
             "window_station": str(raw.get("window_station", "")),
             "isolated": bool(raw.get("isolated", False)),
-            "expires_at_ms": int(raw.get("expires_at_ms", 0)),
+            "expires_at_ms": expires_at_ms,
         }
-        is_dup = entry["desktop_name"] in seen_desktops
+        is_dup = entry["desktop_name"].strip() in seen_desktops
         reason = classify_hdesk_lease(entry, now_ms, duplicate=is_dup)
         is_valid = reason == "isolated_valid"
         verdict = {**entry, "valid": is_valid, "reason": reason}
         if is_valid:
-            seen_desktops.add(entry["desktop_name"])
+            seen_desktops.add(entry["desktop_name"].strip())
             accepted.append(verdict)
         else:
             rejected.append(verdict)

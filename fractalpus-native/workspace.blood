@@ -59,6 +59,7 @@ Workspace {
     "pheromone_decay_s0",
     "lease_reap_s0",
     "yield_gate_s0",
+    "share_hit_s0",
   ],
   toolchain: "0.0.23",
 }

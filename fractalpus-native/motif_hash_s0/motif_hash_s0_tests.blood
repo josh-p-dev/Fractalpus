@@ -1,0 +1,16 @@
+namespace motif_hash_s0
+
+test "test_motif_hash_s0_health_entrypoint" {
+    let code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(["--health"])
+    }
+    assert(code == 0u8)
+}
+
+test "test_motif_hash_s0_fingerprint_entrypoint" {
+    let payload = "{\"motifs\":[{\"id\":\"m1\",\"steps\":[{\"action\":\"Run\",\"tool\":\"ruff\",\"params\":\"\"}]}]}"
+    let code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(["hash", payload])
+    }
+    assert(code == 0u8)
+}

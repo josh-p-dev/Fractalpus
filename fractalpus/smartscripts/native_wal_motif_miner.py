@@ -40,6 +40,9 @@ from fractalpus.smartscripts.ledger_bridge import (
     DEFAULT_USD_PER_1K_TOKENS,
     SAVINGS_PRICING_BASIS,
 )
+from fractalpus.smartscripts.native_motif_hash_bridge import (
+    evaluate_batch as _fingerprint_motif_batch,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
@@ -1812,3 +1815,8 @@ def build_roi_report(
         "ledger_path": receipt_bundle["ledger_path"],
         "elapsed_ms": elapsed_ms,
     }
+
+
+def fingerprint_motifs_batch(motifs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Delegate motif sequence fingerprinting/grouping to ``motif_hash_s0``."""
+    return _fingerprint_motif_batch({"motifs": list(motifs)})

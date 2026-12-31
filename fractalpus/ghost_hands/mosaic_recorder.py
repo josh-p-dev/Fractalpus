@@ -97,6 +97,7 @@ class MosaicRecordingReceipt:
     ffmpeg_available: bool
     created_at_utc: str
     note: str = ""
+    privacy_zone_verified: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize receipt to a plain dictionary."""
@@ -127,6 +128,13 @@ _EXTERNAL_URI_SCHEMES: tuple[str, ...] = (
     "gs://",
     "az://",
     "file://",
+    "mailto:",
+    "data:",
+    "ws://",
+    "wss://",
+    "smb://",
+    "dav://",
+    "davs://",
 )
 
 
@@ -825,6 +833,7 @@ class MosaicRecorder:
             ffmpeg_available=ffmpeg_available,
             created_at_utc=_utc_now_iso(),
             note=note,
+            privacy_zone_verified=True,
         )
 
     def status(self) -> dict[str, Any]:

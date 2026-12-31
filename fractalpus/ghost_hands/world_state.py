@@ -40,6 +40,15 @@ def _validate_bbox_int(name: str, value: Any) -> int:
     return int(value)
 
 
+def _validate_non_empty_str(name: str, value: Any) -> str:
+    """Validate that *value* is a non-empty, non-whitespace string."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be str, got {type(value).__name__}")
+    if not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
 def _validate_finite_float(
     name: str,
     value: Any,
@@ -465,6 +474,11 @@ class WorldStateFabric:
         min_epoch: int | None = None,
     ) -> WorldStateEntry | None:
         """Look up a fresh, non-stale entry for (surface_key, intent)."""
+        validated_max_age_s = (
+            _validate_finite_float("max_age_s", max_age_s, min_value=0.0)
+            if max_age_s is not None
+            else None
+        )
         started = time.perf_counter()
         now = time.time()
         key = (surface_key, intent)
@@ -493,11 +507,8 @@ class WorldStateFabric:
                 or (entry.expires_at is not None and not _is_valid_epoch(entry.expires_at))
                 or entry.is_expired(now)
                 or (
-                    max_age_s is not None
-                    and (
-                        not _is_valid_epoch(max_age_s)
-                        or (now - entry.updated_at) > max_age_s
-                    )
+                    validated_max_age_s is not None
+                    and (now - entry.updated_at) > validated_max_age_s
                 )
                 or (
                     frame_hash is not None
@@ -552,6 +563,9 @@ class WorldStateFabric:
         epoch: int | None = None,
     ) -> WorldStateEntry:
         """Persist a newly discovered UI target and index it for Gear-0 lookup."""
+        surface_key = _validate_non_empty_str("surface_key", surface_key)
+        intent = _validate_non_empty_str("intent", intent)
+        agent_id = _validate_non_empty_str("agent_id", agent_id)
         now = time.time()
         bbox = _normalize_bbox(target_bbox)
         validated_confidence = _validate_finite_float(
@@ -858,6 +872,96 @@ class WorldStateFabric:
             self._conn.close()
 
 
+def _extract_snapshot_elements(
+    snapshot: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Extract a list of element dicts from a read-only grounding snapshot."""
+    if snapshot is None:
+        return []
+    if isinstance(snapshot, Mapping):
+        raw = snapshot.get("elements", ())
+    elif isinstance(snapshot, Sequence) and not isinstance(snapshot, (str, bytes)):
+        raw = snapshot
+    else:
+        raise TypeError(
+            f"Grounding snapshot must be a mapping, sequence, or None, got {type(snapshot).__name__}"
+        )
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise TypeError(
+            f"Grounding snapshot elements must be a sequence, got {type(raw).__name__}"
+        )
+    return [dict(item) for item in raw if isinstance(item, Mapping)]
+
+
+def _element_diff_key(element: Mapping[str, Any], index: int) -> str:
+    """Compute a generic, app-agnostic identity key for a grounding element."""
+    for field_name in ("id", "key", "name", "label"):
+        val = element.get(field_name)
+        if isinstance(val, str) and val.strip():
+            return f"{field_name}:{val}"
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return f"{field_name}:{val}"
+    return f"__index__:{index}"
+
+
+def _index_snapshot_elements(
+    elements: Sequence[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Index snapshot elements by generic key with deterministic duplicate suffixes."""
+    indexed: dict[str, dict[str, Any]] = {}
+    counts: dict[str, int] = {}
+    for idx, elem in enumerate(elements):
+        base_key = _element_diff_key(elem, idx)
+        occ = counts.get(base_key, 0)
+        counts[base_key] = occ + 1
+        key = base_key if occ == 0 else f"{base_key}#{occ}"
+        indexed[key] = elem
+    return indexed
+
+
+def diff_grounding_snapshots(
+    before: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    after: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    """Compute added, removed, and changed elements between two read-only snapshots."""
+    before_index = _index_snapshot_elements(_extract_snapshot_elements(before))
+    after_index = _index_snapshot_elements(_extract_snapshot_elements(after))
+
+    added = [elem for key, elem in after_index.items() if key not in before_index]
+    removed = [elem for key, elem in before_index.items() if key not in after_index]
+    changed: list[dict[str, Any]] = []
+    unchanged_count = 0
+
+    for key, before_elem in before_index.items():
+        if key not in after_index:
+            continue
+        after_elem = after_index[key]
+        if before_elem == after_elem:
+            unchanged_count += 1
+        else:
+            changed_fields = sorted(
+                k
+                for k in set(before_elem) | set(after_elem)
+                if before_elem.get(k) != after_elem.get(k)
+            )
+            changed.append(
+                {
+                    "key": key,
+                    "before": before_elem,
+                    "after": after_elem,
+                    "changed_fields": changed_fields,
+                }
+            )
+
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged_count": unchanged_count,
+        "has_changes": bool(added or removed or changed),
+    }
+
+
 SharedWorldState = WorldStateFabric
 
 __all__ = [
@@ -865,4 +969,5 @@ __all__ = [
     "WorldStateEntry",
     "WorldStateFabric",
     "WorldStateTelemetry",
+    "diff_grounding_snapshots",
 ]

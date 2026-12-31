@@ -8,13 +8,13 @@ permuted-block randomization and a fail-closed effectiveness gate.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import random
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fractalpus.epistemic.reopen_triggers import utc_now_iso
@@ -39,7 +39,7 @@ def _emit_epistemic_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError):
         return None
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     contract = {
@@ -74,7 +74,7 @@ def _emit_epistemic_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, ValueError, TypeError, RuntimeError):
         return None
 
 ARMS: tuple[str, ...] = (
@@ -126,11 +126,20 @@ class TrialAssignment:
         arm = str(data["arm"])
         if arm not in ARMS:
             raise ValueError(f"Unknown arm {arm!r}; expected one of {ARMS}")
+        opportunity_id = str(data["opportunity_id"]).strip()
+        if not opportunity_id:
+            raise ValueError("opportunity_id must be non-empty")
+        opportunity_class = str(data["opportunity_class"]).strip()
+        if not opportunity_class:
+            raise ValueError("opportunity_class must be non-empty")
+        block_index = int(data["block_index"])
+        if block_index < 0:
+            raise ValueError("block_index must be nonnegative")
         return cls(
-            opportunity_id=str(data["opportunity_id"]),
-            opportunity_class=str(data["opportunity_class"]),
+            opportunity_id=opportunity_id,
+            opportunity_class=opportunity_class,
             arm=arm,
-            block_index=int(data["block_index"]),
+            block_index=block_index,
             assigned_utc=str(data.get("assigned_utc", utc_now_iso())),
         )
 
@@ -163,6 +172,15 @@ class TrialOutcome:
             raise ValueError("P3 benefits and costs must be finite")
         if self.interruption_cost < 0:
             raise ValueError("interruption_cost must be nonnegative")
+        if self.effective and (
+            self.dry_run
+            or self.synthetic
+            or not self.decision_changed
+            or not self.beneficial_outcome_verified
+            or self.gross_benefit <= 0.0
+            or (self.gross_benefit - self.interruption_cost) <= 0.0
+        ):
+            raise ValueError("effective=True violates fail-closed P3 outcome invariants")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,10 +203,13 @@ class TrialOutcome:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TrialOutcome:
+        arm = str(data["arm"])
+        if arm not in ARMS:
+            raise ValueError(f"Unknown arm {arm!r}; expected one of {ARMS}")
         return cls(
             opportunity_id=str(data["opportunity_id"]),
             opportunity_class=str(data["opportunity_class"]),
-            arm=str(data["arm"]),
+            arm=arm,
             decision_changed=bool(data["decision_changed"]),
             beneficial_outcome_verified=bool(data["beneficial_outcome_verified"]),
             gross_benefit=float(data["gross_benefit"]),
@@ -236,7 +257,7 @@ class P3Verdict:
 
 
 def _block_permutation(seed: int, block_index: int) -> list[str]:
-    digest = hashlib.sha256(f"{seed}|{block_index}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"{seed}|{block_index}".encode()).digest()
     rng = random.Random(int.from_bytes(digest[:8], "big"))
     arms = list(ARMS)
     rng.shuffle(arms)

@@ -76,6 +76,12 @@ class SubsystemTelemetry:
     last_classification: str
     consecutive_failures: int
     backoff_level: int
+    p95_ms: float = 0.0
+    p99_ms: float = 0.0
+    jitter_ms: float = 0.0
+    breach_rate: float = 0.0
+    consecutive_breaches: int = 0
+    anomaly_flags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -87,6 +93,7 @@ class _SubsystemState:
     breach_count: int = 0
     stale_count: int = 0
     consecutive_failures: int = 0
+    consecutive_breaches: int = 0
     circuit_state: str = CIRCUIT_CLOSED
     opened_at: float | None = None
     backoff_level: int = 0
@@ -94,14 +101,65 @@ class _SubsystemState:
     last_classification: str = CLASS_OK
 
 
-def _percentile_50(samples: deque[float]) -> float:
+def _percentile(samples: deque[float], quantile: float) -> float:
     if not samples:
         return 0.0
     ordered = sorted(samples)
-    mid = len(ordered) // 2
-    if len(ordered) % 2 == 1:
-        return round(ordered[mid], 3)
-    return round((ordered[mid - 1] + ordered[mid]) / 2.0, 3)
+    if len(ordered) == 1:
+        return round(ordered[0], 3)
+    pos = max(0.0, min(1.0, quantile)) * (len(ordered) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return round(ordered[lo], 3)
+    frac = pos - lo
+    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * frac, 3)
+
+
+def _percentile_50(samples: deque[float]) -> float:
+    return _percentile(samples, 0.5)
+
+
+def _jitter_ms(samples: deque[float]) -> float:
+    """Mean absolute consecutive delta across recorded monotonic samples."""
+    if len(samples) < 2:
+        return 0.0
+    it = iter(samples)
+    prev = next(it)
+    total = 0.0
+    count = 0
+    for val in it:
+        total += abs(val - prev)
+        prev = val
+        count += 1
+    return round(total / count, 3) if count else 0.0
+
+
+def _compute_anomaly_flags(
+    *,
+    budget_ms: float,
+    samples: deque[float],
+    jitter_ms: float,
+    breach_rate: float,
+    consecutive_breaches: int,
+    stale_count: int,
+    last_classification: str,
+    circuit_state: str,
+) -> list[str]:
+    flags: list[str] = []
+    if last_classification in (CLASS_SLOW_LIVE, CLASS_TIMEOUT) or breach_rate > 0.0:
+        flags.append("budget_breach")
+    if consecutive_breaches >= 2:
+        flags.append("consecutive_breach")
+    if len(samples) >= 2 and budget_ms > 0.0 and jitter_ms > budget_ms * 0.25:
+        flags.append("high_jitter")
+    if last_classification == CLASS_STALE_POST_RESTART or stale_count > 0:
+        flags.append("stale_post_restart")
+    if circuit_state == CIRCUIT_OPEN:
+        flags.append("circuit_open")
+    elif circuit_state == CIRCUIT_HALF_OPEN:
+        flags.append("circuit_half_open")
+    return flags
 
 
 def classify_latency(
@@ -172,6 +230,7 @@ class TickLatencyGuard:
     def _record_failure(self, state: _SubsystemState, now: float, *, count_breach: bool) -> None:
         if count_breach:
             state.breach_count += 1
+            state.consecutive_breaches += 1
         state.consecutive_failures += 1
         if state.circuit_state == CIRCUIT_HALF_OPEN:
             state.circuit_state = CIRCUIT_OPEN
@@ -187,6 +246,7 @@ class TickLatencyGuard:
 
     def _record_success(self, state: _SubsystemState) -> None:
         state.consecutive_failures = 0
+        state.consecutive_breaches = 0
         if state.circuit_state in (CIRCUIT_HALF_OPEN, CIRCUIT_OPEN):
             state.circuit_state = CIRCUIT_CLOSED
             state.opened_at = None
@@ -412,10 +472,27 @@ class TickLatencyGuard:
         with self._lock:
             state = self._get_state(subsystem)
             samples = state.samples
+            budget_ms = self.budget_for(subsystem)
+            jitter_ms = _jitter_ms(samples)
+            breach_rate = (
+                round(sum(1 for s in samples if s > budget_ms) / len(samples), 4)
+                if samples
+                else 0.0
+            )
+            anomaly_flags = _compute_anomaly_flags(
+                budget_ms=budget_ms,
+                samples=samples,
+                jitter_ms=jitter_ms,
+                breach_rate=breach_rate,
+                consecutive_breaches=state.consecutive_breaches,
+                stale_count=state.stale_count,
+                last_classification=state.last_classification,
+                circuit_state=state.circuit_state,
+            )
             return SubsystemTelemetry(
                 subsystem=subsystem,
-                budget_ms=self.budget_for(subsystem),
-                p50_ms=_percentile_50(samples),
+                budget_ms=budget_ms,
+                p50_ms=_percentile(samples, 0.5),
                 max_ms=round(max(samples), 3) if samples else 0.0,
                 last_ms=state.last_ms,
                 sample_count=len(samples),
@@ -426,6 +503,12 @@ class TickLatencyGuard:
                 last_classification=state.last_classification,
                 consecutive_failures=state.consecutive_failures,
                 backoff_level=state.backoff_level,
+                p95_ms=_percentile(samples, 0.95),
+                p99_ms=_percentile(samples, 0.99),
+                jitter_ms=jitter_ms,
+                breach_rate=breach_rate,
+                consecutive_breaches=state.consecutive_breaches,
+                anomaly_flags=anomaly_flags,
             )
 
     def all_telemetry(self) -> dict[str, SubsystemTelemetry]:

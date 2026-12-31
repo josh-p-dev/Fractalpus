@@ -8,12 +8,14 @@ families, and grounded specialist instructions for any repository.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import re
-from typing import Sequence
+from typing import Any
 
 CORE_WORKFLOW_ROLES: tuple[str, ...] = (
     "coordinator",
@@ -219,6 +221,114 @@ _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 _TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _EXT_RE = re.compile(r"\.[a-z0-9]{1,8}\b")
 _FORBIDDEN_REWORK_RE = re.compile(r"\bunspecified[_\s-]*rework\b", re.IGNORECASE)
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
+_POSIX_LOCAL_ABS_RE = re.compile(r"^/(?:Users|home|root|tmp|private/tmp|var/folders)/")
+
+
+def _is_machine_local_abs_path(value: str) -> bool:
+    """Return True if ``value`` looks like a machine-local absolute or UNC path."""
+    norm = value.replace("\\", "/").strip()
+    if not norm:
+        return False
+    if _WINDOWS_DRIVE_RE.match(norm):
+        return True
+    if norm.startswith("//"):
+        return True
+    if _POSIX_LOCAL_ABS_RE.match(norm):
+        return True
+    return False
+
+
+def _sanitize_evidence_path(path_str: str) -> str:
+    """Normalize to a repo-relative POSIX path, dropping machine-local absolutes."""
+    if not isinstance(path_str, str):
+        return ""
+    norm = path_str.replace("\\", "/").strip()
+    if not norm or _is_machine_local_abs_path(norm) or norm.startswith("/"):
+        return ""
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.strip("/")
+
+
+def validate_overlay_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed pure-stdlib validator for domain overlay / stack-signal payloads.
+
+    Raises ``ValueError`` on missing required keys, wrong types, non-finite
+    numeric values (``NaN``/``Inf``), empty identifiers, out-of-range
+    confidence, or machine-local absolute paths in ``evidence_files``.
+    """
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"overlay payload must be a mapping, got {type(payload).__name__}")
+
+    required = (
+        "domain",
+        "label",
+        "evidence_files",
+        "keywords",
+        "verification_invariants",
+        "confidence",
+    )
+    missing = [key for key in required if key not in payload]
+    if missing:
+        raise ValueError(f"overlay payload missing required keys: {', '.join(missing)}")
+
+    domain = payload["domain"]
+    if not isinstance(domain, str) or not domain.strip():
+        raise ValueError("overlay field 'domain' must be a non-empty string")
+    domain_slug = _slugify(domain)
+    if not domain_slug:
+        raise ValueError("overlay field 'domain' must contain alphanumeric characters")
+
+    label = payload["label"]
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError("overlay field 'label' must be a non-empty string")
+
+    raw_conf = payload["confidence"]
+    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+        raise ValueError(f"overlay field 'confidence' must be numeric, got {type(raw_conf).__name__}")
+    conf = float(raw_conf)
+    if not math.isfinite(conf):
+        raise ValueError(f"overlay field 'confidence' must be finite, got {raw_conf!r}")
+    if conf < 0.0 or conf > 1.0:
+        raise ValueError(f"overlay field 'confidence' must be in [0.0, 1.0], got {conf!r}")
+
+    def _validate_str_seq(field_name: str) -> list[str]:
+        raw = payload[field_name]
+        if not isinstance(raw, (list, tuple)):
+            raise ValueError(
+                f"overlay field '{field_name}' must be a list or tuple of strings"
+            )
+        items: list[str] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"overlay field '{field_name}[{idx}]' must be a non-empty string"
+                )
+            items.append(item.strip())
+        return items
+
+    evidence_raw = _validate_str_seq("evidence_files")
+    evidence_clean: list[str] = []
+    for idx, ev in enumerate(evidence_raw):
+        sanitized = _sanitize_evidence_path(ev)
+        if not sanitized:
+            raise ValueError(
+                f"overlay field 'evidence_files[{idx}]' must be a repo-relative POSIX path"
+            )
+        evidence_clean.append(sanitized)
+
+    keywords = _validate_str_seq("keywords")
+    invariants = _validate_str_seq("verification_invariants")
+
+    return {
+        "domain": domain_slug,
+        "label": label.strip(),
+        "evidence_files": tuple(sorted(set(evidence_clean))),
+        "keywords": tuple(dict.fromkeys(keywords)),
+        "verification_invariants": tuple(dict.fromkeys(invariants)),
+        "confidence": round(conf, 4),
+    }
 
 _GUARDRAIL_PHRASE = (
     "Stay strictly within owned globs; never expose secrets, bypass approvals, "
@@ -500,7 +610,10 @@ def _tokenize(text: str) -> list[str]:
 def _unique_sorted_evidence(paths: set[str] | list[str]) -> tuple[str, ...]:
     if not paths:
         return ()
-    return tuple(sorted(set(paths))[:_MAX_EVIDENCE_FILES])
+    cleaned = {sanitized for p in paths if (sanitized := _sanitize_evidence_path(p))}
+    if not cleaned:
+        return ()
+    return tuple(sorted(cleaned)[:_MAX_EVIDENCE_FILES])
 
 
 def _read_text_sample(path: Path) -> str:
@@ -1007,8 +1120,11 @@ def synthesize_domain_instructions(
             if inv_clean and inv_clean not in invariants:
                 invariants.append(inv_clean)
         for ev in sig.evidence_files[:3]:
-            if ev not in evidence:
-                evidence.append(ev)
+            ev_clean = _sanitize_evidence_path(ev)
+            if ev_clean and ev_clean not in evidence:
+                evidence.append(ev_clean)
+
+    evidence = sorted(set(evidence))
 
     if not invariants:
         builtin = _STACK_BY_DOMAIN.get(domain_slug)

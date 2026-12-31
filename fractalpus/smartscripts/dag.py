@@ -645,7 +645,15 @@ class DagNode:
                 f"Node '{self.id}': unsupported kind {self.kind!r}; "
                 f"expected one of {sorted(ALL_NODE_KINDS)}"
             )
+        if isinstance(self.depends_on, (str, bytes)) or not isinstance(self.depends_on, Iterable):
+            raise DagValidationError(
+                f"Node '{self.id}': depends_on must be a sequence of node ids, got {type(self.depends_on).__name__}"
+            )
         normalized_deps = tuple(dict.fromkeys(self.depends_on))
+        if self.id in normalized_deps:
+            raise DagValidationError(
+                f"DAG cycle detected: self-loop on node '{self.id}'"
+            )
         object.__setattr__(self, "depends_on", normalized_deps)
         object.__setattr__(self, "optional_stub", self.kind in OPTIONAL_NODE_KINDS)
         spec_copy = copy.deepcopy(dict(self.spec))
@@ -1051,11 +1059,27 @@ class DagNode:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DagNode:
+        if not isinstance(data, Mapping):
+            raise DagValidationError(
+                f"DagNode.from_dict expects a mapping, got {type(data).__name__}"
+            )
+        if "id" not in data or "kind" not in data:
+            raise DagValidationError("DagNode.from_dict requires both 'id' and 'kind' fields")
+        raw_deps = data.get("depends_on", ())
+        if isinstance(raw_deps, (str, bytes)) or not isinstance(raw_deps, Sequence):
+            raise DagValidationError(
+                f"Node '{data.get('id')}': 'depends_on' must be a sequence of strings"
+            )
+        raw_spec = data.get("spec", {})
+        if not isinstance(raw_spec, Mapping):
+            raise DagValidationError(
+                f"Node '{data.get('id')}': 'spec' must be a mapping"
+            )
         return cls(
             id=str(data["id"]),
             kind=str(data["kind"]),
-            depends_on=tuple(str(d) for d in data.get("depends_on", ())),
-            spec=dict(data.get("spec", {})),
+            depends_on=tuple(str(d) for d in raw_deps),
+            spec=dict(raw_spec),
             optional_stub=bool(data.get("optional_stub", False)),
         )
 
@@ -1087,6 +1111,10 @@ class DagPlan:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DagPlan:
+        if not isinstance(data, Mapping):
+            raise DagValidationError(
+                f"DagPlan.from_dict expects a mapping, got {type(data).__name__}"
+            )
         if "extends" in data or "mixins" in data:
             data = _maybe_resolve_inheritance(data)
         version = data.get("schema_version")
@@ -1094,7 +1122,11 @@ class DagPlan:
             raise DagValidationError(
                 f"Expected schema_version {PLAN_SCHEMA_VERSION!r}, got {version!r}"
             )
+        if "plan_id" not in data:
+            raise DagValidationError("DagPlan.from_dict requires 'plan_id'")
         raw_nodes = data.get("nodes", ())
+        if isinstance(raw_nodes, (str, bytes)) or not isinstance(raw_nodes, Sequence):
+            raise DagValidationError("DagPlan.from_dict requires 'nodes' to be a sequence")
         nodes = [DagNode.from_dict(item) for item in raw_nodes]
         return compile_dag(
             plan_id=str(data["plan_id"]),
@@ -1112,6 +1144,10 @@ def compile_dag(
     """Validate nodes, detect cycles with ``graphlib.TopologicalSorter``, and build a ``DagPlan``."""
     if not isinstance(plan_id, str) or not plan_id.strip():
         raise DagValidationError(f"plan_id must be a non-empty string, got {plan_id!r}")
+    if isinstance(nodes, (str, bytes)) or not isinstance(nodes, Sequence):
+        raise DagValidationError(
+            f"nodes must be a sequence of DagNode or mappings, got {type(nodes).__name__}"
+        )
 
     node_list: list[DagNode] = []
     by_id: dict[str, DagNode] = {}

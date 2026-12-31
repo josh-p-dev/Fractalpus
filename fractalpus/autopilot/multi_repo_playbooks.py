@@ -35,6 +35,9 @@ from fractalpus.autopilot.cross_os_proc import (
     is_pid_alive,
     reclaim_stale_lockfile,
 )
+from fractalpus.autopilot.native_play_lint_bridge import (
+    lint_playbook as _lint_playbook_spec,
+)
 
 try:
     import psutil  # type: ignore[import-untyped]
@@ -205,7 +208,11 @@ class FleetConcurrencyGovernor:
         """Evaluate live OS RAM, CPU, and 429 headroom for ``pending_repos``."""
         pending = max(0, int(pending_repos))
         ram_mb = self._ram_probe()
+        if ram_mb is not None and not math.isfinite(float(ram_mb)):
+            ram_mb = None
         cpu_pct = self._cpu_probe()
+        if cpu_pct is not None and not math.isfinite(float(cpu_pct)):
+            cpu_pct = None
         remaining = self.retry_after_remaining()
 
         if pending <= 0:
@@ -348,8 +355,11 @@ def triage_repo_prs(
         mergeable = rec.get("mergeable")
 
         age_hours: float | None = None
-        if isinstance(rec.get("age_hours"), (int, float)) and not isinstance(rec.get("age_hours"), bool):
-            age_hours = float(rec["age_hours"])
+        raw_age = rec.get("age_hours")
+        if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool):
+            candidate = float(raw_age)
+            if math.isfinite(candidate):
+                age_hours = candidate
         else:
             age_hours = _parse_iso_age_hours(rec.get("updated_at"), now_ts=now_ts)
 
@@ -653,6 +663,45 @@ def run_repo_playbooks(
         raise ValueError(f"Duplicate playbooks requested: {', '.join(duplicates)}")
     ctx = dict(context) if context is not None else {}
 
+    if "playbook_spec" in ctx and ctx["playbook_spec"] is not None:
+        playbook_spec = ctx["playbook_spec"]
+        if not isinstance(playbook_spec, Mapping):
+            return {
+                "ok": False,
+                "repo_dir": str(repo),
+                "playbooks_requested": list(selected),
+                "results": {},
+                "errors": {"playbook_spec": "playbook_spec must be a mapping"},
+            }
+        spec_repo = playbook_spec.get("repo_dir") or playbook_spec.get("repo_root")
+        if isinstance(spec_repo, (str, Path)) and str(spec_repo).strip():
+            norm = os.path.normcase if os.name == "nt" else (lambda p: p)
+            target_norm = norm(str(repo.expanduser().resolve()))
+            spec_norm = norm(str(Path(spec_repo).expanduser().resolve()))
+            if spec_norm != target_norm:
+                return {
+                    "ok": False,
+                    "repo_dir": str(repo),
+                    "playbooks_requested": list(selected),
+                    "results": {},
+                    "errors": {
+                        "playbook_spec": (
+                            f"cross-repo playbook_spec rejected: bound to {spec_repo!s}, "
+                            f"target is {repo!s}"
+                        )
+                    },
+                }
+        lint_receipt = _lint_playbook_spec(playbook_spec)
+        if not lint_receipt.get("valid"):
+            return {
+                "ok": False,
+                "repo_dir": str(repo),
+                "playbooks_requested": list(selected),
+                "results": {},
+                "errors": {"playbook_spec": "; ".join(lint_receipt.get("errors", []))},
+                "playbook_lint": lint_receipt,
+            }
+
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}
 
@@ -760,10 +809,15 @@ def run_fleet_playbooks(
                 errors.append(err)
 
     all_ok = len(errors) == 0 and all(bool(r.get("ok", False)) for r in results)
+    backpressure_active = wait_sec > 0.0 or snap.reason not in {
+        "unconstrained_headroom",
+        "no_pending_repos",
+    }
     return {
         "ok": all_ok,
         "repo_count": len(repos),
         "concurrency_used": concurrency,
+        "backpressure_active": backpressure_active,
         "resource_snapshot": snap.to_dict(),
         "rate_limit_wait_sec": wait_sec,
         "results": results,

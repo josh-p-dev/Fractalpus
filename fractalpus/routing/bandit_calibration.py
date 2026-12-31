@@ -278,12 +278,17 @@ def _extract_predicted_prob(row: Mapping[str, Any]) -> float | None:
     return None
 
 
-def _extract_cost_usd(row: Mapping[str, Any]) -> float:
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant rejected: {token}")
+
+
+def _extract_cost_usd(row: Mapping[str, Any]) -> float | None:
     for key in _COST_KEYS:
         if key in row and row[key] is not None:
             parsed = _safe_float(row[key])
-            if parsed is not None:
-                return parsed
+            if parsed is None or not math.isfinite(parsed) or parsed < 0.0:
+                return None
+            return parsed
     return 0.0
 
 
@@ -296,6 +301,8 @@ def parse_observation_row(row: Mapping[str, Any]) -> CalibrationObservation | No
     merged = _extract_merged(row, passed)
     predicted_prob = _extract_predicted_prob(row)
     cost_usd = _extract_cost_usd(row)
+    if cost_usd is None:
+        return None
     return CalibrationObservation(
         arm_id=arm_id,
         passed=passed,
@@ -327,7 +334,7 @@ def load_calibration_observations(
             continue
         total_rows += 1
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, parse_constant=_reject_json_constant)
         except ValueError:
             malformed_rows += 1
             continue
@@ -385,9 +392,38 @@ def evaluate_observations(
     brier_threshold: float = 0.25,
 ) -> CalibrationReport:
     """Compute closed-loop posterior calibration metrics over an observation sequence."""
-    n_bins = max(1, int(num_bins))
-    alpha_0 = max(1e-6, float(prior_alpha))
-    beta_0 = max(1e-6, float(prior_beta))
+    if isinstance(num_bins, bool) or not isinstance(num_bins, int) or num_bins < 1:
+        raise ValueError("num_bins must be a positive integer")
+    if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 0:
+        raise ValueError("min_samples must be a non-negative integer")
+    if (
+        isinstance(prior_alpha, bool)
+        or not math.isfinite(float(prior_alpha))
+        or float(prior_alpha) <= 0.0
+    ):
+        raise ValueError("prior_alpha must be a finite positive float")
+    if (
+        isinstance(prior_beta, bool)
+        or not math.isfinite(float(prior_beta))
+        or float(prior_beta) <= 0.0
+    ):
+        raise ValueError("prior_beta must be a finite positive float")
+    if (
+        isinstance(ece_threshold, bool)
+        or not math.isfinite(float(ece_threshold))
+        or float(ece_threshold) < 0.0
+    ):
+        raise ValueError("ece_threshold must be a finite non-negative float")
+    if (
+        isinstance(brier_threshold, bool)
+        or not math.isfinite(float(brier_threshold))
+        or float(brier_threshold) < 0.0
+    ):
+        raise ValueError("brier_threshold must be a finite non-negative float")
+
+    n_bins = num_bins
+    alpha_0 = float(prior_alpha)
+    beta_0 = float(prior_beta)
     n_obs = len(observations)
     effective_total = total_rows if total_rows is not None else n_obs
 
@@ -427,6 +463,23 @@ def evaluate_observations(
     total_cost = 0.0
 
     for obs in observations:
+        if not isinstance(obs.arm_id, str) or not obs.arm_id.strip():
+            raise ValueError("observation.arm_id must be a non-empty string")
+        if not isinstance(obs.passed, bool) or not isinstance(obs.merged, bool):
+            raise TypeError("observation.passed and observation.merged must be bool")
+        if obs.predicted_prob is not None and (
+            isinstance(obs.predicted_prob, bool)
+            or not math.isfinite(float(obs.predicted_prob))
+            or not (0.0 <= float(obs.predicted_prob) <= 1.0)
+        ):
+            raise ValueError("observation.predicted_prob must be a finite float in [0.0, 1.0]")
+        if (
+            isinstance(obs.cost_usd, bool)
+            or not math.isfinite(float(obs.cost_usd))
+            or float(obs.cost_usd) < 0.0
+        ):
+            raise ValueError("observation.cost_usd must be a finite non-negative float")
+
         state = arm_state.get(obs.arm_id)
         if state is None:
             state = {

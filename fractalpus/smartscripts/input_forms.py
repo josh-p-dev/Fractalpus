@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=ask_question form builder invoked via CLI and commands expiry=2027-06-30
 """Auto-generated Antigravity native ``ask_question`` input forms for SmartScripts.
 
 Inspects a SmartScript's parameter schema from catalog JSON packs,
@@ -559,6 +560,8 @@ def _extract_runtime_choice_specs(manifest: Mapping[str, Any]) -> list[dict[str,
             continue
         if not all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in values):
             continue
+        if any(isinstance(v, str) and not v.strip() for v in values):
+            continue
         if _contains_secret_value(values):
             continue
         if raw_key in _RUNTIME_CHOICE_KEY_MAP:
@@ -589,9 +592,13 @@ def validate_ask_question_payload(payload: Any) -> list[str]:
     if not isinstance(payload, Mapping):
         return ["Payload must be a JSON object/dict."]
 
+    for raw_key in payload:
+        if isinstance(raw_key, str) and _is_secret_key(raw_key):
+            errors.append(f"Payload contains forbidden secret-like key: {raw_key!r}.")
+
     questions = payload.get("questions")
     if not isinstance(questions, list):
-        return ["Payload field 'questions' must be a list."]
+        return [*errors, "Payload field 'questions' must be a list."]
 
     for idx, q in enumerate(questions):
         prefix = f"questions[{idx}]"
@@ -611,6 +618,8 @@ def validate_ask_question_payload(payload: Any) -> list[str]:
         q_text = q.get("question")
         if not isinstance(q_text, str) or not q_text.strip():
             errors.append(f"{prefix}.question must be a non-empty string.")
+        elif "\x00" in q_text or "\r" in q_text or "\n" in q_text:
+            errors.append(f"{prefix}.question must not contain control characters.")
         elif _contains_secret_value(q_text):
             errors.append(f"{prefix}.question contains a secret-like value.")
 
@@ -630,6 +639,8 @@ def validate_ask_question_payload(payload: Any) -> list[str]:
             if not isinstance(opt, str) or not opt.strip():
                 errors.append(f"{prefix}.options[{opt_idx}] must be a non-empty string.")
                 continue
+            if "\x00" in opt or "\r" in opt or "\n" in opt:
+                errors.append(f"{prefix}.options[{opt_idx}] must not contain control characters.")
             if _contains_secret_value(opt):
                 errors.append(f"{prefix}.options[{opt_idx}] contains a secret-like value.")
             if _NUMBERED_OPTION_RE.match(opt):

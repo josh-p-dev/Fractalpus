@@ -11,6 +11,7 @@ every Windows git subprocess invocation.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -52,13 +53,22 @@ def _run_git(
     return either an ``int`` return code or an object exposing ``.returncode`` (such
     as ``subprocess.CompletedProcess``).
     """
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"timeout must be a finite positive number, got {timeout!r}")
+    if not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
     if git_runner is not None:
         result = git_runner(repo_root, *git_args)
         if isinstance(result, int) and not isinstance(result, bool):
             return result, "", ""
         if hasattr(result, "returncode"):
+            rc_val = result.returncode
+            if isinstance(rc_val, bool) or not isinstance(rc_val, int):
+                raise TypeError(
+                    f"git_runner .returncode must be an int (not bool), got {type(rc_val).__name__}"
+                )
             return (
-                int(result.returncode),
+                rc_val,
                 str(getattr(result, "stdout", "") or ""),
                 str(getattr(result, "stderr", "") or ""),
             )
@@ -126,7 +136,9 @@ def _check_ancestor_status(
             act,
             git_runner=git_runner,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
+        return "error"
+    if isinstance(rc, bool) or not isinstance(rc, int):
         return "error"
     if rc == 0:
         return "ancestor"
@@ -194,7 +206,9 @@ def evaluate_monotonic_guard(
     """
     root = Path(repo_root)
     p_dir = Path(plugins_dir)
-    exact_tag_flag = bool(exact_tag)
+    if not isinstance(exact_tag, bool):
+        raise TypeError(f"exact_tag must be a bool, got {type(exact_tag).__name__}")
+    exact_tag_flag = exact_tag
     raw_ref = str(target_ref or "")
     ref_stripped = raw_ref.strip()
 

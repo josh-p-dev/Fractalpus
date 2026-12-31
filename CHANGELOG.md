@@ -7,6 +7,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.24] - 2026-12-31
+
+Patch release shipping 81 merged commits since `v5.21.23`, delivering the P0 `#5570` C5 ledger/telemetry fixes (`#6641`, `#6652`), Pure-Blood S0 Waves 9 & 13 (`headroom_s0`, `surface_id_s0`, `motif_hash_s0`, `focus_guard_s0`, `hwnd_bounds_s0`, `wasapi_meter_s0`), and broad fail-closed hardening across Autopilot, Bus, Comms, Ghost Hands, RSI, and SmartScripts.
+
+### Fixed — P0 `#5570` C5 Ledger & Telemetry Invariants (`#6619`, `#6620`)
+- **`ledger_bridge.py` (`#6619`, `#6641`):** Enforced symmetric `fractalpus.comms.envelope` redact coalescing, composite `(cap_id, ex_id)` / `(cap_id, rc_id)` deduplication, and `.prev.jsonl` log rotation stitching so `effective <= invoked` holds across live rotated ledgers.
+- **Clean No-Op Telemetry (`#6620`, `#6652`):** Updated `auto_push.py` and `resilience.py` to emit `outcome="noop"` for clean no-op checks instead of inflating failure/effective metrics.
+
+### Added — Pure-Blood S0 Organs (`#6210`, `#6211`, Wave 9 & Wave 13)
+- **Wave 9 & Wave 13 Pure-Blood S0 Crates & Bridges:** Shipped `wasapi_meter_s0` (`#6210`, `#6246`), `hwnd_bounds_s0` (`#6211`, `#6240`), `focus_guard_s0`, `headroom_s0`, `surface_id_s0`, and `motif_hash_s0` into the unified native Blood binary.
+
+### Fixed — Fail-Closed Hardening Across Autopilot, Bus, Comms, Ghost Hands & SmartScripts
+- **Autopilot (`#6604`, `#6653`, `#6605`, `#6644`):** Hardened `adaptive_scheduler`, `ci_triage_v2`, disk/worktree, and fast-boot watchdogs.
+- **Ghost Hands (`#6600`, `#6639`, `#6593`, `#6616`, `#6592`, `#6615`):** Hardened `mosaic_recorder`, `readiness_probe`, `orchestrator`, `safety_walls`, `perception`, and `world_state`.
+- **SmartScripts, Bus & Comms (`#6601`, `#6640`, `#6603`, `#6638`, `#6602`, `#6633`, `#6594`, `#6617`, `#6596`, `#6614`, `#6595`, `#6613`):** Hardened `breakers`, `canary`, `handoff_verifier`, `fleet_resurrection`, `auto_composer`, `capability_index`, `coalescer`, `envelope`, agentic engine path safety, `router`, and `auto_push`.
+
+## [5.21.23] - 2026-12-31
+
+Patch release shipping 50 merged commits since `v5.21.22` (`c27f8c67..df042ad9`), bringing five Pure-Blood S0 organs live alongside broad fail-closed hardening across RSI, Bus, SmartScripts, Release-Train, Merge-Train, Autopilot, and wheel-smoke CI (`#6449`).
+
+### Added — Pure-Blood S0 Organs (`#6133`, `#6136`, `#6116`, `#6114`, `#6212`)
+- **Pure-Blood S0 `epoch_stamp_s0` (`#6133`, `#6186`):** Added validator crate and Python bridge.
+- **Pure-Blood S0 `scar_cluster_s0` (`#6136`, `#6177`):** Added scar clustering crate and bridge.
+- **Pure-Blood S0 `wal_dedup_s0` (`#6116`, `#6164`):** Added WAL deduplication crate, bridge, and tests.
+- **Pure-Blood S0 `lock_path_s0` (`#6114`, `#6166`):** Added lock path validator crate, bridge, and tests.
+- **Pure-Blood S0 `focus_guard_s0` (`#6212`, `#6247`):** Added zero-focus-steal & lease conflict checker.
+
+### Fixed — Wheel-Smoke CI, RSI, Bus, SmartScripts, Release-Train, Merge-Train & Autopilot
+- **Wheel-Smoke Import Guard (`#6444`, `#6449`):** Guarded `scripts.config_loader` import in `fractalpus/smartscripts/taste_sauce_compiler.py` with `try/except ModuleNotFoundError` falling back to `fractalpus.config_loader` so isolated wheel smoke imports cleanly.
+- **Blood CI Diagnostics (`#6343`, `#6354`):** Preserved Blood lint/test diagnostics on non-zero exit under `set -e`.
+- **RSI Fail-Closed Hardening (`#6427`, `#6416`, `#6403`, `#6412`, `#6408`, `#6394`, `#6390`, `#6364`, `#6360`, `#6345`, `#6340`, `#6327`, `#6335`):** Hardened anomaly synthesis, experiment runner, lineage/proof-receipt NaN/forgery checks, causal lineage integrity & deterministic Pareto frontier, compounding scorecard, harvest validation, reflective mutator, friction gate synthesizer, atomic loop-state CAS, and scar compiler.
+- **Bus Fail-Closed Hardening (`#6415`, `#6411`, `#6402`, `#6398`, `#6393`, `#6407`, `#6389`, `#6378`, `#6373`):** Hardened handoff verifier, `rotate_shift`, `_ledger_lock` stale-lock reclaim & token-verified release, pressure broker, wake/tidy idempotency, fleet resurrection double-spawn prevention, AST-disjoint shatter, fast-spawn/reap-orphans exact-PID safety, directory alias atomicity, and SessionPool claim hygiene.
+- **SmartScripts Hardening (`#6414`, `#6406`, `#6410`, `#6392`, `#6401`, `#6388`, `#6377`, `#6372`, `#6365`, `#6361`, `#6346`, `#6342`, `#6337`, `#6329`):** Hardened `federation_sync`, `store_gc`, auto-composer, cerebellum compiler, `adhoc_interceptor`, canary & deopt auto-healer, runtime/fleet_ops, hybrid workflow validation, capability index, substrate manifest, composer DAG, constitution kernel, and `index.lock` guard.
+- **Release-Train, Merge-Train & Autopilot Hardening (`#6379`, `#6366`, `#6362`, `#6374`, `#6347`, `#6341`, `#6336`, `#6328`):** Hardened sim manifest & git history determinism, CI gate & policy validation, changelog/Bucket-A validation, convergence proof & cross-OS cleanroom validation, AST drift/crosscheck determinism, subset-eval gates, immortality state recovery, Win32 Tier-3 no-window flag, exact-PID validation, and boot watchdog.
+
+## [5.21.22] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 `#6304` C4 fixes (`#6312`, `#6315`, `#6319`), P0 `#6295` sniper cold-start card & discussion-sync fixes (`#6298`, `#6317`), P0 `#6266` deterministic Blood registry auto-reconciler (`#6287`), P0 `#6283` root-checkout branch isolation guard (`#6301`), Pure-Blood S0 crates (`#6163`, `#6191`, `#6217`, `#6234`), fail-closed release-train/merge-train hardening (`#6289`, `#6299`, `#6314`, `#6318`, `#6324`), autopilot/scheduler/hub-routing hardening (`#6272`, `#6300`, `#6302`, `#6303`), SmartScripts healer/canary/compiler/ROI/GC hardening (`#6259`, `#6265`, `#6288`, `#6297`, `#6316`), security firewall/consent/federation hardening (`#6277`, `#6281`), bus lease/handoff/pressure-broker hardening (`#6270`, `#6271`, `#6282`), RSI numeric/scar/causal-memory hardening (`#6278`, `#6279`), and Ghost Hands read-only readiness/frame validation (`#6280`) (33 merged commits since `v5.21.21`, `2b2ac2a8..7a9f0e13`).
+
+### Added — Pure-Blood S0 Organs, Blood Reconciler, Root-Checkout Guard, SmartScripts & Ghost Hands (`#6175`, `#6115`, `#6267`, `#6284`, `#6286`, `#6269`, `#6264`, `#6263`, `#6159`, `#6172`)
+- **Pure-Blood S0 `hdesk_lease_s0` (`#6175`, `#6234`):** Added virtual desktop lease validator crate.
+- **Pure-Blood S0 `seat_pressure_s0` (`#6115`, `#6163`):** Added standalone `seat_pressure_s0` Blood S0 crate and bridge.
+- **Pure-Blood S0 `play_lint_s0` (`#6159`, `#6191`):** Added pure-Blood S0 playbook linter and bridge.
+- **Pure-Blood S0 `dirty_hash_s0` (`#6172`, `#6217`):** Added pure-Blood S0 `dirty_hash_s0` crate and Python bridge.
+- **Deterministic Blood Registry Auto-Reconciler (`#6267`, `#6287`):** Added deterministic Blood registry auto-reconciler in merge-train (P0 `#6266`).
+- **Root-Checkout Branch Isolation Guard (`#6284`, `#6301`):** Added RC-1 root-checkout branch isolation guard in `bus` (P0 `#6283`).
+- **SmartScripts Canary Pass-Gate & Compiler Determinism (`#6286`, `#6297`, `#6269`, `#6288`):** Added fail-closed canary pass-gate, graduation promotion checks, and hardened compiler/miner determinism.
+- **Bus Resource Lease Audit & Worktree Pool Telemetry (`#6264`, `#6282`):** Added fail-closed resource lease audit and worktree pool hygiene telemetry.
+- **Ghost Hands Read-Only Readiness & Frame Validation (`#6263`, `#6280`):** Added read-only readiness and frame validation.
+
+### Fixed — C4 Suite, Release Train, Merge Train, Autopilot, Bus, Security, RSI & SmartScripts (`#6311`, `#6306`, `#6296`, `#6292`, `#6293`, `#6307`, `#6291`, `#6305`, `#6275`, `#6285`, `#6274`, `#6276`, `#6294`, `#6268`, `#6244`, `#6261`, `#6262`, `#6256`, `#6255`, `#6254`, `#6243`, `#6242`, `#6238`, `#6237`)
+- **Release-Train Clean-Room & Precut Hard Gates (`#6311`, `#6324`):** Hardened clean-room and precut hard gates to fail closed.
+- **Parallel Warm Python Parity Batch Checks (`#6306`, `#6319`):** Parallelized warm Python parity batch checks in canaries (P0 `#6304`).
+- **Bus Cold-Start Shift Card Fields (`#6296`, `#6317`):** Accepted `sniper`, `owned_globs`, and extra fields in `_write_cold_start_shift_card` (P0 `#6295`).
+- **Discussion-Sync Repo Auto-Resolution (`#6294`, `#6298`):** Auto-resolved `repo_slug` when `--repo` is omitted (P0 `#6295`).
+- **Planner Council Timeout Forwarding (`#6307`, `#6315`):** Passed `timeout_seconds` to `OpenRouterClient` (P0 `#6304`).
+- **RSI C4 Generation ID Checks (`#6305`, `#6312`):** Used `_non_empty_id` for C4 generation checks (P0 `#6304`).
+- **Release-Train & Merge-Train Hardening (`#6292`, `#6318`, `#6291`, `#6314`, `#6276`, `#6299`, `#6268`, `#6289`):** Hardened behavioral delta gate, packaging parity auditor, semantic AST automerger, speculative merge-tree, canary scorer numeric integrity, deterministic bisector, monotonic ratchet gate, and rollback planner.
+- **Autopilot Hardening (`#6275`, `#6303`, `#6285`, `#6302`, `#6274`, `#6300`, `#6244`, `#6272`):** Hardened PR lease validation, clock-skew-safe stuck detector, CI triage v2, merge train v2, multi-repo hub routing, playbook isolation, scheduler, and tick-latency guard.
+- **SmartScripts Healer, ROI & GC Hardening (`#6293`, `#6316`, `#6238`, `#6265`, `#6237`, `#6259`):** Hardened fail-closed healer, deopt auto-healer, compounding ROI/ledger numeric integrity, and drift_recompiler/store_gc path traversal & symlink guards.
+- **Security, Bus & RSI Hardening (`#6261`, `#6262`, `#6281`, `#6254`, `#6277`, `#6243`, `#6270`, `#6242`, `#6271`, `#6256`, `#6279`, `#6255`, `#6278`):** Hardened SmartScript consent lock, federation sync, prompt injection firewall, PR origin gate, machine pressure broker, lease expiry, handoff verifier, `rotate_shift`, `pareto_evolver`, `wave_scorecard`, `scar_compiler`, and `causal_memory`.
+
+## [5.21.21] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Epic `#6182` Autonomic GitHub Discussion Close-Loop Engine 3/3 (`#6214`, `#6239`, `#6248`), P0 `#6195` `install --mode copy --force` `~*` orphan elimination (`#6215`), P0 `#6201` `plan-council seal` bounded lock/subprocess/LLM timeout fix (`#6233`), Pure-Blood S0 organs (`#6117`, `#6119`, `#6121`, `#6199`, `#6200`), world-fabric bounds & coherence (`#6250`), CI bottleneck sensor & deterministic incremental CI graph (`#6226`), capsules airlock/attestation fail-closed guards (`#6232`), federation-meld consent-lock tests (`#6231`), Ghost Hands action descriptor walls & seat lease cleanup (`#6219`), world-state/probe guards (`#6218`), autopilot reviver/scheduler/latency hardening (`#6216`, `#6181`, `#6170`), recovery/disk reparse & stat checks (`#6213`), fleet/RSI/consolidation hardening (`#6194`, `#6193`, `#6190`, `#6180`, `#6171`), sniper cold-start metadata persistence (`#6174`), and desktop-pool/hardware behavioral tests (`#6167`) (27 merged commits since `v5.21.20`, `400b99ac..d4811229`).
+
+### Added — Discussion Close-Loop, Pure-Blood S0 Organs, World Fabric, RSI & Consolidation (`#6183`, `#6184`, `#6185`, `#6156`, `#6158`, `#5966`, `#5967`, `#5968`, `#6228`, `#6160`, `#6161`, `#6143`, `#6144`, `#6145`, `#6128`, `#6204`)
+- **Autonomic GitHub Discussion Close-Loop Engine (`#6183`, `#6184`, `#6185`, `#6214`, `#6239`, `#6248`):** Added autonomic discussion sync and Bucket-A receipt commenter, wired close-loop into CLI, lifecycle, and autopilot tick, and added behavioral security/wiring tests (P0 Epic `#6182` 3/3).
+- **Pure-Blood S0 `tile_cohere_s0` Organ (`#6156`, `#6200`):** Added Pure-Blood S0 `tile_cohere_s0` world-fabric organ.
+- **Pure-Blood S0 `yield_gate_s0` Gate (`#6158`, `#6199`):** Added Pure-Blood S0 Canon Law 1 human-yield safety gate.
+- **Pure-Blood S0 `pr_queue_rank_s0` & Bridge (`#5968`, `#6121`):** Added Pure-Blood S0 `pr_queue_rank_s0` merge-train organ and stdlib bridge.
+- **Pure-Blood S0 `diff_scope_s0` (`#5966`, `#6117`):** Added PB6-1 Pure-Blood S0 `diff_scope_s0`.
+- **Pure-Blood S0 `receipt_hmac_s0` & Bridge (`#5967`, `#6119`):** Added Pure-Blood S0 `receipt_hmac_s0` and bridge.
+- **World Fabric Bounds, Epoch Regression & Decay Coherence (`#6228`, `#6250`):** Added fail-closed bounds, epoch regression, and decay coherence checks.
+- **RSI `pareto_evolver` & Lineage Provenance Hardening (`#6160`, `#6161`, `#6190`, `#6193`):** Added fail-closed finite float/budget validation for `pareto_evolver` and hardened lineage provenance and ephemeral promoter rollback.
+- **Consolidation Belief-DAG & Finite Guards (`#6143`, `#6144`, `#6171`, `#6180`):** Hardened belief-DAG tx and safe retraction (BT-1) and added fail-closed finite guards with Shapley/supersession tests.
+- **Autopilot Multi-Repo Playbooks & Adaptive Scheduler (`#6145`, `#6181`):** Hardened multi-repo playbooks and adaptive scheduler.
+- **Federation-Meld & Desktop Pool / Hardware Tests (`#6204`, `#6128`, `#6231`, `#6167`):** Added behavioral/consent-lock tests for federation-meld and behavioral tests for fabric sync bridge and headroom broker.
+
+### Fixed — Install, Planner Council, CI, Capsules, Ghost Hands, Autopilot, Recovery, Fleet & Bus (`#6196`, `#6203`, `#6179`, `#6205`, `#6197`, `#6198`, `#6178`, `#6176`, `#6162`, `#6126`, `#6130`)
+- **`install` Stale `~*` Temp Dir Sweep (`#6196`, `#6215`):** Swept stale `~*` temp dirs in all 3 WinError 32 fallbacks (P0 `#6195`).
+- **`planner-council` Bounded Timeouts & Fail-Closed Seal (`#6203`, `#6233`):** Bounded lock/subprocess/LLM timeouts and failed closed on timeout (P0 `#6201`).
+- **CI Bottleneck Sensor & Deterministic Incremental CI Graph (`#6179`, `#6226`):** Added fail-closed bottleneck sensor and deterministic incremental CI graph.
+- **Capsules Airlock & Attestation Digest Guards (`#6205`, `#6232`):** Failed closed on missing or malformed airlock and attestation digests.
+- **Ghost Hands Action Descriptor Walls & Seat Lease Cleanup (`#6197`, `#6219`):** Added fail-closed action descriptor walls and seat lease cleanup.
+- **World-State & Probe Validation (`#6198`, `#6218`):** Added fail-closed epoch validation and non-finite probe guards.
+- **Autopilot Reviver Spool & Tick-Latency Guards (`#6178`, `#6130`, `#6216`, `#6170`):** Added fail-closed reviver inbox spool parsing, watchdog timeout resilience, tick-latency guard, and stuck-swarm detector precision.
+- **Recovery & Disk Reparse/Stat Checks (`#6176`, `#6213`):** Added fail-closed reparse/stat checks and disk probe error handling.
+- **Fleet State Loading & Convergence Parity (`#6162`, `#6194`):** Added fail-closed state loading and convergence parity checks.
+- **Bus Sniper Metadata Persistence (`#6126`, `#6174`):** Persisted sniper metadata in `cold_start_card` for L2 edit exemption.
+
 ## [5.21.20] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 ASI-1..3 (`#6093`, `#6095`, `#6097`), P0 canary CPU-load-aware timeout & `timeout_seconds` alias (`#6138`), Mission Control heartbeat lag & tilde-path stripping (`#6102`), duplicate trajectory WAL fix (`#6148`), onboarding consent/preflight fail-closed hardening (`#6147`, `#6146`), intent-archaeology & prompt vault hardening (`#6135`, `#6134`), VOI planner & arena-v2 hardening (`#6132`, `#6124`), graveyard & calibration hardening (`#6129`, `#6127`), Ghost Hands Windows readiness probe & desktop pool telemetry lock (`#6092`, `#6100`), Merkle replay protection (`#6101`), federation consent guards (`#6099`), and scale-ops hygiene & tests (`#6098`, `#6096`) (20 merged commits since `v5.21.19`, `848b91c5..945ead10`).

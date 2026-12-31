@@ -1,12 +1,52 @@
+# cli-only-intentional: reason=pre-existing release_train changelog helper invoked by release CLI and release_train tests (#6362) expiry=2027-03-31
 """Structured and Markdown changelog generation."""
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Sequence
 from typing import Any
 
 from .behavioral_delta_gate import sanitize_release_notes_text
 from .git_history import ParsedCommit
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("github_token", re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{16,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}\b")),
+)
+_HOST_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("windows_user_path", re.compile(r"(?i)\b[A-Z]:[\\/]+Users[\\/]+[^\\/\s]+")),
+    ("macos_user_path", re.compile(r"/Users/[^/\s]+")),
+    ("linux_home_path", re.compile(r"/home/[^/\s]+")),
+)
+
+
+def validate_public_text(text: str, *, field_name: str = "changelog") -> str:
+    """Fail-closed Bucket-A hygiene check rejecting secrets and host path leaks."""
+    if not isinstance(text, str):
+        raise TypeError(f"{field_name} must be a string")
+    for label, pattern in _SECRET_PATTERNS:
+        if pattern.search(text):
+            raise ValueError(f"Bucket-A violation in {field_name}: detected {label}")
+    for label, pattern in _HOST_PATH_PATTERNS:
+        if pattern.search(text):
+            raise ValueError(f"Bucket-A violation in {field_name}: detected {label}")
+    return text
+
+
+def _reject_non_finite(value: Any, *, path: str = "$") -> None:
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        raise ValueError(f"Non-finite float not allowed at {path}")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _reject_non_finite(v, path=f"{path}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _reject_non_finite(item, path=f"{path}[{idx}]")
 
 SECTION_ORDER: tuple[tuple[str, str], ...] = (
     ("feat", "Features"),
@@ -44,11 +84,30 @@ def build_structured_changelog(
     github_repo: str = "",
 ) -> dict[str, Any]:
     """Group parsed commits into ordered sections for rendering or JSON output."""
+    if isinstance(commits, (str, bytes)) or not isinstance(commits, Sequence):
+        raise TypeError("commits must be a non-string sequence")
+    if version is not None and not isinstance(version, str):
+        raise TypeError("version must be a string or None")
+    if previous_tag is not None and not isinstance(previous_tag, str):
+        raise TypeError("previous_tag must be a string or None")
+    if not isinstance(github_repo, str):
+        raise TypeError("github_repo must be a string")
+    if version is not None:
+        validate_public_text(version, field_name="version")
+    if previous_tag is not None:
+        validate_public_text(previous_tag, field_name="previous_tag")
+    if github_repo:
+        validate_public_text(github_repo, field_name="github_repo")
+
     buckets: dict[str, list[dict[str, Any]]] = {key: [] for key, _ in SECTION_ORDER}
     breaking_changes: list[dict[str, Any]] = []
 
     for commit in commits:
         entry = _format_commit_entry(commit, github_repo=github_repo)
+        for field in ("sha", "short_sha", "type", "scope", "description", "subject", "pr_url"):
+            val = entry.get(field)
+            if isinstance(val, str) and val:
+                validate_public_text(val, field_name=f"commit.{field}")
         bucket_key = commit.commit_type if commit.commit_type in _KNOWN_TYPES else "other"
         buckets[bucket_key].append(entry)
         if commit.breaking:
@@ -100,10 +159,18 @@ def render_markdown_changelog(
     verified_live_delta_markdown: str = "",
 ) -> str:
     """Render a structured changelog dictionary into sanitized Markdown."""
-    version = structured.get("version") or "Unreleased"
+    if not isinstance(structured, dict):
+        raise TypeError("structured changelog must be a dict")
+    _reject_non_finite(structured)
+    raw_version = structured.get("version")
+    if raw_version is not None and not isinstance(raw_version, str):
+        raise ValueError("structured changelog 'version' must be a string or None")
+    version = raw_version or "Unreleased"
     lines: list[str] = [f"## {version}", ""]
 
     breaking = structured.get("breaking_changes") or []
+    if not isinstance(breaking, list) or not all(isinstance(item, dict) for item in breaking):
+        raise ValueError("structured changelog 'breaking_changes' must be a list of dicts")
     if breaking:
         lines.append("### Breaking Changes")
         lines.append("")
@@ -112,6 +179,8 @@ def render_markdown_changelog(
         lines.append("")
 
     sections = structured.get("sections") or []
+    if not isinstance(sections, list) or not all(isinstance(item, dict) for item in sections):
+        raise ValueError("structured changelog 'sections' must be a list of dicts")
     if not sections:
         lines.append("_No unreleased commits._")
         lines.append("")
@@ -119,6 +188,8 @@ def render_markdown_changelog(
         for section in sections:
             title = section.get("title") or section.get("key") or "Other"
             entries = section.get("entries") or []
+            if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+                raise ValueError("section 'entries' must be a list of dicts")
             if not entries:
                 continue
             lines.append(f"### {title}")
@@ -128,7 +199,9 @@ def render_markdown_changelog(
             lines.append("")
 
     rendered = sanitize_release_notes_text("\n".join(lines).rstrip() + "\n")
+    validate_public_text(rendered, field_name="rendered_changelog")
     delta_block = sanitize_release_notes_text(verified_live_delta_markdown or "").strip()
     if delta_block:
+        validate_public_text(delta_block, field_name="verified_live_delta_markdown")
         return f"{rendered.rstrip()}\n\n{delta_block}\n"
     return rendered

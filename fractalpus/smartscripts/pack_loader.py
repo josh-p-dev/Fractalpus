@@ -49,8 +49,36 @@ PACK_MANIFEST_SUFFIX = ".smartscript.json"
 SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"smartscript.v2", "smartscript.v2.1"})
 _HEX_LOWER = frozenset("0123456789abcdef")
 _SEAL_S0_ENV_VAR = "FRACTALPUS_SMARTSCRIPT_SEAL_S0_BIN"
+_PATH_FIELD_NAMES: frozenset[str] = frozenset(
+    {"path", "file", "script", "script_path", "entrypoint_path", "ref_file", "manifest_path"}
+)
 
 _CACHE: dict[Path, dict[str, Any]] = {}
+
+
+def _validate_safe_relpath(raw: str, *, label: str = "path") -> str | None:
+    """Return an error string if *raw* is malformed, absolute, contains null bytes, or traverses via ``..``."""
+    if not isinstance(raw, str) or not raw.strip():
+        return f"{label} must be a non-empty string"
+    if "\x00" in raw:
+        return f"{label} must not contain null bytes"
+    if raw.startswith(("/", "\\")):
+        return f"{label} must be a relative path, not absolute: {raw!r}"
+    # Reject Windows drive-letter absolute paths (e.g. C:\foo or C:/foo)
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        return f"{label} must be a relative path, not absolute: {raw!r}"
+    parts = raw.replace("\\", "/").split("/")
+    if any(part == ".." for part in parts):
+        return f"{label} must not contain path traversal ('..'): {raw!r}"
+    return None
+
+
+def _is_within_root(candidate: Path, root: Path) -> bool:
+    """Return ``True`` if *candidate* resolves strictly inside or equal to *root*."""
+    try:
+        return candidate.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def _candidate_packs_entries() -> tuple[tuple[Path, str], ...]:
@@ -132,12 +160,20 @@ def get_packs_dir() -> Path:
     return Path(get_packs_provenance()["packs_dir"])
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard JSON numeric constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"Non-finite JSON constant is not allowed in pack manifest: {token!r}")
+
+
 def _read_json_cached(path: Path) -> dict[str, Any]:
     resolved = path.resolve()
     cached = _CACHE.get(resolved)
     if cached is not None:
         return cached
-    data = json.loads(resolved.read_text(encoding="utf-8"))
+    data = json.loads(
+        resolved.read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
     if not isinstance(data, dict):
         raise TypeError(f"Declarative SmartScript manifest must be a JSON object: {resolved}")
     _CACHE[resolved] = data
@@ -169,8 +205,14 @@ def discover_declarative_packs(category: str | None = None) -> dict[str, Path]:
     are discovered.
     """
     base = get_packs_dir()
+    base_resolved = base.resolve()
     if category is not None:
+        err = _validate_safe_relpath(category, label="category")
+        if err:
+            raise ValueError(f"Invalid pack category: {err}")
         target = base / category
+        if not _is_within_root(target, base_resolved):
+            raise ValueError(f"Pack category escapes packs root: {category!r}")
         if not target.is_dir():
             return {}
         paths = sorted(target.glob(f"*{PACK_MANIFEST_SUFFIX}"))
@@ -178,14 +220,25 @@ def discover_declarative_packs(category: str | None = None) -> dict[str, Path]:
         paths = sorted(base.rglob(f"*{PACK_MANIFEST_SUFFIX}"))
     discovered: dict[str, Path] = {}
     for path in paths:
+        if not _is_within_root(path, base_resolved):
+            raise ValueError(f"Pack manifest path escapes packs root: {path}")
         if not path.is_file():
             continue
-        discovered[_manifest_id(path)] = path
+        pack_id = _manifest_id(path)
+        if pack_id in discovered:
+            raise ValueError(
+                f"Duplicate declarative SmartScript pack id {pack_id!r}: {discovered[pack_id]} and {path}"
+            )
+        discovered[pack_id] = path
     return discovered
 
 
 def load_declarative_pack(pack_id: str, *, category: str | None = None) -> dict[str, Any]:
     """Load and return a deep copy of a single declarative pack manifest."""
+    if not isinstance(pack_id, str) or not pack_id.strip():
+        raise ValueError("pack_id must be a non-empty string")
+    if "\x00" in pack_id or "/" in pack_id or "\\" in pack_id or ".." in pack_id:
+        raise ValueError(f"Invalid pack_id containing forbidden path characters: {pack_id!r}")
     discovered = discover_declarative_packs(category=category)
     path = discovered.get(pack_id)
     if path is None:
@@ -213,7 +266,13 @@ def canonicalize_pack_payload(manifest: Mapping[str, Any]) -> str:
     payload = dict(manifest)
     payload.pop("seal_sha256", None)
     payload.pop("sha256", None)
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
 
 
 def resolve_seal_s0_binary(explicit_bin: Path | str | None = None) -> Path | None:
@@ -360,6 +419,15 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
             "error": "pack manifest must be a mapping",
             "schema_version": "",
         }
+    try:
+        canonicalize_pack_payload(manifest)
+    except (TypeError, ValueError) as exc:
+        return {
+            "ok": False,
+            "error_code": "INVALID_SCHEMA",
+            "error": f"pack manifest is not strictly JSON-serializable: {exc}",
+            "schema_version": "",
+        }
     raw_version = manifest.get("schema_version")
     if raw_version is None:
         return {"ok": True, "error_code": "", "error": "", "schema_version": ""}
@@ -436,35 +504,109 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
                     "error": f"step/node at index {idx} requires a non-empty action/id/name/kind",
                     "schema_version": version,
                 }
-    entries_for_dag = manifest.get("steps") if isinstance(manifest.get("steps"), (list, tuple)) else manifest.get("nodes")
-    if isinstance(entries_for_dag, (list, tuple)) and entries_for_dag:
+    # Validate path fields and DAG integrity across ALL present steps/nodes collections
+    entry_collections: list[tuple[str, list[Any] | tuple[Any, ...]]] = []
+    for key in ("steps", "nodes"):
+        raw_col = manifest.get(key)
+        if raw_col is None:
+            continue
+        if not isinstance(raw_col, (list, tuple)):
+            return {
+                "ok": False,
+                "error_code": "INVALID_SCHEMA",
+                "error": f"{key} must be a list or tuple",
+                "schema_version": version,
+            }
+        if raw_col:
+            entry_collections.append((key, raw_col))
+    for col_name, entries_for_dag in entry_collections:
         node_ids: set[str] = set()
-        for item in entries_for_dag:
-            if isinstance(item, Mapping):
-                nid = str(item.get("id") or item.get("node_id") or "").strip()
+        for idx, item in enumerate(entries_for_dag):
+            if not isinstance(item, Mapping):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_SCHEMA",
+                    "error": f"{col_name}[{idx}] must be an object",
+                    "schema_version": version,
+                }
+            for pfield in _PATH_FIELD_NAMES:
+                if pfield in item and item[pfield] is not None:
+                    pval = item[pfield]
+                    if not isinstance(pval, str):
+                        return {
+                            "ok": False,
+                            "error_code": "INVALID_SCHEMA",
+                            "error": f"{col_name}[{idx}].{pfield} must be a string",
+                            "schema_version": version,
+                        }
+                    perr = _validate_safe_relpath(pval, label=f"{col_name}[{idx}].{pfield}")
+                    if perr:
+                        return {
+                            "ok": False,
+                            "error_code": "PATH_TRAVERSAL",
+                            "error": perr,
+                            "schema_version": version,
+                        }
+            raw_nid = item.get("id") if item.get("id") is not None else item.get("node_id")
+            if raw_nid is not None and not isinstance(raw_nid, str):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_SCHEMA",
+                    "error": f"{col_name}[{idx}] id/node_id must be a string",
+                    "schema_version": version,
+                }
+            nid = raw_nid.strip() if isinstance(raw_nid, str) else ""
+            if nid:
+                if nid in node_ids:
+                    return {
+                        "ok": False,
+                        "error_code": "DUPLICATE_NODE_ID",
+                        "error": f"duplicate {col_name} id {nid!r}",
+                        "schema_version": version,
+                    }
+                node_ids.add(nid)
+        sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+        has_dag_nodes = False
+        for idx, item in enumerate(entries_for_dag):
+            if not isinstance(item, Mapping):
+                continue
+            raw_nid = item.get("id") if item.get("id") is not None else item.get("node_id")
+            nid = raw_nid.strip() if isinstance(raw_nid, str) else ""
+            deps_raw = item.get("depends_on")
+            if deps_raw is None:
                 if nid:
-                    node_ids.add(nid)
-        if node_ids:
-            sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
-            for item in entries_for_dag:
-                if not isinstance(item, Mapping):
-                    continue
-                nid = str(item.get("id") or item.get("node_id") or "").strip()
-                if not nid:
-                    continue
-                deps_raw = item.get("depends_on")
-                if deps_raw is None:
                     sorter.add(nid)
-                    continue
-                if not isinstance(deps_raw, (list, tuple)) or any(not isinstance(d, str) for d in deps_raw):
+                    has_dag_nodes = True
+                continue
+            if not isinstance(deps_raw, (list, tuple)) or any(not isinstance(d, str) for d in deps_raw):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_SCHEMA",
+                    "error": f"{col_name}[{idx}] depends_on must be a list of strings",
+                    "schema_version": version,
+                }
+            deps: list[str] = []
+            for raw_d in deps_raw:
+                dep = raw_d.strip()
+                if not dep:
                     return {
                         "ok": False,
                         "error_code": "INVALID_SCHEMA",
-                        "error": f"step/node {nid!r} depends_on must be a list of strings",
+                        "error": f"{col_name}[{idx}] depends_on contains an empty string",
                         "schema_version": version,
                     }
-                deps = [d.strip() for d in deps_raw if d.strip() in node_ids]
+                if dep not in node_ids:
+                    return {
+                        "ok": False,
+                        "error_code": "DANGLING_DEPENDENCY",
+                        "error": f"{col_name}[{idx}] depends_on unknown node {dep!r}",
+                        "schema_version": version,
+                    }
+                deps.append(dep)
+            if nid:
                 sorter.add(nid, *deps)
+                has_dag_nodes = True
+        if has_dag_nodes:
             try:
                 list(sorter.static_order())
             except graphlib.CycleError as exc:
@@ -605,6 +747,13 @@ def dispatch_replay_envelope(
             pack_id=pack_id,
             error_code=str(schema_check["error_code"]),
             error=str(schema_check["error"]),
+        )
+    if not isinstance(replay_nonce, str):
+        return _seal_error_result(
+            action="replay",
+            pack_id=pack_id,
+            error_code="INVALID_SCHEMA",
+            error="replay_nonce must be a string",
         )
     digest = expected_sha256 if expected_sha256 is not None else manifest.get("seal_sha256")
     if not isinstance(digest, str) or not digest:

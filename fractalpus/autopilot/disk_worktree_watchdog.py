@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -43,6 +44,16 @@ _SAFE_EPHEMERAL_DIRS: frozenset[str] = frozenset(
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
 _THREAD_LOCK_STATE = threading.local()
+
+
+def _require_non_negative_finite(value: Any, name: str) -> float:
+    """Validate that *value* is a finite non-negative int/float (never bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite non-negative number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return fval
 
 
 def _normalize_path(path: str | Path) -> str:
@@ -99,6 +110,7 @@ def worktree_claim_lock(
     timeout_seconds: float = 10.0,
 ) -> Iterator[None]:
     """Acquire a re-entrant in-process + interprocess lock for worktree claim/removal."""
+    timeout = _require_non_negative_finite(timeout_seconds, "timeout_seconds")
     root = Path(repo_root).resolve()
     lock_path = root / ".ops" / "locks" / "worktree_watchdog.lock"
     key = _normalize_path(lock_path)
@@ -127,7 +139,7 @@ def worktree_claim_lock(
             fh = None
 
         if fh is not None:
-            deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+            deadline = time.monotonic() + timeout
             try:
                 fh.seek(0, os.SEEK_END)
                 if fh.tell() == 0:
@@ -314,8 +326,12 @@ def _collect_shift_worktree_sets(
             try:
                 data = json.loads(card_path.read_text(encoding="utf-8", errors="replace"))
             except (OSError, ValueError, TypeError):
+                if raise_on_error:
+                    raise
                 continue
             if not isinstance(data, dict):
+                if raise_on_error:
+                    raise ValueError(f"Shift card must be a JSON object: {card_path}")
                 continue
             status = str(data.get("status") or "active").strip().lower()
             is_retired = (
@@ -429,13 +445,17 @@ class DiskWorktreeWatchdog:
         shifts_dir: str | Path | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
-        self.warn_free_gb = float(warn_free_gb)
-        self.critical_free_gb = float(critical_free_gb)
+        self.warn_free_gb = _require_non_negative_finite(warn_free_gb, "warn_free_gb")
+        self.critical_free_gb = _require_non_negative_finite(
+            critical_free_gb, "critical_free_gb"
+        )
         self.protected_branches = frozenset(str(b).strip() for b in protected_branches if str(b).strip())
         self.active_worktree_paths = frozenset(
             _normalize_path(p) for p in active_worktree_paths if str(p).strip()
         )
-        self.min_age_seconds = max(0.0, float(min_age_seconds))
+        self.min_age_seconds = _require_non_negative_finite(
+            min_age_seconds, "min_age_seconds"
+        )
         self.shifts_dir = Path(shifts_dir).expanduser() if shifts_dir is not None else None
 
     def _run_git(
@@ -543,8 +563,20 @@ class DiskWorktreeWatchdog:
             return 0.0
         return max(0.0, now_ts - newest_mtime)
 
-    def list_worktrees(self, *, base_ref: str = "HEAD") -> list[WorktreeRecord]:
-        """Parse ``git worktree list --porcelain`` and classify each worktree."""
+    def list_worktrees(
+        self,
+        *,
+        base_ref: str = "HEAD",
+        scan_deadline_seconds: float | None = None,
+    ) -> list[WorktreeRecord]:
+        """Parse ``git worktree list --porcelain`` and classify each worktree.
+
+        Uses O(active) cheap local short-circuits before spawning per-worktree
+        ``git`` subprocesses, memoizes ``merge-base`` lookups by HEAD SHA, and
+        fails closed (``scan_budget_deferred``) if *scan_deadline_seconds* expires
+        so large worktree directories never trigger 30s tick timeouts or 60s
+        lease-eviction storms.
+        """
         proc = self._run_git(["worktree", "list", "--porcelain"])
         if proc.returncode != 0:
             return []
@@ -597,6 +629,12 @@ class DiskWorktreeWatchdog:
         all_active_paths = self.active_worktree_paths | shift_active_paths
         base_head = self._resolve_ref(base_ref)
         now_ts = time.time()
+        deadline = (
+            time.monotonic() + max(0.0, float(scan_deadline_seconds))
+            if scan_deadline_seconds is not None
+            else None
+        )
+        merged_cache: dict[str, bool] = {}
 
         records: list[WorktreeRecord] = []
         for idx, entry in enumerate(raw_entries):
@@ -636,6 +674,19 @@ class DiskWorktreeWatchdog:
                 protected_reason = "active_worktree"
             elif not exists:
                 protected_reason = "missing_directory"
+            elif (
+                not is_retired_shift
+                and self.min_age_seconds > 0.0
+                and age_seconds is not None
+                and age_seconds < self.min_age_seconds
+            ):
+                protected_reason = "recent_worktree"
+            elif branch and base_head and head == base_head:
+                protected_reason = "fresh_branch_no_commits"
+            elif deadline is not None and time.monotonic() >= deadline:
+                # Fail-closed: defer remaining uninspected worktrees instead of
+                # stalling past the repo tick timeout and triggering eviction storms.
+                protected_reason = "scan_budget_deferred"
             else:
                 dirty_state = self._classify_worktree_dirty(wt_path)
                 is_dirty = dirty_state == "dirty"
@@ -643,18 +694,14 @@ class DiskWorktreeWatchdog:
                 if is_dirty:
                     protected_reason = "dirty_worktree"
                 else:
-                    is_merged = self._is_commit_merged(head, base_ref)
+                    if head in merged_cache:
+                        is_merged = merged_cache[head]
+                    else:
+                        is_merged = self._is_commit_merged(head, base_ref)
+                        if head:
+                            merged_cache[head] = is_merged
                     if not is_merged:
                         protected_reason = "unmerged_worktree"
-                    elif (
-                        not is_retired_shift
-                        and self.min_age_seconds > 0.0
-                        and age_seconds is not None
-                        and age_seconds < self.min_age_seconds
-                    ):
-                        protected_reason = "recent_worktree"
-                    elif branch and base_head and head == base_head:
-                        protected_reason = "fresh_branch_no_commits"
 
             records.append(
                 WorktreeRecord(
@@ -718,10 +765,14 @@ class DiskWorktreeWatchdog:
         *,
         dry_run: bool = False,
         base_ref: str = "HEAD",
+        scan_deadline_seconds: float | None = None,
     ) -> WatchdogSweepReceipt:
         """Reclaim clean, already-merged stale worktrees via ``git worktree remove``."""
         disk = self.check_disk_headroom()
-        records = self.list_worktrees(base_ref=base_ref)
+        records = self.list_worktrees(
+            base_ref=base_ref,
+            scan_deadline_seconds=scan_deadline_seconds,
+        )
 
         stale_candidates: list[str] = []
         removed: list[str] = []

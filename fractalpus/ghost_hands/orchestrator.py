@@ -15,6 +15,7 @@ with zero static/invented seat, tab, or worker caps.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 import uuid
@@ -44,6 +45,20 @@ __all__ = [
 ]
 
 
+def _require_finite_number(value: Any, name: str, *, positive: bool = False) -> float:
+    """Validate that ``value`` is a finite int/float (never bool, NaN, or Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number, got {type(value).__name__}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if positive and num <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {num!r}")
+    if not positive and num < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {num!r}")
+    return num
+
+
 @dataclass(frozen=True)
 class OrchestratorConfig:
     """Configuration for :class:`GhostHandsOrchestrator`."""
@@ -58,6 +73,10 @@ class OrchestratorConfig:
     enable_mosaic_recording: bool = False
     ram_per_agent_mb: float = 256.0
     free_ram_reserve_mb: float = 512.0
+
+    def __post_init__(self) -> None:
+        _require_finite_number(self.ram_per_agent_mb, "ram_per_agent_mb", positive=True)
+        _require_finite_number(self.free_ram_reserve_mb, "free_ram_reserve_mb", positive=False)
 
 
 @dataclass(frozen=True)
@@ -96,11 +115,14 @@ def compute_headroom_budget(
     sh = seat_headroom if seat_headroom is not None else seat_runtime.probe_system_headroom()
     bh = browser_headroom if browser_headroom is not None else browser_farm.probe_browser_headroom()
 
-    safe_per_agent = max(1.0, float(ram_per_agent_mb))
-    usable_ram_mb = max(0.0, float(sh.ram_available_mb) - max(0.0, float(free_ram_reserve_mb)))
-    ram_based = int(usable_ram_mb // safe_per_agent) if sh.ram_available_mb > 0 else 1
+    safe_per_agent = _require_finite_number(ram_per_agent_mb, "ram_per_agent_mb", positive=True)
+    safe_reserve = _require_finite_number(free_ram_reserve_mb, "free_ram_reserve_mb", positive=False)
+    ram_available_mb = _require_finite_number(sh.ram_available_mb, "ram_available_mb", positive=False)
+    vram_free_mb = _require_finite_number(sh.vram_free_mb, "vram_free_mb", positive=False)
+    usable_ram_mb = max(0.0, ram_available_mb - safe_reserve)
+    ram_based = int(usable_ram_mb // safe_per_agent) if ram_available_mb > 0 else 1
     cpu_based = max(1, int(sh.cpu_count or os.cpu_count() or 1))
-    gpu_bonus = 1 if sh.gpu_available and sh.vram_free_mb >= 512.0 else 0
+    gpu_bonus = 1 if sh.gpu_available and vram_free_mb >= 512.0 else 0
     recommended_concurrency = max(1, min(cpu_based, ram_based))
 
     return {
@@ -191,12 +213,14 @@ class GhostHandsOrchestrator:
         seat_frames: list[mosaic_recorder.SeatFrameInput] = []
 
         for idx, raw_task in enumerate(tasks):
+            if not isinstance(raw_task, Mapping):
+                raise TypeError(f"tasks[{idx}] must be a mapping, got {type(raw_task).__name__}")
             agent_id = str(raw_task.get("agent_id") or f"agent-{idx}")
             intent = str(raw_task.get("intent") or "").strip()
             action_type = str(raw_task.get("action_type") or "click").strip().lower()
             target = str(raw_task.get("target") or "")
             surface = str(raw_task.get("surface") or "desktop").strip().lower()
-            context = raw_task.get("context") if isinstance(raw_task.get("context"), Mapping) else {}
+            context = raw_task.get("context")
 
             decision = self.safety_gate.evaluate(
                 intent or action_type,
@@ -204,7 +228,7 @@ class GhostHandsOrchestrator:
                 surface=surface,
                 context=context,
             )
-            if not decision.allowed and decision.hard_wall_id:
+            if not decision.allowed:
                 paused += 1
                 results.append(
                     {
@@ -353,13 +377,17 @@ def dispatch_orchestrator(action: str, **kwargs: Any) -> dict[str, Any]:
     if normalized == "status":
         return status(repo_root=repo_root)
     if normalized in {"headroom", "budget", "compute-headroom"}:
+        try:
+            budget = compute_headroom_budget(
+                ram_per_agent_mb=float(kwargs.get("ram_per_agent_mb", 256.0)),
+                free_ram_reserve_mb=float(kwargs.get("free_ram_reserve_mb", 512.0)),
+            )
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
         return {
             "ok": True,
             "action": "headroom",
-            "headroom_budget": compute_headroom_budget(
-                ram_per_agent_mb=float(kwargs.get("ram_per_agent_mb", 256.0)),
-                free_ram_reserve_mb=float(kwargs.get("free_ram_reserve_mb", 512.0)),
-            ),
+            "headroom_budget": budget,
         }
     if normalized == "run":
         raw_tasks = kwargs.get("tasks") or ()

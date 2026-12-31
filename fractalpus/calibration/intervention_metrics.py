@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,20 +44,55 @@ INTERVENED_CLASSES: frozenset[str] = frozenset(
 )
 
 
+VALID_CLASSES: frozenset[str] = UNINTERVENED_CLASSES | INTERVENED_CLASSES
+
+
+def _require_finite_float(value: Any, name: str) -> float:
+    """Validate that ``value`` is a real, non-boolean, finite number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite numeric value, got {type(value).__name__}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
+def _require_int_at_least(value: Any, name: str, minimum: int) -> int:
+    """Validate that ``value`` is a non-boolean int >= ``minimum``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int >= {minimum}, got {value!r}")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
 def _compute_brier_and_ece(
     probs: Sequence[float],
     labels: Sequence[int],
     *,
     num_bins: int = 10,
 ) -> tuple[float | None, float | None]:
+    bins_count = _require_int_at_least(num_bins, "num_bins", 1)
+    if len(probs) != len(labels):
+        raise ValueError(
+            f"probs and labels must have the same length, got {len(probs)} and {len(labels)}"
+        )
     n = len(probs)
     if n == 0:
         return (None, None)
 
-    brier = sum((p - y) ** 2 for p, y in zip(probs, labels)) / n
-    bins: list[list[tuple[float, int]]] = [[] for _ in range(max(1, num_bins))]
-    for p, y in zip(probs, labels):
-        idx = min(len(bins) - 1, int(p * len(bins)))
+    validated_probs: list[float] = []
+    validated_labels: list[int] = []
+    for idx, (p, y) in enumerate(zip(probs, labels)):
+        validated_probs.append(_require_finite_float(p, f"probs[{idx}]"))
+        if isinstance(y, bool) or not isinstance(y, int) or y not in (0, 1):
+            raise ValueError(f"labels[{idx}] must be 0 or 1, got {y!r}")
+        validated_labels.append(y)
+
+    brier = sum((p - y) ** 2 for p, y in zip(validated_probs, validated_labels)) / n
+    bins: list[list[tuple[float, int]]] = [[] for _ in range(bins_count)]
+    for p, y in zip(validated_probs, validated_labels):
+        idx = min(len(bins) - 1, max(0, int(p * len(bins))))
         bins[idx].append((p, y))
 
     ece = 0.0
@@ -76,7 +112,16 @@ def compute_dual_axis_calibration(
     num_bins: int = 10,
 ) -> dict[str, Any]:
     """Compute separated Predictive Calibration and Intervention Effectiveness metrics."""
-    rows = [r.to_dict() if isinstance(r, PlanDeltaReceipt) else dict(r) for r in receipts]
+    rows: list[dict[str, Any]] = []
+    for idx, r in enumerate(receipts):
+        if isinstance(r, PlanDeltaReceipt):
+            rows.append(r.to_dict())
+        elif isinstance(r, Mapping):
+            rows.append(dict(r))
+        else:
+            raise TypeError(
+                f"receipts[{idx}] must be a PlanDeltaReceipt or Mapping, got {type(r).__name__}"
+            )
 
     unintervened_probs: list[float] = []
     unintervened_failure_labels: list[int] = []
@@ -88,9 +133,16 @@ def compute_dual_axis_calibration(
     ignored_failed_total = 0
     cry_wolf_total = 0
 
-    for row in rows:
-        cls = str(row.get("classification") or NO_WARNING)
-        risk = max(0.0, min(1.0, float(row.get("predicted_risk", 0.5))))
+    for idx, row in enumerate(rows):
+        raw_cls = row.get("classification")
+        cls = NO_WARNING if raw_cls is None or raw_cls == "" else str(raw_cls)
+        if cls not in VALID_CLASSES:
+            raise ValueError(
+                f"receipts[{idx}] has unknown classification {cls!r}; "
+                f"expected one of {sorted(VALID_CLASSES)}"
+            )
+        raw_risk = row.get("predicted_risk", 0.5)
+        risk = max(0.0, min(1.0, _require_finite_float(raw_risk, f"receipts[{idx}]['predicted_risk']")))
         failed = 0 if is_success_outcome(row.get("outcome", "failure")) else 1
 
         if cls in UNINTERVENED_CLASSES:
@@ -221,7 +273,11 @@ def run_counterfactual_perturbation_sweep(
     placebo_count = 0
     regression_count = 0
 
-    for item in invariants:
+    for idx, item in enumerate(invariants):
+        if not isinstance(item, Mapping):
+            raise TypeError(
+                f"invariants[{idx}] must be a Mapping, got {type(item).__name__}"
+            )
         name = str(item.get("name") or "unnamed_invariant")
         episodes = item.get("episodes")
         if simulator is not None and isinstance(episodes, Sequence) and len(episodes) > 0:
@@ -231,9 +287,28 @@ def run_counterfactual_perturbation_sweep(
             rate_with = with_failures / trials
             rate_without = without_failures / trials
         else:
-            trials = int(item.get("trials", 10))
-            rate_with = max(0.0, min(1.0, float(item.get("failure_rate_with_warning", 0.0))))
-            rate_without = max(0.0, min(1.0, float(item.get("failure_rate_without_warning", 0.0))))
+            raw_trials = item.get("trials", 10)
+            trials = _require_int_at_least(raw_trials, f"invariants[{idx}]['trials']", 0)
+            raw_with = item.get("failure_rate_with_warning", 0.0)
+            raw_without = item.get("failure_rate_without_warning", 0.0)
+            rate_with = max(
+                0.0,
+                min(
+                    1.0,
+                    _require_finite_float(
+                        raw_with, f"invariants[{idx}]['failure_rate_with_warning']"
+                    ),
+                ),
+            )
+            rate_without = max(
+                0.0,
+                min(
+                    1.0,
+                    _require_finite_float(
+                        raw_without, f"invariants[{idx}]['failure_rate_without_warning']"
+                    ),
+                ),
+            )
 
         delta_failure = rate_without - rate_with
         if delta_failure > 1e-9:

@@ -349,25 +349,40 @@ class SessionPool:
         worktree_pool_hit = False
         session_shell_hit = False
 
+        stale_worktrees: list[str] = []
         with self._lock:
-            if self._warm_worktrees:
-                worktree_path = self._warm_worktrees.popleft()
-                worktree_pool_hit = True
-                self._active_worktrees.add(worktree_path)
+            if self._shutdown:
+                raise RuntimeError("SessionPool is shut down")
+            while self._warm_worktrees:
+                candidate = self._warm_worktrees.popleft()
+                candidate_path = Path(candidate)
+                if candidate_path.is_dir() and (candidate_path / ".git").exists():
+                    worktree_path = candidate
+                    worktree_pool_hit = True
+                    self._active_worktrees.add(worktree_path)
+                    break
+                stale_worktrees.append(candidate)
             if self._idle_shells:
                 conversation_id = self._idle_shells.popleft()
                 session_shell_hit = True
                 self._active_shells.add(conversation_id)
 
-        if not worktree_pool_hit:
-            worktree_path = self._create_warm_worktree()
-            with self._lock:
-                self._active_worktrees.add(worktree_path)
+        for stale_wt in stale_worktrees:
+            self._remove_worktree(stale_wt)
 
-        if not session_shell_hit:
-            conversation_id = self._shell_factory()
-            with self._lock:
-                self._active_shells.add(conversation_id)
+        try:
+            if not worktree_pool_hit:
+                worktree_path = self._create_warm_worktree()
+                with self._lock:
+                    self._active_worktrees.add(worktree_path)
+
+            if not session_shell_hit:
+                conversation_id = self._shell_factory()
+                with self._lock:
+                    self._active_shells.add(conversation_id)
+        except Exception:
+            self.release_slot(worktree_path=worktree_path, conversation_id=conversation_id)
+            raise
 
         branch = (branch_name or "").strip()
         if branch:

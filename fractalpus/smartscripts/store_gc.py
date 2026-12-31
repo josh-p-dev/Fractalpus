@@ -7,6 +7,7 @@ Uses atomic temp-file + ``os.replace`` writes for all mutations.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -101,6 +102,17 @@ _TIMESTAMP_KEYS: tuple[str, ...] = (
     "created_at_utc",
     "timestamp_utc",
 )
+
+
+def _validate_store_path(value: Any, name: str) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise TypeError(f"{name} must be a str or Path, got {type(value).__name__}")
+    raw = str(value)
+    if not raw.strip():
+        raise ValueError(f"{name} must not be empty or whitespace-only")
+    if "\x00" in raw:
+        raise ValueError(f"{name} must not contain null bytes")
+    return Path(value)
 
 
 def _atomic_write_text(path: Path, text: str) -> Path:
@@ -237,6 +249,55 @@ def _is_pinned(data: Mapping[str, Any] | None) -> bool:
     return isinstance(data, Mapping) and data.get("pinned") is True
 
 
+def _is_active_entry(data: Mapping[str, Any] | None) -> bool:
+    if not isinstance(data, Mapping):
+        return False
+    status = data.get("status")
+    return (
+        data.get("active") is True
+        or (isinstance(status, str) and status.strip().lower() == "active")
+    )
+
+
+def _extract_referenced_skill_ids(index_data: Mapping[str, Any] | None) -> set[str]:
+    referenced: set[str] = set()
+    if not isinstance(index_data, Mapping):
+        return referenced
+    skills = index_data.get("skills")
+    if isinstance(skills, Mapping):
+        for key, meta in skills.items():
+            if not (isinstance(key, str) and key.strip()):
+                continue
+            if isinstance(meta, Mapping) and (
+                meta.get("pinned") is True
+                or meta.get("protected") is True
+                or meta.get("active") is True
+            ):
+                referenced.add(key.strip())
+    elif isinstance(skills, list):
+        for item in skills:
+            if isinstance(item, Mapping) and (
+                item.get("pinned") is True
+                or item.get("protected") is True
+                or item.get("active") is True
+            ):
+                sid = item.get("skill_id")
+                if isinstance(sid, str) and sid.strip():
+                    referenced.add(sid.strip())
+    entries = index_data.get("entries")
+    if isinstance(entries, list):
+        for item in entries:
+            if isinstance(item, Mapping) and (
+                item.get("pinned") is True
+                or item.get("protected") is True
+                or item.get("active") is True
+            ):
+                sid = item.get("skill_id")
+                if isinstance(sid, str) and sid.strip():
+                    referenced.add(sid.strip())
+    return referenced
+
+
 def _has_receipts(entry: Path) -> bool:
     if (entry / "receipt.json").is_file() or (entry / "receipts.json").is_file():
         return True
@@ -336,7 +397,7 @@ def _find_manifest_files(skill_dir: Path) -> list[tuple[int | None, Path]]:
     except OSError:
         return []
     for child in children:
-        if not child.is_file():
+        if child.is_symlink() or not child.is_file():
             continue
         match = _VERSION_MANIFEST_RE.match(child.name)
         if match:
@@ -344,7 +405,7 @@ def _find_manifest_files(skill_dir: Path) -> list[tuple[int | None, Path]]:
     versioned.sort(key=lambda item: item[0])
     results: list[tuple[int | None, Path]] = [(ver, path) for ver, path in versioned]
     legacy = skill_dir / "manifest.json"
-    if legacy.is_file():
+    if legacy.is_file() and not legacy.is_symlink():
         results.append((None, legacy))
     return results
 
@@ -485,7 +546,21 @@ def repair_manifest_integrity(
     tampered: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
-    target_dir = Path(skill_dir)
+    target_dir = _validate_store_path(skill_dir, "skill_dir")
+    if target_dir.is_symlink():
+        errors.append(
+            {
+                "skill_id": target_dir.name,
+                "path": str(target_dir),
+                "error": "refusing to repair symlinked skill directory",
+            }
+        )
+        return {
+            "repaired": repaired,
+            "skipped": skipped,
+            "tampered": tampered,
+            "errors": errors,
+        }
     if not target_dir.is_dir():
         return {
             "repaired": repaired,
@@ -569,7 +644,27 @@ def repair_manifest_integrity(
         script_hash_filled = False
         script_generated = False
         if manifest.script_filename:
+            if "\x00" in manifest.script_filename or Path(manifest.script_filename).is_absolute():
+                errors.append(
+                    {
+                        "skill_id": manifest.skill_id,
+                        "version": manifest.version,
+                        "path": str(manifest_path),
+                        "error": f"invalid script_filename: {manifest.script_filename!r}",
+                    }
+                )
+                continue
             script_path = target_dir / manifest.script_filename
+            if script_path.is_symlink():
+                errors.append(
+                    {
+                        "skill_id": manifest.skill_id,
+                        "version": manifest.version,
+                        "path": str(manifest_path),
+                        "error": f"refusing to follow symlinked script_filename: {manifest.script_filename!r}",
+                    }
+                )
+                continue
             try:
                 resolved_target = target_dir.resolve()
                 resolved_script = script_path.resolve()
@@ -774,7 +869,11 @@ def run_store_gc(
 ) -> dict[str, Any]:
     """Garbage-collect noise/stale SmartScript dirs and repair missing manifest seals."""
     t0 = time.perf_counter()
-    store_path = Path(store_dir)
+    store_path = _validate_store_path(store_dir, "store_dir")
+    if isinstance(ttl_days, bool) or not isinstance(ttl_days, (int, float)):
+        raise TypeError(f"ttl_days must be an int or float, got {type(ttl_days).__name__}")
+    if not math.isfinite(ttl_days) or ttl_days < 0:
+        raise ValueError(f"ttl_days must be finite and non-negative, got {ttl_days!r}")
     now_utc = datetime.now(timezone.utc)
 
     noise_removed: list[dict[str, Any]] = []
@@ -821,6 +920,20 @@ def run_store_gc(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    index_path = store_path / "capability_index.json"
+    index_data, index_err = _read_json_dict_checked(index_path)
+    referenced_skill_ids = _extract_referenced_skill_ids(index_data)
+    allow_eviction = index_err is None
+    if index_err is not None:
+        errors.append(
+            {
+                "store_dir": str(store_dir),
+                "path": str(index_path),
+                "error": index_err,
+                "reason": "fail_closed_corrupt_index",
+            }
+        )
+
     for entry in entries:
         if entry.is_symlink():
             skipped_non_skill.append(entry.name)
@@ -859,10 +972,12 @@ def run_store_gc(
         is_protected = (
             _is_pinned(manifest_data)
             or _is_pinned(active_data)
+            or _is_active_entry(active_data)
+            or entry.name in referenced_skill_ids
             or _has_receipts(entry)
         )
 
-        if remove_noise:
+        if allow_eviction and remove_noise:
             is_noise, noise_reason = is_noise_skill_id(
                 entry.name, manifest_data, active_data=active_data
             )
@@ -887,7 +1002,11 @@ def run_store_gc(
                 )
                 continue
 
-        if _is_ephemeral_unverified(entry.name, manifest_data) and not is_protected:
+        if (
+            allow_eviction
+            and _is_ephemeral_unverified(entry.name, manifest_data)
+            and not is_protected
+        ):
             age_days = _compute_dir_age_days(entry, manifest_data, now_utc)
             if age_days > float(ttl_days):
                 if not dry_run:
@@ -925,17 +1044,6 @@ def run_store_gc(
             errors.extend(repair_report["errors"])
 
     changed = bool(noise_removed or ttl_removed or hashes_repaired)
-    index_path = store_path / "capability_index.json"
-    _, index_err = _read_json_dict_checked(index_path)
-    if index_err is not None and (dry_run or not rebuild_index):
-        errors.append(
-            {
-                "store_dir": str(store_dir),
-                "path": str(index_path),
-                "error": index_err,
-                "reason": "fail_closed_corrupt_index",
-            }
-        )
     if rebuild_index and not dry_run and (changed or not index_path.is_file() or index_err is not None):
         try:
             from fractalpus.smartscripts.compiler import refresh_capability_index

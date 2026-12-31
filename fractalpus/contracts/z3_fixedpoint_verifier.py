@@ -205,9 +205,13 @@ def _invoke_contract_verify_s0(cmd: str, payload: dict[str, Any]) -> dict[str, A
     if binary is None:
         return None
     try:
+        serialized = json.dumps(payload, allow_nan=False)
+    except (ValueError, TypeError):
+        return None
+    try:
         proc = subprocess.run(
             [str(binary), cmd],
-            input=json.dumps(payload),
+            input=serialized,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -832,6 +836,55 @@ def _conservation_counterexample(
     return ce
 
 
+def _s0_int_field(payload: dict[str, Any], key: str) -> int | None:
+    val = payload.get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
+def _parse_s0_verdict(
+    s0_resp: dict[str, Any] | None,
+    ce_key_map: dict[str, str],
+    *,
+    parts_key: str | None = None,
+) -> tuple[VerdictStatus, dict[str, int] | None, int] | None:
+    """Validate and extract a ``(status, counterexample, checked_points)`` tuple from S0.
+
+    Returns ``None`` when the S0 payload is missing, contradictory, or malformed.
+    """
+    if not isinstance(s0_resp, dict):
+        return None
+    status = s0_resp.get("status")
+    if status not in ("PROVED", "COUNTEREXAMPLE"):
+        return None
+    has_ce = s0_resp.get("has_counterexample")
+    if status == "PROVED" and has_ce is True:
+        return None
+    if status == "COUNTEREXAMPLE" and has_ce is not True:
+        return None
+    ce: dict[str, int] | None = None
+    if status == "COUNTEREXAMPLE":
+        ce = {}
+        for out_key, raw_key in ce_key_map.items():
+            parsed_val = _s0_int_field(s0_resp, raw_key)
+            if parsed_val is None:
+                return None
+            ce[out_key] = parsed_val
+        if parts_key is not None and parts_key in s0_resp:
+            raw_parts = s0_resp[parts_key]
+            if not isinstance(raw_parts, list):
+                return None
+            for idx, part in enumerate(raw_parts):
+                if isinstance(part, bool) or not isinstance(part, int):
+                    return None
+                ce[f"part_{idx}"] = part
+    raw_checked = s0_resp.get("checked_points", 0)
+    if isinstance(raw_checked, bool) or not isinstance(raw_checked, int) or raw_checked < 0:
+        return None
+    return status, ce, raw_checked  # type: ignore[return-value]
+
+
 def _resolve_weights(
     weights: Sequence[int] | None,
     num_parts: int | None,
@@ -843,6 +896,10 @@ def _resolve_weights(
             raise ValueError(f"num_parts must be > 0, got {count}")
         resolved_weights = tuple(1 for _ in range(count))
     else:
+        if isinstance(weights, (str, bytes, bytearray)):
+            raise ValueError(
+                f"weights must be a sequence of integers, got {type(weights).__name__}"
+            )
         if num_parts is not None:
             expected = _require_int(num_parts, "num_parts")
             if expected != len(weights):
@@ -916,24 +973,22 @@ def verify_conservation_invariant(
                 "rounding_mode": mode.value,
             },
         )
-        if s0_resp is not None and s0_resp.get("status") in ("PROVED", "COUNTEREXAMPLE"):
-            status = str(s0_resp["status"])
-            ce: dict[str, int] | None = None
-            if s0_resp.get("has_counterexample"):
-                ce = {
-                    "total": int(s0_resp["ce_total"]),
-                    "parts_sum": int(s0_resp["ce_parts_sum"]),
-                    "dust": int(s0_resp["ce_dust"]),
-                }
-                for idx, part in enumerate(s0_resp.get("ce_parts", [])):
-                    ce[f"part_{idx}"] = int(part)
+        parsed_s0 = _parse_s0_verdict(
+            s0_resp,
+            {"total": "ce_total", "parts_sum": "ce_parts_sum", "dust": "ce_dust"},
+            parts_key="ce_parts",
+        )
+        if parsed_s0 is not None:
+            status, ce, checked_points = parsed_s0
             merged_details = {
                 **base_details,
-                "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False)),
-                "checked_points": int(s0_resp.get("checked_points", 0)),
+                "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False))
+                if isinstance(s0_resp, dict)
+                else False,
+                "checked_points": checked_points,
             }
             return FixedPointVerdict(
-                status=status,  # type: ignore[arg-type]
+                status=status,
                 backend="blood_s0",
                 counterexample=ce,
                 rounding_mode=mode.value,
@@ -1166,24 +1221,27 @@ def verify_mul_div_equivalence(
                     "rhs_rounding": eff_rhs_mode.value,
                 },
             )
-            if s0_resp is not None and s0_resp.get("status") in ("PROVED", "COUNTEREXAMPLE"):
-                status = str(s0_resp["status"])
-                ce: dict[str, int] | None = None
-                if s0_resp.get("has_counterexample"):
-                    ce = {
-                        "a": int(s0_resp["ce_a"]),
-                        "b": int(s0_resp["ce_b"]),
-                        "d": int(s0_resp["ce_d"]),
-                        "lhs": int(s0_resp["ce_lhs"]),
-                        "rhs": int(s0_resp["ce_rhs"]),
-                    }
+            parsed_s0 = _parse_s0_verdict(
+                s0_resp,
+                {
+                    "a": "ce_a",
+                    "b": "ce_b",
+                    "d": "ce_d",
+                    "lhs": "ce_lhs",
+                    "rhs": "ce_rhs",
+                },
+            )
+            if parsed_s0 is not None:
+                status, ce, checked_points = parsed_s0
                 merged_details = {
                     **base_details,
-                    "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False)),
-                    "checked_points": int(s0_resp.get("checked_points", 0)),
+                    "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False))
+                    if isinstance(s0_resp, dict)
+                    else False,
+                    "checked_points": checked_points,
                 }
                 return FixedPointVerdict(
-                    status=status,  # type: ignore[arg-type]
+                    status=status,
                     backend="blood_s0",
                     counterexample=ce,
                     rounding_mode=mode_label,
@@ -1440,25 +1498,28 @@ def verify_monotonicity(
                     "rounding_mode": mode.value,
                 },
             )
-            if s0_resp is not None and s0_resp.get("status") in ("PROVED", "COUNTEREXAMPLE"):
-                status = str(s0_resp["status"])
-                ce: dict[str, int] | None = None
-                if s0_resp.get("has_counterexample"):
-                    ce = {
-                        "x1": int(s0_resp["ce_x1"]),
-                        "x2": int(s0_resp["ce_x2"]),
-                        "b": int(s0_resp["ce_b"]),
-                        "d": int(s0_resp["ce_d"]),
-                        "y1": int(s0_resp["ce_y1"]),
-                        "y2": int(s0_resp["ce_y2"]),
-                    }
+            parsed_s0 = _parse_s0_verdict(
+                s0_resp,
+                {
+                    "x1": "ce_x1",
+                    "x2": "ce_x2",
+                    "b": "ce_b",
+                    "d": "ce_d",
+                    "y1": "ce_y1",
+                    "y2": "ce_y2",
+                },
+            )
+            if parsed_s0 is not None:
+                status, ce, checked_points = parsed_s0
                 merged_details = {
                     **base_details,
-                    "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False)),
-                    "checked_points": int(s0_resp.get("checked_points", 0)),
+                    "bounded_exhaustive": bool(s0_resp.get("bounded_exhaustive", False))
+                    if isinstance(s0_resp, dict)
+                    else False,
+                    "checked_points": checked_points,
                 }
                 return FixedPointVerdict(
-                    status=status,  # type: ignore[arg-type]
+                    status=status,
                     backend="blood_s0",
                     counterexample=ce,
                     rounding_mode=mode.value,

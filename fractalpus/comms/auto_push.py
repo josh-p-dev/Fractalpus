@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -155,6 +156,28 @@ def _emit_comms_decision_effect(
             return None
     finally:
         _EMIT_GUARD.active = False
+
+
+def _parse_non_negative_int(value: Any, default: int = 0) -> int:
+    """Parse a non-negative integer, rejecting bool, NaN, Inf, and negatives."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            return default
+        return int(value) if value.is_integer() else default
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        try:
+            parsed = int(stripped)
+        except ValueError:
+            return default
+        return parsed if parsed >= 0 else default
+    return default
 
 
 def _utc_now_iso() -> str:
@@ -670,10 +693,7 @@ def handle_auto_push_event(
             prev_count = 0
             first_seen = _utc_now_iso()
             if isinstance(existing, dict):
-                try:
-                    prev_count = int(existing.get("stop_count") or 0)
-                except (TypeError, ValueError):
-                    prev_count = 0
+                prev_count = _parse_non_negative_int(existing.get("stop_count"), default=0)
                 if isinstance(existing.get("first_seen_utc"), str) and existing["first_seen_utc"]:
                     first_seen = existing["first_seen_utc"]
 
@@ -719,6 +739,7 @@ def handle_auto_push_event(
                     "result": alert_result,
                 })
 
+    is_clean_noop = not triggered and not duplicate_suppressed
     _emit_comms_decision_effect(
         ops_dir=resolved_ops,
         action="handle_auto_push_event",
@@ -732,6 +753,7 @@ def handle_auto_push_event(
             if actions
             else (silence_marker or _sha256_hex([event_name or "event", cid]))
         ),
+        detail={"outcome": "noop"} if is_clean_noop else None,
     )
 
     return {

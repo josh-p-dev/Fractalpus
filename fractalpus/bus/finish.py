@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -11,9 +12,10 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fractalpus.bus import BusCommandSpec
 from fractalpus.bus.self_cleaning_lease import _atomic_replace, _safe_unlink
@@ -46,11 +48,28 @@ def _is_valid_iso_utc(value: Any) -> bool:
         parsed = datetime.fromisoformat(normalized)
     except ValueError:
         return False
-    return parsed.tzinfo is not None
+    return parsed.tzinfo is not None and parsed.utcoffset() == timedelta(0)
+
+
+def _contains_non_finite_float(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Mapping):
+        return any(_contains_non_finite_float(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_contains_non_finite_float(item) for item in value)
+    return False
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
 
 def validate_done_payload(payload: Mapping[str, Any]) -> list[str]:
     """Validate required and optional DONE.json fields; return list of error messages."""
+    if not isinstance(payload, Mapping):
+        return ["payload must be a mapping/object"]
+
     errors: list[str] = []
 
     status = payload.get("status")
@@ -66,8 +85,14 @@ def validate_done_payload(payload: Mapping[str, Any]) -> list[str]:
         errors.append("pr_number must be a positive integer")
 
     pr_url = payload.get("pr_url")
-    if not isinstance(pr_url, str) or not pr_url.strip().startswith(_VALID_URL_PREFIXES):
-        errors.append("pr_url must be a non-empty string starting with 'https://' or 'http://'")
+    pr_url_str = pr_url.strip() if isinstance(pr_url, str) else ""
+    if (
+        not pr_url_str
+        or not pr_url_str.startswith(_VALID_URL_PREFIXES)
+        or any(ch.isspace() for ch in pr_url_str)
+        or not urlsplit(pr_url_str).netloc
+    ):
+        errors.append("pr_url must be a non-empty URL starting with 'https://' or 'http://' with a host and no whitespace")
 
     commit_sha = payload.get("commit_sha")
     if not isinstance(commit_sha, str) or not _HEX_SHA_RE.match(commit_sha.strip()):
@@ -91,6 +116,9 @@ def validate_done_payload(payload: Mapping[str, Any]) -> list[str]:
     ):
         errors.append("l3_subagents_count must be a non-negative integer when provided")
 
+    if _contains_non_finite_float(payload):
+        errors.append("payload must not contain non-finite float values (NaN/Infinity)")
+
     return errors
 
 
@@ -110,7 +138,7 @@ def atomic_write_done_json(path: Path | str, payload: Mapping[str, Any]) -> Path
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            json.dump(dict(payload), handle, indent=2, sort_keys=True, ensure_ascii=False)
+            json.dump(dict(payload), handle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
             handle.write("\n")
             handle.flush()
             try:
@@ -242,7 +270,7 @@ def _parse_receipts(raw: str | None) -> Any:
         return None
     text = raw.strip()
     try:
-        return json.loads(text)
+        return json.loads(text, parse_constant=_reject_non_finite_constant)
     except json.JSONDecodeError:
         return [item.strip() for item in text.split(",") if item.strip()]
 

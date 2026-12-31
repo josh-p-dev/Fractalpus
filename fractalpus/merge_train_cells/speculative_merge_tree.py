@@ -8,6 +8,7 @@ O(log N) prefix bisection & quarantine when a batch fails.
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 import shlex
@@ -227,17 +228,17 @@ def _parse_merge_tree_conflicts(stdout: str, stderr: str) -> list[str]:
     return sorted(p for p in found if p)
 
 
-def _count_worktrees(repo_root: Path, timeout: int = 30) -> int:
+def _count_worktrees(repo_root: Path, timeout: int = 30) -> int | None:
     proc = _run_git_text(["worktree", "list", "--porcelain"], cwd=repo_root, timeout=timeout)
     if proc.returncode != 0:
-        return 0
+        return None
     return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
 
 
-def _count_refs(repo_root: Path, timeout: int = 30) -> int:
+def _count_refs(repo_root: Path, timeout: int = 30) -> int | None:
     proc = _run_git_text(["show-ref"], cwd=repo_root, timeout=timeout)
     if proc.returncode != 0:
-        return 0
+        return None
     return sum(1 for line in proc.stdout.splitlines() if line.strip())
 
 
@@ -252,6 +253,8 @@ def _safe_extract_tar(tar_bytes: bytes, dest_dir: Path) -> None:
             parts = Path(raw_name).parts
             if any(part == ".." for part in parts):
                 raise ValueError(f"Path traversal detected in tar member: {raw_name!r}")
+            if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                raise ValueError(f"Unsafe special tar member type: {raw_name!r}")
             target = (root / raw_name).resolve()
             try:
                 target.relative_to(root)
@@ -259,15 +262,18 @@ def _safe_extract_tar(tar_bytes: bytes, dest_dir: Path) -> None:
                 raise ValueError(f"Tar member escapes destination root: {raw_name!r}") from exc
             if member.issym() or member.islnk():
                 link_target = member.linkname or ""
-                if os.path.isabs(link_target):
-                    raise ValueError(f"Unsafe absolute symlink target: {link_target!r}")
-                resolved_link = (target.parent / link_target).resolve()
+                if os.path.isabs(link_target) or link_target.startswith(("/", "\\")):
+                    raise ValueError(f"Unsafe absolute link target: {link_target!r}")
+                link_base = root if member.islnk() else target.parent
+                resolved_link = (link_base / link_target).resolve()
                 try:
                     resolved_link.relative_to(root)
                 except ValueError as exc:
                     raise ValueError(
-                        f"Symlink target escapes destination root: {raw_name!r} -> {link_target!r}"
+                        f"Link target escapes destination root: {raw_name!r} -> {link_target!r}"
                     ) from exc
+            elif not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsupported tar member type: {raw_name!r}")
             tf.extract(member, path=root)
 
 
@@ -291,6 +297,29 @@ def _auto_detect_verify_cmd(tmp_path: Path, touched_files: Sequence[str]) -> lis
     return None
 
 
+def _is_valid_positive_timeout(timeout: Any) -> bool:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return False
+    if math.isnan(timeout) or math.isinf(timeout):
+        return False
+    return timeout > 0
+
+
+def _validate_ref_str(ref: Any) -> bool:
+    return isinstance(ref, str) and bool(ref.strip())
+
+
+def _validate_pr_refs(pr_refs: Any, *, allow_empty: bool = False) -> tuple[bool, str]:
+    if isinstance(pr_refs, (str, bytes)) or not isinstance(pr_refs, Sequence):
+        return False, "pr_refs must be a sequence of non-empty strings"
+    if not allow_empty and len(pr_refs) == 0:
+        return False, "pr_refs must not be empty"
+    for idx, ref in enumerate(pr_refs):
+        if not _validate_ref_str(ref):
+            return False, f"pr_refs[{idx}] must be a non-empty string"
+    return True, ""
+
+
 def _elapsed_ms(start_ns: int) -> int:
     return max(0, int((time.monotonic_ns() - start_ns) / 1_000_000))
 
@@ -304,6 +333,25 @@ def synthesize_cumulative_merge_tree(
 ) -> MergeTreeResult:
     """Synthesize an in-object-db cumulative merge tree with zero working-tree mutation."""
     start_ns = time.monotonic_ns()
+    if not _is_valid_positive_timeout(timeout):
+        return MergeTreeResult(
+            ok=False,
+            stderr=f"invalid timeout: {timeout!r} (must be a finite positive number)",
+            duration_ms=_elapsed_ms(start_ns),
+        )
+    if not _validate_ref_str(base_ref):
+        return MergeTreeResult(
+            ok=False,
+            stderr=f"invalid base_ref: {base_ref!r} (must be a non-empty string)",
+            duration_ms=_elapsed_ms(start_ns),
+        )
+    pr_refs_ok, pr_refs_err = _validate_pr_refs(pr_refs, allow_empty=True)
+    if not pr_refs_ok:
+        return MergeTreeResult(
+            ok=False,
+            stderr=pr_refs_err,
+            duration_ms=_elapsed_ms(start_ns),
+        )
     repo = Path(repo_root).resolve()
 
     base_proc = _run_git_text(
@@ -437,6 +485,24 @@ def verify_cumulative_tree(
 ) -> CumulativeVerifyResult:
     """Synthesize the cumulative merge tree and verify it inside an ephemeral temp directory."""
     start_ns = time.monotonic_ns()
+    if not _is_valid_positive_timeout(timeout):
+        diag = f"invalid timeout: {timeout!r} (must be a finite positive number)"
+        return CumulativeVerifyResult(
+            ok=False,
+            failure_stage="invalid_input",
+            stderr_tail=diag,
+            duration_ms=_elapsed_ms(start_ns),
+            diagnostic=diag,
+        )
+    if not _validate_ref_str(base_ref):
+        diag = f"invalid base_ref: {base_ref!r} (must be a non-empty string)"
+        return CumulativeVerifyResult(
+            ok=False,
+            failure_stage="invalid_input",
+            stderr_tail=diag,
+            duration_ms=_elapsed_ms(start_ns),
+            diagnostic=diag,
+        )
     repo = Path(repo_root).resolve()
 
     mt = synthesize_cumulative_merge_tree(repo, base_ref, pr_refs, timeout=min(timeout, 60))
@@ -621,8 +687,45 @@ def run_speculative_cumulative_gate(
 ) -> SpeculativeCumulativeGateResult:
     """Run the speculative pre-merge cumulative integration gate with O(log N) quarantine."""
     start_ns = time.monotonic_ns()
+    if not _is_valid_positive_timeout(timeout):
+        return SpeculativeCumulativeGateResult(
+            ok=False,
+            base_ref=base_ref if isinstance(base_ref, str) else "",
+            requested_prs=[],
+            clean_prs=[],
+            quarantined_prs=[],
+            quarantine_diagnostics={},
+            failure_stage="invalid_input",
+            diagnostic=f"invalid timeout: {timeout!r} (must be a finite positive number)",
+            duration_ms=_elapsed_ms(start_ns),
+        )
+    if not _validate_ref_str(base_ref):
+        return SpeculativeCumulativeGateResult(
+            ok=False,
+            base_ref=base_ref if isinstance(base_ref, str) else "",
+            requested_prs=[],
+            clean_prs=[],
+            quarantined_prs=[],
+            quarantine_diagnostics={},
+            failure_stage="invalid_input",
+            diagnostic=f"invalid base_ref: {base_ref!r} (must be a non-empty string)",
+            duration_ms=_elapsed_ms(start_ns),
+        )
+    pr_refs_ok, pr_refs_err = _validate_pr_refs(pr_refs, allow_empty=True)
+    if not pr_refs_ok:
+        return SpeculativeCumulativeGateResult(
+            ok=False,
+            base_ref=base_ref,
+            requested_prs=[],
+            clean_prs=[],
+            quarantined_prs=[],
+            quarantine_diagnostics={},
+            failure_stage="invalid_input",
+            diagnostic=pr_refs_err,
+            duration_ms=_elapsed_ms(start_ns),
+        )
     repo = Path(repo_root).resolve()
-    requested = list(pr_refs)
+    requested = list(dict.fromkeys(pr_refs))
 
     baseline_wt = _count_worktrees(repo)
     baseline_refs = _count_refs(repo)
@@ -630,8 +733,12 @@ def run_speculative_cumulative_gate(
     def _finish(result: SpeculativeCumulativeGateResult) -> SpeculativeCumulativeGateResult:
         after_wt = _count_worktrees(repo)
         after_refs = _count_refs(repo)
-        result.leaked_worktrees = max(0, after_wt - baseline_wt)
-        result.leaked_refs = max(0, after_refs - baseline_refs)
+        result.leaked_worktrees = (
+            -1 if (baseline_wt is None or after_wt is None) else max(0, after_wt - baseline_wt)
+        )
+        result.leaked_refs = (
+            -1 if (baseline_refs is None or after_refs is None) else max(0, after_refs - baseline_refs)
+        )
         result.duration_ms = _elapsed_ms(start_ns)
         return result
 
@@ -786,12 +893,19 @@ def run_speculative_cumulative_gate(
     verified_tree_oid = ""
     verified_commit_oid = ""
     touched_files: list[str] = list(full_res.touched_files)
+    clean_verify_failed = False
+    clean_verify_stage: str | None = None
+    clean_verify_diag = ""
     if clean:
         clean_res = _eval_cached(clean, record_trace=False)
         if clean_res.ok:
             verified_tree_oid = clean_res.tree_oid
             verified_commit_oid = clean_res.commit_oid
             touched_files = list(clean_res.touched_files)
+        else:
+            clean_verify_failed = True
+            clean_verify_stage = clean_res.failure_stage
+            clean_verify_diag = clean_res.diagnostic
 
     conflict_files = sorted(
         {
@@ -806,10 +920,12 @@ def run_speculative_cumulative_gate(
         if quarantined
         else full_res.diagnostic
     )
+    if clean_verify_failed and clean_verify_diag:
+        summary_diag = f"{summary_diag}; clean_verify_failed={clean_verify_diag}"
 
     return _finish(
         SpeculativeCumulativeGateResult(
-            ok=len(quarantined) == 0,
+            ok=len(quarantined) == 0 and not clean_verify_failed,
             base_ref=base_ref,
             requested_prs=requested,
             clean_prs=clean,
@@ -817,7 +933,7 @@ def run_speculative_cumulative_gate(
             quarantine_diagnostics=quarantine_diagnostics,
             verified_tree_oid=verified_tree_oid,
             verified_commit_oid=verified_commit_oid,
-            failure_stage=full_res.failure_stage,
+            failure_stage=clean_verify_stage if clean_verify_failed else full_res.failure_stage,
             diagnostic=summary_diag,
             conflict_files=conflict_files,
             bisect_steps=len(bisect_trace),

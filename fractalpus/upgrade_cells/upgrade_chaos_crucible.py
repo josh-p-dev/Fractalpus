@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=fault-injection crucible invoked on demand via CLI/supervisor expiry=2027-06-30
 """Upgrade Chaos Crucible — real filesystem fault-injection verifier for upgrades.
 
 Exercises three real filesystem fault-injection scenarios strictly inside
@@ -47,6 +48,19 @@ _TEXT_SUFFIXES = frozenset(
 )
 
 
+_PRUNE_WALK_DIRS = frozenset({"worktrees", ".worktrees", ".git", "__pycache__", "node_modules"})
+
+
+def _iter_pruned_files(root_path: Path) -> list[Path]:
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root_path, topdown=True):
+        dirnames[:] = [d for d in dirnames if d not in _PRUNE_WALK_DIRS]
+        parent = Path(dirpath)
+        for fname in filenames:
+            files.append(parent / fname)
+    return files
+
+
 def compute_directory_digest(root: Path) -> str:
     """Compute a deterministic SHA-256 over sorted relative POSIX paths and file bytes."""
     root_path = Path(root)
@@ -54,7 +68,7 @@ def compute_directory_digest(root: Path) -> str:
     if not root_path.exists():
         return hasher.hexdigest()
     files = sorted(
-        (p for p in root_path.rglob("*") if p.is_file()),
+        _iter_pruned_files(root_path),
         key=lambda p: p.relative_to(root_path).as_posix(),
     )
     for file_path in files:
@@ -75,9 +89,7 @@ def count_nul_filled_files(root: Path) -> int:
     if not root_path.exists():
         return 0
     count = 0
-    for file_path in root_path.rglob("*"):
-        if not file_path.is_file():
-            continue
+    for file_path in _iter_pruned_files(root_path):
         data = file_path.read_bytes()
         if not data:
             continue

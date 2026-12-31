@@ -1,5 +1,17 @@
 namespace tile_coherence_s0
 
+pub fn test_tile_coherence_s0_live_entrypoint() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+        0u8
+    }
+}
+
 pub fn test_version_and_health_dispatch() -> u8 {
     provide { std.sys.Stdio.Capture } {
         let rc_ver = run_cli_args(["--version"])

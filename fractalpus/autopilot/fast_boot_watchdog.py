@@ -9,6 +9,7 @@ or file activity past the configured stall threshold.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Iterable, Mapping
@@ -95,17 +96,29 @@ class BootWatchdogReport:
         }
 
 
+def _require_non_negative_finite(value: Any, name: str) -> float:
+    """Validate that *value* is a finite non-negative int/float (never bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite non-negative number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return fval
+
+
 def _parse_timestamp(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        ts = float(value)
+        return ts if math.isfinite(ts) else None
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return None
         try:
-            return float(text)
+            ts = float(text)
+            return ts if math.isfinite(ts) else None
         except ValueError:
             pass
         iso = text[:-1] + "+00:00" if text.endswith("Z") else text
@@ -115,7 +128,8 @@ def _parse_timestamp(value: Any) -> float | None:
             return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        ts = dt.timestamp()
+        return ts if math.isfinite(ts) else None
     return None
 
 
@@ -137,7 +151,7 @@ def _has_explicit_activity(
         val = card.get(key)
         if isinstance(val, bool):
             continue
-        if isinstance(val, (int, float)) and val > 0:
+        if isinstance(val, (int, float)) and math.isfinite(val) and val > 0:
             return True
         if isinstance(val, (list, tuple, set, dict)) and len(val) > 0:
             return True
@@ -156,6 +170,12 @@ def _has_shallow_worktree_activity(
     now_ts: float,
     stall_threshold_sec: float,
 ) -> bool:
+    if not (
+        math.isfinite(launch_ts)
+        and math.isfinite(now_ts)
+        and math.isfinite(stall_threshold_sec)
+    ):
+        return False
     try:
         if not os.path.isdir(worktree):
             return False
@@ -251,12 +271,19 @@ def scan_boot_stalls(
         A :class:`BootWatchdogReport` containing directives and scan metrics.
     """
     t0 = time.perf_counter()
-    restart_threshold = (
-        restart_threshold_sec
-        if restart_threshold_sec is not None
-        else stall_threshold_sec * 2.0
+    stall_threshold = _require_non_negative_finite(
+        stall_threshold_sec, "stall_threshold_sec"
     )
-    now_ts = float(now) if now is not None else time.time()
+    restart_threshold = (
+        _require_non_negative_finite(restart_threshold_sec, "restart_threshold_sec")
+        if restart_threshold_sec is not None
+        else stall_threshold * 2.0
+    )
+    now_ts = (
+        _require_non_negative_finite(now, "now")
+        if now is not None
+        else time.time()
+    )
 
     directives: list[BootStallDirective] = []
     scanned_count = 0
@@ -277,13 +304,13 @@ def scan_boot_stalls(
         worktree_raw = card.get("worktree") or card.get("worktree_path")
         worktree = str(worktree_raw) if isinstance(worktree_raw, (str, Path)) and str(worktree_raw).strip() else None
 
-        is_active = _has_explicit_activity(card, now_ts, stall_threshold_sec)
+        is_active = _has_explicit_activity(card, now_ts, stall_threshold)
         if not is_active and worktree is not None:
             is_active = _has_shallow_worktree_activity(
                 worktree,
                 launch_ts,
                 now_ts,
-                stall_threshold_sec,
+                stall_threshold,
             )
 
         if is_active:
@@ -291,7 +318,7 @@ def scan_boot_stalls(
             continue
 
         idle_sec = max(0.0, round(now_ts - launch_ts, 3))
-        if idle_sec >= stall_threshold_sec:
+        if idle_sec >= stall_threshold:
             action = "restart" if idle_sec >= restart_threshold else "nudge"
             conversation_id = _extract_conversation_id(card, card_path)
             directives.append(
@@ -314,5 +341,5 @@ def scan_boot_stalls(
         active_count=active_count,
         scanned_count=scanned_count,
         elapsed_ms=elapsed_ms,
-        stall_threshold_sec=stall_threshold_sec,
+        stall_threshold_sec=stall_threshold,
     )

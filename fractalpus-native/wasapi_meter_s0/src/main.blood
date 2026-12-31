@@ -1,0 +1,284 @@
+namespace wasapi_meter_s0
+
+@derive(std.Json)
+pub struct MeterSample {
+    pub pid: u64
+    pub session_id: str
+    pub peak: f64
+    pub muted: bool
+    pub channel: str
+    pub timestamp_ms: i64
+    pub state: str
+}
+
+@derive(std.Json)
+pub struct MeterRequest {
+    pub now_ms: i64
+    pub stale_after_ms: i64
+    pub noise_floor: f64
+    pub target_pids: Vec<u64>
+    pub samples: Vec<MeterSample>
+}
+
+@derive(std.Json)
+pub struct MeterResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub active_session_count: u64
+    pub max_peak: f64
+    pub leak_pids: Vec<u64>
+    pub clipping_pids: Vec<u64>
+    pub invalid_pids: Vec<u64>
+    pub stale_count: u64
+    pub isolation_ok: bool
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub error: str
+}
+
+priv fn contains_pid(pids: Vec<u64>, target: u64) -> bool needs {} {
+    let i: u64 = 0
+    while (i < pids.len()) {
+        if (pids[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn push_unique_pid(mut pids: Vec<u64>, pid: u64) needs {} {
+    if (!contains_pid(pids, pid)) {
+        pids.push(pid)
+    }
+}
+
+priv fn is_valid_peak(peak: f64) -> bool needs {} {
+    if (peak != peak) {
+        return false
+    }
+    peak >= 0.0 && peak <= 1.0
+}
+
+pub fn validate_meters(req: MeterRequest) -> MeterResponse needs {} {
+    let active_session_count: u64 = 0
+    let max_peak: f64 = 0.0
+    let leak_pids = Vec<u64>.new()
+    let clipping_pids = Vec<u64>.new()
+    let invalid_pids = Vec<u64>.new()
+    let stale_count: u64 = 0
+
+    let i: u64 = 0
+    while (i < req.samples.len()) {
+        let s = req.samples[i]
+        let valid_peak = is_valid_peak(s.peak)
+        let is_active = s.state == "active"
+
+        if (is_active) {
+            active_session_count += 1
+        }
+
+        if (!valid_peak) {
+            push_unique_pid(mut invalid_pids, s.pid)
+        } else {
+            if (s.peak > max_peak) {
+                max_peak = s.peak
+            }
+            if (s.peak >= 0.99) {
+                push_unique_pid(mut clipping_pids, s.pid)
+            }
+            if (is_active && !s.muted && s.peak > req.noise_floor && !contains_pid(req.target_pids, s.pid)) {
+                push_unique_pid(mut leak_pids, s.pid)
+            }
+        }
+
+        let is_future = s.timestamp_ms > req.now_ms
+        let is_expired_age = req.stale_after_ms > 0i64 && (req.now_ms - s.timestamp_ms) > req.stale_after_ms
+        if (is_future || is_expired_age) {
+            stale_count += 1
+        }
+
+        i += 1
+    }
+
+    let isolation_ok = leak_pids.is_empty() && invalid_pids.is_empty()
+    MeterResponse {
+        ok: true,
+        backend: "blood_s0",
+        engine: "wasapi_meter_s0",
+        active_session_count: active_session_count,
+        max_peak: max_peak,
+        leak_pids: leak_pids,
+        clipping_pids: clipping_pids,
+        invalid_pids: invalid_pids,
+        stale_count: stale_count,
+        isolation_ok: isolation_ok,
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "wasapi_meter_s0",
+        error: msg.clone(),
+    })
+    std.sys.Stdio.write_out("$out\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.is_empty()) {
+        std.sys.Stdio.write_out("usage: wasapi_meter_s0 <--version|self-test|validate>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("wasapi_meter_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if (cmd == "self-test") {
+        let out = std.json.encode(SelfTestResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "wasapi_meter_s0",
+            version: "0.1.0",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if (cmd == "validate") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<MeterRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode meter request")?
+            }
+            let resp = validate_meters(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else {
+        write_err("UNKNOWN_CMD: $cmd")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_validate_meters_leaks_clipping_invalid_stale" {
+    let target_pids = Vec<u64>.new()
+    target_pids.push(100u64)
+
+    let samples = Vec<MeterSample>.new()
+    samples.push(MeterSample {
+        pid: 100u64,
+        session_id: "s-target",
+        peak: 0.995,
+        muted: false,
+        channel: "seat-a",
+        timestamp_ms: 950i64,
+        state: "active",
+    })
+    samples.push(MeterSample {
+        pid: 200u64,
+        session_id: "s-leak",
+        peak: 0.25,
+        muted: false,
+        channel: "seat-b",
+        timestamp_ms: 980i64,
+        state: "active",
+    })
+    samples.push(MeterSample {
+        pid: 300u64,
+        session_id: "s-muted",
+        peak: 0.5,
+        muted: true,
+        channel: "seat-c",
+        timestamp_ms: 200i64,
+        state: "inactive",
+    })
+    samples.push(MeterSample {
+        pid: 400u64,
+        session_id: "s-invalid",
+        peak: 1.5,
+        muted: false,
+        channel: "seat-d",
+        timestamp_ms: 1100i64,
+        state: "expired",
+    })
+
+    let resp = validate_meters(MeterRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        target_pids: target_pids,
+        samples: samples,
+    })
+    assert(resp.ok)
+    assert(resp.active_session_count == 2u64)
+    assert(resp.max_peak >= 0.995)
+    assert(resp.leak_pids.len() == 1u64)
+    assert(resp.leak_pids[0] == 200u64)
+    assert(resp.clipping_pids.len() == 1u64)
+    assert(resp.clipping_pids[0] == 100u64)
+    assert(resp.invalid_pids.len() == 1u64)
+    assert(resp.invalid_pids[0] == 400u64)
+    assert(resp.stale_count == 2u64)
+    assert(!resp.isolation_ok)
+}
+
+test "test_cli_live_entrypoint" {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}

@@ -8,12 +8,22 @@ cache with index mtime_ns + size invalidation.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
 import time
 from pathlib import Path
 from typing import Any, Sequence
+
+
+def _is_finite_number(val: Any) -> bool:
+    """Return True iff val is a real int/float (not bool) and finite."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
 
 from ._io import atomic_write_json, read_jsonl_safe, sha256_canonical_json
 
@@ -609,8 +619,12 @@ def _safe_load_json(path: Path) -> Any:
     try:
         if not path.is_file():
             return None
-        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError, TypeError):
+        return json.loads(
+            path.read_text(encoding="utf-8", errors="replace"),
+            parse_constant=_reject_non_finite_constant,
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        _log_degraded_organ("rsi_consult_json", exc, context=f"load:{path.name}")
         return None
 
 
@@ -805,6 +819,14 @@ def _collect_hipporag_scars(
             meta["ppr_hits"] = len(hits)
             for hit in hits:
                 rec = hit.record
+                if not _is_finite_number(hit.score):
+                    _log_degraded_organ(
+                        "hipporag_ppr_recall",
+                        ValueError(f"non-finite PPR score for {rec.record_id}: {hit.score!r}"),
+                        context="consult",
+                        ops_dir=ops_dir,
+                    )
+                    continue
                 snippet = " ".join(rec.summary.split())
                 line = _truncate_text(f"- [{rec.record_id}] {snippet}".strip(), 180)
                 # Scale PPR rank into a comparable range so strong PPR hits rank near top
@@ -1252,6 +1274,13 @@ def consult_context(
     include_scars: bool = True,
 ) -> dict[str, Any]:
     """Build a bounded, wave-cached pre-flight context block. Fail-open."""
+    if isinstance(max_chars, bool) or not _is_finite_number(max_chars):
+        raise ValueError(f"invalid max_chars: {max_chars!r}")
+    if not _is_finite_number(budget_ms):
+        raise ValueError(f"non-finite budget_ms: {budget_ms!r}")
+    if not _is_finite_number(cache_ttl_s):
+        raise ValueError(f"non-finite cache_ttl_s: {cache_ttl_s!r}")
+
     t0 = time.monotonic()
     globs_list = _as_list(owned_globs)
     tags_list = _as_list(tags)
@@ -1308,7 +1337,7 @@ def consult_context(
                 cached_ts = cached.get("created_at")
                 cached_sig = cached.get("index_sig")
                 age_ok = (
-                    isinstance(cached_ts, (int, float))
+                    _is_finite_number(cached_ts)
                     and (time.time() - float(cached_ts)) <= float(cache_ttl_s)
                 )
                 if age_ok and cached_sig == live_sig:

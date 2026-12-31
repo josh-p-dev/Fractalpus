@@ -9,6 +9,7 @@ root cause, last healthy UTC timestamp, 1-command remediation, and source receip
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -278,14 +279,22 @@ def _display_source(path: Path, *, ops_dir: Path | None, repo_root: Path | None)
     return path.name
 
 
-def _read_jsonl_all(path: Path) -> list[dict[str, Any]]:
+def _read_jsonl_all(
+    path: Path,
+    *,
+    errors: list[str] | None = None,
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     try:
         if not path.is_file():
             return records
         text = path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
+    except OSError as exc:
+        if errors is not None:
+            errors.append(f"read failed ({exc.__class__.__name__}: {exc})")
         return records
+    corrupt_count = 0
+    non_obj_count = 0
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -293,9 +302,17 @@ def _read_jsonl_all(path: Path) -> list[dict[str, Any]]:
         try:
             parsed = json.loads(line)
         except (ValueError, TypeError):
+            corrupt_count += 1
             continue
         if isinstance(parsed, dict):
             records.append(parsed)
+        else:
+            non_obj_count += 1
+    if errors is not None:
+        if corrupt_count:
+            errors.append(f"skipped {corrupt_count} corrupt JSON line(s)")
+        if non_obj_count:
+            errors.append(f"skipped {non_obj_count} non-object JSON line(s)")
     return records
 
 
@@ -332,13 +349,25 @@ def _is_stale_manifest(
         return False, ""
 
     ttl_raw = payload.get("ttl_seconds")
-    if isinstance(ttl_raw, (int, float)) and not isinstance(ttl_raw, bool) and ttl_raw > 0:
+    if (
+        isinstance(ttl_raw, (int, float))
+        and not isinstance(ttl_raw, bool)
+        and math.isfinite(float(ttl_raw))
+        and float(ttl_raw) > 0
+    ):
         stale_after = float(ttl_raw)
-    else:
+    elif (
+        isinstance(default_stale_seconds, (int, float))
+        and not isinstance(default_stale_seconds, bool)
+        and math.isfinite(float(default_stale_seconds))
+        and float(default_stale_seconds) > 0
+    ):
         stale_after = float(default_stale_seconds)
+    else:
+        stale_after = _DEFAULT_MANIFEST_STALE_SECONDS
 
     age_seconds = (now_utc - ts_dt).total_seconds()
-    if stale_after > 0 and age_seconds > stale_after:
+    if math.isfinite(age_seconds) and stale_after > 0 and age_seconds > stale_after:
         age_hours = age_seconds / 3600.0
         return (
             True,
@@ -919,7 +948,7 @@ def format_degraded_organs_json(diagnostics: Sequence[DegradedOrganDiagnostic]) 
         "count": len(diagnostics),
         "items": [asdict(item) for item in diagnostics],
     }
-    return json.dumps(payload, indent=2, sort_keys=True)
+    return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
 
 
 def format_degraded_organs_plain(diagnostics: Sequence[DegradedOrganDiagnostic]) -> str:

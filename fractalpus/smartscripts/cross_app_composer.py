@@ -19,7 +19,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
-from fractalpus.ghost_hands.safety_walls import InputPurityViolation as CanonLawViolationError
+from fractalpus.ghost_hands.safety_walls import (
+    InputPurityViolation as CanonLawViolationError,
+)
 
 # Legacy choreographer / universal_apps modules retired in 8-module core reset.
 validate_canon_law_1: Any = None
@@ -302,6 +304,10 @@ class CrossAppSmartScriptComposer:
     def discover_registry(self) -> DiscoveryReceipt:
         """Discover installed apps via ``discover_universal_apps`` if not cached."""
         if self._registry is None:
+            if not callable(discover_universal_apps):
+                raise ValueError(
+                    "No DiscoveryReceipt registry provided and discover_universal_apps is unavailable"
+                )
             self._registry = discover_universal_apps()
         return self._registry
 
@@ -373,11 +379,59 @@ class CrossAppSmartScriptComposer:
         """Compose and compile a validated ``smartscript.v2`` cross-app DAG."""
         if not isinstance(goal, str) or not goal.strip():
             raise ValueError("goal must be a non-empty string")
+        if not isinstance(self.planner_model, str) or not self.planner_model.strip():
+            raise ValueError("planner_model must be a non-empty string")
+        if plan_id is not None and (not isinstance(plan_id, str) or not plan_id.strip()):
+            raise ValueError("plan_id must be a non-empty string when provided")
 
-        validate_canon_law_1(goal, context="cross_app_composer.goal")
+        if callable(validate_canon_law_1):
+            validate_canon_law_1(goal, context="cross_app_composer.goal")
 
         active_registry = registry if registry is not None else self.discover_registry()
+        if active_registry is None or not hasattr(active_registry, "apps"):
+            raise ValueError("registry must expose an 'apps' sequence")
+        if not isinstance(active_registry.apps, Sequence) or isinstance(
+            active_registry.apps, (str, bytes)
+        ):
+            raise TypeError("registry.apps must be a sequence of app descriptors")
+        if not active_registry.apps:
+            raise ValueError("registry contains no apps to compose")
+        for idx, app in enumerate(active_registry.apps):
+            app_id = getattr(app, "app_id", None)
+            if not isinstance(app_id, str) or not app_id.strip():
+                raise ValueError(
+                    f"registry.apps[{idx}] must expose a non-empty string 'app_id'"
+                )
+            display_name = getattr(app, "display_name", None)
+            if not isinstance(display_name, str) or not display_name.strip():
+                raise ValueError(
+                    f"registry.apps[{idx}] must expose a non-empty string 'display_name'"
+                )
+            domain = getattr(app, "domain", None)
+            if not isinstance(domain, str):
+                raise TypeError(
+                    f"registry.apps[{idx}] must expose a string 'domain'"
+                )
+            channels = getattr(app, "channels", None)
+            if not isinstance(channels, Sequence) or isinstance(channels, (str, bytes)):
+                raise TypeError(
+                    f"registry.apps[{idx}].channels must be a sequence of strings"
+                )
         selected = _match_apps_to_goal(goal, active_registry.apps)
+        if not selected:
+            raise ValueError("no apps matched goal for composition")
+        seen_app_ids: set[str] = set()
+        for idx, app in enumerate(selected):
+            app_id = getattr(app, "app_id", None)
+            if not isinstance(app_id, str) or not app_id.strip():
+                raise ValueError(
+                    f"registry.apps[{idx}] must expose a non-empty string 'app_id'"
+                )
+            if app_id in seen_app_ids:
+                raise ValueError(
+                    f"Duplicate app_id {app_id!r} in registry.apps; lanes must be strictly disjoint"
+                )
+            seen_app_ids.add(app_id)
         app_summaries = [_app_summary(app) for app in selected]
         planner_mode, s2_plan = self._plan_with_s2(
             goal,
@@ -444,10 +498,11 @@ class CrossAppSmartScriptComposer:
                 else ""
             )
             action_label = planned_action or f"execute_workflow_step:{app.app_id}"
-            validate_canon_law_1(
-                action_label,
-                context=f"cross_app_composer.step:{act_id}",
-            )
+            if callable(validate_canon_law_1):
+                validate_canon_law_1(
+                    action_label,
+                    context=f"cross_app_composer.step:{act_id}",
+                )
 
             handoff_in: list[str] = [prev_handoff_out] if prev_handoff_out is not None else []
             handoff_out: str | None = None

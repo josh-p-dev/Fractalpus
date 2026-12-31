@@ -84,6 +84,19 @@ _COS_ROLES: frozenset[str] = frozenset({"chief_of_staff", "cos"})
 _RETIRED_AGENT_STATUSES: frozenset[str] = frozenset(
     {"retired", "archived", "completed", "closed", "done", "stopped"}
 )
+_STALLED_COS_STATES: frozenset[str] = frozenset(
+    {"idle", "stalled", "paused", "sleeping", "hung"}
+)
+_COS_TIMESTAMP_KEYS: tuple[str, ...] = (
+    "last_heartbeat_utc",
+    "last_active_utc",
+    "updated_utc",
+    "updated_at",
+    "heartbeat_at",
+    "last_seen_utc",
+)
+COS_IDLE_TAKEOVER_SECONDS: float = 180.0
+GREEN_PR_STALE_TAKEOVER_SECONDS: float = 180.0
 _COS_SLOT_RE = re.compile(r"(?:^|[_-])cos(?:[_-]|\d|$)", re.IGNORECASE)
 
 PEER_REVIEW_FILE_COUNT_THRESHOLD = 5
@@ -485,6 +498,94 @@ def _is_cos_cid_retired_fast(
     return False
 
 
+def _parse_iso_epoch(raw: Any) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _load_oldest_unmerged_green_pr_age_s(repo_dir: Path, now_epoch: float) -> float | None:
+    """Read optional local merge-train cache for oldest unmerged green PR age (zero network calls)."""
+    ops_dir = repo_dir / ".ops"
+    for name in ("merge_train_green_pr_cache.json", "merge_train_status.json"):
+        cache_path = ops_dir / name
+        if not cache_path.is_file():
+            continue
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        raw_age = data.get("green_pr_unmerged_seconds")
+        if isinstance(raw_age, (int, float)) and raw_age >= 0:
+            return float(raw_age)
+        raw_since = data.get("oldest_unmerged_green_pr_since")
+        since_epoch = _parse_iso_epoch(raw_since)
+        if since_epoch is not None:
+            return max(0.0, now_epoch - since_epoch)
+    return None
+
+
+def evaluate_cos_liveness(
+    repo_dir: Path | str,
+    active_cos: Mapping[str, Any],
+    *,
+    now_epoch: float | None = None,
+    max_idle_s: float = COS_IDLE_TAKEOVER_SECONDS,
+    green_pr_stale_s: float = GREEN_PR_STALE_TAKEOVER_SECONDS,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Verify whether a detected CoS agent is genuinely live/recent before yielding.
+
+    Purely local O(1) check (zero ``gh`` or network calls). Returns
+    ``(is_live_to_yield, reason, details)``.
+    """
+    root = Path(repo_dir).resolve()
+    now = time.time() if now_epoch is None else float(now_epoch)
+    status_low = str(active_cos.get("status") or active_cos.get("state") or "").strip().lower()
+    details: dict[str, Any] = {
+        "conversation_id": str(active_cos.get("conversation_id") or "").strip(),
+        "role_key": str(active_cos.get("role_key") or "").strip(),
+        "status": status_low or "active",
+        "max_idle_s": max_idle_s,
+        "green_pr_stale_s": green_pr_stale_s,
+    }
+
+    if status_low in _STALLED_COS_STATES:
+        details["reason"] = f"cos_state_{status_low}"
+        return False, f"cos_state_{status_low}", details
+
+    green_age_s = _load_oldest_unmerged_green_pr_age_s(root, now)
+    if green_age_s is not None:
+        details["oldest_green_pr_age_s"] = round(green_age_s, 2)
+        if green_age_s > green_pr_stale_s:
+            details["reason"] = "green_pr_unmerged_stale"
+            return False, "green_pr_unmerged_stale", details
+
+    for key in _COS_TIMESTAMP_KEYS:
+        ts_epoch = _parse_iso_epoch(active_cos.get(key))
+        if ts_epoch is not None:
+            idle_s = max(0.0, now - ts_epoch)
+            details["last_activity_field"] = key
+            details["idle_seconds"] = round(idle_s, 2)
+            if idle_s > max_idle_s:
+                details["reason"] = "cos_heartbeat_stale"
+                return False, "cos_heartbeat_stale", details
+            break
+
+    details["reason"] = "cos_live_and_recent"
+    return True, "cos_live_and_recent", details
+
+
 def detect_active_cos_agent(
     repo_dir: Path | str,
     *,
@@ -544,6 +645,10 @@ def detect_active_cos_agent(
                     "conversation_id": cid,
                     "slot": slot,
                     "role": role_low or "chief_of_staff",
+                    "status": str(entry.get("status") or entry.get("state") or "active").strip().lower(),
+                    "last_heartbeat_utc": entry.get("last_heartbeat_utc"),
+                    "last_active_utc": entry.get("last_active_utc"),
+                    "updated_utc": entry.get("updated_utc") or entry.get("updated_at"),
                     "source": "bus_directory",
                 }
 
@@ -566,6 +671,10 @@ def detect_active_cos_agent(
                 "conversation_id": cid,
                 "slot": slot,
                 "role": role_low or "chief_of_staff",
+                "status": str(data.get("status") or data.get("state") or "active").strip().lower(),
+                "last_heartbeat_utc": data.get("last_heartbeat_utc"),
+                "last_active_utc": data.get("last_active_utc"),
+                "updated_utc": data.get("updated_utc") or data.get("updated_at"),
                 "source": "shift_card",
             }
         return None
@@ -1107,12 +1216,14 @@ _TRANSIENT_FAILURE_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _is_executed_success_check(check: dict[str, Any]) -> bool:
+def _is_executed_success_check(check: Any) -> bool:
     """Return True ONLY when a check actually executed and concluded SUCCESS (not SKIPPED/NEUTRAL)."""
+    if not isinstance(check, Mapping):
+        return False
     if "state" in check and "conclusion" not in check:
-        return str(check.get("state") or "").upper() == "SUCCESS"
-    status = str(check.get("status") or "").upper()
-    conclusion = str(check.get("conclusion") or "").upper()
+        return str(check.get("state") or "").strip().upper() == "SUCCESS"
+    status = str(check.get("status") or "").strip().upper()
+    conclusion = str(check.get("conclusion") or "").strip().upper()
     if status and status != "COMPLETED":
         return False
     return conclusion == "SUCCESS"
@@ -1251,23 +1362,27 @@ def _check_name(check: dict[str, Any]) -> str:
     return str(check.get("name") or check.get("context") or "").strip()
 
 
-def _classify_status_check(check: dict[str, Any]) -> str:
+def _classify_status_check(check: Any) -> str:
     """Return 'green', 'pending', or 'failed' for a GitHub statusCheckRollup entry."""
+    if not isinstance(check, Mapping):
+        return "failed"
     # StatusContext uses 'state'; CheckRun uses 'status' + 'conclusion'
     if "state" in check and "conclusion" not in check:
-        state = str(check.get("state") or "").upper()
+        state = str(check.get("state") or "").strip().upper()
         if state == "SUCCESS":
             return "green"
         if state in ("PENDING", "EXPECTED", ""):
             return "pending"
         return "failed"
 
-    status = str(check.get("status") or "").upper()
-    conclusion = str(check.get("conclusion") or "").upper()
+    status = str(check.get("status") or "").strip().upper()
+    conclusion = str(check.get("conclusion") or "").strip().upper()
     if status and status != "COMPLETED":
         return "pending"
     if conclusion in GREEN_CHECK_CONCLUSIONS:
         return "green"
+    if status == "COMPLETED" and not conclusion:
+        return "failed"
     if not conclusion:
         return "pending"
     return "failed"
@@ -3276,11 +3391,25 @@ class MergeTrainDaemonV2:
         if not self.force_merge_train:
             active_cos = detect_active_cos_agent(self.repo_dir, shifts_dir=self.shifts_dir)
             if active_cos is not None:
-                result.status = "yielded_to_cos"
-                result.yielded_to_cos = active_cos
-                result.duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
-                _append_jsonl(self.audit_log_path, {"event": "merge_train_cycle", **result.to_dict()})
-                return result
+                cos_live, liveness_reason, liveness_details = evaluate_cos_liveness(
+                    self.repo_dir,
+                    active_cos,
+                )
+                if cos_live:
+                    result.status = "yielded_to_cos"
+                    result.yielded_to_cos = {**active_cos, "liveness": liveness_details}
+                    result.duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                    _append_jsonl(self.audit_log_path, {"event": "merge_train_cycle", **result.to_dict()})
+                    return result
+                result.escalations.append(
+                    {
+                        "type": "cos_stale_takeover",
+                        "reason": liveness_reason,
+                        "cos_conversation_id": active_cos.get("conversation_id", ""),
+                        "role_key": active_cos.get("role_key", ""),
+                        "liveness": liveness_details,
+                    }
+                )
 
         try:
             open_prs = self._poll_open_prs()

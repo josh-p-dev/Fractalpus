@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import shlex
 import tempfile
@@ -76,8 +77,18 @@ class CerebellumAutoCompiler:
         demotion_compiler: ActionSpaceDemotionCompiler | None = None,
         store_dir: Path | str = DEFAULT_CEREBELLUM_STORE_DIR,
     ) -> None:
-        if min_support < 1:
-            raise CerebellumError(f"min_support must be >= 1, got {min_support!r}")
+        if isinstance(min_support, bool) or not isinstance(min_support, int) or min_support < 1:
+            raise CerebellumError(f"min_support must be an int >= 1, got {min_support!r}")
+        if isinstance(min_motif_len, bool) or not isinstance(min_motif_len, int) or min_motif_len < 1:
+            raise CerebellumError(f"min_motif_len must be an int >= 1, got {min_motif_len!r}")
+        if (
+            isinstance(min_motif_occurrences, bool)
+            or not isinstance(min_motif_occurrences, int)
+            or min_motif_occurrences < 1
+        ):
+            raise CerebellumError(
+                f"min_motif_occurrences must be an int >= 1, got {min_motif_occurrences!r}"
+            )
         self.min_support = int(min_support)
         self.require_verified = bool(require_verified)
         self.require_live_provenance = bool(require_live_provenance)
@@ -286,7 +297,7 @@ class CerebellumAutoCompiler:
                         "seal_reason": seal_reason,
                     }
                 )
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, CerebellumError) as exc:
                 entries.append(
                     {
                         "dag_id": path.stem,
@@ -464,6 +475,13 @@ def _skill_publish_lock(
     timeout_s: float = 30.0,
 ) -> Iterator[None]:
     """Serialize version allocation, shadow verification, and publish per (store_dir, skill_id)."""
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(float(timeout_s))
+        or float(timeout_s) <= 0.0
+    ):
+        raise ValueError(f"timeout_s must be a finite number > 0, got {timeout_s!r}")
     thread_lock = _get_publish_thread_lock(store_dir, skill_id)
     thread_lock.acquire()
     fh: Any = None
@@ -541,8 +559,8 @@ def auto_compile_and_publish_to_primary_root(
     run_shadow_verify: bool = True,
 ) -> dict[str, Any]:
     """Count repeated shell sequences and draft/verify/publish into primary root SmartScripts store."""
-    if min_occurrences < 1:
-        raise ValueError(f"min_occurrences must be >= 1, got {min_occurrences!r}")
+    if isinstance(min_occurrences, bool) or not isinstance(min_occurrences, int) or min_occurrences < 1:
+        raise ValueError(f"min_occurrences must be an int >= 1, got {min_occurrences!r}")
 
     raw_entries = sequences if sequences is not None else (trajectories or ())
     counts: dict[tuple[tuple[str, ...], ...], int] = {}

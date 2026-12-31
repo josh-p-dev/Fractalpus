@@ -11,13 +11,14 @@ directly with zero duplicated classification math.
 
 from __future__ import annotations
 
+import json
+import math
+import os
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import json
-import os
 from pathlib import Path
-import threading
 from typing import Any
 
 from fractalpus.calibration.intervention_metrics import compute_dual_axis_calibration
@@ -53,10 +54,17 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _clamp_risk(value: float) -> float:
+def _require_finite_risk(value: Any, *, name: str = "predicted_risk") -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number, got {type(value).__name__}")
     risk = float(value)
-    if risk != risk:  # NaN guard
-        return 0.0
+    if not math.isfinite(risk):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return risk
+
+
+def _clamp_risk(value: Any) -> float:
+    risk = _require_finite_risk(value)
     if risk < 0.0:
         return 0.0
     if risk > 1.0:
@@ -123,12 +131,16 @@ class InterventionRecord:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> InterventionRecord:
+        if not isinstance(raw, Mapping):
+            raise TypeError(
+                f"InterventionRecord.from_mapping expects a Mapping, got {type(raw).__name__}"
+            )
         warning_issued = bool(raw.get("warning_issued", False))
         plan_delta_detected = bool(raw.get("plan_delta_detected", False))
         outcome = str(raw.get("outcome", "")).strip().lower()
         raw_risk = raw.get("predicted_risk")
         predicted_risk = _clamp_risk(
-            float(raw_risk)
+            _require_finite_risk(raw_risk)
             if raw_risk is not None
             else (DEFAULT_HIGH_RISK_PROB if warning_issued else DEFAULT_LOW_RISK_PROB)
         )
@@ -138,7 +150,11 @@ class InterventionRecord:
             final_outcome=outcome,
         )
         ctx = raw.get("context")
-        context = dict(ctx) if isinstance(ctx, Mapping) else {}
+        if ctx is not None and not isinstance(ctx, Mapping):
+            raise TypeError(
+                f"context must be a Mapping or None, got {type(ctx).__name__}"
+            )
+        context = dict(ctx) if ctx is not None else {}
         return cls(
             warning_id=str(raw.get("warning_id", "")),
             warning_source=str(raw.get("warning_source", "unknown")),
@@ -231,7 +247,7 @@ def evaluate_intervention_record(
 ) -> dict[str, Any]:
     """Score an intervention outcome by delegating directly to SS-31 math."""
     risk = _clamp_risk(
-        float(predicted_risk)
+        _require_finite_risk(predicted_risk)
         if predicted_risk is not None
         else (DEFAULT_HIGH_RISK_PROB if warning_issued else DEFAULT_LOW_RISK_PROB)
     )
@@ -245,7 +261,9 @@ def evaluate_intervention_record(
 
 def _atomic_append_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = (json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    line = (
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8")
     flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY
     with _APPEND_LOCK:
         fd = os.open(str(path), flags, 0o644)
@@ -271,6 +289,10 @@ def record_intervention(
     ledger_path: str | Path | None = None,
 ) -> InterventionRecord:
     """Evaluate and atomically append an SS-31 intervention record to JSONL."""
+    if predicted_risk is not None:
+        _require_finite_risk(predicted_risk)
+    if context is not None and not isinstance(context, Mapping):
+        raise TypeError(f"context must be a Mapping or None, got {type(context).__name__}")
     scored = evaluate_intervention_record(
         warning_issued=warning_issued,
         plan_delta_detected=plan_delta_detected,
@@ -313,8 +335,11 @@ def record_plan_delta_intervention(
     ledger_path: str | Path | None = None,
 ) -> InterventionRecord:
     """Detect behavioral plan delta and atomically record the resulting intervention."""
+    _require_finite_risk(delta_threshold, name="delta_threshold")
+    if context is not None and not isinstance(context, Mapping):
+        raise TypeError(f"context must be a Mapping or None, got {type(context).__name__}")
     resolved_risk = (
-        _clamp_risk(float(predicted_risk))
+        _clamp_risk(_require_finite_risk(predicted_risk))
         if predicted_risk is not None
         else (DEFAULT_HIGH_RISK_PROB if warning_id else DEFAULT_LOW_RISK_PROB)
     )
@@ -359,16 +384,21 @@ def _load_records_from_path(path: Path) -> list[InterventionRecord]:
         return []
     records: list[InterventionRecord] = []
     with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
+        for line_no, line in enumerate(fh, start=1):
             stripped = line.strip()
             if not stripped:
                 continue
             try:
                 raw = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Malformed intervention telemetry line {line_no} in {path}: {exc}"
+                ) from exc
             if not isinstance(raw, Mapping):
-                continue
+                raise TypeError(
+                    f"Malformed intervention telemetry line {line_no} in {path}: "
+                    f"expected JSON object, got {type(raw).__name__}"
+                )
             records.append(InterventionRecord.from_mapping(raw))
     return records
 
@@ -414,7 +444,11 @@ def query_interventions(
 def _coerce_record(item: InterventionRecord | Mapping[str, Any]) -> InterventionRecord:
     if isinstance(item, InterventionRecord):
         return item
-    return InterventionRecord.from_mapping(item)
+    if isinstance(item, Mapping):
+        return InterventionRecord.from_mapping(item)
+    raise TypeError(
+        f"Expected InterventionRecord or Mapping, got {type(item).__name__}"
+    )
 
 
 def _compute_bucket_metrics(records: Sequence[InterventionRecord]) -> dict[str, Any]:
@@ -491,13 +525,20 @@ def update_memory_credit_from_records(
     baseline_failure_risk: float = 0.70,
 ) -> dict[str, dict[str, Any]]:
     """Update per-source memory-cone trust states from intervention records."""
+    validated_baseline = _require_finite_risk(
+        baseline_failure_risk, name="baseline_failure_risk"
+    )
+    if not (0.0 <= validated_baseline <= 1.0):
+        raise ValueError(
+            f"baseline_failure_risk must be in [0.0, 1.0], got {validated_baseline!r}"
+        )
     updater = credit_updater if credit_updater is not None else MemoryInterventionCreditUpdater()
     for item in records:
         rec = _coerce_record(item)
         updater.update(
             _record_to_plan_delta_mapping(rec),
             source_id=rec.warning_source,
-            baseline_failure_risk=baseline_failure_risk,
+            baseline_failure_risk=validated_baseline,
         )
     return updater.snapshot()
 

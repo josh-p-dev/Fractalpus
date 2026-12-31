@@ -834,8 +834,8 @@ def fit_temperature_scaling(
                 loss += math.log1p(math.exp(max(s, -700.0))) - y * s
         return loss / n
 
-    lo_log = math.log(min_t)
-    hi_log = math.log(max_t)
+    lo_log = math.log(min_tf)
+    hi_log = math.log(max_tf)
     grid_n = 60
     grid_points = [
         lo_log + (hi_log - lo_log) * i / max(1, grid_n - 1)
@@ -1130,13 +1130,14 @@ def build_decision_envelope(
 
 
 def _normalize_weights(weights: Mapping[str, float]) -> dict[str, float]:
-    total = sum(max(0.0, float(v)) for v in weights.values())
+    validated = {k: _validate_nonneg_finite(v, f"weights[{k!r}]") for k, v in weights.items()}
+    total = sum(validated.values())
     if total <= 0.0:
-        if not weights:
+        if not validated:
             return {}
-        uniform = 1.0 / len(weights)
-        return {k: uniform for k in weights}
-    return {k: max(0.0, float(v)) / total for k, v in weights.items()}
+        uniform = 1.0 / len(validated)
+        return {k: uniform for k in validated}
+    return {k: v / total for k, v in validated.items()}
 
 
 def _emit_ledger_fail_open(
@@ -1575,12 +1576,8 @@ class OnlineVerifierBrierTracker:
         prior_strength: float = DEFAULT_PRIOR_STRENGTH,
         prior_weight: float = DEFAULT_PRIOR_WEIGHT,
     ) -> None:
-        if (
-            isinstance(ewma_decay, bool)
-            or not isinstance(ewma_decay, (int, float))
-            or not math.isfinite(float(ewma_decay))
-            or not (0.0 < float(ewma_decay) < 1.0)
-        ):
+        ewma_decay_f = _validate_probability(ewma_decay, "ewma_decay")
+        if not (0.0 < ewma_decay_f < 1.0):
             raise ValueError(
                 f"ewma_decay must be a finite number in (0.0, 1.0), got {ewma_decay!r}."
             )
@@ -1590,33 +1587,25 @@ class OnlineVerifierBrierTracker:
             raise ValueError(
                 f"window_size must be a positive integer or None, got {window_size!r}."
             )
-        if (
-            isinstance(baseline_brier, bool)
-            or not isinstance(baseline_brier, (int, float))
-            or not math.isfinite(float(baseline_brier))
-            or not (0.0 < float(baseline_brier) <= 1.0)
-        ):
+        baseline_brier_f = _validate_probability(baseline_brier, "baseline_brier")
+        if baseline_brier_f <= 0.0:
             raise ValueError(
                 f"baseline_brier must be a finite number in (0.0, 1.0], got {baseline_brier!r}."
             )
-        if (
-            isinstance(min_weight, bool)
-            or not isinstance(min_weight, (int, float))
-            or not math.isfinite(float(min_weight))
-            or not (0.0 < float(min_weight) <= 1.0)
-        ):
+        min_weight_f = _validate_probability(min_weight, "min_weight")
+        if min_weight_f <= 0.0:
             raise ValueError(
                 f"min_weight must be a finite number in (0.0, 1.0], got {min_weight!r}."
             )
 
-        self.ewma_decay: float = float(ewma_decay)
+        self.ewma_decay: float = ewma_decay_f
         self.window_size: int | None = window_size
-        self.baseline_brier: float = float(baseline_brier)
+        self.baseline_brier: float = baseline_brier_f
         self.drift_threshold: float = _validate_nonneg_finite(drift_threshold, "drift_threshold")
         self.drift_sensitivity: float = _validate_nonneg_finite(
             drift_sensitivity, "drift_sensitivity"
         )
-        self.min_weight: float = float(min_weight)
+        self.min_weight: float = min_weight_f
         self.prior_strength: float = _validate_nonneg_finite(prior_strength, "prior_strength")
         self.prior_weight: float = min(
             1.0,
@@ -1795,6 +1784,8 @@ def weighted_verifier_vote(
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute a quorum-weighted vote across any set of dynamically observed verifiers."""
+    if not isinstance(weights, Mapping):
+        raise ValueError("weights must be a mapping of verifier_id -> weight.")
     thresh = _validate_probability(block_threshold, "block_threshold")
     vote_probs: dict[str, float] = {}
 
@@ -1802,7 +1793,10 @@ def weighted_verifier_vote(
         for vid, p in votes.items():
             if not isinstance(vid, str) or not vid.strip():
                 raise ValueError("verifier_id keys in votes must be non-empty strings.")
-            vote_probs[vid.strip()] = _validate_probability(p, f"votes[{vid!r}]")
+            norm_vid = vid.strip()
+            if norm_vid in vote_probs:
+                raise ValueError(f"Duplicate verifier_id after stripping whitespace: {norm_vid!r}.")
+            vote_probs[norm_vid] = _validate_probability(p, f"votes[{vid!r}]")
     else:
         for item in votes:
             if isinstance(item, VerifierPrediction):

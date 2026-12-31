@@ -687,6 +687,17 @@ class CircuitRegistry:
             raise open_error
 
         assert permit is not None
+        transitioned = prev_state is not permit.state_at_acquire
+        acquire_detail: dict[str, Any] = {
+            "circuit": name,
+            "key": key,
+            "state": permit.state_at_acquire.value,
+            "transitioned": transitioned,
+            "plumbing": True,
+            "operational_credit": 0.0,
+        }
+        if not transitioned:
+            acquire_detail["outcome"] = "noop"
         _emit_resilience_decision_effect(
             action="acquire_permit",
             activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
@@ -695,14 +706,7 @@ class CircuitRegistry:
             receipt_id=f"permit:{name}:{permit.state_at_acquire.value}",
             effective=False,
             plumbing=True,
-            detail={
-                "circuit": name,
-                "key": key,
-                "state": permit.state_at_acquire.value,
-                "transitioned": prev_state is not permit.state_at_acquire,
-                "plumbing": True,
-                "operational_credit": 0.0,
-            },
+            detail=acquire_detail,
         )
         return permit
 
@@ -757,6 +761,14 @@ class CircuitRegistry:
             new_state = entry.state
 
         if consumed:
+            transitioned = prev_state is not new_state
+            success_detail: dict[str, Any] = {
+                "circuit": name,
+                "key": key,
+                "transitioned": transitioned,
+            }
+            if not changed and not transitioned:
+                success_detail["outcome"] = "noop"
             _emit_resilience_decision_effect(
                 action="record_success",
                 activation_mechanism="fractalpus.bus_cells.cs_transport_cell:call_cs",
@@ -764,11 +776,7 @@ class CircuitRegistry:
                 after=f"state:{new_state.value}",
                 receipt_id=f"success:{name}:{new_state.value}",
                 effective=changed,
-                detail={
-                    "circuit": name,
-                    "key": key,
-                    "transitioned": prev_state is not new_state,
-                },
+                detail=success_detail,
             )
         else:
             _emit_resilience_decision_effect(

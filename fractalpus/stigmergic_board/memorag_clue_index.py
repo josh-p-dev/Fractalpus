@@ -216,7 +216,10 @@ class DeadEndClue:
             reason=str(data["reason"]),
             author_cid=str(data.get("author_cid", "")),
             pheromone_id=str(data.get("pheromone_id", "")),
-            created_at=float(data.get("created_at", 0.0)),
+            created_at=_validate_finite_float(
+                data.get("created_at", 0.0),
+                field_name="created_at",
+            ),
             superseded_by=None if superseded_raw is None else str(superseded_raw),
             tags=tuple(str(item) for item in data.get("tags", ())),
         )
@@ -374,6 +377,8 @@ class MemoRAGClueIndex:
 
         ttl_val = _validate_finite_float(ttl_seconds, field_name="ttl_seconds", positive=True)
         strength_val = _validate_finite_float(strength, field_name="strength")
+        if strength_val < 0.0:
+            raise ValueError(f"strength must be >= 0.0, got {strength!r}")
         ts = _resolve_now(now)
         clue_id = f"clue-{uuid.uuid4().hex[:16]}"
         summary = f"Dead end [{clue_id}]: {_collapse_inline(safe_hypothesis)} | Reason: {_collapse_inline(safe_reason)}"
@@ -653,7 +658,7 @@ class MemoRAGClueIndex:
                 (ph.effective_strength(ts), ph.created_at, ph)
                 for ph in deduped.values()
             ]
-            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            scored.sort(key=lambda item: (-item[0], -item[1], item[2].pheromone_id))
             return [item[2] for item in scored]
 
     def supersede_clue(
@@ -725,7 +730,7 @@ class MemoRAGClueIndex:
                     ):
                         continue
                 ranked.append((strength, clue.created_at, clue))
-            ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            ranked.sort(key=lambda item: (-item[0], -item[1], item[2].clue_id))
             return [(item[0], item[2]) for item in ranked]
 
     def active_clues(

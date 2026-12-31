@@ -15,6 +15,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -53,6 +54,33 @@ from fractalpus.upgrade_cells.canary_rollback import (
 )
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_POST_UPGRADE_CLEANUP_TIMEOUT_SECONDS = 15.0
+
+
+def _run_with_wall_clock_timeout(
+    fn: Any,
+    *,
+    timeout_seconds: float = _POST_UPGRADE_CLEANUP_TIMEOUT_SECONDS,
+    label: str = "post_upgrade_step",
+) -> tuple[bool, Any, str]:
+    """Run a cleanup/post-upgrade callable with a hard wall-clock daemon-thread timeout."""
+    done = threading.Event()
+    box: dict[str, Any] = {"ok": False, "result": None, "error": ""}
+
+    def _runner() -> None:
+        try:
+            box["result"] = fn()
+            box["ok"] = True
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_runner, name=f"fp-timeout-{label}", daemon=True)
+    worker.start()
+    if not done.wait(timeout=max(0.01, float(timeout_seconds))):
+        return False, None, f"{label}_timed_out_after_{timeout_seconds:.2f}s"
+    return bool(box["ok"]), box["result"], str(box["error"])
 
 
 def _overlay_plugin_copy_with_retries(
@@ -1349,7 +1377,11 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
 
     try:
         with acquire_upgrade_lock():
-            cleanup_pip_debris()
+            _run_with_wall_clock_timeout(
+                cleanup_pip_debris,
+                timeout_seconds=_POST_UPGRADE_CLEANUP_TIMEOUT_SECONDS,
+                label="cleanup_pip_debris",
+            )
             if target_live_dir.is_dir() and not target_live_dir.is_symlink():
                 live_dir = target_live_dir
             else:
@@ -1449,8 +1481,17 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         )
     finally:
         if synthetic_live_dir is not None and synthetic_live_dir.exists():
-            shutil.rmtree(synthetic_live_dir, ignore_errors=True)
-        _cleanup_wheel_tmp(wheel_tmp_dir)
+            _target_syn = synthetic_live_dir
+            _run_with_wall_clock_timeout(
+                lambda: shutil.rmtree(_target_syn, ignore_errors=True),
+                timeout_seconds=_POST_UPGRADE_CLEANUP_TIMEOUT_SECONDS,
+                label="cleanup_synthetic_live_dir",
+            )
+        _run_with_wall_clock_timeout(
+            lambda: _cleanup_wheel_tmp(wheel_tmp_dir),
+            timeout_seconds=_POST_UPGRADE_CLEANUP_TIMEOUT_SECONDS,
+            label="cleanup_wheel_tmp",
+        )
 
     tx_ok = bool(tx_res.get("ok"))
     canary_ok = bool(tx_res.get("canary_ok"))

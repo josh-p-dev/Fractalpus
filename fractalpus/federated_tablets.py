@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import inspect
 import json
+import math
 import os
 import re
 import tempfile
@@ -1734,11 +1735,38 @@ def _replay_ast_witnesses_bounded(
             )
             continue
         expected = item.get("expected")
-        tol = float(item.get("tol", 1e-6))
+        raw_tol = item.get("tol", 1e-6)
+        if isinstance(raw_tol, bool) or not isinstance(raw_tol, (int, float)):
+            violations.append(
+                {
+                    "code": "invalid_witness_tolerance",
+                    "path": f"$.ast_witnesses[{idx}].tol",
+                    "detail": "AST witness tolerance must be a finite non-negative number.",
+                }
+            )
+            continue
+        tol = float(raw_tol)
+        if not math.isfinite(tol) or tol < 0.0:
+            violations.append(
+                {
+                    "code": "invalid_witness_tolerance",
+                    "path": f"$.ast_witnesses[{idx}].tol",
+                    "detail": "AST witness tolerance must be a finite non-negative number.",
+                }
+            )
+            continue
         try:
+            clean_env: dict[str, float] = {}
+            for k, v in env.items():
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise ValueError(f"env[{k!r}] must be numeric")
+                fv = float(v)
+                if not math.isfinite(fv):
+                    raise ValueError(f"env[{k!r}] must be finite")
+                clean_env[str(k)] = fv
             actual = _eval_ast_sandboxed(
                 dict(body),
-                {str(k): float(v) for k, v in env.items()},
+                clean_env,
                 max_steps=max_replay_steps,
                 deadline_ns=deadline_ns,
             )
@@ -1751,14 +1779,43 @@ def _replay_ast_witnesses_bounded(
                 }
             )
             continue
-        if expected is not None and abs(float(actual) - float(expected)) > tol:
+        if not math.isfinite(float(actual)):
             violations.append(
                 {
-                    "code": "witness_replay_mismatch",
+                    "code": "witness_replay_non_finite",
                     "path": f"$.ast_witnesses[{idx}]",
-                    "detail": "AST witness replay output did not match expected value.",
+                    "detail": "AST witness replay produced a non-finite output.",
                 }
             )
+            continue
+        if expected is not None:
+            if isinstance(expected, bool) or not isinstance(expected, (int, float)):
+                violations.append(
+                    {
+                        "code": "invalid_witness_expected",
+                        "path": f"$.ast_witnesses[{idx}].expected",
+                        "detail": "AST witness expected value must be a finite number.",
+                    }
+                )
+                continue
+            expected_f = float(expected)
+            if not math.isfinite(expected_f):
+                violations.append(
+                    {
+                        "code": "invalid_witness_expected",
+                        "path": f"$.ast_witnesses[{idx}].expected",
+                        "detail": "AST witness expected value must be a finite number.",
+                    }
+                )
+                continue
+            if abs(float(actual) - expected_f) > tol:
+                violations.append(
+                    {
+                        "code": "witness_replay_mismatch",
+                        "path": f"$.ast_witnesses[{idx}]",
+                        "detail": "AST witness replay output did not match expected value.",
+                    }
+                )
     return (len(violations) == 0), violations
 
 
@@ -1779,8 +1836,22 @@ def verify_downstream_activation_gate(
 ) -> DownstreamActivationReceipt:
     """Fail-closed <50ms zero-trust downstream activation gate for cartridges, tablets, and capsules."""
     start_ns = time.perf_counter_ns()
-    verified_ts = now_utc or _utc_now_iso()
     violations: list[dict[str, str]] = []
+    if now_utc is not None:
+        try:
+            _parse_iso_utc(now_utc, "now_utc")
+            verified_ts = now_utc
+        except IntegrityError as exc:
+            verified_ts = _utc_now_iso()
+            violations.append(
+                {
+                    "code": "invalid_now_utc",
+                    "path": "$.now_utc",
+                    "detail": str(exc),
+                }
+            )
+    else:
+        verified_ts = _utc_now_iso()
 
     trusted_key_ids: tuple[str, ...] = tuple(
         str(k) for k in (getattr(trust_policy, "trusted_key_ids", ()) or ())

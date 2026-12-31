@@ -12,13 +12,16 @@ Pure-stdlib orchestrator that:
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping
+import warnings
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,6 +39,7 @@ from fractalpus.rsi.causal_chain_collector import (
 )
 from fractalpus.rsi.proof_receipt import (
     DEFAULT_REQUIRED_WINDOW_SECONDS,
+    compute_proof_receipt_sha256,
     evaluate_proof_bundle,
     persist_proof_receipt,
     render_proof_receipt_markdown,
@@ -54,6 +58,83 @@ _MAX_STALLED_CLOCK_TICKS: int = 8
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _installed_fractalpus_version() -> str:
+    """Return the installed fractalpus package version, or empty string if unavailable."""
+    try:
+        return importlib.metadata.version("fractalpus")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
+def _normalize_generation_id(value: Any) -> int | str | None:
+    """Normalize generation IDs to non-negative ints when numeric, rejecting bool/negative/invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if stripped.isascii() and stripped.isdigit():
+            return int(stripped)
+        if stripped.startswith("-") and stripped[1:].isascii() and stripped[1:].isdigit():
+            return None
+        return stripped
+    return None
+
+
+def detect_import_shadowing(
+    repo_root: Path | str | None = None,
+    *,
+    module_file: Path | str | None = None,
+    sys_path: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Detect whether this module is shadowed by CWD/sys.path[0] instead of site-packages."""
+    raw_module = Path(module_file) if module_file is not None else Path(__file__)
+    resolved_module = raw_module.resolve()
+    parts_lower = {part.lower() for part in resolved_module.parts}
+    in_site_packages = "site-packages" in parts_lower or "dist-packages" in parts_lower
+
+    eff_sys_path = list(sys_path) if sys_path is not None else list(sys.path)
+    sys_path_0 = eff_sys_path[0] if eff_sys_path else ""
+    try:
+        shadow_root = Path.cwd().resolve() if sys_path_0 == "" else Path(sys_path_0).resolve()
+    except OSError:
+        shadow_root = None
+
+    cwd_shadowing = False
+    if not in_site_packages:
+        if shadow_root is not None:
+            try:
+                resolved_module.relative_to(shadow_root)
+                cwd_shadowing = True
+            except ValueError:
+                pass
+        if not cwd_shadowing and repo_root is not None:
+            try:
+                resolved_module.relative_to(Path(repo_root).resolve())
+                cwd_shadowing = True
+            except (OSError, ValueError):
+                pass
+
+    warning_msg = ""
+    if cwd_shadowing:
+        warning_msg = (
+            f"sys.path[0] shadowing detected: {resolved_module} imported from local checkout "
+            f"(sys.path[0]={sys_path_0!r}) instead of installed site-packages"
+        )
+
+    return {
+        "imported_module_file": str(resolved_module),
+        "installed_version": _installed_fractalpus_version(),
+        "in_site_packages": in_site_packages,
+        "sys_path_0": sys_path_0,
+        "cwd_shadowing": cwd_shadowing,
+        "warning": warning_msg,
+    }
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -216,9 +297,13 @@ def _build_live_activation_evidence(
     epoch = dict(upgrade_epoch) if isinstance(upgrade_epoch, Mapping) else {}
     prior = dict(prior_upgrade_epoch) if isinstance(prior_upgrade_epoch, Mapping) else {}
 
-    target_generation = epoch.get("upgrade_epoch")
+    target_generation = _normalize_generation_id(epoch.get("upgrade_epoch"))
     if target_generation is None:
-        target_generation = live.get("target_generation") or live.get("upgrade_epoch")
+        target_generation = _normalize_generation_id(live.get("target_generation"))
+    if target_generation is None:
+        target_generation = _normalize_generation_id(live.get("upgrade_epoch"))
+
+    loaded_generation = _normalize_generation_id(live.get("loaded_generation"))
 
     generation_digest = (
         epoch.get("upgrade_epoch_sha256")
@@ -258,7 +343,7 @@ def _build_live_activation_evidence(
         "serving_pid": live.get("serving_pid"),
         "generation_state": live.get("generation_state"),
         "reload_required": live.get("reload_required"),
-        "loaded_generation": live.get("loaded_generation"),
+        "loaded_generation": loaded_generation,
         "loaded_generation_digest": (
             live.get("upgrade_epoch_sha256")
             or live.get("observed_upgrade_epoch_sha256")
@@ -395,6 +480,13 @@ def evaluate_existing_proof(
         bundle,
         required_window_seconds=required_window_seconds,
     )
+    provenance = detect_import_shadowing(root)
+    if provenance["cwd_shadowing"] and provenance["warning"]:
+        warnings.warn(provenance["warning"], RuntimeWarning, stacklevel=2)
+    receipt["imported_module_file"] = provenance["imported_module_file"]
+    receipt["installed_version"] = provenance["installed_version"]
+    receipt["import_provenance"] = provenance
+    receipt["receipt_sha256"] = compute_proof_receipt_sha256(receipt)
     if write_receipts:
         receipt_paths = persist_proof_receipt(root, receipt, ops_dir=eff_ops)
         receipt["receipt_paths"] = receipt_paths
@@ -568,6 +660,13 @@ def run_live_proof_crucible(
         bundle,
         required_window_seconds=required_window_seconds,
     )
+    provenance = detect_import_shadowing(root)
+    if provenance["cwd_shadowing"] and provenance["warning"]:
+        warnings.warn(provenance["warning"], RuntimeWarning, stacklevel=2)
+    receipt["imported_module_file"] = provenance["imported_module_file"]
+    receipt["installed_version"] = provenance["installed_version"]
+    receipt["import_provenance"] = provenance
+    receipt["receipt_sha256"] = compute_proof_receipt_sha256(receipt)
     if write_receipts:
         conditions = receipt.get("conditions")
         c2_passed = (
@@ -652,6 +751,7 @@ __all__ = [
     "DEFAULT_WINDOW_MINUTES",
     "PROOF_HEARTBEATS_REL_PATH",
     "PROOF_RUN_STATE_REL_PATH",
+    "detect_import_shadowing",
     "evaluate_existing_proof",
     "run_live_proof_crucible",
 ]

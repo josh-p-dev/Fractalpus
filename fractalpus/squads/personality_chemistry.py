@@ -783,8 +783,11 @@ def render_chemistry_overlay(
     ops_dir: Path | str | None = None,
 ) -> str:
     """Render a firewall-validated chemistry overlay with optional additive hats & WHY/HOW memory."""
-    requested = int(max_chars)
-    limit = max(1, min(requested, _MAX_OVERLAY_CHARS))
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
+        raise TypeError(f"max_chars must be an int (not bool), got {type(max_chars).__name__}")
+    if max_chars < 1:
+        raise ValueError(f"max_chars must be >= 1, got {max_chars!r}")
+    limit = min(max_chars, _MAX_OVERLAY_CHARS)
     chem = get_squad_chemistry(squad_id)
     member_bits = "; ".join(
         f"{m.callsign}({m.dyadic_seat},{m.big_five.label},{m.role})"
@@ -870,13 +873,17 @@ def load_personas_from_jsonl(
     if not target.is_file():
         return []
     personas: list[SpecialistPersonaV1] = []
-    for line in target.read_text(encoding="utf-8").splitlines():
+    for line_no, line in enumerate(target.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
         data = json.loads(stripped)
-        if isinstance(data, Mapping):
-            personas.append(SpecialistPersonaV1.from_dict(data))
+        if not isinstance(data, Mapping):
+            raise TypeError(
+                f"{target} line {line_no}: expected JSON object for SpecialistPersonaV1, "
+                f"got {type(data).__name__}"
+            )
+        personas.append(SpecialistPersonaV1.from_dict(data))
     return personas
 
 
@@ -999,7 +1006,9 @@ def run_dyadic_antagonistic_synthesis(
     a2_persona: SpecialistPersonaV1 | None = None,
 ) -> dict[str, Any]:
     """Execute positional dyadic exchange ``a_1 -> a_2 -> a_1 -> a_2`` (``rounds=2`` => 4 turns)."""
-    num_rounds = int(rounds)
+    if isinstance(rounds, bool) or not isinstance(rounds, int):
+        raise TypeError(f"rounds must be an int (not bool), got {type(rounds).__name__}")
+    num_rounds = rounds
     if num_rounds < 1:
         raise ValueError(f"rounds must be >= 1, got {rounds!r}")
 
@@ -1112,10 +1121,22 @@ class AdaptiveBAIRacingEliminator:
         unique_arms = list(dict.fromkeys(str(a).strip() for a in arm_ids if str(a).strip()))
         if len(unique_arms) < 2:
             raise ValueError("AdaptiveBAIRacingEliminator requires at least 2 distinct arm_ids")
-        self.sigma = float(sigma)
-        self.rho = float(rho)
-        self.alpha = float(alpha)
-        self.epsilon = float(epsilon)
+        sigma_f = _require_finite_number(sigma, "sigma")
+        rho_f = _require_finite_number(rho, "rho")
+        alpha_f = _require_finite_number(alpha, "alpha")
+        epsilon_f = _require_finite_number(epsilon, "epsilon")
+        if sigma_f <= 0.0:
+            raise ValueError(f"sigma must be > 0, got {sigma!r}")
+        if rho_f <= 0.0:
+            raise ValueError(f"rho must be > 0, got {rho!r}")
+        if not (0.0 < alpha_f < 1.0):
+            raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+        if epsilon_f < 0.0:
+            raise ValueError(f"epsilon must be >= 0, got {epsilon!r}")
+        self.sigma = sigma_f
+        self.rho = rho_f
+        self.alpha = alpha_f
+        self.epsilon = epsilon_f
         self.state = "ACTIVE"
         self._all_arms: tuple[str, ...] = tuple(unique_arms)
         self._active: set[str] = set(unique_arms)

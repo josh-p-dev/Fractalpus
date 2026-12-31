@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import re
 import shutil
@@ -262,10 +263,43 @@ def _probe_proc_meminfo() -> tuple[float, float] | None:
         return None
 
 
+def _validate_per_browser_ram_mb(value: Any) -> float:
+    if isinstance(value, bool):
+        raise BrowserFarmError("per_browser_ram_mb must be a positive finite number, not bool")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise BrowserFarmError("per_browser_ram_mb must be a positive finite number") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise BrowserFarmError("per_browser_ram_mb must be a positive finite number")
+    return parsed
+
+
+def _validate_window_bounds(raw_bounds: Any) -> tuple[int, int, int, int]:
+    if isinstance(raw_bounds, (str, bytes, bytearray)) or not isinstance(raw_bounds, Sequence):
+        raise BrowserFarmError("window_bounds must be a 4-tuple of (x, y, width, height)")
+    if len(raw_bounds) != 4:
+        raise BrowserFarmError("window_bounds must be a 4-tuple of (x, y, width, height)")
+    validated: list[int] = []
+    for item in raw_bounds:
+        if isinstance(item, bool):
+            raise BrowserFarmError("window_bounds elements must be finite numbers, not bool")
+        try:
+            num = float(item)
+        except (TypeError, ValueError) as exc:
+            raise BrowserFarmError("window_bounds elements must be finite numbers") from exc
+        if not math.isfinite(num):
+            raise BrowserFarmError("window_bounds elements must be finite numbers")
+        validated.append(int(num))
+    win_x, win_y, win_w, win_h = validated
+    if win_w <= 0 or win_h <= 0:
+        raise BrowserFarmError("window_bounds width and height must be positive")
+    return (win_x, win_y, win_w, win_h)
+
+
 def probe_browser_headroom(per_browser_ram_mb: float = 256.0) -> HeadroomSnapshot:
     """Probe live OS memory and CPU headroom without arbitrary concurrency caps."""
-    if per_browser_ram_mb <= 0:
-        raise BrowserFarmError("per_browser_ram_mb must be positive")
+    per_ram_mb = _validate_per_browser_ram_mb(per_browser_ram_mb)
 
     cpu_count = max(1, int(os.cpu_count() or 1))
     free_ram_mb: float | None = None
@@ -299,19 +333,27 @@ def probe_browser_headroom(per_browser_ram_mb: float = 256.0) -> HeadroomSnapsho
                 load_1m, _load_source = probe_cpu_load()
                 cpu_load_pct = round((load_1m / cpu_count) * 100.0, 2)
 
-    if free_ram_mb is None or total_ram_mb is None:
+    if (
+        free_ram_mb is None
+        or total_ram_mb is None
+        or not math.isfinite(free_ram_mb)
+        or not math.isfinite(total_ram_mb)
+    ):
         free_ram_mb = 2048.0
         total_ram_mb = 4096.0
         source = "stdlib_fallback"
 
+    if not math.isfinite(cpu_load_pct):
+        cpu_load_pct = 0.0
+
     usable_ram_mb = max(0.0, free_ram_mb * 0.80)
-    recommended_concurrency = max(1, int(usable_ram_mb // per_browser_ram_mb))
+    recommended_concurrency = max(1, int(usable_ram_mb // per_ram_mb))
     return HeadroomSnapshot(
         free_ram_mb=free_ram_mb,
         total_ram_mb=total_ram_mb,
         cpu_count=cpu_count,
         cpu_load_pct=cpu_load_pct,
-        per_browser_ram_mb=float(per_browser_ram_mb),
+        per_browser_ram_mb=per_ram_mb,
         recommended_concurrency=recommended_concurrency,
         source=source,
     )
@@ -491,9 +533,7 @@ class BrowserFarm:
         assigned_group_id = tab_group_id or f"tg_{slug}_{short_id}"
         assigned_seat_id = seat_id or f"seat_{slug}_{short_id}"
         bounds = window_bounds if window_bounds is not None else _DEFAULT_WINDOW_BOUNDS
-        if len(bounds) != 4:
-            raise BrowserFarmError("window_bounds must be a 4-tuple of (x, y, width, height)")
-        normalized_bounds = (int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
+        normalized_bounds = _validate_window_bounds(bounds)
 
         self.profiles_root.mkdir(parents=True, exist_ok=True)
         user_data_dir = self.profiles_root / lease_id
@@ -817,7 +857,7 @@ def dispatch_browser_farm(
         return active_farm.status()
 
     if cmd == "headroom":
-        per_browser_ram_mb = float(data.get("per_browser_ram_mb", 256.0))
+        per_browser_ram_mb = _validate_per_browser_ram_mb(data.get("per_browser_ram_mb", 256.0))
         return {
             "ok": True,
             "headroom": probe_browser_headroom(per_browser_ram_mb=per_browser_ram_mb).to_dict(),
@@ -826,14 +866,9 @@ def dispatch_browser_farm(
     if cmd == "provision":
         agent_id = str(data.get("agent_id", "")).strip()
         raw_bounds = data.get("window_bounds")
-        bounds: tuple[int, int, int, int] | None = None
-        if raw_bounds is not None:
-            bounds = (
-                int(raw_bounds[0]),
-                int(raw_bounds[1]),
-                int(raw_bounds[2]),
-                int(raw_bounds[3]),
-            )
+        bounds: tuple[int, int, int, int] | None = (
+            _validate_window_bounds(raw_bounds) if raw_bounds is not None else None
+        )
         lease = active_farm.provision_profile(
             agent_id,
             tab_group_id=data.get("tab_group_id"),

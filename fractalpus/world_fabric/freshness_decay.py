@@ -24,10 +24,12 @@ DEFAULT_SOURCE_WEIGHTS: dict[str, float] = {
 
 
 def _clamp01(value: float) -> float:
-    """Clamp a finite numeric value into ``[0.0, 1.0]``."""
+    """Clamp a finite numeric value into ``[0.0, 1.0]``; fail closed on bool/NaN/Inf."""
+    if isinstance(value, bool):
+        raise TypeError(f"value must be a finite float, got {value!r}")
     numeric = float(value)
-    if math.isnan(numeric) or math.isinf(numeric):
-        return 0.0 if math.isnan(numeric) or numeric < 0.0 else 1.0
+    if not math.isfinite(numeric):
+        raise ValueError(f"value must be finite, got {value!r}")
     if numeric < 0.0:
         return 0.0
     if numeric > 1.0:
@@ -36,8 +38,12 @@ def _clamp01(value: float) -> float:
 
 
 def _clamp_non_negative_int(value: int) -> int:
-    """Clamp an integer count to ``>= 0``."""
-    return max(0, int(value))
+    """Validate that an integer count is non-negative (fail-closed)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"count must be a non-negative int, got {value!r}")
+    if value < 0:
+        raise ValueError(f"count must be >= 0, got {value!r}")
+    return value
 
 
 def _validate_finite_non_negative_float(name: str, value: float) -> float:
@@ -310,6 +316,16 @@ class FreshnessPolicy:
             str(k).strip().lower(): _clamp01(v) for k, v in self.source_weights.items()
         }
         object.__setattr__(self, "source_weights", normalized_weights)
+        if self.fresh_threshold < self.verify_threshold:
+            raise ValueError(
+                f"fresh_threshold ({self.fresh_threshold}) must be >= "
+                f"verify_threshold ({self.verify_threshold})"
+            )
+        if self.pixel_evict_threshold < self.pixel_verify_threshold:
+            raise ValueError(
+                f"pixel_evict_threshold ({self.pixel_evict_threshold}) must be >= "
+                f"pixel_verify_threshold ({self.pixel_verify_threshold})"
+            )
 
     def resolve_source_weight(self, source: str) -> float:
         """Return the configured reliability weight for ``source``."""
@@ -519,4 +535,30 @@ def decay_entries(
         mean_effective_confidence=mean_confidence,
         decision_histogram=histogram,
         decisions=decisions,
+    )
+
+
+def validate_uia_cache_entry(
+    window_id: str,
+    tree_hash: str,
+    cached_tree_hash: str,
+    *,
+    age_ms: int = 0,
+    ttl_ms: int = 5000,
+    focus_changed: bool = False,
+    geometry_changed: bool = False,
+) -> dict[str, Any]:
+    """Validate a read-only UIA perception cache entry via ``uia_cache_s0``."""
+    from fractalpus.world_fabric.native_uia_cache_bridge import evaluate_uia_cache
+
+    return evaluate_uia_cache(
+        {
+            "window_id": window_id,
+            "tree_hash": tree_hash,
+            "cached_tree_hash": cached_tree_hash,
+            "age_ms": age_ms,
+            "ttl_ms": ttl_ms,
+            "focus_changed": focus_changed,
+            "geometry_changed": geometry_changed,
+        }
     )

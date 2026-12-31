@@ -1,0 +1,496 @@
+namespace motif_hash_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub engine: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+}
+
+@derive(std.Json)
+pub struct StepInput {
+    pub action: str,
+    pub tool: str,
+    pub params: str,
+}
+
+@derive(std.Json)
+pub struct MotifInput {
+    pub id: str,
+    pub steps: Vec<StepInput>,
+}
+
+@derive(std.Json)
+pub struct MotifBatchInput {
+    pub motifs: Vec<MotifInput>,
+}
+
+@derive(std.Json)
+pub struct MotifFingerprint {
+    pub id: str,
+    pub canonical_sequence: str,
+    pub step_count: u64,
+    pub hash_u64: u64,
+    pub hash_hex: str,
+}
+
+@derive(std.Json)
+pub struct MotifGroup {
+    pub hash_hex: str,
+    pub count: u64,
+    pub ids: Vec<str>,
+    pub canonical_sequence: str,
+}
+
+@derive(std.Json)
+pub struct MotifBatchReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub evaluated: u64,
+    pub unique_count: u64,
+    pub fingerprints: Vec<MotifFingerprint>,
+    pub groups: Vec<MotifGroup>,
+    pub error: str,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn make_error_receipt(msg: str) -> MotifBatchReceipt {
+    MotifBatchReceipt {
+        ok: false,
+        engine: "blood_s0",
+        evaluated: 0u64,
+        unique_count: 0u64,
+        fingerprints: [],
+        groups: [],
+        error: msg.clone(),
+    }
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_path_delim(b: u8) -> bool {
+    is_space_byte(b) || b == 44u8 || b == 59u8 || b == 41u8 || b == 93u8 || b == 125u8 || b == 34u8 || b == 39u8
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let src = std.bytes.of_str(s.trim())
+    let n = src.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => s.trim().clone(),
+    }
+}
+
+priv fn is_uuid_at(src: std.bytes.Bytes, start: u64) -> bool {
+    let n = src.len()
+    if start + 36u64 > n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 36u64 {
+        let b = src.byte(start + i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 {
+                return false
+            }
+        } else {
+            if !is_hex_byte(b) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn iso_timestamp_end(src: std.bytes.Bytes, start: u64) -> u64 {
+    let n = src.len()
+    if start + 19u64 > n {
+        return 0u64
+    }
+    let valid_prefix = is_digit_byte(src.byte(start))
+        && is_digit_byte(src.byte(start + 1u64))
+        && is_digit_byte(src.byte(start + 2u64))
+        && is_digit_byte(src.byte(start + 3u64))
+        && src.byte(start + 4u64) == 45u8
+        && is_digit_byte(src.byte(start + 5u64))
+        && is_digit_byte(src.byte(start + 6u64))
+        && src.byte(start + 7u64) == 45u8
+        && is_digit_byte(src.byte(start + 8u64))
+        && is_digit_byte(src.byte(start + 9u64))
+        && (src.byte(start + 10u64) == 84u8 || src.byte(start + 10u64) == 116u8 || src.byte(start + 10u64) == 32u8)
+        && is_digit_byte(src.byte(start + 11u64))
+        && is_digit_byte(src.byte(start + 12u64))
+        && src.byte(start + 13u64) == 58u8
+        && is_digit_byte(src.byte(start + 14u64))
+        && is_digit_byte(src.byte(start + 15u64))
+        && src.byte(start + 16u64) == 58u8
+        && is_digit_byte(src.byte(start + 17u64))
+        && is_digit_byte(src.byte(start + 18u64))
+    if !valid_prefix {
+        return 0u64
+    }
+    let end = start + 19u64
+    if end < n && src.byte(end) == 46u8 {
+        end += 1u64
+        while end < n && is_digit_byte(src.byte(end)) {
+            end += 1u64
+        }
+    }
+    if end < n && (src.byte(end) == 90u8 || src.byte(end) == 122u8) {
+        end += 1u64
+    } else if end + 5u64 < n && (src.byte(end) == 43u8 || src.byte(end) == 45u8) && is_digit_byte(src.byte(end + 1u64)) && is_digit_byte(src.byte(end + 2u64)) && src.byte(end + 3u64) == 58u8 && is_digit_byte(src.byte(end + 4u64)) && is_digit_byte(src.byte(end + 5u64)) {
+        end += 6u64
+    }
+    end
+}
+
+priv fn push_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < b.len() {
+        out.push_byte(b.byte(i))
+        i += 1u64
+    }
+}
+
+pub fn redact_params(params: str) -> str {
+    let src_vec = std.bytes.of_str(params.trim())
+    let src = std.bytes.Bytes.from_vec(move src_vec)
+    let n = src.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let prev_space = false
+
+    while i < n {
+        let b = src.byte(i)
+        if is_space_byte(b) {
+            if !prev_space && out.len() > 0u64 {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+            i += 1u64
+        } else if is_uuid_at(src, i) {
+            push_str(mut out, "<uuid>")
+            prev_space = false
+            i += 36u64
+        } else {
+            let ts_end = iso_timestamp_end(src, i)
+            if ts_end > i {
+                push_str(mut out, "<ts>")
+                prev_space = false
+                i = ts_end
+            } else if i + 2u64 < n && is_alpha_byte(b) && src.byte(i + 1u64) == 58u8 && (src.byte(i + 2u64) == 47u8 || src.byte(i + 2u64) == 92u8) {
+                push_str(mut out, "<path>")
+                prev_space = false
+                i += 3u64
+                while i < n && !is_path_delim(src.byte(i)) {
+                    i += 1u64
+                }
+            } else if b == 47u8 && i + 1u64 < n && !is_path_delim(src.byte(i + 1u64)) && (i == 0u64 || is_path_delim(src.byte(i - 1u64)) || src.byte(i - 1u64) == 61u8) {
+                push_str(mut out, "<path>")
+                prev_space = false
+                i += 1u64
+                while i < n && !is_path_delim(src.byte(i)) {
+                    i += 1u64
+                }
+            } else if is_digit_byte(b) {
+                let start = i
+                while i < n && is_digit_byte(src.byte(i)) {
+                    i += 1u64
+                }
+                if i - start >= 6u64 {
+                    push_str(mut out, "<num>")
+                } else {
+                    let k = start
+                    while k < i {
+                        out.push_byte(src.byte(k))
+                        k += 1u64
+                    }
+                }
+                prev_space = false
+            } else {
+                out.push_byte(b)
+                prev_space = false
+                i += 1u64
+            }
+        }
+    }
+
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => params.trim().clone(),
+    }
+}
+
+pub fn canonicalize_steps(steps: Vec<StepInput>) -> str {
+    let out = ""
+    let first = true
+    for step in steps {
+        let action_norm = to_lower_ascii(step.action)
+        let tool_norm = to_lower_ascii(step.tool)
+        let params_norm = redact_params(step.params)
+        if !first {
+            out = "$out;"
+        }
+        out = "$out$action_norm|$tool_norm|$params_norm"
+        first = false
+    }
+    out
+}
+
+pub fn fnv1a_64(text: str) -> u64 {
+    let offset_basis: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let bytes = std.bytes.of_str(text)
+    let h: u64 = offset_basis
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = h ^ bytes.byte(i).to_u64()
+        h = h.wrapping_mul(prime)
+        i += 1u64
+    }
+    h
+}
+
+priv fn hex_nibble(v: u64) -> u8 {
+    if v < 10u64 {
+        (48u64 + v).to_u8()
+    } else {
+        (87u64 + v).to_u8()
+    }
+}
+
+pub fn u64_to_hex16(v: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let shift: u64 = 60u64
+    let done = false
+    while !done {
+        let nib = (v >> shift) & 15u64
+        out.push_byte(hex_nibble(nib))
+        if shift == 0u64 {
+            done = true
+        } else {
+            shift -= 4u64
+        }
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => "0000000000000000",
+    }
+}
+
+pub fn evaluate_batch(batch: MotifBatchInput) -> MotifBatchReceipt {
+    let fingerprints: Vec<MotifFingerprint> = []
+    let groups: Vec<MotifGroup> = []
+    let evaluated: u64 = 0u64
+
+    for motif in batch.motifs {
+        let step_count = motif.steps.len()
+        let canonical = canonicalize_steps(motif.steps)
+        let h = fnv1a_64(canonical)
+        let h_hex = u64_to_hex16(h)
+        evaluated += 1u64
+        fingerprints.push(MotifFingerprint {
+            id: motif.id.clone(),
+            canonical_sequence: canonical.clone(),
+            step_count: step_count,
+            hash_u64: h,
+            hash_hex: h_hex.clone(),
+        })
+
+        let found = false
+        let gi: u64 = 0u64
+        while gi < groups.len() {
+            if groups[gi].hash_hex == h_hex {
+                groups[gi].count += 1u64
+                groups[gi].ids.push(motif.id.clone())
+                found = true
+                break
+            }
+            gi += 1u64
+        }
+        if !found {
+            let ids: Vec<str> = [motif.id.clone()]
+            groups.push(MotifGroup {
+                hash_hex: h_hex,
+                count: 1u64,
+                ids: ids,
+                canonical_sequence: canonical,
+            })
+        }
+    }
+
+    MotifBatchReceipt {
+        ok: true,
+        engine: "blood_s0",
+        evaluated: evaluated,
+        unique_count: groups.len(),
+        fingerprints: fingerprints,
+        groups: groups,
+        error: "",
+    }
+}
+
+pub fn evaluate_batch_json(raw_json: str) -> MotifBatchReceipt {
+    let decoded = try {
+        std.json.decode<MotifBatchInput>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return make_error_receipt("malformed_json"),
+    }
+    evaluate_batch(decoded)
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.read_in(mut buf)?
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdin_read_failed")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("stdin_invalid_utf8")
+            ""
+        },
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0u64 {
+        let receipt = HealthReceipt {
+            ok: true,
+            package: "motif_hash_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    let cmd = args[0u64].trim()
+    if cmd == "--health" || cmd == "health" || cmd == "--version" {
+        let receipt = HealthReceipt {
+            ok: true,
+            package: "motif_hash_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    if cmd == "hash" || cmd == "fingerprint" || cmd == "eval" {
+        let raw = if args.len() > 1u64 {
+            args[1u64].clone()
+        } else {
+            read_stdin_text()
+        }
+        let receipt = evaluate_batch_json(raw)
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 2u8 }
+    }
+
+    let err = make_error_receipt("unknown_command")
+    write_stdout_line(std.json.encode(err))
+    2u8
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
+
+test "test_fnv1a_empty_sequence" {
+    let h = fnv1a_64("")
+    assert(h == 14695981039346656037u64)
+    assert(u64_to_hex16(h) == "cbf29ce484222325")
+}
+
+test "test_volatile_redaction_invariance" {
+    let a = redact_params("at=2026-01-02T03:04:05Z id=550e8400-e29b-41d4-a716-446655440000 n=12345678")
+    let b = redact_params("at=2026-12-31T23:59:59Z id=11111111-2222-3333-4444-555555555555 n=98765432")
+    assert(a == b)
+    assert(a == "at=<ts> id=<uuid> n=<num>")
+}
+
+test "test_batch_dedup_grouping" {
+    let batch = MotifBatchInput {
+        motifs: [
+            MotifInput {
+                id: "m1",
+                steps: [
+                    StepInput { action: " Read ", tool: "FS", params: "ts=2026-01-01T00:00:00Z" },
+                ],
+            },
+            MotifInput {
+                id: "m2",
+                steps: [
+                    StepInput { action: "read", tool: "fs", params: "ts=2026-06-07T08:09:10Z" },
+                ],
+            },
+        ],
+    }
+    let receipt = evaluate_batch(batch)
+    assert(receipt.ok)
+    assert(receipt.evaluated == 2u64)
+    assert(receipt.unique_count == 1u64)
+    assert(receipt.groups[0u64].count == 2u64)
+}
+
+test "test_cli_live_entrypoint" {
+    let payload = "{\"motifs\":[{\"id\":\"m1\",\"steps\":[{\"action\":\"run\",\"tool\":\"shell\",\"params\":\"id=550e8400-e29b-41d4-a716-446655440000\"}]}]}"
+    let code = provide { std.sys.Stdio.Capture } {
+        let args: Vec<str> = ["eval", payload]
+        run_cli(args)
+    }
+    assert(code == 0u8)
+}

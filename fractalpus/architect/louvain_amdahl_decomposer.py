@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -93,15 +94,33 @@ def _emit_architect_decision_effect(
 # ---------------------------------------------------------------------------
 
 
+def _require_finite(value: Any, name: str) -> float:
+    """Validate that value is a real, finite number (rejecting bool, NaN, Inf)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got bool {value!r}")
+    try:
+        f = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return f
+
+
 def _normalize_graph_adjacency(
     graph: Mapping[str, Any],
 ) -> tuple[list[str], dict[str, dict[str, float]]]:
     """Extract sorted node list and symmetric adjacency dict from graph input."""
     if not isinstance(graph, Mapping):
         raise ValueError("graph must be a mapping")
-    if "adjacency" in graph and isinstance(graph["adjacency"], Mapping):
+    if "adjacency" in graph:
+        if not isinstance(graph["adjacency"], Mapping):
+            raise ValueError("graph['adjacency'] must be a mapping")
         raw_adj = graph["adjacency"]
-        node_set: set[str] = {str(n) for n in graph.get("nodes", ())}
+        raw_nodes = graph.get("nodes", ())
+        if isinstance(raw_nodes, (str, bytes)) or not isinstance(raw_nodes, Sequence | set):
+            raise ValueError("graph['nodes'] must be a sequence or set")
+        node_set: set[str] = {str(n) for n in raw_nodes}
     else:
         raw_adj = graph
         node_set = set()
@@ -109,20 +128,23 @@ def _normalize_graph_adjacency(
     for u_raw, nbrs in raw_adj.items():
         u = str(u_raw)
         node_set.add(u)
-        if isinstance(nbrs, Mapping):
-            for v_raw in nbrs:
-                node_set.add(str(v_raw))
+        if not isinstance(nbrs, Mapping):
+            raise ValueError(
+                f"neighbors for node {u!r} must be a mapping, got {type(nbrs).__name__}"
+            )
+        for v_raw in nbrs:
+            node_set.add(str(v_raw))
 
     nodes = sorted(node_set)
     adj: dict[str, dict[str, float]] = {u: {} for u in nodes}
     for u_raw, nbrs in raw_adj.items():
         u = str(u_raw)
-        if not isinstance(nbrs, Mapping):
-            continue
         for v_raw, w_raw in nbrs.items():
             v = str(v_raw)
-            w = float(w_raw)
-            if w <= 0.0:
+            w = _require_finite(w_raw, f"edge weight ({u!r}, {v!r})")
+            if w < 0.0:
+                raise ValueError(f"edge weight ({u!r}, {v!r}) must be >= 0, got {w}")
+            if w == 0.0:
                 continue
             if u == v:
                 adj[u][u] = max(adj[u].get(u, 0.0), w)
@@ -561,13 +583,14 @@ def compute_modularity(
     resolution: float = 1.0,
 ) -> float:
     """Compute exact Newman-Girvan modularity Q with resolution parameter."""
-    if resolution < 0.0:
-        raise ValueError(f"resolution must be >= 0, got {resolution}")
+    res = _require_finite(resolution, "resolution")
+    if res < 0.0:
+        raise ValueError(f"resolution must be >= 0, got {res}")
     nodes, adj = _normalize_graph_adjacency(graph)
     if not nodes:
         return 0.0
     comm = _normalize_communities(nodes, communities)
-    return _compute_modularity_internal(nodes, adj, comm, float(resolution))
+    return _compute_modularity_internal(nodes, adj, comm, res)
 
 
 def compute_cut_ratio(
@@ -618,10 +641,12 @@ def louvain_communities(
     seed: int = 0,
 ) -> dict[str, Any]:
     """Pure-stdlib modularity-maximizing Louvain community detection."""
-    if resolution < 0.0:
-        raise ValueError(f"resolution must be >= 0, got {resolution}")
-    res = float(resolution)
-    eps = max(0.0, float(epsilon))
+    res = _require_finite(resolution, "resolution")
+    if res < 0.0:
+        raise ValueError(f"resolution must be >= 0, got {res}")
+    eps = _require_finite(epsilon, "epsilon")
+    if eps < 0.0:
+        raise ValueError(f"epsilon must be >= 0, got {eps}")
     orig_nodes, orig_adj = _normalize_graph_adjacency(graph)
     if not orig_nodes:
         return {
@@ -1284,12 +1309,15 @@ def default_coordination_cost(
     cross_lane_edge_ratio: float = 0.0,
 ) -> float:
     """Default super-linear coordination overhead c(n) for n parallel lanes."""
+    a = _require_finite(alpha, "alpha")
+    b = _require_finite(beta, "beta")
+    r = _require_finite(cross_lane_edge_ratio, "cross_lane_edge_ratio")
     if n <= 1:
         return 0.0
     return float(
-        alpha * (n - 1)
-        + beta * (n * (n - 1) / 2.0)
-        + 0.05 * max(0.0, float(cross_lane_edge_ratio)) * (n - 1)
+        a * (n - 1)
+        + b * (n * (n - 1) / 2.0)
+        + 0.05 * max(0.0, r) * (n - 1)
     )
 
 
@@ -1300,7 +1328,7 @@ def amdahl_speedup(
     coord_cost: float | Callable[[int], float] | None = None,
 ) -> float:
     """Compute Amdahl speedup S(N) = 1 / ((1 - p) + p/N + c)."""
-    p = float(parallel_fraction)
+    p = _require_finite(parallel_fraction, "parallel_fraction")
     if p < 0.0 or p > 1.0:
         raise ValueError(f"parallel_fraction must be in [0, 1], got {p}")
     n = int(lanes)
@@ -1311,14 +1339,14 @@ def amdahl_speedup(
     elif coord_cost is None:
         c = default_coordination_cost(n)
     elif callable(coord_cost):
-        c = float(coord_cost(n))
+        c = _require_finite(coord_cost(n), "coordination cost")
     else:
-        c = float(coord_cost)
+        c = _require_finite(coord_cost, "coordination cost")
     if c < 0.0:
         raise ValueError(f"coordination cost must be >= 0, got {c}")
     denom = (1.0 - p) + (p / float(n)) + c
-    if denom <= 0.0:
-        raise ValueError("Amdahl denominator must be positive")
+    if not math.isfinite(denom) or denom <= 0.0:
+        raise ValueError("Amdahl denominator must be finite and positive")
     return float(1.0 / denom)
 
 
@@ -1329,7 +1357,7 @@ def find_optimal_lane_count(
     coord_cost_fn: Callable[[int], float] | None = None,
 ) -> dict[str, Any]:
     """Evaluate every N in [1, max_feasible_lanes] to find Amdahl optimum N*."""
-    p = float(parallel_fraction)
+    p = _require_finite(parallel_fraction, "parallel_fraction")
     if p < 0.0 or p > 1.0:
         raise ValueError(f"parallel_fraction must be in [0, 1], got {p}")
     limit = int(max_feasible_lanes)
@@ -1342,7 +1370,7 @@ def find_optimal_lane_count(
     best_s = -1.0
 
     for n in range(1, limit + 1):
-        c = 0.0 if n == 1 else float(eff_cost_fn(n))
+        c = 0.0 if n == 1 else _require_finite(eff_cost_fn(n), f"coordination cost for n={n}")
         if c < 0.0:
             raise ValueError(f"coordination cost must be >= 0, got {c} for n={n}")
         s = amdahl_speedup(p, n, coord_cost=c)
@@ -1444,6 +1472,15 @@ def decompose_swarm_tasks(
     """Decompose a repo or symbol graph into Amdahl-optimal disjoint swarm lanes."""
     if repo_path is None and graph is None:
         raise ValueError("Either repo_path or graph must be provided")
+    res = _require_finite(resolution, "resolution")
+    if res < 0.0:
+        raise ValueError(f"resolution must be >= 0, got {res}")
+    a = _require_finite(alpha, "alpha")
+    b = _require_finite(beta, "beta")
+    if a < 0.0:
+        raise ValueError(f"alpha must be >= 0, got {a}")
+    if b < 0.0:
+        raise ValueError(f"beta must be >= 0, got {b}")
 
     repo_root_str = str(Path(repo_path).resolve()) if repo_path is not None else ""
     raw_repo_files: set[str] = set()

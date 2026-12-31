@@ -418,9 +418,28 @@ def _resolve_hmac_key(key: bytes | str | None = None) -> bytes:
     return DEFAULT_TOURNAMENT_HMAC_KEY
 
 
+def _has_non_finite_float(obj: Any) -> bool:
+    """Return True if any float anywhere inside obj is NaN or Inf."""
+    if isinstance(obj, bool):
+        return False
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, Mapping):
+        return any(_has_non_finite_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_non_finite_float(item) for item in obj)
+    return False
+
+
 def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
     filtered = {k: v for k, v in payload.items() if k != "hmac_sha256"}
-    return json.dumps(filtered, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return json.dumps(
+        filtered,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def sign_receipt_hmac(
@@ -507,6 +526,7 @@ def _run_openrouter_adversarial_judge(
         {"candidates": summaries, "s0_receipts": passing_receipts},
         sort_keys=True,
         ensure_ascii=True,
+        allow_nan=False,
     )
 
     client = OpenRouterClient(
@@ -669,7 +689,13 @@ def judge_candidates(
             malformed_reasons.append(f"malformed_latency_ms: {raw_latency_val!r}")
         elif latency_ms < 0.0:
             malformed_reasons.append(f"negative_latency_ms: {latency_ms}")
-        if raw_ins is None or raw_dels is None or (raw_net_val is not None and raw_net is None):
+        if (
+            raw_ins is None
+            or raw_dels is None
+            or raw_ins < 0
+            or raw_dels < 0
+            or (raw_net_val is not None and raw_net is None)
+        ):
             malformed_reasons.append("malformed_diff_stats")
 
         if malformed_reasons:
@@ -838,12 +864,22 @@ def judge_candidates(
                     and isinstance(custom_verdict.get("winner_arm_id"), str)
                     and custom_verdict["winner_arm_id"] in valid_arm_ids
                 ):
-                    winner_arm_id = str(custom_verdict["winner_arm_id"])
-                    adversarial_critique = {
-                        "status": "COMPLETED",
-                        "mode": "custom_judge",
-                        **dict(custom_verdict),
-                    }
+                    if _has_non_finite_float(custom_verdict) or (
+                        "confidence" in custom_verdict
+                        and isinstance(custom_verdict["confidence"], bool)
+                    ):
+                        adversarial_critique = {
+                            "status": "OFFLINE_FALLBACK",
+                            "mode": "custom_judge",
+                            "reason": "non_finite_or_malformed_verdict",
+                        }
+                    else:
+                        winner_arm_id = str(custom_verdict["winner_arm_id"])
+                        adversarial_critique = {
+                            "status": "COMPLETED",
+                            "mode": "custom_judge",
+                            **dict(custom_verdict),
+                        }
                 else:
                     bad_winner = (
                         custom_verdict.get("winner_arm_id")

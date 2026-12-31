@@ -218,12 +218,17 @@ def inspect_wheel(
                 errors.append(f"Failed to read RECORD: {exc}")
                 raw_record = ""
 
-            if raw_record:
+            if not raw_record.strip():
+                errors.append("Wheel .dist-info/RECORD file is empty")
+            else:
                 rows, parse_errors = _parse_record_rows(raw_record)
                 errors.extend(parse_errors)
                 listed_members: set[str] = set()
 
                 for member_path, hash_spec, size_str in rows:
+                    if ".." in Path(member_path).parts:
+                        errors.append(f"RECORD contains path traversal member: {member_path}")
+                        continue
                     listed_members.add(member_path)
                     if member_path not in archive_set:
                         errors.append(f"RECORD references missing archive member: {member_path}")
@@ -555,6 +560,16 @@ def verify_sterile_subprocess_import(
     """Import package and resolve console_scripts inside a sterile isolated subprocess."""
     path = Path(target_path)
     errors: list[str] = []
+    if timeout_seconds <= 0:
+        return {
+            "ok": False,
+            "imported_modules": [],
+            "resolved_entry_points": {},
+            "returncode": -1,
+            "stdout": "",
+            "stderr": "",
+            "errors": [f"timeout_seconds must be positive (got {timeout_seconds})"],
+        }
     if not path.exists():
         return {
             "ok": False,
@@ -967,14 +982,25 @@ def verify_installed_site_convergence(
         expected_members[member_path] = (hash_spec, size_str)
 
     for member_path, (hash_spec, size_str) in expected_members.items():
+        if ".." in Path(member_path).parts:
+            errors.append(f"RECORD contains path traversal member: {member_path}")
+            continue
         disk_path = site_dir / member_path
         if not disk_path.is_file():
             errors.append(f"Expected installed file missing: {member_path}")
             continue
         if member_path == record_member:
             continue
-        data = disk_path.read_bytes()
-        if hash_spec.startswith("sha256="):
+        try:
+            data = disk_path.read_bytes()
+        except OSError as exc:
+            errors.append(f"Failed to read installed file {member_path}: {exc}")
+            continue
+        if not hash_spec.startswith("sha256="):
+            errors.append(
+                f"RECORD member {member_path} missing valid sha256= digest (got {hash_spec!r})"
+            )
+        else:
             expected_digest = hash_spec[len("sha256="):]
             actual_digest = _sha256_urlsafe_b64_nopad(data)
             if actual_digest != expected_digest:
@@ -1143,6 +1169,12 @@ def run_cross_os_cleanroom_crucible(
         errors.append(
             f"Invalid verification_tier {verification_tier!r}; expected one of {sorted(VALID_VERIFICATION_TIERS)}"
         )
+
+    if timeout_seconds <= 0:
+        errors.append(f"timeout_seconds must be positive (got {timeout_seconds})")
+
+    if not profiles:
+        errors.append("At least one OS profile must be provided")
 
     if wheel_path is None and package_root is None:
         errors.append("Either wheel_path or package_root must be provided")

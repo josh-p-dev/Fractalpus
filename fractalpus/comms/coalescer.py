@@ -13,6 +13,7 @@ from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -68,11 +69,17 @@ def _fallback_redact_secret_text(text: str, max_len: int = 240) -> str:
 
 
 def _fallback_read_json_file(path: str | Path, default: Any = None) -> Any:
+    target = Path(path)
     try:
-        raw = Path(path).read_text(encoding="utf-8")
-        return json.loads(raw)
-    except Exception:
+        raw = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return default
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Corrupt non-UTF-8 JSON file: {target}") from exc
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Corrupt JSON file: {target}: {exc}") from exc
 
 
 def _fallback_atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
@@ -96,9 +103,14 @@ def _fallback_atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
 
 @contextmanager
 def _fallback_file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
+    timeout_val = float(timeout_s)
+    if not math.isfinite(timeout_val) or timeout_val <= 0.0:
+        raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
     target = Path(lock_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.05, float(timeout_s))
+    deadline = time.monotonic() + max(0.05, timeout_val)
     acquired_fd: int | None = None
     while True:
         try:
@@ -109,12 +121,12 @@ def _fallback_file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[Non
             if time.monotonic() >= deadline:
                 try:
                     age = time.time() - target.stat().st_mtime
-                    if age > max(5.0, float(timeout_s) * 2.0):
+                    if age > max(5.0, timeout_val * 2.0):
                         target.unlink(missing_ok=True)
                         continue
                 except OSError:
                     pass
-                break
+                raise TimeoutError(f"Timed out acquiring lock {target} after {timeout_val}s")
             time.sleep(0.01)
     try:
         yield
@@ -262,15 +274,50 @@ class DigestCoalescer:
         self.lock_path: Path = self.ops_dir / _LOCK_FILENAME
 
     def _load_state_unlocked(self) -> dict[str, Any]:
-        raw = read_json_file(self.state_path, default={})
+        if not self.state_path.exists():
+            return {
+                "version": 1,
+                "pending": [],
+                "flushed_keys": [],
+                "last_flushed_at_utc": "",
+                "last_flush_reason": "",
+            }
+        raw = _fallback_read_json_file(self.state_path, default=None)
         if not isinstance(raw, dict):
-            raw = {}
+            raise ValueError(
+                f"Corrupt digest state in {self.state_path}: expected JSON object, got {type(raw).__name__}"
+            )
+        version = raw.get("version", 1)
+        if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+            raise ValueError(
+                f"Unsupported digest state version in {self.state_path}: {version!r}"
+            )
         pending_items = raw.get("pending")
+        if pending_items is None:
+            validated_pending: list[dict[str, Any]] = []
+        elif isinstance(pending_items, list) and all(
+            isinstance(item, dict) for item in pending_items
+        ):
+            validated_pending = list(pending_items)
+        else:
+            raise ValueError(
+                f"Invalid digest state 'pending' in {self.state_path}: expected list of dicts"
+            )
         flushed_keys = raw.get("flushed_keys")
+        if flushed_keys is None:
+            validated_flushed: list[str] = []
+        elif isinstance(flushed_keys, list) and all(
+            isinstance(key, str) for key in flushed_keys
+        ):
+            validated_flushed = list(flushed_keys)
+        else:
+            raise ValueError(
+                f"Invalid digest state 'flushed_keys' in {self.state_path}: expected list of strings"
+            )
         return {
             "version": 1,
-            "pending": list(pending_items) if isinstance(pending_items, list) else [],
-            "flushed_keys": list(flushed_keys) if isinstance(flushed_keys, list) else [],
+            "pending": validated_pending,
+            "flushed_keys": validated_flushed,
             "last_flushed_at_utc": str(raw.get("last_flushed_at_utc") or ""),
             "last_flush_reason": str(raw.get("last_flush_reason") or ""),
         }
@@ -331,9 +378,13 @@ class DigestCoalescer:
         *,
         wave_complete: bool = False,
     ) -> dict[str, Any]:
+        if not isinstance(wave_complete, bool):
+            raise ValueError(f"wave_complete must be a bool, got {wave_complete!r}")
         env = _coerce_envelope(envelope)
+        if not isinstance(env.idempotency_key, str) or not env.idempotency_key.strip():
+            raise ValueError("Envelope 'idempotency_key' must be a non-empty string")
         env_dict = env.to_dict()
-        idem_key = str(env.idempotency_key)
+        idem_key = env.idempotency_key
         record: dict[str, Any] = {
             "envelope_id": str(env_dict.get("envelope_id") or env.envelope_id),
             "idempotency_key": idem_key,

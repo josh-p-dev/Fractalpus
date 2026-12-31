@@ -335,7 +335,9 @@ def verify_packaging_parity_s0(
     extra_files = sorted(k for k in act_map if k not in exp_map)
     drift_details: list[str] = []
 
-    if expected_version and actual_version and expected_version != actual_version:
+    if expected_version and not actual_version:
+        drift_details.append("version_missing")
+    elif expected_version and actual_version and expected_version != actual_version:
         drift_details.append(
             f"version_mismatch:expected={expected_version},actual={actual_version}"
         )
@@ -553,6 +555,7 @@ def audit_wheel_clean_room_imports(wheel_path: Path) -> list[str]:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                timeout=120.0,
                 check=False,
                 **windows_silent_subprocess_kwargs(),
             )
@@ -569,7 +572,7 @@ def audit_wheel_clean_room_imports(wheel_path: Path) -> list[str]:
             return []
     except zipfile.BadZipFile as exc:
         return [f"wheel_corrupt:{exc}"]
-    except OSError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return [f"clean_room_io_error:{exc}"]
 
 
@@ -704,7 +707,7 @@ def audit_wheel_surface(
                 f"sha256_mismatch:{rel_posix}:repo={repo_hash[:12]},wheel={wheel_hash[:12]}"
             )
 
-    if not s0_res.get("ok", True) and not (missing_files or extra_files or drift_details):
+    if not s0_res.get("ok", False) and not (missing_files or extra_files or drift_details):
         drift_details.extend(str(d) for d in s0_res.get("drift_details", []))
 
     clean_room_findings = audit_wheel_clean_room_imports(wheel)
@@ -830,7 +833,7 @@ def audit_plugin_mirror_surface(
         actual_digests,
         repo_root=root,
     )
-    if not s0_res.get("ok", True) and not (missing_files or extra_files or drift_details):
+    if not s0_res.get("ok", False) and not (missing_files or extra_files or drift_details):
         drift_details.extend(str(d) for d in s0_res.get("drift_details", []))
 
     drift_details = sorted(set(drift_details))
@@ -940,7 +943,9 @@ def audit_native_manifest_surface(
     actual_digests: list[dict[str, str]] = []
 
     artifacts = payload.get("artifacts")
-    if isinstance(artifacts, dict):
+    if "artifacts" in payload and artifacts is not None and not isinstance(artifacts, dict):
+        drift_details.append("native_manifest_invalid_artifacts")
+    elif isinstance(artifacts, dict):
         for name, spec in sorted(artifacts.items()):
             entries_checked += 1
             if not isinstance(spec, dict):
@@ -952,17 +957,21 @@ def audit_native_manifest_surface(
             if not artifact_file.is_file():
                 missing_files.append(raw_path)
                 continue
-            if expected_hash:
-                actual_hash = _sha256_file(artifact_file).lower()
-                expected_digests.append({"path": name, "sha256": expected_hash})
-                actual_digests.append({"path": name, "sha256": actual_hash})
-                if actual_hash != expected_hash:
-                    drift_details.append(
-                        f"sha256_mismatch:{name}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
-                    )
+            if not expected_hash:
+                drift_details.append(f"sha256_missing:{name}")
+                continue
+            actual_hash = _sha256_file(artifact_file).lower()
+            expected_digests.append({"path": name, "sha256": expected_hash})
+            actual_digests.append({"path": name, "sha256": actual_hash})
+            if actual_hash != expected_hash:
+                drift_details.append(
+                    f"sha256_mismatch:{name}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
+                )
 
     files_map = payload.get("files")
-    if isinstance(files_map, dict):
+    if "files" in payload and files_map is not None and not isinstance(files_map, dict):
+        drift_details.append("native_manifest_invalid_files")
+    elif isinstance(files_map, dict):
         for rel_path, spec in sorted(files_map.items()):
             entries_checked += 1
             expected_hash = (
@@ -974,14 +983,16 @@ def audit_native_manifest_surface(
             if not artifact_file.is_file():
                 missing_files.append(str(rel_path))
                 continue
-            if expected_hash:
-                actual_hash = _sha256_file(artifact_file).lower()
-                expected_digests.append({"path": str(rel_path), "sha256": expected_hash})
-                actual_digests.append({"path": str(rel_path), "sha256": actual_hash})
-                if actual_hash != expected_hash:
-                    drift_details.append(
-                        f"sha256_mismatch:{rel_path}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
-                    )
+            if not expected_hash:
+                drift_details.append(f"sha256_missing:{rel_path}")
+                continue
+            actual_hash = _sha256_file(artifact_file).lower()
+            expected_digests.append({"path": str(rel_path), "sha256": expected_hash})
+            actual_digests.append({"path": str(rel_path), "sha256": actual_hash})
+            if actual_hash != expected_hash:
+                drift_details.append(
+                    f"sha256_mismatch:{rel_path}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
+                )
 
     s0_res = verify_packaging_parity_s0(
         "native_manifest",
@@ -991,7 +1002,7 @@ def audit_native_manifest_surface(
         actual_digests,
         repo_root=root,
     )
-    if not s0_res.get("ok", True) and not (missing_files or drift_details):
+    if not s0_res.get("ok", False) and not (missing_files or drift_details):
         drift_details.extend(str(d) for d in s0_res.get("drift_details", []))
 
     if entries_checked == 0:
@@ -1019,16 +1030,20 @@ def audit_native_manifest_surface(
 
 
 def _read_git_head(repo_root: Path) -> str:
-    proc = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        **windows_silent_subprocess_kwargs(),
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
     if proc.returncode != 0:
         return ""
     return proc.stdout.strip()
@@ -1097,10 +1112,16 @@ def audit_lockfile_surface(
         drift_details.append(f"version_mismatch:expected={exp_version},actual={actual_version}")
 
     hashes_map: dict[str, Any] = {}
-    if isinstance(payload.get("files"), dict):
-        hashes_map.update(payload["files"])
-    if isinstance(payload.get("hashes"), dict):
-        hashes_map.update(payload["hashes"])
+    if "files" in payload and payload["files"] is not None:
+        if isinstance(payload["files"], dict):
+            hashes_map.update(payload["files"])
+        else:
+            drift_details.append("lockfile_invalid_files")
+    if "hashes" in payload and payload["hashes"] is not None:
+        if isinstance(payload["hashes"], dict):
+            hashes_map.update(payload["hashes"])
+        else:
+            drift_details.append("lockfile_invalid_hashes")
 
     expected_digests: list[dict[str, str]] = []
     actual_digests: list[dict[str, str]] = []
@@ -1114,14 +1135,16 @@ def audit_lockfile_surface(
         if not file_path.is_file():
             missing_files.append(str(rel_path))
             continue
-        if expected_hash:
-            actual_hash = _sha256_file(file_path).lower()
-            expected_digests.append({"path": str(rel_path), "sha256": expected_hash})
-            actual_digests.append({"path": str(rel_path), "sha256": actual_hash})
-            if actual_hash != expected_hash:
-                drift_details.append(
-                    f"sha256_mismatch:{rel_path}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
-                )
+        if not expected_hash:
+            drift_details.append(f"sha256_missing:{rel_path}")
+            continue
+        actual_hash = _sha256_file(file_path).lower()
+        expected_digests.append({"path": str(rel_path), "sha256": expected_hash})
+        actual_digests.append({"path": str(rel_path), "sha256": actual_hash})
+        if actual_hash != expected_hash:
+            drift_details.append(
+                f"sha256_mismatch:{rel_path}:expected={expected_hash[:12]},actual={actual_hash[:12]}"
+            )
 
     s0_res = verify_packaging_parity_s0(
         "lockfile",
@@ -1131,7 +1154,7 @@ def audit_lockfile_surface(
         actual_digests,
         repo_root=root,
     )
-    if not s0_res.get("ok", True) and not (missing_files or drift_details):
+    if not s0_res.get("ok", False) and not (missing_files or drift_details):
         drift_details.extend(str(d) for d in s0_res.get("drift_details", []))
 
     lock_commit = str(payload.get("commit") or payload.get("git_sha") or "").strip()

@@ -22,6 +22,7 @@ import copy
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -798,14 +799,18 @@ def _extract_noul_probability(answer_node: Any, qid: str) -> float | None:
     if not isinstance(answers, Mapping):
         return None
     entry = answers.get(qid)
+    raw: float | None = None
     if isinstance(entry, (int, float)) and not isinstance(entry, bool):
-        return float(entry)
-    if isinstance(entry, Mapping):
+        raw = float(entry)
+    elif isinstance(entry, Mapping):
         for key in ("noul", "probability", "prob", "value", "score"):
             val = entry.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return float(val)
-    return None
+                raw = float(val)
+                break
+    if raw is None or not math.isfinite(raw) or not (0.0 <= raw <= 1.0):
+        return None
+    return raw
 
 
 def _run_live_jev_probe(*, max_live_gates: int) -> dict[str, Any]:
@@ -1050,8 +1055,45 @@ def run_perturbation_branch_race(
     receipt_kind: str = "deterministic_offline_parity",
 ) -> dict[str, Any]:
     """Race candidate perturbation/probe strategies via SWE-Search speculative tree search."""
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("task_id must be a non-empty string")
     if not strategies:
         raise ValueError("strategies must be non-empty")
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise ValueError(f"max_depth must be an int >= 1, got {max_depth!r}")
+    if (
+        isinstance(min_steps_before_prune, bool)
+        or not isinstance(min_steps_before_prune, int)
+        or min_steps_before_prune < 0
+    ):
+        raise ValueError(
+            f"min_steps_before_prune must be an int >= 0, got {min_steps_before_prune!r}"
+        )
+    if (
+        isinstance(max_branch_factor, bool)
+        or not isinstance(max_branch_factor, int)
+        or max_branch_factor < 1
+    ):
+        raise ValueError(f"max_branch_factor must be an int >= 1, got {max_branch_factor!r}")
+    if (
+        isinstance(target_budget_per_step, bool)
+        or not isinstance(target_budget_per_step, (int, float))
+        or not math.isfinite(float(target_budget_per_step))
+        or float(target_budget_per_step) < 0.0
+    ):
+        raise ValueError(
+            f"target_budget_per_step must be a finite float >= 0, got {target_budget_per_step!r}"
+        )
+    if (
+        isinstance(high_uncertainty_threshold, bool)
+        or not isinstance(high_uncertainty_threshold, (int, float))
+        or not math.isfinite(float(high_uncertainty_threshold))
+        or not (0.0 <= float(high_uncertainty_threshold) <= 1.0)
+    ):
+        raise ValueError(
+            "high_uncertainty_threshold must be a finite float in [0, 1], "
+            f"got {high_uncertainty_threshold!r}"
+        )
 
     branches: list[SpeculativeBranch] = []
     for idx, item in enumerate(strategies):
@@ -1062,25 +1104,61 @@ def run_perturbation_branch_race(
             raise TypeError(
                 f"strategy entry must be a Mapping or SpeculativeBranch, got {type(item).__name__}"
             )
-        strategy_name = str(item.get("strategy_name") or item.get("name") or f"strategy_{idx}")
-        branch_id = str(item.get("branch_id") or f"pert_branch_{idx}_{strategy_name}")
+        strategy_name = str(item.get("strategy_name") or item.get("name") or f"strategy_{idx}").strip()
+        if not strategy_name:
+            raise ValueError(f"strategy[{idx}] strategy_name must be non-empty")
+        branch_id = str(item.get("branch_id") or f"pert_branch_{idx}_{strategy_name}").strip()
         raw_globs = item.get("owned_globs", ())
         owned_globs = (
             (raw_globs,)
             if isinstance(raw_globs, str)
             else tuple(str(g) for g in raw_globs)
         )
+        raw_tokens = item.get("estimated_tokens_per_step", 800)
+        if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int) or raw_tokens < 0:
+            raise ValueError(f"strategy[{idx}] estimated_tokens_per_step must be int >= 0, got {raw_tokens!r}")
+        raw_usd = item.get("estimated_usd_per_step", 0.008)
+        if (
+            isinstance(raw_usd, bool)
+            or not isinstance(raw_usd, (int, float))
+            or not math.isfinite(float(raw_usd))
+            or float(raw_usd) < 0.0
+        ):
+            raise ValueError(f"strategy[{idx}] estimated_usd_per_step must be finite >= 0, got {raw_usd!r}")
+        raw_lat = item.get("estimated_latency_ms", 250.0)
+        if (
+            isinstance(raw_lat, bool)
+            or not isinstance(raw_lat, (int, float))
+            or not math.isfinite(float(raw_lat))
+            or float(raw_lat) < 0.0
+        ):
+            raise ValueError(f"strategy[{idx}] estimated_latency_ms must be finite >= 0, got {raw_lat!r}")
+        raw_prior = item.get("prior_quality", 0.5)
+        if (
+            isinstance(raw_prior, bool)
+            or not isinstance(raw_prior, (int, float))
+            or not math.isfinite(float(raw_prior))
+            or not (0.0 <= float(raw_prior) <= 1.0)
+        ):
+            raise ValueError(f"strategy[{idx}] prior_quality must be finite in [0, 1], got {raw_prior!r}")
+        raw_meta = item.get("metadata", {})
+        if raw_meta is None:
+            meta_dict: dict[str, Any] = {}
+        elif isinstance(raw_meta, Mapping):
+            meta_dict = dict(raw_meta)
+        else:
+            raise ValueError(f"strategy[{idx}] metadata must be a mapping, got {type(raw_meta).__name__}")
         branches.append(
             SpeculativeBranch(
                 branch_id=branch_id,
                 strategy_name=strategy_name,
                 owned_globs=owned_globs,
                 worktree_branch=str(item.get("worktree_branch", "")),
-                estimated_tokens_per_step=int(item.get("estimated_tokens_per_step", 800)),
-                estimated_usd_per_step=float(item.get("estimated_usd_per_step", 0.008)),
-                estimated_latency_ms=float(item.get("estimated_latency_ms", 250.0)),
-                prior_quality=float(item.get("prior_quality", 0.5)),
-                metadata=dict(item.get("metadata") or {}),
+                estimated_tokens_per_step=raw_tokens,
+                estimated_usd_per_step=float(raw_usd),
+                estimated_latency_ms=float(raw_lat),
+                prior_quality=float(raw_prior),
+                metadata=meta_dict,
             )
         )
 
@@ -1112,6 +1190,8 @@ def run_repo_perturbation_sweep(
     live_s2_fn: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run AST gate discovery, canonical contract audit, and optional live Jev/S2 probes."""
+    if isinstance(max_live_gates, bool) or not isinstance(max_live_gates, int) or max_live_gates < 0:
+        raise ValueError(f"max_live_gates must be an int >= 0, got {max_live_gates!r}")
     violations: list[str] = []
     raw_root = Path(repo_root)
     root = raw_root.resolve()
@@ -1130,24 +1210,38 @@ def run_repo_perturbation_sweep(
     live_jev_receipt: dict[str, Any] | None = None
     if live_jev and live_probes_executed < max_live_gates:
         if live_jev_fn is not None:
-            live_jev_receipt = dict(live_jev_fn())
+            raw_jev = live_jev_fn()
+            if isinstance(raw_jev, Mapping):
+                live_jev_receipt = dict(raw_jev)
+            else:
+                live_jev_receipt = {"passed": False, "error": "invalid_live_jev_receipt_type"}
+                violations.append("invalid_live_jev_receipt")
         else:
             live_jev_receipt = _run_live_jev_probe(max_live_gates=max_live_gates - live_probes_executed)
+        if not isinstance(live_jev_receipt.get("passed"), bool):
+            violations.append("live_jev_receipt_missing_passed_bool")
         live_probes_executed += 1
 
     live_s2_receipt: dict[str, Any] | None = None
     if live_s2 and live_probes_executed < max_live_gates:
         if live_s2_fn is not None:
-            live_s2_receipt = dict(live_s2_fn())
+            raw_s2 = live_s2_fn()
+            if isinstance(raw_s2, Mapping):
+                live_s2_receipt = dict(raw_s2)
+            else:
+                live_s2_receipt = {"passed": False, "error": "invalid_live_s2_receipt_type"}
+                violations.append("invalid_live_s2_receipt")
         else:
             live_s2_receipt = _run_live_s2_probe(max_live_gates=max_live_gates - live_probes_executed)
+        if not isinstance(live_s2_receipt.get("passed"), bool):
+            violations.append("live_s2_receipt_missing_passed_bool")
         live_probes_executed += 1
 
     passed = bool(
         not violations
         and canonical_contract["passed"]
-        and (live_jev_receipt["passed"] if live_jev_receipt is not None else True)
-        and (live_s2_receipt["passed"] if live_s2_receipt is not None else True)
+        and (live_jev_receipt.get("passed") is True if live_jev_receipt is not None else True)
+        and (live_s2_receipt.get("passed") is True if live_s2_receipt is not None else True)
     )
 
     result = {

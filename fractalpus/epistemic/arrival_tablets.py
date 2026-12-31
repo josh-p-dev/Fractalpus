@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -180,12 +181,13 @@ class FalsificationDiff:
     prevented_count: int
 
     def to_dict(self) -> dict[str, Any]:
+        safe_elapsed = round(max(0.0, self.elapsed_ms), 4) if math.isfinite(self.elapsed_ms) else 0.0
         return {
             "tablet_id": self.tablet_id,
             "verdict": self.verdict,
             "falsifies_assumption": self.falsifies_assumption,
             "evidence": list(self.evidence),
-            "elapsed_ms": round(self.elapsed_ms, 4),
+            "elapsed_ms": safe_elapsed,
             "expiry_utc": self.expiry_utc,
             "expired": self.expired,
             "firing_count": self.firing_count,
@@ -241,9 +243,14 @@ class TabletSuiteReport:
     errors: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        safe_total = (
+            round(max(0.0, self.total_elapsed_ms), 4)
+            if math.isfinite(self.total_elapsed_ms)
+            else 0.0
+        )
         return {
             "verdict": self.verdict,
-            "total_elapsed_ms": round(self.total_elapsed_ms, 4),
+            "total_elapsed_ms": safe_total,
             "checked": self.checked,
             "confirmed": self.confirmed,
             "falsified": self.falsified,
@@ -316,7 +323,11 @@ def _emit_epistemic_decision_effect(
 
 
 def _parse_utc(ts: str) -> datetime:
+    if not isinstance(ts, str):
+        raise ValueError(f"UTC timestamp must be a string, got {type(ts).__name__}")
     cleaned = ts.strip()
+    if not cleaned:
+        raise ValueError("UTC timestamp must not be empty")
     if cleaned.endswith("Z"):
         cleaned = cleaned[:-1] + "+00:00"
     dt = datetime.fromisoformat(cleaned)
@@ -994,6 +1005,27 @@ def serialize_compiled_tablet(spec: dict[str, Any]) -> dict[str, Any]:
     if kind not in ("ast_predicate", "regex"):
         raise ValueError(f"Invalid compiled tablet kind: {kind!r}")
     _parse_utc(str(spec["expiry_utc"]))
+    pattern_or_pred = str(spec["pattern_or_ast_predicate"])
+    if kind == "regex":
+        re.compile(pattern_or_pred, re.MULTILINE)
+    raw_wave_idx = spec.get("created_wave_index", 0)
+    if isinstance(raw_wave_idx, bool) or raw_wave_idx is None:
+        if isinstance(raw_wave_idx, bool):
+            raise ValueError("created_wave_index must be a non-negative integer, not bool")
+        created_wave_index = 0
+    else:
+        created_wave_index = int(raw_wave_idx)
+    if created_wave_index < 0:
+        raise ValueError(f"created_wave_index must be >= 0, got {created_wave_index}")
+    raw_exp_waves = spec.get("expires_after_waves", 5)
+    if isinstance(raw_exp_waves, bool) or raw_exp_waves is None:
+        if isinstance(raw_exp_waves, bool):
+            raise ValueError("expires_after_waves must be a positive integer, not bool")
+        expires_after_waves = 5
+    else:
+        expires_after_waves = int(raw_exp_waves)
+    if expires_after_waves < 1:
+        raise ValueError(f"expires_after_waves must be >= 1, got {expires_after_waves}")
     globs = [str(g).replace("\\", "/").removeprefix("./") for g in (spec.get("affected_globs") or []) if str(g).strip()]
     clean: dict[str, Any] = {
         "tablet_id": str(spec["tablet_id"]).strip(),
@@ -1003,13 +1035,13 @@ def serialize_compiled_tablet(spec: dict[str, Any]) -> dict[str, Any]:
         "expiry_utc": str(spec["expiry_utc"]).strip(),
         "language": language,
         "kind": kind,
-        "pattern_or_ast_predicate": str(spec["pattern_or_ast_predicate"]),
+        "pattern_or_ast_predicate": pattern_or_pred,
         "affected_globs": globs,
         "source_pr": str(spec["source_pr"]).strip(),
         "rule_id": str(spec["rule_id"]).strip(),
         "wave_id": str(spec.get("wave_id") or "").strip(),
-        "created_wave_index": int(spec.get("created_wave_index") or 0),
-        "expires_after_waves": int(spec.get("expires_after_waves") or 5),
+        "created_wave_index": created_wave_index,
+        "expires_after_waves": expires_after_waves,
         "active": bool(spec.get("active", True)),
     }
     encoded = json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1394,19 +1426,24 @@ def run_arrival_tablets(
     try:
         for tablet in active_tablets:
             t0 = time.perf_counter()
-            expiry_dt = _parse_utc(tablet.expiry_utc)
-            is_expired = now >= expiry_dt
-
             entry = persisted.get(tablet.tablet_id)
             firing = entry["firing_count"] if entry is not None else _counter(tablet.firing_count)
             prevented = entry["prevented_count"] if entry is not None else _counter(tablet.prevented_count)
 
-            if not is_expired:
-                verdict, evidence = tablet.probe(root, norm_targets)
-                firing += 1
-            else:
-                verdict, evidence = "BLOCKED_P0", [f"Tablet expired at {tablet.expiry_utc}"]
+            try:
+                expiry_dt = _parse_utc(tablet.expiry_utc)
+            except (ValueError, TypeError, OverflowError) as exc:
+                is_expired = True
+                verdict, evidence = "BLOCKED_P0", [f"Invalid tablet expiry_utc {tablet.expiry_utc!r}: {exc}"]
                 expired_count += 1
+            else:
+                is_expired = now >= expiry_dt
+                if not is_expired:
+                    verdict, evidence = tablet.probe(root, norm_targets)
+                    firing += 1
+                else:
+                    verdict, evidence = "BLOCKED_P0", [f"Tablet expired at {tablet.expiry_utc}"]
+                    expired_count += 1
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
             if verdict in ("BLOCKED_P0", "FALSIFIED"):

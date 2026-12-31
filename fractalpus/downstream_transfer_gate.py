@@ -29,6 +29,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -976,6 +977,8 @@ def run_downstream_transfer_gate(repo_root: str | Path | None = None) -> dict[st
     passed_count = sum(1 for c in checks if c.get("ok") is True)
     failed_count = len(checks) - passed_count
     elapsed_ms = (time.perf_counter() - started) * 1000.0
+    if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+        elapsed_ms = 0.0
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": failed_count == 0,
@@ -1108,7 +1111,7 @@ def _parse_major_version(version: str | None) -> int | None:
     cleaned = version.strip()
     if cleaned.lower().startswith("v"):
         cleaned = cleaned[1:]
-    match = re.match(r"^(\d+)(?:\.\d+)*", cleaned)
+    match = re.match(r"^(\d+)(?:\.\d+)*(?:[-+][A-Za-z0-9.-]+)?$", cleaned)
     if not match:
         return None
     return int(match.group(1))
@@ -1258,7 +1261,15 @@ def verify_downstream_v5_upgrade_parity(
     leaks: list[str] = []
     errors: list[str] = []
 
-    if installed_major is None or installed_major < expected_major:
+    if (
+        isinstance(expected_major, bool)
+        or not isinstance(expected_major, int)
+        or expected_major < 1
+    ):
+        errors.append(
+            f"Invalid expected_major={expected_major!r}: must be a positive non-bool integer"
+        )
+    elif installed_major is None or installed_major < expected_major:
         errors.append(
             f"Installed version '{installed_version}' does not satisfy major >= {expected_major}"
         )
@@ -1282,7 +1293,10 @@ def verify_downstream_v5_upgrade_parity(
         except json.JSONDecodeError as exc:
             errors.append(f"Invalid JSON in .ops/{fname}: {exc}")
             continue
-        if isinstance(payload, dict) and downstream_version is None:
+        if not isinstance(payload, dict):
+            errors.append(f"Malformed metadata in .ops/{fname}: expected JSON object")
+            continue
+        if downstream_version is None:
             for key in (
                 "version",
                 "fractalpus_version",
@@ -1295,7 +1309,11 @@ def verify_downstream_v5_upgrade_parity(
                     downstream_version = val.strip()
                     break
 
-    if downstream_version is not None:
+    if downstream_version is not None and not (
+        isinstance(expected_major, bool)
+        or not isinstance(expected_major, int)
+        or expected_major < 1
+    ):
         ds_major = _parse_major_version(downstream_version)
         if ds_major is None or ds_major < expected_major:
             errors.append(
@@ -1578,6 +1596,8 @@ def run_downstream_repo_mission_dogfood(
     }
     ok = all(pillar.get("ok") is True for pillar in pillars.values())
     elapsed_ms = (time.perf_counter() - started) * 1000.0
+    if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+        elapsed_ms = 0.0
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": ok,

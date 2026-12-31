@@ -48,6 +48,18 @@ from fractalpus.upgrade_cells.monotonic_guard import (
     evaluate_monotonic_guard,
     is_strict_ancestor,
 )
+from fractalpus.upgrade_cells.native_epoch_stamp_bridge import (
+    check_downgrade as epoch_stamp_check_downgrade,
+)
+from fractalpus.upgrade_cells.native_epoch_stamp_bridge import (
+    check_epoch_parity as epoch_stamp_check_parity,
+)
+from fractalpus.upgrade_cells.native_epoch_stamp_bridge import (
+    parse_semver as epoch_stamp_parse_semver,
+)
+from fractalpus.upgrade_cells.native_epoch_stamp_bridge import (
+    self_test as epoch_stamp_self_test,
+)
 from fractalpus.upgrade_cells.shadow_eviction import (
     SHADOW_RETRY_FILENAME,
     evict_shadow_plugin_dirs_resilient,
@@ -68,6 +80,10 @@ __all__ = [
     "compute_file_sha256",
     "create_install_backup",
     "default_user_local_bin_native_path",
+    "epoch_stamp_check_downgrade",
+    "epoch_stamp_check_parity",
+    "epoch_stamp_parse_semver",
+    "epoch_stamp_self_test",
     "evaluate_active_shift_gate",
     "evaluate_monotonic_guard",
     "evict_shadow_plugin_dirs_resilient",

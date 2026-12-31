@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -258,18 +259,28 @@ def _get_local_thread_lock(lock_path: Path) -> threading.Lock:
         return lk
 
 
+def _validate_timeout_s(value: Any, *, field_name: str = "timeout_s") -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a non-negative finite number")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"{field_name} must be a non-negative finite number, got {value!r}")
+    return parsed
+
+
 @contextmanager
 def _file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
+    validated_timeout = _validate_timeout_s(timeout_s, field_name="timeout_s")
     target = Path(lock_path)
     tlock = _get_local_thread_lock(target)
     with tlock:
         if _hook_file_lock is not None:
-            with _hook_file_lock(target, timeout_s=timeout_s):
+            with _hook_file_lock(target, timeout_s=validated_timeout):
                 yield
             return
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        deadline = time.monotonic() + validated_timeout
 
         msvcrt_mod: Any = None
         fcntl_mod: Any = None
@@ -391,14 +402,15 @@ def _atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
 
 
 def _append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: float = 0.5) -> None:
+    validated_timeout = _validate_timeout_s(lock_timeout_s, field_name="lock_timeout_s")
     if _hook_append_jsonl_locked is not None:
-        _hook_append_jsonl_locked(path, record, lock_timeout_s=lock_timeout_s)
+        _hook_append_jsonl_locked(path, record, lock_timeout_s=validated_timeout)
         return
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.parent / f".{target.name}.lock"
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-    with _file_lock(lock_path, timeout_s=lock_timeout_s):
+    with _file_lock(lock_path, timeout_s=validated_timeout):
         with open(target, "ab") as fh:
             fh.write(line)
             fh.flush()

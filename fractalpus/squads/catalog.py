@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fnmatch import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1264,10 +1265,16 @@ def score_catalog_with_s0(
     resp = _invoke_squad_spec_s0("score_catalog", payload, repo_root=repo_root)
     if resp is not None:
         s0_best_id = str(resp.get("best_squad_id") or "").strip()
-        try:
-            s0_best_score = float(resp.get("best_score", 0.0))
-        except (TypeError, ValueError):
-            s0_best_score = 0.0
+        raw_s0_score = resp.get("best_score", 0.0)
+        if isinstance(raw_s0_score, bool) or not isinstance(raw_s0_score, (int, float)):
+            raise ValueError(
+                f"squad_spec_s0 returned non-numeric best_score: {raw_s0_score!r}"
+            )
+        s0_best_score = float(raw_s0_score)
+        if not math.isfinite(s0_best_score):
+            raise ValueError(
+                f"squad_spec_s0 returned non-finite best_score: {raw_s0_score!r}"
+            )
         if s0_best_score <= 0.0:
             return ("polyglot-swe-squad", 1.0, "blood_s0")
         if s0_best_id in _CATALOG_BY_ID:
@@ -1341,6 +1348,13 @@ def match_lane_to_speciated_squad(
         match_source: str,
         verification_invariants: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        if isinstance(match_score, bool) or not isinstance(match_score, (int, float)):
+            raise TypeError(
+                f"match_score must be a finite real number, got {type(match_score).__name__}"
+            )
+        score_f = float(match_score)
+        if not math.isfinite(score_f):
+            raise ValueError(f"match_score must be finite, got {match_score!r}")
         squad_id = str(entry["squad_id"])
         base_role = _normalize_base_role(str(entry["base_role"]))
         specialist_role = str(entry.get("specialist_role") or base_role)

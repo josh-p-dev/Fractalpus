@@ -358,6 +358,31 @@ def _extract_monotonic_progress_snapshot(card: dict[str, Any]) -> dict[str, floa
     return snapshot
 
 
+def _has_completed_done_json(card: dict[str, Any]) -> bool:
+    """Return True if a completed DONE.json sentinel exists for this card or worktree."""
+    if _latest_done_sentinel_ts(card) > 0.0:
+        return True
+    candidate_paths: list[Path] = []
+    explicit_path = card.get("done_json_path")
+    if explicit_path:
+        candidate_paths.append(Path(str(explicit_path)))
+    worktree = card_worktree(card)
+    if worktree:
+        wt_path = Path(str(worktree))
+        candidate_paths.append(wt_path / "DONE.json")
+        candidate_paths.append(wt_path / ".ops" / "DONE.json")
+    for path in candidate_paths:
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return True
+        except (OSError, json.JSONDecodeError):
+            continue
+    return False
+
+
 def _is_card_completed_unarchived(card: dict[str, Any]) -> bool:
     if _card_is_archived(card):
         return False
@@ -384,6 +409,7 @@ class StuckSwarmDetector:
         l0_target_resolver: Callable[[dict[str, dict[str, Any]]], list[str]] | None = None,
         active_process_checker: Callable[[str | Path | None], bool] | None = None,
         live_state_checker: Callable[[str], str] | None = None,
+        merged_pr_checker: Callable[[dict[str, Any]], bool] | None = None,
         failover_l0_cids: list[str] | tuple[str, ...] | None = None,
         nudge_threshold_sec: float = 120.0,
         escalate_threshold_sec: float = 240.0,
@@ -415,6 +441,7 @@ class StuckSwarmDetector:
         self.l0_target_resolver = l0_target_resolver
         self.active_process_checker = active_process_checker
         self.live_state_checker = live_state_checker
+        self.merged_pr_checker = merged_pr_checker
         self.failover_l0_cids = tuple(str(c).strip() for c in (failover_l0_cids or ()) if str(c).strip())
         self.nudge_threshold_sec = float(nudge_threshold_sec)
         self.escalate_threshold_sec = float(escalate_threshold_sec)
@@ -478,6 +505,20 @@ class StuckSwarmDetector:
         try:
             return bool(self.active_process_checker(worktree))
         except Exception:
+            return False
+
+    def _has_merged_pr(self, card: dict[str, Any]) -> bool:
+        if card.get("pr_merged") is True or card.get("merged") is True:
+            return True
+        if str(card.get("pr_state") or "").strip().upper() == "MERGED":
+            return True
+        if card.get("merged_at"):
+            return True
+        if self.merged_pr_checker is None:
+            return False
+        try:
+            return bool(self.merged_pr_checker(card))
+        except Exception:  # noqa: BLE001
             return False
 
     def _deliver_bus_message(
@@ -611,7 +652,7 @@ class StuckSwarmDetector:
                 continue
             if _is_card_inactive(card) or _card_is_archived(card):
                 continue
-            if _latest_done_sentinel_ts(card) > 0.0:
+            if _has_completed_done_json(card) or self._has_merged_pr(card):
                 continue
 
             live_state = self._check_live_state(cid)
@@ -795,7 +836,7 @@ class StuckSwarmDetector:
                 continue
             if _is_card_inactive(card) or _card_is_archived(card):
                 continue
-            if _latest_done_sentinel_ts(card) > 0.0:
+            if _has_completed_done_json(card) or self._has_merged_pr(card):
                 continue
 
             live_state = self._check_live_state(cid)

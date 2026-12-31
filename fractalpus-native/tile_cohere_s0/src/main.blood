@@ -1,0 +1,226 @@
+namespace tile_cohere_s0
+
+@derive(std.Json)
+pub struct TileEntry {
+    pub tile_key: str
+    pub tile_epoch: i64
+    pub digest: str
+}
+
+@derive(std.Json)
+pub struct StaleTile {
+    pub tile_key: str
+    pub tile_epoch: i64
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct CohereRequest {
+    pub current_epoch: i64
+    pub previous_epoch: i64
+    pub tiles: Vec<TileEntry>
+}
+
+@derive(std.Json)
+pub struct CohereResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub current_epoch: i64
+    pub previous_epoch: i64
+    pub epoch_monotonic: bool
+    pub coherent: bool
+    pub verdict: str
+    pub coherent_count: u64
+    pub invalid_count: u64
+    pub coherent_tiles: Vec<str>
+    pub stale_tiles: Vec<StaleTile>
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub error: str
+}
+
+pub fn classify_tile_reason(entry: TileEntry, current_epoch: i64) -> str needs {} {
+    if (entry.tile_epoch > current_epoch) {
+        "future_epoch"
+    } else if (entry.tile_epoch < current_epoch) {
+        "stale_epoch"
+    } else if (entry.digest.is_empty()) {
+        "missing_digest"
+    } else {
+        "coherent"
+    }
+}
+
+pub fn check_coherence(req: CohereRequest) -> CohereResponse needs {} {
+    let epoch_monotonic = req.current_epoch >= req.previous_epoch
+    let coherent_tiles = Vec<str>.new()
+    let stale_tiles = Vec<StaleTile>.new()
+    let i: u64 = 0
+    while (i < req.tiles.len()) {
+        let entry = req.tiles[i]
+        let reason = classify_tile_reason(entry, req.current_epoch)
+        if (reason == "coherent") {
+            coherent_tiles.push(entry.tile_key.clone())
+        } else {
+            stale_tiles.push(StaleTile {
+                tile_key: entry.tile_key.clone(),
+                tile_epoch: entry.tile_epoch,
+                reason: reason.clone(),
+            })
+        }
+        i += 1
+    }
+    let coherent_count = coherent_tiles.len()
+    let invalid_count = stale_tiles.len()
+    let coherent = epoch_monotonic && invalid_count == 0u64
+    let verdict = if (coherent) {
+        "coherent"
+    } else if (!epoch_monotonic) {
+        "epoch_regression"
+    } else {
+        "stale_tiles"
+    }
+    CohereResponse {
+        ok: true,
+        backend: "blood_s0",
+        engine: "tile_cohere_s0",
+        current_epoch: req.current_epoch,
+        previous_epoch: req.previous_epoch,
+        epoch_monotonic: epoch_monotonic,
+        coherent: coherent,
+        verdict: verdict,
+        coherent_count: coherent_count,
+        invalid_count: invalid_count,
+        coherent_tiles: coherent_tiles,
+        stale_tiles: stale_tiles,
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "tile_cohere_s0",
+        error: msg.clone(),
+    })
+    std.sys.Stdio.write_out("$out\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.is_empty()) {
+        std.sys.Stdio.write_out("usage: tile_cohere_s0 <--version|self-test|check>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("tile_cohere_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if (cmd == "self-test") {
+        let out = std.json.encode(SelfTestResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "tile_cohere_s0",
+            version: "0.1.0",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if (cmd == "check") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<CohereRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode check request")?
+            }
+            let resp = check_coherence(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else {
+        write_err("UNKNOWN_CMD: $cmd")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_check_coherence_mixed_and_regression" {
+    let tiles = Vec<TileEntry>.new()
+    tiles.push(TileEntry { tile_key: "0,0", tile_epoch: 5i64, digest: "aaa" })
+    tiles.push(TileEntry { tile_key: "1,0", tile_epoch: 3i64, digest: "bbb" })
+    tiles.push(TileEntry { tile_key: "2,0", tile_epoch: 6i64, digest: "ccc" })
+    tiles.push(TileEntry { tile_key: "3,0", tile_epoch: 5i64, digest: "" })
+
+    let resp = check_coherence(CohereRequest {
+        current_epoch: 5i64,
+        previous_epoch: 4i64,
+        tiles: tiles,
+    })
+    assert(resp.ok)
+    assert(resp.epoch_monotonic)
+    assert(!resp.coherent)
+    assert(resp.verdict == "stale_tiles")
+    assert(resp.coherent_count == 1u64)
+    assert(resp.invalid_count == 3u64)
+    assert(resp.coherent_tiles[0] == "0,0")
+    assert(resp.stale_tiles[0].reason == "stale_epoch")
+    assert(resp.stale_tiles[1].reason == "future_epoch")
+    assert(resp.stale_tiles[2].reason == "missing_digest")
+}
+
+test "test_cli_live_entrypoint" {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}

@@ -34,6 +34,7 @@ Package {
         Dep { name: "cli_doctor_fast", source: .Path { path: "../cli_doctor_fast" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "bus_status_fast", source: .Path { path: "../bus_status_fast" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "dirty_tile_s0", source: .Path { path: "../dirty_tile_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "dirty_hash_s0", source: .Path { path: "../dirty_hash_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "proc_hygiene_s0", source: .Path { path: "../proc_hygiene_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "input_lease_arbiter", source: .Path { path: "../input_lease_arbiter" }, caps: [.Clock, .Env, .Random, .Stdio] }
         Dep { name: "memory_cone_s0", source: .Path { path: "../memory_cone_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
@@ -52,6 +53,8 @@ Package {
         Dep { name: "bus_envelope_lint_s0", source: .Path { path: "../bus_envelope_lint_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "pheromone_decay_s0", source: .Path { path: "../pheromone_decay_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "lease_reap_s0", source: .Path { path: "../lease_reap_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "yield_gate_s0", source: .Path { path: "../yield_gate_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "tile_cohere_s0", source: .Path { path: "../tile_cohere_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "headroom_s0", source: .Path { path: "../headroom_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]

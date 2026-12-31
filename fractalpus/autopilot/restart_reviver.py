@@ -16,10 +16,11 @@ import os
 import tempfile
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
 REQUIRED_HANDOFF_FIELDS: tuple[str, ...] = (
     "slot",
@@ -149,7 +150,7 @@ class UrgentMessage:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "UrgentMessage":
+    def from_dict(cls, data: Mapping[str, Any]) -> UrgentMessage:
         return cls(
             message_id=str(data["message_id"]),
             recipient_cid=str(data["recipient_cid"]),
@@ -180,6 +181,29 @@ class DeliveryReceipt:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _try_parse_urgent_message(item: Any) -> UrgentMessage | None:
+    """Validate and parse a spool record; return ``None`` if schema-invalid."""
+    if not isinstance(item, Mapping):
+        return None
+    for req_key in ("message_id", "recipient_cid", "message"):
+        val = item.get(req_key)
+        if not isinstance(val, str) or not val.strip():
+            return None
+    raw_attempts = item.get("attempts", 0)
+    if isinstance(raw_attempts, bool):
+        return None
+    try:
+        attempts = int(raw_attempts)
+    except (TypeError, ValueError):
+        return None
+    if attempts < 0:
+        return None
+    try:
+        return UrgentMessage.from_dict(item)
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class UrgentInboxStore:
@@ -217,7 +241,12 @@ class UrgentInboxStore:
             return []
         if not isinstance(raw, list):
             return []
-        return [UrgentMessage.from_dict(item) for item in raw if isinstance(item, Mapping)]
+        messages: list[UrgentMessage] = []
+        for item in raw:
+            msg = _try_parse_urgent_message(item)
+            if msg is not None:
+                messages.append(msg)
+        return messages
 
     def _save_pending(self, messages: list[UrgentMessage]) -> None:
         _atomic_write_json(self.pending_path, [m.to_dict() for m in messages])
@@ -227,17 +256,20 @@ class UrgentInboxStore:
         if not self.acked_path.exists():
             return acked
         try:
-            for line in self.acked_path.read_text(encoding="utf-8").splitlines():
-                text = line.strip()
-                if not text:
-                    continue
+            lines = self.acked_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return acked
+        for line in lines:
+            text = line.strip()
+            if not text:
+                continue
+            try:
                 item = json.loads(text)
-                if isinstance(item, Mapping) and item.get("idempotency_key"):
-                    msg = UrgentMessage.from_dict(item)
-                    if msg.idempotency_key:
-                        acked[msg.idempotency_key] = msg
-        except (OSError, json.JSONDecodeError):
-            pass
+            except (json.JSONDecodeError, ValueError):
+                continue
+            msg = _try_parse_urgent_message(item)
+            if msg is not None and msg.idempotency_key:
+                acked[msg.idempotency_key] = msg
         return acked
 
     def enqueue(
@@ -299,7 +331,7 @@ class UrgentInboxStore:
                 result = deliver_fn(msg)
                 succeeded = bool(result)
                 error_text = None if succeeded else "deliver_fn returned falsy"
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate arbitrary deliver_fn errors
                 succeeded = False
                 error_text = f"{type(exc).__name__}: {exc}"
 
@@ -826,7 +858,7 @@ class RestartReviver:
             try:
                 revive_fn(candidate, decision)
                 revived_slots.append(candidate.slot)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate arbitrary revive_fn errors
                 errors.append(f"revive failed for {candidate.slot}: {type(exc).__name__}: {exc}")
 
         receipt = RevivalReceipt(

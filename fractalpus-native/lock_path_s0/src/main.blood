@@ -1,12 +1,10 @@
 namespace lock_path_s0
 
-@derive(Debug)
 pub struct Request {
     pub op: str
     pub path: str = ""
 }
 
-@derive(Debug)
 pub struct SelfTestResponse {
     pub ok: bool
     pub backend: str
@@ -14,7 +12,6 @@ pub struct SelfTestResponse {
     pub version: str
 }
 
-@derive(Debug)
 pub struct LockPathResponse {
     pub ok: bool
     pub backend: str
@@ -24,7 +21,6 @@ pub struct LockPathResponse {
     pub changed: bool
 }
 
-@derive(Debug)
 pub struct ErrorResponse {
     pub ok: bool
     pub backend: str

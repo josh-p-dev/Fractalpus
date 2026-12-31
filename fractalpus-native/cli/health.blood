@@ -96,6 +96,8 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "tile_cohere_s0",
         "play_lint_s0",
         "seat_pressure_s0",
+        "hdesk_lease_s0",
+        "audio_route_s0",
         "sys_ffi",
         "cli",
     ]

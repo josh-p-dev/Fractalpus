@@ -381,6 +381,20 @@ priv fn smoke_seat_pressure_s0() -> bool needs {} {
     }
 }
 
+priv fn smoke_hdesk_lease_s0() -> bool needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = hdesk_lease_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
+priv fn smoke_audio_route_s0() -> bool needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = audio_route_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -474,6 +488,8 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_tile_cohere_s0() { passed_crates.push("tile_cohere_s0") }
     if smoke_play_lint_s0() { passed_crates.push("play_lint_s0") }
     if smoke_seat_pressure_s0() { passed_crates.push("seat_pressure_s0") }
+    if smoke_hdesk_lease_s0() { passed_crates.push("hdesk_lease_s0") }
+    if smoke_audio_route_s0() { passed_crates.push("audio_route_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -602,6 +618,8 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "tile-cohere-s0" | "tile_cohere_s0" => tile_cohere_s0.run_cli_args(tail.view_of()),
         "play-lint-s0" | "play_lint_s0" => play_lint_s0.run_cli_args(tail.view_of()),
         "seat-pressure-s0" | "seat_pressure_s0" => seat_pressure_s0.run_cli_args(tail.view_of()),
+        "hdesk-lease-s0" | "hdesk_lease_s0" => hdesk_lease_s0.run_cli_args(tail.view_of()),
+        "audio-route-s0" | "audio_route_s0" => audio_route_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

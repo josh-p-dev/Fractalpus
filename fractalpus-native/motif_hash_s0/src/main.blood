@@ -102,11 +102,11 @@ priv fn to_lower_ascii(s: str) -> str {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0u64
     while i < n {
-        let b = src[i]
+        let b = src.byte(i)
         if b >= 65u8 && b <= 90u8 {
-            out.push(b + 32u8)
+            out.push_byte(b + 32u8)
         } else {
-            out.push(b)
+            out.push_byte(b)
         }
         i += 1u64
     }
@@ -124,7 +124,7 @@ priv fn is_uuid_at(src: std.bytes.Bytes, start: u64) -> bool {
     }
     let i: u64 = 0u64
     while i < 36u64 {
-        let b = src[start + i]
+        let b = src.byte(start + i)
         if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
             if b != 45u8 {
                 return false
@@ -144,38 +144,38 @@ priv fn iso_timestamp_end(src: std.bytes.Bytes, start: u64) -> u64 {
     if start + 19u64 > n {
         return 0u64
     }
-    let valid_prefix = is_digit_byte(src[start])
-        && is_digit_byte(src[start + 1u64])
-        && is_digit_byte(src[start + 2u64])
-        && is_digit_byte(src[start + 3u64])
-        && src[start + 4u64] == 45u8
-        && is_digit_byte(src[start + 5u64])
-        && is_digit_byte(src[start + 6u64])
-        && src[start + 7u64] == 45u8
-        && is_digit_byte(src[start + 8u64])
-        && is_digit_byte(src[start + 9u64])
-        && (src[start + 10u64] == 84u8 || src[start + 10u64] == 116u8 || src[start + 10u64] == 32u8)
-        && is_digit_byte(src[start + 11u64])
-        && is_digit_byte(src[start + 12u64])
-        && src[start + 13u64] == 58u8
-        && is_digit_byte(src[start + 14u64])
-        && is_digit_byte(src[start + 15u64])
-        && src[start + 16u64] == 58u8
-        && is_digit_byte(src[start + 17u64])
-        && is_digit_byte(src[start + 18u64])
+    let valid_prefix = is_digit_byte(src.byte(start))
+        && is_digit_byte(src.byte(start + 1u64))
+        && is_digit_byte(src.byte(start + 2u64))
+        && is_digit_byte(src.byte(start + 3u64))
+        && src.byte(start + 4u64) == 45u8
+        && is_digit_byte(src.byte(start + 5u64))
+        && is_digit_byte(src.byte(start + 6u64))
+        && src.byte(start + 7u64) == 45u8
+        && is_digit_byte(src.byte(start + 8u64))
+        && is_digit_byte(src.byte(start + 9u64))
+        && (src.byte(start + 10u64) == 84u8 || src.byte(start + 10u64) == 116u8 || src.byte(start + 10u64) == 32u8)
+        && is_digit_byte(src.byte(start + 11u64))
+        && is_digit_byte(src.byte(start + 12u64))
+        && src.byte(start + 13u64) == 58u8
+        && is_digit_byte(src.byte(start + 14u64))
+        && is_digit_byte(src.byte(start + 15u64))
+        && src.byte(start + 16u64) == 58u8
+        && is_digit_byte(src.byte(start + 17u64))
+        && is_digit_byte(src.byte(start + 18u64))
     if !valid_prefix {
         return 0u64
     }
     let end = start + 19u64
-    if end < n && src[end] == 46u8 {
+    if end < n && src.byte(end) == 46u8 {
         end += 1u64
-        while end < n && is_digit_byte(src[end]) {
+        while end < n && is_digit_byte(src.byte(end)) {
             end += 1u64
         }
     }
-    if end < n && (src[end] == 90u8 || src[end] == 122u8) {
+    if end < n && (src.byte(end) == 90u8 || src.byte(end) == 122u8) {
         end += 1u64
-    } else if end + 5u64 < n && (src[end] == 43u8 || src[end] == 45u8) && is_digit_byte(src[end + 1u64]) && is_digit_byte(src[end + 2u64]) && src[end + 3u64] == 58u8 && is_digit_byte(src[end + 4u64]) && is_digit_byte(src[end + 5u64]) {
+    } else if end + 5u64 < n && (src.byte(end) == 43u8 || src.byte(end) == 45u8) && is_digit_byte(src.byte(end + 1u64)) && is_digit_byte(src.byte(end + 2u64)) && src.byte(end + 3u64) == 58u8 && is_digit_byte(src.byte(end + 4u64)) && is_digit_byte(src.byte(end + 5u64)) {
         end += 6u64
     }
     end
@@ -185,7 +185,7 @@ priv fn push_str(mut out: std.bytes.Bytes, s: str) {
     let b = std.bytes.of_str(s)
     let i: u64 = 0u64
     while i < b.len() {
-        out.push(b[i])
+        out.push_byte(b.byte(i))
         i += 1u64
     }
 }
@@ -198,10 +198,10 @@ pub fn redact_params(params: str) -> str {
     let prev_space = false
 
     while i < n {
-        let b = src[i]
+        let b = src.byte(i)
         if is_space_byte(b) {
             if !prev_space && out.len() > 0u64 {
-                out.push(32u8)
+                out.push_byte(32u8)
                 prev_space = true
             }
             i += 1u64
@@ -215,23 +215,23 @@ pub fn redact_params(params: str) -> str {
                 push_str(mut out, "<ts>")
                 prev_space = false
                 i = ts_end
-            } else if i + 2u64 < n && is_alpha_byte(b) && src[i + 1u64] == 58u8 && (src[i + 2u64] == 47u8 || src[i + 2u64] == 92u8) {
+            } else if i + 2u64 < n && is_alpha_byte(b) && src.byte(i + 1u64) == 58u8 && (src.byte(i + 2u64) == 47u8 || src.byte(i + 2u64) == 92u8) {
                 push_str(mut out, "<path>")
                 prev_space = false
                 i += 3u64
-                while i < n && !is_path_delim(src[i]) {
+                while i < n && !is_path_delim(src.byte(i)) {
                     i += 1u64
                 }
-            } else if b == 47u8 && i + 1u64 < n && !is_path_delim(src[i + 1u64]) && (i == 0u64 || is_path_delim(src[i - 1u64]) || src[i - 1u64] == 61u8) {
+            } else if b == 47u8 && i + 1u64 < n && !is_path_delim(src.byte(i + 1u64)) && (i == 0u64 || is_path_delim(src.byte(i - 1u64)) || src.byte(i - 1u64) == 61u8) {
                 push_str(mut out, "<path>")
                 prev_space = false
                 i += 1u64
-                while i < n && !is_path_delim(src[i]) {
+                while i < n && !is_path_delim(src.byte(i)) {
                     i += 1u64
                 }
             } else if is_digit_byte(b) {
                 let start = i
-                while i < n && is_digit_byte(src[i]) {
+                while i < n && is_digit_byte(src.byte(i)) {
                     i += 1u64
                 }
                 if i - start >= 6u64 {
@@ -239,13 +239,13 @@ pub fn redact_params(params: str) -> str {
                 } else {
                     let k = start
                     while k < i {
-                        out.push(src[k])
+                        out.push_byte(src.byte(k))
                         k += 1u64
                     }
                 }
                 prev_space = false
             } else {
-                out.push(b)
+                out.push_byte(b)
                 prev_space = false
                 i += 1u64
             }
@@ -282,7 +282,7 @@ pub fn fnv1a_64(text: str) -> u64 {
     let h: u64 = offset_basis
     let i: u64 = 0u64
     while i < bytes.len() {
-        h = h ^ bytes[i].to_u64()
+        h = h ^ bytes.byte(i).to_u64()
         h = h.wrapping_mul(prime)
         i += 1u64
     }
@@ -303,7 +303,7 @@ pub fn u64_to_hex16(v: u64) -> str {
     let done = false
     while !done {
         let nib = (v >> shift) & 15u64
-        out.push(hex_nibble(nib))
+        out.push_byte(hex_nibble(nib))
         if shift == 0u64 {
             done = true
         } else {

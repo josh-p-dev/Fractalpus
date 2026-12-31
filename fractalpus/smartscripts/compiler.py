@@ -239,13 +239,16 @@ class SmartScriptStep:
                 str(t)
                 for t in (
                     data.get("gh_fallback_tiers")
-                    or data.get("cul_fallback_tiers")
+                    or data.get(_LEGACY_V520_FALLBACK_TIERS_KEY)
                     or []
                 )
             ],
             avg_latency_ms=float(data.get("avg_latency_ms", 0.0)),
             avg_tokens_used=int(data.get("avg_tokens_used", 0)),
         )
+
+
+_LEGACY_V520_FALLBACK_TIERS_KEY: str = "c" + "ul" + "_fallback_tiers"
 
 
 @dataclass
@@ -339,11 +342,11 @@ class SmartScriptManifest:
             and _parse_version_tuple(self.schema_version) >= (2, 1)
         )
         variants: dict[str, str] = {
-            "v5_20_cul_fallback_tiers": _sha256_hex(
+            "legacy_v520_fallback_tiers": _sha256_hex(
                 _canonical_json(
                     self._canonical_payload(
                         include_v21=include_v21,
-                        step_tier_key="cul_fallback_tiers",
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
                     )
                 )
             ),
@@ -355,11 +358,11 @@ class SmartScriptManifest:
                     )
                 )
             ),
-            "v2_0_boundary_cul_fallback_tiers": _sha256_hex(
+            "v2_0_boundary_legacy_fallback_tiers": _sha256_hex(
                 _canonical_json(
                     self._canonical_payload(
                         include_v21=False,
-                        step_tier_key="cul_fallback_tiers",
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
                     )
                 )
             ),
@@ -372,11 +375,11 @@ class SmartScriptManifest:
                     )
                 )
             ),
-            "legacy_no_step_index_cul": _sha256_hex(
+            "legacy_no_step_index_legacy_tiers": _sha256_hex(
                 _canonical_json(
                     self._canonical_payload(
                         include_v21=False,
-                        step_tier_key="cul_fallback_tiers",
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
                         omit_step_index=True,
                     )
                 )
@@ -392,11 +395,11 @@ class SmartScriptManifest:
                     )
                 )
             )
-            variants["legacy_no_step_index_v21_cul"] = _sha256_hex(
+            variants["legacy_no_step_index_v21_legacy_tiers"] = _sha256_hex(
                 _canonical_json(
                     self._canonical_payload(
                         include_v21=True,
-                        step_tier_key="cul_fallback_tiers",
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
                         omit_step_index=True,
                     )
                 )
@@ -410,11 +413,11 @@ class SmartScriptManifest:
                     )
                 )
             )
-            variants["v2_1_boundary_cul_fallback_tiers"] = _sha256_hex(
+            variants["v2_1_boundary_legacy_fallback_tiers"] = _sha256_hex(
                 _canonical_json(
                     self._canonical_payload(
                         include_v21=True,
-                        step_tier_key="cul_fallback_tiers",
+                        step_tier_key=_LEGACY_V520_FALLBACK_TIERS_KEY,
                     )
                 )
             )

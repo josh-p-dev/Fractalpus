@@ -57,6 +57,8 @@ _METADATA_SKIP_KEYS: frozenset[str] = frozenset(
         "uri",
         "path",
         "relpath",
+        "rel_path",
+        "category",
         "file",
         "filename",
         "command",
@@ -64,7 +66,7 @@ _METADATA_SKIP_KEYS: frozenset[str] = frozenset(
 )
 
 _PATH_KEY_NAMES: frozenset[str] = frozenset(
-    {"path", "relpath", "relative_path", "target_path"}
+    {"path", "relpath", "rel_path", "relative_path", "target_path"}
 )
 
 _ALLOWED_DOTENV_NAMES: frozenset[str] = frozenset(
@@ -373,31 +375,163 @@ def _compute_manifest_digest(data: Mapping[str, Any], *, exclude: tuple[str, ...
     return canonical_json_sha256(payload)
 
 
+def _unwrap_envelope(
+    data: Mapping[str, Any],
+) -> tuple[bool, Mapping[str, Any] | None, Mapping[str, Any] | None, list[dict[str, str]]]:
+    """Detect and validate a PC-2 ``{"manifest": ..., "file_contents": ...}`` envelope."""
+    if "schema_version" not in data and "manifest" in data and "file_contents" in data:
+        raw_manifest = data.get("manifest")
+        raw_contents = data.get("file_contents")
+        errs: list[dict[str, str]] = []
+        if not isinstance(raw_manifest, Mapping):
+            errs.append(
+                _violation(
+                    "invalid_manifest",
+                    "$.manifest",
+                    "Envelope 'manifest' field must be an object.",
+                )
+            )
+        if not isinstance(raw_contents, Mapping):
+            errs.append(
+                _violation(
+                    "invalid_manifest",
+                    "$.file_contents",
+                    "Envelope 'file_contents' field must be an object.",
+                )
+            )
+        if errs:
+            return True, None, None, errs
+        return True, raw_manifest, raw_contents, []
+    return False, data, None, []
+
+
+def _entry_path_field(entry: Mapping[str, Any]) -> tuple[str, Any]:
+    """Return ``(field_name, raw_value)`` supporting both PC-2 ``rel_path`` and PC-3 ``path``."""
+    if "rel_path" in entry:
+        return "rel_path", entry.get("rel_path")
+    return "path", entry.get("path")
+
+
+def _compute_envelope_bundle_digest(
+    manifest: Mapping[str, Any],
+    file_contents: Mapping[str, Any],
+) -> str:
+    manifest_without_bundle = {
+        k: v for k, v in manifest.items() if k not in ("bundle_sha256", "signature")
+    }
+    bundle_payload = {
+        "manifest": manifest_without_bundle,
+        "file_contents": dict(sorted(file_contents.items())),
+    }
+    return canonical_json_sha256(bundle_payload)
+
+
+def _is_pc2_dir_bundle(
+    is_dir_bundle: bool, manifest_file: Path | None, base_dir: Path | None
+) -> bool:
+    return (
+        is_dir_bundle
+        and manifest_file is not None
+        and manifest_file.name == "manifest.json"
+        and base_dir is not None
+        and (base_dir / "files").is_dir()
+    )
+
+
+def _load_pc2_dir_file_contents(
+    base_dir: Path, violations: list[dict[str, str]]
+) -> dict[str, str]:
+    files_dir = base_dir / "files"
+    files_root = files_dir.resolve()
+    contents: dict[str, str] = {}
+    for candidate in sorted(files_dir.rglob("*")):
+        if not candidate.is_file():
+            continue
+        rel_path = candidate.relative_to(files_dir).as_posix()
+        try:
+            candidate.resolve().relative_to(files_root)
+        except ValueError:
+            violations.append(
+                _violation(
+                    "path_traversal",
+                    f"$.file_contents.{rel_path}",
+                    f"Resolved file path escapes bundle files directory: '{rel_path}'.",
+                )
+            )
+            continue
+        try:
+            contents[rel_path] = candidate.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            violations.append(
+                _violation(
+                    "invalid_utf8",
+                    f"$.file_contents.{rel_path}",
+                    f"Unable to read bundle file '{rel_path}' as UTF-8: {exc}",
+                )
+            )
+    return contents
+
+
 def verify_cartridge_manifest(
     bundle_or_path: Path | str | Mapping[str, Any],
     *,
     skip_manifest_digest: bool = False,
 ) -> list[dict[str, str]]:
     """Verify cartridge manifest schema, hashes, relative paths, and artifact digests."""
-    data, _manifest_file, base_dir, violations = _resolve_manifest_input(bundle_or_path)
+    data, manifest_file, base_dir, violations = _resolve_manifest_input(bundle_or_path)
     if data is None:
         return violations
 
     is_dir_bundle = isinstance(bundle_or_path, (Path, str)) and Path(bundle_or_path).is_dir()
+    is_envelope, manifest_obj, eff_file_contents, env_errors = _unwrap_envelope(data)
+    if is_envelope and env_errors:
+        violations.extend(env_errors)
+        _scan_recursive_path_keys(data, "$", violations)
+        return _dedupe_violations(violations)
 
-    schema_version = data.get("schema_version")
+    assert manifest_obj is not None
+    is_pc2_dir = (not is_envelope) and _is_pc2_dir_bundle(is_dir_bundle, manifest_file, base_dir)
+    is_pc2_bundle = is_envelope or is_pc2_dir
+    if is_pc2_dir and base_dir is not None:
+        eff_file_contents = _load_pc2_dir_file_contents(base_dir, violations)
+
+    schema_version = manifest_obj.get("schema_version")
     if not isinstance(schema_version, str) or schema_version not in _SUPPORTED_SCHEMA_VERSIONS:
         violations.append(
             _violation(
                 "unsupported_schema_version",
-                "$.schema_version",
+                "$.manifest.schema_version" if is_envelope else "$.schema_version",
                 f"Unsupported schema_version: {schema_version!r}.",
             )
         )
+    elif not skip_manifest_digest and is_pc2_bundle and eff_file_contents is not None:
+        loc_prefix = "$.manifest" if is_envelope else "$"
+        declared_manifest = manifest_obj.get("manifest_sha256")
+        expected_manifest = _compute_manifest_digest(
+            manifest_obj, exclude=("manifest_sha256", "bundle_sha256", "signature")
+        )
+        if not isinstance(declared_manifest, str) or not declared_manifest or declared_manifest != expected_manifest:
+            violations.append(
+                _violation(
+                    "manifest_sha256_mismatch",
+                    f"{loc_prefix}.manifest_sha256",
+                    f"Declared manifest_sha256 does not match computed digest {expected_manifest}.",
+                )
+            )
+        declared_bundle = manifest_obj.get("bundle_sha256")
+        expected_bundle = _compute_envelope_bundle_digest(manifest_obj, eff_file_contents)
+        if not isinstance(declared_bundle, str) or not declared_bundle or declared_bundle != expected_bundle:
+            violations.append(
+                _violation(
+                    "bundle_sha256_mismatch",
+                    f"{loc_prefix}.bundle_sha256",
+                    f"Declared bundle_sha256 does not match computed digest {expected_bundle}.",
+                )
+            )
     elif not skip_manifest_digest and schema_version == CARTRIDGE_V1_SCHEMA_VERSION:
-        declared_bundle = data.get("bundle_sha256")
+        declared_bundle = manifest_obj.get("bundle_sha256")
         if declared_bundle:
-            expected = _compute_manifest_digest(data, exclude=("bundle_sha256", "signature"))
+            expected = _compute_manifest_digest(manifest_obj, exclude=("bundle_sha256", "signature"))
             if str(declared_bundle) != expected:
                 violations.append(
                     _violation(
@@ -407,10 +541,10 @@ def verify_cartridge_manifest(
                     )
                 )
     elif not skip_manifest_digest and schema_version == PORTABLE_CARTRIDGE_SCHEMA_VERSION:
-        if "manifest_sha256" in data and data.get("manifest_sha256") is not None:
-            declared_manifest = data.get("manifest_sha256")
+        if "manifest_sha256" in manifest_obj and manifest_obj.get("manifest_sha256") is not None:
+            declared_manifest = manifest_obj.get("manifest_sha256")
             expected_manifest = _compute_manifest_digest(
-                data, exclude=("manifest_sha256", "bundle_sha256", "signature")
+                manifest_obj, exclude=("manifest_sha256", "bundle_sha256", "signature")
             )
             if str(declared_manifest) != expected_manifest:
                 violations.append(
@@ -420,10 +554,10 @@ def verify_cartridge_manifest(
                         f"Declared manifest_sha256 does not match computed digest {expected_manifest}.",
                     )
                 )
-        if "bundle_sha256" in data and data.get("bundle_sha256") is not None:
-            declared_bundle = data.get("bundle_sha256")
+        if "bundle_sha256" in manifest_obj and manifest_obj.get("bundle_sha256") is not None:
+            declared_bundle = manifest_obj.get("bundle_sha256")
             expected_bundle = _compute_manifest_digest(
-                data, exclude=("bundle_sha256", "signature")
+                manifest_obj, exclude=("bundle_sha256", "signature")
             )
             if str(declared_bundle) != expected_bundle:
                 violations.append(
@@ -434,27 +568,33 @@ def verify_cartridge_manifest(
                     )
                 )
 
+    loc_root = "$.manifest" if is_envelope else "$"
+    manifested_paths: set[str] = set()
     for section in ("files", "artifacts"):
-        entries = data.get(section)
+        entries = manifest_obj.get(section)
         if entries is None:
             continue
         if not isinstance(entries, list):
             violations.append(
                 _violation(
                     "invalid_manifest",
-                    f"$.{section}",
+                    f"{loc_root}.{section}",
                     f"Section '{section}' must be a list.",
                 )
             )
             continue
         for idx, entry in enumerate(entries):
-            loc = f"$.{section}[{idx}]"
+            loc = f"{loc_root}.{section}[{idx}]"
             if not isinstance(entry, Mapping):
                 continue
-            raw_path = entry.get("path")
+            field_name, raw_path = _entry_path_field(entry)
             if not isinstance(raw_path, str):
                 violations.append(
-                    _violation("path_traversal", f"{loc}.path", "Entry path must be a non-empty string.")
+                    _violation(
+                        "path_traversal",
+                        f"{loc}.{field_name}",
+                        "Entry path must be a non-empty string.",
+                    )
                 )
                 continue
             reason = _is_unsafe_relative_path(raw_path, reject_backslash=True)
@@ -462,13 +602,66 @@ def verify_cartridge_manifest(
                 violations.append(
                     _violation(
                         "path_traversal",
-                        f"{loc}.path",
+                        f"{loc}.{field_name}",
                         f"Unsafe artifact path '{raw_path}': {reason}.",
                     )
                 )
                 continue
+            manifested_paths.add(raw_path)
 
-            if is_dir_bundle and base_dir is not None and entry.get("sha256"):
+            if eff_file_contents is not None:
+                if raw_path not in eff_file_contents:
+                    violations.append(
+                        _violation(
+                            "artifact_missing",
+                            f"{loc}.{field_name}",
+                            f"Referenced artifact missing from file_contents: '{raw_path}'.",
+                        )
+                    )
+                    continue
+                content_val = eff_file_contents[raw_path]
+                if not isinstance(content_val, str):
+                    violations.append(
+                        _violation(
+                            "invalid_manifest",
+                            f"$.file_contents.{raw_path}",
+                            f"Bundle file content for '{raw_path}' must be a string.",
+                        )
+                    )
+                    continue
+                content_bytes = content_val.encode("utf-8")
+                expected_sha = entry.get("sha256")
+                if is_pc2_bundle or expected_sha:
+                    actual_sha = _sha256_bytes(content_bytes)
+                    if str(expected_sha or "") != actual_sha:
+                        violations.append(
+                            _violation(
+                                "file_sha256_mismatch",
+                                f"{loc}.sha256",
+                                f"Artifact '{raw_path}' SHA-256 mismatch (actual {actual_sha}).",
+                            )
+                        )
+                if "size_bytes" in entry and entry.get("size_bytes") is not None:
+                    try:
+                        declared_size = int(entry["size_bytes"])
+                    except (TypeError, ValueError):
+                        violations.append(
+                            _violation(
+                                "file_size_mismatch",
+                                f"{loc}.size_bytes",
+                                f"Artifact '{raw_path}' invalid size_bytes: {entry['size_bytes']!r}.",
+                            )
+                        )
+                    else:
+                        if len(content_bytes) != declared_size:
+                            violations.append(
+                                _violation(
+                                    "file_size_mismatch",
+                                    f"{loc}.size_bytes",
+                                    f"Artifact '{raw_path}' size mismatch (declared {declared_size}, actual {len(content_bytes)}).",
+                                )
+                            )
+            elif is_dir_bundle and base_dir is not None and entry.get("sha256"):
                 resolved_base = base_dir.resolve()
                 candidate = (base_dir / raw_path).resolve()
                 try:
@@ -477,7 +670,7 @@ def verify_cartridge_manifest(
                     violations.append(
                         _violation(
                             "path_traversal",
-                            f"{loc}.path",
+                            f"{loc}.{field_name}",
                             f"Resolved artifact path escapes bundle directory: '{raw_path}'.",
                         )
                     )
@@ -486,7 +679,7 @@ def verify_cartridge_manifest(
                     violations.append(
                         _violation(
                             "artifact_missing",
-                            f"{loc}.path",
+                            f"{loc}.{field_name}",
                             f"Referenced artifact does not exist: '{raw_path}'.",
                         )
                     )
@@ -500,6 +693,35 @@ def verify_cartridge_manifest(
                                 f"Artifact '{raw_path}' SHA-256 mismatch (actual {actual_sha}).",
                             )
                         )
+
+    if eff_file_contents is not None:
+        for raw_key, raw_val in eff_file_contents.items():
+            key_str = str(raw_key)
+            reason = _is_unsafe_relative_path(key_str, reject_backslash=True)
+            if reason is not None:
+                violations.append(
+                    _violation(
+                        "path_traversal",
+                        f"$.file_contents.{key_str}",
+                        f"Unsafe file_contents path '{key_str}': {reason}.",
+                    )
+                )
+            elif key_str not in manifested_paths:
+                violations.append(
+                    _violation(
+                        "unmanifested_file",
+                        f"$.file_contents.{key_str}",
+                        f"File '{key_str}' present in bundle but not listed in manifest files.",
+                    )
+                )
+            if not isinstance(raw_val, str):
+                violations.append(
+                    _violation(
+                        "invalid_manifest",
+                        f"$.file_contents.{key_str}",
+                        f"Bundle file content for '{key_str}' must be a string.",
+                    )
+                )
 
     _scan_recursive_path_keys(data, "$", violations)
     return _dedupe_violations(violations)
@@ -577,6 +799,22 @@ def check_dual_surface_compliance(payload_or_text: Any) -> list[dict[str, str]]:
                 key_str = str(raw_key)
                 if key_str.lower() in _METADATA_SKIP_KEYS:
                     continue
+                if key_str.lower() == "scrub_report" and isinstance(raw_val, Mapping):
+                    continue
+                if key_str == "file_contents" and isinstance(raw_val, Mapping):
+                    for rel_key, content_val in raw_val.items():
+                        rel_str = str(rel_key)
+                        child_loc = f"{loc}.file_contents.{rel_str}"
+                        if rel_str.lower().endswith(".json") and isinstance(content_val, str):
+                            try:
+                                parsed_json = json.loads(content_val)
+                            except json.JSONDecodeError:
+                                _scan_dual_surface_text(content_val, child_loc, violations)
+                            else:
+                                _walk(parsed_json, child_loc)
+                        else:
+                            _walk(content_val, child_loc)
+                    continue
                 _walk(raw_val, f"{loc}.{key_str}")
         elif isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
             for idx, item in enumerate(node):
@@ -640,6 +878,18 @@ def _scan_hygiene_text(text: str, loc: str, violations: list[dict[str, str]]) ->
             break
 
 
+def _strip_scrub_reports(node: Any) -> Any:
+    if isinstance(node, Mapping):
+        return {
+            k: _strip_scrub_reports(v)
+            for k, v in node.items()
+            if not (str(k).lower() in ("scrub_report", "privacy_scrub_report") and isinstance(v, Mapping))
+        }
+    if isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
+        return [_strip_scrub_reports(item) for item in node]
+    return node
+
+
 def _scan_hygiene_structure(
     obj: Any,
     loc: str,
@@ -648,7 +898,8 @@ def _scan_hygiene_structure(
     skip_privacy_scan: bool = False,
 ) -> None:
     if not skip_privacy_scan:
-        for leak in find_privacy_leaks(obj, path=loc):
+        privacy_target = _strip_scrub_reports(obj) if isinstance(obj, Mapping) else obj
+        for leak in find_privacy_leaks(privacy_target, path=loc):
             violations.append(
                 _violation(
                     str(leak.get("code", "PRIVACY_LEAK")),
@@ -664,7 +915,29 @@ def _scan_hygiene_structure(
             for raw_key, raw_val in node.items():
                 key_str = str(raw_key)
                 child = f"{cur}.{key_str}"
+                if key_str.lower() in ("scrub_report", "privacy_scrub_report") and isinstance(raw_val, Mapping):
+                    continue
                 _scan_hygiene_text(key_str, f"{child}<key>", violations)
+                if key_str == "file_contents" and isinstance(raw_val, Mapping):
+                    for rel_key, content_val in raw_val.items():
+                        rel_str = str(rel_key)
+                        content_loc = f"{child}.{rel_str}"
+                        _scan_hygiene_text(rel_str, f"{content_loc}<key>", violations)
+                        if rel_str.lower().endswith(".json") and isinstance(content_val, str):
+                            try:
+                                parsed_json = json.loads(content_val)
+                            except json.JSONDecodeError:
+                                _walk(content_val, content_loc)
+                            else:
+                                _scan_hygiene_structure(
+                                    parsed_json,
+                                    content_loc,
+                                    violations,
+                                    skip_privacy_scan=skip_privacy_scan,
+                                )
+                        else:
+                            _walk(content_val, content_loc)
+                    continue
                 _walk(raw_val, child)
         elif isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
             for idx, item in enumerate(node):
@@ -777,20 +1050,34 @@ def _scan_host_shells(obj: Any, loc: str, violations: list[dict[str, str]]) -> N
 
 
 def _check_backslash_separators(data: Mapping[str, Any], violations: list[dict[str, str]]) -> None:
+    is_envelope, manifest_obj, eff_file_contents, _ = _unwrap_envelope(data)
+    target = manifest_obj if manifest_obj is not None else data
+    loc_root = "$.manifest" if is_envelope else "$"
     for section in ("files", "artifacts"):
-        entries = data.get(section)
+        entries = target.get(section)
         if not isinstance(entries, list):
             continue
         for idx, entry in enumerate(entries):
             if not isinstance(entry, Mapping):
                 continue
-            raw_path = entry.get("path")
+            field_name, raw_path = _entry_path_field(entry)
             if isinstance(raw_path, str) and "\\" in raw_path:
                 violations.append(
                     _violation(
                         "non_portable_path_separator",
-                        f"$.{section}[{idx}].path",
+                        f"{loc_root}.{section}[{idx}].{field_name}",
                         f"Backslash path separator detected in '{raw_path}'; use POSIX '/'.",
+                    )
+                )
+    if eff_file_contents is not None:
+        for raw_key in eff_file_contents:
+            key_str = str(raw_key)
+            if "\\" in key_str:
+                violations.append(
+                    _violation(
+                        "non_portable_path_separator",
+                        f"$.file_contents.{key_str}",
+                        f"Backslash path separator detected in '{key_str}'; use POSIX '/'.",
                     )
                 )
 
@@ -813,6 +1100,15 @@ def check_cross_harness_compatibility(
         violations.extend(
             check_portable_hygiene(bundle_or_path, skip_privacy_scan=skip_privacy_scan)
         )
+        _is_env, _m, _env_contents, _ = _unwrap_envelope(bundle_or_path)
+        if _env_contents is not None:
+            for _rel_key, _content_val in _env_contents.items():
+                if isinstance(_content_val, str):
+                    _check_raw_text_encoding_and_eol(
+                        _content_val.encode("utf-8"),
+                        f"file_contents:{_rel_key}",
+                        violations,
+                    )
         _scan_host_shells(bundle_or_path, "$", violations)
         return _dedupe_violations(violations)
 
@@ -840,20 +1136,31 @@ def check_cross_harness_compatibility(
         _check_backslash_separators(data, violations)
         violations.extend(check_dual_surface_compliance(data))
         _scan_host_shells(data, "$", violations)
+        is_envelope, manifest_obj, env_contents, _ = _unwrap_envelope(data)
+        if is_envelope and env_contents is not None:
+            for rel_key, content_val in env_contents.items():
+                if isinstance(content_val, str):
+                    _check_raw_text_encoding_and_eol(
+                        content_val.encode("utf-8"),
+                        f"file_contents:{rel_key}",
+                        violations,
+                    )
 
-        if target.is_dir() and base_dir is not None:
-            resolved_base = base_dir.resolve()
+        if target.is_dir() and base_dir is not None and manifest_obj is not None:
+            is_pc2_dir = _is_pc2_dir_bundle(True, manifest_file, base_dir)
+            artifact_root = (base_dir / "files") if is_pc2_dir else base_dir
+            resolved_base = artifact_root.resolve()
             for section in ("files", "artifacts"):
-                entries = data.get(section)
+                entries = manifest_obj.get(section)
                 if not isinstance(entries, list):
                     continue
                 for entry in entries:
                     if not isinstance(entry, Mapping):
                         continue
-                    raw_path = entry.get("path")
+                    _field_name, raw_path = _entry_path_field(entry)
                     if not isinstance(raw_path, str) or _is_unsafe_relative_path(raw_path, reject_backslash=True):
                         continue
-                    artifact = (base_dir / raw_path).resolve()
+                    artifact = (artifact_root / raw_path).resolve()
                     try:
                         artifact.relative_to(resolved_base)
                     except ValueError:
@@ -915,7 +1222,7 @@ def _run_silent(
     *,
     cwd: Path,
     env: dict[str, str] | None = None,
-    timeout: int = 30,
+    timeout: int = 90,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
@@ -984,7 +1291,7 @@ def _probe_repo(
         [sys.executable, "-B", "-c", probe_code, str(bundle_path)],
         cwd=repo_dir,
         env=env,
-        timeout=30,
+        timeout=90,
     )
 
     after = _run_silent(["git", "status", "--porcelain"], cwd=repo_dir)
@@ -1047,7 +1354,9 @@ def run_clean_room_compatibility_check(
     data, _, _, _ = _resolve_manifest_input(target)
     bundle_sha256 = ""
     if isinstance(data, Mapping):
-        declared = data.get("bundle_sha256") or data.get("manifest_sha256")
+        _is_env, manifest_obj, _, _ = _unwrap_envelope(data)
+        sha_source = manifest_obj if manifest_obj is not None else data
+        declared = sha_source.get("bundle_sha256") or sha_source.get("manifest_sha256")
         if isinstance(declared, str) and declared:
             bundle_sha256 = declared
         else:

@@ -32,7 +32,7 @@ class RpcResult(Generic[R]):
 def parallel_map_rpc(
     items: Iterable[T],
     fn: Callable[[T], R],
-    max_workers: int = 8,
+    max_workers: int | None = None,
     timeout_s: float = 30.0,
     *,
     retries: int = 0,
@@ -67,7 +67,11 @@ def parallel_map_rpc(
             if delay_s > 0:
                 time.sleep(delay_s)
 
-        workers = max(1, min(max_workers, len(pending_indices)))
+        workers = (
+            max(1, len(pending_indices))
+            if max_workers is None
+            else max(1, min(max_workers, len(pending_indices)))
+        )
         start_round = time.perf_counter()
         next_pending: list[int] = []
 
@@ -129,7 +133,7 @@ def parallel_retire_tree(
     cids: Iterable[str],
     retire_fn: Callable[[str], R],
     *,
-    max_workers: int = 8,
+    max_workers: int | None = None,
     timeout_s: float = 30.0,
     retries: int = 1,
     retry_backoff_s: float = 0.5,
@@ -152,7 +156,7 @@ def parallel_fetch_status(
     items: Iterable[T],
     fetch_fn: Callable[[T], R],
     *,
-    max_workers: int = 16,
+    max_workers: int | None = None,
     timeout_s: float = 10.0,
 ) -> list[RpcResult[R]]:
     """Concurrently fetch status records, tuned for ``bus status --tree``."""
@@ -163,7 +167,7 @@ def parallel_launch_slots(
     slots: Iterable[T],
     launch_fn: Callable[[T], R],
     *,
-    max_workers: int = 8,
+    max_workers: int | None = None,
     timeout_s: float = 30.0,
 ) -> list[RpcResult[R]]:
     """Concurrently launch conversation slots, preserving input order."""

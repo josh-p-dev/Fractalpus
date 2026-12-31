@@ -2815,3 +2815,41 @@ def aggregate_token_cost_and_burn_rate(
         burn_rate_spike_multiplier=burn_rate_spike_multiplier,
         baseline_usd_per_hour=baseline_usd_per_hour,
     )
+
+
+from fractalpus.budget.ledger_cells.settlement_rollup import (  # noqa: E402
+    SettlementBucketRollup as SettlementBucketRollup,
+    SettlementRollupReport as SettlementRollupReport,
+    format_settlement_rollup_markdown as _format_settlement_rollup_markdown,
+    rollup_settlement_events as _rollup_settlement_events,
+    rollup_settlement_sqlite as _rollup_settlement_sqlite,
+    settlement_rollup_to_dict as _settlement_rollup_to_dict,
+)
+
+
+def rollup_settlement_events(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    source: str = "events",
+) -> SettlementRollupReport:
+    """Delegate settlement event rollup to the ``ledger_cells.settlement_rollup`` cell."""
+    return _rollup_settlement_events(events, source=source)
+
+
+def rollup_settlement_sqlite(
+    db_path: str | Path,
+    *,
+    table: str = "reservations",
+) -> SettlementRollupReport:
+    """Delegate read-only SQLite settlement rollup to the ``ledger_cells.settlement_rollup`` cell."""
+    return _rollup_settlement_sqlite(db_path, table=table)
+
+
+def settlement_rollup_to_dict(report: SettlementRollupReport) -> dict[str, Any]:
+    """Delegate deterministic JSON dict serialization to ``ledger_cells.settlement_rollup``."""
+    return _settlement_rollup_to_dict(report)
+
+
+def format_settlement_rollup_markdown(report: SettlementRollupReport) -> str:
+    """Delegate Markdown summary formatting to ``ledger_cells.settlement_rollup``."""
+    return _format_settlement_rollup_markdown(report)

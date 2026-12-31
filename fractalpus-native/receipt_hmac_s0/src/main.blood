@@ -1,0 +1,1125 @@
+namespace receipt_hmac_s0
+
+// ============================================================================
+// 1. Response & Request Types
+// ============================================================================
+
+@derive(std.Json)
+pub struct VerifyChainResponse {
+    pub ok: bool
+    pub valid: bool
+    pub entry_count: u64
+    pub last_entry_hash: str
+    pub failure_seq: i64
+    pub error_code: str
+    pub reason: str
+    pub engine: str
+    pub backend: str
+    pub used_native: bool
+}
+
+@derive(std.Json)
+pub struct DigestResponse {
+    pub ok: bool
+    pub sha256: str
+    pub engine: str
+    pub backend: str
+    pub used_native: bool
+}
+
+@derive(std.Json)
+pub struct HmacResponse {
+    pub ok: bool
+    pub hmac_sha256: str
+    pub engine: str
+    pub backend: str
+    pub used_native: bool
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+pub struct HmacRequest {
+    pub op: str
+    pub key: str
+    pub message: str
+    pub text: str
+    pub jsonl: str
+}
+
+// ============================================================================
+// 2. Pure-Blood FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 (ZERO std.crypto)
+// ============================================================================
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        87u8 + n
+    }
+}
+
+@overflow(wrap)
+priv fn add32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+priv fn sha_ch(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ ((~x) & z)
+}
+
+priv fn sha_maj(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ (x & z) ^ (y & z)
+}
+
+priv fn sha_bsig0(x: u32) -> u32 {
+    rotr32(x, 2u32) ^ rotr32(x, 13u32) ^ rotr32(x, 22u32)
+}
+
+priv fn sha_bsig1(x: u32) -> u32 {
+    rotr32(x, 6u32) ^ rotr32(x, 11u32) ^ rotr32(x, 25u32)
+}
+
+@overflow(wrap)
+priv fn sha_ssig0(x: u32) -> u32 {
+    rotr32(x, 7u32) ^ rotr32(x, 18u32) ^ (x >> 3u32)
+}
+
+@overflow(wrap)
+priv fn sha_ssig1(x: u32) -> u32 {
+    rotr32(x, 17u32) ^ rotr32(x, 19u32) ^ (x >> 10u32)
+}
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(hex_nibble_lower(((v >> 28u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 24u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 20u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 16u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 12u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 8u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 4u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower((v & 0x0Fu32).to_u8()))
+}
+
+priv fn sha256_bytes_raw(raw: [u8]) -> Vec<u8> {
+    let orig_len = raw.len()
+    let padded = std.bytes.Bytes.with_capacity(orig_len + 72u64)
+    for i in 0u64..orig_len {
+        padded.push_byte(raw[i])
+    }
+    padded.push_byte(0x80u8)
+    while (padded.len() % 64u64) != 56u64 {
+        padded.push_byte(0u8)
+    }
+    let bit_len = orig_len * 8u64
+    padded.push_u64_be(bit_len)
+
+    let data = std.bytes.Bytes.into_vec(move padded)
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let w = Vec.filled<u32>(64u64, 0u32)
+    let num_blocks = data.len() / 64u64
+    for blk in 0u64..num_blocks {
+        let base = blk * 64u64
+        for i in 0u64..16u64 {
+            let off = base + i * 4u64
+            let b0 = data[off].to_u32()
+            let b1 = data[off + 1u64].to_u32()
+            let b2 = data[off + 2u64].to_u32()
+            let b3 = data[off + 3u64].to_u32()
+            w[i] = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+        }
+        for i in 16u64..64u64 {
+            let s0 = sha_ssig0(w[i - 15u64])
+            let s1 = sha_ssig1(w[i - 2u64])
+            w[i] = add32(add32(w[i - 16u64], s0), add32(w[i - 7u64], s1))
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+
+        for i in 0u64..64u64 {
+            let t1 = add32(add32(add32(h, sha_bsig1(e)), add32(sha_ch(e, f, g), SHA256_K[i])), w[i])
+            let t2 = add32(sha_bsig0(a), sha_maj(a, b, c))
+            h = g
+            g = f
+            f = e
+            e = add32(d, t1)
+            d = c
+            c = b
+            b = a
+            a = add32(t1, t2)
+        }
+
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+        h5 = add32(h5, f)
+        h6 = add32(h6, g)
+        h7 = add32(h7, h)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_u32_be(h0)
+    out.push_u32_be(h1)
+    out.push_u32_be(h2)
+    out.push_u32_be(h3)
+    out.push_u32_be(h4)
+    out.push_u32_be(h5)
+    out.push_u32_be(h6)
+    out.push_u32_be(h7)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bytes_to_hex(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        out.push_byte(hex_nibble_lower((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_nibble_lower(b & 0x0Fu8))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_bytes_hex(raw: [u8]) -> str {
+    let digest = sha256_bytes_raw(raw)
+    bytes_to_hex(digest.view_of())
+}
+
+pub fn sha256_hex(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    sha256_bytes_hex(bytes.view_of())
+}
+
+pub fn hmac_sha256_bytes_hex(key: [u8], msg: [u8]) -> str {
+    let block_key = Vec.filled<u8>(64u64, 0u8)
+    if key.len() > 64u64 {
+        let kh = sha256_bytes_raw(key)
+        for i in 0u64..32u64 {
+            block_key[i] = kh[i]
+        }
+    } else {
+        for i in 0u64..key.len() {
+            block_key[i] = key[i]
+        }
+    }
+
+    let inner = std.bytes.Bytes.with_capacity(64u64 + msg.len())
+    for i in 0u64..64u64 {
+        inner.push_byte(block_key[i] ^ 0x36u8)
+    }
+    for i in 0u64..msg.len() {
+        inner.push_byte(msg[i])
+    }
+    let inner_vec = std.bytes.Bytes.into_vec(move inner)
+    let inner_hash = sha256_bytes_raw(inner_vec.view_of())
+
+    let outer = std.bytes.Bytes.with_capacity(64u64 + 32u64)
+    for i in 0u64..64u64 {
+        outer.push_byte(block_key[i] ^ 0x5Cu8)
+    }
+    for i in 0u64..32u64 {
+        outer.push_byte(inner_hash[i])
+    }
+    let outer_vec = std.bytes.Bytes.into_vec(move outer)
+    sha256_bytes_hex(outer_vec.view_of())
+}
+
+pub fn hmac_sha256_hex(key: str, message: str) -> str {
+    let kb = std.bytes.of_str(key)
+    let mb = std.bytes.of_str(message)
+    hmac_sha256_bytes_hex(kb.view_of(), mb.view_of())
+}
+
+// ============================================================================
+// 3. Digest Validation & Constant-Time Comparison
+// ============================================================================
+
+pub fn is_valid_sha256_hex(digest: str) -> bool {
+    if digest.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = digest.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_lower_hex = b >= 97u8 && b <= 102u8
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+pub fn digests_equal(a: str, b: str) -> bool {
+    if a.len() != 64u64 || b.len() != 64u64 {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..64u64 {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn push_hex_decoded(mut out: std.bytes.Bytes, hex: str) -> bool {
+    if hex.len() % 2u64 != 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < hex.len() {
+        let hi_opt = hex_val(hex.byte(i))
+        let lo_opt = hex_val(hex.byte(i + 1u64))
+        if hi_opt is .Some(hi) && lo_opt is .Some(lo) {
+            out.push_byte((hi << 4u8) | lo)
+        } else {
+            return false
+        }
+        i += 2u64
+    }
+    true
+}
+
+// RFC 6962 §2.1 domain-separated internal node hash: SHA256(0x01 || left || right)
+pub fn hash_node_hex(left_hex: str, right_hex: str) -> Option<str> {
+    let buf = std.bytes.Bytes.with_capacity(65u64)
+    buf.push_byte(0x01u8)
+    if !push_hex_decoded(mut buf, left_hex) {
+        return .None
+    }
+    if !push_hex_decoded(mut buf, right_hex) {
+        return .None
+    }
+    let vec = std.bytes.Bytes.into_vec(move buf)
+    .Some(sha256_bytes_hex(vec.view_of()))
+}
+
+// ============================================================================
+// 4. Minimal JSON Field Parser (Zero Third-Party Deps)
+// ============================================================================
+
+@derive(Copy)
+priv struct ParsePos {
+    idx: u64
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn skip_ws(bytes: [u8], mut p: ParsePos) {
+    let n = bytes.len()
+    while p.idx < n && is_ws(bytes[p.idx]) {
+        p.idx += 1u64
+    }
+}
+
+priv fn parse_hex4(bytes: [u8], idx: u64) -> Option<u32> {
+    if idx + 4u64 > bytes.len() {
+        return .None
+    }
+    let v: u32 = 0u32
+    for k in 0u64..4u64 {
+        let d = hex_val(bytes[idx + k])
+        if d is .Some(dv) {
+            v = (v << 4u32) | dv.to_u32()
+        } else {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_json_string(bytes: [u8], mut p: ParsePos) -> Option<str> {
+    let n = bytes.len()
+    if p.idx >= n || bytes[p.idx] != 34u8 {
+        return .None
+    }
+    p.idx += 1u64
+    let out = std.bytes.Bytes.new()
+    while p.idx < n {
+        let b = bytes[p.idx]
+        if b == 34u8 {
+            p.idx += 1u64
+            return match (try out.to_str()) {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+        }
+        if b < 0x20u8 {
+            return .None
+        }
+        if b == 92u8 {
+            p.idx += 1u64
+            if p.idx >= n {
+                return .None
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1u64
+            if esc == 34u8 {
+                out.push_byte(34u8)
+            } else if esc == 92u8 {
+                out.push_byte(92u8)
+            } else if esc == 47u8 {
+                out.push_byte(47u8)
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+            } else if esc == 117u8 {
+                let cp1_opt = parse_hex4(bytes, p.idx)
+                if cp1_opt is .Some(cp1) {
+                    p.idx += 4u64
+                    if cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32 {
+                        if p.idx + 2u64 <= n && bytes[p.idx] == 92u8 && bytes[p.idx + 1u64] == 117u8 {
+                            let cp2_opt = parse_hex4(bytes, p.idx + 2u64)
+                            if cp2_opt is .Some(cp2) {
+                                if cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32 {
+                                    p.idx += 6u64
+                                    let combined = 0x10000u32 + (((cp1 - 0xD800u32) << 10u32) | (cp2 - 0xDC00u32))
+                                    push_utf8_scalar(mut out, combined)
+                                } else {
+                                    return .None
+                                }
+                            } else {
+                                return .None
+                            }
+                        } else {
+                            return .None
+                        }
+                    } else if cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32 {
+                        return .None
+                    } else {
+                        push_utf8_scalar(mut out, cp1)
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            p.idx += 1u64
+        }
+    }
+    .None
+}
+
+priv fn skip_json_string(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if p.idx >= n || bytes[p.idx] != 34u8 {
+        return false
+    }
+    p.idx += 1u64
+    while p.idx < n {
+        let b = bytes[p.idx]
+        if b == 34u8 {
+            p.idx += 1u64
+            return true
+        }
+        if b < 0x20u8 {
+            return false
+        }
+        if b == 92u8 {
+            p.idx += 1u64
+            if p.idx >= n {
+                return false
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1u64
+            if esc == 117u8 {
+                if parse_hex4(bytes, p.idx) is .Some(_) {
+                    p.idx += 4u64
+                } else {
+                    return false
+                }
+            } else if esc != 34u8 && esc != 92u8 && esc != 47u8 && esc != 98u8 && esc != 102u8 && esc != 110u8 && esc != 114u8 && esc != 116u8 {
+                return false
+            }
+        } else {
+            p.idx += 1u64
+        }
+    }
+    false
+}
+
+priv fn match_literal(bytes: [u8], mut p: ParsePos, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    let m = lb.len()
+    if p.idx + m > bytes.len() {
+        return false
+    }
+    for i in 0u64..m {
+        if bytes[p.idx + i] != lb[i] {
+            return false
+        }
+    }
+    p.idx += m
+    true
+}
+
+priv fn skip_json_number(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if p.idx < n && bytes[p.idx] == 45u8 {
+        p.idx += 1u64
+    }
+    if p.idx >= n {
+        return false
+    }
+    if bytes[p.idx] == 48u8 {
+        p.idx += 1u64
+    } else if is_digit(bytes[p.idx]) {
+        p.idx += 1u64
+        while p.idx < n && is_digit(bytes[p.idx]) {
+            p.idx += 1u64
+        }
+    } else {
+        return false
+    }
+    if p.idx < n && bytes[p.idx] == 46u8 {
+        p.idx += 1u64
+        if p.idx >= n || !is_digit(bytes[p.idx]) {
+            return false
+        }
+        while p.idx < n && is_digit(bytes[p.idx]) {
+            p.idx += 1u64
+        }
+    }
+    if p.idx < n && (bytes[p.idx] == 101u8 || bytes[p.idx] == 69u8) {
+        p.idx += 1u64
+        if p.idx < n && (bytes[p.idx] == 43u8 || bytes[p.idx] == 45u8) {
+            p.idx += 1u64
+        }
+        if p.idx >= n || !is_digit(bytes[p.idx]) {
+            return false
+        }
+        while p.idx < n && is_digit(bytes[p.idx]) {
+            p.idx += 1u64
+        }
+    }
+    true
+}
+
+priv fn parse_json_u64(bytes: [u8], mut p: ParsePos) -> Option<u64> {
+    let n = bytes.len()
+    if p.idx >= n || !is_digit(bytes[p.idx]) {
+        return .None
+    }
+    let val: u64 = 0u64
+    while p.idx < n && is_digit(bytes[p.idx]) {
+        let d = (bytes[p.idx] - 48u8).to_u64()
+        val = val * 10u64 + d
+        p.idx += 1u64
+    }
+    .Some(val)
+}
+
+priv fn skip_json_value(bytes: [u8], mut p: ParsePos) -> bool {
+    skip_ws(bytes, mut p)
+    let n = bytes.len()
+    if p.idx >= n {
+        return false
+    }
+    let b = bytes[p.idx]
+    if b == 34u8 {
+        skip_json_string(bytes, mut p)
+    } else if b == 123u8 {
+        p.idx += 1u64
+        skip_ws(bytes, mut p)
+        if p.idx < n && bytes[p.idx] == 125u8 {
+            p.idx += 1u64
+            return true
+        }
+        loop {
+            skip_ws(bytes, mut p)
+            if !skip_json_string(bytes, mut p) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if p.idx >= n || bytes[p.idx] != 58u8 {
+                return false
+            }
+            p.idx += 1u64
+            if !skip_json_value(bytes, mut p) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if p.idx >= n {
+                return false
+            }
+            if bytes[p.idx] == 125u8 {
+                p.idx += 1u64
+                return true
+            }
+            if bytes[p.idx] == 44u8 {
+                p.idx += 1u64
+            } else {
+                return false
+            }
+        }
+    } else if b == 91u8 {
+        p.idx += 1u64
+        skip_ws(bytes, mut p)
+        if p.idx < n && bytes[p.idx] == 93u8 {
+            p.idx += 1u64
+            return true
+        }
+        loop {
+            if !skip_json_value(bytes, mut p) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if p.idx >= n {
+                return false
+            }
+            if bytes[p.idx] == 93u8 {
+                p.idx += 1u64
+                return true
+            }
+            if bytes[p.idx] == 44u8 {
+                p.idx += 1u64
+            } else {
+                return false
+            }
+        }
+    } else if b == 116u8 {
+        match_literal(bytes, mut p, "true")
+    } else if b == 102u8 {
+        match_literal(bytes, mut p, "false")
+    } else if b == 110u8 {
+        match_literal(bytes, mut p, "null")
+    } else if b == 45u8 || is_digit(b) {
+        skip_json_number(bytes, mut p)
+    } else {
+        false
+    }
+}
+
+pub fn parse_request_json(raw: str) -> Option<HmacRequest> {
+    let bytes = std.bytes.of_str(raw)
+    let bv = bytes.view_of()
+    let n = bytes.len()
+    let p = ParsePos { idx: 0u64 }
+    skip_ws(bv, mut p)
+    if p.idx >= n || bytes[p.idx] != 123u8 {
+        return .None
+    }
+    p.idx += 1u64
+    skip_ws(bv, mut p)
+
+    let op = ""
+    let key_str = ""
+    let message = ""
+    let text = ""
+    let jsonl = ""
+
+    if p.idx < n && bytes[p.idx] == 125u8 {
+        p.idx += 1u64
+        skip_ws(bv, mut p)
+        if p.idx != n {
+            return .None
+        }
+        return .Some(HmacRequest { op: "", key: "", message: "", text: "", jsonl: "" })
+    }
+
+    loop {
+        skip_ws(bv, mut p)
+        let k_opt = parse_json_string(bv, mut p)
+        let k = if k_opt is .Some(kv) { kv } else { return .None }
+
+        skip_ws(bv, mut p)
+        if p.idx >= n || bytes[p.idx] != 58u8 {
+            return .None
+        }
+        p.idx += 1u64
+        skip_ws(bv, mut p)
+
+        if k == "op" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) { op = s } else { return .None }
+        } else if k == "key" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) { key_str = s } else { return .None }
+        } else if k == "message" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) { message = s } else { return .None }
+        } else if k == "text" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) { text = s } else { return .None }
+        } else if k == "jsonl" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) { jsonl = s } else { return .None }
+        } else {
+            if !skip_json_value(bv, mut p) {
+                return .None
+            }
+        }
+
+        skip_ws(bv, mut p)
+        if p.idx >= n {
+            return .None
+        }
+        if bytes[p.idx] == 125u8 {
+            p.idx += 1u64
+            break
+        }
+        if bytes[p.idx] == 44u8 {
+            p.idx += 1u64
+        } else {
+            return .None
+        }
+    }
+
+    skip_ws(bv, mut p)
+    if p.idx != n {
+        return .None
+    }
+
+    .Some(HmacRequest { op: op, key: key_str, message: message, text: text, jsonl: jsonl })
+}
+
+// ============================================================================
+// 5. Canonical JSONL Receipt HMAC/Hash-Chain Verifier
+// ============================================================================
+
+priv fn fail_chain(count: u64, last_hash: str, seq: i64, code: str, reason: str) -> VerifyChainResponse {
+    VerifyChainResponse {
+        ok: true
+        valid: false
+        entry_count: count
+        last_entry_hash: last_hash.clone()
+        failure_seq: seq
+        error_code: code.clone()
+        reason: reason.clone()
+        engine: "receipt_hmac_s0"
+        backend: "native_blood_s0"
+        used_native: true
+    }
+}
+
+priv fn slice_to_str(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    if end < start || end > bytes.len() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(bytes[i])
+    }
+    match (try out.to_str()) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn verify_one_line(line: str, expected_seq: u64, prev_hash: str, hmac_key: str) -> Result<str, VerifyChainResponse> {
+    let bytes = std.bytes.of_str(line)
+    let bv = bytes.view_of()
+    let n = bytes.len()
+    let p = ParsePos { idx: 0u64 }
+    skip_ws(bv, mut p)
+    if p.idx >= n || bytes[p.idx] != 123u8 {
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "line is not a JSON object"))
+    }
+    p.idx += 1u64
+    skip_ws(bv, mut p)
+
+    let has_seq = false
+    let seq_val: u64 = 0u64
+    let prev_entry_hash = ""
+    let leaf_hash = ""
+    let entry_hash = ""
+    let hmac_hex = ""
+
+    if p.idx < n && bytes[p.idx] == 125u8 {
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "MISSING_FIELD", "empty JSON object in chain"))
+    }
+
+    loop {
+        skip_ws(bv, mut p)
+        let key_opt = parse_json_string(bv, mut p)
+        let key = if key_opt is .Some(k) {
+            k
+        } else {
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid object key"))
+        }
+
+        skip_ws(bv, mut p)
+        if p.idx >= n || bytes[p.idx] != 58u8 {
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "missing colon after key"))
+        }
+        p.idx += 1u64
+        skip_ws(bv, mut p)
+
+        if key == "seq" {
+            let s_opt = parse_json_u64(bv, mut p)
+            if s_opt is .Some(sv) {
+                has_seq = true
+                seq_val = sv
+            } else {
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid seq integer"))
+            }
+        } else if key == "prev_entry_hash" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) {
+                prev_entry_hash = s
+            } else {
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid prev_entry_hash string"))
+            }
+        } else if key == "leaf_hash" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) {
+                leaf_hash = s
+            } else {
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid leaf_hash string"))
+            }
+        } else if key == "entry_hash" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) {
+                entry_hash = s
+            } else {
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid entry_hash string"))
+            }
+        } else if key == "hmac_sha256" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) {
+                hmac_hex = s
+            } else {
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid hmac_sha256 string"))
+            }
+        } else {
+            if !skip_json_value(bv, mut p) {
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid field value"))
+            }
+        }
+
+        skip_ws(bv, mut p)
+        if p.idx >= n {
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "unterminated JSON object"))
+        }
+        if bytes[p.idx] == 125u8 {
+            p.idx += 1u64
+            break
+        }
+        if bytes[p.idx] == 44u8 {
+            p.idx += 1u64
+        } else {
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "expected comma or closing brace"))
+        }
+    }
+
+    skip_ws(bv, mut p)
+    if p.idx != n {
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "trailing characters after JSON object"))
+    }
+
+    if !has_seq || prev_entry_hash.is_empty() || leaf_hash.is_empty() || entry_hash.is_empty() {
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "MISSING_FIELD", "missing required chain field"))
+    }
+    if seq_val != expected_seq {
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "SEQ_MISMATCH", "sequence number mismatch"))
+    }
+    if !is_valid_sha256_hex(prev_entry_hash) || !is_valid_sha256_hex(leaf_hash) || !is_valid_sha256_hex(entry_hash) {
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_HEX", "invalid sha256 hex digest"))
+    }
+    if !digests_equal(prev_entry_hash, prev_hash) {
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "BROKEN_CHAIN_LINK", "prev_entry_hash does not match previous entry_hash"))
+    }
+    let computed_opt = hash_node_hex(prev_entry_hash, leaf_hash)
+    if computed_opt is .Some(computed) {
+        if !digests_equal(entry_hash, computed) {
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "HASH_MISMATCH", "entry_hash does not match SHA256(0x01 || prev || leaf)"))
+        }
+    } else {
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_HEX", "failed to decode hex for node hash"))
+    }
+
+    if !hmac_key.is_empty() {
+        if hmac_hex.is_empty() {
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "MISSING_HMAC", "missing hmac_sha256 field for keyed verification"))
+        }
+        if !is_valid_sha256_hex(hmac_hex) {
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_HMAC_HEX", "invalid hmac_sha256 hex digest"))
+        }
+        let expected_hmac = hmac_sha256_hex(hmac_key, entry_hash)
+        if !digests_equal(hmac_hex, expected_hmac) {
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "HMAC_MISMATCH", "hmac_sha256 does not match keyed entry_hash"))
+        }
+    }
+
+    .Ok(entry_hash)
+}
+
+pub fn verify_jsonl_chain(jsonl: str, hmac_key: str) -> VerifyChainResponse {
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let bytes = std.bytes.of_str(jsonl)
+    let bv = bytes.view_of()
+    let n = bytes.len()
+    let start: u64 = 0u64
+    let seq: u64 = 0u64
+    let prev_hash = genesis.clone()
+
+    while start < n {
+        let end = start
+        while end < n && bytes[end] != 10u8 {
+            end += 1u64
+        }
+        let line_end = end
+        if line_end > start && bytes[line_end - 1u64] == 13u8 {
+            line_end -= 1u64
+        }
+        let s = start
+        while s < line_end && is_ws(bytes[s]) {
+            s += 1u64
+        }
+        let e = line_end
+        while e > s && is_ws(bytes[e - 1u64]) {
+            e -= 1u64
+        }
+        if e > s {
+            let line_opt = slice_to_str(bv, s, e)
+            if line_opt is .Some(line) {
+                let res = verify_one_line(line, seq, prev_hash, hmac_key)
+                if res is .Ok(next_hash) {
+                    prev_hash = next_hash
+                    seq += 1u64
+                } else if res is .Err(err_resp) {
+                    return err_resp
+                }
+            } else {
+                return fail_chain(seq, prev_hash, seq.to_i64(), "INVALID_UTF8", "invalid UTF-8 line in chain")
+            }
+        }
+        start = if end < n { end + 1u64 } else { n }
+    }
+
+    VerifyChainResponse {
+        ok: true
+        valid: true
+        entry_count: seq
+        last_entry_hash: prev_hash
+        failure_seq: -1i64
+        error_code: ""
+        reason: ""
+        engine: "receipt_hmac_s0"
+        backend: "native_blood_s0"
+        used_native: true
+    }
+}
+
+// ============================================================================
+// 6. CLI Entrypoint
+// ============================================================================
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false
+        backend: "native_blood_s0"
+        error: msg.clone()
+        error_code: code.clone()
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("receipt_hmac_s0 0.1.0\n")?
+            return 0u8
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1u64 < args.len()) {
+            input_path = args[i + 1u64].clone()
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let req_opt = parse_request_json(raw_json)
+        let req = if (req_opt is .Some(r)) {
+            r
+        } else {
+            return write_err("INVALID_JSON", "failed to decode request JSON")?
+        }
+
+        if (req.op == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true
+                backend: "native_blood_s0"
+                engine: "receipt_hmac_s0"
+                version: "0.1.0"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0u8
+        } else if (req.op == "digest") {
+            let resp = DigestResponse {
+                ok: true
+                sha256: sha256_hex(req.text)
+                engine: "receipt_hmac_s0"
+                backend: "native_blood_s0"
+                used_native: true
+            }
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0u8
+        } else if (req.op == "hmac_sha256") {
+            let msg = if (!req.message.is_empty()) { req.message } else { req.text }
+            let resp = HmacResponse {
+                ok: true
+                hmac_sha256: hmac_sha256_hex(req.key, msg)
+                engine: "receipt_hmac_s0"
+                backend: "native_blood_s0"
+                used_native: true
+            }
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0u8
+        } else if (req.op == "verify_chain") {
+            let resp = verify_jsonl_chain(req.jsonl, req.key)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.valid) { 0u8 } else { 1u8 }
+        } else {
+            write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
+        }
+    } else {
+        write_err("IO_ERROR", "failed to read input")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

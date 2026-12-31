@@ -851,7 +851,24 @@ class NativeCircuitBreaker:
                     allowed = bool(s0_res.get("allowed", False))
                     changed = bool(s0_res.get("changed", False))
                     new_state = TargetBreakerState.from_dict(s0_res["state"])
-                    if changed:
+                    if not changed and allowed and current_state.state == CircuitState.CLOSED:
+                        pending_emit = {
+                            "action": "allow_native_noop",
+                            "before": "CLOSED",
+                            "after": "CLOSED",
+                            "receipt_id": f"cb_allow_noop:{target}:{int(now)}",
+                            "effective": False,
+                            "ops_dir": self.state_path.parent,
+                            "detail": {
+                                "subject": target,
+                                "previous_state": "CLOSED",
+                                "new_state": "CLOSED",
+                                "outcome": "noop",
+                                "engine": engine,
+                                "receipt_sha256": receipt_sha256,
+                            },
+                        }
+                    elif changed:
                         targets[target] = new_state
                         self._persist(targets)
                         if (
@@ -906,6 +923,21 @@ class NativeCircuitBreaker:
                         self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
                             "allow_native", target, current_state, now
                         )
+                        pending_emit = {
+                            "action": "allow_native_noop",
+                            "before": "CLOSED",
+                            "after": "CLOSED",
+                            "receipt_id": f"cb_allow_noop:{target}:{int(now)}",
+                            "effective": False,
+                            "ops_dir": self.state_path.parent,
+                            "detail": {
+                                "subject": target,
+                                "previous_state": "CLOSED",
+                                "new_state": "CLOSED",
+                                "outcome": "noop",
+                                "engine": "python_fallback",
+                            },
+                        }
                     else:
                         if state.state == CircuitState.OPEN:
                             if (
@@ -1005,18 +1037,20 @@ class NativeCircuitBreaker:
             self._persist(targets)
             before = f"{prev_state.value}:failures={prev_failures}"
             after = "CLOSED:failures=0"
+            is_noop = before == after
             pending_emit = {
                 "action": "record_success",
                 "before": before,
                 "after": after,
                 "receipt_id": f"cb_success:{target}:{int(now)}",
-                "effective": bool(before != after),
+                "effective": not is_noop,
                 "ops_dir": self.state_path.parent,
                 "detail": {
                     "subject": target,
                     "previous_state": prev_state.value,
                     "new_state": "CLOSED",
                     "engine": self.last_engine,
+                    **({"outcome": "noop"} if is_noop else {}),
                 },
             }
         finally:

@@ -879,11 +879,11 @@ test "MemFs UTF-8 BOM DONE.json and shift cards parse cleanly in read_status and
             )?
             std.sys.write_text(
                 std.path.join(shifts, "bom_work.json"),
-                with_utf8_bom("{\"name\":\"bom-work\",\"state\":\"working\",\"model\":\"gemini-helium-medium\",\"summary\":\"active shift\"}"),
+                with_utf8_bom("{\"name\":\"bom-work\",\"state\":\"working\",\"model\":\"test-model-a\",\"summary\":\"active shift\"}"),
             )?
             std.sys.write_text(
                 std.path.join(card_dir, "DONE.json"),
-                with_utf8_bom("{\"name\":\"bom-done\",\"state\":\"done\",\"model\":\"gemini-4-neon-medium\",\"cost_usd\":0.12,\"summary\":\"done shift\"}"),
+                with_utf8_bom("{\"name\":\"bom-done\",\"state\":\"done\",\"model\":\"test-model-b\",\"cost_usd\":0.12,\"summary\":\"done shift\"}"),
             )?
             std.sys.write_text(
                 std.path.join(ops, "routing_ledger.jsonl"),
@@ -943,7 +943,7 @@ test "MemFs excludes .staleness and .staleness.json sidecars from lane counts" {
             )?
             std.sys.write_text(
                 std.path.join(shifts, "real_lane.json"),
-                "{\"name\":\"real-lane\",\"state\":\"done\",\"model\":\"gemini-4-neon-medium\"}",
+                "{\"name\":\"real-lane\",\"state\":\"done\",\"model\":\"test-model-b\"}",
             )?
             std.sys.write_text(
                 std.path.join(shifts, "real_lane.staleness"),
@@ -959,7 +959,7 @@ test "MemFs excludes .staleness and .staleness.json sidecars from lane counts" {
             )?
             std.sys.write_text(
                 std.path.join(card_dir, "DONE.json"),
-                "{\"name\":\"nested-done\",\"state\":\"done\",\"model\":\"gemini-4-neon-medium\"}",
+                "{\"name\":\"nested-done\",\"state\":\"done\",\"model\":\"test-model-b\"}",
             )?
             std.sys.write_text(
                 std.path.join(card_dir, "pcp_card.staleness.json"),
@@ -1007,11 +1007,11 @@ test "MemFs format_summary reports non-zero shift counts with --ops-dir and BOM 
             )?
             std.sys.write_text(
                 std.path.join(card_dir, "DONE.json"),
-                with_utf8_bom("{\"name\":\"alpha\",\"state\":\"done\",\"model\":\"gemini-4-neon-medium\"}"),
+                with_utf8_bom("{\"name\":\"alpha\",\"state\":\"done\",\"model\":\"test-model-b\"}"),
             )?
             std.sys.write_text(
                 std.path.join(shifts, "beta.json"),
-                "{\"name\":\"beta\",\"state\":\"working\",\"model\":\"gemini-helium-medium\"}",
+                "{\"name\":\"beta\",\"state\":\"working\",\"model\":\"test-model-a\"}",
             )?
             std.sys.write_text(
                 std.path.join(shifts, "beta.staleness.json"),

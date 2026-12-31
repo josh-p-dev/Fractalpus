@@ -160,6 +160,16 @@ CONVERGENT_CONTRACT_SEATS: frozenset[str] = frozenset(
 )
 
 
+def _require_finite_number(value: Any, name: str) -> float:
+    """Validate that ``value`` is a finite ``int`` or ``float`` (never ``bool``, ``NaN``, or ``Inf``)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number (not bool), got {type(value).__name__}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return val
+
+
 def measure_persona_reliability(
     paired_scores_or_traits: Sequence[tuple[float, float]] | Sequence[float],
 ) -> dict[str, Any]:
@@ -169,12 +179,26 @@ def measure_persona_reliability(
       - a sequence of ``(x, y)`` paired trait/score observations (computes Pearson r clamped to [0, 1]), or
       - a sequence of per-trait reliability scalars in ``[0.0, 1.0]`` (computes arithmetic mean).
     """
+    if isinstance(paired_scores_or_traits, (str, bytes, Mapping)) or not isinstance(
+        paired_scores_or_traits, Sequence
+    ):
+        raise TypeError(
+            "paired_scores_or_traits must be a sequence of pairs or reliability scalars"
+        )
     if not paired_scores_or_traits:
         raise ValueError("paired_scores_or_traits must be non-empty")
 
     first = paired_scores_or_traits[0]
     if isinstance(first, (tuple, list)):
-        pairs = [(float(a), float(b)) for a, b in paired_scores_or_traits]  # type: ignore[misc]
+        pairs: list[tuple[float, float]] = []
+        for idx, item in enumerate(paired_scores_or_traits):
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise ValueError(
+                    f"paired_scores_or_traits[{idx}] must be a 2-element (x, y) pair"
+                )
+            a = _require_finite_number(item[0], f"paired_scores_or_traits[{idx}][0]")
+            b = _require_finite_number(item[1], f"paired_scores_or_traits[{idx}][1]")
+            pairs.append((a, b))
         n = len(pairs)
         if n < 2:
             rel = 0.0
@@ -187,8 +211,15 @@ def measure_persona_reliability(
             denom = math.sqrt(vx * vy)
             rel = 0.0 if denom <= 0.0 else max(0.0, min(1.0, cov / denom))
     else:
-        vals = [float(x) for x in paired_scores_or_traits]  # type: ignore[arg-type]
-        rel = max(0.0, min(1.0, sum(vals) / len(vals)))
+        vals: list[float] = []
+        for idx, x in enumerate(paired_scores_or_traits):
+            v = _require_finite_number(x, f"paired_scores_or_traits[{idx}]")
+            if not (0.0 <= v <= 1.0):
+                raise ValueError(
+                    f"paired_scores_or_traits[{idx}] must be in [0.0, 1.0], got {v!r}"
+                )
+            vals.append(v)
+        rel = sum(vals) / len(vals)
 
     if rel >= MIN_PERSONA_RELIABILITY:
         regime = "strong_transfer"
@@ -1043,18 +1074,27 @@ def normal_mixture_confidence_radius(
     num_arms: int = 2,
 ) -> float:
     """Compute Eq. 1 normal-mixture confidence sequence radius ``w(n)``."""
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError(f"n must be an int (not bool), got {type(n).__name__}")
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n!r}")
-    if sigma <= 0.0:
+    if isinstance(num_arms, bool) or not isinstance(num_arms, int):
+        raise TypeError(f"num_arms must be an int (not bool), got {type(num_arms).__name__}")
+    if num_arms < 2:
+        raise ValueError(f"num_arms must be >= 2, got {num_arms!r}")
+    sigma_f = _require_finite_number(sigma, "sigma")
+    rho_f = _require_finite_number(rho, "rho")
+    alpha_f = _require_finite_number(alpha, "alpha")
+    if sigma_f <= 0.0:
         raise ValueError(f"sigma must be > 0, got {sigma!r}")
-    if rho <= 0.0:
+    if rho_f <= 0.0:
         raise ValueError(f"rho must be > 0, got {rho!r}")
-    if not (0.0 < alpha < 1.0):
+    if not (0.0 < alpha_f < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
 
-    delta_prime = alpha / max(1, int(num_arms) - 1)
-    inner = (n + rho) / (rho * (delta_prime ** 2))
-    return float((sigma / n) * math.sqrt((n + rho) * math.log(inner)))
+    delta_prime = alpha_f / (num_arms - 1)
+    inner = (n + rho_f) / (rho_f * (delta_prime ** 2))
+    return float((sigma_f / n) * math.sqrt((n + rho_f) * math.log(inner)))
 
 
 class AdaptiveBAIRacingEliminator:
@@ -1115,7 +1155,8 @@ class AdaptiveBAIRacingEliminator:
         """Record a live score for ``arm_id`` and progressively eliminate dominated arms."""
         if arm_id not in self._scores:
             raise KeyError(f"Unknown arm_id {arm_id!r}")
-        self._scores[arm_id].append(float(score))
+        score_f = _require_finite_number(score, "score")
+        self._scores[arm_id].append(score_f)
 
         # Evaluate elimination across all currently active arms that have >= 1 observation.
         bounds_map = {a: self._bounds(a) for a in self._active}
@@ -1123,7 +1164,7 @@ class AdaptiveBAIRacingEliminator:
             (a, b[2]) for a, b in bounds_map.items() if len(self._scores[a]) > 0
         ]
         if observed_lcbs:
-            best_arm, max_lcb = max(observed_lcbs, key=lambda item: item[1])
+            best_arm, max_lcb = min(observed_lcbs, key=lambda item: (-item[1], item[0]))
             for candidate in list(self._active):
                 if candidate == best_arm or len(self._scores[candidate]) == 0:
                     continue

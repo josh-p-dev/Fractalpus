@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Wave 2 seat runtime foundation wired via gh-seat-runtime CLI; runner seam lands in Wave 2.2 expiry=2027-06-30
 """Generic seat runtime and pixel/read-only-AX perception layer for Ghost Hands.
 
 Provides two isolated OS display surfaces governed by live hardware headroom:

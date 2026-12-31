@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Wave 2 perception foundation wired via gh-seat-runtime CLI; runner seam lands in Wave 2.2 expiry=2027-06-30
 """Ghost Hands clean-room perception layer.
 
 Provides:
@@ -549,8 +550,12 @@ class JevGroundingReceipt:
     raw_response: dict[str, Any] = field(default_factory=dict)
 
 
-def _default_jev_transport(payload: dict[str, Any], *, api_key: str) -> dict[str, Any]:
-    endpoint = os.environ.get("JEV_API_ENDPOINT", _DEFAULT_JEV_ENDPOINT)
+def _default_jev_transport(
+    payload: dict[str, Any],
+    *,
+    api_key: str,
+    endpoint: str = _DEFAULT_JEV_ENDPOINT,
+) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         endpoint,
@@ -577,6 +582,7 @@ def ground_with_hosted_jev(
     ax_elements: Sequence[AxElement] = (),
     transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     api_key: str | None = None,
+    endpoint: str | None = None,
 ) -> JevGroundingReceipt:
     """Ground a prompt against ``frame`` via the hosted Jev API.
 
@@ -612,11 +618,16 @@ def ground_with_hosted_jev(
         raw_response = transport(payload)
     else:
         resolved_key = api_key or os.environ.get("JEV_API_KEY", "")
+        resolved_endpoint = endpoint or os.environ.get("JEV_API_ENDPOINT", _DEFAULT_JEV_ENDPOINT)
         if not resolved_key:
             raise RuntimeError(
                 "Hosted Jev API key not configured (set JEV_API_KEY or pass api_key/transport)"
             )
-        raw_response = _default_jev_transport(payload, api_key=resolved_key)
+        raw_response = _default_jev_transport(
+            payload,
+            api_key=resolved_key,
+            endpoint=resolved_endpoint,
+        )
 
     target_mark_id = raw_response.get("target_mark_id")
     if target_mark_id is not None:

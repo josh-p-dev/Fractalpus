@@ -346,3 +346,65 @@ def test_cli_entrypoints(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> 
     assert delta_out["changed_pixels"] == 4
     assert delta_out["total_pixels"] == 16
     assert delta_out["changed_ratio"] == pytest.approx(0.25)
+
+
+def test_gh_seat_runtime_cmd_spec_and_dispatch(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import argparse
+
+    from fractalpus.commands import discover_commands
+
+    discovered = discover_commands()
+    assert "gh-seat-runtime" in discovered
+    spec = discovered["gh-seat-runtime"]
+    assert spec.name == "gh-seat-runtime"
+    assert spec.group == "ghost_hands"
+
+    root = argparse.ArgumentParser()
+    sub = root.add_subparsers(dest="cmd", required=True)
+    spec.register_parser(sub)
+
+    args_status = root.parse_args(["gh-seat-runtime", "status"])
+    assert args_status.func(args_status) == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["ok"] is True
+    assert status_out["action"] == "status"
+
+    args_p = root.parse_args(["gh-seat-runtime", "perception-status"])
+    assert args_p.func(args_p) == 0
+    p_out = json.loads(capsys.readouterr().out)
+    assert p_out["ok"] is True
+    assert p_out["model"] == MODEL_SLUG_JEV_1_16_0
+
+    before = tmp_path / "b.png"
+    after = tmp_path / "a.png"
+    before.write_bytes(_make_solid_png(4, 4, (0, 0, 0, 255)))
+    after.write_bytes(_make_mutated_png(4, 4, (0, 0, 0, 255), (0, 0, 2, 2), (255, 255, 255, 255)))
+    args_delta = root.parse_args(["gh-seat-runtime", "pixel-delta", str(before), str(after)])
+    assert args_delta.func(args_delta) == 0
+    delta_out = json.loads(capsys.readouterr().out)
+    assert delta_out["changed_pixels"] == 4
+
+
+def test_ground_with_hosted_jev_endpoint_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    src = _make_solid_png(4, 4, (10, 20, 30, 255))
+    frame = _make_captured_frame(src, 4, 4)
+    seen: list[tuple[str, str]] = []
+
+    def _stub_default_transport(
+        payload: dict[str, Any], *, api_key: str, endpoint: str = ""
+    ) -> dict[str, Any]:
+        seen.append((api_key, endpoint))
+        return {"target_mark_id": 1, "confidence": 0.9}
+
+    monkeypatch.setattr(perception, "_default_jev_transport", _stub_default_transport)
+    monkeypatch.setenv("JEV_API_ENDPOINT", "https://env.jev.example/v1")
+
+    ground_with_hosted_jev(frame, "Click", api_key="k1")
+    ground_with_hosted_jev(frame, "Click", api_key="k2", endpoint="https://explicit.jev.example/v1")
+
+    assert seen == [
+        ("k1", "https://env.jev.example/v1"),
+        ("k2", "https://explicit.jev.example/v1"),
+    ]

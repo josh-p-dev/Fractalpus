@@ -1,0 +1,1029 @@
+namespace shift_card_scan_s0
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct ShiftCardRecord {
+    pub file_name: str
+    pub conversation_id: str
+    pub slot: str
+    pub level: str
+    pub role: str
+    pub status: str
+    pub done_present: bool
+    pub bom_stripped: bool
+    pub parse_error: str
+}
+
+@derive(std.Json)
+pub struct ScanResponse {
+    pub ok: bool
+    pub backend: str
+    pub op: str
+    pub total_scanned: u64
+    pub active_count: u64
+    pub retired_count: u64
+    pub stale_count: u64
+    pub corrupt_count: u64
+    pub ignored_sidecars: u64
+    pub cards: Vec<ShiftCardRecord>
+}
+
+@derive(std.Json)
+pub struct DoneManifestRecord {
+    pub file_name: str
+    pub conversation_id: str
+    pub slot: str
+    pub level: str
+    pub role: str
+    pub status: str
+    pub bom_stripped: bool
+    pub parse_error: str
+}
+
+@derive(std.Json)
+pub struct DoneScanResponse {
+    pub ok: bool
+    pub backend: str
+    pub op: str
+    pub total_scanned: u64
+    pub completed_count: u64
+    pub failed_count: u64
+    pub corrupt_count: u64
+    pub ignored_sidecars: u64
+    pub manifests: Vec<DoneManifestRecord>
+}
+
+pub struct ParsedRequest {
+    pub op: str
+    pub dir: str
+    pub done_dir: str
+}
+
+@derive(Copy)
+priv struct ParsePos {
+    idx: u64
+}
+
+priv struct CardMeta {
+    conversation_id: str
+    slot: str
+    level: str
+    role: str
+    status: str
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if (b >= 48u8 && b <= 57u8) {
+        .Some((b - 48u8).to_u32())
+    } else if (b >= 65u8 && b <= 70u8) {
+        .Some((b - 55u8).to_u32())
+    } else if (b >= 97u8 && b <= 102u8) {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res
+        .Err(_) => s.clone()
+    }
+}
+
+priv fn cmp_str_asc(a: str, b: str) -> Ordering {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let al = ab.len()
+    let bl = bb.len()
+    let n = if (al < bl) { al } else { bl }
+    for i in 0..n {
+        if (ab[i] < bb[i]) {
+            return .Less
+        }
+        if (ab[i] > bb[i]) {
+            return .Greater
+        }
+    }
+    if (al < bl) {
+        .Less
+    } else if (al > bl) {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        out.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0x10FFFFu32) {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn strip_bom_bytes(bytes: [u8]) -> (u64, bool) {
+    let i: u64 = 0
+    let n = bytes.len()
+    while (i + 3 <= n && bytes[i] == 0xEFu8 && bytes[i + 1] == 0xBBu8 && bytes[i + 2] == 0xBFu8) {
+        i += 3
+    }
+    (i, i > 0)
+}
+
+priv fn slice_to_str(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    if (end < start || end > bytes.len()) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(bytes[i])
+    }
+    match (try out.to_str()) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn skip_ws(bytes: [u8], mut p: ParsePos) {
+    let n = bytes.len()
+    while (p.idx < n && is_ws(bytes[p.idx])) {
+        p.idx += 1
+    }
+}
+
+priv fn parse_hex4(bytes: [u8], idx: u64) -> Option<u32> {
+    if (idx + 4 > bytes.len()) {
+        return .None
+    }
+    let v: u32 = 0
+    for k in 0..4 {
+        let d = hex_val(bytes[idx + k])
+        if (d is .Some(dv)) {
+            v = (v << 4) | dv
+        } else {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn parse_json_string(bytes: [u8], mut p: ParsePos) -> Option<str> {
+    let n = bytes.len()
+    if (p.idx >= n || bytes[p.idx] != 34u8) {
+        return .None
+    }
+    p.idx += 1
+    let out = std.bytes.Bytes.new()
+    while (p.idx < n) {
+        let b = bytes[p.idx]
+        if (b == 34u8) {
+            p.idx += 1
+            return match (try out.to_str()) {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+        }
+        if (b < 0x20u8) {
+            return .None
+        }
+        if (b == 92u8) {
+            p.idx += 1
+            if (p.idx >= n) {
+                return .None
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1
+            if (esc == 34u8) {
+                out.push_byte(34u8)
+            } else if (esc == 92u8) {
+                out.push_byte(92u8)
+            } else if (esc == 47u8) {
+                out.push_byte(47u8)
+            } else if (esc == 98u8) {
+                out.push_byte(8u8)
+            } else if (esc == 102u8) {
+                out.push_byte(12u8)
+            } else if (esc == 110u8) {
+                out.push_byte(10u8)
+            } else if (esc == 114u8) {
+                out.push_byte(13u8)
+            } else if (esc == 116u8) {
+                out.push_byte(9u8)
+            } else if (esc == 117u8) {
+                let cp1_opt = parse_hex4(bytes, p.idx)
+                if (cp1_opt is .Some(cp1)) {
+                    p.idx += 4
+                    if (cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32) {
+                        if (p.idx + 2 <= n && bytes[p.idx] == 92u8 && bytes[p.idx + 1] == 117u8) {
+                            let cp2_opt = parse_hex4(bytes, p.idx + 2)
+                            if (cp2_opt is .Some(cp2)) {
+                                if (cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32) {
+                                    p.idx += 6
+                                    let combined = 0x10000u32 + (((cp1 - 0xD800u32) << 10) | (cp2 - 0xDC00u32))
+                                    push_utf8_scalar(mut out, combined)
+                                } else {
+                                    return .None
+                                }
+                            } else {
+                                return .None
+                            }
+                        } else {
+                            return .None
+                        }
+                    } else if (cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32) {
+                        return .None
+                    } else {
+                        push_utf8_scalar(mut out, cp1)
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            p.idx += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_json_string(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if (p.idx >= n || bytes[p.idx] != 34u8) {
+        return false
+    }
+    p.idx += 1
+    while (p.idx < n) {
+        let b = bytes[p.idx]
+        if (b == 34u8) {
+            p.idx += 1
+            return true
+        }
+        if (b < 0x20u8) {
+            return false
+        }
+        if (b == 92u8) {
+            p.idx += 1
+            if (p.idx >= n) {
+                return false
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1
+            if (esc == 117u8) {
+                let cp1_opt = parse_hex4(bytes, p.idx)
+                if (cp1_opt is .Some(cp1)) {
+                    p.idx += 4
+                    if (cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32) {
+                        if (p.idx + 2 <= n && bytes[p.idx] == 92u8 && bytes[p.idx + 1] == 117u8) {
+                            let cp2_opt = parse_hex4(bytes, p.idx + 2)
+                            if (cp2_opt is .Some(cp2)) {
+                                if (cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32) {
+                                    p.idx += 6
+                                } else {
+                                    return false
+                                }
+                            } else {
+                                return false
+                            }
+                        } else {
+                            return false
+                        }
+                    } else if (cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            } else if (esc != 34u8 && esc != 92u8 && esc != 47u8 && esc != 98u8 && esc != 102u8 && esc != 110u8 && esc != 114u8 && esc != 116u8) {
+                return false
+            }
+        } else {
+            p.idx += 1
+        }
+    }
+    false
+}
+
+priv fn match_literal(bytes: [u8], mut p: ParsePos, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    let m = lb.len()
+    if (p.idx + m > bytes.len()) {
+        return false
+    }
+    for i in 0..m {
+        if (bytes[p.idx + i] != lb[i]) {
+            return false
+        }
+    }
+    p.idx += m
+    true
+}
+
+priv fn skip_json_number(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if (p.idx < n && bytes[p.idx] == 45u8) {
+        p.idx += 1
+    }
+    if (p.idx >= n) {
+        return false
+    }
+    if (bytes[p.idx] == 48u8) {
+        p.idx += 1
+    } else if (is_digit(bytes[p.idx])) {
+        p.idx += 1
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    } else {
+        return false
+    }
+    if (p.idx < n && bytes[p.idx] == 46u8) {
+        p.idx += 1
+        if (p.idx >= n || !is_digit(bytes[p.idx])) {
+            return false
+        }
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    }
+    if (p.idx < n && (bytes[p.idx] == 101u8 || bytes[p.idx] == 69u8)) {
+        p.idx += 1
+        if (p.idx < n && (bytes[p.idx] == 43u8 || bytes[p.idx] == 45u8)) {
+            p.idx += 1
+        }
+        if (p.idx >= n || !is_digit(bytes[p.idx])) {
+            return false
+        }
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    }
+    true
+}
+
+priv fn skip_json_value(bytes: [u8], mut p: ParsePos) -> bool {
+    skip_ws(bytes, mut p)
+    let n = bytes.len()
+    if (p.idx >= n) {
+        return false
+    }
+    let b = bytes[p.idx]
+    if (b == 34u8) {
+        skip_json_string(bytes, mut p)
+    } else if (b == 123u8) {
+        p.idx += 1
+        skip_ws(bytes, mut p)
+        if (p.idx < n && bytes[p.idx] == 125u8) {
+            p.idx += 1
+            return true
+        }
+        loop {
+            skip_ws(bytes, mut p)
+            if (!skip_json_string(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n || bytes[p.idx] != 58u8) {
+                return false
+            }
+            p.idx += 1
+            if (!skip_json_value(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n) {
+                return false
+            }
+            if (bytes[p.idx] == 125u8) {
+                p.idx += 1
+                return true
+            }
+            if (bytes[p.idx] == 44u8) {
+                p.idx += 1
+            } else {
+                return false
+            }
+        }
+    } else if (b == 91u8) {
+        p.idx += 1
+        skip_ws(bytes, mut p)
+        if (p.idx < n && bytes[p.idx] == 93u8) {
+            p.idx += 1
+            return true
+        }
+        loop {
+            if (!skip_json_value(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n) {
+                return false
+            }
+            if (bytes[p.idx] == 93u8) {
+                p.idx += 1
+                return true
+            }
+            if (bytes[p.idx] == 44u8) {
+                p.idx += 1
+            } else {
+                return false
+            }
+        }
+    } else if (b == 116u8) {
+        match_literal(bytes, mut p, "true")
+    } else if (b == 102u8) {
+        match_literal(bytes, mut p, "false")
+    } else if (b == 110u8) {
+        match_literal(bytes, mut p, "null")
+    } else if (b == 45u8 || is_digit(b)) {
+        skip_json_number(bytes, mut p)
+    } else {
+        false
+    }
+}
+
+priv fn parse_metadata_object(raw_json: str) -> Option<CardMeta> {
+    let bytes = std.bytes.of_str(raw_json)
+    let n = bytes.len()
+    let p = ParsePos { idx: 0 }
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx >= n || bytes[p.idx] != 123u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes.view_of(), mut p)
+
+    let conversation_id = ""
+    let slot = ""
+    let level = ""
+    let role = ""
+    let status = ""
+
+    if (p.idx < n && bytes[p.idx] == 125u8) {
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx != n) {
+            return .None
+        }
+        return .Some(CardMeta {
+            conversation_id: ""
+            slot: ""
+            level: ""
+            role: ""
+            status: ""
+        })
+    }
+
+    loop {
+        skip_ws(bytes.view_of(), mut p)
+        let key_opt = parse_json_string(bytes.view_of(), mut p)
+        let key = if (key_opt is .Some(k)) { k } else { return .None }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n || bytes[p.idx] != 58u8) {
+            return .None
+        }
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+
+        let val_is_str = p.idx < n && bytes[p.idx] == 34u8
+        if (val_is_str) {
+            if (key == "conversation_id" || key == "slot" || key == "level" || key == "role" || key == "status") {
+                let s_opt = parse_json_string(bytes.view_of(), mut p)
+                let s = if (s_opt is .Some(sv)) { sv } else { return .None }
+                if (key == "conversation_id") {
+                    conversation_id = s
+                } else if (key == "slot") {
+                    slot = s
+                } else if (key == "level") {
+                    level = s
+                } else if (key == "role") {
+                    role = s
+                } else if (key == "status") {
+                    status = s
+                }
+            } else {
+                if (!skip_json_string(bytes.view_of(), mut p)) {
+                    return .None
+                }
+            }
+        } else {
+            if (!skip_json_value(bytes.view_of(), mut p)) {
+                return .None
+            }
+        }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 125u8) {
+            p.idx += 1
+            break
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx != n) {
+        return .None
+    }
+
+    .Some(CardMeta {
+        conversation_id: conversation_id
+        slot: slot
+        level: level
+        role: role
+        status: status
+    })
+}
+
+pub fn parse_request_json(raw_json: str) -> Option<ParsedRequest> {
+    let raw_bytes = std.bytes.of_str(raw_json)
+    let (start, _bom) = strip_bom_bytes(raw_bytes.view_of())
+    let cleaned = if (start > 0) {
+        let s_opt = slice_to_str(raw_bytes.view_of(), start, raw_bytes.len())
+        if (s_opt is .Some(s)) { s } else { return .None }
+    } else {
+        raw_json.clone()
+    }
+
+    let bytes = std.bytes.of_str(cleaned)
+    let n = bytes.len()
+    let p = ParsePos { idx: 0 }
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx >= n || bytes[p.idx] != 123u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes.view_of(), mut p)
+
+    let op = ""
+    let dir = ""
+    let done_dir = ""
+
+    if (p.idx < n && bytes[p.idx] == 125u8) {
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx != n) {
+            return .None
+        }
+        return .Some(ParsedRequest {
+            op: ""
+            dir: ""
+            done_dir: ""
+        })
+    }
+
+    loop {
+        skip_ws(bytes.view_of(), mut p)
+        let key_opt = parse_json_string(bytes.view_of(), mut p)
+        let key = if (key_opt is .Some(k)) { k } else { return .None }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n || bytes[p.idx] != 58u8) {
+            return .None
+        }
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+
+        if (key == "op") {
+            let s_opt = parse_json_string(bytes.view_of(), mut p)
+            if (s_opt is .Some(s)) {
+                op = s
+            } else {
+                return .None
+            }
+        } else if (key == "dir") {
+            if (p.idx < n && bytes[p.idx] == 110u8) {
+                if (!match_literal(bytes.view_of(), mut p, "null")) {
+                    return .None
+                }
+            } else {
+                let s_opt = parse_json_string(bytes.view_of(), mut p)
+                if (s_opt is .Some(s)) {
+                    dir = s
+                } else {
+                    return .None
+                }
+            }
+        } else if (key == "done_dir") {
+            if (p.idx < n && bytes[p.idx] == 110u8) {
+                if (!match_literal(bytes.view_of(), mut p, "null")) {
+                    return .None
+                }
+            } else {
+                let s_opt = parse_json_string(bytes.view_of(), mut p)
+                if (s_opt is .Some(s)) {
+                    done_dir = s
+                } else {
+                    return .None
+                }
+            }
+        } else {
+            if (!skip_json_value(bytes.view_of(), mut p)) {
+                return .None
+            }
+        }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 125u8) {
+            p.idx += 1
+            break
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx != n) {
+        return .None
+    }
+
+    .Some(ParsedRequest {
+        op: op
+        dir: dir
+        done_dir: done_dir
+    })
+}
+
+priv fn path_exists_safe(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn check_done_present(dir: str, done_dir: str, conversation_id: str, slot: str) -> bool needs { std.sys.Fs } {
+    if (!done_dir.is_empty()) {
+        if (!conversation_id.is_empty()) {
+            let p1 = std.path.join(std.path.join(done_dir, conversation_id), "DONE.json")
+            if (path_exists_safe(p1)) {
+                return true
+            }
+        }
+        if (!slot.is_empty()) {
+            let p2 = std.path.join(std.path.join(done_dir, slot), "DONE.json")
+            if (path_exists_safe(p2)) {
+                return true
+            }
+        }
+        if (!conversation_id.is_empty()) {
+            let p3 = std.path.join(done_dir, "${conversation_id}.DONE.json")
+            if (path_exists_safe(p3)) {
+                return true
+            }
+        }
+    }
+    if (!conversation_id.is_empty()) {
+        let p4 = std.path.join(std.path.join(dir, conversation_id), "DONE.json")
+        if (path_exists_safe(p4)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_shift_card_file(name: str) -> bool {
+    let low = to_ascii_lower(name)
+    if (low.ends_with(".staleness") || low.ends_with(".staleness.json") || !low.ends_with(".json")) {
+        false
+    } else {
+        true
+    }
+}
+
+pub fn scan_shift_cards(dir: str, done_dir: str) -> Result<ScanResponse, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .Err("failed to list directory: ${dir}")
+    }
+
+    let cards: Vec<ShiftCardRecord> = []
+    let total_scanned: u64 = 0
+    let active_count: u64 = 0
+    let retired_count: u64 = 0
+    let stale_count: u64 = 0
+    let corrupt_count: u64 = 0
+    let ignored_sidecars: u64 = 0
+
+    for entry in entries {
+        match (entry.kind) {
+            .Dir => {
+                continue
+            }
+            .File => {
+                let name = entry.name.clone()
+                if (!is_shift_card_file(name)) {
+                    ignored_sidecars += 1
+                    continue
+                }
+                total_scanned += 1
+                let full_path = std.path.join(dir, name)
+                let raw_res = try std.sys.Fs.read(full_path)
+                let raw = match (raw_res) {
+                    .Ok(b) => b
+                    .Err(_) => {
+                        corrupt_count += 1
+                        cards.push(ShiftCardRecord {
+                            file_name: name
+                            conversation_id: ""
+                            slot: ""
+                            level: ""
+                            role: ""
+                            status: ""
+                            done_present: false
+                            bom_stripped: false
+                            parse_error: "read_error"
+                        })
+                        continue
+                    }
+                }
+                let (start, bom_stripped) = strip_bom_bytes(raw.view_of())
+                let text_opt = slice_to_str(raw.view_of(), start, raw.len())
+                let text = if (text_opt is .Some(t)) {
+                    t
+                } else {
+                    corrupt_count += 1
+                    cards.push(ShiftCardRecord {
+                        file_name: name
+                        conversation_id: ""
+                        slot: ""
+                        level: ""
+                        role: ""
+                        status: ""
+                        done_present: false
+                        bom_stripped: bom_stripped
+                        parse_error: "invalid_utf8"
+                    })
+                    continue
+                }
+
+                let meta_opt = parse_metadata_object(text)
+                let meta = if (meta_opt is .Some(m)) {
+                    m
+                } else {
+                    corrupt_count += 1
+                    cards.push(ShiftCardRecord {
+                        file_name: name
+                        conversation_id: ""
+                        slot: ""
+                        level: ""
+                        role: ""
+                        status: ""
+                        done_present: false
+                        bom_stripped: bom_stripped
+                        parse_error: "invalid_json"
+                    })
+                    continue
+                }
+
+                let done_present = check_done_present(dir, done_dir, meta.conversation_id, meta.slot)
+                let status_low = to_ascii_lower(meta.status)
+                if (status_low == "active" || status_low == "running" || status_low == "in_progress" || status_low == "in-progress") {
+                    active_count += 1
+                } else if (status_low == "retired" || status_low == "archived" || status_low == "closed") {
+                    retired_count += 1
+                } else if (status_low == "stale" || status_low == "expired" || status_low == "orphaned") {
+                    stale_count += 1
+                }
+
+                cards.push(ShiftCardRecord {
+                    file_name: name
+                    conversation_id: meta.conversation_id
+                    slot: meta.slot
+                    level: meta.level
+                    role: meta.role
+                    status: meta.status
+                    done_present: done_present
+                    bom_stripped: bom_stripped
+                    parse_error: ""
+                })
+            }
+            _ => {
+                continue
+            }
+        }
+    }
+
+    cards.sort_by() { a, b => cmp_str_asc(a.file_name, b.file_name) }
+
+    .Ok(ScanResponse {
+        ok: true
+        backend: "native_blood_s0"
+        op: "scan_shift_cards"
+        total_scanned: total_scanned
+        active_count: active_count
+        retired_count: retired_count
+        stale_count: stale_count
+        corrupt_count: corrupt_count
+        ignored_sidecars: ignored_sidecars
+        cards: cards
+    })
+}
+
+pub fn scan_done_manifests(dir: str) -> Result<DoneScanResponse, str> needs { std.sys.Fs } {
+    let manifests: Vec<DoneManifestRecord> = []
+    let total_scanned: u64 = 0
+    let completed_count: u64 = 0
+    let failed_count: u64 = 0
+    let corrupt_count: u64 = 0
+    let ignored_sidecars: u64 = 0
+
+    let stack: Vec<str> = [""]
+    let visited_root = false
+
+    while (!stack.is_empty()) {
+        let prefix = stack.pop() catch {
+            NotFound { .. } => break
+        }
+        let cur_dir = if (prefix.is_empty()) {
+            dir.clone()
+        } else {
+            std.path.join(dir, prefix)
+        }
+        let entries_res = try std.sys.Fs.list(cur_dir)
+        let entries = match (entries_res) {
+            .Ok(e) => {
+                visited_root = true
+                e
+            }
+            .Err(_) => {
+                if (!visited_root && prefix.is_empty()) {
+                    return .Err("failed to list directory: ${dir}")
+                }
+                continue
+            }
+        }
+
+        for entry in entries {
+            let name = entry.name.clone()
+            let rel = if (prefix.is_empty()) {
+                name.clone()
+            } else {
+                "${prefix}/${name}"
+            }
+            match (entry.kind) {
+                .Dir => {
+                    stack.push(rel)
+                }
+                .File => {
+                    let leaf_low = to_ascii_lower(name)
+                    if (leaf_low != "done.json") {
+                        ignored_sidecars += 1
+                        continue
+                    }
+                    total_scanned += 1
+                    let full_path = std.path.join(cur_dir, name)
+                    let raw_res = try std.sys.Fs.read(full_path)
+                    let raw = match (raw_res) {
+                        .Ok(b) => b
+                        .Err(_) => {
+                            corrupt_count += 1
+                            manifests.push(DoneManifestRecord {
+                                file_name: rel
+                                conversation_id: ""
+                                slot: ""
+                                level: ""
+                                role: ""
+                                status: ""
+                                bom_stripped: false
+                                parse_error: "read_error"
+                            })
+                            continue
+                        }
+                    }
+                    let (start, bom_stripped) = strip_bom_bytes(raw.view_of())
+                    let text_opt = slice_to_str(raw.view_of(), start, raw.len())
+                    let text = if (text_opt is .Some(t)) {
+                        t
+                    } else {
+                        corrupt_count += 1
+                        manifests.push(DoneManifestRecord {
+                            file_name: rel
+                            conversation_id: ""
+                            slot: ""
+                            level: ""
+                            role: ""
+                            status: ""
+                            bom_stripped: bom_stripped
+                            parse_error: "invalid_utf8"
+                        })
+                        continue
+                    }
+
+                    let meta_opt = parse_metadata_object(text)
+                    let meta = if (meta_opt is .Some(m)) {
+                        m
+                    } else {
+                        corrupt_count += 1
+                        manifests.push(DoneManifestRecord {
+                            file_name: rel
+                            conversation_id: ""
+                            slot: ""
+                            level: ""
+                            role: ""
+                            status: ""
+                            bom_stripped: bom_stripped
+                            parse_error: "invalid_json"
+                        })
+                        continue
+                    }
+
+                    let status_low = to_ascii_lower(meta.status)
+                    if (status_low == "completed" || status_low == "done" || status_low == "ok") {
+                        completed_count += 1
+                    } else if (status_low == "failed" || status_low == "error" || status_low == "blocked") {
+                        failed_count += 1
+                    }
+
+                    manifests.push(DoneManifestRecord {
+                        file_name: rel
+                        conversation_id: meta.conversation_id
+                        slot: meta.slot
+                        level: meta.level
+                        role: meta.role
+                        status: meta.status
+                        bom_stripped: bom_stripped
+                        parse_error: ""
+                    })
+                }
+                _ => {
+                    continue
+                }
+            }
+        }
+    }
+
+    manifests.sort_by() { a, b => cmp_str_asc(a.file_name, b.file_name) }
+
+    .Ok(DoneScanResponse {
+        ok: true
+        backend: "native_blood_s0"
+        op: "scan_done_manifests"
+        total_scanned: total_scanned
+        completed_count: completed_count
+        failed_count: failed_count
+        corrupt_count: corrupt_count
+        ignored_sidecars: ignored_sidecars
+        manifests: manifests
+    })
+}

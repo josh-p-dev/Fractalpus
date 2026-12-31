@@ -335,7 +335,9 @@ def verify_packaging_parity_s0(
     extra_files = sorted(k for k in act_map if k not in exp_map)
     drift_details: list[str] = []
 
-    if expected_version and actual_version and expected_version != actual_version:
+    if expected_version and not actual_version:
+        drift_details.append("version_missing")
+    elif expected_version and actual_version and expected_version != actual_version:
         drift_details.append(
             f"version_mismatch:expected={expected_version},actual={actual_version}"
         )
@@ -941,7 +943,9 @@ def audit_native_manifest_surface(
     actual_digests: list[dict[str, str]] = []
 
     artifacts = payload.get("artifacts")
-    if isinstance(artifacts, dict):
+    if "artifacts" in payload and artifacts is not None and not isinstance(artifacts, dict):
+        drift_details.append("native_manifest_invalid_artifacts")
+    elif isinstance(artifacts, dict):
         for name, spec in sorted(artifacts.items()):
             entries_checked += 1
             if not isinstance(spec, dict):
@@ -965,7 +969,9 @@ def audit_native_manifest_surface(
                 )
 
     files_map = payload.get("files")
-    if isinstance(files_map, dict):
+    if "files" in payload and files_map is not None and not isinstance(files_map, dict):
+        drift_details.append("native_manifest_invalid_files")
+    elif isinstance(files_map, dict):
         for rel_path, spec in sorted(files_map.items()):
             entries_checked += 1
             expected_hash = (
@@ -1106,10 +1112,16 @@ def audit_lockfile_surface(
         drift_details.append(f"version_mismatch:expected={exp_version},actual={actual_version}")
 
     hashes_map: dict[str, Any] = {}
-    if isinstance(payload.get("files"), dict):
-        hashes_map.update(payload["files"])
-    if isinstance(payload.get("hashes"), dict):
-        hashes_map.update(payload["hashes"])
+    if "files" in payload and payload["files"] is not None:
+        if isinstance(payload["files"], dict):
+            hashes_map.update(payload["files"])
+        else:
+            drift_details.append("lockfile_invalid_files")
+    if "hashes" in payload and payload["hashes"] is not None:
+        if isinstance(payload["hashes"], dict):
+            hashes_map.update(payload["hashes"])
+        else:
+            drift_details.append("lockfile_invalid_hashes")
 
     expected_digests: list[dict[str, str]] = []
     actual_digests: list[dict[str, str]] = []

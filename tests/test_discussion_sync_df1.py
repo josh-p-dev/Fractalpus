@@ -300,3 +300,77 @@ def test_sync_discussions_and_ingestor_wiring(tmp_path: Path) -> None:
     assert sync_res["rejected_non_owner"] == 1
     assert sync_res["comments"][0]["reason"] == "duplicate"
     assert len(calls) == 1
+
+
+def test_sync_discussions_resolves_repo_slug_from_ops_config(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"github": {"repo": "acme/widget"}}),
+        encoding="utf-8",
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    def runner(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        seen_cmds.append(list(cmd))
+        return _ok_proc(
+            {"data": {"repository": {"discussions": {"nodes": []}}}}
+        )
+
+    res = sync_discussions(
+        repo_root=tmp_path,
+        repo_slug=None,
+        runner=runner,
+        dry_run=True,
+    )
+    assert res["ok"] is True
+    assert res["repo_slug"] == "acme/widget"
+    assert res["accepted_count"] == 0
+    assert seen_cmds
+
+
+def test_sync_discussions_fails_closed_when_repo_slug_missing(tmp_path: Path) -> None:
+    assert fetch_owner_open_discussions(None) == []
+    assert fetch_owner_open_discussions("   ") == []
+
+    res = sync_discussions(
+        repo_root=tmp_path,
+        repo_slug=None,
+        dry_run=True,
+    )
+    assert res["ok"] is False
+    assert res["reason"] == "missing_repo_slug"
+    assert res["repo_slug"] == ""
+    assert res["accepted_count"] == 0
+
+
+def test_cli_sync_discussions_dry_run_without_repo_flag(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "fractalpus.cli",
+            "board",
+            "sync-discussions",
+            "--repo-root",
+            str(tmp_path),
+            "--dry-run",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+    assert "AttributeError" not in proc.stderr
+    assert "AttributeError" not in proc.stdout
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload["reason"] == "missing_repo_slug"

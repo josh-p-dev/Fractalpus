@@ -737,7 +737,7 @@ class PlannerCouncilEngine:
             daily_budget_usd=None,
             auto_provider_routing=True,
             fail_open=True,
-            timeout_s=llm_timeout,
+            timeout_seconds=llm_timeout,
         )
         messages = [
             {"role": "system", "content": system_prompt},

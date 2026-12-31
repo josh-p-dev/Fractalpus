@@ -230,7 +230,14 @@ def resolve_repo_scoped_parent_cid(
         if isinstance(raw_l0, str):
             candidate_cid = raw_l0.strip()
         elif isinstance(raw_l0, Mapping):
-            candidate_cid = str(raw_l0.get("cid") or raw_l0.get("conversation_id") or "").strip()
+            if _card_has_repo_binding(raw_l0) and not _card_matches_repo_key(
+                raw_l0, target_repo_key
+            ):
+                candidate_cid = ""
+            else:
+                candidate_cid = str(
+                    raw_l0.get("cid") or raw_l0.get("conversation_id") or ""
+                ).strip()
 
         if candidate_cid:
             card = cards_by_cid.get(candidate_cid)
@@ -458,8 +465,11 @@ def enroll_repo(
 
     Zero invented repo caps: any number of repositories may be enrolled.
     """
+    raw_repo_str = str(repo_dir).strip() if repo_dir is not None else ""
+    if not raw_repo_str:
+        raise ValueError("repo_dir must be a non-empty path")
     paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
-    resolved_repo = Path(repo_dir).expanduser().resolve()
+    resolved_repo = Path(raw_repo_str).expanduser().resolve()
     key = _normalize_repo_key(resolved_repo)
     now = utc_iso()
 
@@ -1328,11 +1338,15 @@ class MultiRepoAutopilotHub:
                     self._next_due.pop(pruned_key, None)
         repos = list_enrolled_repos(state_path=self.paths["state"], hub_dir=self.paths["dir"])
         active_keys = {_normalize_repo_key(r["repo_dir"]) for r in repos if r.get("repo_dir")}
-        # Prune cached supervisors for unenrolled repos to free RAM
+        # Prune cached supervisors and fault streaks for unenrolled repos to free RAM
         for stale_key in list(self._supervisors.keys()):
             if stale_key not in active_keys:
                 self._supervisors.pop(stale_key, None)
                 self._next_due.pop(stale_key, None)
+                self._repo_fault_streaks.pop(stale_key, None)
+        for stale_key in list(self._repo_fault_streaks.keys()):
+            if stale_key not in active_keys:
+                self._repo_fault_streaks.pop(stale_key, None)
 
         now = time.monotonic()
         receipts: list[dict[str, Any]] = []
@@ -1445,6 +1459,8 @@ class MultiRepoAutopilotHub:
                 "duration_ms": round(duration_ms, 3),
                 "error_count": len(errors),
                 "fault_streak": fault_streak,
+                "backoff_active": fault_streak > 0,
+                "next_delay_s": round(next_delay, 3),
                 "timed_out": timed_out,
             }
             if rsi_flywheel_receipt is not None:

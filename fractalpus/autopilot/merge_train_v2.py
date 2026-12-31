@@ -1107,12 +1107,14 @@ _TRANSIENT_FAILURE_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _is_executed_success_check(check: dict[str, Any]) -> bool:
+def _is_executed_success_check(check: Any) -> bool:
     """Return True ONLY when a check actually executed and concluded SUCCESS (not SKIPPED/NEUTRAL)."""
+    if not isinstance(check, Mapping):
+        return False
     if "state" in check and "conclusion" not in check:
-        return str(check.get("state") or "").upper() == "SUCCESS"
-    status = str(check.get("status") or "").upper()
-    conclusion = str(check.get("conclusion") or "").upper()
+        return str(check.get("state") or "").strip().upper() == "SUCCESS"
+    status = str(check.get("status") or "").strip().upper()
+    conclusion = str(check.get("conclusion") or "").strip().upper()
     if status and status != "COMPLETED":
         return False
     return conclusion == "SUCCESS"
@@ -1251,23 +1253,27 @@ def _check_name(check: dict[str, Any]) -> str:
     return str(check.get("name") or check.get("context") or "").strip()
 
 
-def _classify_status_check(check: dict[str, Any]) -> str:
+def _classify_status_check(check: Any) -> str:
     """Return 'green', 'pending', or 'failed' for a GitHub statusCheckRollup entry."""
+    if not isinstance(check, Mapping):
+        return "failed"
     # StatusContext uses 'state'; CheckRun uses 'status' + 'conclusion'
     if "state" in check and "conclusion" not in check:
-        state = str(check.get("state") or "").upper()
+        state = str(check.get("state") or "").strip().upper()
         if state == "SUCCESS":
             return "green"
         if state in ("PENDING", "EXPECTED", ""):
             return "pending"
         return "failed"
 
-    status = str(check.get("status") or "").upper()
-    conclusion = str(check.get("conclusion") or "").upper()
+    status = str(check.get("status") or "").strip().upper()
+    conclusion = str(check.get("conclusion") or "").strip().upper()
     if status and status != "COMPLETED":
         return "pending"
     if conclusion in GREEN_CHECK_CONCLUSIONS:
         return "green"
+    if status == "COMPLETED" and not conclusion:
+        return "failed"
     if not conclusion:
         return "pending"
     return "failed"

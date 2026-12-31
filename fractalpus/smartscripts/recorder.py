@@ -18,6 +18,7 @@ import copy
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -138,6 +139,11 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(AWS_SECRET(?:_ACCESS_KEY)?\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
     (re.compile(r"(?i)\b([A-Z0-9_]*(?:_TOKEN|_KEY|_SECRET)\s*=\s*)[^\s'\"]+"), r"\1REDACTED"),
     (re.compile(r"(?i)\b(password\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
+    # Bucket-A privacy: redact machine-local home directory usernames (Windows/macOS/Linux)
+    (re.compile(r"(?i)([A-Za-z]:\\Users\\)[^\\/'\"\s]+"), r"\1<LOCAL_USER>"),
+    (re.compile(r"(?i)([A-Za-z]:/Users/)[^\\/'\"\s]+"), r"\1<LOCAL_USER>"),
+    (re.compile(r"(/Users/)[^/'\"\s]+"), r"\1<LOCAL_USER>"),
+    (re.compile(r"(/home/)[^/'\"\s]+"), r"\1<LOCAL_USER>"),
 )
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:token|key|secret|password|passwd|auth|authorization|api_key|apikey|access_key|aws_secret)$"
@@ -282,6 +288,15 @@ def _validate_exact_int(value: Any, name: str, *, min_value: int | None = None) 
     if min_value is not None and value < min_value:
         raise ValueError(f"{name} must be >= {min_value}, got {value}")
     return value
+
+
+def _validate_finite_non_negative_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a non-bool finite number >= 0, got {value!r}")
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    return number
 
 
 def _validate_unit_interval_float(value: Any, name: str) -> float:
@@ -442,6 +457,8 @@ def emit_capability_ledger_event(
     provenance: str = PROVENANCE_LIVE,
 ) -> dict[str, Any]:
     """Validate and atomically append a capability ledger event to ``ledger_path``."""
+    if not isinstance(capability_id, str) or not capability_id.strip():
+        raise ValueError("capability_id must be a non-empty string")
     allowed_states = CAPABILITY_LEDGER_STATES | CAPABILITY_LEDGER_EXTENSION_STATES
     if state not in allowed_states:
         raise ValueError(
@@ -453,17 +470,18 @@ def emit_capability_ledger_event(
             f"Invalid provenance {provenance!r}; "
             f"expected one of {sorted(VALID_PROVENANCES)}"
         )
+    safe_detail = _redact_obj(copy.deepcopy(detail)) if detail is not None else {}
     record: dict[str, Any] = {
         "schema_version": "1.0",
         "timestamp_utc": _utc_now_iso(),
         "event_id": str(event_id) if event_id is not None else uuid.uuid4().hex,
-        "execution_id": str(execution_id) if execution_id is not None else "",
+        "execution_id": _redact_text(str(execution_id)) if execution_id is not None else "",
         "parent_event_id": str(parent_event_id) if parent_event_id is not None else None,
-        "capability_id": str(capability_id),
-        "kind": str(kind),
+        "capability_id": _redact_text(capability_id.strip()),
+        "kind": _redact_text(str(kind)),
         "state": str(state),
         "provenance": str(provenance),
-        "detail": copy.deepcopy(detail) if detail is not None else {},
+        "detail": safe_detail,
     }
     atomic_append_jsonl(ledger_path, record)
     return record
@@ -577,7 +595,12 @@ def emit_faculty_feedback_event(
     if verdict is not None:
         merged_detail["verdict"] = str(verdict)
     if score is not None:
-        merged_detail["score"] = score
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            raise ValueError(f"score must be a non-bool finite number, got {score!r}")
+        score_f = float(score)
+        if not math.isfinite(score_f):
+            raise ValueError(f"score must be finite, got {score!r}")
+        merged_detail["score"] = score_f
     if comment is not None:
         merged_detail["comment"] = str(comment)
     if faculty_id is not None:
@@ -676,24 +699,45 @@ class RecordedStep:
     def from_dict(cls, data: dict[str, Any]) -> RecordedStep:
         if not isinstance(data, dict):
             raise ValueError("RecordedStep must be a dict")
+        for req_key in ("step_index", "step_kind", "modality", "action"):
+            if req_key not in data:
+                raise ValueError(f"RecordedStep missing required key: {req_key!r}")
+        raw_params = data.get("params")
+        if raw_params is not None and not isinstance(raw_params, Mapping):
+            raise ValueError("RecordedStep 'params' must be a mapping when provided")
+        raw_outputs = data.get("outputs")
+        if raw_outputs is not None and not isinstance(raw_outputs, Mapping):
+            raise ValueError("RecordedStep 'outputs' must be a mapping when provided")
+        step_index = _validate_exact_int(data["step_index"], "step_index", min_value=0)
+        exit_code = _validate_exact_int(data.get("exit_code", 0), "exit_code")
+        expected_exit_code = _validate_exact_int(
+            data.get("expected_exit_code", 0), "expected_exit_code"
+        )
+        latency_ms = _validate_finite_non_negative_float(
+            data.get("latency_ms", 0.0), "latency_ms"
+        )
+        tokens_used = _validate_exact_int(
+            data.get("tokens_used", 0), "tokens_used", min_value=0
+        )
+        attempt = _validate_exact_int(data.get("attempt", 1), "attempt", min_value=1)
         return cls(
-            step_index=int(data["step_index"]),
+            step_index=step_index,
             step_kind=str(data["step_kind"]),
             modality=str(data["modality"]),
             action=str(data["action"]),
-            params=copy.deepcopy(data.get("params") or {}),
-            exit_code=int(data.get("exit_code", 0)),
-            expected_exit_code=int(data.get("expected_exit_code", 0)),
+            params=copy.deepcopy(dict(raw_params)) if raw_params is not None else {},
+            exit_code=exit_code,
+            expected_exit_code=expected_exit_code,
             started_at_utc=str(data.get("started_at_utc", "")),
             ended_at_utc=str(data.get("ended_at_utc", "")),
-            latency_ms=float(data.get("latency_ms", 0.0)),
+            latency_ms=latency_ms,
             stdout=str(data.get("stdout", "")),
             stderr=str(data.get("stderr", "")),
             stdout_sha256=str(data.get("stdout_sha256", "")),
-            outputs=copy.deepcopy(data.get("outputs") or {}),
-            tokens_used=int(data.get("tokens_used", 0)),
+            outputs=copy.deepcopy(dict(raw_outputs)) if raw_outputs is not None else {},
+            tokens_used=tokens_used,
             succeeded=bool(data.get("succeeded", True)),
-            attempt=int(data.get("attempt", 1)),
+            attempt=attempt,
         )
 
 
@@ -734,19 +778,37 @@ class RecordedTrajectory:
     def from_dict(cls, data: dict[str, Any]) -> RecordedTrajectory:
         if not isinstance(data, dict):
             raise ValueError("RecordedTrajectory must be a dict")
+        for req_key in ("trajectory_id", "workflow_name", "verification"):
+            if req_key not in data:
+                raise ValueError(f"RecordedTrajectory missing required key: {req_key!r}")
+        raw_inputs = data.get("inputs")
+        if raw_inputs is not None and not isinstance(raw_inputs, Mapping):
+            raise ValueError("RecordedTrajectory 'inputs' must be a mapping when provided")
+        raw_outputs = data.get("outputs")
+        if raw_outputs is not None and not isinstance(raw_outputs, Mapping):
+            raise ValueError("RecordedTrajectory 'outputs' must be a mapping when provided")
+        raw_steps = data.get("steps")
+        if raw_steps is not None and not isinstance(raw_steps, list):
+            raise ValueError("RecordedTrajectory 'steps' must be a list when provided")
+        total_latency_ms = _validate_finite_non_negative_float(
+            data.get("total_latency_ms", 0.0), "total_latency_ms"
+        )
+        total_tokens = _validate_exact_int(
+            data.get("total_tokens", 0), "total_tokens", min_value=0
+        )
         return cls(
             trajectory_id=str(data["trajectory_id"]),
             workflow_name=str(data["workflow_name"]),
-            inputs=copy.deepcopy(data.get("inputs") or {}),
-            steps=[RecordedStep.from_dict(s) for s in data.get("steps") or []],
-            outputs=copy.deepcopy(data.get("outputs") or {}),
+            inputs=copy.deepcopy(dict(raw_inputs)) if raw_inputs is not None else {},
+            steps=[RecordedStep.from_dict(s) for s in (raw_steps or [])],
+            outputs=copy.deepcopy(dict(raw_outputs)) if raw_outputs is not None else {},
             verification=VerificationReceipt.from_dict(data["verification"]),
             provenance=str(data.get("provenance", "")),
             source_tier=str(data.get("source_tier", "system2_llm")),
             started_at_utc=str(data.get("started_at_utc", "")),
             ended_at_utc=str(data.get("ended_at_utc", "")),
-            total_latency_ms=float(data.get("total_latency_ms", 0.0)),
-            total_tokens=int(data.get("total_tokens", 0)),
+            total_latency_ms=total_latency_ms,
+            total_tokens=total_tokens,
             timestamp_utc=str(data.get("timestamp_utc", "")),
         )
 

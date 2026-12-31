@@ -279,11 +279,7 @@ def sanitize_external_text(
         cleaned = _apply_rule(cleaned, category, rule_id, pattern, detections)
 
     normalized = re.sub(r"\s+", " ", cleaned).strip()
-    limit = (
-        0
-        if isinstance(max_chars, bool) or not isinstance(max_chars, int)
-        else max(0, max_chars)
-    )
+    limit = 0 if type(max_chars) is not int else max(0, max_chars)
     truncated = len(normalized) > limit
     if truncated:
         normalized = normalized[:limit].rstrip()

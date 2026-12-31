@@ -108,7 +108,10 @@ def load_fleet_repos(
     if registry_path is not None:
         reg_path = Path(registry_path)
         if reg_path.is_file():
-            parsed = json.loads(reg_path.read_text(encoding="utf-8"))
+            try:
+                parsed = json.loads(reg_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                parsed = None
             entries: Any = parsed.get("repos", []) if isinstance(parsed, dict) else parsed
             if isinstance(entries, list):
                 for entry in entries:
@@ -188,6 +191,24 @@ def audit_repo_convergence(
     root = Path(repo_path)
     norm_target = normalize_version(target_version)
     errors: list[str] = []
+
+    if not root.is_dir():
+        errors.append(f"repository directory does not exist: {root}")
+        return {
+            "repo": str(root),
+            "ok": False,
+            "repo_exists": False,
+            "remediation_status": "remediation_required",
+            "wheel_version": None,
+            "plugin_version": None,
+            "version_drift": True,
+            "plugin_manifest_drift": True,
+            "cli_ok": False,
+            "script_import_warnings": [],
+            "nul_corrupted_files": [],
+            "remediation_actions": ["verify_repo_path"],
+            "errors": errors,
+        }
 
     # 1. Wheel version parity.
     wheel_version: str | None = None
@@ -295,6 +316,7 @@ def audit_repo_convergence(
     result: dict[str, Any] = {
         "repo": str(root),
         "ok": ok,
+        "repo_exists": True,
         "remediation_status": "converged" if ok else "remediation_required",
         "wheel_version": wheel_version,
         "plugin_version": plugin_version,

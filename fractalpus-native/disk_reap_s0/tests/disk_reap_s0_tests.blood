@@ -154,3 +154,175 @@ test "json request parsing for self_test and plan" {
     let bad = parse_request_json("{bad json")
     assert(bad is .None)
 }
+
+test "empty path and empty name fail closed even with wildcard pattern" {
+    let entries: Vec<Entry> = [
+        Entry {
+            path: ""
+            name: "pytest-empty-path"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 512
+        },
+        Entry {
+            path: "/tmp/pytest-empty-name"
+            name: ""
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 512
+        }
+    ]
+    let req = PlanRequest {
+        op: "plan"
+        now_ts: 50000.0
+        max_age_sec: 21600.0
+        patterns: ["*"]
+        protected_paths: []
+        entries: entries
+    }
+    let resp = classify_plan(req)
+    assert(resp.ok)
+    assert(resp.reap_candidates.len() == 0)
+    assert(resp.preserved.len() == 2)
+    assert(resp.reclaimable_bytes == 0)
+    assert(resp.reasons[0].decision == "preserve")
+    assert(resp.reasons[0].reason == "malformed_entry")
+    assert(resp.reasons[1].decision == "preserve")
+    assert(resp.reasons[1].reason == "malformed_entry")
+}
+
+test "invalid timestamps fail closed as preserve" {
+    let entries: Vec<Entry> = [
+        Entry {
+            path: "/tmp/pytest-future"
+            name: "pytest-future"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 60000.0
+            size_bytes: 100
+        },
+        Entry {
+            path: "/tmp/pytest-neg-mtime"
+            name: "pytest-neg-mtime"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: -10.0
+            size_bytes: 200
+        }
+    ]
+    let req = PlanRequest {
+        op: "plan"
+        now_ts: 50000.0
+        max_age_sec: 21600.0
+        patterns: ["pytest-*"]
+        protected_paths: []
+        entries: entries
+    }
+    let resp = classify_plan(req)
+    assert(resp.reap_candidates.len() == 0)
+    assert(resp.preserved.len() == 2)
+    assert(resp.reclaimable_bytes == 0)
+    assert(resp.reasons[0].decision == "preserve")
+    assert(resp.reasons[0].reason == "invalid_timestamp")
+    assert(resp.reasons[1].decision == "preserve")
+    assert(resp.reasons[1].reason == "invalid_timestamp")
+
+    let neg_now_entries: Vec<Entry> = [
+        Entry {
+            path: "/tmp/pytest-neg-now"
+            name: "pytest-neg-now"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 300
+        }
+    ]
+    let neg_now_req = PlanRequest {
+        op: "plan"
+        now_ts: -5.0
+        max_age_sec: 21600.0
+        patterns: ["pytest-*"]
+        protected_paths: []
+        entries: neg_now_entries
+    }
+    let neg_now_resp = classify_plan(neg_now_req)
+    assert(neg_now_resp.reap_candidates.len() == 0)
+    assert(neg_now_resp.preserved.len() == 1)
+    assert(neg_now_resp.reclaimable_bytes == 0)
+    assert(neg_now_resp.reasons[0].decision == "preserve")
+    assert(neg_now_resp.reasons[0].reason == "invalid_timestamp")
+}
+
+test "malformed empty json entry fails closed with zero false delete" {
+    let r = parse_request_json("{\"op\":\"plan\",\"now_ts\":50000.0,\"max_age_sec\":21600,\"patterns\":[\"*\"],\"protected_paths\":[],\"entries\":[{}]}")
+    assert(r is .Some(_))
+    if (r is .Some(req)) {
+        let resp = classify_plan(req)
+        assert(resp.ok)
+        assert(resp.reap_candidates.len() == 0)
+        assert(resp.preserved.len() == 1)
+        assert(resp.reclaimable_bytes == 0)
+        assert(resp.reasons[0].decision == "preserve")
+        assert(resp.reasons[0].reason == "malformed_entry")
+    }
+}
+
+test "protected path overlap handles exact parent child and mixed case slashes" {
+    let entries: Vec<Entry> = [
+        Entry {
+            path: "Work\\Exact\\pytest-1"
+            name: "pytest-1"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 100
+        },
+        Entry {
+            path: "Work\\Parent\\Child\\pytest-2"
+            name: "pytest-2"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 200
+        },
+        Entry {
+            path: "Work\\Container\\pytest-3"
+            name: "pytest-3"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 300
+        }
+    ]
+    let prot: Vec<str> = [
+        "work/exact/PYTEST-1/",
+        "work/parent",
+        "WORK/CONTAINER/pytest-3/nested"
+    ]
+    let req = PlanRequest {
+        op: "plan"
+        now_ts: 50000.0
+        max_age_sec: 21600.0
+        patterns: ["pytest-*"]
+        protected_paths: prot
+        entries: entries
+    }
+    let resp = classify_plan(req)
+    assert(resp.ok)
+    assert(resp.reap_candidates.len() == 0)
+    assert(resp.preserved.len() == 3)
+    assert(resp.reclaimable_bytes == 0)
+    assert(resp.reasons[0].reason == "protected_worktree")
+    assert(resp.reasons[1].reason == "protected_worktree")
+    assert(resp.reasons[2].reason == "protected_worktree")
+}

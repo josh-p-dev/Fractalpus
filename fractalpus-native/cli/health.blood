@@ -90,6 +90,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "bus_envelope_lint_s0",
         "pheromone_decay_s0",
         "lease_reap_s0",
+        "headroom_s0",
         "sys_ffi",
         "cli",
     ]

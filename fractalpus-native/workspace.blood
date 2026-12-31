@@ -72,6 +72,7 @@ Workspace {
     "epoch_stamp_s0",
     "sniper_scope_s0",
     "headroom_s0",
+    "surface_id_s0",
   ],
   toolchain: "0.0.23",
 }

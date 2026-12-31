@@ -66,6 +66,7 @@ Package {
         Dep { name: "epoch_stamp_s0", source: .Path { path: "../epoch_stamp_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "sniper_scope_s0", source: .Path { path: "../sniper_scope_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "headroom_s0", source: .Path { path: "../headroom_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "surface_id_s0", source: .Path { path: "../surface_id_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

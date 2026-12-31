@@ -802,3 +802,12 @@ test "live daemon refuses service overrides and commits only to its configured s
         assert !other_exists
     }
 }
+
+test "hub_run adaptive idle backoff schedule" {
+    assert next_hub_backoff_ms(250u64, 0u64, true) == 250u64
+    assert next_hub_backoff_ms(250u64, 1u64, true) == 5000u64
+    assert next_hub_backoff_ms(250u64, 2u64, true) == 30000u64
+    assert next_hub_backoff_ms(250u64, 3u64, true) == 60000u64
+    assert next_hub_backoff_ms(250u64, 9u64, true) == 60000u64
+    assert next_hub_backoff_ms(100u64, 3u64, false) == 100u64
+}

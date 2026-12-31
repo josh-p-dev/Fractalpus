@@ -1520,3 +1520,12 @@ test "live_run_silent_stdout_stderr_exit_stdin_timeout" {
         }
     }
 }
+
+test "live_set_background_priority" {
+    provide { RawSys } {
+        let out_err: Vec<i64> = Vec.filled(1, 0)
+        let rc = RawSys.set_background_priority(mut out_err)
+        assert rc == 0
+        assert out_err[0] == 0
+    }
+}

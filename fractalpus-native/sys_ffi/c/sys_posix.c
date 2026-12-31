@@ -1071,3 +1071,18 @@ int32_t fp_sys_run_silent(
     if (out_err && out_err_len >= 1) *out_err = ENOSYS;
     return -1;
 }
+
+int32_t fp_sys_set_background_priority(int64_t *out_err, size_t out_err_len) {
+    if (!out_err || out_err_len < 1) return -1;
+    *out_err = 0;
+    if (setpriority(PRIO_PROCESS, 0, 10) != 0) {
+        int saved = errno;
+        if (saved == EACCES || saved == EPERM) {
+            /* Safe no-op fallback when unprivileged/restricted. */
+            return 0;
+        }
+        *out_err = (int64_t)saved;
+        return -1;
+    }
+    return 0;
+}

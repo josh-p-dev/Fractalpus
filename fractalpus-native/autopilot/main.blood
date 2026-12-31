@@ -13,6 +13,35 @@ priv struct CliErrorReceipt {
     pub error: str,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct HubRunReceipt {
+    pub ok: bool,
+    pub command: str,
+    pub backend: str,
+    pub once: bool,
+    pub ticks_completed: u64,
+    pub idle_streak: u64,
+    pub next_backoff_ms: u64,
+    pub background_priority_applied: bool,
+    pub idle_backoff: bool,
+    pub active_interval_ms: u64,
+}
+
+/// Adaptive idle backoff schedule for `autopilot hub-run`:
+/// active (default 250ms) -> 5s -> 30s -> 60s when idle.
+pub fn next_hub_backoff_ms(active_interval_ms: u64, idle_streak: u64, use_idle_backoff: bool) -> u64 {
+    if !use_idle_backoff || idle_streak == 0u64 {
+        return active_interval_ms
+    }
+    if idle_streak == 1u64 {
+        5000u64
+    } else if idle_streak == 2u64 {
+        30000u64
+    } else {
+        60000u64
+    }
+}
+
 priv fn parse_i64_arg(s: str, fallback: i64) -> i64 {
     try {
         std.num.parse_i64(s)?
@@ -999,6 +1028,147 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
         let wt_json = encode_worktree_scan_json(wt_res)
         write_stdout_line(encode_autopilot_tick_json(dry_run, hb_json, wt_json, all_ok, elapsed_ms, now_sec))
         return if all_ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "hub-run" {
+        let once = false
+        let idle_backoff = true
+        let active_interval_ms: u64 = 250u64
+        let max_ticks: u64 = 0u64
+        let apply_priority = true
+        let registry_path: str = ""
+        let shifts_dir: str = ""
+        let inbox_dir: str = ""
+
+        let i: u64 = 1
+        while i < args.len() {
+            let flag = args[i]
+            if flag == "--once" {
+                once = true
+                i += 1
+                continue
+            } else if flag == "--idle-backoff" {
+                idle_backoff = true
+                i += 1
+                continue
+            } else if flag == "--no-idle-backoff" {
+                idle_backoff = false
+                i += 1
+                continue
+            } else if flag == "--no-priority" {
+                apply_priority = false
+                i += 1
+                continue
+            } else if i + 1 < args.len() {
+                let val = args[i + 1]
+                if flag == "--interval" {
+                    let parsed = parse_u64_arg(val, active_interval_ms)
+                    active_interval_ms = if parsed > 0u64 { parsed } else { 250u64 }
+                    i += 2
+                    continue
+                } else if flag == "--max-ticks" {
+                    max_ticks = parse_u64_arg(val, max_ticks)
+                    i += 2
+                    continue
+                } else if flag == "--registry" {
+                    registry_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--shifts-dir" {
+                    shifts_dir = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--inbox-dir" {
+                    inbox_dir = val.clone()
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+
+        let priority_applied = if apply_priority {
+            let prio_err: Vec<i64> = Vec.filled(1, 0)
+            let prio_rc = RawSys.set_background_priority(mut prio_err)
+            prio_rc == 0
+        } else {
+            false
+        }
+
+        let target_ticks = if once { 1u64 } else { max_ticks }
+        let ticks_completed: u64 = 0u64
+        let idle_streak: u64 = 0u64
+
+        while true {
+            let had_activity = false
+            if !registry_path.is_empty() {
+                let exists = std.sys.Fs.exists(registry_path) catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if exists {
+                    let read_ok = try {
+                        let _ = std.sys.Fs.read_text(registry_path)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("hub_run_registry_read_io_error")
+                            false
+                        },
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("hub_run_registry_read_malformed")
+                            false
+                        },
+                    }
+                    if read_ok {
+                        had_activity = true
+                    }
+                }
+            }
+            if !shifts_dir.is_empty() && !inbox_dir.is_empty() {
+                let now_sec: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+                let hb = scan_shifts(shifts_dir, inbox_dir, now_sec, 120, 240, "") catch {
+                    std.sys.IoError { .. } => ScanReceipt {
+                        ok: false,
+                        scanned_cards: 0,
+                        waiting_parents_protected: 0,
+                        post_child_done_grace_protected: 0,
+                        standing_by_protected: 0,
+                        nudged_120s: 0,
+                        alerted_240s: 0,
+                        false_reaps: 0,
+                        actions: [],
+                    },
+                }
+                if hb.nudged_120s > 0u64 || hb.alerted_240s > 0u64 {
+                    had_activity = true
+                }
+            }
+
+            ticks_completed += 1u64
+            if had_activity {
+                idle_streak = 0u64
+            } else {
+                idle_streak += 1u64
+            }
+
+            let backoff_ms = next_hub_backoff_ms(active_interval_ms, idle_streak, idle_backoff)
+            if target_ticks > 0u64 && ticks_completed >= target_ticks {
+                write_stdout_line(std.json.encode(HubRunReceipt {
+                    ok: true,
+                    command: "hub-run",
+                    backend: "blood_native",
+                    once: once,
+                    ticks_completed: ticks_completed,
+                    idle_streak: idle_streak,
+                    next_backoff_ms: backoff_ms,
+                    background_priority_applied: priority_applied,
+                    idle_backoff: idle_backoff,
+                    active_interval_ms: active_interval_ms,
+                }))
+                return 0u8
+            }
+            std.time.sleep(std.time.millis(backoff_ms.to_i64()))
+        }
     }
 
     write_cli_error("unknown_subcommand")

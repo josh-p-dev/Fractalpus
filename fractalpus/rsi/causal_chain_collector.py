@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Proof crucible collector consumed by fractalpus.crucibles.rsi_60m_compounding_proof; live runtime seam emitters wired separately expiry=2027-06-30
 """Pure-stdlib fail-closed collector for real RSI scar causal chains.
 
 Reads real observed scars and causal-chain receipts from `.ops/rsi/` artifacts,

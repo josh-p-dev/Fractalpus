@@ -18,6 +18,37 @@ SCHEMA_CONTRACT = "DecisionContractV1"
 SCHEMA_EFFECT = "DecisionEffectV1"
 
 _WRITE_LOCK = threading.Lock()
+_READ_LOCK = threading.Lock()
+
+
+@dataclass
+class _LedgerCursorState:
+    """Incremental append-only read cursor for a JSONL ledger file."""
+
+    inode: int = 0
+    size: int = 0
+    mtime_ns: int = 0
+    offset: int = 0
+    total_lines: int = 0
+    corrupt_lines: int = 0
+    contracts: list[dict[str, Any]] = field(default_factory=list)
+    effects: list[dict[str, Any]] = field(default_factory=list)
+    contracts_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
+    latest_effect_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
+    joined_cache: dict[str, Any] | None = None
+    last_read_mode: str = "full"  # "full" | "incremental" | "cached"
+
+
+_LEDGER_CACHE: dict[str, _LedgerCursorState] = {}
+
+
+def reset_decision_ledger_cache(path: Path | str | None = None) -> None:
+    """Clear incremental read cache for one ledger path or all paths."""
+    with _READ_LOCK:
+        if path is None:
+            _LEDGER_CACHE.clear()
+        else:
+            _LEDGER_CACHE.pop(str(Path(path).resolve(strict=False)), None)
 
 
 def _utc_now_iso() -> str:
@@ -456,64 +487,11 @@ def _classify_record(raw: dict[str, Any]) -> str | None:
     return None
 
 
-def join_decision_ledger(
-    ops_dir: Path | str | None = None,
-    *,
-    ledger_path: Path | str | None = None,
-) -> dict[str, Any]:
-    """Read and join ``DecisionContractV1`` and ``DecisionEffectV1`` records by ``decision_id``."""
-    target = resolve_decision_ledger_path(ops_dir, ledger_path=ledger_path)
-
-    total_lines = 0
-    corrupt_lines = 0
-    contracts: list[dict[str, Any]] = []
-    effects: list[dict[str, Any]] = []
-    contracts_by_id: dict[str, dict[str, Any]] = {}
-    latest_effect_by_id: dict[str, dict[str, Any]] = {}
-
-    if target.is_file():
-        with target.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                total_lines += 1
-                try:
-                    raw = json.loads(stripped, parse_constant=_reject_json_constant)
-                except ValueError:
-                    corrupt_lines += 1
-                    continue
-                if not isinstance(raw, dict):
-                    corrupt_lines += 1
-                    continue
-                decision_id = _clean_str(raw.get("decision_id"))
-                if not decision_id:
-                    corrupt_lines += 1
-                    continue
-                kind = _classify_record(raw)
-                if kind == "contract":
-                    try:
-                        normalized = DecisionContractV1.from_dict(raw).to_dict()
-                    except ValueError:
-                        corrupt_lines += 1
-                        continue
-                    contracts.append(normalized)
-                    contracts_by_id[decision_id] = normalized
-                elif kind == "effect":
-                    try:
-                        normalized = DecisionEffectV1.from_dict(raw).to_dict()
-                    except ValueError:
-                        corrupt_lines += 1
-                        continue
-                    effects.append(normalized)
-                    latest_effect_by_id[decision_id] = normalized
-                else:
-                    corrupt_lines += 1
-
+def _build_joined_payload(target: Path, state: _LedgerCursorState) -> dict[str, Any]:
     joined: list[dict[str, Any]] = []
     pending_contracts: list[dict[str, Any]] = []
-    for decision_id, contract in contracts_by_id.items():
-        effect = latest_effect_by_id.get(decision_id)
+    for decision_id, contract in state.contracts_by_id.items():
+        effect = state.latest_effect_by_id.get(decision_id)
         if effect is None:
             pending_contracts.append(contract)
             continue
@@ -530,24 +508,137 @@ def join_decision_ledger(
         )
 
     orphaned_effects = [
-        effect for decision_id, effect in latest_effect_by_id.items() if decision_id not in contracts_by_id
+        effect
+        for decision_id, effect in state.latest_effect_by_id.items()
+        if decision_id not in state.contracts_by_id
     ]
 
     return {
         "ledger_path": str(target),
-        "total_lines": total_lines,
-        "corrupt_lines": corrupt_lines,
-        "contracts_count": len(contracts),
-        "effects_count": len(effects),
+        "total_lines": state.total_lines,
+        "corrupt_lines": state.corrupt_lines,
+        "contracts_count": len(state.contracts),
+        "effects_count": len(state.effects),
         "joined_count": len(joined),
         "pending_contracts_count": len(pending_contracts),
         "orphaned_effects_count": len(orphaned_effects),
-        "contracts": contracts,
-        "effects": effects,
+        "contracts": list(state.contracts),
+        "effects": list(state.effects),
         "joined": joined,
         "pending_contracts": pending_contracts,
         "orphaned_effects": orphaned_effects,
     }
+
+
+def _ingest_ledger_line(raw_line: str, state: _LedgerCursorState) -> None:
+    stripped = raw_line.strip()
+    if not stripped:
+        return
+    state.total_lines += 1
+    try:
+        raw = json.loads(stripped, parse_constant=_reject_json_constant)
+    except ValueError:
+        state.corrupt_lines += 1
+        return
+    if not isinstance(raw, dict):
+        state.corrupt_lines += 1
+        return
+    decision_id = _clean_str(raw.get("decision_id"))
+    if not decision_id:
+        state.corrupt_lines += 1
+        return
+    kind = _classify_record(raw)
+    if kind == "contract":
+        try:
+            normalized = DecisionContractV1.from_dict(raw).to_dict()
+        except ValueError:
+            state.corrupt_lines += 1
+            return
+        state.contracts.append(normalized)
+        state.contracts_by_id[decision_id] = normalized
+    elif kind == "effect":
+        try:
+            normalized = DecisionEffectV1.from_dict(raw).to_dict()
+        except ValueError:
+            state.corrupt_lines += 1
+            return
+        state.effects.append(normalized)
+        state.latest_effect_by_id[decision_id] = normalized
+    else:
+        state.corrupt_lines += 1
+
+
+def join_decision_ledger(
+    ops_dir: Path | str | None = None,
+    *,
+    ledger_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Read and join ``DecisionContractV1`` and ``DecisionEffectV1`` records by ``decision_id``.
+
+    Uses an O(1) incremental append-only cursor keyed by ``(inode, size, mtime_ns, offset)``
+    so unchanged ledgers are served without re-reading the file and appended records are
+    parsed incrementally. Truncation or file rotation resets the cursor cleanly.
+    """
+    target = resolve_decision_ledger_path(ops_dir, ledger_path=ledger_path)
+    cache_key = str(target.resolve(strict=False))
+
+    with _READ_LOCK:
+        if not target.is_file():
+            _LEDGER_CACHE.pop(cache_key, None)
+            return _build_joined_payload(target, _LedgerCursorState())
+
+        st = target.stat()
+        inode = int(getattr(st, "st_ino", 0))
+        size = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+
+        state = _LEDGER_CACHE.get(cache_key)
+        if (
+            state is not None
+            and state.joined_cache is not None
+            and state.inode == inode
+            and state.size == size
+            and state.mtime_ns == mtime_ns
+        ):
+            state.last_read_mode = "cached"
+            return dict(state.joined_cache)
+
+        reset_needed = (
+            state is None
+            or state.inode != inode
+            or size < state.offset
+            or size < state.size
+        )
+        if reset_needed:
+            state = _LedgerCursorState(inode=inode, size=size, mtime_ns=mtime_ns, offset=0)
+            state.last_read_mode = "full"
+            _LEDGER_CACHE[cache_key] = state
+        else:
+            state.last_read_mode = "incremental"
+
+        with target.open("rb") as fh:
+            fh.seek(state.offset)
+            chunk = fh.read()
+
+        if chunk:
+            lines = chunk.splitlines(keepends=True)
+            bytes_consumed = 0
+            for raw_bytes in lines:
+                if raw_bytes.endswith((b"\n", b"\r")):
+                    bytes_consumed += len(raw_bytes)
+                    _ingest_ledger_line(raw_bytes.decode("utf-8", errors="replace"), state)
+                else:
+                    # Leave incomplete trailing line un-advanced for next read; parse transiently
+                    # only if file is not mid-write? Wait for newline so state stays exact.
+                    pass
+            state.offset += bytes_consumed
+
+        state.inode = inode
+        state.size = size
+        state.mtime_ns = mtime_ns
+        payload = _build_joined_payload(target, state)
+        state.joined_cache = payload
+        return dict(payload)
 
 
 __all__ = [

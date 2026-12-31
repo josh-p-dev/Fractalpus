@@ -55,6 +55,11 @@ from fractalpus.ghost_hands.mosaic_recorder import (
     SeatFrameInput,
     dispatch_mosaic_recorder,
 )
+from fractalpus.ghost_hands.native_focus_guard_bridge import (
+    evaluate_focus_guard,
+    evaluate_focus_guard_stdlib,
+    find_focus_guard_binary,
+)
 from fractalpus.ghost_hands.native_hdesk_lease_bridge import (
     classify_hdesk_lease,
     find_hdesk_lease_binary,
@@ -227,10 +232,13 @@ __all__ = [
     "dispatch_perception",
     "dispatch_seat_runtime",
     "encode_png",
+    "evaluate_focus_guard",
+    "evaluate_focus_guard_stdlib",
     "evaluate_yield_gate",
     "evaluate_yield_gate_stdlib",
     "extract_readonly_ax_elements",
     "fence_untrusted_web_content",
+    "find_focus_guard_binary",
     "find_hdesk_lease_binary",
     "find_yield_gate_binary",
     "ground_with_hosted_jev",

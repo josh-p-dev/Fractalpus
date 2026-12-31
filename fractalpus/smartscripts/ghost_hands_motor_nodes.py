@@ -91,12 +91,21 @@ _FORBIDDEN_KEY_TOKENS: frozenset[str] = frozenset(
         "graphql_shortcut",
         "js_eval",
         "eval_js",
+        "wm_settext",
+        "reaper_renderproject",
+        "fluidsynth",
+        "curl",
+        "wget",
+        "api_download",
     }
 )
 
 _FORBIDDEN_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cli_subprocess", re.compile(r"\b(subprocess\.(?:run|popen|call|check_output)|os\.system|popen)\b", re.IGNORECASE)),
     ("bpy", re.compile(r"(?:^|\b)bpy(?:\.[a-z_]+|\b)", re.IGNORECASE)),
+    ("headless_app_bypass", re.compile(r"(?:reaper\s+-renderproject|\bfluidsynth\b|blender\s+--background)", re.IGNORECASE)),
+    ("wm_message_bypass", re.compile(r"\b(?:wm_settext|sendmessage[aw]?|postmessage[aw]?)\b", re.IGNORECASE)),
+    ("network_download_bypass", re.compile(r"\b(?:curl|wget|urllib(?:\.request)?)\b", re.IGNORECASE)),
     ("cdp_js", re.compile(r"(?:runtime\.evaluate|cdp_js|page\.evaluate|cdp\.evaluate|cdp_evaluate)", re.IGNORECASE)),
     ("osc", re.compile(r"(?:osc://|python[-_]osc|\bosc_send\b|\budp_osc\b)", re.IGNORECASE)),
     (
@@ -323,6 +332,7 @@ class MotorNodeReceipt:
     vision_confidence: float | None = None
     human_preempted: bool = False
     modal_detected: bool = False
+    tier_b_paused: bool = False
     latency_ms: float = 0.0
     driver_receipt: dict[str, Any] | None = None
     error: str | None = None
@@ -540,9 +550,16 @@ def hw_hotkey(
     policy = _require_deopt_policy(deopt_policy)
     if isinstance(keys, (str, bytes)) or not isinstance(keys, Sequence) or len(keys) == 0:
         raise ValueError("keys must be a non-empty sequence of key names")
-    key_list = [str(k).strip() for k in keys if str(k).strip()]
-    if not key_list:
-        raise ValueError("keys must contain at least one non-empty key name")
+    key_list: list[str] = []
+    for idx, raw_key in enumerate(keys):
+        if not isinstance(raw_key, str):
+            raise TypeError(f"keys[{idx}] must be a string key name, got {type(raw_key).__name__}")
+        if any(ch in raw_key for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"keys[{idx}] must not contain control characters, got {raw_key!r}")
+        cleaned = raw_key.strip()
+        if not cleaned:
+            raise ValueError(f"keys[{idx}] must be a non-empty valid key name, got {raw_key!r}")
+        key_list.append(cleaned)
     return HardwareMotorNode(
         node_id=_make_node_id("hw_hotkey", node_id),
         action="hw_hotkey",
@@ -596,7 +613,22 @@ def execute_motor_node(
             latency_ms=(time.perf_counter() - started) * 1000.0,
         )
 
-    # 4. Post-dispatch human preemption check.
+    # 4. Propagate Tier B pause reported by driver receipt.
+    if driver_receipt.get("tier_b_paused") is True or driver_receipt.get("status") == "tier_b_paused":
+        return MotorNodeReceipt(
+            node_id=node.node_id,
+            action=node.action,
+            status="tier_b_paused",
+            ok=False,
+            deoptimized=True,
+            deopt_reason="tier_b_pause",
+            escalation_target=policy.escalation_target,
+            tier_b_paused=True,
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            driver_receipt=driver_receipt,
+        )
+
+    # 5. Post-dispatch human preemption check.
     if preemption_check is not None and bool(preemption_check()):
         return MotorNodeReceipt(
             node_id=node.node_id,
@@ -626,6 +658,22 @@ def execute_motor_node(
         modal_detected = bool(
             check_res.get("modal_detected") or check_res.get("modal_interruption")
         )
+        if bool(check_res.get("tier_b_paused")) or check_res.get("status") == "tier_b_paused":
+            return MotorNodeReceipt(
+                node_id=node.node_id,
+                action=node.action,
+                status="tier_b_paused",
+                ok=False,
+                deoptimized=True,
+                deopt_reason="tier_b_pause",
+                escalation_target=policy.escalation_target,
+                pixel_delta=pixel_delta,
+                vision_confidence=vision_confidence,
+                modal_detected=modal_detected,
+                tier_b_paused=True,
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                driver_receipt=driver_receipt,
+            )
         if bool(check_res.get("human_preempted")):
             return MotorNodeReceipt(
                 node_id=node.node_id,

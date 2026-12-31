@@ -73,10 +73,156 @@ pub fn test_hdesk_lease_s0_isolation_reasons() {
     assert(resp.rejected[3].reason == "ttl_expired")
 }
 
+pub fn test_hdesk_lease_s0_double_acquire_conflict_rejection() {
+    let leases = Vec<hdesk_lease_s0.HdeskLeaseEntry>.new()
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-acq-1",
+        holder_cid: "cid-a",
+        desktop_name: "fp_desk_shared",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 8000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-acq-2",
+        holder_cid: "cid-b",
+        desktop_name: "fp_desk_shared",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 9000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-acq-3",
+        holder_cid: "cid-c",
+        desktop_name: "fp_desk_other",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 9000i64,
+    })
+
+    let resp = hdesk_lease_s0.validate_hdesk_leases(hdesk_lease_s0.ValidateRequest {
+        now_ms: 2000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.accepted_count == 2u64)
+    assert(resp.rejected_count == 1u64)
+    assert(resp.accepted[0].lease_id == "h-acq-1")
+    assert(resp.accepted[0].valid)
+    assert(resp.accepted[0].reason == "isolated_valid")
+    assert(resp.accepted[1].lease_id == "h-acq-3")
+    assert(resp.accepted[1].reason == "isolated_valid")
+    assert(resp.rejected[0].lease_id == "h-acq-2")
+    assert(!resp.rejected[0].valid)
+    assert(resp.rejected[0].reason == "duplicate_desktop")
+}
+
+pub fn test_hdesk_lease_s0_expired_lease_reclaim() {
+    let leases = Vec<hdesk_lease_s0.HdeskLeaseEntry>.new()
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-exp-old",
+        holder_cid: "cid-old",
+        desktop_name: "fp_desk_reclaim",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 1999i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-exp-eq",
+        holder_cid: "cid-eq",
+        desktop_name: "fp_desk_reclaim",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 2000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-reclaim-new",
+        holder_cid: "cid-new",
+        desktop_name: "fp_desk_reclaim",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 5000i64,
+    })
+
+    let resp = hdesk_lease_s0.validate_hdesk_leases(hdesk_lease_s0.ValidateRequest {
+        now_ms: 2000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.accepted_count == 1u64)
+    assert(resp.rejected_count == 2u64)
+    assert(resp.rejected[0].lease_id == "h-exp-old")
+    assert(resp.rejected[0].reason == "ttl_expired")
+    assert(resp.rejected[1].lease_id == "h-exp-eq")
+    assert(resp.rejected[1].reason == "ttl_expired")
+    assert(resp.accepted[0].lease_id == "h-reclaim-new")
+    assert(resp.accepted[0].reason == "isolated_valid")
+}
+
+pub fn test_hdesk_lease_s0_zero_focus_steal_isolation_flags() {
+    let leases = Vec<hdesk_lease_s0.HdeskLeaseEntry>.new()
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-empty",
+        holder_cid: "cid-1",
+        desktop_name: "",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 5000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-lower-default",
+        holder_cid: "cid-2",
+        desktop_name: "default",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 5000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-cap-default",
+        holder_cid: "cid-3",
+        desktop_name: "Default",
+        window_station: "WinSta0",
+        isolated: false,
+        expires_at_ms: 100i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-not-iso",
+        holder_cid: "cid-4",
+        desktop_name: "fp_desk_unisolated",
+        window_station: "WinSta0",
+        isolated: false,
+        expires_at_ms: 100i64,
+    })
+
+    let resp = hdesk_lease_s0.validate_hdesk_leases(hdesk_lease_s0.ValidateRequest {
+        now_ms: 1000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.accepted_count == 0u64)
+    assert(resp.rejected_count == 4u64)
+    assert(resp.rejected[0].reason == "non_isolated_default_desktop")
+    assert(resp.rejected[1].reason == "non_isolated_default_desktop")
+    assert(resp.rejected[2].reason == "non_isolated_default_desktop")
+    assert(resp.rejected[3].reason == "not_isolated")
+}
+
 test "hdesk_lease_s0 cli version and self-test" {
     test_hdesk_lease_s0_cli_version_and_self_test()
 }
 
 test "hdesk_lease_s0 isolation reasons" {
     test_hdesk_lease_s0_isolation_reasons()
+}
+
+test "hdesk_lease_s0 double-acquire conflict rejection" {
+    test_hdesk_lease_s0_double_acquire_conflict_rejection()
+}
+
+test "hdesk_lease_s0 expired-lease reclaim" {
+    test_hdesk_lease_s0_expired_lease_reclaim()
+}
+
+test "hdesk_lease_s0 zero-focus-steal isolation flags" {
+    test_hdesk_lease_s0_zero_focus_steal_isolation_flags()
 }

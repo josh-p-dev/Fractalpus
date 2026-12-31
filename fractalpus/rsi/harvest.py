@@ -8,6 +8,7 @@ rotation. Opens `budget_ledger.db` strictly read-only.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -149,6 +150,25 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"non_finite_json_constant: {token}")
+
+
+def _contains_non_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Mapping):
+        return any(
+            _contains_non_finite_number(k) or _contains_non_finite_number(v)
+            for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_non_finite_number(item) for item in value)
+    return False
+
+
 def _needs_reset(path: Path, size: int, inode: int, prev: dict[str, Any] | None) -> bool:
     if not isinstance(prev, dict):
         return True
@@ -220,7 +240,10 @@ def _scan_jsonl_delta(
                 new_lines += 1
                 if count_cognitive_errors:
                     try:
-                        parsed = json.loads(stripped.decode("utf-8", errors="replace"))
+                        parsed = json.loads(
+                            stripped.decode("utf-8", errors="replace"),
+                            parse_constant=_reject_non_finite_json_constant,
+                        )
                         if isinstance(parsed, dict) and _is_cognitive_error(parsed):
                             cog_errors += 1
                     except (ValueError, TypeError):
@@ -378,13 +401,21 @@ def load_cursor(ops_dir: Path | str) -> dict[str, Any]:
     if not cursor_path.is_file():
         return {"schema_version": "1.0", "files": {}}
     try:
-        data = json.loads(cursor_path.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(
+            cursor_path.read_text(encoding="utf-8", errors="replace"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
         if isinstance(data, dict):
             files = data.get("files")
+            clean_files: dict[str, Any] = {}
+            if isinstance(files, dict):
+                for key, entry in files.items():
+                    if isinstance(key, str) and isinstance(entry, dict):
+                        clean_files[key] = entry
             return {
                 "schema_version": str(data.get("schema_version") or "1.0"),
                 "updated_utc": data.get("updated_utc"),
-                "files": dict(files) if isinstance(files, dict) else {},
+                "files": clean_files,
             }
     except (OSError, ValueError, TypeError):
         pass
@@ -780,9 +811,17 @@ def harvest_cross_shift_friction(
     existing_list, consumed_digests = _load_cross_shift_store_state(store_path)
     scars_by_id: dict[str, dict[str, Any]] = {}
     order: list[str] = []
+    malformed_count = 0
+    malformed_reasons: list[str] = []
     for rec in existing_list:
         sid = str(rec.get("scar_id") or "").strip()
         if not sid:
+            malformed_count += 1
+            malformed_reasons.append("existing_scar_missing_id")
+            continue
+        if _contains_non_finite_number(rec):
+            malformed_count += 1
+            malformed_reasons.append(f"existing_scar_non_finite:{sid}")
             continue
         if sid not in scars_by_id:
             order.append(sid)
@@ -834,15 +873,28 @@ def harvest_cross_shift_friction(
             raw_signals.append(("upgrade_friction.jsonl", "upgrade_friction", rec))
 
     # 6. extra_signals
-    if extra_signals:
-        for sig in extra_signals:
-            if isinstance(sig, Mapping):
-                raw_signals.append(("extra_signals", "external_friction", sig))
+    if extra_signals is not None:
+        if isinstance(extra_signals, (str, bytes, Mapping)):
+            raise ValueError("invalid_extra_signals: must be a sequence of mappings")
+        for idx, sig in enumerate(extra_signals):
+            if not isinstance(sig, Mapping):
+                raise ValueError(
+                    f"invalid_extra_signal[{idx}]: must be a mapping, got {type(sig).__name__}"
+                )
+            if _contains_non_finite_number(sig):
+                raise ValueError(
+                    f"invalid_extra_signal[{idx}]: contains non-finite numeric value"
+                )
+            raw_signals.append(("extra_signals", "external_friction", sig))
 
     new_signals_count = 0
     deduped_count = 0
 
     for source_file, default_kind, raw_rec in raw_signals:
+        if _contains_non_finite_number(raw_rec):
+            malformed_count += 1
+            malformed_reasons.append(f"signal_non_finite:{source_file}")
+            continue
         norm = _normalize_signal(
             raw_rec,
             default_kind=default_kind,
@@ -943,6 +995,8 @@ def harvest_cross_shift_friction(
         "dry_run": bool(dry_run),
         "new_signals_count": new_signals_count,
         "deduped_count": deduped_count,
+        "malformed_count": malformed_count,
+        "malformed_reasons": malformed_reasons,
         "active_scars_count": len(active_scars),
         "consumed_evidence_digests_count": len(consumed_digests),
         "scars": active_scars,
@@ -959,6 +1013,12 @@ def prune_expired_harvested_scars(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Prune expired, superseded, or malformed scars from `<ops_dir>/rsi/cross_shift_scars.json`."""
+    if current_wave_index is not None and (
+        not _is_strict_int(current_wave_index) or current_wave_index < 0
+    ):
+        raise ValueError(
+            f"invalid_current_wave_index: must be a non-negative int, got {current_wave_index!r}"
+        )
     ops_path = Path(ops_dir)
     store_path = ops_path / CROSS_SHIFT_SCARS_REL
     now_dt = now_utc if now_utc is not None else datetime.now(timezone.utc)
@@ -990,7 +1050,11 @@ def prune_expired_harvested_scars(
         prune_reason: str | None = None
 
         # (a) missing non-empty reason or missing both expires_after_waves and expires_at_utc
-        if not reason or (expires_after is None and not str(expires_at_raw or "").strip()):
+        if _contains_non_finite_number(scar):
+            prune_reason = "non_finite_numeric_field"
+        elif not scar_id:
+            prune_reason = "missing_scar_id"
+        elif not reason or (expires_after is None and not str(expires_at_raw or "").strip()):
             prune_reason = "missing_reason_or_expiry"
         # (d) superseded or already marked pruned/superseded
         elif superseded_by or status in ("pruned", "superseded"):

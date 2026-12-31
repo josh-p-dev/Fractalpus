@@ -243,6 +243,73 @@ def _apply_silent_popen_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     return kwargs
 
 
+WIN32_BELOW_NORMAL_PRIORITY_CLASS: int = 0x00004000
+WIN32_PROCESS_MODE_BACKGROUND_BEGIN: int = 0x00100000
+
+
+def apply_windows_background_priority(
+    *,
+    platform: str | None = None,
+    kernel32: Any | None = None,
+) -> dict[str, Any]:
+    """Lower current process priority on Windows using stdlib ``ctypes``.
+
+    Attempts ``PROCESS_MODE_BACKGROUND_BEGIN`` first, falling back cleanly to
+    ``BELOW_NORMAL_PRIORITY_CLASS`` if unsupported or denied. Safe no-op on
+    non-Windows platforms or if ``ctypes`` calls fail.
+    """
+    if kernel32 is None and (platform or sys.platform) != "win32":
+        return {
+            "applied": False,
+            "reason": "non_windows",
+            "priority_class": None,
+            "background_mode": False,
+        }
+
+    try:
+        import ctypes
+
+        k32 = kernel32 if kernel32 is not None else ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = k32.GetCurrentProcess()
+        if not handle:
+            return {
+                "applied": False,
+                "reason": "no_process_handle",
+                "priority_class": None,
+                "background_mode": False,
+            }
+
+        if k32.SetPriorityClass(handle, WIN32_PROCESS_MODE_BACKGROUND_BEGIN):
+            return {
+                "applied": True,
+                "reason": "process_mode_background_begin",
+                "priority_class": WIN32_PROCESS_MODE_BACKGROUND_BEGIN,
+                "background_mode": True,
+            }
+
+        if k32.SetPriorityClass(handle, WIN32_BELOW_NORMAL_PRIORITY_CLASS):
+            return {
+                "applied": True,
+                "reason": "below_normal_fallback",
+                "priority_class": WIN32_BELOW_NORMAL_PRIORITY_CLASS,
+                "background_mode": False,
+            }
+
+        return {
+            "applied": False,
+            "reason": "set_priority_class_failed",
+            "priority_class": None,
+            "background_mode": False,
+        }
+    except (OSError, ValueError, AttributeError, TypeError) as exc:
+        return {
+            "applied": False,
+            "reason": f"error:{type(exc).__name__}",
+            "priority_class": None,
+            "background_mode": False,
+        }
+
+
 def install_daemon_silent_subprocess_guard(*, platform: str | None = None) -> bool:
     """Install a process-wide Win32 ``subprocess.Popen`` guard inside the daemon."""
     global _ORIGINAL_SUBPROCESS_POPEN

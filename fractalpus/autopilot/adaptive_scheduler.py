@@ -35,7 +35,73 @@ from fractalpus.hardware.cross_repo_headroom_broker import (
 )
 
 DEFAULT_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 5.0, 15.0)
+IDLE_BACKOFF_SCHEDULE: tuple[float, ...] = (0.25, 5.0, 30.0, 60.0)
+GAME_PAUSE_INTERVAL_SECONDS: float = 60.0
 MAX_JITTER_RATIO: float = 0.5
+
+# Win32 SHQueryUserNotificationState return values
+QUNS_BUSY: int = 2
+QUNS_RUNNING_D3D_FULL_SCREEN: int = 3
+QUNS_PRESENTATION_MODE: int = 4
+_GAME_ACTIVE_QUNS_STATES: frozenset[int] = frozenset(
+    {QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE}
+)
+
+
+def is_fullscreen_or_game_active(
+    *,
+    platform: str | None = None,
+    sh_query_fn: Callable[[], int | None] | None = None,
+) -> bool:
+    """Detect fullscreen D3D / gaming / busy user notification state (zero subprocesses).
+
+    Uses Win32 ``shell32.SHQueryUserNotificationState`` via stdlib ``ctypes``.
+    Safe fail-open fallback returning ``False`` on non-Windows or errors.
+    """
+    if sh_query_fn is not None:
+        try:
+            state = sh_query_fn()
+            return state is not None and int(state) in _GAME_ACTIVE_QUNS_STATES
+        except (OSError, ValueError, TypeError):
+            return False
+
+    if (platform or sys.platform) != "win32":
+        return False
+
+    try:
+        shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+        state_val = ctypes.c_int(0)
+        hr = int(shell32.SHQueryUserNotificationState(ctypes.byref(state_val)))
+        if hr != 0:
+            return False
+        return int(state_val.value) in _GAME_ACTIVE_QUNS_STATES
+    except (OSError, ValueError, AttributeError, ctypes.ArgumentError, TypeError):
+        return False
+
+
+def compute_idle_backoff_interval(
+    active_count: int,
+    idle_streak: int,
+    *,
+    base_interval: float = 0.25,
+    schedule: Sequence[float] = IDLE_BACKOFF_SCHEDULE,
+    game_active: bool = False,
+    game_pause_interval: float = GAME_PAUSE_INTERVAL_SECONDS,
+) -> float:
+    """Compute the adaptive sleep interval for active, idle, or gaming states.
+
+    - When ``game_active`` is True: clamp to at least ``max(game_pause_interval, schedule[-1])``.
+    - When ``active_count > 0``: return ``base_interval``.
+    - When ``active_count <= 0``: ramp progressively along ``schedule``
+      (default ``0.25s -> 5.0s -> 30.0s -> 60.0s``, capped at ``60.0s``).
+    """
+    resolved_schedule = tuple(float(v) for v in schedule) if schedule else IDLE_BACKOFF_SCHEDULE
+    if game_active:
+        return max(float(game_pause_interval), resolved_schedule[-1])
+    if active_count > 0:
+        return max(0.05, float(base_interval))
+    idx = min(max(0, int(idle_streak)), len(resolved_schedule) - 1)
+    return resolved_schedule[idx]
 
 
 def _is_finite_real(value: Any) -> bool:
@@ -247,6 +313,8 @@ class AdaptiveScheduler:
         headroom_broker: CrossRepoHeadroomBroker | None = None,
         repo_id: str | None = None,
         desktop_telemetry_sampler: Callable[[], MultiSeatTelemetrySnapshot | None] | None = None,
+        game_state_probe: Callable[[], bool] | None = None,
+        game_pause_interval: float = GAME_PAUSE_INTERVAL_SECONDS,
     ) -> None:
         base = config or AdaptiveSchedulerConfig()
         self.config = AdaptiveSchedulerConfig(
@@ -282,6 +350,13 @@ class AdaptiveScheduler:
         self._last_headroom: HeadroomArbitration | None = None
         self._desktop_telemetry_sampler = desktop_telemetry_sampler
         self._last_desktop_decision: DesktopRebalanceDecision | None = None
+        self._game_state_probe = game_state_probe
+        self._game_pause_interval = (
+            float(game_pause_interval)
+            if _is_finite_real(game_pause_interval) and float(game_pause_interval) > 0.0
+            else GAME_PAUSE_INTERVAL_SECONDS
+        )
+        self._game_pause_active: bool = False
 
         self._lock = threading.Lock()
         self._wake_event = threading.Event()
@@ -329,6 +404,19 @@ class AdaptiveScheduler:
     def is_stopped(self) -> bool:
         with self._lock:
             return self._stopped
+
+    @property
+    def is_game_pause_active(self) -> bool:
+        with self._lock:
+            return self._game_pause_active
+
+    def _probe_game_active(self) -> bool:
+        if self._game_state_probe is None:
+            return False
+        try:
+            return bool(self._game_state_probe())
+        except (OSError, ValueError, RuntimeError, TypeError):
+            return False
 
     def _compute_base_interval_locked(self) -> float:
         schedule = self.config.backoff_schedule
@@ -525,6 +613,7 @@ class AdaptiveScheduler:
                 "desktop_recommended_wgc_fps_scale": (
                     last_desktop.recommended_wgc_fps_scale if last_desktop is not None else 1.0
                 ),
+                "game_pause_active": self._game_pause_active,
             }
 
     def record_activity(self) -> float:
@@ -663,10 +752,14 @@ class AdaptiveScheduler:
         self._installed_signals.clear()
 
     def _effective_interval_seconds(self) -> float:
+        game_active = self._probe_game_active()
         with self._lock:
             self._sample_resources_locked()
+            self._game_pause_active = game_active
             base_interval = self._compute_base_interval_locked()
             effective = base_interval * self._throttle_factor
+            if game_active:
+                effective = max(effective, self._game_pause_interval)
         return self._apply_jitter(effective)
 
     def wait(self, timeout: float | None = None) -> WakeEvent:
@@ -822,4 +915,5 @@ class AdaptiveScheduler:
                 "desktop_recommended_wgc_fps_scale": (
                     last_desktop.recommended_wgc_fps_scale if last_desktop is not None else 1.0
                 ),
+                "game_pause_active": self._game_pause_active,
             }

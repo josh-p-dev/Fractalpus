@@ -334,3 +334,181 @@ pub fn verify_epoch_order(epochs: [u64], capacity: u64) -> EpochVerifyResult {
         capacity: capacity,
     }
 }
+
+/// Independent reader cursor for zero-copy multi-reader fanout.
+pub struct ReaderCursor {
+    pub reader_id: str,
+    pub next_epoch: u64,
+    pub evicted_count: u64,
+}
+
+/// Result of polling the ring buffer from a single `ReaderCursor`.
+pub struct ReaderPollResult {
+    pub ok: bool,
+    pub has_slot: bool,
+    pub slot_index: u64,
+    pub epoch: u64,
+    pub dirty_hash: str,
+    pub evicted: bool,
+    pub skipped_count: u64,
+    pub next_epoch: u64,
+}
+
+/// Construct a new reader cursor starting at `start_epoch` (0 or 1 reads from epoch 1).
+pub fn reader_new(reader_id: str, start_epoch: u64) -> ReaderCursor {
+    let eff_start = if start_epoch == 0u64 { 1u64 } else { start_epoch }
+    ReaderCursor {
+        reader_id: reader_id.clone(),
+        next_epoch: eff_start,
+        evicted_count: 0u64,
+    }
+}
+
+/// Poll the next unread slot for `cursor` without copying or disturbing other readers.
+/// If the reader fell behind `ring.tail_seq`, it is evicted/fast-forwarded to the
+/// oldest live epoch so live writers and healthy readers are never blocked.
+pub fn ring_reader_poll(ring: view RingBuffer, mut cursor: ReaderCursor) -> ReaderPollResult {
+    if ring.capacity == 0u64 || ring.head_seq == 0u64 || cursor.next_epoch > ring.epoch {
+        return ReaderPollResult {
+            ok: true,
+            has_slot: false,
+            slot_index: 0u64,
+            epoch: 0u64,
+            dirty_hash: "",
+            evicted: false,
+            skipped_count: 0u64,
+            next_epoch: cursor.next_epoch,
+        }
+    }
+    let min_live_epoch = ring.tail_seq + 1u64
+    let evicted: bool = false
+    let skipped: u64 = 0u64
+    if cursor.next_epoch < min_live_epoch {
+        skipped = min_live_epoch - cursor.next_epoch
+        cursor.evicted_count += skipped
+        cursor.next_epoch = min_live_epoch
+        evicted = true
+    }
+    let target_epoch = cursor.next_epoch
+    let idx = (target_epoch - 1u64) % ring.capacity
+    if !ring.occupied[idx] {
+        return ReaderPollResult {
+            ok: false,
+            has_slot: false,
+            slot_index: idx,
+            epoch: 0u64,
+            dirty_hash: "",
+            evicted: evicted,
+            skipped_count: skipped,
+            next_epoch: cursor.next_epoch,
+        }
+    }
+    let slot_epoch = ring.slots[idx].epoch
+    if slot_epoch != target_epoch {
+        // Reject torn read or epoch regression on wrap-around.
+        return ReaderPollResult {
+            ok: false,
+            has_slot: false,
+            slot_index: idx,
+            epoch: slot_epoch,
+            dirty_hash: "",
+            evicted: evicted,
+            skipped_count: skipped,
+            next_epoch: cursor.next_epoch,
+        }
+    }
+    let h = ring.slots[idx].dirty_hash.clone()
+    cursor.next_epoch = target_epoch + 1u64
+    ReaderPollResult {
+        ok: true,
+        has_slot: true,
+        slot_index: idx,
+        epoch: slot_epoch,
+        dirty_hash: move h,
+        evicted: evicted,
+        skipped_count: skipped,
+        next_epoch: cursor.next_epoch,
+    }
+}
+
+/// Result of a change-checked push (zero-allocation fast path on unchanged frames).
+pub struct FastPushResult {
+    pub ok: bool,
+    pub skipped_unchanged: bool,
+    pub error: str,
+    pub slot_index: u64,
+    pub epoch: u64,
+    pub offset_bytes: u64,
+    pub dirty_hash: str,
+    pub head_seq: u64,
+    pub tail_seq: u64,
+}
+
+/// Push a dirty-tile update only if its hash differs from the most recent slot.
+/// Enforces Canon Law 1 and avoids bumping epoch/allocating on unchanged frames.
+pub fn ring_push_if_changed(
+    mut ring: RingBuffer,
+    seat_id: str,
+    tile_x: i64,
+    tile_y: i64,
+    tile_w: u64,
+    tile_h: u64,
+    delta_digest: str,
+    payload_bytes: u64,
+    timestamp_us: u64,
+    perception_only: bool,
+) -> FastPushResult {
+    if !perception_only {
+        return FastPushResult {
+            ok: false,
+            skipped_unchanged: false,
+            error: "canon_law_1_perception_only_violation",
+            slot_index: 0u64,
+            epoch: ring.epoch,
+            offset_bytes: HEADER_BYTES,
+            dirty_hash: "",
+            head_seq: ring.head_seq,
+            tail_seq: ring.tail_seq,
+        }
+    }
+    let h = dirty_tile_hash(seat_id, tile_x, tile_y, tile_w, tile_h, delta_digest)
+    if ring.head_seq > 0u64 {
+        let last_idx = (ring.head_seq - 1u64) % ring.capacity
+        if ring.occupied[last_idx] && ring.slots[last_idx].dirty_hash == h {
+            return FastPushResult {
+                ok: true,
+                skipped_unchanged: true,
+                error: "",
+                slot_index: last_idx,
+                epoch: ring.epoch,
+                offset_bytes: slot_offset_bytes(last_idx, ring.capacity),
+                dirty_hash: move h,
+                head_seq: ring.head_seq,
+                tail_seq: ring.tail_seq,
+            }
+        }
+    }
+    let res = ring_push(
+        mut ring,
+        seat_id,
+        tile_x,
+        tile_y,
+        tile_w,
+        tile_h,
+        delta_digest,
+        payload_bytes,
+        timestamp_us,
+        true,
+    )
+    FastPushResult {
+        ok: res.ok,
+        skipped_unchanged: false,
+        error: res.error,
+        slot_index: res.slot_index,
+        epoch: res.epoch,
+        offset_bytes: res.offset_bytes,
+        dirty_hash: res.dirty_hash,
+        head_seq: res.head_seq,
+        tail_seq: res.tail_seq,
+    }
+}

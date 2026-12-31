@@ -177,3 +177,118 @@ test "run_cli_self_test_and_version" {
         }
     }
 }
+
+test "multi_reader_zero_copy_fanout" {
+    let ring = world_ring_shm.ring_shm.ring_new(8u64)
+    let r_a = world_ring_shm.ring_shm.reader_new("reader-a", 1u64)
+    let r_b = world_ring_shm.ring_shm.reader_new("reader-b", 1u64)
+    for i in 0u64..4u64 {
+        let p = world_ring_shm.ring_shm.ring_push(
+            mut ring,
+            "seat-0",
+            i.to_i64(),
+            0i64,
+            32u64,
+            32u64,
+            "frame-${i}",
+            64u64,
+            100u64 + i,
+            true,
+        )
+        assert(p.ok)
+    }
+    for e in 1u64..5u64 {
+        let pa = world_ring_shm.ring_shm.ring_reader_poll(ring, mut r_a)
+        let pb = world_ring_shm.ring_shm.ring_reader_poll(ring, mut r_b)
+        assert(pa.ok && pa.has_slot && !pa.evicted && pa.epoch == e)
+        assert(pb.ok && pb.has_slot && !pb.evicted && pb.epoch == e)
+        assert(pa.dirty_hash == pb.dirty_hash)
+    }
+    let pa_done = world_ring_shm.ring_shm.ring_reader_poll(ring, mut r_a)
+    let pb_done = world_ring_shm.ring_shm.ring_reader_poll(ring, mut r_b)
+    assert(pa_done.ok && !pa_done.has_slot)
+    assert(pb_done.ok && !pb_done.has_slot)
+}
+
+test "stale_reader_eviction_and_recovery" {
+    let ring = world_ring_shm.ring_shm.ring_new(4u64)
+    let healthy = world_ring_shm.ring_shm.reader_new("healthy", 1u64)
+    let stale = world_ring_shm.ring_shm.reader_new("stale", 1u64)
+
+    for i in 0u64..7u64 {
+        let p = world_ring_shm.ring_shm.ring_push(
+            mut ring,
+            "seat-0",
+            i.to_i64(),
+            0i64,
+            32u64,
+            32u64,
+            "d-${i}",
+            64u64,
+            i,
+            true,
+        )
+        assert(p.ok)
+        if i >= 3u64 {
+            let ph = world_ring_shm.ring_shm.ring_reader_poll(ring, mut healthy)
+            assert(ph.ok && ph.has_slot)
+        }
+    }
+    // tail_seq is 3, so oldest live epoch is 4.
+    assert(ring.tail_seq == 3u64)
+    let ps = world_ring_shm.ring_shm.ring_reader_poll(ring, mut stale)
+    assert(ps.ok && ps.has_slot && ps.evicted)
+    assert(ps.skipped_count == 3u64)
+    assert(ps.epoch == 4u64)
+    assert(stale.evicted_count == 3u64)
+    // Subsequent poll continues monotonically without eviction.
+    let ps2 = world_ring_shm.ring_shm.ring_reader_poll(ring, mut stale)
+    assert(ps2.ok && ps2.has_slot && !ps2.evicted && ps2.epoch == 5u64)
+}
+
+test "unchanged_frame_fast_path" {
+    let ring = world_ring_shm.ring_shm.ring_new(8u64)
+    let first = world_ring_shm.ring_shm.ring_push_if_changed(
+        mut ring,
+        "seat-0",
+        10i64,
+        20i64,
+        64u64,
+        64u64,
+        "same",
+        128u64,
+        1u64,
+        true,
+    )
+    assert(first.ok && !first.skipped_unchanged && first.epoch == 1u64)
+
+    let dup = world_ring_shm.ring_shm.ring_push_if_changed(
+        mut ring,
+        "seat-0",
+        10i64,
+        20i64,
+        64u64,
+        64u64,
+        "same",
+        128u64,
+        2u64,
+        true,
+    )
+    assert(dup.ok && dup.skipped_unchanged && dup.epoch == 1u64)
+    assert(ring.head_seq == 1u64 && ring.epoch == 1u64)
+
+    let changed = world_ring_shm.ring_shm.ring_push_if_changed(
+        mut ring,
+        "seat-0",
+        10i64,
+        20i64,
+        64u64,
+        64u64,
+        "changed",
+        128u64,
+        3u64,
+        true,
+    )
+    assert(changed.ok && !changed.skipped_unchanged && changed.epoch == 2u64)
+    assert(ring.head_seq == 2u64)
+}

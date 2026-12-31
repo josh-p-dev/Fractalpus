@@ -159,7 +159,11 @@ class TaskHandoffEnvelope:
             "task_title",
             "task_instructions",
         )
-        missing = [k for k in required if k not in data]
+        missing = [
+            k
+            for k in required
+            if k not in data or not isinstance(data[k], str) or not data[k].strip()
+        ]
         if missing:
             raise HandoffIntegrityError(
                 [
@@ -167,7 +171,7 @@ class TaskHandoffEnvelope:
                         rule_id="MISSING_FIELD",
                         field_path=k,
                         category="integrity",
-                        message=f"Missing required envelope field '{k}'",
+                        message=f"Missing or invalid required envelope field '{k}'",
                         redacted_excerpt=f"<MISSING:{k}>",
                     )
                     for k in missing
@@ -239,7 +243,11 @@ class HandoffReceipt:
             "status",
             "summary",
         )
-        missing = [k for k in required if k not in data]
+        missing = [
+            k
+            for k in required
+            if k not in data or not isinstance(data[k], str) or not data[k].strip()
+        ]
         if missing:
             raise HandoffIntegrityError(
                 [
@@ -247,7 +255,7 @@ class HandoffReceipt:
                         rule_id="MISSING_FIELD",
                         field_path=k,
                         category="integrity",
-                        message=f"Missing required receipt field '{k}'",
+                        message=f"Missing or invalid required receipt field '{k}'",
                         redacted_excerpt=f"<MISSING:{k}>",
                     )
                     for k in missing
@@ -326,7 +334,11 @@ class HandoffPackage:
             "release_tag",
             "expected_version",
         )
-        missing = [k for k in required if k not in data]
+        missing = [
+            k
+            for k in required
+            if k not in data or not isinstance(data[k], str) or not data[k].strip()
+        ]
         if missing:
             raise HandoffIntegrityError(
                 [
@@ -334,7 +346,7 @@ class HandoffPackage:
                         rule_id="MISSING_FIELD",
                         field_path=k,
                         category="integrity",
-                        message=f"Missing required package field '{k}'",
+                        message=f"Missing or invalid required package field '{k}'",
                         redacted_excerpt=f"<MISSING:{k}>",
                     )
                     for k in missing

@@ -43,6 +43,10 @@ PRESET_KEYS: tuple[str, ...] = (
 )
 
 _RECOMMENDED_PREFIX = "(Recommended) "
+FOUNDER_GEARING_QUOTE: str = (
+    "It's not the size of the model that counts, it's how you use it... "
+    "if you have a wicked smahht brain in charge. — Josh Peterson"
+)
 _MANAGED_START = "<!-- FRACTALPUS:MANAGED:START -->"
 _MANAGED_END = "<!-- FRACTALPUS:MANAGED:END -->"
 _TRUTHY_STRINGS = frozenset({"1", "true", "yes", "y", "on", "enabled", "enable", "auto"})
@@ -78,6 +82,34 @@ def _load_script_module(name: str, plugin_root: Path | None = None) -> Any | Non
         return mod
     except Exception:  # noqa: BLE001
         return None
+
+
+def _get_canonical_recommended_preset(plugin_root: Path | None = None) -> dict[str, str]:
+    """Return the canonical $20-plan recommended preset derived from config_loader or fractalpus.config.json."""
+    root = plugin_root or _find_plugin_root()
+    cl_mod = _load_script_module("config_loader", plugin_root=root)
+    if cl_mod is not None:
+        neon_high = getattr(cl_mod, "MODEL_SLUG_GEMINI_4_NEON_HIGH", None)
+        helium_medium = getattr(cl_mod, "MODEL_SLUG_GEMINI_HELIUM_MEDIUM", None)
+        helium_low = getattr(cl_mod, "MODEL_SLUG_GEMINI_HELIUM_LOW", None)
+        if neon_high and helium_medium and helium_low:
+            return {
+                "l0": str(neon_high),
+                "l1": str(helium_medium),
+                "l2": str(helium_low),
+                "l3": str(helium_low),
+                "l3_subagent": str(helium_low),
+                "worker": str(helium_low),
+                "subagent": str(helium_low),
+                "peer_sniper": str(helium_low),
+            }
+
+    cfg = _read_json_dict(root / "fractalpus.config.json")
+    raw_models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+    return {
+        tier: str(raw_models.get(tier) or "")
+        for tier in MODEL_TIER_KEYS
+    }
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -747,6 +779,11 @@ def generate_model_gearing_interview(
             "all_enrolled targets every enrolled workspace once registered in the hub."
         )
 
+    rec_preset = _get_canonical_recommended_preset()
+    rec_l0 = rec_preset.get("l0", "unset")
+    rec_l1 = rec_preset.get("l1", "unset")
+    rec_low = rec_preset.get("worker", "unset")
+
     round1_questions = [
         InterviewQuestion(
             key="gearing_preset",
@@ -755,7 +792,11 @@ def generate_model_gearing_interview(
                 f"(Current: {active_gear}, {auto_label}, L0={l0_cur}, L1={l1_cur}, worker={worker_cur}; {keys_note})"
             ),
             options=[
-                f"{_RECOMMENDED_PREFIX}auto_cruise — Auto-Transmission Cruise (adaptive gear shifting between balanced tiers)",
+                (
+                    f"{_RECOMMENDED_PREFIX}auto_cruise — Canonical $20-Plan Ratio "
+                    f"(L0={rec_l0}, L1={rec_l1}, L2/L3/worker/subagent/peer_sniper={rec_low}) "
+                    f'— "{FOUNDER_GEARING_QUOTE}"'
+                ),
                 "overdrive_frontier — Overdrive Frontier (top-tier models across coordinators & builders for complex pushes)",
                 "eco_savings — Eco Max-Savings (cost-optimized tiers while keeping L0 sharp)",
                 "custom — Custom Per-Tier Tuning (open Round 2 Power Mode: per-tier, envelope & ban controls)",
@@ -1050,7 +1091,7 @@ def build_model_gearing_execution_spec(
         after_gs["active_gear"] = cruise_name
         after_gs["min_gear"] = gear_order[0]
         after_gs["max_gear"] = gear_order[-1]
-        after_models.update(_resolve_gear_models(cruise_name, state))
+        after_models.update(_get_canonical_recommended_preset())
     elif raw_preset == "overdrive_frontier":
         top_gear = "overdrive" if "overdrive" in gear_order else gear_order[-1]
         after_gs["auto_transmission"] = False
@@ -1069,8 +1110,8 @@ def build_model_gearing_execution_spec(
         after_gs["max_gear"] = high_cap
         after_models.update(_resolve_gear_models(eco_name, state))
 
-    # Preserve existing peer_sniper across all Easy Mode presets unless explicitly overridden below.
-    if raw_preset in ("auto_cruise", "overdrive_frontier", "eco_savings") and before_models.get("peer_sniper"):
+    # Preserve existing peer_sniper for non-canonical Easy Mode presets unless explicitly overridden below.
+    if raw_preset in ("overdrive_frontier", "eco_savings") and before_models.get("peer_sniper"):
         after_models["peer_sniper"] = before_models["peer_sniper"]
 
     # Apply explicit gear/transmission overrides (used by custom and flexible callers)

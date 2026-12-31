@@ -7,7 +7,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ImportError:
+    MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 
 DECISION_HIT_FRESH = "hit_fresh"
 DECISION_VERIFY_GEAR1 = "verify_gear1"

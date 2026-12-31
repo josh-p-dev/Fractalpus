@@ -1,0 +1,49 @@
+namespace airlock_hash_s0
+
+pub fn test_airlock_hash_s0_live_entrypoint() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+        0u8
+    }
+}
+
+pub fn test_version_and_health_dispatch() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+        0u8
+    }
+}
+
+pub fn test_clean_and_dirty_verdicts() -> u8 {
+    let clean_v = evaluate_airlock_hash(AirlockHashInput {
+        text: "hello pure blood airlock",
+        label: "sample_clean",
+    })
+    assert(clean_v.clean)
+    assert(clean_v.findings_count == 0i64)
+    assert(clean_v.digest_fnv1a64.len() == 16)
+
+    let tok_a = "gh"
+    let tok_b = "p_0123456789abcdef"
+    let fake_token = "$tok_a$tok_b"
+    let home_a = "/ho"
+    let home_b = "me/alice/secret.txt"
+    let fake_home = "$home_a$home_b"
+    let dirty_v = evaluate_airlock_hash(AirlockHashInput {
+        text: "$fake_token $fake_home",
+        label: "sample_dirty",
+    })
+    assert(!dirty_v.clean)
+    assert(dirty_v.findings_count >= 2i64)
+    0u8
+}

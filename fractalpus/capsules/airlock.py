@@ -24,6 +24,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from fractalpus.capsules.native_airlock_hash_bridge import evaluate_airlock_hash
+
 __all__ = [
     "REDACTED_PATH_TOKEN",
     "REDACTED_PII_TOKEN",
@@ -33,6 +35,7 @@ __all__ = [
     "CapsuleAirlockError",
     "audit_capsule_airlock",
     "enforce_capsule_airlock",
+    "precheck_capsule_airlock_text",
     "redact_capsule_payload",
 ]
 
@@ -617,6 +620,11 @@ def _compute_audit_digest(findings: Sequence[AirlockFinding]) -> str:
         ensure_ascii=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def precheck_capsule_airlock_text(text: str, *, label: str = "") -> dict[str, Any]:
+    """Run the fast Blood S0 digest & Bucket-A scrub precheck on *text*."""
+    return evaluate_airlock_hash({"text": text, "label": label})
 
 
 def audit_capsule_airlock(

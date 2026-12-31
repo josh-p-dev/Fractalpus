@@ -79,6 +79,7 @@ Workspace {
     "share_hit_s0",
     "uia_cache_s0",
     "tile_coherence_s0",
+    "airlock_hash_s0",
   ],
   toolchain: "0.0.23",
 }

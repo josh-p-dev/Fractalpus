@@ -59,7 +59,7 @@ pub fn lock_path_for(path: str) -> str {
     if (end == 0u64) {
         return ".lock"
     }
-    let out = std.bytes.Bytes.new()
+    let out: Vec<u8> = Vec.new()
     let i: u64 = 0u64
     while (i < end) {
         out.push(raw_bytes[i])
@@ -107,7 +107,7 @@ priv fn parse_request_json(raw: str) -> Option<Request> {
         return .None
     }
     std.json.decode<Request>(trimmed) catch {
-        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
     }
 }
 

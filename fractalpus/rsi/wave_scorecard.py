@@ -221,9 +221,11 @@ def _observed_savings(row: Mapping[str, Any]) -> dict[str, float]:
 def _as_int(value: Any, default: int | None = None) -> int | None:
     if isinstance(value, bool) or value is None:
         return default
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -232,7 +234,7 @@ def _as_float(value: Any, default: float | None = None) -> float | None:
         return default
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return num if math.isfinite(num) else default
 
@@ -479,7 +481,7 @@ def _compute_pr_merge_kpi(
         if merged_dt is None or created_dt is None:
             continue
         open_min = (merged_dt - created_dt).total_seconds() / 60.0
-        if open_min < 0.0:
+        if not math.isfinite(open_min) or open_min < 0.0:
             continue
         counted += 1
         open_to_merge.append(open_min)
@@ -489,7 +491,7 @@ def _compute_pr_merge_kpi(
         )
         if first_commit_dt is not None:
             commit_min = (merged_dt - first_commit_dt).total_seconds() / 60.0
-            if commit_min >= 0.0:
+            if math.isfinite(commit_min) and commit_min >= 0.0:
                 commit_to_merge.append(commit_min)
 
     historical_git_pr_estimate = 0
@@ -572,12 +574,15 @@ def _compute_organ_effectiveness_kpi(
     )
     organ_invoked: dict[str, int] = dict(join["invoked_by_cap"])
     organ_effective: dict[str, int] = dict(join["effective_by_cap"])
-    live_invoked_events = int(join["invoked_count"])
-    live_effective_events = int(join["effective_count"])
+    live_invoked_events = max(0, _as_int(join["invoked_count"], 0) or 0)
+    live_effective_events = max(0, _as_int(join["effective_count"], 0) or 0)
 
-    live_invoked_organs = int(join["distinct_invoked"])
-    live_effective_organs = int(join["distinct_effective"])
-    ratio: float | None = join["effective_ratio"]
+    live_invoked_organs = max(0, _as_int(join["distinct_invoked"], 0) or 0)
+    live_effective_organs = max(0, _as_int(join["distinct_effective"], 0) or 0)
+    raw_ratio = _as_float(join["effective_ratio"], default=None)
+    ratio: float | None = (
+        raw_ratio if raw_ratio is not None and 0.0 <= raw_ratio <= 1.0 else None
+    )
 
     per_organ_summary = {
         organ: {
@@ -670,7 +675,7 @@ def _compute_host_upgrade_lag_kpi(
                 )
             if swap_dt is not None and merge_dt is not None:
                 lag = (swap_dt - merge_dt).total_seconds() / 60.0
-        if lag is not None and lag >= 0.0:
+        if lag is not None and math.isfinite(lag) and lag >= 0.0:
             lags.append(lag)
 
     return {
@@ -695,11 +700,8 @@ def _compute_reap_false_positive_kpi(
         total += 1
         live_state = str(rec.get("live_state_at_reap") or "").strip().upper()
         rescue_rc = rec.get("rescue_rc")
-        bad_rescue = (
-            rescue_rc is not None
-            and not isinstance(rescue_rc, bool)
-            and _as_int(rescue_rc, default=0) != 0
-        )
+        parsed_rc = _as_int(rescue_rc, default=None)
+        bad_rescue = parsed_rc is not None and parsed_rc != 0
         is_fp = (
             live_state == "RUNNING"
             or bad_rescue
@@ -838,12 +840,15 @@ def _emit_rsi_decision_effect(
         },
     }
     try:
+        safe_latency_ms = _as_float(latency_ms, default=0.0)
+        if safe_latency_ms is None or safe_latency_ms < 0.0:
+            safe_latency_ms = 0.0
         return record_organ_activation(
             organ_id,
             phase=f"rsi:{surface}:{event}",
             invoked=True,
             effective=bool(eff),
-            latency_ms=float(latency_ms),
+            latency_ms=safe_latency_ms,
             provenance=eff_prov,
             decision_contract=contract,
             decision_effect=effect,
@@ -886,7 +891,8 @@ def _compute_foom_dimensions(
             bridge = InterventionBridge(repo_root=ops_dir.parent, log_path=gw_path)
             stats = bridge.compute_stats()
             if isinstance(stats, Mapping) and "prevented_impulses" in stats:
-                prevented_disaster_credits = _as_int(stats.get("prevented_impulses"), default=None)
+                val = _as_int(stats.get("prevented_impulses"), default=None)
+                prevented_disaster_credits = val if val is not None and val >= 0 else None
         except Exception:  # noqa: BLE001
             rows = _read_jsonl(gw_path)
             if rows:
@@ -921,7 +927,7 @@ def _compute_foom_dimensions(
     if eval_rows:
         for r in reversed(eval_rows):
             ev = _as_float(r.get("e_value") or r.get("generational_e_value"), default=None)
-            if ev is not None:
+            if ev is not None and ev >= 0.0:
                 generational_e_value = round(ev, 4)
                 break
 

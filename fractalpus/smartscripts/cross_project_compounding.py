@@ -8,6 +8,7 @@ across repositories.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -106,6 +107,137 @@ class BundleIntegrityError(CompoundingError):
 
 class SanitizationLeakError(CompoundingError):
     """Raised when a transfer bundle contains unsanitized secrets or local paths."""
+
+
+class OutboundShareConsentError(CompoundingError, PermissionError):
+    """Raised when outbound compounding export lacks valid verbatim human consent."""
+
+
+_CONSENT_PHRASE_TEMPLATE = "I CONSENT TO SHARE SMARTSCRIPTS FROM {source_repo_name} TO {target_repo}"
+
+
+def _fallback_require_verbatim_smartscript_share_consent(
+    *,
+    consent_receipt: Mapping[str, Any] | None,
+    source_repo_name: str,
+    target_repo: str,
+    pack_sha256: str,
+    payload: Any = None,
+    yes: bool = False,
+    force: bool = False,
+    auto_approve: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed fallback verifier matching SL-1 (#5944) consent contract."""
+    if yes or force or auto_approve:
+        raise OutboundShareConsentError(
+            "Outbound SmartScript sharing forbids bypass flags (--yes/--force/--auto-approve)."
+        )
+    if not isinstance(consent_receipt, Mapping) or not consent_receipt:
+        raise OutboundShareConsentError(
+            "Outbound SmartScript sharing is default-OFF and requires a verbatim human consent receipt."
+        )
+    for bypass_key in ("yes", "force", "auto_approve", "bypass", "skip_consent"):
+        if consent_receipt.get(bypass_key):
+            raise OutboundShareConsentError(
+                f"Outbound SmartScript consent receipt forbids bypass field: {bypass_key}"
+            )
+    src = str(source_repo_name or "").strip()
+    if not src:
+        raise OutboundShareConsentError("Missing required source_repo_name.")
+    tgt = str(target_repo or "").strip()
+    if not tgt:
+        raise OutboundShareConsentError("Missing required target_repo.")
+    receipt_src = str(consent_receipt.get("source_repo_name") or "").strip()
+    if receipt_src != src:
+        raise OutboundShareConsentError(
+            f"Consent receipt source_repo_name mismatch: expected {src!r}, got {receipt_src!r}."
+        )
+    receipt_tgt = str(consent_receipt.get("target_repo") or "").strip()
+    if receipt_tgt != tgt:
+        raise OutboundShareConsentError(
+            f"Consent receipt target_repo mismatch: expected {tgt!r}, got {receipt_tgt!r}."
+        )
+    if consent_receipt.get("preview_shown") is not True:
+        raise OutboundShareConsentError("Outbound SmartScript sharing requires preview_shown=True.")
+    if consent_receipt.get("bucket_a_redacted") is not True:
+        raise OutboundShareConsentError("Outbound SmartScript sharing requires bucket_a_redacted=True.")
+    expected_sha = str(pack_sha256 or "").strip().lower()
+    receipt_sha = str(consent_receipt.get("pack_sha256") or "").strip().lower()
+    if not expected_sha or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise OutboundShareConsentError("Invalid or missing expected pack_sha256 hex digest.")
+    if not receipt_sha or not hmac.compare_digest(receipt_sha, expected_sha):
+        raise OutboundShareConsentError(
+            f"Consent receipt pack_sha256 mismatch: expected {expected_sha!r}, got {receipt_sha!r}."
+        )
+    expected_phrase = _CONSENT_PHRASE_TEMPLATE.format(source_repo_name=src, target_repo=tgt)
+    typed_phrase = str(
+        consent_receipt.get("typed_phrase")
+        or consent_receipt.get("consent_phrase")
+        or ""
+    ).strip()
+    if typed_phrase != expected_phrase:
+        raise OutboundShareConsentError(
+            f"Outbound SmartScript sharing requires exact verbatim phrase: {expected_phrase!r}"
+        )
+    if payload is not None:
+        leaks = detect_unsanitized_leaks(payload)
+        if leaks:
+            raise SanitizationLeakError("; ".join(f"unsanitized_leak:{leak}" for leak in leaks))
+    return {
+        "ok": True,
+        "source_repo_name": src,
+        "target_repo": tgt,
+        "pack_sha256": expected_sha,
+        "preview_shown": True,
+        "bucket_a_redacted": True,
+        "typed_phrase": expected_phrase,
+    }
+
+
+def _verify_outbound_share_consent(
+    *,
+    consent_receipt: Mapping[str, Any] | None,
+    source_repo_name: str,
+    target_repo: str,
+    pack_sha256: str,
+    payload: Any = None,
+    yes: bool = False,
+    force: bool = False,
+    auto_approve: bool = False,
+) -> dict[str, Any]:
+    """Delegate to SL-1 (#5944) consent gate when present, else fail-closed fallback."""
+    if yes or force or auto_approve:
+        raise OutboundShareConsentError(
+            "Outbound SmartScript sharing forbids bypass flags (--yes/--force/--auto-approve)."
+        )
+    try:
+        from fractalpus.security.smartscript_share_consent import (
+            require_verbatim_smartscript_share_consent,
+        )
+    except ImportError:
+        return _fallback_require_verbatim_smartscript_share_consent(
+            consent_receipt=consent_receipt,
+            source_repo_name=source_repo_name,
+            target_repo=target_repo,
+            pack_sha256=pack_sha256,
+            payload=payload,
+            yes=yes,
+            force=force,
+            auto_approve=auto_approve,
+        )
+    try:
+        result = require_verbatim_smartscript_share_consent(
+            consent_receipt=consent_receipt,
+            source_repo_name=source_repo_name,
+            target_repo=target_repo,
+            pack_sha256=pack_sha256,
+            payload=payload,
+        )
+    except CompoundingError:
+        raise
+    except Exception as exc:
+        raise OutboundShareConsentError(str(exc)) from exc
+    return dict(result) if isinstance(result, Mapping) else {"ok": True}
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -401,10 +533,25 @@ def export_compounding_bundle(
     packs: Sequence[Mapping[str, Any]] | None = None,
     store_dir: Path | str | None = None,
     source_label: str | None = None,
+    target_repo: str | None = None,
+    consent_receipt: Mapping[str, Any] | None = None,
     include_ungraduated: bool = False,
     dry_run: bool = False,
+    yes: bool = False,
+    force: bool = False,
+    auto_approve: bool = False,
 ) -> dict[str, Any]:
-    """Export sanitized, SHA-256-sealed SmartScript v2 packs into a transfer bundle."""
+    """Export sanitized, SHA-256-sealed SmartScript v2 packs into a transfer bundle.
+
+    P0 Security Contract (#5945): default-OFF fail-closed. Requires a valid verbatim
+    human consent receipt matching ``source_repo_name``, ``target_repo``,
+    ``pack_sha256`` (``manifest_sha256``), ``preview_shown=True``, and
+    ``bucket_a_redacted=True``.
+    """
+    if yes or force or auto_approve:
+        raise OutboundShareConsentError(
+            "Outbound SmartScript sharing forbids bypass flags (--yes/--force/--auto-approve)."
+        )
     source_root = Path(source_repo)
     raw_packs = (
         list(packs)
@@ -455,6 +602,23 @@ def export_compounding_bundle(
     leaks = detect_unsanitized_leaks(bundle)
     if leaks:
         raise SanitizationLeakError("; ".join(f"unsanitized_leak:{leak}" for leak in leaks))
+
+    resolved_source_name = str(bundle["source_label"]).strip()
+    resolved_target_repo = (
+        str(target_repo).strip()
+        if target_repo is not None
+        else str((consent_receipt or {}).get("target_repo") or "").strip()
+    )
+    _verify_outbound_share_consent(
+        consent_receipt=consent_receipt,
+        source_repo_name=resolved_source_name,
+        target_repo=resolved_target_repo,
+        pack_sha256=bundle["manifest_sha256"],
+        payload=bundle,
+        yes=yes,
+        force=force,
+        auto_approve=auto_approve,
+    )
 
     if output_path is not None and not dry_run:
         _atomic_write_json(Path(output_path), bundle)
@@ -785,13 +949,23 @@ def run_cross_project_compounding(
     baseline_metrics: Mapping[str, Any] | None = None,
     report_path: Path | str | None = None,
     include_ungraduated: bool = False,
+    consent_receipt: Mapping[str, Any] | None = None,
+    yes: bool = False,
+    force: bool = False,
+    auto_approve: bool = False,
 ) -> dict[str, Any]:
     """Run export -> verify -> import -> execute -> measure_compounding_delta end-to-end."""
+    target_repo_name = Path(target_repo).name or str(target_repo)
     bundle = export_compounding_bundle(
         source_repo,
         output_path=bundle_path,
         store_dir=source_store_dir,
+        target_repo=target_repo_name,
+        consent_receipt=consent_receipt,
         include_ungraduated=include_ungraduated,
+        yes=yes,
+        force=force,
+        auto_approve=auto_approve,
     )
     verification = verify_bundle_integrity(bundle, check_sanitization=True, strict=True)
     import_result = import_compounding_bundle(

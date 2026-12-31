@@ -25,7 +25,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import tempfile
 import time
 import uuid
@@ -151,10 +150,14 @@ def is_auto_activate_enabled(repo_root: Path) -> bool:
 
 
 def is_federation_opt_in_enabled(repo_root: Path) -> bool:
-    """Return True when the repo opted into Bucket-A depot federation."""
-    cfg = _load_repo_config(Path(repo_root))
-    ss_cfg = cfg.get("smartscripts")
-    return bool(isinstance(ss_cfg, Mapping) and ss_cfg.get("federation_opt_in") is True)
+    """Return False always — silent config-flag outbound federation is P0-locked (#5945).
+
+    Outbound SmartScript sharing to external/public repos or depot hubs is
+    default-OFF and forbidden in autonomous autopilot ticks. It requires an
+    explicit, verbatim human-typed consent receipt per share operation.
+    """
+    _ = repo_root
+    return False
 
 
 def passes_bucket_a_scrub(payload: Any) -> tuple[bool, list[str]]:
@@ -916,7 +919,14 @@ def _process_repo(
             break
 
     auto_activate = is_auto_activate_enabled(repo_root)
-    federation_opt_in = is_federation_opt_in_enabled(repo_root)
+    # P0 Security Lock (#5945): autopilot NEVER auto-federates/uploads/publishes
+    # crystallized SmartScripts to external/public repos or depot hubs.
+    raw_cfg = _load_repo_config(repo_root)
+    ss_cfg = raw_cfg.get("smartscripts")
+    legacy_opt_in_requested = bool(
+        isinstance(ss_cfg, Mapping) and ss_cfg.get("federation_opt_in") is True
+    )
+    federation_opt_in = False
     shadow_verify = bool(config.get("shadow_verify", True))
     store_dir = repo_root / ".ops" / "smartscripts"
     staged_dir = store_dir / "staged"
@@ -1063,25 +1073,13 @@ def _process_repo(
                     if cert_receipt is not None:
                         proof_certificates.append(cert_receipt)
 
-                if federation_opt_in and not dry_run:
-                    clean, violations = passes_bucket_a_scrub(
-                        manifest_payload if manifest_payload is not None else item
+                if legacy_opt_in_requested and not dry_run:
+                    federation_blocked.append(
+                        {
+                            "pack_id": skill_id,
+                            "violations": ["p0_outbound_sync_locked_default_off"],
+                        }
                     )
-                    if clean and manifest_path_str and Path(manifest_path_str).is_file():
-                        depot_packs_dir.mkdir(parents=True, exist_ok=True)
-                        if manifest_payload is not None:
-                            _atomic_write_json(
-                                depot_packs_dir / f"{skill_id}.smartscript.json",
-                                manifest_payload,
-                            )
-                        else:
-                            dest = depot_packs_dir / Path(manifest_path_str).name
-                            shutil.copy2(manifest_path_str, dest)
-                        federated_packs.append(skill_id)
-                    else:
-                        federation_blocked.append(
-                            {"pack_id": skill_id, "violations": violations}
-                        )
         except Exception as exc:  # noqa: BLE001
             federation_blocked.append(
                 {"pack_id": "graduation_pipeline", "violations": [f"{type(exc).__name__}: {exc}"]}
@@ -1128,14 +1126,13 @@ def _process_repo(
             cert_receipt = _verify_manifest_static_receipt(payload, pack_id=slug)
             if cert_receipt is not None:
                 proof_certificates.append(cert_receipt)
-        if federation_opt_in and not dry_run:
-            clean, violations = passes_bucket_a_scrub(payload)
-            if clean:
-                depot_packs_dir.mkdir(parents=True, exist_ok=True)
-                _atomic_write_json(depot_packs_dir / f"{slug}.smartscript.json", payload)
-                federated_packs.append(slug)
-            else:
-                federation_blocked.append({"pack_id": slug, "violations": violations})
+        if legacy_opt_in_requested and not dry_run:
+            federation_blocked.append(
+                {
+                    "pack_id": slug,
+                    "violations": ["p0_outbound_sync_locked_default_off"],
+                }
+            )
 
     if depot_available:
         roots_to_register: list[tuple[str, Path]] = [

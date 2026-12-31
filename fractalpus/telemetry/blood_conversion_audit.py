@@ -673,8 +673,64 @@ def pair_blood_coverage_with_scaling(
     }
 
 
+def summarize_blood_s0_conversion(audit_report: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a deterministic, JSON-serializable summary of a Blood S0 audit report."""
+    raw_summary = audit_report.get("summary")
+    summary: Mapping[str, Any] = raw_summary if isinstance(raw_summary, Mapping) else {}
+
+    raw_domains = audit_report.get("domains")
+    domains: Mapping[str, Any] = raw_domains if isinstance(raw_domains, Mapping) else {}
+
+    total_crates = int(summary.get("total_crates", 0) or 0)
+    compiled_crates = int(summary.get("compiled_crates", 0) or 0)
+    active_native_crates = int(summary.get("active_native_crates", 0) or 0)
+    degraded_crates = int(summary.get("degraded_crates", 0) or 0)
+    compilation_coverage_ratio = (
+        round(compiled_crates / total_crates, 4) if total_crates > 0 else 0.0
+    )
+
+    total_native_calls = 0
+    total_calls = 0
+    for metrics in domains.values():
+        if not isinstance(metrics, Mapping):
+            continue
+        total_native_calls += int(metrics.get("native_calls") or 0)
+        total_calls += int(metrics.get("total_calls") or 0)
+
+    active_native_hit_rate: float | None = (
+        round(total_native_calls / total_calls, 4) if total_calls > 0 else None
+    )
+
+    ledger_present = bool(audit_report.get("ledger_present", False))
+    terminal_event_count = int(audit_report.get("terminal_event_count", 0) or 0)
+    gate_passed = bool(audit_report.get("gate_passed", False))
+
+    has_crates = total_crates > 0
+    has_ledger_events = ledger_present and terminal_event_count > 0
+    if has_crates and has_ledger_events:
+        data_status = "complete"
+    elif has_crates or has_ledger_events:
+        data_status = "partial"
+    else:
+        data_status = "missing"
+
+    return {
+        "total_crates": total_crates,
+        "compiled_crates": compiled_crates,
+        "active_native_crates": active_native_crates,
+        "degraded_crates": degraded_crates,
+        "compilation_coverage_ratio": compilation_coverage_ratio,
+        "active_native_hit_rate": active_native_hit_rate,
+        "ledger_present": ledger_present,
+        "terminal_event_count": terminal_event_count,
+        "gate_passed": gate_passed,
+        "data_status": data_status,
+    }
+
+
 __all__ = [
     "audit_blood_conversion",
     "discover_blood_crates",
     "pair_blood_coverage_with_scaling",
+    "summarize_blood_s0_conversion",
 ]

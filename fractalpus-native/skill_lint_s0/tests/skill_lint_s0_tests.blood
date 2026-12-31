@@ -1,0 +1,105 @@
+namespace skill_lint_s0
+
+priv fn test_cli_version() needs { std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+}
+
+test "cli version entrypoint" {
+    provide { std.sys.Host } {
+        test_cli_version()
+    }
+}
+
+test "valid visible skill passes all checks" {
+    let doc = "---\nname: ship\ndescription: Ship verified code cleanly. Use [ship](slashCommand;ship) to run. (Fractalpus)\n---\nUse [ship](slashCommand;ship) and see https://example.com/ship.\n"
+    let resp = lint_one_file("skills/ship/SKILL.md", doc)
+    assert(resp.ok)
+    assert(resp.backend == "native_blood_s0")
+    assert(resp.engine == "skill_lint_s0")
+    assert(resp.checked_count == 1)
+    assert(resp.visible_count == 1)
+    assert(resp.violations.len() == 0)
+}
+
+test "disable-slash-command true skips visible description checks" {
+    let doc = "---\nname: internal\ndisable-slash-command: true\ndescription: Fractalpus internal helper with a very long first sentence that exceeds eighty characters easily without ending tag\n---\nBody with /bare\n"
+    let resp = lint_one_file("skills/internal/SKILL.md", doc)
+    assert(resp.ok)
+    assert(resp.checked_count == 1)
+    assert(resp.visible_count == 0)
+    assert(resp.violations.len() == 0)
+}
+
+test "description leading brand, first sentence too long, and missing end tag" {
+    let doc = "---\nname: bad\ndescription: Fractalpus orchestrates a very long workflow description that definitely exceeds eighty characters in the very first sentence. Second sentence.\n---\n"
+    let resp = lint_one_file("skills/bad/SKILL.md", doc)
+    assert(!resp.ok)
+    assert(resp.visible_count == 1)
+    assert(resp.violations.len() == 3)
+    assert(resp.violations[0].rule == "DESCRIPTION_LEADING_BRAND")
+    assert(resp.violations[0].line == 3)
+    assert(resp.violations[1].rule == "DESCRIPTION_FIRST_SENTENCE_TOO_LONG")
+    assert(resp.violations[2].rule == "DESCRIPTION_MISSING_END_TAG")
+}
+
+test "folded yaml scalar description parses cleanly" {
+    let doc = "---\nname: folded\ndescription: >-\n  Run checks quickly.\n  Returns clean output. (Fractalpus)\n---\n"
+    let resp = lint_one_file("skills/folded/SKILL.md", doc)
+    assert(resp.ok)
+    assert(resp.visible_count == 1)
+    assert(resp.violations.len() == 0)
+}
+
+test "dual surface bare slash skips fenced blocks inline backticks and urls" {
+    let doc = "---\nname: slashy\ndescription: Short desc. (Fractalpus)\n---\nUse [ok](slashCommand;ok) and `/skip` and https://example.com/skip.\n```\n/in-fence\n```\n~~~\n/in-tilde\n~~~\nNow /drift here.\n"
+    let resp = lint_one_file("skills/slashy/SKILL.md", doc)
+    assert(!resp.ok)
+    assert(resp.violations.len() == 1)
+    assert(resp.violations[0].rule == "DUAL_SURFACE_BARE_SLASH")
+    assert(resp.violations[0].line == 12)
+}
+
+test "maxx spelling compliance flags bad forms without false positives" {
+    let doc = "---\nname: ambition-maxx\ndescription: Use max and maximum cleanly. (Fractalpus)\n---\nAvoid ambition-max and ambitionmax, allow max and maximum.\n```\nambition-maxx\n```\n"
+    let resp = lint_one_file("skills/maxx/SKILL.md", doc)
+    assert(!resp.ok)
+    assert(resp.violations.len() == 3)
+    assert(resp.violations[0].rule == "MAXX_SPELLING_COMPLIANCE")
+    assert(resp.violations[0].line == 2)
+    assert(resp.violations[1].rule == "MAXX_SPELLING_COMPLIANCE")
+    assert(resp.violations[1].line == 5)
+    assert(resp.violations[2].rule == "MAXX_SPELLING_COMPLIANCE")
+    assert(resp.violations[2].line == 5)
+}
+
+test "json request parsing for self_test, lint_one, and lint" {
+    let r1 = parse_request_json("{\"op\":\"self_test\"}")
+    assert(r1 is .Some(_))
+    if (r1 is .Some(req)) {
+        assert(req.op == "self_test")
+    }
+
+    let r2 = parse_request_json("{\"op\":\"lint_one\",\"path\":\"a/SKILL.md\",\"content\":\"---\\nname: a\\ndescription: Ok. (Fractalpus)\\n---\\n\"}")
+    assert(r2 is .Some(_))
+    if (r2 is .Some(req)) {
+        assert(req.op == "lint_one")
+        let resp = lint_one_file(req.path, req.content)
+        assert(resp.ok)
+    }
+
+    let r3 = parse_request_json("{\"op\":\"lint\",\"files\":[{\"path\":\"a/SKILL.md\",\"content\":\"---\\nname: a\\ndescription: Ok. (Fractalpus)\\n---\\n\"}]}")
+    assert(r3 is .Some(_))
+    if (r3 is .Some(req)) {
+        assert(req.op == "lint")
+        assert(req.files.len() == 1)
+        let resp = lint_files(req.files.view_of())
+        assert(resp.ok)
+        assert(resp.checked_count == 1)
+        assert(resp.visible_count == 1)
+    }
+
+    let bad = parse_request_json("{invalid")
+    assert(bad is .None)
+}

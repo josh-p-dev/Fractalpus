@@ -27,10 +27,88 @@ from fractalpus.reopen_radar.registry import ReopenRadarRegistry
 MAX_DELIVERABLE_READ_BYTES = 8192
 EPISTEMIC_CLOSEOUT_REL = pathlib.Path("epistemic_memory") / "closeout_events.jsonl"
 GRAVEYARD_REL = pathlib.Path("graveyard.jsonl")
+_EVENT_TIMESTAMP_KEYS = ("timestamp_utc", "completed_utc", "observed_at_utc", "recorded_at_utc")
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_event_stale(
+    timestamp_raw: Any,
+    *,
+    now_dt: datetime,
+    max_age_seconds: float | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed staleness check for closeout event timestamps."""
+    if timestamp_raw is None:
+        return False, ""
+    ts_dt = _parse_iso_utc(timestamp_raw)
+    if ts_dt is None:
+        return True, "malformed_timestamp"
+    if max_age_seconds is not None:
+        if max_age_seconds <= 0:
+            return True, "invalid_decay_window"
+        if (now_dt - ts_dt).total_seconds() > max_age_seconds:
+            return True, "stale_timestamp"
+    return False, ""
+
+
+def normalize_root_cause_fingerprint(
+    summary: str,
+    *,
+    candidate_sha: str = "",
+    task_family: str = "",
+    outcome_state: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint for root-cause/commit dedup."""
+    norm_summary = " ".join(str(summary or "").strip().lower().split())
+    norm_sha = str(candidate_sha or "").strip().lower()[:12]
+    norm_family = str(task_family or "").strip().lower()
+    norm_state = str(outcome_state or "").strip().upper()
+    seed = f"cause={norm_summary}|commit={norm_sha}|family={norm_family}|state={norm_state}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+
+def _existing_fingerprints(path: pathlib.Path) -> set[str]:
+    """Read existing ``fingerprint`` values from a JSONL store for deduplication."""
+    seen: set[str] = set()
+    if not path.is_file():
+        return seen
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, Mapping):
+                    fp = obj.get("fingerprint")
+                    if isinstance(fp, str) and fp:
+                        seen.add(fp)
+    except OSError:
+        return seen
+    return seen
 
 
 def _append_jsonl_safe(path: pathlib.Path, record: Mapping[str, Any]) -> bool:
@@ -149,6 +227,8 @@ def auto_ingest_closeout_memory(
     deliverable_path: pathlib.Path | str | None = None,
     five_state: str = "",
     task_family: str = "",
+    max_age_seconds: float | None = None,
+    event_timestamp_utc: str | None = None,
 ) -> dict[str, Any]:
     """Auto-populate ``.ops/epistemic_memory``, ``.ops/graveyard.jsonl``, and ``reopen_radar``.
 
@@ -161,6 +241,8 @@ def auto_ingest_closeout_memory(
         "epistemic_memory_appended": False,
         "graveyard_appended": 0,
         "reopen_radar_registered": 0,
+        "dedup_skipped": False,
+        "stale_suppressed": False,
     }
     if not target_ops.exists():
         return result
@@ -169,6 +251,25 @@ def auto_ingest_closeout_memory(
         s for s in (done_data, evidence, ctx, card) if isinstance(s, Mapping)
     ]
     if not sources and not cid:
+        return result
+
+    raw_ts: Any = event_timestamp_utc
+    if raw_ts is None:
+        for src in sources:
+            for ts_key in _EVENT_TIMESTAMP_KEYS:
+                if ts_key in src and src[ts_key] is not None:
+                    raw_ts = src[ts_key]
+                    break
+            if raw_ts is not None:
+                break
+    stale, stale_reason = _is_event_stale(
+        raw_ts,
+        now_dt=datetime.now(timezone.utc),
+        max_age_seconds=max_age_seconds,
+    )
+    if stale:
+        result["stale_suppressed"] = True
+        result["suppression_reason"] = stale_reason
         return result
 
     pr_number: int | None = None
@@ -221,6 +322,13 @@ def auto_ingest_closeout_memory(
     eff_state = str(five_state or ("VERIFIED_PASS" if merged else "CLOSEOUT")).strip()
     ident_seed = f"{cid}|{pr_number or ''}|{candidate_sha}|{eff_state}|{summary[:60]}"
     entry_hash = hashlib.sha256(ident_seed.encode("utf-8")).hexdigest()[:12]
+    root_fp = normalize_root_cause_fingerprint(
+        summary or (f"PR #{pr_number} closeout" if pr_number else ""),
+        candidate_sha=candidate_sha,
+        task_family=eff_family,
+        outcome_state=eff_state,
+    )
+    result["fingerprint"] = root_fp
 
     # Only ingest if we have a real closeout signal (merged PR, DONE.json, deliverable, held finding, or falsified item)
     has_signal = bool(
@@ -235,10 +343,16 @@ def auto_ingest_closeout_memory(
     if not has_signal:
         return result
 
-    # 1. Append to .ops/epistemic_memory/closeout_events.jsonl
+    # 1. Append to .ops/epistemic_memory/closeout_events.jsonl (dedup by normalized root-cause/commit fingerprint)
+    ep_path = target_ops / EPISTEMIC_CLOSEOUT_REL
+    if root_fp in _existing_fingerprints(ep_path):
+        result["dedup_skipped"] = True
+        return result
+
     ep_record = {
         "schema_version": "CloseoutMemoryEventV1",
         "entry_id": f"cm-{entry_hash}",
+        "fingerprint": root_fp,
         "timestamp_utc": now_iso,
         "conversation_id": cid,
         "slot": slot,
@@ -251,16 +365,27 @@ def auto_ingest_closeout_memory(
         "held_findings_count": len(held_findings),
         "falsified_count": len(falsified),
     }
-    if _append_jsonl_safe(target_ops / EPISTEMIC_CLOSEOUT_REL, ep_record):
+    if _append_jsonl_safe(ep_path, ep_record):
         result["epistemic_memory_appended"] = True
 
-    # 2. Append structured entries to .ops/graveyard.jsonl
+    # 2. Append structured entries to .ops/graveyard.jsonl (dedup by item fingerprint)
     gy_path = target_ops / GRAVEYARD_REL
+    seen_gy_fps = _existing_fingerprints(gy_path)
     gy_records: list[dict[str, Any]] = []
     for idx, item in enumerate(falsified[:5]):
+        item_fp = normalize_root_cause_fingerprint(
+            item,
+            candidate_sha=candidate_sha,
+            task_family=eff_family,
+            outcome_state=eff_state,
+        )
+        if item_fp in seen_gy_fps:
+            continue
+        seen_gy_fps.add(item_fp)
         gy_records.append(
             {
                 "id": f"gy-{entry_hash}-f{idx}",
+                "fingerprint": item_fp,
                 "kind": "falsified_hypothesis",
                 "timestamp_utc": now_iso,
                 "conversation_id": cid,
@@ -273,9 +398,19 @@ def auto_ingest_closeout_memory(
             }
         )
     for idx, item in enumerate(held_findings[:5]):
+        item_fp = normalize_root_cause_fingerprint(
+            item,
+            candidate_sha=candidate_sha,
+            task_family=eff_family,
+            outcome_state=eff_state,
+        )
+        if item_fp in seen_gy_fps:
+            continue
+        seen_gy_fps.add(item_fp)
         gy_records.append(
             {
                 "id": f"gy-{entry_hash}-h{idx}",
+                "fingerprint": item_fp,
                 "kind": "held_review_finding",
                 "timestamp_utc": now_iso,
                 "conversation_id": cid,
@@ -287,10 +422,11 @@ def auto_ingest_closeout_memory(
                 "tags": [eff_family, "auto_ingest", "held_finding"],
             }
         )
-    if not gy_records and (merged or pr_number is not None or done_data):
+    if not gy_records and (merged or pr_number is not None or done_data) and root_fp not in seen_gy_fps:
         gy_records.append(
             {
                 "id": f"gy-{entry_hash}-c0",
+                "fingerprint": root_fp,
                 "kind": "closeout_receipt",
                 "timestamp_utc": now_iso,
                 "conversation_id": cid,
@@ -314,8 +450,14 @@ def auto_ingest_closeout_memory(
         )
         registered = 0
         dormant_items = list(held_findings[:3]) + list(falsified[:3])
-        for idx, text in enumerate(dormant_items):
-            hid = f"auto-{entry_hash}-{idx}"
+        for text in dormant_items:
+            item_fp = normalize_root_cause_fingerprint(
+                text,
+                candidate_sha=candidate_sha,
+                task_family=eff_family,
+                outcome_state=eff_state,
+            )
+            hid = f"auto-{item_fp}"
             reg.register(
                 hypothesis_id=hid,
                 title=text[:120],
@@ -329,12 +471,13 @@ def auto_ingest_closeout_memory(
                     "pr_number": pr_number,
                     "candidate_sha": candidate_sha,
                     "task_family": eff_family,
+                    "fingerprint": item_fp,
                 },
             )
             registered += 1
 
         if registered == 0 and (merged or pr_number is not None or done_data):
-            hid = f"closeout-pr-{pr_number}" if pr_number is not None else f"closeout-{entry_hash}"
+            hid = f"closeout-pr-{pr_number}" if pr_number is not None else f"closeout-{root_fp}"
             reg.register(
                 hypothesis_id=hid,
                 title=ep_record["summary"][:120],
@@ -348,6 +491,7 @@ def auto_ingest_closeout_memory(
                     "pr_number": pr_number,
                     "candidate_sha": candidate_sha,
                     "task_family": eff_family,
+                    "fingerprint": root_fp,
                 },
             )
             registered += 1
@@ -376,4 +520,5 @@ __all__ = [
     "EPISTEMIC_CLOSEOUT_REL",
     "GRAVEYARD_REL",
     "auto_ingest_closeout_memory",
+    "normalize_root_cause_fingerprint",
 ]

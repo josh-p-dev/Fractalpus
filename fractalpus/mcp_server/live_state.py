@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -170,6 +171,54 @@ def _matches_artifact_identity(
     return not (norm_wheel and str(existing.get("wheel_sha256") or "").strip().lower() != norm_wheel)
 
 
+def _resolve_package_version(repo_root: Path) -> str:
+    """Resolve current Fractalpus package version from pyproject.toml or package metadata."""
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            raw_text = pyproject.read_text(encoding="utf-8")
+            try:
+                import tomllib
+
+                parsed = tomllib.loads(raw_text)
+                proj = parsed.get("project")
+                if isinstance(proj, dict):
+                    ver = str(proj.get("version") or "").strip()
+                    if ver:
+                        return ver
+            except (ImportError, ValueError, TypeError):
+                pass
+            match = re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', raw_text)
+            if match:
+                return match.group(1).strip()
+        except OSError:
+            pass
+    try:
+        import fractalpus
+
+        return str(getattr(fractalpus, "__version__", "") or "").strip()
+    except ImportError:
+        return ""
+
+
+def _compute_epoch_payload_sha256(payload: dict[str, Any]) -> str:
+    """Compute deterministic non-circular SHA-256 over epoch payload excluding upgrade_epoch_sha256."""
+    filtered = {k: v for k, v in payload.items() if k != "upgrade_epoch_sha256"}
+    canonical = (json.dumps(filtered, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return compute_sha256_bytes(canonical)
+
+
+def _extract_prior_generation_digest(existing: dict[str, Any] | None) -> str | None:
+    if not isinstance(existing, dict):
+        return None
+    claimed = str(existing.get("upgrade_epoch_sha256") or "").strip().lower()
+    if claimed:
+        return claimed
+    if _extract_epoch_int(existing) is not None:
+        return _compute_epoch_payload_sha256(existing)
+    return None
+
+
 def stamp_upgrade_epoch(
     repo_root: Path | str,
     *,
@@ -208,11 +257,16 @@ def stamp_upgrade_epoch(
         native_binary_sha256=norm_native,
         wheel_sha256=norm_wheel,
     ):
-        existing_raw = (json.dumps(existing, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        existing_digest = (
+            str(existing.get("upgrade_epoch_sha256") or "").strip().lower()
+            or _compute_epoch_payload_sha256(existing)
+        )
+        existing_prior = str(existing.get("prior_generation_digest") or "").strip().lower() or None
         return {
             "path": str(epoch_path),
             "upgrade_epoch": int(current_epoch or 0),
-            "upgrade_epoch_sha256": compute_sha256_bytes(existing_raw),
+            "upgrade_epoch_sha256": existing_digest,
+            "prior_generation_digest": existing_prior,
             "commit_sha": str(existing.get("commit_sha") or resolved_sha),
             "native_binary_sha256": existing.get("native_binary_sha256"),
             "wheel_sha256": existing.get("wheel_sha256"),
@@ -222,6 +276,7 @@ def stamp_upgrade_epoch(
         }
 
     next_epoch = _next_monotonic_epoch(existing, epoch)
+    prior_digest = _extract_prior_generation_digest(existing)
 
     payload: dict[str, Any] = {
         "schema_version": "1.0",
@@ -230,6 +285,7 @@ def stamp_upgrade_epoch(
         "commit_sha": resolved_sha,
         "native_binary_sha256": norm_native or None,
         "wheel_sha256": norm_wheel or None,
+        "prior_generation_digest": prior_digest,
         "generation_state": "pending" if pending_generation else "active",
         "pending_generation": next_epoch if pending_generation else None,
         "source": str(source or "local_self_upgrade").strip() or "local_self_upgrade",
@@ -240,12 +296,14 @@ def stamp_upgrade_epoch(
             if key not in payload:
                 payload[key] = value
 
-    raw = _atomic_write_json(epoch_path, payload)
-    digest = compute_sha256_bytes(raw)
+    digest = _compute_epoch_payload_sha256(payload)
+    payload["upgrade_epoch_sha256"] = digest
+    _atomic_write_json(epoch_path, payload)
     return {
         "path": str(epoch_path),
         "upgrade_epoch": next_epoch,
         "upgrade_epoch_sha256": digest,
+        "prior_generation_digest": prior_digest,
         "commit_sha": resolved_sha,
         "native_binary_sha256": payload["native_binary_sha256"],
         "wheel_sha256": payload["wheel_sha256"],
@@ -260,6 +318,7 @@ def stamp_mcp_server_live_epoch(
     *,
     observed_upgrade_epoch: int | str,
     observed_upgrade_epoch_sha256: str,
+    prior_generation_digest: str = "",
     commit_sha: str = "",
     native_binary_sha256: str = "",
     wheel_sha256: str = "",
@@ -285,6 +344,7 @@ def stamp_mcp_server_live_epoch(
     }
 
     digest = str(observed_upgrade_epoch_sha256 or "").strip().lower()
+    prior_digest = str(prior_generation_digest or "").strip().lower()
     is_upgrader = str(caller_role or "").strip().lower() == "upgrader"
     effective_reload_required = True if is_upgrader else bool(mark_reload_required)
 
@@ -302,6 +362,10 @@ def stamp_mcp_server_live_epoch(
             existing["loaded_generation"] = observed_upgrade_epoch
             existing["generation_state"] = "active"
             existing["pending_generation"] = None
+    if prior_digest:
+        existing["prior_generation_digest"] = prior_digest
+    elif "prior_generation_digest" not in existing:
+        existing["prior_generation_digest"] = None
     existing["reload_required"] = effective_reload_required
     if commit_sha:
         existing["commit_sha"] = str(commit_sha).strip()
@@ -322,6 +386,7 @@ def ack_serving_process_generation(
     *,
     loaded_generation: int | str,
     loaded_generation_sha256: str,
+    prior_generation_digest: str = "",
     commit_sha: str = "",
     native_binary_sha256: str = "",
     wheel_sha256: str = "",
@@ -344,16 +409,39 @@ def ack_serving_process_generation(
         "tools": [],
     }
     pid_val = int(serving_pid) if serving_pid is not None else os.getpid()
+    resolved_version = str(version or "").strip() or _resolve_package_version(root)
     digest = str(loaded_generation_sha256 or "").strip().lower()
+    if not digest:
+        fallback_payload = f"{loaded_generation}|{commit_sha}|{resolved_version}".encode()
+        digest = compute_sha256_bytes(fallback_payload)
+
+    explicit_prior = str(prior_generation_digest or "").strip().lower()
+    if explicit_prior:
+        resolved_prior: str | None = explicit_prior
+    else:
+        existing_active = (
+            str(existing.get("loaded_generation_digest") or "").strip().lower()
+            or str(existing.get("upgrade_epoch_sha256") or "").strip().lower()
+        )
+        if existing_active and existing_active != digest:
+            resolved_prior = existing_active
+        else:
+            epoch_data = read_upgrade_epoch(root) or {}
+            epoch_prior = str(epoch_data.get("prior_generation_digest") or "").strip().lower()
+            existing_prior = str(existing.get("prior_generation_digest") or "").strip().lower()
+            resolved_prior = epoch_prior or existing_prior or None
+
     now_iso = _utc_now_iso()
 
     existing["pid"] = pid_val
     existing["serving_pid"] = pid_val
     existing["loaded_generation"] = loaded_generation
+    existing["loaded_generation_digest"] = digest
     existing["observed_upgrade_epoch"] = loaded_generation
-    existing["observed_upgrade_epoch_sha256"] = digest or None
+    existing["observed_upgrade_epoch_sha256"] = digest
     existing["upgrade_epoch"] = loaded_generation
-    existing["upgrade_epoch_sha256"] = digest or None
+    existing["upgrade_epoch_sha256"] = digest
+    existing["prior_generation_digest"] = resolved_prior
     existing["pending_generation"] = None
     existing["generation_state"] = "active"
     existing["reload_required"] = False
@@ -364,8 +452,8 @@ def ack_serving_process_generation(
         existing["native_binary_sha256"] = str(native_binary_sha256).strip().lower()
     if wheel_sha256:
         existing["wheel_sha256"] = str(wheel_sha256).strip().lower()
-    if version:
-        existing["version"] = str(version).strip()
+    if resolved_version:
+        existing["version"] = resolved_version
     existing["updated_utc"] = now_iso
 
     _atomic_write_json(manifest_path, existing)

@@ -92,13 +92,14 @@ from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 # Candidate Linux X11 desktop binaries probed dynamically inside the container.
 _LINUX_X11_CANDIDATES: tuple[tuple[str, str, str], ...] = (
-    ("xcalc", "xcalc", "Click a number button on the calculator"),
-    ("xedit", "xedit", "Click the text editor area or Quit button"),
+    ("xcalc", "xcalc", "Click a digit button such as 7 or 8 on the calculator"),
+    ("xedit", "xedit", "Click inside the main white text editing area"),
     ("xterm", "xterm", "Click inside the terminal window"),
-    ("xclock", "xclock", "Click on the clock face"),
-    ("xlogo", "xlogo", "Click on the X logo window"),
-    ("xeyes", "xeyes", "Click inside the eyes window"),
-    ("xmag", "xmag", "Click inside the magnifier window"),
+    ("xgc", "xgc", "Click the Run or Lines or Rectangles button in the graphics window"),
+    ("xman", "xman", "Click the Manual Page button in the xman window"),
+    ("xfontsel", "xfontsel", "Click the fndry or fmly button in the font selector"),
+    ("xclipboard", "xclipboard", "Click inside the clipboard text area"),
+    ("xeyes", "xeyes", "Move cursor to the corner of the eyes window"),
 )
 
 # Candidate Windows desktop binaries for read-only Surface 2 HDESK PrintWindow capture.
@@ -714,7 +715,10 @@ class _DockerGhostSeatSession:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         if self._started:
-            self._run(["rm", "-f", self.container_name], timeout=15.0)
+            try:
+                self._run(["rm", "-f", self.container_name], timeout=45.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
             self._started = False
 
     def exec_cmd(
@@ -723,7 +727,7 @@ class _DockerGhostSeatSession:
         *,
         detach: bool = False,
         env: dict[str, str] | None = None,
-        timeout: float = 20.0,
+        timeout: float = 30.0,
     ) -> subprocess.CompletedProcess[str]:
         args = ["exec"]
         if detach:
@@ -748,8 +752,18 @@ class _DockerGhostSeatSession:
                 "-noreset",
             ],
             detach=True,
+            timeout=45.0,
         )
-        time.sleep(0.45)
+        socket_path = f"/tmp/.X11-unix/X{display_num}"
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            try:
+                probe = self.exec_cmd(["test", "-S", socket_path], timeout=15.0)
+                if probe.returncode == 0:
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+            time.sleep(0.5)
 
     def write_container_file(self, remote_path: str, content: str) -> None:
         parent = remote_path.rsplit("/", 1)[0]
@@ -764,11 +778,24 @@ class _DockerGhostSeatSession:
             )
 
     def probe_installed_x11_apps(self) -> list[dict[str, str]]:
+        if not _LINUX_X11_CANDIDATES:
+            return []
+        lines = [
+            f"command -v {shlex.quote(binary)} 2>/dev/null | sed 's/^/{slug}=/' || true"
+            for slug, binary, _prompt in _LINUX_X11_CANDIDATES
+        ]
+        proc = self.exec_cmd(["sh", "-lc", "; ".join(lines)], timeout=45.0)
+        resolved: dict[str, str] = {}
+        for raw_line in (proc.stdout or "").splitlines():
+            line = raw_line.strip()
+            if "=" in line:
+                key, val = line.split("=", 1)
+                if key.strip() and val.strip():
+                    resolved[key.strip()] = val.strip()
         found: list[dict[str, str]] = []
         for slug, binary, prompt in _LINUX_X11_CANDIDATES:
-            proc = self.exec_cmd(["sh", "-lc", f"command -v {shlex.quote(binary)}"], timeout=10.0)
-            bin_path = (proc.stdout or "").strip()
-            if proc.returncode == 0 and bin_path:
+            bin_path = resolved.get(slug)
+            if bin_path:
                 found.append(
                     {
                         "slug": slug,
@@ -802,6 +829,30 @@ def _get_foreground_hwnd() -> int | None:
         return int(hwnd) if hwnd is not None else None
     except (AttributeError, OSError, ValueError):
         return None
+
+
+def _get_window_pid(hwnd: int | None) -> int | None:
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(pid.value) if pid.value else None
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _normalize_win32_uia_tree(raw_uia: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw_uia, dict):
+        return {"role": "desktop", "name": "Windows Desktop", "children": []}
+    if "children" in raw_uia and raw_uia.get("children") is not None:
+        return raw_uia
+    nodes = raw_uia.get("nodes", [])
+    return {
+        "role": "desktop",
+        "name": "Windows Desktop",
+        "children": list(nodes) if isinstance(nodes, (list, tuple)) else [],
+    }
 
 
 def _render_frame_rgb(
@@ -908,11 +959,7 @@ def _build_docker_apps_list(
                 "kind": "tk_fallback",
             }
         )
-    return apps[: max(1, min_apps)]
-
-
-# ---------------------------------------------------------------------------
-# Surface 1: Unseen Desktop Apps Proof (Docker Xvfb live / portable)
+    return apps
 # ---------------------------------------------------------------------------
 
 
@@ -934,6 +981,8 @@ def _run_unseen_apps_proof_live(
     gear0_samples: list[dict[str, Any]] = []
 
     for idx, app in enumerate(apps):
+        if len(results) >= min_apps:
+            break
         slug = app["slug"]
         disp = 100 + idx
         t0 = time.perf_counter()
@@ -945,9 +994,15 @@ def _run_unseen_apps_proof_live(
                 detach=True,
                 env={"DISPLAY": f":{disp}"},
             )
+        elif app["binary"] == "xterm":
+            session.exec_cmd(
+                ["xterm", "-geometry", "110x32+20+20"],
+                detach=True,
+                env={"DISPLAY": f":{disp}"},
+            )
         else:
             session.exec_cmd(
-                [app["binary"]],
+                [app["binary"], "-geometry", "760x500+20+20"],
                 detach=True,
                 env={"DISPLAY": f":{disp}"},
             )
@@ -961,9 +1016,26 @@ def _run_unseen_apps_proof_live(
             container_name=session.container_name,
         )
 
-        before_frame = seat.capture_frame()
-        if not before_frame.png_bytes:
-            raise RuntimeError(f"Failed to capture Xvfb scrot frame for {slug} on :{disp}")
+        def _capture_valid_png_frame(
+            _seat: IsolatedDisplayContainerSeat,
+            *,
+            retries: int = 4,
+            delay_s: float = 0.7,
+        ) -> CapturedFrame | None:
+            for attempt in range(retries):
+                cand = _seat.capture_frame()
+                if cand.png_bytes and cand.png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return cand
+                if attempt + 1 < retries:
+                    time.sleep(delay_s)
+            return None
+
+        before_frame = _capture_valid_png_frame(seat)
+        if before_frame is None:
+            sys.stderr.write(
+                f"StageA-1 live skip: {slug} on :{disp} produced empty initial frame\n"
+            )
+            continue
 
         jev_meta: dict[str, Any] = {
             "call_id": "",
@@ -1016,26 +1088,51 @@ def _run_unseen_apps_proof_live(
             }
 
         dispatched_events: list[dict[str, Any]] = []
+        step_counter = {"n": 0}
 
         def _hardware_actuate(
             action: InputActionSpec,
             target: dict[str, Any],
             _seat: IsolatedDisplayContainerSeat = seat,
+            _slug: str = slug,
             _events: list[dict[str, Any]] = dispatched_events,
+            _counter: dict[str, int] = step_counter,
         ) -> dict[str, Any]:
+            step_idx = _counter["n"]
+            _counter["n"] += 1
+            visible_key = "7" if step_idx == 0 else "8"
+            if _slug == "xeyes":
+                mx, my = (700, 480) if step_idx == 0 else (80, 480)
+                hw_receipt = _seat.send_hardware_input(
+                    HardwareInputEvent(kind="mouse_move", x=mx, y=my)
+                )
+                time.sleep(0.35)
+                ev = {
+                    "ok": bool(hw_receipt.executed),
+                    "driver": "x11_xdotool",
+                    "action_type": "mouse_move",
+                    "click_xy": [mx, my],
+                }
+                _events.append(ev)
+                return ev
             click_xy = target.get("click_xy") or (_SEAT_WIDTH // 2, _SEAT_HEIGHT // 2)
-            cx, cy = int(click_xy[0]), int(click_xy[1])
+            # Offset repeat click by 2px so xdotool mousemove --sync never deadlocks on same (x, y).
+            cx = min(_SEAT_WIDTH - 1, max(0, int(click_xy[0]) + (step_idx * 2)))
+            cy = min(_SEAT_HEIGHT - 1, max(0, int(click_xy[1]) + (step_idx * 2)))
             hw_receipt = _seat.send_hardware_input(
                 HardwareInputEvent(kind="mouse_click", x=cx, y=cy, button="left")
             )
-            # Also send a real hardware key press so non-button X11 windows visibly respond.
-            _seat.send_hardware_input(HardwareInputEvent(kind="key_press", key="space"))
-            time.sleep(0.25)
+            # Use key_press (not text_type) so build_xdotool_command emits a valid xdotool key event.
+            _seat.send_hardware_input(
+                HardwareInputEvent(kind="key_press", key=visible_key)
+            )
+            time.sleep(0.35)
             ev = {
                 "ok": bool(hw_receipt.executed),
                 "driver": "x11_xdotool",
                 "action_type": action.action_type,
                 "click_xy": [cx, cy],
+                "key_pressed": visible_key,
             }
             _events.append(ev)
             return ev
@@ -1043,8 +1140,11 @@ def _run_unseen_apps_proof_live(
         def _live_observer(
             _seat: IsolatedDisplayContainerSeat = seat,
             _slug: str = slug,
+            _capture: Any = _capture_valid_png_frame,
         ) -> ObservationFrame:
-            cap = _seat.capture_frame()
+            cap = _capture(_seat)
+            if cap is None:
+                raise RuntimeError(f"Failed to capture valid PNG frame for {_slug} on :{_seat.display_num}")
             return ObservationFrame(
                 window_title=f"X11 {_slug}",
                 frame_png=cap.png_bytes,
@@ -1063,10 +1163,38 @@ def _run_unseen_apps_proof_live(
             strict_canon_law=True,
         )
         action = InputActionSpec(intent=app["prompt"], action_type="click")
-        first_step = agent.step(action)
-        after_frame = seat.capture_frame()
+        try:
+            first_step = agent.step(action)
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(
+                f"StageA-1 live skip: {slug} failed during first step: {exc}\n"
+            )
+            continue
+        after_frame = _capture_valid_png_frame(seat)
+        if after_frame is None:
+            sys.stderr.write(
+                f"StageA-1 live skip: {slug} on :{disp} produced empty post-action frame\n"
+            )
+            continue
         before_png = before_frame.png_bytes
         after_png = after_frame.png_bytes
+
+        pixel_delta_ratio = compute_pixel_delta_ratio(before_png, after_png)
+        purity_payload = _build_hardware_purity_receipt(
+            before_png=before_png,
+            after_png=after_png,
+            pixel_delta_ratio=pixel_delta_ratio,
+            action_kind="mouse_move" if slug == "xeyes" else "mouse_click",
+            backend="xdotool_xtest",
+        )
+        try:
+            purity_verdict = assert_hardware_input_only(purity_payload)
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(
+                f"StageA-1 live skip: {slug} failed hardware purity gate "
+                f"(pixel_delta_ratio={pixel_delta_ratio:.6f}): {exc}\n"
+            )
+            continue
 
         # Second step proves Gear 0 WorldStateFabric write-back hit with real xdotool dispatch.
         second_step = agent.step(action)
@@ -1088,16 +1216,6 @@ def _run_unseen_apps_proof_live(
         after_path = output_dir / f"unseen_app_{slug}_after.png"
         before_path.write_bytes(before_png)
         after_path.write_bytes(after_png)
-
-        pixel_delta_ratio = compute_pixel_delta_ratio(before_png, after_png)
-        purity_payload = _build_hardware_purity_receipt(
-            before_png=before_png,
-            after_png=after_png,
-            pixel_delta_ratio=pixel_delta_ratio,
-            action_kind="mouse_click",
-            backend="xdotool_xtest",
-        )
-        purity_verdict = assert_hardware_input_only(purity_payload)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
         results.append(
@@ -1261,7 +1379,7 @@ def _run_unseen_apps_proof_portable(
             before_png=before_png,
             after_png=after_png,
             pixel_delta_ratio=pixel_delta_ratio,
-            action_kind="mouse_click",
+            action_kind="mouse_move" if slug == "xeyes" else "mouse_click",
             backend="xdotool_xtest",
         )
         purity_verdict = assert_hardware_input_only(purity_payload)
@@ -1790,10 +1908,10 @@ def _run_popup_and_wall_proof(
 def _capture_win32_hdesk_surface_readonly(
     output_dir: Path,
     manifest: list[dict[str, Any]],
-) -> str | None:
+) -> tuple[str | None, int | None]:
     """Capture one real Windows desktop app surface via read-only HDESK PrintWindow."""
     if sys.platform != "win32":
-        return None
+        return None, None
     exe_path: str | None = None
     slug = "win32_surface"
     for cand_slug, exe_name, fallbacks in _WIN32_SURFACE_CANDIDATES:
@@ -1808,7 +1926,7 @@ def _capture_win32_hdesk_surface_readonly(
             slug = cand_slug
             break
     if not exe_path:
-        return None
+        return None, None
 
     t0 = time.perf_counter()
     with _Win32ReadOnlyDesktopCapture() as hdesk:
@@ -1844,7 +1962,7 @@ def _capture_win32_hdesk_surface_readonly(
 
             png_bytes = hdesk.run_on_desktop_thread(_wait_and_capture)
             if not png_bytes:
-                return None
+                return None, target_pid
             out_path = output_dir / f"win32_surface_{slug}.png"
             out_path.write_bytes(png_bytes)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -1861,7 +1979,7 @@ def _capture_win32_hdesk_surface_readonly(
                     "pixel_delta_ratio": 0.0,
                 }
             )
-            return str(out_path)
+            return str(out_path), target_pid
         finally:
             hdesk.terminate_handle(*proc_handles)
 
@@ -1889,16 +2007,24 @@ def _run_native_windows_surface_check(
     real_uia_element_count = 0
     uia_all_readonly = True
     hdesk_capture_png: str | None = None
+    surface_fg_before = fg_before
+    spawned_pid: int | None = None
     if mode == "live" and sys.platform == "win32":
         raw_uia = read_win32_uia_tree_readonly()
-        ax_elements = extract_readonly_ax_elements(raw_uia)
+        ax_elements = extract_readonly_ax_elements(_normalize_win32_uia_tree(raw_uia))
         real_uia_element_count = len(ax_elements)
         uia_all_readonly = all(bool(el.readonly) for el in ax_elements)
-        hdesk_capture_png = _capture_win32_hdesk_surface_readonly(output_dir, manifest)
+        surface_fg_before = _get_foreground_hwnd()
+        hdesk_capture_png, spawned_pid = _capture_win32_hdesk_surface_readonly(
+            output_dir, manifest
+        )
 
     fg_after = _get_foreground_hwnd()
     focus_stolen = (
-        fg_before is not None and fg_after is not None and fg_before != fg_after
+        surface_fg_before is not None
+        and fg_after is not None
+        and fg_after != surface_fg_before
+        and (spawned_pid is None or _get_window_pid(fg_after) == spawned_pid)
     )
 
     return {

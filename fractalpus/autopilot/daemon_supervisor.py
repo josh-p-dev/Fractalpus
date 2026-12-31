@@ -1542,6 +1542,37 @@ class AutopilotDaemonSupervisor:
             }
         return {"status": "ok", "returncode": 0}
 
+    def _resolve_current_package_version(self) -> str:
+        """Resolve current Fractalpus package version from pyproject.toml or package metadata."""
+        pyproject = self.repo_dir / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                raw_text = pyproject.read_text(encoding="utf-8")
+                try:
+                    import tomllib
+
+                    parsed = tomllib.loads(raw_text)
+                    proj = parsed.get("project")
+                    if isinstance(proj, Mapping):
+                        ver = str(proj.get("version") or "").strip()
+                        if ver:
+                            return ver
+                except (ImportError, ValueError, TypeError):
+                    pass
+                import re as _re
+
+                m = _re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', raw_text)
+                if m:
+                    return m.group(1).strip()
+            except OSError:
+                pass
+        try:
+            import fractalpus
+
+            return str(getattr(fractalpus, "__version__", "") or "").strip()
+        except ImportError:
+            return ""
+
     def ack_serving_generation(
         self,
         *,
@@ -1555,6 +1586,8 @@ class AutopilotDaemonSupervisor:
         resolve_git_sha: bool = True,
     ) -> dict[str, Any]:
         """Stamp this serving daemon's PID and loaded generation into live_state."""
+        import hashlib as _hashlib
+
         epoch_data = read_upgrade_epoch(self.repo_dir) or {}
         live_data = read_mcp_server_live(self.repo_dir) or {}
         gen = (
@@ -1567,12 +1600,6 @@ class AutopilotDaemonSupervisor:
                 or 1
             )
         )
-        digest = (
-            str(loaded_generation_sha256 or "").strip()
-            or str(epoch_data.get("upgrade_epoch_sha256") or "").strip()
-            or str(live_data.get("pending_upgrade_epoch_sha256") or "").strip()
-            or str(live_data.get("upgrade_epoch_sha256") or "").strip()
-        )
         resolved_commit = (
             str(commit_sha or "").strip()
             or str(epoch_data.get("commit_sha") or "").strip()
@@ -1582,16 +1609,43 @@ class AutopilotDaemonSupervisor:
                 else ""
             )
         )
+        resolved_version = (
+            str(version or "").strip()
+            or self._resolve_current_package_version()
+            or str(epoch_data.get("version") or "").strip()
+        )
+        digest = (
+            str(loaded_generation_sha256 or "").strip().lower()
+            or str(epoch_data.get("upgrade_epoch_sha256") or "").strip().lower()
+            or str(live_data.get("pending_upgrade_epoch_sha256") or "").strip().lower()
+            or str(live_data.get("upgrade_epoch_sha256") or "").strip().lower()
+        )
+        if not digest:
+            fallback_src = f"{gen}|{resolved_commit}|{resolved_version}".encode()
+            digest = _hashlib.sha256(fallback_src).hexdigest().lower()
+
+        prior_digest = str(epoch_data.get("prior_generation_digest") or "").strip().lower()
+        if not prior_digest:
+            existing_active = (
+                str(live_data.get("loaded_generation_digest") or "").strip().lower()
+                or str(live_data.get("upgrade_epoch_sha256") or "").strip().lower()
+            )
+            if existing_active and existing_active != digest:
+                prior_digest = existing_active
+            else:
+                prior_digest = str(live_data.get("prior_generation_digest") or "").strip().lower()
+
         receipt = ack_serving_process_generation(
             self.repo_dir,
             loaded_generation=gen,
             loaded_generation_sha256=digest,
+            prior_generation_digest=prior_digest,
             commit_sha=resolved_commit,
             native_binary_sha256=str(
                 native_binary_sha256 or epoch_data.get("native_binary_sha256") or ""
             ),
             wheel_sha256=str(wheel_sha256 or epoch_data.get("wheel_sha256") or ""),
-            version=str(version or epoch_data.get("version") or ""),
+            version=resolved_version,
             serving_pid=serving_pid if serving_pid is not None else os.getpid(),
         )
         self._last_serving_generation_ack = dict(receipt)
@@ -1736,6 +1790,13 @@ class AutopilotDaemonSupervisor:
                     "reason": "artifact_sha_unchanged",
                     "artifact_sha": current_sha,
                 }
+            if pending_reload and current_sha and last_sha and current_sha == last_sha:
+                try:
+                    self.ack_serving_generation(commit_sha=current_sha, resolve_git_sha=False)
+                except Exception as exc:  # noqa: BLE001 - fail-open convergence ack
+                    logging.getLogger(__name__).debug(
+                        "serving generation convergence ack skipped: %s", exc
+                    )
 
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
@@ -1804,6 +1865,16 @@ class AutopilotDaemonSupervisor:
                     upgrade_result=out,
                     dry_run=dry_run,
                 )
+            else:
+                try:
+                    self.ack_serving_generation(
+                        commit_sha=activated_sha,
+                        resolve_git_sha=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail-open post-upgrade ack
+                    logging.getLogger(__name__).debug(
+                        "serving generation post-upgrade ack skipped: %s", exc
+                    )
         return out
 
     def _run_smartscript_canary(self, *, dry_run: bool) -> dict[str, Any]:

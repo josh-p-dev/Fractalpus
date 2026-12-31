@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.13] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Ghost Hands UIA normalization & `serve-http` seat RPC (`#5509`, `#5510`, `#5512`), Memory Cone Compactor & Pheromone Decay Pruner (`#5763`), live generation activation receipts & Tier-1 canary resilience (`#5800`), doctor plugin shadow backup / wheel parity audit & dry-run-first auto-remediation (`#5762`, `#5761`), RSI scar->PR->merge causal chain collector (`#5801`), zero-TTY greenfield & brownfield onboarding preflight (`#5760`), telemetry compounding velocity & Blood S0 conversion digest (`#5806`), budget settlement rollup Strangler-Fig cell (`#5804`), cost shift-burn rates & counterfactual ROI (`#5805`), native Blood S0 `disk_reap_s0` scratch classifier (`#5787`), and bus retire/ledger truncation fixes (`#5799`) (13 merged commits since `v5.21.12`, `5ffbe3e2..3369c3ef`).
+
+### Added — Doctor, Onboarding & Live-State Resilience (`#5761`, `#5762`, `#5760`, `#5800`)
+- **Safe Dry-Run-First Auto-Remediation (`#5761`, `#5820`):** Added dry-run-first auto-remediation planner and executor to `fractalpus doctor`.
+- **Plugin Shadow Backup & Wheel Parity Audit (`#5762`, `#5840`):** Added plugin shadow backup and multi-python wheel parity audit cell to `fractalpus doctor`.
+- **Zero-TTY Onboarding Preflight (`#5760`, `#5837`):** Added zero-TTY greenfield and brownfield preflight cell for onboarding.
+- **Live Generation Activation Receipts & Tier-1 Canary Resilience (`#5800`, `#5843`):** Wired live generation activation receipts and Tier-1 canary resilience across live-state, autopilot, and canary.
+
+### Added — Memory, Telemetry, Budget, Cost & RSI (`#5763`, `#5801`, `#5806`, `#5804`, `#5805`)
+- **Memory Cone Compactor & Pheromone Decay Pruner (`#5763`, `#5841`):** Added deterministic Memory Cone Compactor and Pheromone Decay Pruner.
+- **RSI Scar->PR->Merge Causal Chain Collector (`#5801`, `#5826`):** Wired real scar->PR->merge causal chain collector into the 60m proof crucible.
+- **Compounding Velocity & Blood S0 Conversion Digest (`#5806`, `#5834`):** Added compounding velocity and Blood S0 conversion digest to telemetry.
+- **Budget Settlement Rollup Cell (`#5804`, `#5832`):** Added settlement rollup Strangler-Fig cell for budget tracking.
+- **Cost Shift-Burn Rates & Counterfactual ROI (`#5805`, `#5827`):** Added shift-burn rates, S0+S1 vs S2 counterfactual ROI, and waste anomalies.
+
+### Added — Ghost Hands Seat RPC & Native Blood S0 Disk Reap (`#5512`, `#5787`)
+- **Ghost Hands `serve-http` Seat RPC (`#5512`, `#5825`):** Added `serve-http` seat RPC and wired live telemetry.
+- **Native Blood S0 `disk_reap_s0` (`#5787`, `#5822`):** Added native Blood S0 scratch classifier, Python bridge, and `disk_hygiene` seam.
+
+### Fixed — Ghost Hands UIA & Bus Retire/Ledger (`#5509`, `#5510`, `#5799`)
+- **Ghost Hands Surface 2 UIA Normalization (`#5509`, `#5510`, `#5842`):** Normalized Surface 2 UIA `nodes->children` and scoped `fg_before`.
+- **Bus Retire & Ledger Truncation (`#5799`, `#5823`):** Eliminated spurious `bus_retire` failure receipts and the 256KB ledger truncation cliff.
+
+## [5.21.12] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering S0 security firewalls (`#5767`, `#5770`), actionable S0 deny hints & canary timeout retry resilience (`#5768`), rich `--depth deep` feedback report synthesis (`#5769`), Pure-Blood S0 engines for shift-card scanning (`shift_card_scan_s0`), prompt/slash-command scanning (`prompt_scan_s0`), and scar deduplication & anti-pendulum (`scar_dedup_s0`, `#5730`), epistemic shift-handoff fidelity verification & scar-to-gate proposal synthesis (`#5764`, `#5765`), Multi-Repo Swarm Cockpit Aggregator (`#5755`), 1-command atomic `fractalpus bus finish` closeout helper (`#5753`), dogfooding & Win32 breakaway launcher improvements (`#5752`), plugin-recovery jittered backoff & stale-lock reclamation (`#5750`), and Ghost Seat `xdotool` Xvfb deadlock fix (`#5509`) (14 merged commits since `v5.21.11`, `eb567b48..d42e8c6f`).
+
+### Added — Security Firewalls, Guards & Feedback (`#5767`, `#5770`, `#5768`, `#5769`)
+- **S0 Prompt-Injection Firewall & Discussions Ingestor (`#5767`, `#5802`):** Added S0 prompt-injection firewall and cursor-tracked Discussions ingestor.
+- **FL4 PR Origin & Fork Firewall (`#5770`, `#5798`):** Added S0 PR origin & fork firewall and wired `MergeTrainDaemonV2`.
+- **Actionable S0 Deny Hints & Canary Retry Resilience (`#5768`, `#5796`):** Added actionable S0 deny hints and `stripped_path` timeout retry resilience.
+- **Rich Deep Feedback Report Synthesizer (`#5769`, `#5795`):** Added `--depth deep` feedback report synthesizer.
+
+### Added — Pure-Blood S0 Engines (`#5783`, `#5779`, `#5730`)
+- **Shift-Card & `DONE.json` Scanner (`#5783`):** Added native BOM-tolerant `shift_card_scan_s0` engine.
+- **Prompt & Slash-Command Scanner (`#5779`):** Added native Pure-Blood S0 `@prompt` & dual-surface slash-command scanner (`prompt_scan_s0`, PB2-3).
+- **Scar Deduplication & Anti-Pendulum Engine (`#5730`, `#5794`):** Added Pure-Blood S0 `scar_dedup_s0` engine (PB2-1).
+
+### Added — Epistemic Verification, Mission Control & Bus Ergonomics (`#5764`, `#5765`, `#5755`, `#5753`, `#5752`)
+- **Lossless Shift-Handoff Fidelity Verifier (`#5764`, `#5791`):** Added epistemic verifier for lossless shift-handoff fidelity.
+- **Automated Scar-to-Gate Proposal Synthesizer (`#5765`, `#5790`):** Added epistemic synthesizer proposing gates from recurring scars.
+- **Multi-Repo Swarm Cockpit Aggregator (`#5755`, `#5777`):** Added Multi-Repo Swarm Cockpit Aggregator to mission control.
+- **Atomic `fractalpus bus finish` Closeout Helper (`#5753`, `#5780`):** Added 1-command atomic `fractalpus bus finish` closeout helper.
+- **Dogfooding & Win32 Breakaway Launcher (`#5752`, `#5785`):** Added bundled smartscripts discovery, single-file feedback `--output`, and Win32 breakaway launcher.
+
+### Fixed — Ghost Seat & Plugin Recovery (`#5509`, `#5750`)
+- **Ghost Seat Xvfb Deadlock (`#5509`, `#5793`):** Removed `xdotool mousemove --sync` deadlock on Xvfb and accepted `text_type`.
+- **Plugin Recovery Stale-Lock Reclamation (`#5750`, `#5792`):** Added jittered backoff and safe dead-PID stale-lock reclamation.
+
 ## [5.21.11] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering live `degraded_organs` drilldown & 1-command remediation (`#5754`), Ghost Hands StageA-Hardening-2 live-Jev & concurrent Docker multi-seat superlinear benchmark with HD mosaic (`#5512`), `/model-gearing` DE-2 ergonomics RSI fixes (`#5751`), RSI Cockpit cross-project pressure broker telemetry aggregator & live 60-min autonomous RSI proof observer (`#5735`, `#5734`), multi-repo `smartscript.v2.1` pack-sync with SHA-256 provenance (`#5733`), and detached-worktree post-merge regression bisector (`#5725`) (7 merged commits since `v5.21.10`, `9972011f..501123d8`).

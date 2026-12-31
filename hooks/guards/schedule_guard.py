@@ -78,10 +78,33 @@ _BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON = (
 
 
 def _is_valid_cron_field(field: str) -> bool:
-    """Return True if a non-minute cron field contains only valid basic cron characters."""
+    """Return True if a non-minute cron field uses valid cron syntax (no `*/0`, negative steps, or malformed ranges)."""
     if not field:
         return False
-    return all(ch.isdigit() or ch in "*/-," for ch in field)
+    for item in field.split(","):
+        tok = item.strip()
+        if not tok:
+            return False
+        base = tok
+        if "/" in tok:
+            parts = tok.split("/")
+            if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+                return False
+            base = parts[0]
+            if not base:
+                return False
+        if base == "*":
+            continue
+        if "-" in base:
+            rparts = base.split("-")
+            if len(rparts) != 2 or not rparts[0].isdigit() or not rparts[1].isdigit():
+                return False
+            if int(rparts[0]) > int(rparts[1]):
+                return False
+            continue
+        if not base.isdigit():
+            return False
+    return True
 
 
 def _is_allowed_daemon_minute_field(minute: str, min_interval: int = _MIN_DAEMON_CRON_INTERVAL_MINUTES) -> bool:

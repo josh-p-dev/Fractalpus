@@ -231,20 +231,20 @@ def _handle_enable(argv: list[str]) -> int:
     parser.add_argument(
         "--min-commits",
         type=int,
-        default=3,
-        help="Minimum unreleased commits before cutting immediately (default: 3).",
+        default=1,
+        help="Minimum unreleased commits before cutting immediately (default: 1).",
     )
     parser.add_argument(
         "--max-interval-minutes",
         type=int,
-        default=15,
-        help="Max wait minutes for >=1 user-facing commit (default: 15).",
+        default=0,
+        help="Max wait minutes for >=1 user-facing commit (default: 0).",
     )
     parser.add_argument(
         "--cooldown-minutes",
         type=int,
-        default=10,
-        help="Cooldown minutes between cuts to prevent tag storms (default: 10).",
+        default=0,
+        help="Cooldown minutes between cuts to prevent tag storms (default: 0).",
     )
     args = parser.parse_args(argv)
     from fractalpus.autopilot.subsystems.release_train import (

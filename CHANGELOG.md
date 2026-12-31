@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.26] - 2026-12-31
+
+Patch release shipping 9 merged P0 PRs across Epics `TZ` (`#6730`), `UB` (`#6740`), and `UA` (`#6731`).
+
+### Fixed — Epic `TZ` (`#6730`): Exorcise Artificial Freezes, Invented Caps & File-Count Rot
+- **Immediate On-Demand RSI Proof (`#6732`, `#6749`):** Defaulted RSI proof evaluation to immediate on-demand (`0.0s` window), removing the artificial 60-minute freeze.
+- **Invented Caps Removed & Fast Exorcise (`#6734`, `#6752`):** Removed invented concurrency/batch/cadence defaults and switched `exorcist` harvesting to fast `git ls-files`.
+- **No File-Count Sniper Blocks (`#6733`, `#6753`):** Removed `sniper_max_files` hard blocks and file-count cutoffs from topology guards.
+
+### Fixed — Epic `UB` (`#6740`): Antigravity Protojson, Native Cutover SHA Sync & Lock-Free Endpoint Store
+- **Antigravity Protojson Contract (`#6741`, `#6751`):** Enforced valid protojson stdout schema for `PostToolUse` and `Stop` hooks.
+- **Atomic Native Cutover SHA-256 Sync (`#6742`, `#6758`):** Synced `SHA256SUMS.txt` atomically on native cutover with rate-limited stderr diagnostics.
+- **Lock-Free `_cs_endpoint_store` (`#6743`, `#6750`):** Converted `_cs_endpoint_store` publishing to lock-free atomic writes.
+
+### Added — Epic `UA` (`#6731`): Fractalpus-Native Skills, PS5.1 Quote-Proof CLI & `$0` Ops SmartScripts
+- **All 47 `SKILL.md` Overhaul (`#6736`, `#6755`):** Updated all 47 skills to Fractalpus-native delegate-by-level + SmartScript-first contracts.
+- **PowerShell 5.1 Quote-Proof JSON CLI (`#6735`, `#6757`):** Added resilient JSON arg parsing (`--set`, `--json-file`, `--json-b64`, stripped-JSON recovery).
+- **`$0` Skill Ops SmartScripts & L0 Guard (`#6739`, `#6759`):** Added 4 fast `$0` skill ops SmartScripts (`setup`/`update`/`exorcise`/`feedback`) and the L0 anti-ad-hoc guard.
+
 ## [5.21.25] - 2026-12-31
 
 Patch release shipping 34 merged commits since `v5.21.24`, delivering the P0 Downstream Lifecycle Epic `TX` (`#6712`: `#6727`, `#6726`, `#6738`), the P1 Downstream Fidelity Epic `TY` (`#6722`–`#6724`: `#6725`, `#6728`, `#6729`), P0 anti-stall & upgrade hang fixes (`#6696`, `#6699`, `#6701`), Pure-Blood S0 World-Fabric organs (`tile_coherence_s0`, `uia_cache_s0`, `share_hit_s0`), and broad fail-closed hardening.

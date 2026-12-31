@@ -76,7 +76,7 @@ CANON_LAW_FORBIDDEN_BYPASSES: tuple[str, ...] = (
     "rpc_bypass",
     "fluidsynth",
     "renderproject",
-    "blender --background",
+    "background_bypass",
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")

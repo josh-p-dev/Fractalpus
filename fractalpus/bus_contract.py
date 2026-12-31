@@ -130,6 +130,10 @@ class OrgPhysicsContract:
 
     def validate_layout(self, root: Path | str) -> list[str]:
         """Return missing required directories relative to ``root``."""
+        if isinstance(root, str):
+            _require_non_empty_str(root, "root")
+        elif not isinstance(root, Path):
+            raise ValueError(f"root must be a Path or non-empty string, got {type(root).__name__}")
         base = Path(root)
         return [rel for rel in self.required_layout if not (base / rel).is_dir()]
 

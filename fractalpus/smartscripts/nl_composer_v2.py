@@ -172,8 +172,20 @@ class DeoptPolicy:
         if action == "retry" and self.max_retries < 1:
             raise DeoptPolicyError("deopt on_error='retry' requires max_retries >= 1")
         if self.fallback_step is not None:
-            fb = str(self.fallback_step).strip()
+            if not isinstance(self.fallback_step, str):
+                raise DeoptPolicyError(
+                    f"deopt fallback_step must be a string or None, got {type(self.fallback_step).__name__}"
+                )
+            fb = self.fallback_step.strip()
             object.__setattr__(self, "fallback_step", fb or None)
+        if not isinstance(self.post_commit_deopt, bool):
+            raise DeoptPolicyError(
+                f"deopt post_commit_deopt must be a bool, got {type(self.post_commit_deopt).__name__}"
+            )
+        if not isinstance(self.rollback_on_error, bool):
+            raise DeoptPolicyError(
+                f"deopt rollback_on_error must be a bool, got {type(self.rollback_on_error).__name__}"
+            )
         if action == "fallback" and not self.fallback_step:
             raise DeoptPolicyError("deopt on_error='fallback' requires a non-empty fallback_step")
         if self.rollback_on_error and not self.post_commit_deopt:
@@ -194,12 +206,31 @@ class DeoptPolicy:
     def from_dict(cls, data: Mapping[str, Any]) -> DeoptPolicy:
         if not isinstance(data, Mapping):
             raise DeoptPolicyError(f"deopt policy must be a mapping, got {type(data).__name__}")
+        raw_on_error = data.get("on_error")
+        if raw_on_error is None:
+            on_error = "bailout"
+        elif isinstance(raw_on_error, str):
+            on_error = raw_on_error
+        else:
+            raise DeoptPolicyError(
+                f"deopt on_error must be a string, got {type(raw_on_error).__name__}"
+            )
+        raw_post_commit = data.get("post_commit_deopt", False)
+        if not isinstance(raw_post_commit, bool):
+            raise DeoptPolicyError(
+                f"deopt post_commit_deopt must be a bool, got {type(raw_post_commit).__name__}"
+            )
+        raw_rollback = data.get("rollback_on_error", False)
+        if not isinstance(raw_rollback, bool):
+            raise DeoptPolicyError(
+                f"deopt rollback_on_error must be a bool, got {type(raw_rollback).__name__}"
+            )
         return cls(
-            on_error=str(data.get("on_error") or "bailout"),
+            on_error=on_error,
             max_retries=data.get("max_retries", 0),
             fallback_step=data.get("fallback_step"),
-            post_commit_deopt=bool(data.get("post_commit_deopt", False)),
-            rollback_on_error=bool(data.get("rollback_on_error", False)),
+            post_commit_deopt=raw_post_commit,
+            rollback_on_error=raw_rollback,
         )
 
 
@@ -333,6 +364,10 @@ def validate_safety_rails(
                 if isinstance(step, Mapping):
                     sid = str(step.get("id") or step.get("node_id") or f"step_{idx}")
                     raw_hits.extend(_scan_value_recursive(step, location=f"step[{sid}]"))
+                else:
+                    raw_hits.append(f"step[{idx}]:unsupported_type:{type(step).__name__}")
+        elif raw_steps:
+            raw_hits.append(f"steps:unsupported_type:{type(raw_steps).__name__}")
     else:
         raw_hits = [f"target:unsupported_type:{type(target).__name__}"]
 
@@ -613,15 +648,17 @@ def validate_composed_dag(
         }
 
     # 1. Schema version check.
-    schema_version = str(dag.get("schema_version") or "").strip()
+    raw_schema_version = dag.get("schema_version")
+    schema_version = raw_schema_version.strip() if isinstance(raw_schema_version, str) else ""
     if schema_version != PLAN_SCHEMA_VERSION:
         errors.append(
-            f"Invalid schema_version {schema_version!r}; expected {PLAN_SCHEMA_VERSION!r}"
+            f"Invalid schema_version {raw_schema_version!r}; expected {PLAN_SCHEMA_VERSION!r}"
         )
 
     # 2. Steps & acyclicity check.
     raw_steps = dag.get("steps")
     all_step_ids: set[str] = set()
+    has_unknown_dep = False
     if not isinstance(raw_steps, list) or not raw_steps:
         errors.append("Composed DAG must contain a non-empty 'steps' list")
     else:
@@ -631,20 +668,34 @@ def validate_composed_dag(
             if not isinstance(step, Mapping):
                 errors.append(f"steps[{idx}] must be a mapping")
                 continue
-            sid = str(step.get("id") or step.get("node_id") or "").strip()
-            if not sid:
-                errors.append(f"steps[{idx}] missing non-empty 'id'")
+            raw_sid = step.get("id") if "id" in step else step.get("node_id")
+            if not isinstance(raw_sid, str) or not raw_sid.strip():
+                errors.append(f"steps[{idx}] missing non-empty string 'id'")
                 continue
+            sid = raw_sid.strip()
             if sid in all_step_ids:
                 errors.append(f"Duplicate step id: {sid!r}")
                 continue
             all_step_ids.add(sid)
-            uses = step.get("uses") or step.get("pack_id")
-            if isinstance(uses, str) and uses.strip():
-                uses_refs.append(uses.strip())
-            deps_raw = step.get("depends_on") or ()
-            if isinstance(deps_raw, (list, tuple)):
-                parsed_deps[sid] = [str(d).strip() for d in deps_raw if str(d).strip()]
+            uses = step.get("uses") if "uses" in step else step.get("pack_id")
+            if uses is not None:
+                if not isinstance(uses, str):
+                    errors.append(f"Step {sid!r} 'uses' must be a string")
+                elif uses.strip():
+                    uses_refs.append(uses.strip())
+            deps_raw = step.get("depends_on") if "depends_on" in step else ()
+            if deps_raw is None:
+                parsed_deps[sid] = []
+            elif isinstance(deps_raw, (list, tuple)):
+                clean_deps: list[str] = []
+                for dep_idx, d in enumerate(deps_raw):
+                    if not isinstance(d, str) or not d.strip():
+                        errors.append(
+                            f"Step {sid!r} depends_on[{dep_idx}] must be a non-empty string"
+                        )
+                    else:
+                        clean_deps.append(d.strip())
+                parsed_deps[sid] = clean_deps
             else:
                 errors.append(f"Step {sid!r} 'depends_on' must be a list")
                 parsed_deps[sid] = []
@@ -652,11 +703,12 @@ def validate_composed_dag(
         for sid, deps in parsed_deps.items():
             unknown = [d for d in deps if d not in all_step_ids]
             if unknown:
+                has_unknown_dep = True
                 errors.append(f"Step {sid!r} depends on unknown step(s): {unknown}")
             else:
                 sorter.add(sid, *deps)
 
-        if not any("unknown step" in e for e in errors):
+        if not has_unknown_dep:
             try:
                 topo_order = list(sorter.static_order())
             except graphlib.CycleError as exc:

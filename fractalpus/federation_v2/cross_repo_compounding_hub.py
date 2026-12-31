@@ -19,6 +19,7 @@ import ctypes
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import tempfile
@@ -314,22 +315,67 @@ def _available_ram_mb() -> int | None:
     return None
 
 
+def _validate_redaction_summary(raw: Any, label: str) -> dict[str, int]:
+    """Validate redaction_summary mapping with non-negative int counts (no bool/NaN/inf)."""
+    if not isinstance(raw, Mapping):
+        raise IntegrityError(f"{label} 'redaction_summary' must be a JSON object.")
+    validated: dict[str, int] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise IntegrityError(f"{label} 'redaction_summary' keys must be non-empty strings.")
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise IntegrityError(
+                f"{label} 'redaction_summary[{k}]' must be a non-negative integer."
+            )
+        validated[k] = v
+    return validated
+
+
+def _require_non_empty_str(data: Mapping[str, Any], key: str, label: str) -> str:
+    val = data.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise IntegrityError(f"{label} '{key}' must be a non-empty string.")
+    return val
+
+
+def _assert_finite_metrics(node: Any, path: str = "$") -> None:
+    """Reject NaN/inf/-inf float values in structured payloads."""
+    if isinstance(node, float):
+        if not math.isfinite(node):
+            raise IntegrityError(f"Non-finite metric value at '{path}'.")
+        return
+    if isinstance(node, Mapping):
+        for k, v in node.items():
+            _assert_finite_metrics(v, f"{path}.{k}")
+        return
+    if isinstance(node, (list, tuple, set, frozenset)):
+        for idx, elem in enumerate(node):
+            _assert_finite_metrics(elem, f"{path}[{idx}]")
+
+
 def compute_dynamic_concurrency(requested: int | None = None) -> dict[str, Any]:
     """Compute federation concurrency from live OS CPU/RAM headroom (zero invented caps)."""
     cpu_count = max(1, os.cpu_count() or 1)
     avail_ram_mb = _available_ram_mb()
-    if requested is not None and requested > 0:
-        effective = int(requested)
-        policy = "caller_requested"
-    else:
-        ram_budget = max(1, avail_ram_mb // 256) if avail_ram_mb is not None else cpu_count * 2
-        effective = max(1, min(cpu_count * 2, ram_budget))
-        policy = "os_headroom_adaptive"
+    if (
+        requested is not None
+        and not isinstance(requested, bool)
+        and isinstance(requested, int)
+        and requested > 0
+    ):
+        return {
+            "effective_concurrency": requested,
+            "cpu_count": cpu_count,
+            "available_ram_mb": avail_ram_mb,
+            "policy": "caller_requested",
+        }
+    ram_budget = max(1, avail_ram_mb // 256) if avail_ram_mb is not None else cpu_count * 2
+    effective = max(1, min(cpu_count * 2, ram_budget))
     return {
         "effective_concurrency": effective,
         "cpu_count": cpu_count,
         "available_ram_mb": avail_ram_mb,
-        "policy": policy,
+        "policy": "os_headroom_adaptive",
     }
 
 
@@ -338,7 +384,7 @@ def _detect_desktop_captures(obj: Any) -> list[SanitizerViolation]:
     violations: list[SanitizerViolation] = []
 
     def _walk(node: Any, path: str) -> None:
-        if isinstance(node, dict):
+        if isinstance(node, Mapping):
             for raw_k, raw_v in node.items():
                 key_str = str(raw_k)
                 child_path = f"{path}.{key_str}" if path else key_str
@@ -361,7 +407,7 @@ def _detect_desktop_captures(obj: Any) -> list[SanitizerViolation]:
                     )
                 _walk(raw_v, child_path)
             return
-        if isinstance(node, (list, tuple, set)):
+        if isinstance(node, (list, tuple, set, frozenset)):
             for idx, elem in enumerate(node):
                 _walk(elem, f"{path}[{idx}]")
             return
@@ -478,7 +524,7 @@ def sanitize_and_redact_payload(
         return out
 
     def _walk(node: Any) -> Any:
-        if isinstance(node, dict):
+        if isinstance(node, Mapping):
             cleaned: dict[str, Any] = {}
             for raw_k, raw_v in node.items():
                 key_str = _redact_text(str(raw_k))
@@ -489,9 +535,7 @@ def sanitize_and_redact_payload(
                 else:
                     cleaned[key_str] = _walk(raw_v)
             return cleaned
-        if isinstance(node, list):
-            return [_walk(elem) for elem in node]
-        if isinstance(node, tuple):
+        if isinstance(node, (list, tuple, set, frozenset)):
             return [_walk(elem) for elem in node]
         if isinstance(node, str):
             return _redact_text(node)
@@ -589,26 +633,30 @@ class CompoundingPack:
             raise IntegrityError(f"Compounding pack missing required fields: {', '.join(missing)}.")
         if not isinstance(data["payload"], dict):
             raise IntegrityError("Compounding pack 'payload' must be a JSON object.")
+        _assert_finite_metrics(data["payload"], "payload")
         tags_raw = data.get("tags", ())
-        if not isinstance(tags_raw, (list, tuple)):
+        if not isinstance(tags_raw, (list, tuple)) or any(not isinstance(t, str) for t in tags_raw):
             raise IntegrityError("Compounding pack 'tags' must be a list of strings.")
-        red_raw = data.get("redaction_summary", {})
-        if not isinstance(red_raw, dict):
-            raise IntegrityError("Compounding pack 'redaction_summary' must be a JSON object.")
+        red_validated = _validate_redaction_summary(
+            data.get("redaction_summary", {}), "Compounding pack"
+        )
+        summary_val = data["summary"]
+        if not isinstance(summary_val, str):
+            raise IntegrityError("Compounding pack 'summary' must be a string.")
         return cls(
-            schema_version=str(data["schema_version"]),
-            depot_version=str(data["depot_version"]),
-            pack_id=str(data["pack_id"]),
-            kind=str(data["kind"]),
-            name=str(data["name"]),
-            summary=str(data["summary"]),
+            schema_version=_require_non_empty_str(data, "schema_version", "Compounding pack"),
+            depot_version=_require_non_empty_str(data, "depot_version", "Compounding pack"),
+            pack_id=_require_non_empty_str(data, "pack_id", "Compounding pack"),
+            kind=_require_non_empty_str(data, "kind", "Compounding pack"),
+            name=_require_non_empty_str(data, "name", "Compounding pack"),
+            summary=summary_val,
             payload=data["payload"],
-            source_repo_hash=str(data["source_repo_hash"]),
-            published_at=str(data["published_at"]),
-            tags=tuple(str(t) for t in tags_raw),
-            redaction_summary={str(k): int(v) for k, v in red_raw.items()},
-            content_digest=str(data["content_digest"]),
-            signature=str(data["signature"]),
+            source_repo_hash=_require_non_empty_str(data, "source_repo_hash", "Compounding pack"),
+            published_at=_require_non_empty_str(data, "published_at", "Compounding pack"),
+            tags=tuple(tags_raw),
+            redaction_summary=red_validated,
+            content_digest=_require_non_empty_str(data, "content_digest", "Compounding pack"),
+            signature=_require_non_empty_str(data, "signature", "Compounding pack"),
         )
 
 
@@ -720,28 +768,30 @@ class SmartScriptV2Capsule:
             )
         if not isinstance(data["payload"], dict):
             raise IntegrityError("SmartScript v2 capsule 'payload' must be a JSON object.")
+        _assert_finite_metrics(data["payload"], "payload")
         tags_raw = data.get("tags", ())
-        if not isinstance(tags_raw, (list, tuple)):
+        if not isinstance(tags_raw, (list, tuple)) or any(not isinstance(t, str) for t in tags_raw):
             raise IntegrityError("SmartScript v2 capsule 'tags' must be a list of strings.")
-        red_raw = data.get("redaction_summary", {})
-        if not isinstance(red_raw, dict):
-            raise IntegrityError(
-                "SmartScript v2 capsule 'redaction_summary' must be a JSON object."
-            )
+        red_validated = _validate_redaction_summary(
+            data.get("redaction_summary", {}), "SmartScript v2 capsule"
+        )
+        summary_val = data["summary"]
+        if not isinstance(summary_val, str):
+            raise IntegrityError("SmartScript v2 capsule 'summary' must be a string.")
         return cls(
-            schema_version=str(data["schema_version"]),
-            capsule_format=str(data["capsule_format"]),
-            capsule_id=str(data["capsule_id"]),
-            capsule_kind=str(data["capsule_kind"]),
-            name=str(data["name"]),
-            summary=str(data["summary"]),
+            schema_version=_require_non_empty_str(data, "schema_version", "SmartScript v2 capsule"),
+            capsule_format=_require_non_empty_str(data, "capsule_format", "SmartScript v2 capsule"),
+            capsule_id=_require_non_empty_str(data, "capsule_id", "SmartScript v2 capsule"),
+            capsule_kind=_require_non_empty_str(data, "capsule_kind", "SmartScript v2 capsule"),
+            name=_require_non_empty_str(data, "name", "SmartScript v2 capsule"),
+            summary=summary_val,
             payload=data["payload"],
-            source_repo_hash=str(data["source_repo_hash"]),
-            published_at=str(data["published_at"]),
-            tags=tuple(str(t) for t in tags_raw),
-            redaction_summary={str(k): int(v) for k, v in red_raw.items()},
-            content_digest=str(data["content_digest"]),
-            signature=str(data["signature"]),
+            source_repo_hash=_require_non_empty_str(data, "source_repo_hash", "SmartScript v2 capsule"),
+            published_at=_require_non_empty_str(data, "published_at", "SmartScript v2 capsule"),
+            tags=tuple(tags_raw),
+            redaction_summary=red_validated,
+            content_digest=_require_non_empty_str(data, "content_digest", "SmartScript v2 capsule"),
+            signature=_require_non_empty_str(data, "signature", "SmartScript v2 capsule"),
         )
 
 
@@ -916,12 +966,14 @@ class CrossRepoCompoundingHub:
         capabilities: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Atomically enroll a repository in the compounding hub (zero hardcoded repo caps)."""
+        if repo_id is not None and (not isinstance(repo_id, str) or not repo_id.strip()):
+            raise IntegrityError("repo_id must be a non-empty string when provided.")
         repo = Path(repo_path)
         repo_hash = compute_repo_hash(repo)
         enrolled = self._load_enrolled_repos_map()
         entry: dict[str, Any] = {
             "repo_hash": repo_hash,
-            "repo_id": str(repo_id).strip() if repo_id else repo_hash[:12],
+            "repo_id": repo_id.strip() if repo_id is not None else repo_hash[:12],
             "capabilities": sorted({str(c).strip() for c in capabilities if str(c).strip()}),
             "enrolled_at": _utc_now_iso(),
         }
@@ -960,22 +1012,30 @@ class CrossRepoCompoundingHub:
         if require_enrolled and not self.is_repo_enrolled(repo):
             raise IntegrityError("Repository is not enrolled in the compounding hub.")
 
-        capsule_kind = str(capsule_input.get("capsule_kind", SMARTSCRIPT_V2_FORMAT)).strip()
-        if not capsule_kind:
-            capsule_kind = SMARTSCRIPT_V2_FORMAT
+        if not isinstance(capsule_input, Mapping):
+            raise IntegrityError("Capsule input must be a JSON object.")
+        raw_kind = capsule_input.get("capsule_kind", SMARTSCRIPT_V2_FORMAT)
+        if not isinstance(raw_kind, str):
+            raise IntegrityError("Capsule 'capsule_kind' must be a string.")
+        capsule_kind = raw_kind.strip() or SMARTSCRIPT_V2_FORMAT
         if capsule_kind not in VALID_CAPSULE_KINDS:
             raise IntegrityError(
                 f"Invalid capsule_kind '{capsule_kind}'; expected one of {VALID_CAPSULE_KINDS}."
             )
-        name = str(capsule_input.get("name", "")).strip()
-        if not name:
+        raw_name = capsule_input.get("name", "")
+        if not isinstance(raw_name, str) or not raw_name.strip():
             raise IntegrityError("Capsule 'name' must be a non-empty string.")
-        summary = str(capsule_input.get("summary", "")).strip()
+        name = raw_name.strip()
+        raw_summary = capsule_input.get("summary", "")
+        if not isinstance(raw_summary, str):
+            raise IntegrityError("Capsule 'summary' must be a string.")
+        summary = raw_summary.strip()
         payload = capsule_input.get("payload")
         if not isinstance(payload, dict):
             raise IntegrityError("Capsule 'payload' must be a JSON object.")
+        _assert_finite_metrics(payload, "payload")
         tags_raw = capsule_input.get("tags", ())
-        if not isinstance(tags_raw, (list, tuple)):
+        if not isinstance(tags_raw, (list, tuple)) or any(not isinstance(t, str) for t in tags_raw):
             raise IntegrityError("Capsule 'tags' must be a list of strings.")
 
         raw_sanitizable = {
@@ -1215,18 +1275,28 @@ class CrossRepoCompoundingHub:
     ) -> PackPublishReceipt:
         """Sanitize, sign, and atomically publish a pack from ``repo_path`` to the hub."""
         repo = Path(repo_path)
-        kind = str(pack_input.get("kind", "")).strip()
+        if not isinstance(pack_input, Mapping):
+            raise IntegrityError("Pack input must be a JSON object.")
+        raw_kind = pack_input.get("kind", "")
+        if not isinstance(raw_kind, str):
+            raise IntegrityError("Pack 'kind' must be a string.")
+        kind = raw_kind.strip()
         if kind not in VALID_PACK_KINDS:
             raise IntegrityError(f"Invalid pack kind '{kind}'; expected one of {VALID_PACK_KINDS}.")
-        name = str(pack_input.get("name", "")).strip()
-        if not name:
+        raw_name = pack_input.get("name", "")
+        if not isinstance(raw_name, str) or not raw_name.strip():
             raise IntegrityError("Pack 'name' must be a non-empty string.")
-        summary = str(pack_input.get("summary", "")).strip()
+        name = raw_name.strip()
+        raw_summary = pack_input.get("summary", "")
+        if not isinstance(raw_summary, str):
+            raise IntegrityError("Pack 'summary' must be a string.")
+        summary = raw_summary.strip()
         payload = pack_input.get("payload")
         if not isinstance(payload, dict):
             raise IntegrityError("Pack 'payload' must be a JSON object.")
+        _assert_finite_metrics(payload, "payload")
         tags_raw = pack_input.get("tags", ())
-        if not isinstance(tags_raw, (list, tuple)):
+        if not isinstance(tags_raw, (list, tuple)) or any(not isinstance(t, str) for t in tags_raw):
             raise IntegrityError("Pack 'tags' must be a list of strings.")
 
         raw_sanitizable = {
@@ -1443,6 +1513,8 @@ class CrossRepoCompoundingHub:
             for path in sorted(self.packs_dir.glob("*.json")):
                 try:
                     raw = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(raw, dict):
+                        raise IntegrityError("Pack JSON is not an object.")
                     if raw.get("content_digest") != path.stem:
                         raise IntegrityError("Filename stem does not match content_digest.")
                     verify_pack(raw, signing_key=signing_key)

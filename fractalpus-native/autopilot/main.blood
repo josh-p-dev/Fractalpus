@@ -1106,11 +1106,22 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
                     std.sys.IoError { .. } => false,
                 }
                 if exists {
-                    let _ = std.sys.Fs.read_text(registry_path) catch {
-                        std.sys.IoError { .. } => "",
-                        std.Malformed { .. } => "",
+                    let read_ok = try {
+                        let _ = std.sys.Fs.read_text(registry_path)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("hub_run_registry_read_io_error")
+                            false
+                        },
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("hub_run_registry_read_malformed")
+                            false
+                        },
                     }
-                    had_activity = true
+                    if read_ok {
+                        had_activity = true
+                    }
                 }
             }
             if !shifts_dir.is_empty() && !inbox_dir.is_empty() {

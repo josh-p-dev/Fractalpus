@@ -24,7 +24,22 @@ _RECOMMENDED_PREFIX = "(Recommended) "
 _SMARTSCRIPT_SUFFIXES = {".json", ".yaml", ".yml", ".py"}
 _MAX_SCAR_TITLES = 12
 _ONBOARDING_SKILLS = {"init-org", "init", "fractalpus", "setup"}
-_WORKSPACE_SUBDIRS = ("crates", "packages", "apps", "services", "fractalpus-native", "src")
+_WORKSPACE_SUBDIRS = (
+    "crates",
+    "packages",
+    "apps",
+    "services",
+    "fractalpus-native",
+    "src",
+    "libs",
+    "native",
+    "tools",
+    "scripts",
+    "plugins",
+    "modules",
+    "cmd",
+    "pkg",
+)
 _CAPABILITY_LEDGER_TAIL_BYTES = 256 * 1024
 _FAILED_OUTCOMES = {"failed", "fail", "error", "ineffective", "timeout", "blocked"}
 
@@ -386,6 +401,49 @@ def _detect_env_key_configured(repo_root: Path, key_name: str) -> bool:
     return False
 
 
+def _read_git_head_direct(repo_root: Path) -> tuple[bool, str, int]:
+    """Read .git/HEAD (and reflog count if available) without spawning git."""
+    dot_git = repo_root / ".git"
+    if not dot_git.exists():
+        return False, "unknown", 0
+    git_dir = dot_git
+    if dot_git.is_file():
+        try:
+            content = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if content.startswith("gitdir:"):
+                raw_dir = content[len("gitdir:") :].strip()
+                git_dir = (repo_root / raw_dir).resolve()
+        except OSError:
+            return False, "unknown", 0
+    head_path = git_dir / "HEAD"
+    if not head_path.is_file():
+        return False, "unknown", 0
+    try:
+        head_text = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False, "unknown", 0
+    if not head_text:
+        return False, "unknown", 0
+    if head_text.startswith("ref: "):
+        ref = head_text[len("ref: ") :].strip()
+        if ref.startswith("refs/heads/"):
+            branch = ref[len("refs/heads/") :]
+        else:
+            branch = ref
+    else:
+        branch = head_text[:12]
+
+    reflog_count = 0
+    reflog_path = git_dir / "logs" / "HEAD"
+    if reflog_path.is_file():
+        try:
+            with reflog_path.open("r", encoding="utf-8", errors="replace") as fh:
+                reflog_count = sum(1 for line in fh if line.strip())
+        except OSError:
+            reflog_count = 0
+    return True, branch, reflog_count
+
+
 def _inspect_git(repo_root: Path) -> tuple[int, str, bool, list[str]]:
     recent_commit_count = 0
     active_branch = "unknown"
@@ -393,27 +451,31 @@ def _inspect_git(repo_root: Path) -> tuple[int, str, bool, list[str]]:
     hot_modules: list[str] = []
     kw = windows_silent_subprocess_kwargs()
 
-    is_git_repo = False
-    try:
-        status_res = subprocess.run(
-            ["git", "-C", str(repo_root), "status", "--porcelain=v2", "--branch"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            **kw,
-        )
-        if status_res.returncode == 0:
-            is_git_repo = True
-            for line in status_res.stdout.splitlines():
-                if line.startswith("# branch.head "):
-                    branch_val = line[len("# branch.head ") :].strip()
-                    if branch_val:
-                        active_branch = branch_val
-                elif line.startswith("# branch.upstream ") and line[len("# branch.upstream ") :].strip():
-                    has_remote = True
-    except (OSError, subprocess.SubprocessError):
-        pass
+    is_git_repo, direct_branch, direct_reflog_count = _read_git_head_direct(repo_root)
+    if is_git_repo and direct_branch != "unknown":
+        active_branch = direct_branch
+
+    if not is_git_repo:
+        try:
+            status_res = subprocess.run(
+                ["git", "-C", str(repo_root), "status", "--porcelain=v2", "--branch"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+                **kw,
+            )
+            if status_res.returncode == 0:
+                is_git_repo = True
+                for line in status_res.stdout.splitlines():
+                    if line.startswith("# branch.head "):
+                        branch_val = line[len("# branch.head ") :].strip()
+                        if branch_val:
+                            active_branch = branch_val
+                    elif line.startswith("# branch.upstream ") and line[len("# branch.upstream ") :].strip():
+                        has_remote = True
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     if not is_git_repo:
         return recent_commit_count, active_branch, has_remote, hot_modules
@@ -460,6 +522,9 @@ def _inspect_git(repo_root: Path) -> tuple[int, str, bool, list[str]]:
             hot_modules = [d for d, _ in dir_counts.most_common(5)]
     except (OSError, subprocess.SubprocessError):
         pass
+
+    if recent_commit_count == 0 and direct_reflog_count > 0:
+        recent_commit_count = min(direct_reflog_count, 12)
 
     return recent_commit_count, active_branch, has_remote, hot_modules
 
@@ -826,10 +891,10 @@ def _build_skill_specific_round1_questions(
                 key="redaction_tier",
                 question="What redaction strictness should be applied before sharing feedback?",
                 options=_recommend(
-                    "strict — Strip paths, usernames, tokens, and internal identifiers",
+                    "strict — Strip paths, usernames, tokens, and internal repo slugs",
                     [
-                        "balanced — Redact secrets and local paths, keep module names",
-                        "minimal — Redact secrets only",
+                        "standard — Redact secrets, tokens, emails, IPs, and local paths",
+                        "paranoid — Also strip fenced code blocks and tracebacks",
                     ],
                 ),
                 is_multi_select=False,
@@ -841,10 +906,10 @@ def _build_skill_specific_round1_questions(
                 key="system_specs_level",
                 question="How much system/environment metadata should be included?",
                 options=_recommend(
-                    "basic — OS family, Python version, Fractalpus version only",
+                    "os_only — OS name, release, and platform family only",
                     [
                         "none — Omit all system specs",
-                        "detailed — Include sanitized tool versions and hardware class",
+                        "full_specs — Include CPU, RAM, and GPU info",
                     ],
                 ),
                 is_multi_select=False,
@@ -1249,11 +1314,11 @@ def build_parameterized_execution_spec(
     focus_areas = _extract_choice_list(answers.get("focus_areas"))
     redaction_tier = _extract_choice_key(
         answers.get("redaction_tier"),
-        "strict" if normalized == "feedback" else "balanced",
+        "strict" if normalized == "feedback" else "standard",
     )
     system_specs_level = _extract_choice_key(
         answers.get("system_specs_level"),
-        "basic" if normalized == "feedback" else "none",
+        "os_only" if normalized == "feedback" else "none",
     )
 
     target_outputs = _extract_choice_list(answers.get("target_outputs"))
@@ -1313,13 +1378,19 @@ def build_parameterized_execution_spec(
     return spec
 
 
-def render_ask_question_payload(round_obj: InterviewRound) -> list[dict[str, Any]]:
-    """Render an InterviewRound into Antigravity ask_question tool schema payloads."""
+def render_ask_question_payload(
+    round_obj: InterviewRound | EmergentInterviewPlan,
+) -> list[dict[str, Any]]:
+    """Render an InterviewRound or EmergentInterviewPlan into Antigravity ask_question tool schema payloads."""
+    if isinstance(round_obj, EmergentInterviewPlan):
+        questions = [q for r in round_obj.rounds for q in r.questions]
+    else:
+        questions = round_obj.questions
     return [
         {
             "question": q.question,
             "options": list(q.options),
             "is_multi_select": q.is_multi_select,
         }
-        for q in round_obj.questions
+        for q in questions
     ]

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -66,6 +67,17 @@ _SEMVER_PATTERN = re.compile(
     r"(?:\+[0-9A-Za-z.-]+)?$"
 )
 _SMOKE_TIMEOUT_SECONDS = 5.0
+_OLD_NATIVE_BINARY_PREFIXES: tuple[str, ...] = (
+    "fractalpus-native.exe",
+    "fractalpus-nativew.exe",
+    "fractalpus-hooks.exe",
+    "fractalpus-native",
+    "fractalpus-nativew",
+    "fractalpus-hooks",
+)
+_OLD_NATIVE_ARTIFACT_RE = re.compile(
+    r"^(?P<base>[A-Za-z0-9._-]+)\.old\.(?P<pid>\d+)\.(?P<hex>[0-9a-fA-F]{4,})$"
+)
 
 _INSTALLER_ORGAN_ID = "fractalpus.native_cutover.installer"
 _INSTALLER_CONSUMER_ID = "native_cutover.manager_installer_consumer"
@@ -374,6 +386,85 @@ def _is_locked_file_error(exc: BaseException) -> bool:
     return False
 
 
+def purge_stale_old_native_files(
+    directory: Path | str,
+    *,
+    binary_prefixes: Sequence[str] | None = None,
+    max_age_s: float = 0.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Purge stale ``*.old.<pid>.<hex>`` native binary artifacts from ``directory``."""
+    t0 = time.perf_counter()
+    target_dir = Path(directory)
+    allowed_prefixes = {
+        prefix.lower()
+        for prefix in (
+            binary_prefixes if binary_prefixes is not None else _OLD_NATIVE_BINARY_PREFIXES
+        )
+    }
+    candidates: list[str] = []
+    removed: list[str] = []
+    bytes_reclaimed = 0
+    skipped_locked: list[str] = []
+    failed: list[dict[str, str]] = []
+
+    if target_dir.is_dir():
+        now = time.time()
+        try:
+            entries = sorted(target_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError as exc:
+            failed.append({"path": str(target_dir), "error": f"{type(exc).__name__}: {exc}"})
+            entries = []
+
+        for entry in entries:
+            match = _OLD_NATIVE_ARTIFACT_RE.match(entry.name)
+            if not match:
+                continue
+            if match.group("base").lower() not in allowed_prefixes:
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+                stat_result = entry.stat()
+            except OSError as exc:
+                failed.append({"path": str(entry), "error": f"{type(exc).__name__}: {exc}"})
+                continue
+
+            if max_age_s > 0.0 and (now - stat_result.st_mtime) < max_age_s:
+                continue
+
+            entry_str = str(entry)
+            candidates.append(entry_str)
+            if dry_run:
+                bytes_reclaimed += stat_result.st_size
+                continue
+
+            try:
+                entry.unlink()
+            except OSError as exc:
+                if isinstance(exc, PermissionError) or _is_locked_file_error(exc):
+                    skipped_locked.append(entry_str)
+                else:
+                    failed.append({"path": entry_str, "error": f"{type(exc).__name__}: {exc}"})
+            else:
+                removed.append(entry_str)
+                bytes_reclaimed += stat_result.st_size
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "ok": not failed,
+        "directory": str(target_dir),
+        "dry_run": bool(dry_run),
+        "candidates": candidates,
+        "removed": removed,
+        "removed_count": len(removed),
+        "bytes_reclaimed": bytes_reclaimed,
+        "skipped_locked": skipped_locked,
+        "failed": failed,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def replace_file_rename_aside(
     src: Path | str,
     dest: Path | str,
@@ -421,11 +512,16 @@ def replace_file_rename_aside(
                 aside_path.unlink(missing_ok=True)
             except OSError:
                 pass
+            old_purge = purge_stale_old_native_files(
+                dest_path.parent,
+                binary_prefixes=(dest_path.name,),
+            )
             return {
                 "ok": True,
                 "path": str(dest_path),
                 "method": "rename_aside",
                 "aside_path": str(aside_path),
+                "old_purge": old_purge,
             }
     except Exception as exc:
         if tmp_path is not None and tmp_path.exists():
@@ -661,6 +757,7 @@ def mirror_installed_native_binary(
                 extra_entries=extra_sums_entries or None,
                 binary_path=dest_path,
             )
+            old_purge = purge_stale_old_native_files(slot)
             slot_results.append(
                 {
                     "slot": str(slot),
@@ -671,6 +768,7 @@ def mirror_installed_native_binary(
                     "generation_id": sums_receipt.get("generation_id", ""),
                     "manifest_path": sums_receipt.get("manifest_path", ""),
                     "companion_mirrored": companion_mirrored,
+                    "old_purge": old_purge,
                 }
             )
             mirrored_slots.append(str(slot))
@@ -704,6 +802,20 @@ def mirror_installed_native_binary(
             "installed_name": installed_name,
         },
     )
+    old_purge_summary = {
+        "removed_count": sum(
+            int((item.get("old_purge") or {}).get("removed_count", 0)) for item in slot_results
+        ),
+        "bytes_reclaimed": sum(
+            int((item.get("old_purge") or {}).get("bytes_reclaimed", 0)) for item in slot_results
+        ),
+        "skipped_locked_count": sum(
+            len((item.get("old_purge") or {}).get("skipped_locked", ())) for item in slot_results
+        ),
+        "elapsed_ms": sum(
+            float((item.get("old_purge") or {}).get("elapsed_ms", 0.0)) for item in slot_results
+        ),
+    }
     return {
         "ok": any_ok_or_empty,
         "primary_ok": primary_ok,
@@ -713,6 +825,7 @@ def mirror_installed_native_binary(
         "sha256": actual_sha,
         "asset_name": asset_name,
         "installed_name": installed_name,
+        "old_purge_summary": old_purge_summary,
     }
 
 

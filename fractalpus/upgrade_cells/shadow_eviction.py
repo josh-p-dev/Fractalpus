@@ -737,3 +737,33 @@ def resilient_shadow_eviction_context(
     finally:
         _pr.evict_shadow_plugin_dirs = orig_pr
         _lsu.evict_shadow_plugin_dirs = orig_lsu
+
+
+def purge_stale_old_artifacts(
+    target_dir: Path,
+    *,
+    max_age_s: float = 0.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Lazily delegate stale ``*.old.<pid>.<hex>`` native artifact purging (fail-open)."""
+    try:
+        from fractalpus.native_cutover.installer import purge_stale_old_native_files
+
+        return purge_stale_old_native_files(
+            target_dir,
+            max_age_s=max_age_s,
+            dry_run=dry_run,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "directory": str(target_dir),
+            "dry_run": bool(dry_run),
+            "candidates": [],
+            "removed": [],
+            "removed_count": 0,
+            "bytes_reclaimed": 0,
+            "skipped_locked": [],
+            "failed": [{"path": str(target_dir), "error": f"{type(exc).__name__}: {exc}"}],
+            "elapsed_ms": 0.0,
+        }

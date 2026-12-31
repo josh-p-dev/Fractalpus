@@ -1270,12 +1270,49 @@ def _check_synthetic_theater(repo_root: Path) -> list[BoraxAlarm]:
     return alarms
 
 
+_HOOK_HELPER_COMMENT_RE = re.compile(
+    r"^\s*#\s*fractalpus\s*:\s*hook-helper\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _is_explicit_hook_helper(path: Path) -> bool:
+    """Return True when a script under hooks/ explicitly marks itself as a hook helper."""
+    try:
+        source = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    if _HOOK_HELPER_COMMENT_RE.search(source):
+        return True
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except (SyntaxError, ValueError):
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == "FRACTALPUS_HOOK_HELPER"
+                for target in node.targets
+            ) and isinstance(node.value, ast.Constant) and node.value.value is True:
+                return True
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "FRACTALPUS_HOOK_HELPER"
+            and node.value is not None
+            and isinstance(node.value, ast.Constant)
+            and node.value.value is True
+        ):
+            return True
+    return False
+
+
 def _check_unregistered_hooks(repo_root: Path) -> list[BoraxAlarm]:
     alarms: list[BoraxAlarm] = []
     hook_files, registered = _discover_registered_hooks(repo_root)
 
     for p in hook_files:
-        if p.stem not in registered:
+        if p.stem not in registered and not _is_explicit_hook_helper(p):
             rel = _rel_posix(repo_root, p)
             alarms.append(
                 BoraxAlarm(

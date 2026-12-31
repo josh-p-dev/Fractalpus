@@ -397,7 +397,7 @@ def _get_plugin_config_path() -> Path:
         from fractalpus._paths import get_plugin_root
 
         return get_plugin_root() / "fractalpus.config.json"
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         return Path(__file__).resolve().parent.parent / "fractalpus.config.json"
 
 
@@ -2635,3 +2635,537 @@ def build_capability_context_packet(
         max_items=max_items,
         max_chars=max_chars,
     )
+
+
+def _resolve_default_plugin_root() -> Path:
+    """Resolve the Fractalpus plugin root directory without leaking absolute paths in output."""
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        return Path(get_plugin_root()).resolve()
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return Path(__file__).resolve().parent.parent
+
+
+def _parse_yaml_frontmatter(text: str) -> dict[str, str]:
+    """Parse minimal YAML frontmatter (``name``, ``description``) using stdlib only."""
+    if not text.startswith("---"):
+        return {}
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    end_idx: int | None = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx is None:
+        return {}
+
+    meta: dict[str, str] = {}
+    i = 1
+    while i < end_idx:
+        raw_line = lines[i]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if ":" not in raw_line:
+            i += 1
+            continue
+        key, raw_val = raw_line.split(":", 1)
+        key = key.strip().lower()
+        val = raw_val.strip()
+        if val in {">", "|", ">-", "|-"}:
+            folded: list[str] = []
+            j = i + 1
+            while j < end_idx:
+                next_line = lines[j]
+                if next_line.startswith((" ", "\t")) or not next_line.strip():
+                    if next_line.strip():
+                        folded.append(next_line.strip())
+                    j += 1
+                else:
+                    break
+            val = " ".join(folded).strip()
+            i = j
+        else:
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+                val = val[1:-1]
+            i += 1
+        if key in {"name", "description"} and val:
+            meta[key] = " ".join(val.split())
+    return meta
+
+
+def _discover_skills(repo_root: Path, plugin_root: Path) -> list[dict[str, str]]:
+    """Dynamically discover SKILL.md entries from plugin and repo roots, deduped by name."""
+    roots: list[Path] = [plugin_root / "skills"]
+    repo_skills = repo_root / "skills"
+    try:
+        if repo_skills.resolve() != (plugin_root / "skills").resolve():
+            roots.append(repo_skills)
+    except OSError:
+        if repo_skills != plugin_root / "skills":
+            roots.append(repo_skills)
+
+    seen_names: set[str] = set()
+    skills: list[dict[str, str]] = []
+    for skills_dir in roots:
+        if not skills_dir.is_dir():
+            continue
+        try:
+            children = sorted(skills_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir():
+                continue
+            skill_md = child / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            try:
+                content = _read_text_with_bom_detection(skill_md, max_bytes=16384)
+            except OSError:
+                continue
+            meta = _parse_yaml_frontmatter(content)
+            name = (meta.get("name") or child.name).strip()
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            entry: dict[str, str] = {"name": name}
+            desc = meta.get("description", "").strip()
+            if desc:
+                entry["description"] = desc
+            skills.append(entry)
+    return skills
+
+
+def _discover_smartscripts(repo_root: Path, plugin_root: Path) -> list[str]:
+    """Discover SmartScript pack IDs (basename/stem only, no absolute paths)."""
+    ops_dir = _resolve_ops_dir(repo_root)
+    candidate_dirs: list[Path] = [ops_dir / "smartscripts", plugin_root / "smartscripts"]
+    seen: set[str] = set()
+    packs: list[str] = []
+    for sdir in candidate_dirs:
+        if not sdir.is_dir():
+            continue
+        try:
+            entries = sorted(sdir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or name == "__pycache__":
+                continue
+            pack_id = entry.stem if entry.is_file() else name
+            if not pack_id or pack_id in seen:
+                continue
+            seen.add(pack_id)
+            packs.append(pack_id)
+    return packs
+
+
+def _extract_prompt_description(path: Path) -> str:
+    """Extract a short optional description from a prompt preset file without leaking paths."""
+    try:
+        raw = _read_text_with_bom_detection(path, max_bytes=4096)
+    except OSError:
+        return ""
+    if path.suffix.lower() == ".json":
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return ""
+        if isinstance(data, Mapping):
+            desc = data.get("description") or data.get("summary") or ""
+            return " ".join(str(desc).split())[:160]
+        return ""
+    meta = _parse_yaml_frontmatter(raw)
+    if meta.get("description"):
+        return meta["description"][:160]
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s == "---" or s.startswith("#"):
+            continue
+        return " ".join(s.split())[:160]
+    return ""
+
+
+def _discover_prompt_presets(
+    repo_root: Path,
+    *,
+    user_prompts_dir: Path | None = None,
+) -> list[dict[str, str]]:
+    """Discover builtin, repo, and user prompt presets emitting only name/source/description."""
+    presets: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    # Builtin presets via dynamic import (graceful fallback if unavailable)
+    try:
+        from fractalpus.prompts.presets import list_builtin_presets  # type: ignore[import-not-found]
+
+        builtin_items = list_builtin_presets()
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+        builtin_items = []
+
+    if isinstance(builtin_items, Sequence) and not isinstance(builtin_items, (str, bytes)):
+        for item in builtin_items:
+            name = ""
+            desc = ""
+            if isinstance(item, Mapping):
+                name = str(item.get("name") or item.get("id") or "").strip()
+                desc = " ".join(str(item.get("description") or item.get("summary") or "").split())[:160]
+            elif isinstance(item, str):
+                name = item.strip()
+            else:
+                name = str(getattr(item, "name", "") or getattr(item, "id", "") or "").strip()
+                desc = " ".join(str(getattr(item, "description", "") or "").split())[:160]
+            if not name or ("builtin", name) in seen:
+                continue
+            seen.add(("builtin", name))
+            entry: dict[str, str] = {"name": name, "source": "builtin"}
+            if desc:
+                entry["description"] = desc
+            presets.append(entry)
+
+    allowed_exts = {".md", ".txt", ".json"}
+    ops_dir = _resolve_ops_dir(repo_root)
+    scan_dirs: list[tuple[str, Path]] = [
+        ("repo", ops_dir / "prompts"),
+        (
+            "user",
+            Path(user_prompts_dir)
+            if user_prompts_dir is not None
+            else (Path.home() / ".config" / "fractalpus" / "prompts"),
+        ),
+    ]
+    for source, pdir in scan_dirs:
+        if not pdir.is_dir():
+            continue
+        try:
+            files = sorted(pdir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for fpath in files:
+            if not fpath.is_file() or fpath.suffix.lower() not in allowed_exts:
+                continue
+            if fpath.name.startswith("."):
+                continue
+            name = fpath.stem.strip()
+            if not name or (source, name) in seen:
+                continue
+            seen.add((source, name))
+            entry = {"name": name, "source": source}
+            desc = _extract_prompt_description(fpath)
+            if desc:
+                entry["description"] = desc
+            presets.append(entry)
+
+    return presets
+
+
+def _discover_cli_commands(plugin_root: Path) -> list[str]:
+    """Dynamically discover CLI command names from ``<plugin_root>/fractalpus/commands/*_cmd.py``."""
+    cmd_dir = plugin_root / "fractalpus" / "commands"
+    if not cmd_dir.is_dir():
+        return []
+    commands: list[str] = []
+    try:
+        entries = sorted(cmd_dir.glob("*_cmd.py"), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+    for fpath in entries:
+        if not fpath.is_file():
+            continue
+        stem = fpath.stem
+        if stem.endswith("_cmd"):
+            cmd_name = stem[:-4].replace("_", "-")
+            if cmd_name:
+                commands.append(cmd_name)
+    return commands
+
+
+def _summarize_capability_ledger(repo_root: Path) -> dict[str, Any]:
+    """Read ``.ops/capability_ledger.json`` or ``.ops/capability_ledger.jsonl`` if present."""
+    ops_json = _resolve_ops_dir(repo_root, filename="capability_ledger.json") / "capability_ledger.json"
+    ops_jsonl = _resolve_ops_dir(repo_root, filename="capability_ledger.jsonl") / "capability_ledger.jsonl"
+
+    counts: dict[str, int] = {}
+    total_events = 0
+
+    def _record(cap_name: str, inc: int = 1) -> None:
+        nonlocal total_events
+        key = cap_name.strip()
+        if not key:
+            return
+        counts[key] = counts.get(key, 0) + inc
+        total_events += inc
+
+    if ops_json.is_file():
+        data = _read_json_safe(ops_json)
+        if isinstance(data.get("invocations"), Mapping):
+            for k, v in data["invocations"].items():
+                try:
+                    _record(str(k), max(0, int(v)))
+                except (TypeError, ValueError):
+                    _record(str(k), 1)
+        elif isinstance(data.get("capabilities"), Mapping):
+            for k, v in data["capabilities"].items():
+                try:
+                    _record(str(k), max(0, int(v)))
+                except (TypeError, ValueError):
+                    _record(str(k), 1)
+        elif isinstance(data.get("events"), Sequence) and not isinstance(data.get("events"), (str, bytes)):
+            for ev in data["events"]:
+                if isinstance(ev, Mapping):
+                    cap = ev.get("capability") or ev.get("capability_id") or ev.get("id") or ev.get("name")
+                    if cap:
+                        _record(str(cap), 1)
+        elif isinstance(data.get("invoked"), Sequence) and not isinstance(data.get("invoked"), (str, bytes)):
+            for cap in data["invoked"]:
+                if isinstance(cap, str) and cap.strip():
+                    _record(cap, 1)
+    elif ops_jsonl.is_file():
+        try:
+            text = _read_text_with_bom_detection(ops_jsonl, max_bytes=262144)
+        except OSError:
+            text = ""
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ev = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, Mapping):
+                cap = ev.get("capability") or ev.get("capability_id") or ev.get("id") or ev.get("name")
+                if cap:
+                    _record(str(cap), 1)
+
+    return {
+        "present": ops_json.is_file() or ops_jsonl.is_file(),
+        "total_events": total_events,
+        "invoked": sorted(counts.keys()),
+        "counts": counts,
+    }
+
+
+def _build_recommended_untapped(
+    repo_context: Mapping[str, Any],
+    *,
+    skills: Sequence[Mapping[str, str]],
+    prompt_presets: Sequence[Mapping[str, str]],
+    ledger: Mapping[str, Any],
+) -> list[dict[str, str]]:
+    """Recommend untapped high-leverage superpowers tailored to the repo stack and usage ledger."""
+    invoked = {str(x).strip().lower() for x in (ledger.get("invoked") or ())}
+    skill_names = {str(s.get("name") or "").strip().lower() for s in skills}
+    preset_names = {str(p.get("name") or "").strip().lower() for p in prompt_presets}
+    languages = [str(x) for x in (repo_context.get("languages") or ())]
+    lang_label = ", ".join(languages) if languages else "this repository"
+
+    candidates: list[dict[str, str]] = [
+        {
+            "id": "guide",
+            "title": "Interactive Capability Guide",
+            "reason": f"Surface tailored workflows and untapped tools for {lang_label}.",
+            "launch_command": "[guide](slashCommand;guide)",
+        },
+        {
+            "id": "pcp-ambitionmax",
+            "title": "AmbitionMax Prompt Upgrade",
+            "reason": "Elevate underspecified tasks into rigorous, verified execution plans.",
+            "launch_command": "[pcp](slashCommand;pcp) @prompt:AmbitionMax",
+        },
+        {
+            "id": "megaswarm",
+            "title": "Disjoint Parallel MegaSwarm",
+            "reason": f"Fan out independent workstreams across {lang_label} with disjoint file ownership.",
+            "launch_command": "[megaswarm](slashCommand;megaswarm)",
+        },
+        {
+            "id": "brainstorm",
+            "title": "Divergent Brainstorm",
+            "reason": "Explore alternative architectures before committing to an implementation.",
+            "launch_command": "[brainstorm](slashCommand;brainstorm)",
+        },
+        {
+            "id": "mega-plan",
+            "title": "Structured Mega-Plan",
+            "reason": "Decompose multi-subsystem goals into small, verifiable PR slices.",
+            "launch_command": "[mega-plan](slashCommand;mega-plan)",
+        },
+        {
+            "id": "anti-monkey-paw",
+            "title": "Anti-Monkey-Paw Audit",
+            "reason": "Catch silent shortcuts, brittle assumptions, and unintended side effects.",
+            "launch_command": "[anti-monkey-paw](slashCommand;anti-monkey-paw)",
+        },
+        {
+            "id": "pp",
+            "title": "Prompt Preset Picker",
+            "reason": "Apply curated prompt presets to sharpen task framing.",
+            "launch_command": "[pp](slashCommand;pp)",
+        },
+    ]
+
+    if "python" in languages and "pytest" not in invoked:
+        candidates.append(
+            {
+                "id": "fractalpus-doctor",
+                "title": "Health & Cartridge Doctor",
+                "reason": "Verify Python cartridge health, model tiers, and live capabilities.",
+                "launch_command": "fractalpus doctor",
+            }
+        )
+    if not repo_context.get("github_actions"):
+        candidates.append(
+            {
+                "id": "fractalpus-feedback",
+                "title": "Continuous Feedback Loop",
+                "reason": "Capture friction and improvement ideas directly into the repo loop.",
+                "launch_command": "[fractalpus-feedback](slashCommand;fractalpus-feedback)",
+            }
+        )
+
+    untapped: list[dict[str, str]] = []
+    for item in candidates:
+        cid = item["id"].lower()
+        if cid in invoked or f"/{cid}" in invoked:
+            continue
+        if cid == "pcp-ambitionmax" and "ambitionmax" in invoked and "ambitionmax" in preset_names:
+            continue
+        if cid in skill_names and cid in invoked:
+            continue
+        untapped.append(item)
+    return untapped
+
+
+def build_surface_catalog(
+    repo_root: str | Path,
+    *,
+    plugin_root: Path | None = None,
+    user_prompts_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build a JSON-serializable catalog dynamically discovering Fractalpus surfaces."""
+    root = Path(repo_root).expanduser().resolve()
+    p_root = Path(plugin_root).expanduser().resolve() if plugin_root is not None else _resolve_default_plugin_root()
+
+    skills = _discover_skills(root, p_root)
+    smartscripts = _discover_smartscripts(root, p_root)
+    prompt_presets = _discover_prompt_presets(root, user_prompts_dir=user_prompts_dir)
+    cli_commands = _discover_cli_commands(p_root)
+    repo_signals = _detect_repo_signals(root)
+    ledger = _summarize_capability_ledger(root)
+    repo_context: dict[str, Any] = dict(repo_signals)
+    repo_context["capability_ledger"] = ledger
+    recommended_untapped = _build_recommended_untapped(
+        repo_context,
+        skills=skills,
+        prompt_presets=prompt_presets,
+        ledger=ledger,
+    )
+
+    return {
+        "schema": "FractalpusSurfaceCatalog.v1",
+        "skills": skills,
+        "smartscripts": smartscripts,
+        "prompt_presets": prompt_presets,
+        "cli_commands": cli_commands,
+        "repo_context": repo_context,
+        "recommended_untapped": recommended_untapped,
+    }
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative token estimate: ``max(len(text.split()), (len(text) + 3) // 4)``."""
+    return max(len(text.split()), (len(text) + 3) // 4)
+
+
+def render_capability_compass(
+    repo_root: str | Path,
+    *,
+    max_tokens: int = 240,
+    plugin_root: Path | None = None,
+) -> str:
+    """Render a compact Dynamic Capability Compass guaranteed to be strictly <250 tokens."""
+    effective_max = min(max(32, int(max_tokens)), 249)
+    catalog = build_surface_catalog(repo_root, plugin_root=plugin_root)
+
+    skills = catalog.get("skills") or []
+    presets = catalog.get("prompt_presets") or []
+    smartscripts = catalog.get("smartscripts") or []
+    cli_commands = catalog.get("cli_commands") or []
+    untapped = catalog.get("recommended_untapped") or []
+    repo_ctx = catalog.get("repo_context") or {}
+    languages = ", ".join(repo_ctx.get("languages") or []) or "general"
+
+    lines: list[str] = [
+        f"[CAPABILITY COMPASS] ({languages})",
+        "Try: [guide](slashCommand;guide) | [pp](slashCommand;pp) | [pcp](slashCommand;pcp) @prompt:AmbitionMax | [megaswarm](slashCommand;megaswarm) | [brainstorm](slashCommand;brainstorm) | [mega-plan](slashCommand;mega-plan) | [anti-monkey-paw](slashCommand;anti-monkey-paw) | [fractalpus-feedback](slashCommand;fractalpus-feedback)",
+        f"Discovered: {len(skills)} skills, {len(presets)} presets, {len(smartscripts)} smartscripts, {len(cli_commands)} CLI cmds.",
+    ]
+
+    if skills:
+        top_skills = ", ".join(str(s["name"]) for s in skills[:6] if isinstance(s, Mapping) and s.get("name"))
+        if top_skills:
+            lines.append(f"Skills: {top_skills}" + (f" (+{len(skills) - 6} more)" if len(skills) > 6 else ""))
+    if presets:
+        top_presets = ", ".join(str(p["name"]) for p in presets[:5] if isinstance(p, Mapping) and p.get("name"))
+        if top_presets:
+            lines.append(f"Presets: {top_presets}" + (f" (+{len(presets) - 5} more)" if len(presets) > 5 else ""))
+    if untapped:
+        top_untapped = ", ".join(
+            str(u["launch_command"]) for u in untapped[:4] if isinstance(u, Mapping) and u.get("launch_command")
+        )
+        if top_untapped:
+            lines.append(f"Untapped: {top_untapped}")
+
+    out_lines: list[str] = []
+    for line in lines:
+        candidate = "\n".join((*out_lines, line))
+        if estimate_tokens(candidate) <= effective_max:
+            out_lines.append(line)
+        else:
+            break
+
+    result = "\n".join(out_lines) if out_lines else lines[0]
+    while result and estimate_tokens(result) > effective_max:
+        words = result.split()
+        if len(words) <= 1:
+            result = result[: max(1, effective_max * 3)]
+            break
+        result = " ".join(words[:-1])
+    return result
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for ``capability_discovery`` surface catalog and compass rendering."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python -m fractalpus.capability_discovery",
+        description="Dynamic Fractalpus surface catalog and compact capability compass.",
+    )
+    parser.add_argument("--surface-catalog", action="store_true", help="Emit JSON surface catalog.")
+    parser.add_argument("--compass", action="store_true", help="Emit compact capability compass.")
+    parser.add_argument("--repo-root", default=".", help="Repository root path (default: current directory).")
+    parser.add_argument("--max-tokens", type=int, default=240, help="Maximum token budget for --compass (capped at 249).")
+    args = parser.parse_args(argv)
+
+    if args.surface_catalog:
+        catalog = build_surface_catalog(args.repo_root)
+        print(json.dumps(catalog, indent=2, sort_keys=False))
+        return 0
+    if args.compass:
+        print(render_capability_compass(args.repo_root, max_tokens=args.max_tokens))
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

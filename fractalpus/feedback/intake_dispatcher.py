@@ -349,6 +349,135 @@ def format_untriaged_banner(repo_root: str | Path) -> str:
     )
 
 
+def _interpret_remote_state(val: Any) -> bool | None:
+    """Return True if closed/resolved, False if open, or None if unknown."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        norm = val.strip().upper()
+        if norm in _CLOSED_CARD_STATES:
+            return True
+        if norm == "OPEN":
+            return False
+        return None
+    if isinstance(val, dict):
+        return _is_card_closed_or_resolved(val)
+    return None
+
+
+def reconcile_cached_discussions(
+    repo_root: str | Path,
+    *,
+    github_state_fetcher: Any = None,
+    closed_numbers: list[int] | tuple[int, ...] | set[int] | None = None,
+    open_numbers: list[int] | tuple[int, ...] | set[int] | None = None,
+    reason: str = "RESOLVED",
+    remove_cards: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Reconcile cached intake discussion cards against remote closed/RESOLVED state."""
+    root = Path(repo_root).expanduser()
+    intake_dir = root / INTAKE_DIR_RELPATH
+    candidate_set: set[int] = set()
+
+    if intake_dir.is_dir():
+        for card_path in sorted(intake_dir.glob("discussion_*.json")):
+            card = _read_json_dict(card_path)
+            if not card or _is_card_closed_or_resolved(card):
+                continue
+            disc_num = _discussion_sort_key(card)
+            if disc_num > 0:
+                candidate_set.add(disc_num)
+
+    candidate_numbers = sorted(candidate_set)
+    if not candidate_numbers:
+        return {
+            "ok": True,
+            "offline": False,
+            "dry_run": bool(dry_run),
+            "checked_numbers": [],
+            "closed_numbers": [],
+            "pruned_cards": [],
+            "pruned_state_keys": [],
+        }
+
+    if github_state_fetcher is None and closed_numbers is None and open_numbers is None:
+        return {
+            "ok": True,
+            "offline": True,
+            "dry_run": bool(dry_run),
+            "checked_numbers": candidate_numbers,
+            "closed_numbers": [],
+            "pruned_cards": [],
+            "pruned_state_keys": [],
+        }
+
+    to_prune: set[int] = set()
+    if closed_numbers is not None:
+        closed_set = {int(n) for n in closed_numbers if int(n) > 0}
+        to_prune.update(candidate_set & closed_set)
+
+    if open_numbers is not None:
+        open_set = {int(n) for n in open_numbers if int(n) > 0}
+        to_prune.update(candidate_set - open_set)
+
+    if github_state_fetcher is not None:
+        try:
+            remote_states = github_state_fetcher(candidate_numbers)
+        except Exception:  # noqa: BLE001
+            return {
+                "ok": True,
+                "offline": True,
+                "dry_run": bool(dry_run),
+                "checked_numbers": candidate_numbers,
+                "closed_numbers": [],
+                "pruned_cards": [],
+                "pruned_state_keys": [],
+            }
+        if isinstance(remote_states, dict):
+            for raw_num, raw_state in remote_states.items():
+                try:
+                    num = int(raw_num)
+                except (TypeError, ValueError):
+                    continue
+                if num not in candidate_set:
+                    continue
+                is_closed = _interpret_remote_state(raw_state)
+                if is_closed is True:
+                    to_prune.add(num)
+                elif is_closed is False:
+                    to_prune.discard(num)
+
+    closed_to_prune = sorted(to_prune)
+    if not closed_to_prune:
+        return {
+            "ok": True,
+            "offline": False,
+            "dry_run": bool(dry_run),
+            "checked_numbers": candidate_numbers,
+            "closed_numbers": [],
+            "pruned_cards": [],
+            "pruned_state_keys": [],
+        }
+
+    prune_result = prune_resolved_from_cache(
+        root,
+        discussion_numbers=closed_to_prune,
+        reason=reason,
+        remove_cards=remove_cards,
+        dry_run=dry_run,
+    )
+    return {
+        "ok": True,
+        "offline": False,
+        "dry_run": bool(dry_run),
+        "checked_numbers": candidate_numbers,
+        "closed_numbers": closed_to_prune,
+        "pruned_cards": prune_result.get("pruned_cards", []),
+        "pruned_state_keys": prune_result.get("pruned_state_keys", []),
+    }
+
+
 __all__ = [
     "ALERTS_LOG_RELPATH",
     "DEFAULT_RECIPIENTS",
@@ -359,4 +488,5 @@ __all__ = [
     "find_untriaged_founder_discussions",
     "format_untriaged_banner",
     "prune_resolved_from_cache",
+    "reconcile_cached_discussions",
 ]

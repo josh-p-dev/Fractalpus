@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fractalpus.feedback import discussion_closeout_hook, intake_dispatcher
+from fractalpus.feedback import (
+    discussion_closeout_hook,
+    discussion_sync,
+    intake_dispatcher,
+)
 from fractalpus.security.prompt_injection_firewall import TRUST_TIER_SOLE_FOUNDER
 
 
@@ -153,3 +157,112 @@ def test_release_closeout_prunes_resolved_discussion_from_cache(
     assert out["cache_pruned"]["pruned_cards"] == [401]
     assert intake_dispatcher.find_untriaged_founder_discussions(tmp_path) == []
     assert intake_dispatcher.format_untriaged_banner(tmp_path) == ""
+
+
+def test_reconcile_cached_discussions_prunes_closed_and_keeps_open(tmp_path: Path) -> None:
+    _write_card(tmp_path, 5758, title="Resolved 5758")
+    _write_card(tmp_path, 5999, title="Resolved 5999")
+    _write_card(tmp_path, 6005, title="Resolved 6005")
+    _write_card(tmp_path, 6010, title="Still open 6010")
+    _write_state(tmp_path, [5758, 5999, 6005, 6010])
+
+    seen: list[int] = []
+
+    def _fetcher(candidates: list[int]) -> dict[int, Any]:
+        seen.extend(candidates)
+        return {
+            5758: True,
+            5999: "CLOSED",
+            6005: {"closed": True, "state": "CLOSED"},
+            6010: {"closed": False, "state": "OPEN"},
+        }
+
+    res = intake_dispatcher.reconcile_cached_discussions(
+        tmp_path,
+        github_state_fetcher=_fetcher,
+    )
+    assert res["ok"] is True
+    assert res["offline"] is False
+    assert seen == [5758, 5999, 6005, 6010]
+    assert res["pruned_cards"] == [5758, 5999, 6005]
+    assert res["pruned_state_keys"] == ["5758", "5999", "6005"]
+    found = intake_dispatcher.find_untriaged_founder_discussions(tmp_path)
+    assert [c["discussion_number"] for c in found] == [6010]
+
+
+def test_reconcile_cached_discussions_offline_and_open_numbers(tmp_path: Path) -> None:
+    _write_card(tmp_path, 5758, title="Cached 5758")
+    _write_card(tmp_path, 5999, title="Cached 5999")
+    _write_card(tmp_path, 6005, title="Cached 6005")
+    _write_card(tmp_path, 6010, title="Open 6010")
+
+    def _boom(_candidates: list[int]) -> dict[int, Any]:
+        raise RuntimeError("offline")
+
+    offline_res = intake_dispatcher.reconcile_cached_discussions(
+        tmp_path,
+        github_state_fetcher=_boom,
+    )
+    assert offline_res["ok"] is True
+    assert offline_res["offline"] is True
+    assert offline_res["pruned_cards"] == []
+    assert [
+        c["discussion_number"]
+        for c in intake_dispatcher.find_untriaged_founder_discussions(tmp_path)
+    ] == [5758, 5999, 6005, 6010]
+
+    open_res = intake_dispatcher.reconcile_cached_discussions(
+        tmp_path,
+        open_numbers=[6010],
+    )
+    assert open_res["ok"] is True
+    assert open_res["offline"] is False
+    assert open_res["pruned_cards"] == [5758, 5999, 6005]
+    assert [
+        c["discussion_number"]
+        for c in intake_dispatcher.find_untriaged_founder_discussions(tmp_path)
+    ] == [6010]
+
+
+def test_sync_discussions_reconciles_stale_cached_cards(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    _write_card(tmp_path, 5758, title="Stale 5758")
+    _write_card(tmp_path, 5999, title="Stale 5999")
+    _write_card(tmp_path, 6005, title="Stale 6005")
+    _write_card(tmp_path, 6010, title="Open 6010")
+    _write_state(tmp_path, [5758, 5999, 6005, 6010])
+
+    remote_by_number: dict[int, dict[str, Any]] = {
+        5758: {"number": 5758, "closed": True, "state": "CLOSED"},
+        5999: {"number": 5999, "closed": True, "state": "CLOSED"},
+        6005: {"number": 6005, "closed": True, "state": "CLOSED"},
+    }
+    monkeypatch.setattr(
+        discussion_sync,
+        "fetch_discussion_by_number",
+        lambda _slug, num, runner=None: remote_by_number.get(num),
+    )
+
+    out = discussion_sync.sync_discussions(
+        repo_root=tmp_path,
+        repo_slug="josh-p-dev/Fractalpus",
+        discussions=[
+            {
+                "id": "D_6010",
+                "number": 6010,
+                "title": "Open 6010",
+                "closed": False,
+                "author": {"login": "josh-p-dev"},
+                "authorAssociation": "OWNER",
+            }
+        ],
+        auto_comment_intake=False,
+    )
+    assert out["ok"] is True
+    assert out["reconciliation"]["pruned_cards"] == [5758, 5999, 6005]
+    assert [
+        c["discussion_number"]
+        for c in intake_dispatcher.find_untriaged_founder_discussions(tmp_path)
+    ] == [6010]

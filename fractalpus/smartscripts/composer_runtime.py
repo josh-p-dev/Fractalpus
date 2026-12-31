@@ -43,6 +43,7 @@ __all__ = [
     "MissingRequiredPortError",
     "NLComposerV2Error",
     "NodeRunReceipt",
+    "NodeTimeoutError",
     "PortTypeMismatchError",
     "UnknownPackError",
     "UnsafeConditionError",
@@ -122,6 +123,10 @@ class CompositionCycleError(ComposerError):
     """Raised when a composition graph contains a dependency cycle."""
 
 
+class NodeTimeoutError(ComposerError):
+    """Raised when a composition node exceeds its configured ``timeout_s``."""
+
+
 # ---------------------------------------------------------------------------
 # Receipt Dataclasses
 # ---------------------------------------------------------------------------
@@ -140,6 +145,8 @@ class NodeRunReceipt:
     error: str | None = None
     skipped_reason: str | None = None
     source: str = "catalog"
+    attempts: int = 1
+    error_type: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,6 +159,8 @@ class NodeRunReceipt:
             "error": self.error,
             "skipped_reason": self.skipped_reason,
             "source": self.source,
+            "attempts": self.attempts,
+            "error_type": self.error_type,
         }
 
 
@@ -169,6 +178,7 @@ class CompositionReceipt:
     final_outputs: dict[str, Any] = field(default_factory=dict)
     skipped_nodes: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     dry_run: bool = False
     schema_version: str = PLAN_SCHEMA_VERSION
 
@@ -184,6 +194,7 @@ class CompositionReceipt:
             "final_outputs": dict(self.final_outputs),
             "skipped_nodes": list(self.skipped_nodes),
             "errors": list(self.errors),
+            "warnings": list(self.warnings),
             "dry_run": self.dry_run,
             "schema_version": self.schema_version,
         }
@@ -474,6 +485,11 @@ def validate_port_bindings(
         to_port = str(_edge_field(edge, "to_port", ""))
         edge_type = str(_edge_field(edge, "schema_type", "") or "").strip()
 
+        if to_node and node_map and to_node not in node_map:
+            raise ComposerError(
+                f"Edge references unknown consumer node {to_node!r} (from={from_node!r})"
+            )
+
         consumer_entry = node_map.get(to_node)
         consumer_type = edge_type or "Any"
         if consumer_entry is not None:
@@ -494,6 +510,11 @@ def validate_port_bindings(
                 )
             _ = input_names  # acknowledged for callers passing available input names
             continue
+
+        if from_node and node_map and from_node not in node_map:
+            raise ComposerError(
+                f"Edge references unknown producer node {from_node!r} (to={to_node!r})"
+            )
 
         producer_entry = node_map.get(from_node)
         producer_type = edge_type or "Any"
@@ -832,6 +853,9 @@ def _normalize_step_spec(item: Any, default_id: str) -> dict[str, Any]:
             "consumes": item.get("consumes"),
             "produces": item.get("produces"),
             "depends_on": depends_on,
+            "timeout_s": item.get("timeout_s"),
+            "max_retries": item.get("max_retries"),
+            "retry_backoff_s": item.get("retry_backoff_s"),
         }
     raise ComposerError(f"Unsupported step specification: {type(item).__name__}")
 
@@ -894,6 +918,29 @@ def _build_layers_from_edges(node_ids: list[str], edges: Sequence[dict[str, Any]
     return layers
 
 
+def _invoke_with_timeout(
+    fn: Callable[[], Any],
+    *,
+    node_id: str,
+    timeout_s: float | None,
+) -> Any:
+    if timeout_s is None:
+        return fn()
+    if timeout_s <= 0:
+        raise ComposerError(f"Node {node_id!r} timeout_s must be positive, got {timeout_s!r}")
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(fn)
+    try:
+        return future.result(timeout=timeout_s)
+    except concurrent.futures.TimeoutError as exc:
+        future.cancel()
+        raise NodeTimeoutError(
+            f"Node {node_id!r} timed out after {timeout_s:.3f}s"
+        ) from exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _execute_single_node(
     *,
     step: dict[str, Any],
@@ -904,6 +951,10 @@ def _execute_single_node(
     incoming_edges: Sequence[dict[str, Any]],
     dry_run: bool,
     repo_root: str,
+    timeout_s: float | None = None,
+    max_retries: int = 0,
+    retry_backoff_s: float = 0.0,
+    continue_on_error: bool = False,
 ) -> tuple[NodeRunReceipt, list[dict[str, Any]], dict[str, str]]:
     node_id = step["id"]
     t0 = time.perf_counter()
@@ -976,16 +1027,28 @@ def _execute_single_node(
             out_types,
         )
 
-    if resolved.source == "registry":
-        assert resolved.handler is not None
-        raw_result = _invoke_registry_callable(
-            resolved.handler,
-            inputs=bound,
-            repo_root=repo_root,
-            dry_run=False,
-        )
-        outputs = _normalize_outputs(raw_result, resolved.produces)
-    else:
+    eff_timeout_s = step.get("timeout_s") if step.get("timeout_s") is not None else timeout_s
+    eff_max_retries = int(
+        step.get("max_retries") if step.get("max_retries") is not None else max_retries
+    )
+    eff_backoff_s = float(
+        step.get("retry_backoff_s") if step.get("retry_backoff_s") is not None else retry_backoff_s
+    )
+    if eff_max_retries < 0:
+        raise ComposerError(f"Node {node_id!r} max_retries must be >= 0, got {eff_max_retries}")
+    if eff_backoff_s < 0:
+        raise ComposerError(f"Node {node_id!r} retry_backoff_s must be >= 0, got {eff_backoff_s}")
+
+    def _run_once() -> dict[str, Any]:
+        if resolved.source == "registry":
+            assert resolved.handler is not None
+            raw_result = _invoke_registry_callable(
+                resolved.handler,
+                inputs=bound,
+                repo_root=repo_root,
+                dry_run=False,
+            )
+            return _normalize_outputs(raw_result, resolved.produces)
         from fractalpus.smartscripts.library import run_library_pack
 
         cat_receipt = run_library_pack(
@@ -995,9 +1058,49 @@ def _execute_single_node(
             dry_run=False,
         )
         raw_payload = cat_receipt.get("result")
-        outputs = _normalize_outputs(raw_payload, resolved.produces)
+        return _normalize_outputs(raw_payload, resolved.produces)
+
+    total_attempts = eff_max_retries + 1
+    outputs: dict[str, Any] = {}
+    last_exc: Exception | None = None
+    attempts_done = 0
+    for attempt in range(1, total_attempts + 1):
+        attempts_done = attempt
+        try:
+            outputs = _invoke_with_timeout(
+                _run_once,
+                node_id=node_id,
+                timeout_s=eff_timeout_s,
+            )
+            last_exc = None
+            break
+        except Exception as exc:  # noqa: BLE001 - captured for structured retry/receipt
+            last_exc = exc
+            if attempt < total_attempts and eff_backoff_s > 0:
+                time.sleep(eff_backoff_s * (2 ** (attempt - 1)))
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if last_exc is not None:
+        if not continue_on_error:
+            raise last_exc
+        status = "timeout" if isinstance(last_exc, NodeTimeoutError) else "error"
+        return (
+            NodeRunReceipt(
+                node_id=node_id,
+                pack_id=resolved.pack_id,
+                status=status,
+                latency_ms=elapsed_ms,
+                inputs_bound=bound,
+                outputs={},
+                error=str(last_exc),
+                source=resolved.source,
+                attempts=attempts_done,
+                error_type=type(last_exc).__name__,
+            ),
+            executed_edges,
+            {},
+        )
+
     return (
         NodeRunReceipt(
             node_id=node_id,
@@ -1007,6 +1110,7 @@ def _execute_single_node(
             inputs_bound=bound,
             outputs=outputs,
             source=resolved.source,
+            attempts=attempts_done,
         ),
         executed_edges,
         out_types,
@@ -1128,6 +1232,10 @@ def execute_composition(
     pack_registry: Mapping[str, Any] | None = None,
     dry_run: bool = False,
     repo_root: str | Path = ".",
+    timeout_s: float | None = None,
+    max_retries: int = 0,
+    retry_backoff_s: float = 0.0,
+    continue_on_error: bool = False,
 ) -> CompositionReceipt:
     """Execute or dry-run a declarative SmartScript composition.
 
@@ -1152,15 +1260,28 @@ def execute_composition(
     plan_id, strategy, steps, edges, layers = _compile_spec(spec)
     step_by_id = {s["id"]: s for s in steps}
 
+    warnings: list[str] = []
+
     # Load port catalog lazily only if needed.
     if catalog is None:
         try:
             catalog_list = list(load_port_catalog())
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError) as exc:
             catalog_list = []
+            warnings.append(
+                f"load_port_catalog failed ({type(exc).__name__}): {exc}"
+            )
     else:
         catalog_list = list(catalog)
     catalog_by_id = {node.pack_id: node for node in catalog_list}
+
+    # Validate explicit layers fail-closed against declared step ids.
+    for layer in layers:
+        for nid in layer:
+            if nid not in step_by_id:
+                raise ComposerError(
+                    f"Layer references unknown node id {nid!r} not present in composition steps"
+                )
 
     # Resolve all packs upfront (fail-closed UnknownPackError).
     resolved_by_id: dict[str, _ResolvedPack] = {}
@@ -1211,6 +1332,10 @@ def execute_composition(
                 incoming_edges=incoming_by_node.get(step["id"], ()),
                 dry_run=dry_run,
                 repo_root=resolved_repo,
+                timeout_s=timeout_s,
+                max_retries=max_retries,
+                retry_backoff_s=retry_backoff_s,
+                continue_on_error=continue_on_error,
             )
             node_receipts.append(receipt)
             edges_executed.extend(layer_edges)
@@ -1238,6 +1363,10 @@ def execute_composition(
                         incoming_edges=incoming_by_node.get(step["id"], ()),
                         dry_run=dry_run,
                         repo_root=resolved_repo,
+                        timeout_s=timeout_s,
+                        max_retries=max_retries,
+                        retry_backoff_s=retry_backoff_s,
+                        continue_on_error=continue_on_error,
                     ): step["id"]
                     for step in layer_steps
                 }
@@ -1277,6 +1406,7 @@ def execute_composition(
         final_outputs=final_outputs,
         skipped_nodes=skipped_nodes,
         errors=errors,
+        warnings=warnings,
         dry_run=dry_run,
         schema_version=PLAN_SCHEMA_VERSION,
     )

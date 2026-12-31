@@ -328,6 +328,17 @@ def _diff_values(baseline: Any, shadow: Any, path: str = "$") -> list[dict[str, 
         )
         return diffs
 
+    if isinstance(baseline, float) and (not math.isfinite(baseline) or not math.isfinite(shadow)):
+        diffs.append(
+            {
+                "path": path,
+                "kind": "non_finite_value",
+                "baseline": str(baseline),
+                "shadow": str(shadow),
+            }
+        )
+        return diffs
+
     if baseline != shadow:
         diffs.append(
             {
@@ -407,10 +418,16 @@ def quarantine_on_repeated_divergence(
     divergence_threshold: int = 2,
 ) -> dict[str, Any]:
     """Track shadow-vs-baseline divergence and quarantine fail-closed on repeated mismatch."""
+    if (
+        isinstance(divergence_threshold, bool)
+        or not isinstance(divergence_threshold, int)
+        or divergence_threshold < 1
+    ):
+        raise ValueError("divergence_threshold must be a positive int")
     store_path = Path(store_dir)
     sdir = store_path / skill_id
     sdir.mkdir(parents=True, exist_ok=True)
-    threshold = max(1, int(divergence_threshold))
+    threshold = divergence_threshold
     now = _utc_now_iso()
     receipt_path: Path | None = None
 
@@ -431,7 +448,13 @@ def quarantine_on_repeated_divergence(
                 "receipt_path": None,
             }
 
-        prev_count = int(health.get("shadow_divergence_count") or 0)
+        raw_prev = health.get("shadow_divergence_count")
+        if raw_prev is None:
+            prev_count = 0
+        elif isinstance(raw_prev, bool) or not isinstance(raw_prev, int) or raw_prev < 0:
+            raise ValueError(f"corrupt shadow_divergence_count in health.json: {raw_prev!r}")
+        else:
+            prev_count = raw_prev
         new_count = prev_count + 1
         should_quarantine = new_count >= threshold
         health.update(

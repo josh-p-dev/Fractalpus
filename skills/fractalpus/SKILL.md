@@ -6,9 +6,9 @@ description: >-
   out parallel work.
 ---
 
-# `/fractalpus` — Start a Pinned `[L0]` Project Lead
+# `[fractalpus](slashCommand;fractalpus)` — Start a Pinned `[L0]` Project Lead
 
-Use `/fractalpus` (or `/fractalpus <goal>`) from any normal chat to bootstrap a dedicated, pinned `[L0]` Fractalpus project lead that owns the mission end-to-end and fans out parallel work.
+Use `[fractalpus](slashCommand;fractalpus)` (or `[fractalpus](slashCommand;fractalpus) <goal>`) from any normal chat to bootstrap a dedicated, pinned `[L0]` Fractalpus project lead that owns the mission end-to-end and fans out parallel work.
 
 ## 0. First-Run Mini-Onboarding & Durable Preferences
 
@@ -41,13 +41,13 @@ Use `/fractalpus` (or `/fractalpus <goal>`) from any normal chat to bootstrap a 
 
 ## 2. Capture the Human's Goal Cleanly
 
-- **If the user provided a goal (`/fractalpus <goal>`):**
+- **If the user provided a goal (`[fractalpus](slashCommand;fractalpus) <goal>`):**
   - Carry their exact words verbatim into the `[L0]` launch via `--goal "<exact user words>"` (or a brief file for rich multi-paragraph missions).
-- **If the user ran bare `/fractalpus` with no extra text:**
-  - **Existing repository with code/history:** Instruct the spawned `[L0]` to run `/recover-intent` plus parallel read-only scouts to map real repo state vs. gaps, then interview the user via `/grill-me` to lock the exact vision before writing code.
-  - **Empty / greenfield repository:** Instruct the spawned `[L0]` to run `/grill-me` to capture vision, architecture, and definition of done before writing code.
+- **If the user ran bare `[fractalpus](slashCommand;fractalpus)` with no extra text:**
+  - **Existing repository with code/history:** Instruct the spawned `[L0]` to run `[recover-intent](slashCommand;recover-intent)` plus parallel read-only scouts to map real repo state vs. gaps, then interview the user via `[grill-me](slashCommand;grill-me)` to lock the exact vision before writing code.
+  - **Empty / greenfield repository:** Instruct the spawned `[L0]` to run `[grill-me](slashCommand;grill-me)` to capture vision, architecture, and definition of done before writing code.
 - **Ghost Hands + Watchable Preview (Auto-Engaged by Default):**
-  - Whenever the goal involves a desktop application, creative app (DAW, 3D, design, video), or live web UI / visual QA surface, `/fractalpus` automatically engages **Ghost Hands** + **Watchable Preview** by default — no manual slash command required.
+  - Whenever the goal involves a desktop application, creative app (DAW, 3D, design, video), or live web UI / visual QA surface, `[fractalpus](slashCommand;fractalpus)` automatically engages **Ghost Hands** + **Watchable Preview** by default — no manual slash command required.
   - **Tier-A autonomous execution** runs across isolated HDESKs and browser tab groups with per-lane lease isolation so parallel agents never collide on windows or tabs.
   - **Tier-B human pause** automatically halts per-tab/action for explicit human confirmation on logins, MFA, CAPTCHAs, payments, or destructive mutations.
 
@@ -67,7 +67,7 @@ fractalpus bus launch-one --level L0 --role coordinator --allow-l0-model --brief
 
 What `launch-one --level L0` handles automatically:
 - Pins the new `[L0]` conversation (`annotations.pinned=true`).
-- Uses the repository's configured `models.l0` and injects `/goal` mode on line 1.
+- Uses the repository's configured `models.l0` and injects `[goal](slashCommand;goal)` mode on line 1.
 - Defaults `--slot` to `l0` and `--title` from `--goal` (or `[L0] Fractalpus Project Lead` when no goal string is passed).
 - Does **not** require a pre-existing GitHub `--epic` / `--issue` when bootstrapping a fresh mission.
 

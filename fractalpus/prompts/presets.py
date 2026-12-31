@@ -17,15 +17,15 @@ class PromptPreset:
 
 
 BUILTIN_PRESETS: dict[str, PromptPreset] = {
-    "AmbitionMax": PromptPreset(
-        name="AmbitionMax",
+    "AmbitionMaxx": PromptPreset(
+        name="AmbitionMaxx",
         summary=(
             "Universal frontier-pushing, anti-sandbagging, first-principles ethos "
             "for highest-leverage engineering."
         ),
         tags=("ethos", "ambition", "first-principles", "universal"),
         content=(
-            "# AmbitionMax\n\n"
+            "# AmbitionMaxx\n\n"
             "Operate from first principles and aim for the cleanest, most complete, "
             "highest-leverage solution possible.\n\n"
             "- **No sandbagging**: Do not settle for partial workarounds, deferred "
@@ -37,7 +37,7 @@ BUILTIN_PRESETS: dict[str, PromptPreset] = {
             "and ergonomics end-to-end rather than leaving rough seams.\n"
             "- **High-leverage generality**: Build reusable, composable abstractions "
             "with clean interfaces and zero unnecessary coupling.\n"
-            "- **Invoke & pair**: Trigger via [ambition-max](slashCommand;ambition-max) "
+            "- **Invoke & pair**: Trigger via [ambitionmaxx](slashCommand;ambitionmaxx) "
             "or pair with [anti-monkey-paw](slashCommand;anti-monkey-paw) and "
             "[pcp](slashCommand;pcp) to keep the ethos anchored across compactions.\n"
         ),

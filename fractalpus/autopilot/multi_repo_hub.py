@@ -37,6 +37,10 @@ from fractalpus.autopilot.cross_os_proc import (
     utc_iso,
     verify_process_ownership,
 )
+from fractalpus.subprocess_utils import (
+    windows_pythonw_executable,
+    windows_silent_subprocess_kwargs,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -346,6 +350,7 @@ def get_process_rss_mb(pid: int | None = None) -> float | None:
             stderr=subprocess.DEVNULL,
             timeout=2.0,
             text=True,
+            **windows_silent_subprocess_kwargs(),
         ).strip()
         if out:
             return round(float(out) / 1024.0, 3)
@@ -638,9 +643,6 @@ def aggregate_hub_state_s0(
                 if is_unified
                 else [str(bin_path), "aggregate", str(resolved_state)]
             )
-            kwargs: dict[str, Any] = {}
-            if os.name == "nt":
-                kwargs["creationflags"] = 0x08000000
             try:
                 proc = subprocess.run(
                     cmd,
@@ -648,7 +650,7 @@ def aggregate_hub_state_s0(
                     text=True,
                     timeout=5.0,
                     check=False,
-                    **kwargs,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     data = json.loads(proc.stdout)
@@ -841,7 +843,7 @@ def start_hub_daemon(
         pass
 
     cmd = [
-        sys.executable,
+        windows_pythonw_executable(sys.executable),
         "-B",
         "-m",
         "fractalpus.cli",
@@ -857,7 +859,9 @@ def start_hub_daemon(
         spawn_detached_autopilot,
     )
 
-    proc, spawn_telemetry = spawn_detached_autopilot(cmd, cwd=pkg_root)
+    proc, spawn_telemetry = spawn_detached_autopilot(
+        cmd, cwd=pkg_root, silent_no_window=True
+    )
 
     deadline = time.monotonic() + max(0.05, float(wait_timeout))
     winning_pid: int | None = None
@@ -1202,6 +1206,12 @@ class MultiRepoAutopilotHub:
 
     def run_forever(self, *, max_cycles: int | None = None) -> dict[str, Any]:
         """Acquire singleton hub PID lock and run the round-robin loop until stopped."""
+        from fractalpus.autopilot.daemon_supervisor import (
+            install_daemon_silent_subprocess_guard,
+        )
+
+        install_daemon_silent_subprocess_guard()
+
         if not self._acquire_lock():
             return {
                 "ok": True,

@@ -9,7 +9,7 @@ triggers: ["ghost-hands", "hands", "desktop-actuation", "visual-qa"]
 cli_verb: "fractalpus hands"
 ---
 
-# /ghost-hands — Ghost Hands (Desktop & Parallel Browser Control)
+# [ghost-hands](slashCommand;ghost-hands) — Ghost Hands (Desktop & Parallel Browser Control)
 
 Automate real desktop applications and parallel Chrome/Edge browser tabs through **Ghost Hands** (`fractalpus/ghost_hands`, `crates/fractalpus-ghost-hands`, and `scripts/ghost_hands_*.py`). Safe observation, testing, and navigation run autonomously; execution pauses immediately on login, MFA, CAPTCHA, KYC, payment, or secret-access walls. All captures stay local and excluded from git.
 

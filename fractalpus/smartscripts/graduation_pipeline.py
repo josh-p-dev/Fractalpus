@@ -166,10 +166,9 @@ def _run_argv(
         "text": True,
         "timeout": max(0.1, float(timeout_sec)),
         "shell": False,
-        **windows_silent_subprocess_kwargs(),
     }
     try:
-        proc = subprocess.run(list(argv), check=False, **kwargs)
+        proc = subprocess.run(list(argv), check=False, **kwargs, **windows_silent_subprocess_kwargs())
         return int(proc.returncode), proc.stdout or "", proc.stderr or "", ""
     except subprocess.TimeoutExpired:
         return -1, "", "", f"timeout after {timeout_sec}s"

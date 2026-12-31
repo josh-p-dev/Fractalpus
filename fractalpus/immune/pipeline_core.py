@@ -22,6 +22,7 @@ from fractalpus.immune.rail_gate import (
     normalize_posix_path,
 )
 from fractalpus.rsi._io import sha256_canonical_json
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 if TYPE_CHECKING:
     from fractalpus.immune.friction_harvester import VerifiedFriction
@@ -816,7 +817,14 @@ def load_friction_receipt(
         cmd = ["gh", "issue", "view", str(gh_issue), "--json", "number,title,body,labels,state"]
         if repo:
             cmd.extend(["--repo", repo])
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=15)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+            **windows_silent_subprocess_kwargs(),
+        )
         if proc.returncode != 0:
             raise RuntimeError(f"gh issue view failed (exit {proc.returncode}): {proc.stderr.strip()}")
         return ingest_github_issue(json.loads(proc.stdout))

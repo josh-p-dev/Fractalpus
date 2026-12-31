@@ -29,6 +29,11 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     psutil = None
 
+from fractalpus.subprocess_utils import (
+    windows_pythonw_executable,
+    windows_silent_subprocess_kwargs,
+)
+
 WIN32_DETACHED_PROCESS: int = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
 WIN32_CREATE_NEW_PROCESS_GROUP: int = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
 WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
@@ -178,6 +183,7 @@ def spawn_detached_autopilot(
     cwd: Path | str,
     platform: str | None = None,
     popen_fn: Callable[..., Any] | None = None,
+    silent_no_window: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Spawn the autopilot daemon with full Windows handle & Job detachment.
 
@@ -200,16 +206,34 @@ def spawn_detached_autopilot(
             | WIN32_CREATE_BREAKAWAY_FROM_JOB
         )
         fallback_flags = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP
-        used_flags = primary_flags
         fallback_used = False
         fallback_reason: str | None = None
-        try:
-            proc = launcher(cmd, **base_kwargs, creationflags=primary_flags)
-        except (PermissionError, OSError) as exc:
-            used_flags = fallback_flags
-            fallback_used = True
-            fallback_reason = f"{type(exc).__name__}: {exc}"
-            proc = launcher(cmd, **base_kwargs, creationflags=fallback_flags)
+        if silent_no_window:
+            primary_silent = windows_silent_subprocess_kwargs(
+                creationflags=primary_flags,
+                platform=target_platform,
+            )
+            fallback_silent = windows_silent_subprocess_kwargs(
+                creationflags=fallback_flags,
+                platform=target_platform,
+            )
+            used_flags = int(primary_silent.get("creationflags", primary_flags))
+            try:
+                proc = launcher(cmd, **base_kwargs, **primary_silent)
+            except (PermissionError, OSError) as exc:
+                used_flags = int(fallback_silent.get("creationflags", fallback_flags))
+                fallback_used = True
+                fallback_reason = f"{type(exc).__name__}: {exc}"
+                proc = launcher(cmd, **base_kwargs, **fallback_silent)
+        else:
+            used_flags = primary_flags
+            try:
+                proc = launcher(cmd, **base_kwargs, creationflags=primary_flags)
+            except (PermissionError, OSError) as exc:
+                used_flags = fallback_flags
+                fallback_used = True
+                fallback_reason = f"{type(exc).__name__}: {exc}"
+                proc = launcher(cmd, **base_kwargs, creationflags=fallback_flags)
         return proc, {
             "detached": True,
             "creationflags": used_flags,
@@ -399,7 +423,7 @@ class HeartbeatWatchdogV2:
 
         if spawn_fn is None:
             cmd = [
-                sys.executable,
+                windows_pythonw_executable(sys.executable),
                 "-B",
                 "-m",
                 "fractalpus.cli",
@@ -410,7 +434,11 @@ class HeartbeatWatchdogV2:
                 "--repo",
                 str(self.repo_dir),
             ]
-            proc, telemetry = spawn_detached_autopilot(cmd, cwd=self.repo_dir)
+            proc, telemetry = spawn_detached_autopilot(
+                cmd,
+                cwd=self.repo_dir,
+                silent_no_window=True,
+            )
             spawn_result: dict[str, Any] = {
                 "ok": True,
                 "pid": proc.pid,

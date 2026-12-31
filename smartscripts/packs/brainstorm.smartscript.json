@@ -1,0 +1,65 @@
+{
+  "schema": "smartscript.v2",
+  "id": "brainstorm",
+  "name": "Divergent Box A+Z Brainstorming Swarm",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_context_and_emergent_interview",
+      "tier": "S0+S2_embedded",
+      "kind": "emergent_interview",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:build_parameterized_execution_spec",
+      "depends_on": [],
+      "description": "Inspect live repository context (inspect_project_context), generate a repo-grounded adaptive interview (generate_emergent_interview + render_ask_question_payload), and freeze the parameterized execution spec."
+    },
+    {
+      "id": "stage_2_parallel_divergent_scouts",
+      "tier": "S2_parallel_swarm",
+      "kind": "readonly_divergent_fanout",
+      "entrypoint": "skills/brainstorm/SKILL.md#phase-2-parallel-5-lens-divergent-scouts",
+      "depends_on": [
+        "stage_1_context_and_emergent_interview"
+      ],
+      "description": "Fan out 5 read-only divergent scouts in parallel: First-Principles, Box A+Z Synthesis, 10x UX Backwards, Hostile Skeptic, and Cost/Speed Collapse."
+    },
+    {
+      "id": "stage_3_box_az_synthesis_and_ranking",
+      "tier": "S2_synthesis",
+      "kind": "synthesis_and_ranking",
+      "entrypoint": "skills/brainstorm/SKILL.md#phase-3-box-az-synthesis-and-ranking",
+      "depends_on": [
+        "stage_2_parallel_divergent_scouts"
+      ],
+      "description": "Synthesize scout outputs into ranked Box A+Z breakthroughs with concrete trade-offs, repo grounding, and explicit falsification criteria."
+    },
+    {
+      "id": "stage_4_contextual_handoffs",
+      "tier": "S0",
+      "kind": "contextual_handoff_triggers",
+      "entrypoint": "skills/brainstorm/SKILL.md#phase-4-contextual-1-tap-handoffs",
+      "depends_on": [
+        "stage_3_box_az_synthesis_and_ranking"
+      ],
+      "description": "Present 1-tap contextual handoff triggers to move the chosen breakthrough into planning, parallel execution, or frontier ambition expansion."
+    }
+  ],
+  "next_steps": [
+    {
+      "label": "Freeze a disjoint GitHub Epic & Sub-Issue roadmap",
+      "trigger": "[mega-plan](slashCommand;mega-plan)"
+    },
+    {
+      "label": "Execute the chosen breakthrough in parallel",
+      "trigger": "[megaswarm](slashCommand;megaswarm)"
+    },
+    {
+      "label": "Push the top breakthrough to frontier ambition",
+      "trigger": "[ambitionmaxx](slashCommand;ambitionmaxx)"
+    }
+  ]
+}

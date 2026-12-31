@@ -20,9 +20,9 @@ Immediately arms a persistent human post-compaction anchor for the active conver
 - Zero manual hook editing, zero copy-pasting after compaction.
 
 ### B. Arm a Prompt Vault Anchor: `[pcp](slashCommand;pcp) @prompt:<Name> [optional mission anchor]`
-References a reusable Prompt Vault entry created with [pp](slashCommand;pp) (or built-in presets like `AmbitionMax`, `AntiMonkeyPaw`, `StrictVerifier`), optionally paired with a short mission anchor:
+References a reusable Prompt Vault entry created with [pp](slashCommand;pp) (or built-in presets like `AmbitionMaxx`, `AntiMonkeyPaw`, `StrictVerifier`), optionally paired with a short mission anchor:
 ```text
-[pcp](slashCommand;pcp) @prompt:AmbitionMax Keep pushing until verified live
+[pcp](slashCommand;pcp) @prompt:AmbitionMaxx Keep pushing until verified live
 ```
 - Resolves `@prompt:<Name>` from the Prompt Vault and keeps the mission anchor pinned right behind it across compactions.
 

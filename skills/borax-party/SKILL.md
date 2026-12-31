@@ -11,16 +11,16 @@ cli_verb: "fractalpus verify-falsify"
 disable-slash-command: true
 ---
 
-# `/borax-party` — Anti-Slop Borax Hunts, Anti-Sandbagging & Swarm Cup
+# `[borax-party](slashCommand;borax-party)` — Anti-Slop Borax Hunts, Anti-Sandbagging & Swarm Cup
 
 > *"Form a pyramid of prior-art giants to ascend. There is no spoon."*
 
 High-trust, truth-obsessed engineering beats checkbox theater. Canonical Honesty Ladder, Bucket-A safety rails, and anti-slop laws: `pcp/base.md`, `rules/AGENTS.md`.
 
 ## 1. Rev 82 Autonomic Brain & "There Is No Spoon" Loop
-0. **Rev 82 Autonomic Triggering (Zero Babysitting):** Borax Hunts fire automatically at Pre-PR, wave verification, and post-merge boundaries whenever **Blood S0** structural probes + hosted **`jev-1.16.0` S1** 7-Noul 3-outcome gates + **`$0.02/1M` DeepSeek `:floor` S2** Vesper micro-minds detect hollow pass-throughs, `TDD_THEATER`, invented caps, or `INTENT_META_SUBSTITUTION` — never sitting on a shelf waiting for a human `/borax-party` command.
+0. **Rev 82 Autonomic Triggering (Zero Babysitting):** Borax Hunts fire automatically at Pre-PR, wave verification, and post-merge boundaries whenever **Blood S0** structural probes + hosted **`jev-1.16.0` S1** 7-Noul 3-outcome gates + **`$0.02/1M` DeepSeek `:floor` S2** Vesper micro-minds detect hollow pass-throughs, `TDD_THEATER`, invented caps, or `INTENT_META_SUBSTITUTION` — never sitting on a shelf waiting for a human `[borax-party](slashCommand;borax-party)` command.
 1. **Ascend Prior-Art First:** Inspect live repo capabilities (`fractalpus octopus-census --live`), `.ops/GRAVEYARD.md`, active scars (`fractalpus memory scar`), `GeniusCapsule`s (`fractalpus genius-capsule`), and adjacent SOTA via Ghost Hands Web RAG (`python -B -m fractalpus.research_swarm`) before building.
-2. **Expand the Intent Stack:** Infer all 3 levels (*Surface Ask -> Structural Issue-Family Under-Intent -> Extensible Box A+Z Frontier Unlock*) — pair with `/recover-intent` on brownfield repos; treat rigorous going-above-and-beyond as a first-class engineering virtue.
+2. **Expand the Intent Stack:** Infer all 3 levels (*Surface Ask -> Structural Issue-Family Under-Intent -> Extensible Box A+Z Frontier Unlock*) — pair with `[recover-intent](slashCommand;recover-intent)` on brownfield repos; treat rigorous going-above-and-beyond as a first-class engineering virtue.
 3. **Think With Portals (Live Organ Recombination):** Recombine ALL live organs — Ghost Hands (`fractalpus hands`), Auto-Composer (`fractalpus compose` / `fractalpus crystallize`), hosted `jev-1.16.0` S1 3-outcome gates, uncapped embedded OpenRouter `:floor` S2 (`fractalpus intel`), Sovereign 1,000-mind `HyperSquadRunner`, Dual-Engine `fractalpus astra-pool`, and `#unlimited` swarms — never leave superpowers on the shelf or walk up stairs manually while holding portal guns.
 4. **Question the Premise & Eradicate the Family:** Delete artificial middlemen, shadow-mode purgatory, and invented spoons instead of patching seams. Enforce **Code Generates Prose** (`scripts/sync_living_docs.py`) and **Gates Over Reminders** (fail-closed hooks/auditors/antibodies over prose wishes).
 5. **Falsify Fast on Real Data/UX:** Verify against real artifacts (live DOM/desktop via `fractalpus hands`, audio, signed `DeliverableQAReceiptV1`, real exit codes) — never synthetic toy proxies or mock tautologies.
@@ -39,7 +39,7 @@ High-trust, truth-obsessed engineering beats checkbox theater. Canonical Honesty
   fractalpus verify-falsify --compile-graveyard --json
   ```
   Runs System-0 AST evidence dossiers -> Embedded OpenRouter S2 Persona Vesper (`E+ A- C+ N- O+`) micro-minds -> Hosted `jev-1.16.0` 7-Noul 3-outcome (`act`/`escalate`/`hold`) pack -> strictly 1-pass `gpt-6.3-astra` escalation. If live intelligence tiers could not run, `intelligence_tier` honestly reports `offline_structural_fallback_degraded` — **NEVER** misrepresent a structural regex scan as a full semantic anti-sandbagging pass!
-- **`E+ A- C+ N- O+` Antagonistic Review (`a_1 -> a_2`):** Pair builders with high-conscientiousness, low-agreeableness (`E+ A- C+ N- O+`) `@skeptic` and 1-pass cross-family peer review (`fractalpus peer-review run --scope pr` / `/astra-sniper`) to ruthlessly interrogate premises, concurrency races, hollowing, and ungrounded scope-dodging.
+- **`E+ A- C+ N- O+` Antagonistic Review (`a_1 -> a_2`):** Pair builders with high-conscientiousness, low-agreeableness (`E+ A- C+ N- O+`) `@skeptic` and 1-pass cross-family peer review (`fractalpus peer-review run --scope pr` / `[astra-sniper](slashCommand;astra-sniper)`) to ruthlessly interrogate premises, concurrency races, hollowing, and ungrounded scope-dodging.
 - **Reverse Inactivity Interpretation (Rev-62 Pillar-4 Hard Law):** An unused capability (`invoked == 0`) is an unresolved integration/discovery question (`UNREALIZED_POTENTIAL` / `INTEGRATION_GAP`) — **zero invocation provides zero evidence of negative utility**. **NEVER** Borax-compost, prune, or delete an organ because `invoked == 0`. Inspect via `fractalpus octopus-census --live --json` and `fractalpus lifecycle-audit cli-only --json`, remedy the wiring gap (`check_trigger`, `check_discovery`, `check_consumer`), create real opportunities, and require fair comparative evaluation proving harm, redundancy, or negative utility before ever considering retirement.
 - **Honest Live Falsification Bar (`unit_verified != live_verified`):** Demand exact deleted files/lines, root cause & issue family eliminated, 5-state effectiveness receipts (`attempted -> executed -> delivered -> consumed -> outcome_verified`), `fractalpus deliverable-qa verify`, and clean Bucket-A safety/privacy rails (`scripts/check_public_hygiene.py --only-violations`).
 

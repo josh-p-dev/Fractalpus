@@ -35,6 +35,18 @@ STRICT_RUNTIME_ROOTS: tuple[str, ...] = (
     "fractalpus/autopilot",
     "fractalpus/upgrade_cells",
     "fractalpus/release_train",
+    "fractalpus/smartscripts",
+    "fractalpus/rsi",
+    "fractalpus/ci_bottleneck_sensor.py",
+    "fractalpus/immune",
+    "fractalpus/quality",
+    "fractalpus/release_parity_mirror.py",
+    "fractalpus/auditor_cells",
+    "fractalpus/architect",
+    "fractalpus/consolidation",
+    "fractalpus/chaos",
+    "fractalpus/downstream_transfer_gate.py",
+    "fractalpus/podcast",
 )
 
 
@@ -254,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--paths", nargs="*", help="Python files or directories to scan.")
     parser.add_argument(
         "--strict-roots",
+        "--all-strict",
+        dest="strict_roots",
         action="store_true",
         help="Scan all STRICT_RUNTIME_ROOTS packages.",
     )

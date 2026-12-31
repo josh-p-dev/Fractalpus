@@ -51,9 +51,9 @@ def _run_dispatcher(payload: dict[str, Any], *, cwd: Path, global_dir: Path) -> 
 def test_builtin_presets_universal_and_case_insensitive() -> None:
     presets = list_builtin_presets()
     names = {p.name for p in presets}
-    assert {"AmbitionMax", "AntiMonkeyPaw", "StrictVerifier"}.issubset(names)
+    assert {"AmbitionMaxx", "AntiMonkeyPaw", "StrictVerifier"}.issubset(names)
 
-    for expected_name in ("AmbitionMax", "AntiMonkeyPaw", "StrictVerifier"):
+    for expected_name in ("AmbitionMaxx", "AntiMonkeyPaw", "StrictVerifier"):
         lower = get_builtin_preset(expected_name.lower())
         upper = get_builtin_preset(expected_name.upper())
         assert lower is not None
@@ -73,40 +73,40 @@ def test_prompt_vault_precedence_and_fallback(tmp_path: Path) -> None:
     global_dir = tmp_path / "global_prompts"
     vault = PromptVault(repo_root=repo_root, global_dir=global_dir)
 
-    initial = vault.get("AmbitionMax")
+    initial = vault.get("AmbitionMaxx")
     assert initial is not None
     assert initial.scope == "builtin"
 
-    vault.save("AmbitionMax", "Global override content for AmbitionMax.", scope="global", summary="Global")
-    after_global = vault.get("ambitionmax")
+    vault.save("AmbitionMaxx", "Global override content for AmbitionMaxx.", scope="global", summary="Global")
+    after_global = vault.get("ambitionmaxx")
     assert after_global is not None
     assert after_global.scope == "global"
     assert "Global override content" in after_global.content
 
     listed_global = {p.name.lower(): p for p in vault.list_prompts()}
-    assert listed_global["ambitionmax"].scope == "global"
+    assert listed_global["ambitionmaxx"].scope == "global"
 
-    vault.save("AmbitionMax", "Repo override content for AmbitionMax.", scope="repo", summary="Repo")
-    after_repo = vault.get("AmbitionMax")
+    vault.save("AmbitionMaxx", "Repo override content for AmbitionMaxx.", scope="repo", summary="Repo")
+    after_repo = vault.get("AmbitionMaxx")
     assert after_repo is not None
     assert after_repo.scope == "repo"
     assert "Repo override content" in after_repo.content
 
     listed_repo = {p.name.lower(): p for p in vault.list_prompts()}
-    assert listed_repo["ambitionmax"].scope == "repo"
+    assert listed_repo["ambitionmaxx"].scope == "repo"
 
-    assert vault.delete("AmbitionMax", scope="repo") is True
-    fallback_global = vault.get("AmbitionMax")
+    assert vault.delete("AmbitionMaxx", scope="repo") is True
+    fallback_global = vault.get("AmbitionMaxx")
     assert fallback_global is not None
     assert fallback_global.scope == "global"
 
-    assert vault.delete("AmbitionMax", scope="global") is True
-    fallback_builtin = vault.get("AmbitionMax")
+    assert vault.delete("AmbitionMaxx", scope="global") is True
+    fallback_builtin = vault.get("AmbitionMaxx")
     assert fallback_builtin is not None
     assert fallback_builtin.scope == "builtin"
 
     with pytest.raises(ValueError):
-        vault.delete("AmbitionMax", scope="builtin")
+        vault.delete("AmbitionMaxx", scope="builtin")
 
     with pytest.raises(ValueError):
         vault.save("../escape", "bad", scope="repo")
@@ -169,21 +169,21 @@ def test_import_folder_skip_and_overwrite(tmp_path: Path) -> None:
 def test_suggest_and_resolve_text(tmp_path: Path) -> None:
     vault = PromptVault(repo_root=tmp_path / "repo", global_dir=tmp_path / "global_prompts")
 
-    suggestions = vault.suggest("AmbitionMxx")
-    assert "AmbitionMax" in suggestions
+    suggestions = vault.suggest("AmbitionMxz")
+    assert "AmbitionMaxx" in suggestions
 
-    resolved = vault.resolve_text("Apply @prompt:AmbitionMax to this design.")
+    resolved = vault.resolve_text("Apply @prompt:AmbitionMaxx to this design.")
     assert len(resolved.resolved) == 1
-    assert resolved.resolved[0].name == "AmbitionMax"
+    assert resolved.resolved[0].name == "AmbitionMaxx"
     assert resolved.missing == {}
     assert resolved.total_tokens > 0
     assert "~" in resolved.receipt and "tok" in resolved.receipt
     assert resolved.resolved[0].content.strip() in resolved.expanded_text
 
-    typo = vault.resolve_text("Apply @prompt:AmbitionMxx to this design.")
+    typo = vault.resolve_text("Apply @prompt:AmbitionMxz to this design.")
     assert typo.resolved == ()
-    assert "AmbitionMxx" in typo.missing
-    assert "AmbitionMax" in typo.missing["AmbitionMxx"]
+    assert "AmbitionMxz" in typo.missing
+    assert "AmbitionMaxx" in typo.missing["AmbitionMxz"]
 
 
 def test_cli_prompt_crud_import_resolve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -197,7 +197,7 @@ def test_cli_prompt_crud_import_resolve(tmp_path: Path, capsys: pytest.CaptureFi
     listed = json.loads(out)
     items = listed["prompts"] if isinstance(listed, dict) and "prompts" in listed else listed
     names = {item["name"] for item in items}
-    assert {"AmbitionMax", "AntiMonkeyPaw", "StrictVerifier"}.issubset(names)
+    assert {"AmbitionMaxx", "AntiMonkeyPaw", "StrictVerifier"}.issubset(names)
 
     rc, out, _ = _run_cli(
         [
@@ -229,9 +229,9 @@ def test_cli_prompt_crud_import_resolve(tmp_path: Path, capsys: pytest.CaptureFi
         assert shown["name"] == "TeamStyle"
         assert "small focused modules" in shown["content"]
 
-    rc, out, err = _run_cli(["prompt", "show", "AmbitionMxx", *common], capsys)
+    rc, out, err = _run_cli(["prompt", "show", "AmbitionMxz", *common], capsys)
     assert rc == 1
-    assert "AmbitionMax" in (out + err)
+    assert "AmbitionMaxx" in (out + err)
 
     import_dir = tmp_path / "cli_import"
     import_dir.mkdir()
@@ -290,7 +290,7 @@ def test_cli_prompt_pcp_lifecycle(
             "pcp",
             "arm",
             "--prompt",
-            "@prompt:AmbitionMax",
+            "@prompt:AmbitionMaxx",
             "--text",
             "Keep verification strict.",
             *scope_args,
@@ -305,7 +305,7 @@ def test_cli_prompt_pcp_lifecycle(
     assert armed["conversation_id"] == conversation_id
     assert armed["active"] is True
     assert armed["paused"] is False
-    assert armed["prompt_ref"] == "AmbitionMax"
+    assert armed["prompt_ref"] == "AmbitionMaxx"
     assert armed["inline_text"] == "Keep verification strict."
 
     rc, out, _ = _run_cli(["prompt", "pcp", "show", *scope_args], capsys)
@@ -351,13 +351,13 @@ def _extract_dispatcher_text(data: dict[str, Any]) -> str:
 
 def test_pre_invocation_dispatcher_subprocess_at_prompt(tmp_path: Path) -> None:
     global_dir = tmp_path / "global_prompts"
-    ambition = get_builtin_preset("AmbitionMax")
+    ambition = get_builtin_preset("AmbitionMaxx")
     assert ambition is not None
     snippet = ambition.content.strip().splitlines()[0][:30]
 
-    # 1. Valid @prompt:AmbitionMax
+    # 1. Valid @prompt:AmbitionMaxx
     proc_ok = _run_dispatcher(
-        {"prompt": "Please review this PR with @prompt:AmbitionMax"},
+        {"prompt": "Please review this PR with @prompt:AmbitionMaxx"},
         cwd=tmp_path,
         global_dir=global_dir,
     )
@@ -368,9 +368,9 @@ def test_pre_invocation_dispatcher_subprocess_at_prompt(tmp_path: Path) -> None:
     assert "~" in combined_ok and "tok" in combined_ok
     assert snippet in combined_ok
 
-    # 2. Typo @prompt:AmbitionMxx -> fuzzy suggestion
+    # 2. Typo @prompt:AmbitionMxz -> fuzzy suggestion
     proc_typo = _run_dispatcher(
-        {"prompt": "Please review this PR with @prompt:AmbitionMxx"},
+        {"prompt": "Please review this PR with @prompt:AmbitionMxz"},
         cwd=tmp_path,
         global_dir=global_dir,
     )
@@ -378,7 +378,7 @@ def test_pre_invocation_dispatcher_subprocess_at_prompt(tmp_path: Path) -> None:
     data_typo = json.loads(proc_typo.stdout)
     combined_typo = _extract_dispatcher_text(data_typo)
     assert "Did you mean:" in combined_typo
-    assert "AmbitionMax" in combined_typo
+    assert "AmbitionMaxx" in combined_typo
 
     # 3. No @prompt: -> fast no-op (no [PromptVault] in output)
     proc_noop = _run_dispatcher(

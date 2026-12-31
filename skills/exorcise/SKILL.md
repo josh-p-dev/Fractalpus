@@ -8,7 +8,7 @@ triggers: ["exorcise", "brownfield-rescue", "compost-cruft", "unhollow"]
 cli_verb: "fractalpus exorcise"
 ---
 
-# `/exorcise` — Brownfield Repository Audit & Safe Cleanup
+# `[exorcise](slashCommand;exorcise)` — Brownfield Repository Audit & Safe Cleanup
 
 Audit any existing repository (Python, Blood, JS/TS, Rust, Go) to separate real engineering/safety invariants from stale AI-generated rules, dead caps, or unused scaffolding — always archiving originals safely before changing anything.
 
@@ -40,7 +40,7 @@ Audit any existing repository (Python, Blood, JS/TS, Rust, Go) to separate real 
 
 ### 1. Recover Original Goals First (Optional)
 
-Run **`/recover-intent`** first if this repository has prior agent rules or prompt history (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`), so cleanup decisions stay anchored to original project goals.
+Run **`[recover-intent](slashCommand;recover-intent)`** first if this repository has prior agent rules or prompt history (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`), so cleanup decisions stay anchored to original project goals.
 
 ### 2. Harvest Facts & Inspect Code Structure
 

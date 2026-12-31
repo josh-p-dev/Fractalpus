@@ -17,6 +17,8 @@ import shutil
 import subprocess
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "1.0.0"
 
 _EXT_TO_LANGUAGE: dict[str, str] = {
@@ -651,6 +653,7 @@ def _check_git_status(repo_root: Path) -> tuple[bool, bool]:
             text=True,
             timeout=10,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False, False
@@ -872,6 +875,7 @@ def modularize_repo(
                 timeout=120,
                 shell=False,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             verification_result = {
                 "command": verify_cmd,

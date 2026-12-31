@@ -189,6 +189,29 @@ def resolve_windowless_executable(
     return str(executable)
 
 
+def resolve_windowless_fractalpus_cli_cmd(
+    cmd: Sequence[str],
+    *,
+    python_exe: str | Path | None = None,
+    platform: str | None = None,
+) -> list[str]:
+    """Rewrite a ``fractalpus[.exe]`` CLI invocation to a windowless ``pythonw -B -m fractalpus.cli`` call."""
+    result = [str(item) for item in cmd]
+    if not result:
+        return []
+    basename = result[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if basename in {"fractalpus", "fractalpus.exe"}:
+        return [
+            windows_pythonw_executable(python_exe, platform=platform),
+            "-B",
+            "-m",
+            "fractalpus.cli",
+            *result[1:],
+        ]
+    result[0] = resolve_windowless_executable(result[0], platform=platform)
+    return result
+
+
 def spawn_managed_subprocess(
     args: Sequence[str],
     *,
@@ -698,6 +721,7 @@ __all__ = [
     "normalize_powershell_args",
     "popen_host_polite",
     "resolve_windowless_executable",
+    "resolve_windowless_fractalpus_cli_cmd",
     "spawn_managed_subprocess",
     "track_managed_subprocess_pid",
     "validate_exact_numeric_pid",

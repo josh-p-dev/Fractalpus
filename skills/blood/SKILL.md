@@ -4,7 +4,7 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 disable-slash-command: true
 ---
 
-# `/blood` — Unified 20-Crate Native Blood S0 Substrate
+# `[blood](slashCommand;blood)` — Unified 20-Crate Native Blood S0 Substrate
 
 Store-backed `.blood` language (`v0.0.23`, store in user cache; always pass `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
 

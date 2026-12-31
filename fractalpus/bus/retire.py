@@ -115,6 +115,7 @@ from fractalpus.bus.retire_cells.transport import (
     fast_retire_conversation as _fast_retire_conversation_impl,
 )
 from fractalpus.reopen_radar.auto_ingest import auto_ingest_closeout_memory
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 def _record_closed_loop_retire_outcomes(
@@ -489,7 +490,7 @@ def parse_batch_cids_fast(
                 capture_output=True,
                 text=True,
                 timeout=5.0,
-                **_silent_subprocess_kwargs(),
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 data = json.loads(proc.stdout)

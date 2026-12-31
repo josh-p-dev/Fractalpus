@@ -1337,7 +1337,9 @@ def dispatch_seat_runtime(action: str, **kwargs: Any) -> dict[str, Any]:
             "surfaces": sorted(_SURFACE_REGISTRY),
         }
     if normalized == "validate-hdesk-leases":
-        from fractalpus.ghost_hands.native_hdesk_lease_bridge import validate_hdesk_leases
+        from fractalpus.ghost_hands.native_hdesk_lease_bridge import (
+            validate_hdesk_leases,
+        )
 
         now_ms = int(kwargs.get("now_ms", 0))
         leases = list(kwargs.get("leases") or [])

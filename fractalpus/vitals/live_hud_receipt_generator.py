@@ -332,16 +332,6 @@ def generate_organ_activation_audit(
                 }
             )
 
-    if not organs:
-        organs.append(
-            {
-                "name": "live_hud_receipt_generator",
-                "kind": "vitals_organ",
-                "active": True,
-                "status": "active",
-            }
-        )
-
     total_count = len(organs)
     active_count = sum(1 for item in organs if item["active"])
     return {

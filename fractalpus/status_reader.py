@@ -1658,6 +1658,202 @@ def format_v3_status_human(payload: dict[str, Any]) -> str:
     return "\n".join(lines[:15]) if lines else "[OK] Status: no data available"
 
 
+def read_fleet_status(
+    repo_root: str | os.PathLike[str] | None = None,
+    *,
+    ops_dir: str | os.PathLike[str] | None = None,
+    shifts_dir: str | os.PathLike[str] | None = None,
+    stalled_after_seconds: float = 20 * 60,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Read a compact fleet snapshot (L0-L3 lanes, open PRs, leases, stalled >20m).
+
+    Pure stdlib, read-only, zero subprocesses, zero network calls. Explicitly skips
+    ``.staleness.json`` and other non-shift debris via ``_is_genuine_shift_card_filename``.
+    """
+    t0 = time.perf_counter()
+    now = time.time() if now_epoch is None else float(now_epoch)
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    explicit_ops = ops_dir is not None
+    ops_path = Path(ops_dir) if explicit_ops else _resolve_ops_dir(root)
+    shifts_path = Path(shifts_dir) if shifts_dir is not None else (ops_path / "shifts")
+
+    lanes: list[dict[str, Any]] = []
+    stalled_children: list[dict[str, Any]] = []
+    active_states = {"active", "working", "in_progress", "in-progress", "running", "pending", "open"}
+    done_states = {"completed", "done", "closed", "archived", "retired", "cancelled", "canceled"}
+
+    if shifts_path.is_dir():
+        try:
+            with os.scandir(shifts_path) as it:
+                for entry in it:
+                    name = entry.name
+                    if not _is_genuine_shift_card_filename(name):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    fpath = Path(entry.path)
+                    obj, state, _detail = _read_json_file(fpath)
+                    if state != "ok" or not isinstance(obj, dict):
+                        continue
+                    raw_status = str(obj.get("status") or obj.get("state") or "active").strip().lower()
+                    if raw_status in done_states:
+                        continue
+                    level = str(obj.get("level") or "").strip().upper()
+                    if level not in {"L0", "L1", "L2", "L3"}:
+                        level = "L?"
+                    slot = str(obj.get("slot") or obj.get("name") or fpath.stem).strip()
+                    last_epoch = _shift_last_activity_epoch(obj, fpath)
+                    silent_s = max(0.0, now - last_epoch) if last_epoch is not None else 0.0
+                    is_stalled = (
+                        raw_status in active_states or raw_status == "stuck"
+                    ) and silent_s > stalled_after_seconds
+                    lane_rec = {
+                        "level": level,
+                        "slot": slot,
+                        "role": str(obj.get("role") or "").strip(),
+                        "status": raw_status,
+                        "silent_minutes": round(silent_s / 60.0, 1),
+                        "stalled": is_stalled,
+                    }
+                    lanes.append(lane_rec)
+                    if is_stalled:
+                        stalled_children.append(lane_rec)
+        except OSError:
+            pass
+
+    level_order = {"L0": 0, "L1": 1, "L2": 2, "L3": 3, "L?": 4}
+    lanes.sort(key=lambda item: (level_order.get(item["level"], 9), item["slot"]))
+    stalled_children.sort(key=lambda item: (-item["silent_minutes"], item["slot"]))
+
+    open_prs: list[dict[str, Any]] = []
+    for pr_fname in ("open_prs.json", "prs.json"):
+        pr_path = ops_path / pr_fname
+        if not pr_path.is_file():
+            continue
+        raw_prs, state, _detail = _read_json_file(pr_path)
+        if state != "ok":
+            continue
+        items = raw_prs if isinstance(raw_prs, list) else (
+            raw_prs.get("prs") or raw_prs.get("open_prs") or []
+            if isinstance(raw_prs, dict)
+            else []
+        )
+        for item in items:
+            if isinstance(item, dict):
+                open_prs.append(
+                    {
+                        "number": item.get("number") or item.get("pr"),
+                        "title": _clean_text(item.get("title") or ""),
+                        "status": str(item.get("status") or item.get("state") or "open").strip(),
+                    }
+                )
+        break
+
+    leases: list[dict[str, Any]] = []
+    for lease_fname in ("leases.json", "file_leases.json"):
+        lease_path = ops_path / lease_fname
+        if not lease_path.is_file():
+            continue
+        raw_leases, state, _detail = _read_json_file(lease_path)
+        if state != "ok":
+            continue
+        if isinstance(raw_leases, dict):
+            entries = raw_leases.get("leases")
+            if isinstance(entries, list):
+                for item in entries:
+                    if isinstance(item, dict):
+                        leases.append(
+                            {
+                                "owner": str(item.get("owner") or item.get("slot") or "unknown").strip(),
+                                "path": str(item.get("path") or item.get("glob") or "").strip(),
+                            }
+                        )
+            else:
+                for path_key, owner_val in raw_leases.items():
+                    if path_key == "schema_version":
+                        continue
+                    leases.append(
+                        {
+                            "owner": str(owner_val if not isinstance(owner_val, dict) else owner_val.get("owner") or "unknown").strip(),
+                            "path": str(path_key).strip(),
+                        }
+                    )
+        elif isinstance(raw_leases, list):
+            for item in raw_leases:
+                if isinstance(item, dict):
+                    leases.append(
+                        {
+                            "owner": str(item.get("owner") or item.get("slot") or "unknown").strip(),
+                            "path": str(item.get("path") or item.get("glob") or "").strip(),
+                        }
+                    )
+        break
+
+    read_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "schema_version": "fleet_status.v1",
+        "read_ms": read_ms,
+        "lanes": lanes,
+        "open_prs": open_prs,
+        "leases": leases,
+        "stalled_children": stalled_children,
+    }
+
+
+def format_fleet(fleet_view: dict[str, Any]) -> str:
+    """Format a compact fleet status cockpit table."""
+    lanes = fleet_view.get("lanes") or []
+    open_prs = fleet_view.get("open_prs") or []
+    leases = fleet_view.get("leases") or []
+    stalled = fleet_view.get("stalled_children") or []
+    read_ms = fleet_view.get("read_ms", 0)
+
+    lines = [
+        (
+            f"FLEET | read={read_ms}ms | lanes={len(lanes)} | "
+            f"prs={len(open_prs)} | leases={len(leases)} | stalled={len(stalled)}"
+        )
+    ]
+
+    if lanes:
+        lines.append("LANES:")
+        for ln in lanes:
+            flag = " [STALLED >20m]" if ln.get("stalled") else ""
+            role = f" role={ln['role']}" if ln.get("role") else ""
+            lines.append(
+                f"  {ln.get('level', 'L?')} | {ln.get('slot', 'lane')} | "
+                f"{ln.get('status', 'active')}{role} | silent={ln.get('silent_minutes', 0)}m{flag}"
+            )
+    else:
+        lines.append("LANES: (none active)")
+
+    if open_prs:
+        lines.append("OPEN PRS:")
+        for pr in open_prs[:20]:
+            num = pr.get("number")
+            label = f"#{num}" if num is not None else "PR"
+            lines.append(f"  {label} [{pr.get('status', 'open')}] {pr.get('title', '')}".rstrip())
+
+    if leases:
+        lines.append("LEASES:")
+        for ls in leases[:20]:
+            lines.append(f"  {ls.get('owner', 'unknown')} -> {ls.get('path', '')}")
+
+    if stalled:
+        lines.append("STALLED (>20m):")
+        for st in stalled[:20]:
+            lines.append(
+                f"  ! {st.get('level', 'L?')} {st.get('slot', 'lane')} "
+                f"silent={st.get('silent_minutes', 0)}m"
+            )
+
+    return "\n".join(lines)
+
+
 def _build_parser() -> Any:
     import argparse
 
@@ -1668,6 +1864,7 @@ def _build_parser() -> Any:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--tree", action="store_true", help="Show hierarchical lane tree.")
     mode.add_argument("--swarm", action="store_true", help="Show compact swarm summary.")
+    mode.add_argument("--fleet", action="store_true", help="Show compact fleet cockpit table (L0-L3, PRs, leases, stalled >20m).")
     mode.add_argument("--verbose", action="store_true", help="Show source health and schema warnings.")
     mode.add_argument("--json", action="store_true", dest="as_json", help="Emit status_view.v1 JSON.")
     mode.add_argument("--summary", action="store_true", help="Emit <=2047-byte summary.")
@@ -1744,6 +1941,11 @@ def main(argv: list[str] | None = None) -> int:
 
     cache: dict[str, tuple[tuple[int, int], Any]] = {}
     is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+    if args.fleet:
+        fleet_view = read_fleet_status(args.repo, shifts_dir=args.shifts_dir)
+        print(format_fleet(fleet_view))
+        return 0
 
     if args.watch and is_tty:
         try:

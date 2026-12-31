@@ -1,0 +1,151 @@
+"""Drop-in PreInvocation cellular hook for ``@prompt:<name>`` vault resolution.
+
+Pure stdlib-safe, fail-open, and O(1) no-op when ``@prompt:`` is absent.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any
+
+CELL_NAME = "prompt_vault_resolver"
+CELL_PRIORITY = 30
+
+__all__ = [
+    "CELL_NAME",
+    "CELL_PRIORITY",
+    "run_cell",
+]
+
+_PROMPT_KEYS: tuple[str, ...] = (
+    "prompt",
+    "userPrompt",
+    "user_prompt",
+    "message",
+    "query",
+    "input",
+)
+
+
+def _extract_text_from_content(content: Any) -> str:
+    """Extract plain text from a message content string or block list."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    parts.append(text)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _extract_prompt_text(payload: dict[str, Any]) -> str:
+    """Extract user prompt text from common PreInvocation payload fields."""
+    if not isinstance(payload, dict):
+        return ""
+    for key in _PROMPT_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        for entry in reversed(messages):
+            if not isinstance(entry, dict):
+                continue
+            role = str(entry.get("role") or "").strip().lower()
+            if role != "user":
+                continue
+            text = _extract_text_from_content(entry.get("content"))
+            if text:
+                return text
+    return ""
+
+
+def _import_prompt_vault() -> tuple[Any, Any]:
+    """Import ``(PromptVault, format_token_estimate)`` even when PYTHONPATH is unset."""
+    try:
+        from fractalpus.prompts.vault import PromptVault, format_token_estimate
+
+        return PromptVault, format_token_estimate
+    except ImportError:
+        repo_dir = Path(__file__).resolve().parents[2]
+        repo_str = str(repo_dir)
+        if repo_str not in sys.path:
+            sys.path.insert(0, repo_str)
+        pkg_dir = str(repo_dir / "fractalpus")
+        pkg = sys.modules.get("fractalpus")
+        if pkg is not None and hasattr(pkg, "__path__") and pkg_dir not in pkg.__path__:
+            pkg.__path__.insert(0, pkg_dir)
+        from fractalpus.prompts.vault import PromptVault, format_token_estimate
+
+        return PromptVault, format_token_estimate
+
+
+def run_cell(payload: dict[str, Any], repo_root: Path | None = None) -> dict[str, Any]:
+    """Resolve ``@prompt:<name>`` references in a PreInvocation payload (fail-open)."""
+    try:
+        if not isinstance(payload, dict):
+            return {}
+
+        text = _extract_prompt_text(payload)
+        if "@prompt:" not in text:
+            return {}
+
+        prompt_vault_cls, format_token_estimate = _import_prompt_vault()
+        root = Path(repo_root) if repo_root is not None else Path.cwd()
+        vault = prompt_vault_cls(repo_root=root)
+        resolution = vault.resolve_text(text)
+
+        resolved = list(getattr(resolution, "resolved", ()) or ())
+        missing = list(getattr(resolution, "missing", ()) or ())
+        if not resolved and not missing:
+            return {}
+
+        receipt_lines: list[str] = []
+        context_blocks: list[str] = []
+
+        for entry in resolved:
+            name = getattr(entry, "name", str(entry))
+            tokens = int(getattr(entry, "tokens", 0) or 0)
+            tok_str = format_token_estimate(tokens)
+            receipt_lines.append(f"[PromptVault] Resolved @prompt:{name} ({tok_str})")
+            content = str(getattr(entry, "content", "") or "").strip()
+            if content:
+                context_blocks.append(f"### @prompt:{name} ({tok_str})\n{content}")
+
+        for missing_name in missing:
+            suggestions = vault.suggest(missing_name)
+            if suggestions:
+                hint = ", ".join(suggestions)
+                msg = (
+                    f"[PromptVault] Unknown @prompt:{missing_name}. "
+                    f"Did you mean: {hint}? (Manage prompts via [pp](slashCommand;pp))"
+                )
+            else:
+                msg = (
+                    f"[PromptVault] Unknown @prompt:{missing_name}. "
+                    f"(Manage prompts via [pp](slashCommand;pp))"
+                )
+            receipt_lines.append(msg)
+            context_blocks.append(msg)
+
+        system_message = "\n".join(receipt_lines).strip()
+        additional_context = "\n\n".join(context_blocks).strip()
+        if not system_message and not additional_context:
+            return {}
+
+        return {
+            "systemMessage": system_message,
+            "additionalContext": additional_context,
+        }
+    except Exception:  # noqa: BLE001
+        return {}

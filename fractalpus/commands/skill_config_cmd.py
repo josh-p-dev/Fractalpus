@@ -284,6 +284,32 @@ def _cmd_onboard_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_graph(args: argparse.Namespace) -> int:
+    from fractalpus.skills_mesh import build_skill_graph, validate_skill_graph
+
+    raw_repo = getattr(args, "repo", None) or getattr(args, "repo_root", None)
+    repo_root = _resolve_repo_root(raw_repo)
+    graph = build_skill_graph(repo_root)
+    report = validate_skill_graph(repo_root)
+    payload = {
+        "graph": graph.to_dict(),
+        "validation": report.to_dict(),
+    }
+    if getattr(args, "json", False):
+        _emit(payload, as_json=True)
+    else:
+        print(report.summary)
+        if report.dangling_edges:
+            print("Dangling edges:")
+            for edge in report.dangling_edges:
+                print(f"  - {edge.source} -> {edge.target} (line {edge.line_number})")
+        if report.dead_end_cycles:
+            print("Dead-end cycles:")
+            for cycle in report.dead_end_cycles:
+                print(f"  - {' <-> '.join(cycle)}")
+    return 0 if report.valid else 1
+
+
 def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     p = subparsers.add_parser(
         "skill-config",
@@ -357,6 +383,11 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     p_plan.add_argument("--json", action="store_true", help="Emit JSON output")
     p_plan.set_defaults(func=_cmd_onboard_plan)
 
+    p_graph = sub.add_parser("graph", help="Build and validate the dynamic skill handoff graph")
+    p_graph.add_argument("--repo", "--repo-root", dest="repo", default=None, help="Repository root path")
+    p_graph.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_graph.set_defaults(func=_cmd_graph)
+
     p.set_defaults(func=cmd_skill_config)
     return p
 
@@ -364,7 +395,7 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
 def cmd_skill_config(args: argparse.Namespace) -> int:
     action = getattr(args, "skill_config_action", None)
     if not action:
-        print("usage: fractalpus skill-config {show,get,set,reset,schema,parse-nl,onboard-plan}", file=sys.stderr)
+        print("usage: fractalpus skill-config {show,get,set,reset,schema,parse-nl,onboard-plan,graph}", file=sys.stderr)
         return 2
     handler = getattr(args, "func", None)
     if callable(handler) and handler is not cmd_skill_config:

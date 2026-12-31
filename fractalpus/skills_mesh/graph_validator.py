@@ -1,0 +1,333 @@
+"""Dynamic Skill-Graph & Handoff Topology Validator for Fractalpus skills."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+SLASH_COMMAND_EDGE_RE = re.compile(r"\[([^\]]+)\]\(slashCommand;([^)]+)\)")
+PLACEHOLDER_TARGET_RE = re.compile(r"^[<{\[].*[>}\]]$")
+
+# Built-in Antigravity slash commands that are valid targets even without a skills/<name>/SKILL.md file.
+BUILTIN_SLASH_COMMANDS: frozenset[str] = frozenset(
+    {
+        "boost",
+        "browser",
+        "compact",
+        "goal",
+        "grill-me",
+        "learn",
+        "plan",
+        "schedule",
+        "swarm",
+        "teamwork",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SkillEdge:
+    """Directed handoff edge parsed from a SKILL.md slash-command link."""
+
+    source: str
+    target: str
+    display_text: str
+    line_number: int
+    mismatched_display: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "target": self.target,
+            "display_text": self.display_text,
+            "line_number": self.line_number,
+            "mismatched_display": self.mismatched_display,
+        }
+
+
+@dataclass(frozen=True)
+class SkillNode:
+    """Discovered skill node from ``skills/<name>/SKILL.md``."""
+
+    name: str
+    skill_md_path: str
+    out_targets: tuple[str, ...] = ()
+    in_sources: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "skill_md_path": self.skill_md_path,
+            "out_targets": list(self.out_targets),
+            "in_sources": list(self.in_sources),
+            "out_degree": len(self.out_targets),
+            "in_degree": len(self.in_sources),
+        }
+
+
+@dataclass
+class SkillGraph:
+    """Deterministic directed graph of discovered skills and slash-command handoffs."""
+
+    repo_root: str
+    nodes: dict[str, SkillNode] = field(default_factory=dict)
+    edges: list[SkillEdge] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo_root": self.repo_root,
+            "node_count": len(self.nodes),
+            "edge_count": len(self.edges),
+            "nodes": {name: self.nodes[name].to_dict() for name in sorted(self.nodes)},
+            "edges": [edge.to_dict() for edge in self.edges],
+        }
+
+
+@dataclass
+class SkillGraphValidationReport:
+    """Structured topology validation report for a ``SkillGraph``."""
+
+    repo_root: str
+    valid: bool
+    node_count: int
+    edge_count: int
+    dangling_edges: list[SkillEdge] = field(default_factory=list)
+    mismatched_display_edges: list[SkillEdge] = field(default_factory=list)
+    builtin_targets: list[str] = field(default_factory=list)
+    placeholder_targets: list[str] = field(default_factory=list)
+    self_loops: list[SkillEdge] = field(default_factory=list)
+    orphan_skills: list[str] = field(default_factory=list)
+    root_entrypoint_skills: list[str] = field(default_factory=list)
+    isolated_orphan_skills: list[str] = field(default_factory=list)
+    dead_end_cycles: list[list[str]] = field(default_factory=list)
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo_root": self.repo_root,
+            "valid": self.valid,
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "dangling_edges": [edge.to_dict() for edge in self.dangling_edges],
+            "mismatched_display_edges": [edge.to_dict() for edge in self.mismatched_display_edges],
+            "builtin_targets": list(self.builtin_targets),
+            "placeholder_targets": list(self.placeholder_targets),
+            "self_loops": [edge.to_dict() for edge in self.self_loops],
+            "orphan_skills": list(self.orphan_skills),
+            "root_entrypoint_skills": list(self.root_entrypoint_skills),
+            "isolated_orphan_skills": list(self.isolated_orphan_skills),
+            "dead_end_cycles": [list(cycle) for cycle in self.dead_end_cycles],
+            "summary": self.summary,
+        }
+
+
+def _resolve_repo_root(repo_root: Path | str | None) -> Path:
+    if repo_root is not None:
+        return Path(repo_root).resolve()
+    return Path.cwd().resolve()
+
+
+def _discover_skill_files(root: Path) -> list[tuple[str, Path]]:
+    skills_dir = root / "skills"
+    if not skills_dir.is_dir():
+        return []
+    discovered: list[tuple[str, Path]] = []
+    for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        skill_md = entry / "SKILL.md"
+        if skill_md.is_file():
+            discovered.append((entry.name, skill_md))
+    return discovered
+
+
+def _parse_skill_edges(skill_name: str, skill_md: Path) -> list[SkillEdge]:
+    text = skill_md.read_text(encoding="utf-8-sig")
+    edges: list[SkillEdge] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for match in SLASH_COMMAND_EDGE_RE.finditer(line):
+            display = match.group(1).strip()
+            target = match.group(2).strip()
+            normalized_display = display.lstrip("/")
+            mismatched = normalized_display != target
+            edges.append(
+                SkillEdge(
+                    source=skill_name,
+                    target=target,
+                    display_text=display,
+                    line_number=line_no,
+                    mismatched_display=mismatched,
+                )
+            )
+    return edges
+
+
+def build_skill_graph(repo_root: Path | str | None = None) -> SkillGraph:
+    """Dynamically discover ``skills/*/SKILL.md`` and build a directed handoff graph."""
+    root = _resolve_repo_root(repo_root)
+    skill_files = _discover_skill_files(root)
+
+    all_edges: list[SkillEdge] = []
+    out_map: dict[str, set[str]] = {name: set() for name, _ in skill_files}
+    in_map: dict[str, set[str]] = {name: set() for name, _ in skill_files}
+    skill_paths: dict[str, Path] = {name: path for name, path in skill_files}
+
+    for skill_name, skill_md in skill_files:
+        parsed = _parse_skill_edges(skill_name, skill_md)
+        all_edges.extend(parsed)
+        for edge in parsed:
+            out_map[skill_name].add(edge.target)
+            if edge.target in in_map and edge.target != skill_name:
+                in_map[edge.target].add(skill_name)
+
+    nodes: dict[str, SkillNode] = {}
+    for skill_name in sorted(skill_paths):
+        rel_path = skill_paths[skill_name].relative_to(root).as_posix()
+        nodes[skill_name] = SkillNode(
+            name=skill_name,
+            skill_md_path=rel_path,
+            out_targets=tuple(sorted(out_map[skill_name])),
+            in_sources=tuple(sorted(in_map[skill_name])),
+        )
+
+    return SkillGraph(
+        repo_root=str(root),
+        nodes=nodes,
+        edges=all_edges,
+    )
+
+
+def _tarjan_sccs(adjacency: dict[str, set[str]]) -> list[list[str]]:
+    """Compute strongly connected components deterministically via Tarjan's algorithm."""
+    index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
+
+    def strongconnect(node: str) -> None:
+        nonlocal index
+        indices[node] = index
+        lowlink[node] = index
+        index += 1
+        stack.append(node)
+        on_stack.add(node)
+
+        for neighbor in sorted(adjacency.get(node, ())):
+            if neighbor not in indices:
+                strongconnect(neighbor)
+                lowlink[node] = min(lowlink[node], lowlink[neighbor])
+            elif neighbor in on_stack:
+                lowlink[node] = min(lowlink[node], indices[neighbor])
+
+        if lowlink[node] == indices[node]:
+            component: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.remove(member)
+                component.append(member)
+                if member == node:
+                    break
+            sccs.append(sorted(component))
+
+    for node in sorted(adjacency):
+        if node not in indices:
+            strongconnect(node)
+
+    return sorted(sccs, key=lambda comp: (comp[0], len(comp)))
+
+
+def _find_dead_end_cycles(graph: SkillGraph) -> list[list[str]]:
+    """Find multi-node strongly connected components with no outgoing edge to another skill."""
+    known = set(graph.nodes)
+    adjacency: dict[str, set[str]] = {name: set() for name in known}
+    for edge in graph.edges:
+        if edge.source in known and edge.target in known and edge.target != edge.source:
+            adjacency[edge.source].add(edge.target)
+
+    dead_ends: list[list[str]] = []
+    for comp in _tarjan_sccs(adjacency):
+        if len(comp) < 2:
+            continue
+        comp_set = set(comp)
+        has_exit = any(
+            neighbor not in comp_set
+            for member in comp
+            for neighbor in adjacency.get(member, ())
+        )
+        if not has_exit:
+            dead_ends.append(comp)
+    return dead_ends
+
+
+def validate_skill_graph(
+    repo_root: Path | str | None = None,
+    *,
+    builtin_commands: frozenset[str] = BUILTIN_SLASH_COMMANDS,
+) -> SkillGraphValidationReport:
+    """Validate skill handoff topology for dangling edges, orphans, self-loops, and dead-end cycles."""
+    graph = build_skill_graph(repo_root)
+    known = set(graph.nodes)
+
+    dangling_edges: list[SkillEdge] = []
+    mismatched_display_edges: list[SkillEdge] = []
+    builtin_targets: set[str] = set()
+    placeholder_targets: set[str] = set()
+    self_loops: list[SkillEdge] = []
+
+    for edge in graph.edges:
+        if edge.mismatched_display:
+            mismatched_display_edges.append(edge)
+        if edge.target == edge.source:
+            self_loops.append(edge)
+        if edge.target not in known:
+            if edge.target in builtin_commands:
+                builtin_targets.add(edge.target)
+            elif PLACEHOLDER_TARGET_RE.match(edge.target):
+                placeholder_targets.add(edge.target)
+            else:
+                dangling_edges.append(edge)
+
+    orphan_skills: list[str] = []
+    root_entrypoint_skills: list[str] = []
+    isolated_orphan_skills: list[str] = []
+    for name in sorted(graph.nodes):
+        node = graph.nodes[name]
+        if not node.in_sources:
+            orphan_skills.append(name)
+            non_self_out = [t for t in node.out_targets if t != name]
+            if non_self_out:
+                root_entrypoint_skills.append(name)
+            else:
+                isolated_orphan_skills.append(name)
+
+    dead_end_cycles = _find_dead_end_cycles(graph)
+    valid = not dangling_edges and not dead_end_cycles
+
+    summary = (
+        f"Skill graph {'VALID' if valid else 'INVALID'}: "
+        f"{len(graph.nodes)} skills, {len(graph.edges)} handoff edges, "
+        f"{len(dangling_edges)} dangling edges, {len(dead_end_cycles)} dead-end cycles, "
+        f"{len(self_loops)} self-loops, {len(isolated_orphan_skills)} isolated orphans "
+        f"({len(root_entrypoint_skills)} root entrypoints)."
+    )
+
+    return SkillGraphValidationReport(
+        repo_root=graph.repo_root,
+        valid=valid,
+        node_count=len(graph.nodes),
+        edge_count=len(graph.edges),
+        dangling_edges=dangling_edges,
+        mismatched_display_edges=mismatched_display_edges,
+        builtin_targets=sorted(builtin_targets),
+        placeholder_targets=sorted(placeholder_targets),
+        self_loops=self_loops,
+        orphan_skills=orphan_skills,
+        root_entrypoint_skills=root_entrypoint_skills,
+        isolated_orphan_skills=isolated_orphan_skills,
+        dead_end_cycles=dead_end_cycles,
+        summary=summary,
+    )

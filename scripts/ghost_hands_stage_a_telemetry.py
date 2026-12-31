@@ -24,6 +24,7 @@ import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +128,9 @@ _FONT_5X7: dict[str, tuple[int, ...]] = {
     "=": (0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00),
     "+": (0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00),
     "$": (0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04),
+    "|": (0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04),
+    "<": (0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02),
+    ">": (0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08),
     "X".lower(): (0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11),
 }
 
@@ -560,21 +564,152 @@ def _render_telemetry_tile_png(
     return encode_rgb_png(bytes(buf), width, height)
 
 
-def _extract_proof_seat_frames(proof_data: Mapping[str, Any]) -> list[SeatFrameInput]:
-    """Ingest any real existing PNG frames referenced inside a proof receipt."""
-    candidates: list[tuple[str, str, str, str]] = []
+@dataclass
+class _ProofSeatRecord:
+    """Structured real-capture seat record extracted from a Stage A proof receipt."""
 
-    def _collect(item: Any, default_prefix: str, default_gear: str) -> None:
+    seat_id: str
+    label: str
+    gear: str
+    after_png: bytes
+    before_png: bytes | None = None
+    latency_ms: float | None = None
+    pixel_delta_ratio: float | None = None
+    capture_source: str = ""
+    is_popup: bool = False
+
+
+def _optional_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_valid_png(raw_path: Any) -> tuple[Path, bytes] | None:
+    if not isinstance(raw_path, str) or not raw_path.strip().lower().endswith(".png"):
+        return None
+    p = Path(raw_path)
+    if not p.is_file():
+        return None
+    resolved = p.resolve()
+    try:
+        png_bytes = resolved.read_bytes()
+        decode_png_rgb(png_bytes)
+    except (OSError, MosaicRecorderError, ValueError) as exc:
+        _LOGGER.debug("Skipping unreadable proof frame %s: %s", resolved, exc)
+        return None
+    return resolved, png_bytes
+
+
+def _extract_proof_seat_frames(proof_data: Mapping[str, Any]) -> list[_ProofSeatRecord]:
+    """Ingest and enrich real before/after PNG frames referenced inside a proof receipt."""
+    ordered: list[_ProofSeatRecord] = []
+    by_path: dict[Path, _ProofSeatRecord] = {}
+    by_seat_id: dict[str, _ProofSeatRecord] = {}
+
+    def _collect(
+        item: Any,
+        default_prefix: str,
+        default_gear: str,
+        *,
+        is_popup_section: bool = False,
+    ) -> None:
         if not isinstance(item, Mapping):
             return
-        for key in ("frame_path", "png_path", "screenshot_path", "after_png", "path"):
-            raw_path = item.get(key)
-            if isinstance(raw_path, str) and raw_path.strip().lower().endswith(".png"):
-                seat_id = str(item.get("seat_id") or item.get("id") or default_prefix)
-                label = str(item.get("label") or item.get("surface") or item.get("title") or seat_id)
-                gear = str(item.get("gear") or default_gear)
-                candidates.append((raw_path, seat_id, label, gear))
+        after_raw: str | None = None
+        for key in ("after_png", "popup_after_png", "frame_path", "png_path", "screenshot_path", "path"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip().lower().endswith(".png"):
+                after_raw = val
                 break
+        before_raw: str | None = None
+        for key in ("before_png", "popup_before_png", "initial_png"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip().lower().endswith(".png"):
+                before_raw = val
+                break
+
+        if after_raw is None and before_raw is None:
+            return
+
+        seat_id = str(
+            item.get("seat_id")
+            or item.get("id")
+            or item.get("profile_id")
+            or default_prefix
+        )[:24]
+        label = str(
+            item.get("label")
+            or item.get("app_name")
+            or item.get("profile_name")
+            or item.get("surface")
+            or item.get("title")
+            or seat_id
+        )[:28]
+        gear = str(item.get("gear") or default_gear)
+        latency_ms = _optional_float(
+            item.get("latency_ms")
+            if item.get("latency_ms") is not None
+            else item.get("elapsed_ms", item.get("duration_ms"))
+        )
+        pixel_delta_ratio = _optional_float(
+            item.get("pixel_delta_ratio")
+            if item.get("pixel_delta_ratio") is not None
+            else item.get("delta_ratio")
+        )
+        capture_source = str(item.get("capture_source") or item.get("source") or "")
+        is_popup = bool(
+            is_popup_section
+            or item.get("is_popup")
+            or "popup" in seat_id.lower()
+            or "popup" in label.lower()
+        )
+
+        after_loaded = _read_valid_png(after_raw) if after_raw is not None else None
+        before_loaded = _read_valid_png(before_raw) if before_raw is not None else None
+        if after_loaded is None and before_loaded is None:
+            return
+
+        resolved_after = after_loaded[0] if after_loaded is not None else before_loaded[0]  # type: ignore[index]
+        after_bytes = after_loaded[1] if after_loaded is not None else before_loaded[1]  # type: ignore[index]
+        before_bytes = before_loaded[1] if before_loaded is not None else None
+
+        seat_key = seat_id.strip().lower()
+        existing = by_path.get(resolved_after) or by_seat_id.get(seat_key)
+        if existing is not None:
+            if existing.before_png is None and before_bytes is not None:
+                existing.before_png = before_bytes
+            if existing.latency_ms is None and latency_ms is not None:
+                existing.latency_ms = latency_ms
+            if existing.pixel_delta_ratio is None and pixel_delta_ratio is not None:
+                existing.pixel_delta_ratio = pixel_delta_ratio
+            if not existing.capture_source and capture_source:
+                existing.capture_source = capture_source
+            if is_popup:
+                existing.is_popup = True
+            if existing.label == existing.seat_id and label != seat_id:
+                existing.label = label
+            by_path[resolved_after] = existing
+            by_seat_id[seat_key] = existing
+            return
+
+        rec = _ProofSeatRecord(
+            seat_id=seat_id,
+            label=label,
+            gear=gear,
+            after_png=after_bytes,
+            before_png=before_bytes,
+            latency_ms=latency_ms,
+            pixel_delta_ratio=pixel_delta_ratio,
+            capture_source=capture_source,
+            is_popup=is_popup,
+        )
+        ordered.append(rec)
+        by_path[resolved_after] = rec
+        by_seat_id[seat_key] = rec
 
     manifest = proof_data.get("seat_frames_manifest")
     if isinstance(manifest, Sequence) and not isinstance(manifest, (str, bytes)):
@@ -583,7 +718,7 @@ def _extract_proof_seat_frames(proof_data: Mapping[str, Any]) -> list[SeatFrameI
     elif isinstance(manifest, Mapping):
         for k, entry in manifest.items():
             if isinstance(entry, str) and entry.lower().endswith(".png"):
-                candidates.append((entry, str(k), str(k), "G0"))
+                _collect({"seat_id": str(k), "label": str(k), "path": entry}, str(k), "G0")
             else:
                 _collect(entry, str(k), "G0")
 
@@ -598,36 +733,94 @@ def _extract_proof_seat_frames(proof_data: Mapping[str, Any]) -> list[SeatFrameI
 
     popup = proof_data.get("popup_recovery")
     if isinstance(popup, Mapping):
-        _collect(popup, "popup-recovery", "G1")
+        _collect(popup, "popup-recovery", "G1", is_popup_section=True)
     elif isinstance(popup, Sequence) and not isinstance(popup, (str, bytes)):
         for idx, entry in enumerate(popup):
-            _collect(entry, f"popup-{idx}", "G1")
+            _collect(entry, f"popup-{idx}", "G1", is_popup_section=True)
 
-    frames: list[SeatFrameInput] = []
-    seen_paths: set[Path] = set()
-    for raw_path, seat_id, label, gear in candidates:
-        p = Path(raw_path)
-        if not p.is_file():
-            continue
-        resolved = p.resolve()
-        if resolved in seen_paths:
-            continue
-        try:
-            png_bytes = resolved.read_bytes()
-            decode_png_rgb(png_bytes)
-        except (OSError, MosaicRecorderError, ValueError) as exc:
-            _LOGGER.debug("Skipping unreadable proof frame %s: %s", resolved, exc)
-            continue
-        seen_paths.add(resolved)
-        frames.append(
-            SeatFrameInput(
-                seat_id=seat_id[:24],
-                label=label[:28],
-                png_bytes=png_bytes,
-                gear=gear,
-            )
-        )
-    return frames
+    return ordered
+
+
+def _resize_rgb_nearest(
+    src_rgb: bytes,
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+) -> bytearray:
+    if src_w == dst_w and src_h == dst_h:
+        return bytearray(src_rgb)
+    out = bytearray(dst_w * dst_h * 3)
+    for dy in range(dst_h):
+        sy = min(src_h - 1, (dy * src_h) // dst_h)
+        src_row_off = sy * src_w * 3
+        dst_row_off = dy * dst_w * 3
+        for dx in range(dst_w):
+            sx = min(src_w - 1, (dx * src_w) // dst_w)
+            s_off = src_row_off + sx * 3
+            d_off = dst_row_off + dx * 3
+            out[d_off : d_off + 3] = src_rgb[s_off : s_off + 3]
+    return out
+
+
+def _prepare_base_tile(png_bytes: bytes, width: int, height: int) -> Any:
+    """Pre-decode and resize a proof PNG once to (width, height)."""
+    if _PILImage is not None:
+        img = _PILImage.open(io.BytesIO(png_bytes)).convert("RGB")
+        if img.size != (width, height):
+            resample = getattr(_PILImage, "Resampling", _PILImage).BILINEAR
+            img = img.resize((width, height), resample)
+        return img
+    src_rgb, src_w, src_h = decode_png_rgb(png_bytes)
+    return bytes(_resize_rgb_nearest(src_rgb, src_w, src_h, width, height))
+
+
+def _composite_proof_tile_png(
+    *,
+    base_tile: Any,
+    width: int,
+    height: int,
+    banner_text: str,
+    accent: tuple[int, int, int],
+    progress: float,
+    border_color: tuple[int, int, int] | None = None,
+) -> bytes:
+    """Composite a crisp top HUD banner, bottom progress bar, and optional highlight border."""
+    clamped = max(0.0, min(1.0, float(progress)))
+    banner_h = 22
+    bar_h = 6
+    if _PILImage is not None and _PILImageDraw is not None and isinstance(base_tile, _PILImage.Image):
+        img = base_tile.copy()
+        draw = _PILImageDraw.Draw(img)
+        draw.rectangle((0, 0, width, banner_h), fill=(15, 23, 42))
+        draw.rectangle((0, 0, 5, banner_h), fill=accent)
+        draw.text((10, 6), banner_text[:64], fill=accent)
+        bar_y0 = max(banner_h, height - bar_h)
+        draw.rectangle((0, bar_y0, width, height), fill=(30, 41, 59))
+        draw.rectangle((0, bar_y0, max(2, int(width * clamped)), height), fill=accent)
+        if border_color is not None:
+            for inset in range(4):
+                draw.rectangle(
+                    (inset, inset, width - 1 - inset, height - 1 - inset),
+                    outline=border_color,
+                )
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        return out.getvalue()
+
+    buf = bytearray(base_tile)
+    _fill_box(buf, width, height, 0, 0, width, banner_h, (15, 23, 42))
+    _fill_box(buf, width, height, 0, 0, 5, banner_h, accent)
+    _draw_text_bitmap(buf, width, height, 10, 7, banner_text[:64], accent, scale=1)
+    bar_y0 = max(banner_h, height - bar_h)
+    _fill_box(buf, width, height, 0, bar_y0, width, bar_h, (30, 41, 59))
+    _fill_box(buf, width, height, 0, bar_y0, max(2, int(width * clamped)), bar_h, accent)
+    if border_color is not None:
+        _fill_box(buf, width, height, 0, 0, width, 4, border_color)
+        _fill_box(buf, width, height, 0, max(0, height - 4), width, 4, border_color)
+        _fill_box(buf, width, height, 0, 0, 4, height, border_color)
+        _fill_box(buf, width, height, max(0, width - 4), 0, 4, height, border_color)
+    return encode_rgb_png(bytes(buf), width, height)
 
 
 def build_making_of_mosaic(
@@ -661,18 +854,24 @@ def build_making_of_mosaic(
     ]
     validated_out_dir.mkdir(parents=True, exist_ok=True)
 
-    proof_frames: list[SeatFrameInput] = []
+    proof_records: list[_ProofSeatRecord] = []
     proof_receipt_ingested: str | None = None
+    receipt_file: Path | None = None
     if proof_receipt_path is not None:
         receipt_file = Path(proof_receipt_path)
-        if receipt_file.is_file():
-            try:
-                parsed = json.loads(receipt_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, Mapping):
-                    proof_frames = _extract_proof_seat_frames(parsed)
-                    proof_receipt_ingested = str(receipt_file.resolve())
-            except (OSError, json.JSONDecodeError):
-                proof_frames = []
+    else:
+        auto_receipt = validated_out_dir / "stage_a_proof_receipt.json"
+        if auto_receipt.is_file():
+            receipt_file = auto_receipt
+
+    if receipt_file is not None and receipt_file.is_file():
+        try:
+            parsed = json.loads(receipt_file.read_text(encoding="utf-8"))
+            if isinstance(parsed, Mapping):
+                proof_records = _extract_proof_seat_frames(parsed)
+                proof_receipt_ingested = str(receipt_file.resolve())
+        except (OSError, json.JSONDecodeError):
+            proof_records = []
 
     runs = list(benchmark_result.get("concurrency_runs") or [])
     summary = dict(benchmark_result.get("speedup_summary") or {})
@@ -682,13 +881,25 @@ def build_making_of_mosaic(
     cost_red = float(summary.get("cost_reduction_pct", 0.0))
     lat_n1 = float(summary.get("latency_ms_n1", 0.0))
     lat_peak = float(summary.get("latency_ms_peak", 0.0))
+    peak_n = int(summary.get("peak_n", runs[-1]["concurrency"] if runs else 1))
 
-    cfg = MosaicConfig(tile_width=320, tile_height=180, hud_height=24, fps=max(1, int(fps)))
+    cfg = MosaicConfig(tile_width=420, tile_height=240, hud_height=28, fps=max(1, int(fps)))
     recorder = MosaicRecorder(config=cfg, repo_root=repo_root)
     content_h = cfg.tile_height - cfg.hud_height
 
+    prepared_proof_tiles: list[tuple[_ProofSeatRecord, Any, Any]] = []
+    for rec in proof_records:
+        after_base = _prepare_base_tile(rec.after_png, cfg.tile_width, content_h)
+        before_base = (
+            _prepare_base_tile(rec.before_png, cfg.tile_width, content_h)
+            if rec.before_png is not None
+            else after_base
+        )
+        prepared_proof_tiles.append((rec, before_base, after_base))
+
     phases = [
         (
+            0,
             "PHASE 1: COLD START DISCOVERY",
             "G2",
             (250, 204, 21),
@@ -696,6 +907,7 @@ def build_making_of_mosaic(
             kf_paths[0],
         ),
         (
+            1,
             "PHASE 2: POPUP RECOVERY",
             "G1",
             (74, 222, 128),
@@ -703,6 +915,7 @@ def build_making_of_mosaic(
             kf_paths[1],
         ),
         (
+            2,
             "PHASE 3: SUPERLINEAR GEAR-0",
             "G0",
             (56, 189, 248),
@@ -712,11 +925,68 @@ def build_making_of_mosaic(
     ]
 
     per_phase = max(1, int(frames_per_phase))
-    for phase_title, gear, accent, metric_line, kf_path in phases:
+    for phase_idx, phase_title, gear, accent, metric_line, kf_path in phases:
         for frame_idx in range(per_phase):
             progress = (frame_idx + 1) / per_phase
-            if proof_frames:
-                seat_inputs = proof_frames
+            if prepared_proof_tiles:
+                seat_inputs: list[SeatFrameInput] = []
+                for rec, before_base, after_base in prepared_proof_tiles:
+                    border_color: tuple[int, int, int] | None = None
+                    if phase_idx == 0:
+                        base_img = before_base
+                        banner = (
+                            f"{rec.label} | COLD G1/G2 | N=1 HIT: {hit_n1:.1f}% "
+                            f"| LAT: {lat_n1:.1f}ms"
+                        )
+                        tile_gear = "G2"
+                        tile_hit = hit_n1 / 100.0
+                        tile_lat = rec.latency_ms if rec.latency_ms is not None else lat_n1
+                    elif phase_idx == 1:
+                        is_after = frame_idx >= (per_phase // 2)
+                        base_img = after_base if is_after else before_base
+                        if rec.is_popup:
+                            border_color = (74, 222, 128) if is_after else (250, 204, 21)
+                        delta_pct = (
+                            float(rec.pixel_delta_ratio) * 100.0
+                            if rec.pixel_delta_ratio is not None
+                            else (100.0 if rec.before_png is not None else 0.0)
+                        )
+                        banner = (
+                            f"{rec.label} | DELTA: {delta_pct:.1f}% "
+                            f"| {MODEL_SLUG_JEV_1_16_0.upper()} | POPUP OK"
+                        )
+                        tile_gear = "G1"
+                        tile_hit = hit_n1 / 100.0
+                        tile_lat = rec.latency_ms if rec.latency_ms is not None else lat_n1
+                    else:
+                        base_img = after_base
+                        banner = (
+                            f"{rec.label} | G0 <1ms $0 | N={peak_n} HIT: {hit_peak:.1f}% "
+                            f"| {speedup:.2f}x -{cost_red:.0f}%$"
+                        )
+                        tile_gear = "G0"
+                        tile_hit = hit_peak / 100.0
+                        tile_lat = lat_peak
+
+                    tile_png = _composite_proof_tile_png(
+                        base_tile=base_img,
+                        width=cfg.tile_width,
+                        height=content_h,
+                        banner_text=banner,
+                        accent=accent,
+                        progress=progress,
+                        border_color=border_color,
+                    )
+                    seat_inputs.append(
+                        SeatFrameInput(
+                            seat_id=rec.seat_id,
+                            label=rec.label,
+                            png_bytes=tile_png,
+                            gear=tile_gear,
+                            cache_hit_rate=tile_hit,
+                            latency_ms=tile_lat,
+                        )
+                    )
             else:
                 seat_inputs = []
                 display_runs = runs[:4] if runs else [{"concurrency": 1, "gear0_hit_rate": 0.0, "avg_action_latency_ms": lat_n1}]

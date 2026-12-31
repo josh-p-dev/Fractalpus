@@ -7,9 +7,10 @@ import math
 import os
 import pathlib
 import sys
-import tempfile
 from datetime import datetime, timezone
 from typing import Any
+
+from fractalpus.fs_atomic import atomic_write_json as _fs_atomic_write_json
 
 _SPECIATION_AMORTIZE_INTERVAL_S = 300.0
 _SPECIATION_AMORTIZE_EVERY_N = 5
@@ -49,21 +50,7 @@ def _log_degraded_hook(
 
 
 def _atomic_write_json_local(path: pathlib.Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _fs_atomic_write_json(path, payload)
 
 
 def _read_json_dict_safe(path: pathlib.Path) -> dict[str, Any]:

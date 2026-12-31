@@ -32,7 +32,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fractalpus.rsi.organism_hud import collect_organism_hud
+from fractalpus.rsi.organism_hud import collect_organism_hud, resolve_release_version
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
 HUD_SECTIONS: tuple[str, ...] = (
@@ -83,9 +84,7 @@ def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
 
 
 def _windows_silent_kwargs() -> dict[str, Any]:
-    if os.name == "nt":
-        return {"creationflags": 0x08000000}
-    return {}
+    return windows_silent_subprocess_kwargs()
 
 
 def probe_cpu_headroom() -> dict[str, Any]:
@@ -391,7 +390,7 @@ def generate_depot_parity(
     backend: str = "local_worktree",
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Generate a live ``depot_parity`` receipt comparing local version manifests."""
+    """Generate a live ``depot_parity`` receipt comparing polyglot version manifests."""
     root = Path(repo_root).resolve()
     now = _utc_now(now_utc)
 
@@ -413,10 +412,14 @@ def generate_depot_parity(
         except (OSError, json.JSONDecodeError):
             pass
 
+    resolved = resolve_release_version(root)
+    release_version = str(resolved.get("version") or "n/a")
+    version_source = str(resolved.get("source_path") or "n/a")
+
     if pyproject_version and plugin_version:
         in_parity = pyproject_version == plugin_version
     else:
-        in_parity = bool(pyproject_version or plugin_version)
+        in_parity = resolved.get("status") == "ok"
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -426,6 +429,8 @@ def generate_depot_parity(
         "backend": backend,
         "pyproject_version": pyproject_version,
         "plugin_version": plugin_version,
+        "release_version": release_version,
+        "version_source": version_source,
     }
 
 

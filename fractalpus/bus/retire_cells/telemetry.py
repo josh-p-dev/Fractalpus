@@ -9,11 +9,11 @@ from typing import Any
 from fractalpus.bus.retire_cells.common import (
     _SPECIATION_AMORTIZE_EVERY_N,
     _SPECIATION_AMORTIZE_INTERVAL_S,
-    _atomic_write_json_local,
     _log_degraded_hook,
     _read_json_dict_safe,
     _utc_now_iso,
 )
+from fractalpus.fs_atomic import atomic_write_json
 
 def _emit_cage_cal_telemetry_on_retire(
     *,
@@ -169,7 +169,7 @@ def _run_amortized_speciation_and_evolve(
     )
     if not should_run:
         try:
-            _atomic_write_json_local(
+            atomic_write_json(
                 stamp_path,
                 {
                     "last_run_epoch": last_epoch,
@@ -188,7 +188,7 @@ def _run_amortized_speciation_and_evolve(
 
         run_speciation_cycle(repo_root, use_jev=False, persist=True)
         speciation_ran = True
-        _atomic_write_json_local(
+        atomic_write_json(
             stamp_path,
             {
                 "last_run_epoch": now_epoch,

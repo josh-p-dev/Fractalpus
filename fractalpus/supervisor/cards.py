@@ -1,13 +1,13 @@
 """Supervisor cell: cards."""
 from __future__ import annotations
 
-from typing import Any
-from typing import Callable
 import argparse
 import json
 import os
 import pathlib
 import sys
+from collections.abc import Callable
+from typing import Any
 
 from fractalpus.storage_io import atomic_write_bytes
 from fractalpus.supervisor.common import (
@@ -74,7 +74,7 @@ def _resolve_shifts_dir_for_manifest(
         raw_ops = str(paths_cfg.get("ops_runtime_dir") or "").strip()
         if raw_ops:
             return (_resolve_path_against(raw_ops, effective_hint) / "shifts").resolve()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     if resolve_shifts_dir_fn is not None:
         return resolve_shifts_dir_fn(effective_hint)
@@ -82,7 +82,7 @@ def _resolve_shifts_dir_for_manifest(
         import pcp_engine  # type: ignore
 
         return pcp_engine.resolve_shifts_dir(effective_hint)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -109,9 +109,9 @@ def _resolve_all_shifts_dirs_for_manifest(
     except TypeError:
         try:
             primary = rshifts(ws_root=ws_hint, explicit_shifts_dir=effective_shifts_dir or None)
-        except Exception:
+        except Exception:  # noqa: BLE001
             primary = None
-    except Exception:
+    except Exception:  # noqa: BLE001
         primary = None
     if primary is not None:
         candidates.append(primary)
@@ -252,7 +252,7 @@ def _is_ephemeral_staging_path(raw_path: pathlib.Path | str) -> bool:
     """Return True when a path points inside an ephemeral `fractalpus_rebind_stage_*` temp dir."""
     try:
         parts = pathlib.Path(raw_path).parts
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
     return any(part.startswith("fractalpus_rebind_stage_") for part in parts)
 
@@ -326,9 +326,7 @@ def _is_l0_record(
 
 def _is_live_conv_state(state: str) -> bool:
     s = str(state or "").strip().upper()
-    if s in _DEAD_CONV_STATES or s.startswith("ERR") or s.startswith("RUN_STATE_ERROR"):
-        return False
-    return True
+    return not (s in _DEAD_CONV_STATES or s.startswith(("ERR", "RUN_STATE_ERROR")))
 
 
 def _discover_card_paths_for_cid(
@@ -674,23 +672,94 @@ def _extract_predecessor_cids(card: dict[str, Any]) -> set[str]:
     return preds
 
 
+def _is_excluded_card_sidecar(cp: pathlib.Path) -> bool:
+    """Return True for manifest or staleness sidecar files that are not shift cards."""
+    name = cp.name.lower()
+    return name == "manifest.json" or name.endswith(
+        ("_manifest.json", ".staleness", ".staleness.json")
+    )
+
+
+def _discover_active_card_paths(sdir: pathlib.Path) -> list[pathlib.Path]:
+    """Discover shift/PCP card JSON paths across active/, root, nested pcp_card.json, and sibling runs/."""
+    discovered: list[pathlib.Path] = []
+    seen_keys: set[str] = set()
+
+    def _add(p: pathlib.Path) -> None:
+        if not p.is_file() or _is_excluded_card_sidecar(p):
+            return
+        key = _norm_dedup_path_key(p)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            discovered.append(p)
+
+    active_dir = sdir / "active"
+    if active_dir.is_dir():
+        try:
+            for cp in sorted(active_dir.glob("*.json")):
+                _add(cp)
+        except OSError:
+            pass
+
+    if sdir.is_dir():
+        try:
+            for cp in sorted(sdir.glob("*.json")):
+                _add(cp)
+        except OSError:
+            pass
+        try:
+            for cp in sorted(sdir.glob("*/pcp_card.json")):
+                _add(cp)
+        except OSError:
+            pass
+
+    runs_dir = sdir.parent / "runs"
+    if runs_dir.is_dir():
+        try:
+            for cp in sorted(runs_dir.glob("*/pcp_card.json")):
+                _add(cp)
+        except OSError:
+            pass
+
+    return discovered
+
+
+def _discover_active_manifest_paths(sdir: pathlib.Path) -> list[pathlib.Path]:
+    """Discover active manifest JSON files under shifts/active/ or shifts/."""
+    manifests: list[pathlib.Path] = []
+    seen_keys: set[str] = set()
+    for base in (sdir / "active", sdir):
+        if not base.is_dir():
+            continue
+        for pattern in ("manifest.json", "*_manifest.json"):
+            try:
+                for mp in sorted(base.glob(pattern)):
+                    if not mp.is_file():
+                        continue
+                    key = _norm_dedup_path_key(mp)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        manifests.append(mp)
+            except OSError:
+                continue
+    return manifests
+
+
 def _build_predecessor_to_successor_index(
     all_shifts_dirs: list[pathlib.Path],
 ) -> dict[str, list[str]]:
     """Build a reverse map `predecessor_cid -> [successor_cid, ...]` from shift cards."""
     index: dict[str, list[str]] = {}
     for sdir in all_shifts_dirs:
-        if sdir is None or not sdir.is_dir():
+        if sdir is None or (not sdir.is_dir() and not (sdir.parent / "runs").is_dir()):
             continue
-        try:
-            card_files = sorted(sdir.glob("*.json"))
-        except OSError:
-            card_files = []
-        for cp in card_files:
+        for cp in _discover_active_card_paths(sdir):
             card = _read_json_dict_quiet(cp)
             if card is None:
                 continue
-            card_cid = _card_cid(card) or cp.stem.strip()
+            card_cid = _card_cid(card)
+            if not card_cid and cp.name.lower() != "pcp_card.json":
+                card_cid = cp.stem.strip()
             if not card_cid:
                 continue
             for pred_cid in sorted(_extract_predecessor_cids(card)):
@@ -1170,7 +1239,7 @@ def rebind_children(
             return {"action": "rebind", "error": f"Manifest not found: {mp}"}, 2
         try:
             manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             _emit_supervisor_decision_effect(
                 module_name="cards",
                 action="rebind_children",
@@ -1244,30 +1313,60 @@ def rebind_children(
         discovered_count = len(targets)
     else:
         targets = []
-        seen_cids: set[str] = set()
+        targets_by_cid: dict[str, dict[str, Any]] = {}
         for sdir in all_shifts_dirs:
-            if sdir is not None and sdir.is_dir():
-                try:
-                    card_paths = sorted(sdir.glob("*.json"))
-                except OSError:
-                    card_paths = []
-                for cp in card_paths:
-                    card = _read_json_dict_quiet(cp)
-                    if card is None:
+            if sdir is None:
+                continue
+            if not sdir.is_dir() and not (sdir.parent / "runs").is_dir():
+                continue
+            for cp in _discover_active_card_paths(sdir):
+                card = _read_json_dict_quiet(cp)
+                if card is None:
+                    continue
+                card_cid = _card_cid(card)
+                if not card_cid and cp.name.lower() != "pcp_card.json":
+                    card_cid = cp.stem.strip()
+                if not card_cid:
+                    continue
+                parent = _card_parent_cid(card)
+                if parent != clean_from_parent and not (
+                    parent == clean_new_parent
+                    and _linked_card_has_parent(card, card_cid, clean_from_parent, cp)
+                ):
+                    continue
+                index_path = staged_card_paths.get(cp, cp) if staged_card_paths else cp
+                if card_cid in targets_by_cid:
+                    existing_target = targets_by_cid[card_cid]
+                    idx_list = list(existing_target.get("pcp_card_indices") or [])
+                    if str(index_path) not in idx_list:
+                        idx_list.append(str(index_path))
+                        existing_target["pcp_card_indices"] = idx_list
+                    continue
+                target = _build_manifest_entry_from_card(card, card_cid, index_path)
+                target["parent_conversation_id"] = clean_from_parent
+                targets_by_cid[card_cid] = target
+                targets.append(target)
+
+            for mpath in _discover_active_manifest_paths(sdir):
+                mdata = _read_json_dict_quiet(mpath)
+                if not isinstance(mdata, dict):
+                    continue
+                convs = mdata.get("conversations")
+                if not isinstance(convs, list):
+                    continue
+                m_parent = _card_parent_cid(mdata)
+                for m_entry in convs:
+                    if not isinstance(m_entry, dict):
                         continue
-                    card_cid = _card_cid(card) or cp.stem.strip()
-                    if not card_cid or card_cid in seen_cids:
+                    e_cid = _card_cid(m_entry)
+                    if not e_cid or e_cid in targets_by_cid:
                         continue
-                    parent = _card_parent_cid(card)
-                    if parent != clean_from_parent and not (
-                        parent == clean_new_parent
-                        and _linked_card_has_parent(card, card_cid, clean_from_parent, cp)
-                    ):
+                    e_parent = _card_parent_cid(m_entry) or m_parent
+                    if e_parent != clean_from_parent:
                         continue
-                    seen_cids.add(card_cid)
-                    index_path = staged_card_paths.get(cp, cp) if staged_card_paths else cp
-                    target = _build_manifest_entry_from_card(card, card_cid, index_path)
+                    target = dict(m_entry)
                     target["parent_conversation_id"] = clean_from_parent
+                    targets_by_cid[e_cid] = target
                     targets.append(target)
         if slot_filter:
             targets = [e for e in targets if str(e.get("slot") or "").strip() == slot_filter]
@@ -1396,7 +1495,12 @@ def rebind_children(
             card_candidates: list[tuple[pathlib.Path, bool]] = []
             seen_card_keys: set[str] = set()
 
-            def _enqueue_card_candidate(raw_p: pathlib.Path, explicit: bool) -> None:
+            def _enqueue_card_candidate(
+                raw_p: pathlib.Path,
+                explicit: bool,
+                _seen: set[str] = seen_card_keys,
+                _cands: list[tuple[pathlib.Path, bool]] = card_candidates,
+            ) -> None:
                 try:
                     resolved_p = raw_p.resolve()
                 except OSError:
@@ -1404,9 +1508,9 @@ def rebind_children(
                 if staged_card_paths:
                     resolved_p = staged_card_paths.get(resolved_p, resolved_p)
                 key = _norm_dedup_path_key(resolved_p)
-                if key not in seen_card_keys:
-                    seen_card_keys.add(key)
-                    card_candidates.append((resolved_p, explicit))
+                if key not in _seen:
+                    _seen.add(key)
+                    _cands.append((resolved_p, explicit))
 
             for sdir in (all_shifts_dirs or [None]):
                 for cand, explicit in _collect_deduped_card_paths(entry, cid, sdir):
@@ -1639,8 +1743,7 @@ def rebind_children(
             if card_old_parent and card_old_parent != clean_new_parent:
                 updated_card["previous_parent_conversation_id"] = card_old_parent
             updated_card["parent_conversation_id"] = clean_new_parent
-            if "parent_cid" in updated_card:
-                updated_card["parent_cid"] = clean_new_parent
+            updated_card["parent_cid"] = clean_new_parent
             updated_card["rebind_utc"] = now_utc
             updated_card["updated_utc"] = now_utc
             try:
@@ -1649,7 +1752,7 @@ def rebind_children(
                     raise OSError("shift card changed during rebind")
                 write_json(cp, updated_card)
                 written.append((cp, original, updated_card))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 had_card_write_error = True
                 warnings.append(f"Failed to update shift card {cp} for {e_slot or cid}: {exc}")
                 for path, before, after in reversed(written):
@@ -1658,7 +1761,7 @@ def rebind_children(
                             if _read_json_dict_quiet(path) != after:
                                 raise OSError("shift card changed after rebind")
                             atomic_write_bytes(path, before)
-                    except Exception as rollback_exc:
+                    except Exception as rollback_exc:  # noqa: BLE001
                         warnings.append(f"Failed to restore shift card {path}: {rollback_exc}")
                 break
 
@@ -1748,7 +1851,7 @@ def rebind_children(
                 try:
                     cwd_hint = pathlib.Path(repo_root) if str(repo_root or "").strip() else None
                     proj_id = resolve_project_id_fn(manifest=manifest, cwd=cwd_hint)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     proj_id = ""
             out_obj = {
                 "project_id": proj_id,
@@ -1771,7 +1874,7 @@ def rebind_children(
                     send_msg_fn=send_msg_fn,
                 )
                 rec["notified"] = True
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 notify_errors.append({
                     "slot": e_slot,
                     "conversation_id": cid,

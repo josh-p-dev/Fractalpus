@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import argparse
 import copy
-from datetime import datetime, timezone
 import json
 import os
 import pathlib
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
@@ -27,7 +27,7 @@ def _emit_bus_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     organ_id = "fractalpus.bus.status"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -63,8 +63,66 @@ def _emit_bus_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
+
+
+def _is_staleness_sidecar(path: pathlib.Path) -> bool:
+    """Return True for *.staleness and *.staleness.json sidecar files."""
+    name = path.name.lower()
+    return name.endswith((".staleness", ".staleness.json"))
+
+
+def _read_json_dict_bom_safe(path: pathlib.Path) -> dict[str, Any] | None:
+    """Read a JSON object from *path*, tolerating a leading UTF-8 BOM."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _collect_archived_shift_keys(
+    search_dirs: list[pathlib.Path],
+) -> tuple[set[str], set[str], set[str]]:
+    """Collect (cids, slots, slot_only) from shifts/archive/ and shifts/retired/."""
+    archived_cids: set[str] = set()
+    archived_slots: set[str] = set()
+    archived_slot_only: set[str] = set()
+    seen_files: set[pathlib.Path] = set()
+    for sdir in search_dirs:
+        for bucket in ("archive", "retired"):
+            bdir = sdir / bucket
+            if not bdir.is_dir():
+                continue
+            try:
+                candidates = sorted(bdir.rglob("*.json"))
+            except OSError:
+                continue
+            for cp in candidates:
+                if _is_staleness_sidecar(cp):
+                    continue
+                try:
+                    resolved_cp = cp.resolve()
+                except OSError:
+                    resolved_cp = cp
+                if resolved_cp in seen_files:
+                    continue
+                seen_files.add(resolved_cp)
+                card = _read_json_dict_bom_safe(cp)
+                if card is None:
+                    continue
+                raw_cid = str(card.get("conversation_id") or "").strip()
+                raw_slot = str(card.get("slot") or "").strip()
+                if not raw_cid and cp.name != "pcp_card.json":
+                    raw_cid = cp.stem.strip()
+                if raw_cid:
+                    archived_cids.add(raw_cid)
+                if raw_slot:
+                    archived_slots.add(raw_slot)
+                    if not raw_cid:
+                        archived_slot_only.add(raw_slot)
+    return archived_cids, archived_slots, archived_slot_only
 
 
 def _load_shift_cards_map(
@@ -72,8 +130,7 @@ def _load_shift_cards_map(
     *,
     repo_root: pathlib.Path | str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Read all valid JSON shift cards across `shifts_dir` and `<repo_root>/.ops/shifts/`."""
-    ob = resolve_org_bus()
+    """Read all valid JSON shift cards across shifts_dir, active/, and <ops_dir>/runs/."""
     cards_by_cid: dict[str, dict[str, Any]] = {}
     search_dirs: list[pathlib.Path] = []
     seen_dirs: set[pathlib.Path] = set()
@@ -91,36 +148,81 @@ def _load_shift_cards_map(
             seen_dirs.add(resolved_dir)
             search_dirs.append(cand)
 
-    seen_files: set[pathlib.Path] = set()
+    archived_cids, archived_slots, archived_slot_only = _collect_archived_shift_keys(search_dirs)
+
+    primary_paths: list[pathlib.Path] = []
+    pcp_paths: list[pathlib.Path] = []
     for sdir in search_dirs:
-        card_paths: list[pathlib.Path] = []
         try:
-            card_paths.extend(sorted(sdir.glob("*.json")))
+            primary_paths.extend(sorted(sdir.glob("*.json")))
         except OSError:
             pass
         try:
-            card_paths.extend(sorted(sdir.glob("*/pcp_card.json")))
+            primary_paths.extend(sorted(sdir.glob("active/*.json")))
         except OSError:
             pass
-        for cp in card_paths:
+        try:
+            for cp in sorted(sdir.glob("*/pcp_card.json")):
+                if cp.parent.name.lower() in ("archive", "retired"):
+                    continue
+                pcp_paths.append(cp)
+        except OSError:
+            pass
+        runs_dir = sdir.parent / "runs"
+        if runs_dir.is_dir():
             try:
-                resolved_cp = cp.resolve()
+                pcp_paths.extend(sorted(runs_dir.glob("*/pcp_card.json")))
             except OSError:
-                resolved_cp = cp
-            if resolved_cp in seen_files:
-                continue
-            seen_files.add(resolved_cp)
-            card = ob._read_json_dict_quiet(cp)
-            if card is None:
-                continue
-            raw_cid = str(card.get("conversation_id") or "").strip()
-            raw_slot = str(card.get("slot") or "").strip()
-            if not raw_cid and not raw_slot:
-                continue
-            if not raw_cid and cp.name != "pcp_card.json":
-                raw_cid = cp.stem.strip()
-            if raw_cid:
-                cards_by_cid[raw_cid] = card
+                pass
+
+    seen_files: set[pathlib.Path] = set()
+    for cp in primary_paths:
+        if _is_staleness_sidecar(cp):
+            continue
+        try:
+            resolved_cp = cp.resolve()
+        except OSError:
+            resolved_cp = cp
+        if resolved_cp in seen_files:
+            continue
+        seen_files.add(resolved_cp)
+        card = _read_json_dict_bom_safe(cp)
+        if card is None:
+            continue
+        raw_cid = str(card.get("conversation_id") or "").strip()
+        raw_slot = str(card.get("slot") or "").strip()
+        if not raw_cid and not raw_slot:
+            continue
+        if not raw_cid and cp.name != "pcp_card.json":
+            raw_cid = cp.stem.strip()
+        if raw_cid:
+            cards_by_cid[raw_cid] = card
+
+    for cp in pcp_paths:
+        if _is_staleness_sidecar(cp):
+            continue
+        try:
+            resolved_cp = cp.resolve()
+        except OSError:
+            resolved_cp = cp
+        if resolved_cp in seen_files:
+            continue
+        seen_files.add(resolved_cp)
+        card = _read_json_dict_bom_safe(cp)
+        if card is None:
+            continue
+        raw_cid = str(card.get("conversation_id") or "").strip()
+        raw_slot = str(card.get("slot") or "").strip()
+        if not raw_cid and not raw_slot:
+            continue
+        if raw_cid and raw_cid in archived_cids:
+            continue
+        if not raw_cid and raw_slot and raw_slot in archived_slots:
+            continue
+        if raw_slot and raw_slot in archived_slot_only and raw_cid not in cards_by_cid:
+            continue
+        if raw_cid and raw_cid not in cards_by_cid:
+            cards_by_cid[raw_cid] = card
     return cards_by_cid
 
 
@@ -205,7 +307,7 @@ def _build_status_tree(
                 r_cid = req[0]
                 try:
                     prefetched_rpc[r_cid] = _fetch_node_rpc(req)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     prefetched_rpc[r_cid] = (f"ERR({type(exc).__name__})", None)
 
     def _node_from_entry(e: dict[str, Any]) -> dict[str, Any] | None:
@@ -381,8 +483,7 @@ def _build_status_tree(
                 continue
             visited_obj_ids.add(nid)
             node["depth"] = depth
-            if depth > max_depth:
-                max_depth = depth
+            max_depth = max(max_depth, depth)
             total_nodes += 1
             cid = node["conversation_id"]
             if cid and cid not in expanded_parent_cids:
@@ -489,23 +590,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         if repo_root_arg
         else (shifts_dir.parent if shifts_dir is not None and str(shifts_dir).strip() else None)
     )
-    if (
-        not manifest_paths
-        and not bool(getattr(args, "tree", False))
-        and not bool(getattr(args, "summary", False))
-        and str(getattr(args, "format", "json") or "json") == "json"
-    ):
-        from fractalpus.bus.native_dispatch import BACKEND_S0_IPC, dispatch_status
-
-        _nd_res = dispatch_status(
-            repo_root=repo_root_arg or ".",
-            ops_dir=ops_hint,
-            shifts_dir=shifts_dir,
-        )
-        if _nd_res.backend == BACKEND_S0_IPC and _nd_res.ok and isinstance(_nd_res.data, dict):
-            print(json.dumps(_nd_res.data, indent=2), flush=True)
-            return int(_nd_res.data.get("exit_code", 0) or 0)
-    cards_by_cid = _load_shift_cards_map(shifts_dir)
+    cards_by_cid = _load_shift_cards_map(shifts_dir, repo_root=repo_root_arg or None)
     if not manifest_paths:
         now_dt = datetime.now(timezone.utc)
         entries = [
@@ -571,6 +656,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             continue
         slot = str(e.get("slot") or card.get("slot") or "").strip()
         if not cid and not slot:
+            continue
+        if slot.lower().endswith((".staleness", ".staleness.json")):
             continue
         tags = list(ob._safe_list(e.get("tags")))
         title = str(e.get("title") or card.get("title") or "")
@@ -646,37 +733,11 @@ def cmd_status(args: argparse.Namespace) -> int:
             "retired": is_retired,
         })
     if bool(getattr(args, "summary", False)):
-        active_n = done_n = failed_n = retired_n = unresolved_n = 0
-        by_level: dict[str, int] = {}
-        for r in rows:
-            lvl = str(r.get("level") or "unknown")
-            by_level[lvl] = by_level.get(lvl, 0) + 1
-            if r.get("retired"):
-                retired_n += 1
-                continue
-            st_u = str(r.get("status") or r.get("run_state") or "").strip().upper()
-            if r.get("has_done") or st_u in ("DONE", "COMPLETED"):
-                done_n += 1
-            elif st_u.startswith("ERR") or st_u in ("FAILED", "ERROR", "CRASHED", "BLOCKED", "TIMED_OUT"):
-                failed_n += 1
-            elif st_u in ("UNKNOWN", "UNLAUNCHED", "MISSING", ""):
-                unresolved_n += 1
-            else:
-                active_n += 1
-        summary = {
-            "total": len(rows),
-            "active": active_n,
-            "done": done_n,
-            "failed": failed_n,
-            "retired": retired_n,
-            "unresolved": unresolved_n,
-            "by_level": by_level,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-            "control_plane": {
-                "budget_ledger": ob.get_budget_ledger_summary(),
-                "circuit_breakers": ob.get_cs_circuit_summary(),
-            },
-        }
+        summary = _summarize_status_rows(
+            rows,
+            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            ob=ob,
+        )
         print(json.dumps(summary, separators=(",", ":")), flush=True)
         _emit_bus_decision_effect(
             action="cmd_status",
@@ -720,6 +781,46 @@ def cmd_status(args: argparse.Namespace) -> int:
         detail={"mode": "json", "rows": len(rows)},
     )
     return 0
+
+
+def _summarize_status_rows(
+    rows: list[dict[str, Any]],
+    *,
+    elapsed_ms: float,
+    ob: Any,
+) -> dict[str, Any]:
+    """Build the unified --summary payload directly from cmd_status rows."""
+    active_n = done_n = failed_n = retired_n = unresolved_n = 0
+    by_level: dict[str, int] = {}
+    for r in rows:
+        lvl = str(r.get("level") or "unknown")
+        by_level[lvl] = by_level.get(lvl, 0) + 1
+        if r.get("retired"):
+            retired_n += 1
+            continue
+        st_u = str(r.get("status") or r.get("run_state") or "").strip().upper()
+        if r.get("has_done") or st_u in ("DONE", "COMPLETED"):
+            done_n += 1
+        elif st_u.startswith("ERR") or st_u in ("FAILED", "ERROR", "CRASHED", "BLOCKED", "TIMED_OUT"):
+            failed_n += 1
+        elif st_u in ("UNKNOWN", "UNLAUNCHED", "MISSING", ""):
+            unresolved_n += 1
+        else:
+            active_n += 1
+    return {
+        "total": len(rows),
+        "active": active_n,
+        "done": done_n,
+        "failed": failed_n,
+        "retired": retired_n,
+        "unresolved": unresolved_n,
+        "by_level": by_level,
+        "elapsed_ms": elapsed_ms,
+        "control_plane": {
+            "budget_ledger": ob.get_budget_ledger_summary(),
+            "circuit_breakers": ob.get_cs_circuit_summary(),
+        },
+    }
 
 
 def cmd_prune_cards(args: argparse.Namespace) -> int:
@@ -780,7 +881,7 @@ def cmd_blind_excerpt(args: argparse.Namespace) -> int:
     text = str(getattr(args, "text", "") or "")
     file_arg = str(getattr(args, "file", "") or "").strip()
     if file_arg:
-        text = pathlib.Path(file_arg).read_text(encoding="utf-8", errors="replace")
+        text = pathlib.Path(file_arg).read_text(encoding="utf-8-sig", errors="replace")
     entry = ob.export_blind_excerpt_packet(
         text,
         queue_path=args.queue_path,

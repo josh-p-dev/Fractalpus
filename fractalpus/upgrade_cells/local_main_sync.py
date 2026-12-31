@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_replace_with_retry, atomic_write_json
 from fractalpus.local_self_upgrade import (
     _RECEIPT_REL_PATH,
     _WHEEL_INSTALL_META_FILENAME,
@@ -38,10 +39,12 @@ from fractalpus.local_self_upgrade import (
     _read_cached_wheel_info,
     _read_repo_version,
     _read_tail_lines,
+    _resolve_installed_fractalpus_version,
     _run_git,
     build_wheel_once,
     discover_local_python_interpreters,
     install_wheel_across_interpreters,
+    is_fractalpus_source_checkout,
     run_local_self_upgrade_cli,
 )
 from fractalpus.upgrade_cells.activation_receipt import (
@@ -226,7 +229,7 @@ def _install_file_incremental(
                 _atomic_copy_file(src_file, tmp_path)
         else:
             _atomic_copy_file(src_file, tmp_path)
-        os.replace(tmp_path, dest_file)
+        atomic_replace_with_retry(tmp_path, dest_file)
         return (True, hardlinked)
     finally:
         if tmp_path.exists():
@@ -527,12 +530,16 @@ def sync_ops_lockfile(
             "reason": "lockfile_not_present",
             "path": str(lock_path),
         }
-    norm_ver = str(installed_version or "").strip().lstrip("v")
-    if not norm_ver:
+    norm_ver = str(installed_version or "").strip().lstrip("vV")
+    if not norm_ver or norm_ver == "0.0.0":
+        fallback = _resolve_installed_fractalpus_version()
+        if fallback and fallback != "0.0.0":
+            norm_ver = fallback
+    if not norm_ver or norm_ver == "0.0.0":
         return {
             "ok": False,
             "updated": False,
-            "reason": "empty_installed_version",
+            "reason": "empty_or_unknown_installed_version",
             "path": str(lock_path),
         }
     try:
@@ -552,7 +559,7 @@ def sync_ops_lockfile(
         datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     )
     try:
-        _atomic_write_bytes(lock_path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+        atomic_write_json(lock_path, data, indent=2, sort_keys=False)
     except OSError as exc:
         return {
             "ok": False,
@@ -610,7 +617,7 @@ def replace_binary_with_rename_aside(
     try:
         _atomic_copy_file(src, stage, make_executable=make_executable)
         try:
-            os.replace(stage, dest)
+            atomic_replace_with_retry(stage, dest)
             return {
                 "ok": True,
                 "method": "atomic_replace",
@@ -626,9 +633,9 @@ def replace_binary_with_rename_aside(
             while candidate.exists():
                 candidate = dest.with_name(f"{dest.name}.old.{os.getpid()}.{counter}")
                 counter += 1
-            os.replace(dest, candidate)
+            atomic_replace_with_retry(dest, candidate)
             backup_aside = candidate
-            os.replace(stage, dest)
+            atomic_replace_with_retry(stage, dest)
             try:
                 candidate.unlink(missing_ok=True)
             except OSError:
@@ -1135,8 +1142,9 @@ def run_local_main_with_full_sync(
             target_sha = (sha_proc.stdout or "").strip()
     except (OSError, subprocess.TimeoutExpired):
         target_sha = ""
+    is_source_checkout = is_fractalpus_source_checkout(root)
     repo_dirty = False
-    if target_sha:
+    if target_sha and is_source_checkout:
         try:
             status_proc = _run_git(root, "status", "--porcelain")
             if status_proc.returncode == 0 and bool((status_proc.stdout or "").strip()):

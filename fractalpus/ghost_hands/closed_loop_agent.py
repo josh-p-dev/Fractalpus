@@ -28,8 +28,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.ghost_hands.world_state import WorldStateFabric
-from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+try:
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+except ImportError:
+    MODEL_SLUG_JEV_1_16_0 = HOSTED_JEV_MODEL_ID
 
 __all__ = [
     "CANON_LAW_FORBIDDEN_BYPASSES",

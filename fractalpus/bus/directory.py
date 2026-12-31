@@ -60,9 +60,19 @@ def list_bus_directory(
                 **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                data = json.loads(proc.stdout)
+                data = json.loads(proc.stdout.lstrip("\ufeff"))
                 if isinstance(data, dict) and data.get("ok") is True:
                     result = dict(data)
+                    raw_entries = result.get("entries")
+                    if isinstance(raw_entries, list):
+                        filtered = [
+                            name
+                            for name in raw_entries
+                            if isinstance(name, str)
+                            and not name.lower().endswith((".staleness", ".staleness.json"))
+                        ]
+                        result["entries"] = filtered
+                        result["count"] = len(filtered)
                     result["used_native"] = True
                     result["engine"] = "blood_s0"
                     result["binary_path"] = str(bin_path)
@@ -80,6 +90,7 @@ def list_bus_directory(
             and p.name.endswith(".json")
             and p.name != "DONE.json"
             and not p.name.startswith(".")
+            and not p.name.lower().endswith((".staleness", ".staleness.json"))
         )
     return {
         "ok": True,

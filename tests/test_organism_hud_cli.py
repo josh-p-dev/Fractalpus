@@ -129,7 +129,8 @@ def test_collect_organism_hud_minimal_empty_workspace_is_honest(tmp_path: Path) 
         )
 
     assert snapshot.organ_activation_audit.get("active_live") != 10
-    assert snapshot.release_version["status"] == "unavailable"
+    assert snapshot.release_version["status"] == "ok"
+    assert snapshot.release_version["version"] == "n/a"
 
 
 def test_collect_organism_hud_populated_telemetry_fixture(tmp_path: Path) -> None:

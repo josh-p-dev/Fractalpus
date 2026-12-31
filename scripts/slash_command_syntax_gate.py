@@ -221,23 +221,43 @@ def scan_file(
 
         in_prompt_block = lineno in prompt_lines
         if effective_surface == "github_doc":
-            for match in CANONICAL_LINK_RE.finditer(line):
-                cmd = match.group(2).strip().lstrip("/")
-                violations.append(
-                    {
-                        "file": rel_path,
-                        "line": lineno,
-                        "column": match.start() + 1,
-                        "surface": "github_doc",
-                        "command": match.group(0),
-                        "suggested": f"/{cmd}",
-                        "in_prompt_block": in_prompt_block,
-                        "message": (
-                            f"'{match.group(0)}' renders as a broken 404 link on GitHub; "
-                            f"use clean '/{cmd}' on github_doc surfaces"
-                        ),
-                    }
-                )
+            if in_prompt_block:
+                masked = _mask_safe_spans(line)
+                for match in pattern.finditer(masked):
+                    cmd = match.group("cmd")
+                    violations.append(
+                        {
+                            "file": rel_path,
+                            "line": lineno,
+                            "column": match.start() + 1,
+                            "surface": "github_doc",
+                            "command": f"/{cmd}",
+                            "suggested": f"[{cmd}](slashCommand;{cmd})",
+                            "in_prompt_block": True,
+                            "message": (
+                                f"bare '/{cmd}' inside copy-paste prompt block should use "
+                                f"canonical auto-invoke syntax '[{cmd}](slashCommand;{cmd})'"
+                            ),
+                        }
+                    )
+            else:
+                for match in CANONICAL_LINK_RE.finditer(line):
+                    cmd = match.group(2).strip().lstrip("/")
+                    violations.append(
+                        {
+                            "file": rel_path,
+                            "line": lineno,
+                            "column": match.start() + 1,
+                            "surface": "github_doc",
+                            "command": match.group(0),
+                            "suggested": f"/{cmd}",
+                            "in_prompt_block": False,
+                            "message": (
+                                f"'{match.group(0)}' renders as a broken 404 link on GitHub; "
+                                f"use clean '/{cmd}' outside copy-paste prompt blocks"
+                            ),
+                        }
+                    )
             continue
 
         masked = _mask_safe_spans(line)

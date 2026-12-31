@@ -24,6 +24,14 @@ import sys
 from typing import Any, Mapping, Sequence
 import uuid
 
+from fractalpus.crucibles.rsi_60m_compounding_proof import (
+    evaluate_existing_proof,
+    run_live_proof_crucible,
+)
+from fractalpus.rsi.proof_receipt import (
+    render_proof_receipt_markdown,
+    verify_proof_receipt_digest,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 EXIT_OK = 0
@@ -37,7 +45,7 @@ _SURFACE = "cli"
 _EVENT = "rsi.cli.command_executed"
 
 
-_READ_ONLY_COMMANDS = frozenset({"status", "organs", "consult"})
+_READ_ONLY_COMMANDS = frozenset({"status", "organs", "consult", "proof"})
 _MUTATING_COMMANDS = frozenset(
     {
         "propose",
@@ -2094,6 +2102,13 @@ def _probe_rsi_organ(
             "baseline_surfaces": sorted(baselines.keys()) if isinstance(baselines, Mapping) else [],
             "has_replay_policy": callable(getattr(mod, "replay_policy_on_trace", None)),
         }
+    if name == "proof_receipt":
+        return {
+            "schema_version": mod.SCHEMA_VERSION,
+            "required_window_seconds": mod.DEFAULT_REQUIRED_WINDOW_SECONDS,
+            "min_distinct_scars": mod.MIN_DISTINCT_SCARS,
+            "has_evaluate_proof_bundle": callable(getattr(mod, "evaluate_proof_bundle", None)),
+        }
     if name == "reflective_mutator":
         frontier = mod.pareto_frontier([], max_pcp_chars=mod.DEFAULT_MAX_PCP_CHARS)
         return {
@@ -2135,6 +2150,79 @@ def _probe_rsi_organ(
             attr for attr in dir(mod) if not attr.startswith("_") and callable(getattr(mod, attr, None))
         )
     return {"exports": exported}
+
+
+def _handle_proof(args: argparse.Namespace) -> int:
+    if (
+        not math.isfinite(args.window_minutes)
+        or args.window_minutes <= 0
+        or not math.isfinite(args.heartbeat_interval)
+        or args.heartbeat_interval <= 0
+    ):
+        payload = {
+            "ok": False,
+            "command": "proof",
+            "error": "invalid_args",
+            "reason": "window_minutes and heartbeat_interval must be > 0",
+        }
+        _emit_output(
+            payload,
+            as_json=args.json,
+            text=payload["reason"],
+            stream=sys.stderr if not args.json else sys.stdout,
+        )
+        return EXIT_BAD_ARGS
+
+    if args.evaluate_only and args.run_live:
+        payload = {
+            "ok": False,
+            "command": "proof",
+            "error": "invalid_args",
+            "reason": "--evaluate-only and --run-live cannot be used together",
+        }
+        _emit_output(
+            payload,
+            as_json=args.json,
+            text=payload["reason"],
+            stream=sys.stderr if not args.json else sys.stdout,
+        )
+        return EXIT_BAD_ARGS
+
+    if args.run_live:
+        receipt = run_live_proof_crucible(
+            Path(args.repo_root),
+            window_minutes=args.window_minutes,
+            ops_dir=args.ops_dir,
+            heartbeat_interval_s=args.heartbeat_interval,
+            write_receipts=True,
+        )
+    else:
+        receipt = evaluate_existing_proof(
+            Path(args.repo_root),
+            window_minutes=args.window_minutes,
+            ops_dir=args.ops_dir,
+            evidence_path=args.evidence_file,
+            write_receipts=True,
+        )
+
+    digest_valid = verify_proof_receipt_digest(receipt)
+    verdict = str(receipt.get("verdict") or "INCOMPLETE")
+    ok = verdict == "PROVEN" and digest_valid
+    payload = {
+        "ok": ok,
+        "command": "proof",
+        "verdict": verdict,
+        "digest_valid": digest_valid,
+        "receipt": receipt,
+    }
+    text = render_proof_receipt_markdown(receipt)
+    _emit_output(
+        payload,
+        as_json=args.json,
+        text=text,
+        stream=sys.stdout if (ok or args.json) else sys.stderr,
+    )
+    return EXIT_OK if ok else EXIT_FAILURE
 
 
 def _handle_organs(args: argparse.Namespace) -> int:
@@ -2291,6 +2379,17 @@ def _build_parser() -> _RsiArgumentParser:
     p_organs.add_argument("--repo-root", default=".")
     p_organs.add_argument("--json", action="store_true")
     p_organs.set_defaults(handler=_handle_organs)
+
+    p_proof = sub.add_parser("proof", help="Evaluate or run the 60-minute compounding RSI proof crucible.")
+    p_proof.add_argument("--window-minutes", type=float, default=60.0)
+    p_proof.add_argument("--repo-root", default=".")
+    p_proof.add_argument("--ops-dir", default=None)
+    p_proof.add_argument("--evaluate-only", action="store_true")
+    p_proof.add_argument("--run-live", action="store_true")
+    p_proof.add_argument("--evidence-file", default=None)
+    p_proof.add_argument("--heartbeat-interval", type=float, default=30.0)
+    p_proof.add_argument("--json", action="store_true")
+    p_proof.set_defaults(handler=_handle_proof)
 
     return parser
 

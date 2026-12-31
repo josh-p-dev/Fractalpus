@@ -19,17 +19,20 @@ Provides:
 from __future__ import annotations
 
 import argparse
-from collections import deque
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+import contextlib
 import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import time
+import uuid
+from collections import deque
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 try:
@@ -63,15 +66,15 @@ except ImportError:
     redact_secret_text = _env_mod.redact_secret_text
 
 __all__ = [
-    "PortalRecord",
-    "PortalMatch",
-    "PortalIndex",
-    "ExtractedPortalDraftV1",
-    "ReflexVerificationResult",
-    "ReflexTransitionReceipt",
     "CompositionReflexController",
-    "get_portal_index",
+    "ExtractedPortalDraftV1",
+    "PortalIndex",
+    "PortalMatch",
+    "PortalRecord",
+    "ReflexTransitionReceipt",
+    "ReflexVerificationResult",
     "clear_portal_index_cache",
+    "get_portal_index",
     "handle_event",
     "main",
 ]
@@ -614,6 +617,152 @@ def _slugify_portal_id(normalized_cmd: str, fingerprint: str) -> str:
     return f"reflex-{stem}-{fingerprint[:6]}"
 
 
+_PENDING_NOTICES_LOCK_NAME = ".pending_pre_invocation_notices.lock"
+_PENDING_NOTICES_SCHEMA_VERSION = 1
+_MAX_ACKED_NOTICE_IDS = 512
+
+
+@contextlib.contextmanager
+def _fallback_pending_notices_lock(
+    notices_path: Path,
+    *,
+    timeout_sec: float = 5.0,
+    stale_lock_sec: float = 30.0,
+) -> Iterator[Path]:
+    notices_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = notices_path.parent / _PENDING_NOTICES_LOCK_NAME
+    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    backoff_sec = 0.005
+    acquired = False
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()}:{time.time():.6f}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except (FileExistsError, PermissionError):
+            try:
+                st = lock_path.stat()
+                if (time.time() - st.st_mtime) >= max(0.1, float(stale_lock_sec)):
+                    try:
+                        lock_path.unlink()
+                        continue
+                    except OSError:
+                        pass
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from None
+            time.sleep(min(backoff_sec, max(0.001, deadline - time.monotonic())))
+            backoff_sec = min(backoff_sec * 1.5, 0.05)
+    try:
+        yield lock_path
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
+
+def _fallback_quarantine_corrupt_notices(notices_path: Path) -> Path | None:
+    if not notices_path.exists():
+        return None
+    quarantine_path = notices_path.with_name(
+        f"pending_pre_invocation_notices.corrupt.{int(time.time())}.{uuid.uuid4().hex[:12]}.json"
+    )
+    try:
+        os.replace(notices_path, quarantine_path)
+        return quarantine_path
+    except OSError:
+        return None
+
+
+def _append_pending_notice_locked(
+    repo_root: Path,
+    notice: dict[str, Any],
+    *,
+    replace_by_key: str | None = "portal_id",
+) -> None:
+    try:
+        from fractalpus.autopilot.subsystems.smartscript_crystallizer import (
+            append_pending_pre_invocation_notice,
+        )
+
+        append_pending_pre_invocation_notice(
+            repo_root,
+            notice,
+            replace_by_key=replace_by_key,
+        )
+        return
+    except ImportError:
+        pass
+
+    notices_path = repo_root / ".ops" / "smartscripts" / "pending_pre_invocation_notices.json"
+    entry = dict(notice)
+    raw_id = entry.get("notice_id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        entry["notice_id"] = uuid.uuid4().hex
+    else:
+        entry["notice_id"] = raw_id.strip()
+    notice_id = entry["notice_id"]
+
+    with _fallback_pending_notices_lock(notices_path):
+        existing: list[dict[str, Any]] = []
+        acked_ids: list[str] = []
+        if notices_path.is_file():
+            try:
+                raw = json.loads(notices_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    existing = [dict(n) for n in raw if isinstance(n, dict)]
+                elif isinstance(raw, dict):
+                    raw_notices = raw.get("notices", [])
+                    if isinstance(raw_notices, list):
+                        existing = [dict(n) for n in raw_notices if isinstance(n, dict)]
+                        raw_acked = raw.get("acked_ids", [])
+                        if isinstance(raw_acked, list):
+                            acked_ids = [
+                                str(x) for x in raw_acked if isinstance(x, str) and x.strip()
+                            ]
+                    else:
+                        _fallback_quarantine_corrupt_notices(notices_path)
+                else:
+                    _fallback_quarantine_corrupt_notices(notices_path)
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                _fallback_quarantine_corrupt_notices(notices_path)
+
+        if notice_id in set(acked_ids) or any(item.get("notice_id") == notice_id for item in existing):
+            return
+
+        replaced = False
+        if replace_by_key and entry.get(replace_by_key) is not None:
+            key_val = entry.get(replace_by_key)
+            for idx, item in enumerate(existing):
+                if item.get(replace_by_key) == key_val:
+                    existing[idx] = entry
+                    replaced = True
+                    break
+        if not replaced:
+            existing.append(entry)
+
+        atomic_write_json(
+            notices_path,
+            {
+                "schema_version": _PENDING_NOTICES_SCHEMA_VERSION,
+                "notices": existing,
+                "acked_ids": acked_ids[-_MAX_ACKED_NOTICE_IDS:],
+            },
+        )
+
+
+    # End of pending notices WAL helper.
+
+
 class CompositionReflexController:
     """Pause -> Extract -> Verify -> Resume controller for recurring ad-hoc commands."""
 
@@ -680,30 +829,20 @@ class CompositionReflexController:
             draft_path = drafts_dir / draft_filename
             atomic_write_json(draft_path, draft.to_dict())
 
-            notices_path = self.repo_root / ".ops" / "smartscripts" / "pending_pre_invocation_notices.json"
-            existing = read_json_file(notices_path, default={})
-            notices_raw = existing.get("notices") if isinstance(existing, dict) else []
-            notices: list[dict[str, Any]] = [
-                n for n in (notices_raw if isinstance(notices_raw, list) else [])
-                if isinstance(n, dict)
-            ]
             rel_draft_path = f".ops/smartscripts/reflex_drafts/{draft_filename}"
             new_notice: dict[str, Any] = {
+                "notice_id": uuid.uuid4().hex,
                 "portal_id": draft.portal_id,
                 "draft_path": rel_draft_path,
                 "summary": draft.description,
                 "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
-            replaced = False
-            for idx, item in enumerate(notices):
-                if item.get("portal_id") == draft.portal_id:
-                    notices[idx] = new_notice
-                    replaced = True
-                    break
-            if not replaced:
-                notices.append(new_notice)
-            atomic_write_json(notices_path, {"notices": notices})
-        except OSError:
+            _append_pending_notice_locked(
+                self.repo_root,
+                new_notice,
+                replace_by_key="portal_id",
+            )
+        except (OSError, TimeoutError):
             pass
 
     def _extract_draft(
@@ -931,7 +1070,7 @@ def handle_event(
             )
 
         return format_hook_response(decision="allow", harness=harness, event_type=event_type)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return {"decision": "allow"}
 
 

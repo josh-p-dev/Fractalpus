@@ -336,15 +336,27 @@ def reserve_manifest_lanes_locked(
         all_scout_roles = bool(prepared_lanes) and all(
             str(ln.get("pcp_role") or "").strip().lower() in lf._READ_ONLY_SCOUT_ROLES for ln in prepared_lanes
         )
+        manifest_no_gh = bool(
+            args.no_gh_issue
+            or manifest.get("no_gh_issue")
+            or (prepared_lanes and all(bool(ln.get("no_gh")) for ln in prepared_lanes))
+        )
+        raw_enforce_gate = manifest.get("enforce_plan_contract_gate")
+        manifest_enforce_gate: bool | None = raw_enforce_gate if isinstance(raw_enforce_gate, bool) else None
         raw_read_only = manifest.get("read_only")
         if len(prepared_lanes) > 1:
-            effective_read_only: bool | None = (
-                (raw_read_only is True or ("read-only" in manifest_tags))
-                and (raw_read_only is not False)
-                and all_scout_roles
-                and not all_manifest_globs
-                and not manifest_touches_arch
-            )
+            if raw_read_only is False:
+                effective_read_only: bool | None = False
+            elif raw_read_only is True or ("read-only" in manifest_tags):
+                effective_read_only = (
+                    all_scout_roles
+                    and not all_manifest_globs
+                    and not manifest_touches_arch
+                )
+            elif all_scout_roles and not manifest_touches_arch:
+                effective_read_only = None
+            else:
+                effective_read_only = False
         elif raw_read_only is None:
             effective_read_only = None
         else:
@@ -361,7 +373,7 @@ def reserve_manifest_lanes_locked(
             target_paths=all_manifest_globs,
             planned_globs=all_manifest_globs,
             lane_count=len(prepared_lanes),
-            role=str(prepared_lanes[0].get("pcp_role", "")) if len(prepared_lanes) == 1 else "",
+            role=str(prepared_lanes[0].get("pcp_role", "")) if (len(prepared_lanes) == 1 or all_scout_roles) else "",
             contract_path=manifest_contract_path,
             read_only=effective_read_only,
             red_handoff=manifest_red_handoff,
@@ -377,6 +389,9 @@ def reserve_manifest_lanes_locked(
             ),
             epic_issue=str(manifest.get("epic_issue") or (prepared_lanes[0].get("epic_val", "") if prepared_lanes else "")),
             ticket_issue=str(prepared_lanes[0].get("ticket_val", "")) if len(prepared_lanes) == 1 else "",
+            enforce_plan_contract_gate=manifest_enforce_gate,
+            no_gh_issue=manifest_no_gh,
+            all_scout_roles=all_scout_roles,
         )
 
         reserved_convs = list(pruned_convs)

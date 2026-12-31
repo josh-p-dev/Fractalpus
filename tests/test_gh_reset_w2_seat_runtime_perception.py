@@ -695,41 +695,47 @@ def test_seat_controller_cli_and_xdotool_command_construction(
     sc = _load_seat_controller_module()
 
     assert sc.build_capture_png_command("/tmp/frame.png") == ["scrot", "-o", "/tmp/frame.png"]
-    assert sc.build_xdotool_command("mouse_move", x=10, y=20) == [
+    move_cmd = sc.build_xdotool_command("mouse_move", x=10, y=20)
+    assert "--sync" not in move_cmd
+    assert move_cmd == ["xdotool", "mousemove", "10", "20"]
+
+    click_cmd = sc.build_xdotool_command("mouse_click", x=10, y=20, button="left")
+    assert "--sync" not in click_cmd
+    assert click_cmd == ["xdotool", "mousemove", "10", "20", "click", "1"]
+
+    dbl_cmd = sc.build_xdotool_command("double_click", x=10, y=20, button="left")
+    assert "--sync" not in dbl_cmd
+    assert dbl_cmd == ["xdotool", "mousemove", "10", "20", "click", "--repeat", "2", "--delay", "50", "1"]
+
+    down_cmd = sc.build_xdotool_command("mouse_down", x=10, y=20, button="left")
+    assert "--sync" not in down_cmd
+    assert down_cmd == ["xdotool", "mousemove", "10", "20", "mousedown", "1"]
+
+    up_cmd = sc.build_xdotool_command("mouse_up", x=10, y=20, button="left")
+    assert "--sync" not in up_cmd
+    assert up_cmd == ["xdotool", "mousemove", "10", "20", "mouseup", "1"]
+
+    drag_cmd = sc.build_xdotool_command("mouse_drag", x=1, y=2, end_x=30, end_y=40)
+    assert "--sync" not in drag_cmd
+    assert drag_cmd == [
         "xdotool",
         "mousemove",
-        "--sync",
-        "10",
-        "20",
-    ]
-    assert sc.build_xdotool_command("mouse_click", x=10, y=20, button="left") == [
-        "xdotool",
-        "mousemove",
-        "--sync",
-        "10",
-        "20",
-        "click",
-        "1",
-    ]
-    assert sc.build_xdotool_command("mouse_drag", x=1, y=2, end_x=30, end_y=40) == [
-        "xdotool",
-        "mousemove",
-        "--sync",
         "1",
         "2",
         "mousedown",
         "1",
         "mousemove",
-        "--sync",
         "30",
         "40",
         "mouseup",
         "1",
     ]
-    assert sc.build_xdotool_command("scroll", x=5, y=5, delta_y=-240) == [
+
+    scroll_cmd = sc.build_xdotool_command("scroll", x=5, y=5, delta_y=-240)
+    assert "--sync" not in scroll_cmd
+    assert scroll_cmd == [
         "xdotool",
         "mousemove",
-        "--sync",
         "5",
         "5",
         "click",
@@ -737,8 +743,17 @@ def test_seat_controller_cli_and_xdotool_command_construction(
         "2",
         "5",
     ]
+
     assert sc.build_xdotool_command("hotkey", keys="ctrl,c") == ["xdotool", "key", "ctrl+c"]
     assert sc.build_xdotool_command("type", text="hello") == [
+        "xdotool",
+        "type",
+        "--delay",
+        "12",
+        "--",
+        "hello",
+    ]
+    assert sc.build_xdotool_command("text_type", text="hello") == [
         "xdotool",
         "type",
         "--delay",

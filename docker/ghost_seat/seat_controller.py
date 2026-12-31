@@ -250,11 +250,11 @@ def _run_single_seat(seat_index, display_num, width, height):
 
         xdotool_cmd = [
             "xdotool",
-            "mousemove", "--sync", str(x1), str(y1),
+            "mousemove", str(x1), str(y1),
             "click", "1",
-            "mousemove", "--sync", str(x2), str(y2),
+            "mousemove", str(x2), str(y2),
             "mousedown", "1",
-            "mousemove", "--sync", str(x3), str(y3),
+            "mousemove", str(x3), str(y3),
             "mouseup", "1",
             "key", "g",
         ]
@@ -394,32 +394,32 @@ def build_xdotool_command(
     if norm_kind in {"move", "mousemove", "mouse_move"}:
         if x is None or y is None:
             raise ValueError(f"{norm_kind} requires --x and --y")
-        cmd.extend(["mousemove", "--sync", str(int(x)), str(int(y))])
+        cmd.extend(["mousemove", str(int(x)), str(int(y))])
         return cmd
 
     if norm_kind in {"click", "mouse_click", "left_click", "right_click"}:
         if norm_kind == "right_click":
             btn_code = "3"
         if x is not None and y is not None:
-            cmd.extend(["mousemove", "--sync", str(int(x)), str(int(y))])
+            cmd.extend(["mousemove", str(int(x)), str(int(y))])
         cmd.extend(["click", btn_code])
         return cmd
 
     if norm_kind in {"double_click", "mouse_double_click"}:
         if x is not None and y is not None:
-            cmd.extend(["mousemove", "--sync", str(int(x)), str(int(y))])
+            cmd.extend(["mousemove", str(int(x)), str(int(y))])
         cmd.extend(["click", "--repeat", "2", "--delay", "50", btn_code])
         return cmd
 
     if norm_kind in {"mousedown", "mouse_down"}:
         if x is not None and y is not None:
-            cmd.extend(["mousemove", "--sync", str(int(x)), str(int(y))])
+            cmd.extend(["mousemove", str(int(x)), str(int(y))])
         cmd.extend(["mousedown", btn_code])
         return cmd
 
     if norm_kind in {"mouseup", "mouse_up"}:
         if x is not None and y is not None:
-            cmd.extend(["mousemove", "--sync", str(int(x)), str(int(y))])
+            cmd.extend(["mousemove", str(int(x)), str(int(y))])
         cmd.extend(["mouseup", btn_code])
         return cmd
 
@@ -427,9 +427,9 @@ def build_xdotool_command(
         if x is None or y is None or end_x is None or end_y is None:
             raise ValueError(f"{norm_kind} requires --x, --y, --end-x, and --end-y")
         cmd.extend([
-            "mousemove", "--sync", str(int(x)), str(int(y)),
+            "mousemove", str(int(x)), str(int(y)),
             "mousedown", btn_code,
-            "mousemove", "--sync", str(int(end_x)), str(int(end_y)),
+            "mousemove", str(int(end_x)), str(int(end_y)),
             "mouseup", btn_code,
         ])
         return cmd
@@ -439,7 +439,7 @@ def build_xdotool_command(
         if dy == 0:
             raise ValueError("scroll requires non-zero --delta-y")
         if x is not None and y is not None:
-            cmd.extend(["mousemove", "--sync", str(int(x)), str(int(y))])
+            cmd.extend(["mousemove", str(int(x)), str(int(y))])
         scroll_btn = "4" if dy > 0 else "5"
         repeats = max(1, abs(dy) // 120) if abs(dy) >= 120 else max(1, abs(dy))
         cmd.extend(["click", "--repeat", str(repeats), scroll_btn])
@@ -460,7 +460,7 @@ def build_xdotool_command(
         cmd.extend(["key", str(key)])
         return cmd
 
-    if norm_kind in {"type", "text", "key_type"}:
+    if norm_kind in {"type", "text", "key_type", "text_type"}:
         if text is None:
             raise ValueError(f"{norm_kind} requires --text")
         cmd.extend(["type", "--delay", "12", "--", str(text)])

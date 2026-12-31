@@ -1308,3 +1308,73 @@ def gepa_merge(
         override_revert_reason=override_revert_reason,
         external_evidence=external_evidence,
     )
+
+
+def dedup_reflective_scars(
+    scars: Sequence[Mapping[str, Any]],
+    *,
+    resolved_fingerprints: Sequence[str] = (),
+    use_native: bool = True,
+) -> dict[str, Any]:
+    """Deduplicate reflective scars via ``scar_dedup_s0`` with explicit fallback receipt."""
+    try:
+        from fractalpus.rsi.scar_dedup_bridge import dedup_scars
+
+        resp = dedup_scars(
+            scars,
+            resolved_scars=list(resolved_fingerprints),
+            force_python=not use_native,
+        )
+        if isinstance(resp, dict):
+            return {
+                **resp,
+                "fallback_reason": (
+                    "native_skipped"
+                    if not use_native
+                    else resp.get("fallback_reason")
+                ),
+            }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "backend": "python_fallback",
+            "used_native": False,
+            "fallback_reason": f"bridge_error:{type(exc).__name__}",
+        }
+    return {
+        "ok": False,
+        "backend": "python_fallback",
+        "used_native": False,
+        "fallback_reason": "unexpected_bridge_response",
+    }
+
+
+def pareto_candidate_digest(
+    candidate: ReflectiveCandidate,
+    *,
+    use_native: bool = True,
+) -> dict[str, Any]:
+    """Compute canonical digest for a ``ReflectiveCandidate`` via ``receipt_digest_s0``."""
+    canonical = sha256_canonical_json(candidate.to_dict())
+    try:
+        from fractalpus.merkle_provenance.native_digest_bridge import digest_text
+
+        resp = digest_text(canonical, use_native=use_native)
+        used_native = bool(resp.get("used_native", False))
+        return {
+            "sha256": str(resp.get("sha256", "")),
+            "backend": str(resp.get("backend", "python_fallback")),
+            "used_native": used_native,
+            "fallback_reason": (
+                "native_skipped"
+                if not use_native
+                else (None if used_native else "native_unavailable_or_fallback")
+            ),
+        }
+    except Exception as exc:
+        return {
+            "sha256": canonical,
+            "backend": "python_fallback",
+            "used_native": False,
+            "fallback_reason": f"bridge_error:{type(exc).__name__}",
+        }

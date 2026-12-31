@@ -2196,3 +2196,106 @@ def evaluate_policy_dr_ope(
         },
     )
     return result
+
+
+def policy_digest_receipt(
+    source_code: str,
+    *,
+    use_native: bool = True,
+) -> dict[str, Any]:
+    """Compute a deterministic digest receipt for policy source via ``receipt_digest_s0``."""
+    try:
+        from fractalpus.merkle_provenance.native_digest_bridge import digest_text
+
+        resp = digest_text(source_code, use_native=use_native)
+        used_native = bool(resp.get("used_native", False))
+        return {
+            "sha256": str(resp.get("sha256", "")),
+            "backend": str(resp.get("backend", "python_fallback")),
+            "used_native": used_native,
+            "fallback_reason": (
+                "native_skipped"
+                if not use_native
+                else (None if used_native else "native_unavailable_or_fallback")
+            ),
+        }
+    except Exception as exc:
+        return {
+            "sha256": hashlib.sha256(source_code.encode("utf-8")).hexdigest(),
+            "backend": "python_fallback",
+            "used_native": False,
+            "fallback_reason": f"bridge_error:{type(exc).__name__}",
+        }
+
+
+def execute_persisted_rollback(
+    steps: Sequence[Mapping[str, Any]],
+    *,
+    executed_lanes: set[str] | frozenset[str],
+    completed_compensations: set[str] | frozenset[str] = frozenset(),
+    compensate_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+) -> dict[str, Any]:
+    """Execute persisted rollback steps strictly honoring scar-7280952e58dc.
+
+    Never replays an already-completed compensation step and never touches
+    lanes that were never executed.
+    """
+    replayed: list[str] = []
+    skipped_completed: list[str] = []
+    skipped_unexecuted: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    for step in reversed(list(steps)):
+        step_id = str(step.get("step_id") or step.get("id") or "")
+        lane = str(step.get("lane") or "")
+        if step_id and step_id in completed_compensations:
+            skipped_completed.append(step_id)
+            continue
+        if lane and lane not in executed_lanes:
+            skipped_unexecuted.append(step_id or lane)
+            continue
+        if compensate_fn is not None:
+            try:
+                compensate_fn(step)
+            except Exception as exc:
+                errors.append({"step_id": step_id, "error": f"{type(exc).__name__}:{exc}"})
+                continue
+        replayed.append(step_id or lane)
+
+    return {
+        "ok": not errors,
+        "replayed": replayed,
+        "skipped_completed": skipped_completed,
+        "skipped_unexecuted": skipped_unexecuted,
+        "errors": errors,
+    }
+
+
+def confirm_fix_from_audit(audit_result: Mapping[str, Any]) -> dict[str, Any]:
+    """Evaluate an audit result strictly honoring scar-1b7282b02121.
+
+    Timed-out audits can never falsely confirm fixes.
+    """
+    if bool(audit_result.get("timed_out")) or str(audit_result.get("status", "")).lower() == "timeout":
+        return {"confirmed": False, "reason": "audit_timed_out"}
+    if not bool(audit_result.get("ok")):
+        return {"confirmed": False, "reason": "audit_not_ok"}
+    if bool(audit_result.get("fixed")):
+        return {"confirmed": True, "reason": "audit_confirmed_fix"}
+    return {"confirmed": False, "reason": "audit_did_not_confirm_fix"}
+
+
+def validate_mutator_repo_path(
+    repo_root: Path | str | None,
+    *,
+    require_git: bool = True,
+) -> dict[str, Any]:
+    """Explicitly validate target repo root strictly honoring scar-1fc5ef37e4d7."""
+    if repo_root is None or not str(repo_root).strip():
+        return {"valid": False, "reason": "missing_repo_root"}
+    root = Path(repo_root)
+    if not root.is_dir():
+        return {"valid": False, "reason": "repo_root_not_directory"}
+    if require_git and not (root / ".git").exists():
+        return {"valid": False, "reason": "missing_git_metadata"}
+    return {"valid": True, "reason": "ok", "repo_root": str(root)}

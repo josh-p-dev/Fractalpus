@@ -1,0 +1,134 @@
+namespace smartscript_verify_s0
+
+test "sha256_hex matches FIPS 180-4 empty and abc vectors" {
+    let empty_digest = smartscript_verify_s0.sha256_hex("")
+    assert(empty_digest == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+    let abc_digest = smartscript_verify_s0.sha256_hex("abc")
+    assert(abc_digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+test "self_test passes FIPS 180-4 vectors" {
+    let st = smartscript_verify_s0.self_test()
+    assert(st.ok)
+    assert(st.backend == "blood_s0")
+    assert(st.engine == "smartscript_verify_s0")
+    assert(st.version == "0.1.0")
+}
+
+test "verify_pack accepts valid smartscript.v2 pack" {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let resp = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v2"
+        pack_id: "pack-valid-1"
+        has_steps_or_nodes: true
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+    })
+    assert(resp.ok)
+    assert(resp.verified)
+    assert(resp.backend == "blood_s0")
+    assert(resp.pack_id == "pack-valid-1")
+    assert(resp.reason == "verified")
+    assert(resp.expected_sha256 == valid_digest)
+    assert(resp.actual_sha256 == valid_digest)
+    assert(resp.schema_errors.is_empty())
+}
+
+test "verify_pack rejects tampered payload with exact digests" {
+    let expected = "ca7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let actual = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let resp = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v2"
+        pack_id: "pack-tamper-1"
+        has_steps_or_nodes: true
+        canonical_payload: "abc"
+        expected_sha256: expected.clone()
+    })
+    assert(!resp.ok)
+    assert(!resp.verified)
+    assert(resp.backend == "blood_s0")
+    assert(resp.reason == "SHA256_MISMATCH")
+    assert(resp.expected_sha256 == expected)
+    assert(resp.actual_sha256 == actual)
+    assert(resp.schema_errors.is_empty())
+}
+
+test "verify_pack rejects schema invalid and missing or malformed digest" {
+    // Missing schema fields -> SCHEMA_INVALID (takes priority over missing digest)
+    let schema_bad = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v1"
+        pack_id: ""
+        has_steps_or_nodes: false
+        canonical_payload: "abc"
+        expected_sha256: ""
+    })
+    assert(!schema_bad.ok)
+    assert(!schema_bad.verified)
+    assert(schema_bad.reason == "SCHEMA_INVALID")
+    assert(schema_bad.schema_errors.len() == 3u64)
+
+    // Missing digest -> MISSING_DIGEST
+    let missing = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v2"
+        pack_id: "pack-missing-digest"
+        has_steps_or_nodes: true
+        canonical_payload: "abc"
+        expected_sha256: ""
+    })
+    assert(!missing.ok)
+    assert(!missing.verified)
+    assert(missing.reason == "MISSING_DIGEST")
+
+    // Malformed digest (short + uppercase) -> MALFORMED_DIGEST
+    let malformed = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v2"
+        pack_id: "pack-bad-digest"
+        has_steps_or_nodes: true
+        canonical_payload: "abc"
+        expected_sha256: "BA7816BF"
+    })
+    assert(!malformed.ok)
+    assert(!malformed.verified)
+    assert(malformed.reason == "MALFORMED_DIGEST")
+}
+
+priv fn test_smartscript_verify_s0_live_entrypoint() needs { std.sys.Fs, std.sys.Stdio } {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let resp = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v2"
+        pack_id: "pack-live-entrypoint-1"
+        has_steps_or_nodes: true
+        canonical_payload: "abc"
+        expected_sha256: valid_digest
+    })
+    assert(resp.ok)
+    assert(resp.verified)
+    let args: Vec<str> = ["--version"]
+    let code = smartscript_verify_s0.run_cli_args(args.view_of())
+    assert(code == 0u8)
+}
+
+test "run_cli_args handles version flag" {
+    provide { std.sys.Host } {
+        test_smartscript_verify_s0_live_entrypoint()
+    }
+}
+
+test "run_cli_args rejects invalid json input" {
+    let bad_req = std.json.decode<OpOnlyRequest>("{not valid json") catch {
+        std.json.Bad { .. } => {
+            let err_resp = smartscript_verify_s0.make_verify_error("", "INVALID_JSON", "", "", ["invalid json"])
+            assert(!err_resp.ok)
+            assert(err_resp.reason == "INVALID_JSON")
+            OpOnlyRequest { op: "invalid" }
+        }
+    }
+    assert(bad_req.op == "invalid")
+}

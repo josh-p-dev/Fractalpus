@@ -1,0 +1,5 @@
+*.exe
+build/
+target/
+.blood_db*
+.blood-db*

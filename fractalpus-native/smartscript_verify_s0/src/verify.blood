@@ -1,0 +1,342 @@
+/// Pure-Blood S0 SmartScript v2 SHA-256 Verifier.
+/// Zero `std.crypto`, zero `std.Unsafe`, zero invented caps.
+namespace smartscript_verify_s0
+
+// ============================================================================
+// 1. Pure-Blood FIPS 180-4 SHA-256 (ZERO std.crypto)
+// ============================================================================
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        87u8 + n
+    }
+}
+
+@overflow(wrap)
+priv fn add32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+priv fn sha_ch(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ ((~x) & z)
+}
+
+priv fn sha_maj(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ (x & z) ^ (y & z)
+}
+
+priv fn sha_bsig0(x: u32) -> u32 {
+    rotr32(x, 2u32) ^ rotr32(x, 13u32) ^ rotr32(x, 22u32)
+}
+
+priv fn sha_bsig1(x: u32) -> u32 {
+    rotr32(x, 6u32) ^ rotr32(x, 11u32) ^ rotr32(x, 25u32)
+}
+
+@overflow(wrap)
+priv fn sha_ssig0(x: u32) -> u32 {
+    rotr32(x, 7u32) ^ rotr32(x, 18u32) ^ (x >> 3u32)
+}
+
+@overflow(wrap)
+priv fn sha_ssig1(x: u32) -> u32 {
+    rotr32(x, 17u32) ^ rotr32(x, 19u32) ^ (x >> 10u32)
+}
+
+priv const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+priv fn push_u32_hex(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(hex_nibble_lower(((v >> 28u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 24u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 20u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 16u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 12u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 8u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower(((v >> 4u32) & 0x0Fu32).to_u8()))
+    out.push_byte(hex_nibble_lower((v & 0x0Fu32).to_u8()))
+}
+
+pub fn sha256_hex(input: str) -> str {
+    let orig_len = input.len()
+    let padded = std.bytes.Bytes.with_capacity(orig_len + 72u64)
+    padded.push_str(input)
+    padded.push_byte(0x80u8)
+    while (padded.len() % 64u64) != 56u64 {
+        padded.push_byte(0u8)
+    }
+    let bit_len = orig_len * 8u64
+    padded.push_u64_be(bit_len)
+
+    let data = std.bytes.Bytes.into_vec(move padded)
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let w = Vec.filled<u32>(64u64, 0u32)
+    let num_blocks = data.len() / 64u64
+    for blk in 0u64..num_blocks {
+        let base = blk * 64u64
+        for i in 0u64..16u64 {
+            let off = base + i * 4u64
+            let b0 = data[off].to_u32()
+            let b1 = data[off + 1u64].to_u32()
+            let b2 = data[off + 2u64].to_u32()
+            let b3 = data[off + 3u64].to_u32()
+            w[i] = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+        }
+        for i in 16u64..64u64 {
+            let s0 = sha_ssig0(w[i - 15u64])
+            let s1 = sha_ssig1(w[i - 2u64])
+            w[i] = add32(add32(w[i - 16u64], s0), add32(w[i - 7u64], s1))
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+
+        for i in 0u64..64u64 {
+            let t1 = add32(add32(add32(h, sha_bsig1(e)), add32(sha_ch(e, f, g), SHA256_K[i])), w[i])
+            let t2 = add32(sha_bsig0(a), sha_maj(a, b, c))
+            h = g
+            g = f
+            f = e
+            e = add32(d, t1)
+            d = c
+            c = b
+            b = a
+            a = add32(t1, t2)
+        }
+
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+        h5 = add32(h5, f)
+        h6 = add32(h6, g)
+        h7 = add32(h7, h)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_u32_hex(mut out, h0)
+    push_u32_hex(mut out, h1)
+    push_u32_hex(mut out, h2)
+    push_u32_hex(mut out, h3)
+    push_u32_hex(mut out, h4)
+    push_u32_hex(mut out, h5)
+    push_u32_hex(mut out, h6)
+    push_u32_hex(mut out, h7)
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// 2. Digest Validation & Constant-Time Comparison
+// ============================================================================
+
+pub fn is_valid_sha256_hex(digest: str) -> bool {
+    if digest.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = digest.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_lower_hex = b >= 97u8 && b <= 102u8
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+pub fn digests_equal(a: str, b: str) -> bool {
+    if a.len() != 64u64 || b.len() != 64u64 {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..64u64 {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+// ============================================================================
+// 3. Request / Response Contracts
+// ============================================================================
+
+@derive(std.Json)
+pub struct OpOnlyRequest {
+    pub op: str
+}
+
+@derive(std.Json)
+pub struct VerifyPackRequest {
+    pub op: str
+    pub schema_version: str
+    pub pack_id: str
+    pub has_steps_or_nodes: bool
+    pub canonical_payload: str
+    pub expected_sha256: str
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct VerifyResponse {
+    pub ok: bool
+    pub verified: bool
+    pub backend: str
+    pub pack_id: str
+    pub reason: str
+    pub expected_sha256: str
+    pub actual_sha256: str
+    pub schema_errors: Vec<str>
+}
+
+// ============================================================================
+// 4. Self-Test & Verify Operations (Fail-Closed)
+// ============================================================================
+
+pub fn self_test() -> SelfTestResponse {
+    let empty_ok = digests_equal(
+        sha256_hex(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
+    let abc_ok = digests_equal(
+        sha256_hex("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )
+    SelfTestResponse {
+        ok: empty_ok && abc_ok
+        backend: "blood_s0"
+        engine: "smartscript_verify_s0"
+        version: "0.1.0"
+    }
+}
+
+pub fn make_verify_error(
+    pack_id: str,
+    reason: str,
+    expected_sha256: str,
+    actual_sha256: str,
+    schema_errors: Vec<str>
+) -> VerifyResponse {
+    VerifyResponse {
+        ok: false
+        verified: false
+        backend: "blood_s0"
+        pack_id: pack_id.clone()
+        reason: reason.clone()
+        expected_sha256: expected_sha256.clone()
+        actual_sha256: actual_sha256.clone()
+        schema_errors: schema_errors.clone()
+    }
+}
+
+pub fn verify_pack(req: VerifyPackRequest) -> VerifyResponse {
+    // Priority: INVALID_JSON (caller) -> SCHEMA_INVALID -> MISSING_DIGEST -> MALFORMED_DIGEST -> SHA256_MISMATCH
+    let schema_errors: Vec<str> = []
+    if req.schema_version != "smartscript.v2" {
+        schema_errors.push("schema_version must be smartscript.v2")
+    }
+    if req.pack_id.is_empty() {
+        schema_errors.push("pack_id must be non-empty")
+    }
+    if !req.has_steps_or_nodes {
+        schema_errors.push("pack must contain non-empty steps or nodes")
+    }
+    if !schema_errors.is_empty() {
+        return make_verify_error(
+            req.pack_id,
+            "SCHEMA_INVALID",
+            req.expected_sha256,
+            "",
+            schema_errors
+        )
+    }
+
+    if req.expected_sha256.is_empty() {
+        let empty_errs: Vec<str> = []
+        return make_verify_error(
+            req.pack_id,
+            "MISSING_DIGEST",
+            "",
+            "",
+            empty_errs
+        )
+    }
+
+    if !is_valid_sha256_hex(req.expected_sha256) {
+        let empty_errs: Vec<str> = []
+        return make_verify_error(
+            req.pack_id,
+            "MALFORMED_DIGEST",
+            req.expected_sha256,
+            "",
+            empty_errs
+        )
+    }
+
+    let actual = sha256_hex(req.canonical_payload)
+    if !digests_equal(actual, req.expected_sha256) {
+        let empty_errs: Vec<str> = []
+        return make_verify_error(
+            req.pack_id,
+            "SHA256_MISMATCH",
+            req.expected_sha256,
+            actual,
+            empty_errs
+        )
+    }
+
+    let ok_errs: Vec<str> = []
+    VerifyResponse {
+        ok: true
+        verified: true
+        backend: "blood_s0"
+        pack_id: req.pack_id.clone()
+        reason: "verified"
+        expected_sha256: req.expected_sha256.clone()
+        actual_sha256: actual
+        schema_errors: ok_errs
+    }
+}

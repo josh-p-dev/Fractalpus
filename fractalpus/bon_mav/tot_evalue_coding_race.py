@@ -282,6 +282,21 @@ class BranchStepOutput:
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        _validate_finite_non_negative("cost_usd", self.cost_usd)
+        for field_name in ("tokens_in", "tokens_out"):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{field_name} must be an integer >= 0, got {val!r}")
+        for score_name in ("unit_pass_fraction", "jev_s1_score"):
+            sval = getattr(self, score_name)
+            if sval is not None and (
+                isinstance(sval, bool)
+                or not isinstance(sval, (int, float))
+                or not math.isfinite(float(sval))
+            ):
+                raise ValueError(f"{score_name} must be a finite number or None, got {sval!r}")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "branch_id": self.branch_id,
@@ -436,6 +451,8 @@ class RaceConfig:
                 f"got {self.min_steps_before_prune!r}"
             )
         _validate_finite_non_negative("estimated_step_cost_usd", self.estimated_step_cost_usd)
+        if not isinstance(self.budget_scope_key, str) or not self.budget_scope_key.strip():
+            raise ValueError("budget_scope_key must be a non-empty string")
         if (
             isinstance(self.max_retries_429, bool)
             or not isinstance(self.max_retries_429, int)
@@ -665,6 +682,8 @@ class SequentialEValueTracker:
         scales the threshold by ``K * (K - 1)`` across all ordered pairs.
         """
         e_val = self.e_value(leader_id, challenger_id)
+        if math.isnan(e_val):
+            return (False, 0.0)
         return (e_val >= self.effective_threshold(num_branches=num_branches), e_val)
 
     def snapshot(self) -> dict[str, Any]:
@@ -1652,8 +1671,14 @@ def run_tot_evalue_coding_race(
                 patch_diff=best_cp.patch_diff,
                 score=best_cp.composite_score,
             )
-            is_approved = bool(getattr(ver_res, "approved", False))
-            is_hard_vetoed = bool(getattr(ver_res, "hard_vetoed", False))
+            if isinstance(ver_res, Mapping):
+                raw_approved = ver_res.get("approved")
+                raw_vetoed = ver_res.get("hard_vetoed")
+            else:
+                raw_approved = getattr(ver_res, "approved", None)
+                raw_vetoed = getattr(ver_res, "hard_vetoed", None)
+            is_approved = isinstance(raw_approved, bool) and raw_approved
+            is_hard_vetoed = (raw_vetoed is True) if isinstance(raw_vetoed, bool) else True
             if hasattr(ver_res, "to_dict") and callable(ver_res.to_dict):
                 verified_candidates.append(ver_res.to_dict())
             elif isinstance(ver_res, Mapping):

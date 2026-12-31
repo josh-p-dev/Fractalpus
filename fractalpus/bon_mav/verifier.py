@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import fnmatch
 import hashlib
+import math
 import os
 import posixpath
 import re
@@ -1318,9 +1319,18 @@ def resolve_review_outcome(
     vetoed_by: Sequence[str],
 ) -> str:
     """Apply hard vetoes and require affirmative consensus across the selected aspects."""
-    if vetoed_by or any(v.hard_veto and not v.passed for v in verdicts):
+    if vetoed_by or any(
+        (not isinstance(v.hard_veto, bool))
+        or (v.hard_veto and not (isinstance(v.passed, bool) and v.passed))
+        for v in verdicts
+    ):
         return "VETOED"
-    if not verdicts or any(not v.passed for v in verdicts):
+    if not verdicts or any(
+        (not isinstance(v.passed, bool))
+        or (not v.passed)
+        or (isinstance(v.score, bool) or not isinstance(v.score, (int, float)) or not math.isfinite(float(v.score)))
+        for v in verdicts
+    ):
         return "REJECTED"
     if quorum.outcome != BallotOutcome.CONSENSUS or quorum.winner != "APPROVE":
         return "REJECTED"
@@ -1345,8 +1355,8 @@ def verify_diff(
 ) -> BoNMAVReport:
     """Run orthogonal Aspect Verifiers over a unified diff and aggregate via QuorumBallot."""
     provenance = normalize_provenance(provenance, strict=True)
-    if best_of_n < 1:
-        raise ValueError("best_of_n must be >= 1")
+    if isinstance(best_of_n, bool) or not isinstance(best_of_n, int) or best_of_n < 1:
+        raise ValueError(f"best_of_n must be an integer >= 1, got {best_of_n!r}")
 
     chunks = parse_unified_diff(diff_text)
     ladder_dict: dict[str, Any] | None = None
@@ -1382,6 +1392,25 @@ def verify_diff(
         best_verdict: AspectVerdict | None = None
         for _ in range(best_of_n):
             candidate = spec.fn(chunks, diff_text)
+            if not isinstance(candidate, AspectVerdict):
+                raise TypeError(
+                    f"Aspect verifier {name!r} returned malformed output of type {type(candidate).__name__}"
+                )
+            if not isinstance(candidate.passed, bool) or not isinstance(candidate.hard_veto, bool):
+                raise TypeError(
+                    f"Aspect verifier {name!r} returned non-boolean passed/hard_veto flags"
+                )
+            if (
+                isinstance(candidate.score, bool)
+                or not isinstance(candidate.score, (int, float))
+                or not math.isfinite(float(candidate.score))
+                or isinstance(candidate.confidence, bool)
+                or not isinstance(candidate.confidence, (int, float))
+                or not math.isfinite(float(candidate.confidence))
+            ):
+                raise ValueError(
+                    f"Aspect verifier {name!r} returned non-finite score or confidence"
+                )
             if spec.hard_veto and not candidate.hard_veto:
                 candidate = AspectVerdict(
                     aspect=candidate.aspect,
@@ -1705,8 +1734,10 @@ class BoNMAVVerifier:
     ) -> None:
         self.aspects: tuple[str, ...] | None = tuple(aspects) if aspects is not None else None
         self.use_jev = use_jev
+        if isinstance(best_of_n, bool) or not isinstance(best_of_n, int) or best_of_n < 1:
+            raise ValueError(f"best_of_n must be an integer >= 1, got {best_of_n!r}")
         self.best_of_n = best_of_n
-        self.provenance = provenance
+        self.provenance = normalize_provenance(provenance, strict=True)
         self.repo_root = repo_root
         self.use_native_quality_gates = use_native_quality_gates
 
@@ -1765,10 +1796,28 @@ class BoNMAVVerifier:
         """Verify all candidates and select the highest-scoring approved non-vetoed winner."""
         results: list[CandidateVerificationResult] = []
         for cand in candidates:
-            cid = str(cand["candidate_id"])
+            if not isinstance(cand, Mapping):
+                raise TypeError(
+                    f"Each candidate must be a Mapping, got {type(cand).__name__}"
+                )
+            raw_cid = cand.get("candidate_id")
+            if not isinstance(raw_cid, str) or not raw_cid.strip():
+                raise ValueError(
+                    f"candidate_id must be a non-empty string, got {raw_cid!r}"
+                )
+            cid = raw_cid.strip()
             code = str(cand.get("code", "") or "")
             patch_diff = str(cand.get("patch_diff", "") or "")
-            score = float(cand.get("score", 0.0))
+            raw_score = cand.get("score", 0.0)
+            if (
+                isinstance(raw_score, bool)
+                or not isinstance(raw_score, (int, float))
+                or not math.isfinite(float(raw_score))
+            ):
+                raise ValueError(
+                    f"Candidate {cid!r} score must be a finite number, got {raw_score!r}"
+                )
+            score = float(raw_score)
             file_path = str(cand.get("file_path", "candidate.py") or "candidate.py")
             results.append(
                 self.verify_candidate(

@@ -34,6 +34,7 @@ class WindowsReadinessSnapshot:
     gh_cli_path: str | None
     gh_cli_available: bool
     orchestrator_exportable: bool
+    yield_gate_ready: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -153,6 +154,14 @@ def probe_windows_readiness(
     except ImportError:
         orchestrator_ok = False
 
+    try:
+        from fractalpus.ghost_hands.native_yield_gate_bridge import evaluate_yield_gate
+
+        verdict = evaluate_yield_gate({"lease_active": True, "action_class": "read"})
+        yield_gate_ok = bool(verdict.get("ok") and verdict.get("allow"))
+    except Exception:  # noqa: BLE001 - best-effort readiness check
+        yield_gate_ok = False
+
     return WindowsReadinessSnapshot(
         platform=sys.platform,
         cpu_count=max(1, os.cpu_count() or 1),
@@ -161,4 +170,5 @@ def probe_windows_readiness(
         gh_cli_path=gh_path,
         gh_cli_available=gh_path is not None,
         orchestrator_exportable=orchestrator_ok,
+        yield_gate_ready=yield_gate_ok,
     )

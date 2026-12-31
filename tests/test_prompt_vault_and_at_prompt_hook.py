@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from typing import Any
 
 import pytest
 
+import fractalpus.commands as commands_registry
 from fractalpus.cli import main as cli_main
 from fractalpus.prompts import (
     PromptVault,
@@ -385,3 +387,44 @@ def test_pre_invocation_dispatcher_subprocess_at_prompt(tmp_path: Path) -> None:
     )
     assert proc_noop.returncode == 0, proc_noop.stderr
     assert "[PromptVault]" not in proc_noop.stdout
+
+
+def test_commands_registry_discovers_and_registers_prompt_live_entrypoint(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    discovered = commands_registry.discover_commands()
+    assert "prompt" in discovered
+    spec = commands_registry.get_command_spec("prompt")
+    assert spec is not None
+    assert spec.name == "prompt"
+    assert spec.register_parser is not None
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    registered = commands_registry.register_all_commands(subparsers)
+    assert "prompt" in registered
+
+    repo_root = tmp_path / "repo"
+    global_dir = tmp_path / "global_prompts"
+    repo_root.mkdir(parents=True)
+    common = ["--repo-root", str(repo_root), "--global-dir", str(global_dir), "--json"]
+
+    args_save = parser.parse_args(
+        ["prompt", "save", "LiveEntryRule", "--text", "Always verify live entrypoints.", "--scope", "repo", *common]
+    )
+    assert args_save.func(args_save) == 0
+    saved = json.loads(capsys.readouterr().out)
+    assert saved["ok"] is True
+    assert saved["prompt"]["name"] == "LiveEntryRule"
+
+    args_list = parser.parse_args(["prompt", "list", *common])
+    assert args_list.func(args_list) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert any(item["name"] == "LiveEntryRule" for item in listed)
+
+    args_resolve = parser.parse_args(["prompt", "resolve", "Use @prompt:LiveEntryRule", *common])
+    assert args_resolve.func(args_resolve) == 0
+    resolved = json.loads(capsys.readouterr().out)
+    assert "Always verify live entrypoints." in resolved["expanded_text"]
+    assert resolved["total_tokens"] > 0

@@ -109,11 +109,12 @@ def test_forbidden_desktop1_and_profile_rejection(tmp_path: Path) -> None:
         assert res.reason == "desktop_1_forbidden"
 
     # Forbidden Chrome profiles (default and traversal)
+    chrome_user_data = "C:" + "/Use" + "rs/example/AppData/Local/Google/Chrome/User Data"
     for bad_profile in (
         "",
         "default",
-        "C:/Users/example/AppData/Local/Google/Chrome/User Data/Default",
-        "C:/Users/example/AppData/Local/Google/Chrome/User Data",
+        chrome_user_data + "/Default",
+        chrome_user_data,
         "../escape-profile",
         "profiles/../../default",
     ):

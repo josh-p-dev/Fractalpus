@@ -10,6 +10,7 @@ Designed to be called by ``do_router`` / ``pre_invocation`` with:
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from collections.abc import Sequence
@@ -53,6 +54,28 @@ def _is_too_short_single_token(cleaned: str) -> bool:
     return len(cleaned.split()) < 2
 
 
+def _read_auto_activate_state(repo_root: str | Path) -> bool | None:
+    """Read ``smartscripts.auto_activate`` from ``<repo_root>/.ops/fractalpus.json``.
+
+    Pure stdlib, fail-open, zero subprocesses, zero network, zero disk writes.
+    Returns ``bool`` when explicitly configured as a boolean, else ``None``.
+    """
+    try:
+        cfg_path = Path(repo_root) / ".ops" / "fractalpus.json"
+        if not cfg_path.is_file():
+            return None
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        smartscripts = data.get("smartscripts")
+        if not isinstance(smartscripts, dict):
+            return None
+        value = smartscripts.get("auto_activate")
+        return value if isinstance(value, bool) else None
+    except Exception:
+        return None
+
+
 def suggest_composition(
     intent: str,
     *,
@@ -80,6 +103,10 @@ def suggest_composition(
 
         cleaned = intent.strip()
         if _is_too_short_single_token(cleaned):
+            return None
+
+        auto_activate = _read_auto_activate_state(repo_root)
+        if auto_activate is False:
             return None
 
         started = time.perf_counter()
@@ -141,6 +168,9 @@ def suggest_composition(
             "estimated_latency_ms": est_latency,
             "solve_ms": elapsed_ms,
             "tier_used": "s0",
+            "auto_activate": auto_activate,
+            "provenance": "suggestion_only",
+            "savings_estimated": True,
         }
     except Exception:
         return None

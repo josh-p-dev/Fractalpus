@@ -46,6 +46,7 @@ __all__ = [
     "detect_project_stacks",
     "ensure_project_smartscripts",
     "get_smartscripts_auto_activate_state",
+    "is_smartscripts_auto_activate_enabled",
     "record_smartscripts_auto_activate_choice",
 ]
 
@@ -503,6 +504,11 @@ def get_smartscripts_auto_activate_state(repo_root: Path | str) -> bool | None:
     if isinstance(section, dict) and isinstance(section.get("auto_activate"), bool):
         return bool(section["auto_activate"])
     return None
+
+
+def is_smartscripts_auto_activate_enabled(repo_root: Path | str) -> bool:
+    """Return ``True`` only when ``smartscripts.auto_activate`` is explicitly ``True``."""
+    return get_smartscripts_auto_activate_state(repo_root) is True
 
 
 def record_smartscripts_auto_activate_choice(

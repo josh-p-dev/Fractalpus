@@ -85,6 +85,7 @@ __all__ = [
     "SmartScriptHealth", "SmartScriptHealthCache", "InterceptionRule", "InterceptionDecision",
     "CommandSegment", "CommandFacts", "ThreeGearRouteReceipt",
     "clear_health_cache", "get_smartscript_health", "get_smartscript_input_schema",
+    "get_auto_activate_state",
     "format_smartscript_invocation", "resolve_primary_repo_root",
     "strip_quoted_message_args",
     "extract_command_facts", "load_adhoc_intent_router_dag", "route_command_3gear",
@@ -543,15 +544,26 @@ class SmartScriptHealthCache:
         self._json_cache[key] = (sig, data)
         return True, data
 
+    def get_auto_activate_from_config(self, ops_dir: Path | str) -> bool | None:
+        """Read ``smartscripts.auto_activate`` from local or primary ``<ops_dir>/fractalpus.json``."""
+        for cand_ops in self._candidate_ops_dirs(ops_dir):
+            ok, data = self._read_json_cached(f"{cand_ops}{os.sep}fractalpus.json")
+            if ok and isinstance(data, dict):
+                ss = data.get("smartscripts")
+                if isinstance(ss, dict) and isinstance(ss.get("auto_activate"), bool):
+                    return bool(ss["auto_activate"])
+        return None
+
     def get_mode_from_config(self, ops_dir: Path | str) -> str | None:
         """Read interceptor mode from local or primary ``<ops_dir>/fractalpus.json``.
 
         Precedence:
           1. ``smartscripts.adhoc_interceptor.mode`` (local, then primary root)
           2. top-level ``adhoc_interceptor.mode`` (local, then primary root)
-          3. ``autonomy_profile`` mapping (careful/balanced -> advisory, high/ultra-aggro -> enforce)
-          4. ``"advisory"`` if a valid ``fractalpus.json`` exists without a mode
-          5. ``None`` if no ``fractalpus.json`` exists
+          3. ``smartscripts.auto_activate is False`` -> ``"off"``
+          4. ``autonomy_profile`` mapping (careful/balanced -> advisory, high/ultra-aggro -> enforce)
+          5. ``"advisory"`` if a valid ``fractalpus.json`` exists without a mode
+          6. ``None`` if no ``fractalpus.json`` exists
         """
         loaded_configs: list[dict[str, Any]] = []
         for cand_ops in self._candidate_ops_dirs(ops_dir):
@@ -573,6 +585,11 @@ class SmartScriptHealthCache:
                 mode = top.get("mode")
                 if isinstance(mode, str) and (norm := mode.strip().lower()) in VALID_MODES:
                     return norm
+
+        for data in loaded_configs:
+            ss = data.get("smartscripts")
+            if isinstance(ss, dict) and ss.get("auto_activate") is False:
+                return "off"
 
         for data in loaded_configs:
             profile = data.get("autonomy_profile")
@@ -696,6 +713,11 @@ def clear_health_cache() -> None:
 def resolve_primary_repo_root(start_path: Path | str | None = None) -> Path | None:
     """Return the primary git repo root using the stat-cached pure-stdlib walker."""
     return _DEFAULT_HEALTH_CACHE.resolve_primary_repo_root(start_path)
+
+
+def get_auto_activate_state(ops_dir: Path | str) -> bool | None:
+    """Return cached ``smartscripts.auto_activate`` boolean under ``ops_dir`` (or primary root)."""
+    return _DEFAULT_HEALTH_CACHE.get_auto_activate_from_config(ops_dir)
 
 
 def get_smartscript_health(skill_id: str, ops_dir: Path | str) -> SmartScriptHealth:

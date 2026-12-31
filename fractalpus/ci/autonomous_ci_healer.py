@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ci.failure_root_cause_synthesizer import synthesize_ci_failures
 from fractalpus.infra.hotloop_coalescer import (
     LedgerWriteCoalescer,
     coalesce_transient_events,
@@ -317,6 +318,7 @@ class CISelfHealTickReport:
     dry_run: bool = False
     provenance: str = PROVENANCE_SYNTHETIC
     ts_utc: str = ""
+    failure_synthesis: dict[str, Any] | None = None
 
     @property
     def skipped_fast_path(self) -> bool:
@@ -350,6 +352,7 @@ class CISelfHealTickReport:
             "dry_run": self.dry_run,
             "provenance": self.provenance,
             "ts_utc": self.ts_utc,
+            "failure_synthesis": self.failure_synthesis,
         }
 
 
@@ -837,6 +840,8 @@ def run_ci_self_heal_tick(
             )
         )
 
+    failure_synthesis = synthesize_ci_failures(items)
+
     registry = circuit_registry or CircuitRegistry()
     if circuit_config is not None:
         breaker = registry.register(circuit_name, circuit_config)
@@ -950,6 +955,7 @@ def run_ci_self_heal_tick(
         dry_run=bool(dry_run),
         provenance=resolved_provenance,
         ts_utc=ts,
+        failure_synthesis=failure_synthesis,
     )
     if not dry_run:
         if heal_coalescer is not None:

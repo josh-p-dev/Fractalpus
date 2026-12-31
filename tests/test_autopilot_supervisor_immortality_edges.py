@@ -98,9 +98,14 @@ class TestDaemonSupervisorFailClosed:
 class TestImmortalityFailClosed:
     """Fail-closed validation tests for immortality timers, backoffs, and PIDs."""
 
-    @pytest.mark.parametrize("bad_pid", [None, True, False, 0, -42, "123", os.getpid()])
-    def test_terminate_process_tree_rejects_invalid_or_self_pid(self, bad_pid: object) -> None:
+    @pytest.mark.parametrize("bad_pid", [None, True, False, 0, -42, "123"])
+    def test_terminate_process_tree_rejects_invalid_pid(self, bad_pid: object) -> None:
         ok, err = immortality.terminate_process_tree(bad_pid, platform="win32")
+        assert ok is False
+        assert err is not None
+
+    def test_terminate_process_tree_rejects_self_pid(self) -> None:
+        ok, err = immortality.terminate_process_tree(os.getpid(), platform="win32")
         assert ok is False
         assert err is not None
 

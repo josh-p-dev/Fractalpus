@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.16] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering local+depot recombiner, anti-slop quality gate & consent-gated PR packager (`#5963`), periodic read-only inbound depot auto-refresh (`#5972`), specialization firewall/negative-ledger/BAI/overlay/receipt hardening (`#5982`, `#5983`, `#5984`), release-train bisector bounds check (`#5998`), supervisor liveness/stall watchdog clock-skew hardening (`#5991`), sovereign harness telemetry & mission handoff hardening (`#5981`), quality noul verdict hardening (`#5980`), speculative tournament judge determinism & lesson harvester containment (`#5978`), and metacognition gravity well/impulse sensor fail-closed validation (`#5979`) (11 merged commits since `v5.21.15`, `e21d01ce..da5d4733`).
+
+### Added — Depot Recombiner & Auto-Refresh (`#5951`, `#5950`)
+- **Local+Depot Recombiner & Consent-Gated PR Packager (`#5951`, `#5963`):** Added local+depot recombiner, anti-slop quality gate, and consent-gated PR packager.
+- **Periodic Read-Only Inbound Depot Auto-Refresh (`#5950`, `#5972`):** Added periodic read-only inbound auto-refresh for SmartScript Depot.
+
+### Fixed — Specialization, Release Train, Supervisor & Sovereign (`#5936`, `#5935`, `#5934`, `#5969`, `#5971`, `#5965`, `#5930`)
+- **Specialization Firewall & Negative Ledger Containment (`#5936`, `#5984`):** Hardened firewall and negative ledger containment.
+- **Specialization BAI Reward & Hyperparam Validation (`#5934`, `#5983`):** Added fail-closed BAI reward and hyperparameter validation.
+- **Specialization Overlay/Receipt & Bucket-A Hygiene (`#5935`, `#5982`):** Added fail-closed overlay/receipt validation and Bucket-A path hygiene.
+- **Release-Train Bisector Bounds Check (`#5969`, `#5998`):** Added fail-closed bounds check in bisector and behavioral tests.
+- **Supervisor Liveness & Stall Watchdog (`#5971`, `#5965`, `#5991`):** Hardened liveness and stall watchdog against clock skew and non-finite timestamps.
+- **Sovereign Harness Telemetry & Mission Handoffs (`#5930`, `#5981`):** Hardened harness telemetry and fail-closed mission handoffs.
+
+### Fixed — Quality, Speculative & Metacognition (`#5929`, `#5921`, `#5928`)
+- **Quality Noul Verdict Hardening (`#5929`, `#5980`):** Hardened fail-closed noul verdict evaluation and behavioral gate tests.
+- **Speculative Tournament Judge & Lesson Harvester (`#5921`, `#5978`):** Hardened tournament judge determinism and lesson harvester containment.
+- **Metacognition Gravity Well & Impulse Sensor (`#5928`, `#5979`):** Added fail-closed validation for gravity well and impulse sensor.
+
 ## [5.21.15] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Founder Security Law outbound federation & SmartScript share consent gates (`#5957`, `#5959`, `#5960`), consent-gated `depot-contribute` skill (`#5961`), bus IDLE child sweep on parent retire (`#5962`), Pure-Blood S0 `receipt_digest_s0` & `git_lock_probe_s0` crates (`#5916`, `#5915`), PB5-4 root-checkout protection guard hook (`#5943`), SmartScripts shadow-vs-baseline canary & deopt quarantine (`#5954`), squads speciation/chemistry fail-closed validation (`#5953`), and speculative uncertainty gate & zero-leak worktree cleanup (`#5956`) (11 merged commits since `v5.21.14`, `c2c788e2..9e1b87b9`).

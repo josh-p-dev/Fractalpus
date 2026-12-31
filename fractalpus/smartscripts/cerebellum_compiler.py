@@ -6,6 +6,12 @@ cell package ``fractalpus.smartscripts.cerebellum_cells.compiler``.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+from collections.abc import Mapping
+from typing import Any
+
 from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
     HOSTED_JEV_MODEL_ID,
@@ -134,6 +140,83 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
     resolve_local_anchor_ring_drift,
 )
 
+def validate_compiler_thresholds(
+    *,
+    min_support: int = 2,
+    min_motif_len: int = 2,
+    min_motif_occurrences: int = 2,
+    timeout_sec: float | None = None,
+    threshold: float | None = None,
+) -> dict[str, int | float]:
+    """Fail-closed validation for cerebellum compiler numeric thresholds."""
+    checked: dict[str, int | float] = {}
+    for name, val in (
+        ("min_support", min_support),
+        ("min_motif_len", min_motif_len),
+        ("min_motif_occurrences", min_motif_occurrences),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise CerebellumError(
+                f"{name} must be an exact non-bool int >= 1, got {val!r}"
+            )
+        checked[name] = val
+    if timeout_sec is not None:
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+            raise CerebellumError(
+                f"timeout_sec must be a finite positive number, got {timeout_sec!r}"
+            )
+        t_val = float(timeout_sec)
+        if not math.isfinite(t_val) or t_val <= 0.0:
+            raise CerebellumError(
+                f"timeout_sec must be finite and > 0, got {timeout_sec!r}"
+            )
+        checked["timeout_sec"] = t_val
+    if threshold is not None:
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise CerebellumError(
+                f"threshold must be a finite number in [0.0, 1.0], got {threshold!r}"
+            )
+        th_val = float(threshold)
+        if not math.isfinite(th_val) or th_val < 0.0 or th_val > 1.0:
+            raise CerebellumError(
+                f"threshold must be finite and in [0.0, 1.0], got {threshold!r}"
+            )
+        checked["threshold"] = th_val
+    return checked
+
+
+def canonical_compilation_digest(payload: Any) -> str:
+    """Return a deterministic SHA-256 hex digest, rejecting NaN/Inf values."""
+    try:
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise CerebellumError(
+            f"compilation payload is not strictly JSON-serializable: {exc}"
+        ) from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_compiled_dag_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed validation for compiled cerebellum DAG payloads."""
+    if not isinstance(payload, Mapping) or not payload:
+        raise CerebellumError("compiled DAG payload must be a non-empty mapping")
+    dag_id = payload.get("dag_id")
+    if not isinstance(dag_id, str) or not dag_id.strip():
+        raise CerebellumError(f"dag_id must be a non-empty string, got {dag_id!r}")
+    nodes = payload.get("nodes")
+    if not isinstance(nodes, (list, tuple)) or not nodes:
+        raise CerebellumError("compiled DAG payload must include a non-empty 'nodes' sequence")
+    # Ensure strict determinism and reject NaN/Inf anywhere in the payload.
+    canonical_compilation_digest(payload)
+    return dict(payload)
+
+
 __all__ = [
     "CEREBELLUM_DAG_SCHEMA_VERSION",
     "CEREBELLUM_BUNDLE_FORMAT",
@@ -171,4 +254,7 @@ __all__ = [
     "GroundingCascadeDriftResolver",
     "compile_from_ghost_traces",
     "replay_compiled_cerebellum",
+    "validate_compiler_thresholds",
+    "canonical_compilation_digest",
+    "validate_compiled_dag_payload",
 ]

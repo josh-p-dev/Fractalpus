@@ -811,3 +811,91 @@ def test_seat_controller_cli_and_xdotool_command_construction(
     assert captured_calls[1][1]["x"] == 15
     assert captured_calls[1][1]["y"] == 25
     assert captured_calls[1][1]["button"] == "right"
+
+
+def test_seat_controller_serve_http_cli_and_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import threading
+
+    sc = _load_seat_controller_module()
+
+    called: dict[str, Any] = {}
+
+    def _stub_serve_http(host: str = "0.0.0.0", port: int = 8765) -> int:
+        called["host"] = host
+        called["port"] = port
+        return 0
+
+    monkeypatch.setattr(sc, "serve_http", _stub_serve_http)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["seat_controller.py", "serve-http", "--host", "127.0.0.1", "--port", "9999"],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        sc.main()
+    assert excinfo.value.code == 0
+    assert called == {"host": "127.0.0.1", "port": 9999}
+
+    fake_png = _make_solid_png(4, 4, (12, 34, 56, 255))
+    monkeypatch.setattr(
+        sc,
+        "_capture_png_bytes",
+        lambda display: (True, fake_png, "scrot", ""),
+    )
+
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sc.subprocess, "run", _fake_run)
+
+    server = sc.create_http_server(host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8")) == {"ok": True, "mode": "serve-http"}
+
+        cap_req = urllib.request.Request(
+            f"{base}/seat/capture",
+            data=json.dumps({"display": ":100"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(cap_req, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get("Content-Type") == "image/png"
+            assert resp.read() == fake_png
+
+        in_req = urllib.request.Request(
+            f"{base}/seat/input",
+            data=json.dumps(
+                {
+                    "display": ":100",
+                    "kind": "mouse_click",
+                    "x": 120,
+                    "y": 80,
+                    "button": "left",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(in_req, timeout=5) as resp:
+            assert resp.status == 200
+            in_body = json.loads(resp.read().decode("utf-8"))
+            assert in_body["ok"] is True
+            assert in_body["hardware_path"] == "x11_xdotool"
+            assert in_body["cmd"] == ["xdotool", "mousemove", "120", "80", "click", "1"]
+            assert recorded_cmds == [["xdotool", "mousemove", "120", "80", "click", "1"]]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

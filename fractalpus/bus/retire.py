@@ -481,6 +481,8 @@ def _run_retire_smartscript_and_s2_hooks(
     handoff_text: str = "",
     handoff_threshold: int = 1200,
     dry_run: bool = False,
+    emit_receipt: bool = True,
+    failed: bool = False,
 ) -> dict[str, Any]:
     """Fail-open SmartScripts portal telemetry + S2 :floor handoff compression hook."""
     summary: dict[str, Any] = {
@@ -504,30 +506,35 @@ def _run_retire_smartscript_and_s2_hooks(
         provenance = "dry_run" if dry_run else "live_execution"
 
         # 1. Record SmartScript portal telemetry receipt.
-        try:
-            receipt_path = target_ops / "smartscripts" / "exec_receipts.jsonl"
-            receipt_path.parent.mkdir(parents=True, exist_ok=True)
-            retired_list = [str(c) for c in retired_cids if str(c or "").strip()]
-            is_live_success = (not dry_run) and bool(retired_list)
-            execution_id = f"rp-{uuid.uuid4().hex[:12]}"
-            receipt = {
-                "ts_utc": ts_utc,
-                "skill_id": "retire-and-prune",
-                "execution_id": execution_id,
-                "success": is_live_success,
-                "execution_mode": "dry_run" if dry_run else "live",
-                "provenance": provenance,
-                "tokens_saved_est": 120 if is_live_success else 0,
-                "source": "bus_retire",
-                "retired_cids": retired_list,
-                "dry_run": dry_run,
-            }
-            with receipt_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
-            summary["smartscript_receipt_recorded"] = True
-            summary["execution_id"] = execution_id
-        except Exception as exc:  # noqa: BLE001 - fail-open
-            summary["smartscript_receipt_error"] = f"{type(exc).__name__}: {exc}"
+        if emit_receipt:
+            try:
+                receipt_path = target_ops / "smartscripts" / "exec_receipts.jsonl"
+                receipt_path.parent.mkdir(parents=True, exist_ok=True)
+                retired_list = [str(c) for c in retired_cids if str(c or "").strip()]
+                is_live_success = (not dry_run) and bool(retired_list) and (not failed)
+                execution_id = f"rp-{uuid.uuid4().hex[:12]}"
+                receipt: dict[str, Any] = {
+                    "ts_utc": ts_utc,
+                    "skill_id": "retire-and-prune",
+                    "execution_id": execution_id,
+                    "success": is_live_success,
+                    "execution_mode": "dry_run" if dry_run else "live",
+                    "provenance": provenance,
+                    "tokens_saved_est": 120 if is_live_success else 0,
+                    "source": "bus_retire",
+                    "retired_cids": retired_list,
+                    "dry_run": dry_run,
+                }
+                if failed:
+                    receipt["outcome"] = "failed"
+                elif (not dry_run) and (not retired_list):
+                    receipt["outcome"] = "noop"
+                with receipt_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+                summary["smartscript_receipt_recorded"] = True
+                summary["execution_id"] = execution_id
+            except Exception as exc:  # noqa: BLE001 - fail-open
+                summary["smartscript_receipt_error"] = f"{type(exc).__name__}: {exc}"
 
         # 2. Trigger S2 :floor handoff compression when oversized.
         if len(handoff_text) > handoff_threshold:
@@ -599,12 +606,22 @@ def _run_post_retire_hooks(
         raw_handoff = context.get("handoff_text") or context.get("handoff") or ""
         if isinstance(raw_handoff, str):
             handoff_text = raw_handoff
+    had_failure = False
+    if isinstance(result, Mapping):
+        if result.get("errors") or result.get("descendant_errors"):
+            had_failure = True
+        custody = result.get("backlog_custody_transfer")
+        if isinstance(custody, Mapping) and custody.get("ok") is False:
+            had_failure = True
+    retired_list = [str(c) for c in (retired_cids or ()) if str(c or "").strip()]
     ss_s2_hooks = _run_retire_smartscript_and_s2_hooks(
         repo_root=pathlib.Path(repo_root),
         ops_dir=target_ops,
-        retired_cids=list(retired_cids or ()),
+        retired_cids=retired_list,
         handoff_text=handoff_text,
         dry_run=dry_run,
+        emit_receipt=bool(dry_run or retired_list or had_failure),
+        failed=had_failure,
     )
     if isinstance(result, dict):
         result["smartscript_s2_hooks"] = ss_s2_hooks
@@ -644,6 +661,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
         ops_dir=pathlib.Path(raw_ops) if raw_ops else None,
         handoff_text=handoff_text,
         dry_run=bool(getattr(args, "dry_run", False)),
+        emit_receipt=False,
     )
     return run_cmd_retire(
         args,

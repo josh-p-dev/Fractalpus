@@ -12,8 +12,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 CANVAS_APP_CODE = """
 import sys
@@ -708,6 +711,383 @@ def serve_seat(display, width, height):
     return 0
 
 
+_locks_guard = threading.Lock()
+_display_locks = {}
+_procs_guard = threading.Lock()
+_xvfb_procs = {}
+_app_procs = {}
+
+
+def _get_display_lock(norm_display):
+    with _locks_guard:
+        lock = _display_locks.get(norm_display)
+        if lock is None:
+            lock = threading.Lock()
+            _display_locks[norm_display] = lock
+        return lock
+
+
+def _terminate_proc(proc, timeout=3):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _cleanup_tracked_procs():
+    with _procs_guard:
+        app_list = []
+        for procs in _app_procs.values():
+            app_list.extend(procs)
+        _app_procs.clear()
+        xvfb_list = list(_xvfb_procs.values())
+        _xvfb_procs.clear()
+    for proc in app_list:
+        _terminate_proc(proc)
+    for proc in xvfb_list:
+        _terminate_proc(proc)
+
+
+def _capture_png_bytes(display):
+    """Capture live X11 screen pixels as raw PNG bytes via scrot with fallback."""
+    norm_display, display_num = _normalize_display(display)
+    env = os.environ.copy()
+    env["DISPLAY"] = norm_display
+
+    fd, temp_path = tempfile.mkstemp(prefix="ghost_seat_", suffix=".png")
+    os.close(fd)
+    capture_method = ""
+    error_detail = ""
+    try:
+        scrot_cmd = build_capture_png_command(temp_path)
+        scrot_ok = False
+        try:
+            proc = subprocess.run(
+                scrot_cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
+                scrot_ok = True
+                capture_method = "scrot"
+            else:
+                error_detail = (proc.stderr or "").strip() or f"scrot_rc_{proc.returncode}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            error_detail = f"scrot_error:{exc}"
+
+        if not scrot_ok:
+            fb_ok, fb_detail = _capture_fallback_xwd_pillow(display_num, temp_path)
+            if fb_ok and os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
+                capture_method = fb_detail
+            else:
+                pil_ok, pil_detail = _capture_fallback_pillow(norm_display, temp_path)
+                if pil_ok and os.path.exists(temp_path) and os.path.getsize(temp_path) > 0:
+                    capture_method = pil_detail
+                else:
+                    return False, b"", "", f"{error_detail}; {fb_detail}; {pil_detail}"
+
+        with open(temp_path, "rb") as fh:
+            png_bytes = fh.read()
+        return True, png_bytes, capture_method, ""
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _start_seat_unlocked(norm_display, display_num, width, height, app_cmd=None, wait_ready=True):
+    socket_path = f"/tmp/.X11-unix/X{display_num}"
+    with _procs_guard:
+        existing_xvfb = _xvfb_procs.get(norm_display)
+        xvfb_running = (
+            existing_xvfb is not None
+            and existing_xvfb.poll() is None
+            and os.path.exists(socket_path)
+        )
+
+    if not xvfb_running:
+        xvfb_proc = subprocess.Popen(
+            [
+                "Xvfb",
+                norm_display,
+                "-screen",
+                "0",
+                f"{int(width)}x{int(height)}x24",
+                "-nolisten",
+                "tcp",
+                "-noreset",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if not _wait_for_path(socket_path, timeout_s=10.0):
+            _terminate_proc(xvfb_proc)
+            raise RuntimeError(f"Xvfb socket did not appear for {norm_display}")
+        with _procs_guard:
+            _xvfb_procs[norm_display] = xvfb_proc
+        xvfb_pid = xvfb_proc.pid
+    else:
+        xvfb_pid = existing_xvfb.pid
+
+    app_pid = None
+    if app_cmd:
+        if not isinstance(app_cmd, list) or not all(isinstance(part, str) for part in app_cmd):
+            raise ValueError("app_cmd must be a non-empty list of strings")
+        env = {**os.environ, "DISPLAY": norm_display}
+        app_proc = subprocess.Popen(
+            app_cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        with _procs_guard:
+            _app_procs.setdefault(norm_display, []).append(app_proc)
+        app_pid = app_proc.pid
+
+        if wait_ready:
+            ready_box = {"line": ""}
+
+            def _read_ready():
+                if app_proc.stdout is not None:
+                    ready_box["line"] = app_proc.stdout.readline().strip()
+
+            reader = threading.Thread(target=_read_ready, daemon=True)
+            reader.start()
+            reader.join(timeout=10.0)
+            if reader.is_alive():
+                _terminate_proc(app_proc)
+                raise RuntimeError(f"app_cmd timed out waiting for READY on {norm_display}")
+            if ready_box["line"] != "READY":
+                _terminate_proc(app_proc)
+                raise RuntimeError(
+                    f"app_cmd did not report READY on {norm_display}: {ready_box['line']!r}"
+                )
+
+    return {
+        "ok": True,
+        "display": norm_display,
+        "pid": app_pid if app_pid is not None else xvfb_pid,
+        "xvfb_pid": xvfb_pid,
+    }
+
+
+def create_http_server(host="0.0.0.0", port=8765):
+    """Create a stdlib ThreadingHTTPServer exposing concurrent X11 seat RPC endpoints."""
+
+    class SeatRPCHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_json(self, status, payload):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_png(self, status, png_bytes):
+            self.send_response(status)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png_bytes)))
+            self.end_headers()
+            self.wfile.write(png_bytes)
+
+        def _read_json_body(self):
+            length_raw = self.headers.get("Content-Length", "0")
+            try:
+                length = int(length_raw)
+            except ValueError as exc:
+                raise ValueError(f"invalid Content-Length: {length_raw!r}") from exc
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            if not raw:
+                return {}
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise TypeError("JSON request body must be an object")
+            return data
+
+        def _handle_capture(self, display, want_json):
+            try:
+                norm_display, _ = _normalize_display(display)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            lock = _get_display_lock(norm_display)
+            with lock:
+                ok, png_bytes, capture_method, err = _capture_png_bytes(norm_display)
+            if not ok:
+                self._send_json(500, {"ok": False, "display": norm_display, "error": err})
+                return
+            if want_json:
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "display": norm_display,
+                        "bytes": len(png_bytes),
+                        "capture_method": capture_method,
+                        "png_base64": base64.b64encode(png_bytes).decode("ascii"),
+                    },
+                )
+            else:
+                self._send_png(200, png_bytes)
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._send_json(200, {"ok": True, "mode": "serve-http"})
+                return
+            if parsed.path == "/seat/capture":
+                qs = parse_qs(parsed.query)
+                display = (qs.get("display") or [""])[0]
+                fmt = (qs.get("format") or [""])[0].strip().lower()
+                self._handle_capture(display, want_json=(fmt == "json"))
+                return
+            self._send_json(404, {"ok": False, "error": f"not found: {parsed.path}"})
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            try:
+                body = self._read_json_body()
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if parsed.path == "/seat/start":
+                try:
+                    norm_display, display_num = _normalize_display(body.get("display", ""))
+                    width = int(body.get("width", 640))
+                    height = int(body.get("height", 420))
+                    app_cmd = body.get("app_cmd")
+                    wait_ready = bool(body.get("wait_ready", True))
+                except (TypeError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                lock = _get_display_lock(norm_display)
+                try:
+                    with lock:
+                        res = _start_seat_unlocked(
+                            norm_display,
+                            display_num,
+                            width,
+                            height,
+                            app_cmd=app_cmd,
+                            wait_ready=wait_ready,
+                        )
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(500, {"ok": False, "display": norm_display, "error": str(exc)})
+                    return
+                self._send_json(200, res)
+                return
+
+            if parsed.path == "/seat/capture":
+                qs = parse_qs(parsed.query)
+                display = body.get("display") or (qs.get("display") or [""])[0]
+                fmt = str(body.get("format") or (qs.get("format") or [""])[0]).strip().lower()
+                self._handle_capture(display, want_json=(fmt == "json"))
+                return
+
+            if parsed.path == "/seat/input":
+                try:
+                    norm_display, _ = _normalize_display(body.get("display", ""))
+                    kind = body.get("kind")
+                    cmd = build_xdotool_command(
+                        kind,
+                        x=body.get("x"),
+                        y=body.get("y"),
+                        end_x=body.get("end_x"),
+                        end_y=body.get("end_y"),
+                        button=body.get("button", "left"),
+                        delta_y=body.get("delta_y"),
+                        key=body.get("key"),
+                        keys=body.get("keys"),
+                        text=body.get("text"),
+                    )
+                except (TypeError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+
+                env = os.environ.copy()
+                env["DISPLAY"] = norm_display
+                lock = _get_display_lock(norm_display)
+                try:
+                    with lock:
+                        proc = subprocess.run(
+                            cmd,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    self._send_json(
+                        500,
+                        {
+                            "ok": False,
+                            "display": norm_display,
+                            "hardware_path": "x11_xdotool",
+                            "cmd": cmd,
+                            "error": str(exc),
+                        },
+                    )
+                    return
+
+                payload = {
+                    "ok": proc.returncode == 0,
+                    "display": norm_display,
+                    "hardware_path": "x11_xdotool",
+                    "cmd": cmd,
+                    "returncode": proc.returncode,
+                }
+                if proc.stderr and proc.stderr.strip():
+                    payload["stderr"] = proc.stderr.strip()
+                self._send_json(200 if proc.returncode == 0 else 500, payload)
+                return
+
+            self._send_json(404, {"ok": False, "error": f"not found: {parsed.path}"})
+
+    return ThreadingHTTPServer((host, int(port)), SeatRPCHandler)
+
+
+def serve_http(host="0.0.0.0", port=8765):
+    """Run the concurrent HTTP seat RPC daemon until SIGTERM/SIGINT."""
+    server = create_http_server(host=host, port=port)
+
+    def _handle_stop(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        _cleanup_tracked_procs()
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="Ghost Seat Xvfb + xdotool controller")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -745,6 +1125,10 @@ def main():
     input_parser.add_argument("--keys", default=None, help="Comma-separated keysyms for chord/hotkey")
     input_parser.add_argument("--text", default=None, help="Text string for type action")
 
+    serve_http_parser = subparsers.add_parser("serve-http", help="Serve concurrent HTTP seat RPC daemon")
+    serve_http_parser.add_argument("--host", default="0.0.0.0", help="Bind host address")
+    serve_http_parser.add_argument("--port", type=int, default=8765, help="Bind port number")
+
     args = parser.parse_args()
 
     if args.command == "probe":
@@ -755,6 +1139,8 @@ def main():
         print(json.dumps(result, indent=2))
     elif args.command == "serve-seat":
         sys.exit(serve_seat(args.display, args.width, args.height))
+    elif args.command == "serve-http":
+        sys.exit(serve_http(host=args.host, port=args.port))
     elif args.command == "capture-png":
         result = capture_png(args.display, out_path=args.out, include_base64=args.base64)
         print(json.dumps(result))

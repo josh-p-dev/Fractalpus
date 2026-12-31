@@ -1,0 +1,156 @@
+namespace disk_reap_s0
+
+priv fn test_cli_version() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+}
+
+test "cli version entrypoint" {
+    provide { std.sys.Host } {
+        test_cli_version()
+    }
+}
+
+test "glob match case-insensitive star and question" {
+    assert(glob_match_ci("pytest-*", "pytest-123"))
+    assert(glob_match_ci("pytest-*", "PYTEST-ABC"))
+    assert(glob_match_ci("pytest-of-*", "pytest-of-user"))
+    assert(glob_match_ci("blood-db-*", "blood-db-01"))
+    assert(glob_match_ci("blood_db_*", "blood_db_tmp"))
+    assert(glob_match_ci("board-tests-*", "board-tests-xyz"))
+    assert(glob_match_ci("tmp-?", "tmp-a"))
+    assert(!glob_match_ci("tmp-?", "tmp-ab"))
+    assert(!glob_match_ci("pytest-*", "unrelated-dir"))
+}
+
+test "path normalization handles backslashes case and trailing slash" {
+    assert(normalize_path("C:\\Temp\\PyTest-1\\") == "c:/temp/pytest-1")
+    assert(normalize_path("/tmp/blood-db-1///") == "/tmp/blood-db-1")
+    assert(normalize_path("/") == "/")
+}
+
+test "classify all preservation and reap categories" {
+    let entries: Vec<Entry> = [
+        Entry {
+            path: "/tmp/other-dir"
+            name: "other-dir"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 100
+        },
+        Entry {
+            path: "/tmp/pytest-link"
+            name: "pytest-link"
+            is_dir: true
+            is_symlink_or_junction: true
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 200
+        },
+        Entry {
+            path: "/tmp/pytest-file"
+            name: "pytest-file"
+            is_dir: false
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 300
+        },
+        Entry {
+            path: "/tmp/pytest-fresh"
+            name: "pytest-fresh"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 20000.0
+            size_bytes: 400
+        },
+        Entry {
+            path: "/tmp/blood-db-git"
+            name: "blood-db-git"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: true
+            mtime_ts: 0.0
+            size_bytes: 500
+        },
+        Entry {
+            path: "C:\\Work\\blood_db_prot"
+            name: "blood_db_prot"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 0.0
+            size_bytes: 600
+        },
+        Entry {
+            path: "/tmp/board-tests-stale"
+            name: "board-tests-stale"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 1000.0
+            size_bytes: 1024
+        },
+        Entry {
+            path: "/tmp/pytest-of-stale"
+            name: "pytest-of-stale"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 1000.0
+            size_bytes: 2048
+        }
+    ]
+    let prot: Vec<str> = ["c:/work/blood_db_prot/sub"]
+    let req = PlanRequest {
+        op: "plan"
+        now_ts: 30000.0
+        max_age_sec: 21600.0
+        patterns: []
+        protected_paths: prot
+        entries: entries
+    }
+    let resp = classify_plan(req)
+    assert(resp.ok)
+    assert(resp.backend == "native_blood_s0")
+    assert(resp.engine == "disk_reap_s0")
+    assert(resp.reap_candidates.len() == 2)
+    assert(resp.preserved.len() == 6)
+    assert(resp.reclaimable_bytes == 3072)
+    assert(resp.reasons.len() == 8)
+    assert(resp.reasons[0].reason == "non_fractalpus")
+    assert(resp.reasons[1].reason == "symlink_or_junction")
+    assert(resp.reasons[2].reason == "not_dir")
+    assert(resp.reasons[3].reason == "fresh")
+    assert(resp.reasons[4].reason == "protected_worktree")
+    assert(resp.reasons[5].reason == "protected_worktree")
+    assert(resp.reasons[6].reason == "stale_scratch")
+    assert(resp.reasons[6].decision == "reap")
+    assert(resp.reasons[7].reason == "stale_scratch")
+    assert(resp.reasons[7].decision == "reap")
+}
+
+test "json request parsing for self_test and plan" {
+    let r1 = parse_request_json("{\"op\":\"self_test\"}")
+    assert(r1 is .Some(_))
+    if (r1 is .Some(req)) {
+        assert(req.op == "self_test")
+    }
+
+    let r2 = parse_request_json("{\"op\":\"plan\",\"now_ts\":50000.0,\"max_age_sec\":21600,\"patterns\":[\"pytest-*\"],\"protected_paths\":[\"/safe\"],\"entries\":[{\"path\":\"/tmp/pytest-old\",\"name\":\"pytest-old\",\"is_dir\":true,\"is_symlink_or_junction\":false,\"has_git_marker\":false,\"mtime_ts\":100.0,\"size_bytes\":4096}]}")
+    assert(r2 is .Some(_))
+    if (r2 is .Some(req)) {
+        let resp = classify_plan(req)
+        assert(resp.ok)
+        assert(resp.reap_candidates.len() == 1)
+        assert(resp.reap_candidates[0] == "/tmp/pytest-old")
+        assert(resp.reclaimable_bytes == 4096)
+    }
+
+    let bad = parse_request_json("{bad json")
+    assert(bad is .None)
+}

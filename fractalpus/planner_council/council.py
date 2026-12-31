@@ -845,7 +845,10 @@ class PlannerCouncilEngine:
     ) -> tuple[dict[str, Any], list[str]]:
         """Invoke a council seat and retry once if placeholder/empty values are returned."""
         prompt = json.dumps(payload, indent=2, sort_keys=True)
-        out = dict(llm_fn(seat, system_prompt, prompt))
+        raw_out = llm_fn(seat, system_prompt, prompt)
+        if not isinstance(raw_out, Mapping) or not raw_out:
+            raise ValueError(f"{seat}_empty_or_invalid_ballot")
+        out = dict(raw_out)
         bad_fields = _find_placeholder_fields(
             out,
             require_all=require_all,
@@ -861,7 +864,10 @@ class PlannerCouncilEngine:
             "with concrete, repo-grounded content and return STRICT JSON."
         )
         retry_prompt = json.dumps(retry_payload, indent=2, sort_keys=True)
-        out = dict(llm_fn(seat, system_prompt, retry_prompt))
+        raw_retry = llm_fn(seat, system_prompt, retry_prompt)
+        if not isinstance(raw_retry, Mapping) or not raw_retry:
+            raise ValueError(f"{seat}_empty_or_invalid_ballot")
+        out = dict(raw_retry)
         bad_fields = _find_placeholder_fields(
             out,
             require_all=require_all,
@@ -1048,7 +1054,12 @@ class PlannerCouncilEngine:
                     errors=(f"a2_placeholder_output:{','.join(a2_bad)}",),
                 )
 
-            a2_verdict = str(a2_out.get("verdict") or "CONTESTED").strip().upper()
+            raw_a2_verdict = a2_out.get("verdict")
+            a2_verdict = (
+                raw_a2_verdict.strip().upper()
+                if isinstance(raw_a2_verdict, str) and raw_a2_verdict.strip()
+                else "CONTESTED"
+            )
             if a2_verdict == "SEALED":
                 break
 
@@ -1110,18 +1121,27 @@ class PlannerCouncilEngine:
         cf_sha: str | None = None
         if needs_cf:
             try:
-                cf_report = dict(
-                    astra_fn(
-                        {
-                            "work_id": work_id,
-                            "repo": repo,
-                            "base_sha": base_sha,
-                            "owned_globs": norm_globs,
-                            "a1_proposal": a1_out,
-                            "a2_critique": a2_out,
-                        }
-                    )
+                raw_cf_report = astra_fn(
+                    {
+                        "work_id": work_id,
+                        "repo": repo,
+                        "base_sha": base_sha,
+                        "owned_globs": norm_globs,
+                        "a1_proposal": a1_out,
+                        "a2_critique": a2_out,
+                    }
                 )
+                if not isinstance(raw_cf_report, Mapping) or not raw_cf_report:
+                    return CouncilRunResult(
+                        ok=False,
+                        contract=None,
+                        a1_proposal=a1_out,
+                        a2_critique=a2_out,
+                        requires_cross_family=True,
+                        rounds=rounds_completed,
+                        errors=("cross_family_empty_or_invalid_ballot",),
+                    )
+                cf_report = dict(raw_cf_report)
             except Exception as exc:  # noqa: BLE001
                 return CouncilRunResult(
                     ok=False,
@@ -1132,7 +1152,12 @@ class PlannerCouncilEngine:
                     rounds=rounds_completed,
                     errors=(f"cross_family_failed:{exc}",),
                 )
-            cf_verdict = str(cf_report.get("verdict") or "CONTESTED").strip().upper()
+            raw_cf_verdict = cf_report.get("verdict")
+            cf_verdict = (
+                raw_cf_verdict.strip().upper()
+                if isinstance(raw_cf_verdict, str) and raw_cf_verdict.strip()
+                else "CONTESTED"
+            )
             cf_sha = _sha256_canonical(cf_report)
             peer_label = _resolve_peer_sniper_label(self.repo_root)
             council_seats.append(f"cross_family:{peer_label}")

@@ -89,7 +89,7 @@ def test_all_four_deliverable_kinds_pass_end_to_end(tmp_path: Path) -> None:
         artifact_path=ui_doc,
         attested_sha256=_sha256(ui_text),
         reviewer="qa-verifier",
-        cul_receipt={
+        gh_receipt={
             "live_ghost_hands_invoked": True,
             "backend_used": "cdp_browser",
             "url": "https://portal.example.org/dashboard",
@@ -143,7 +143,7 @@ def test_all_four_deliverable_kinds_pass_end_to_end(tmp_path: Path) -> None:
         artifact_path=bounty_dir,
         attested_sha256=_sha256(report_text),
         reviewer="security-lead",
-        cul_receipt_path=outcomes_jsonl,
+        gh_receipt_path=outcomes_jsonl,
         deterministic_only=True,
     )
     assert bounty_receipt.ok is True
@@ -314,7 +314,7 @@ def test_check3_static_html_proxy_meta_substitution_rejected(tmp_path: Path) -> 
         artifact_path=doc,
         attested_sha256=_sha256(text),
         reviewer="qa-reviewer",
-        cul_receipt={
+        gh_receipt={
             "status": "8/8 STAGED_AT_TIER_B_GATE",
             "live_ghost_hands_invoked": False,
             "mode": "regex_prefill",
@@ -568,7 +568,7 @@ def test_jev_wire_schema_noul_parsing_ledger_and_https_html_url(
         artifact_path=ui_doc,
         attested_sha256=_sha256(ui_text),
         reviewer="qa-reviewer",
-        cul_receipt={
+        gh_receipt={
             "live_ghost_hands_invoked": True,
             "backend_used": "cdp_browser",
             "url": "https://portal.example.org/submit.html",
@@ -652,7 +652,7 @@ def test_live_commands_entrypoint_discovery_and_dispatch(tmp_path: Path) -> None
             "security_bounty_submission",
             "--artifact",
             str(proxy_doc),
-            "--cul-receipt",
+            "--gh-receipt",
             str(proxy_cul),
             "--attested-sha256",
             _sha256(proxy_text),

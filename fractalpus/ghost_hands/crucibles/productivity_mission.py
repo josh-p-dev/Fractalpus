@@ -30,7 +30,7 @@ from typing import Any, TextIO
 if sys.platform == "win32":
     import msvcrt
 
-from fractalpus.ghost_hands.culd_client import CuldClient, CuldError
+from fractalpus.ghost_hands.daemon_client import DaemonClient, DaemonError
 
 PW_RENDERFULLCONTENT = 0x00000002
 BI_RGB = 0
@@ -295,7 +295,7 @@ def probe_warm_daemon_rtt(
     )
 
     supervisor: GhostHandsDaemonSupervisor | None = None
-    client: CuldClient | None = None
+    client: DaemonClient | None = None
     try:
         supervisor = GhostHandsDaemonSupervisor(
             repo_root=repo_root or _repo_root(),
@@ -304,7 +304,7 @@ def probe_warm_daemon_rtt(
         supervisor.start()
         client = supervisor.client
         if client is None:
-            client = CuldClient(
+            client = DaemonClient(
                 host=supervisor.host or "127.0.0.1",
                 port=supervisor.port or 0,
                 timeout=timeout_seconds,
@@ -334,7 +334,7 @@ def probe_warm_daemon_rtt(
             "binary_path": str(supervisor.binary_resolved) if supervisor.binary_resolved else None,
             "error": None if ok else f"unexpected measured PING reply: {measured_reply!r}",
         }
-    except (GhostHandsDaemonError, CuldError, OSError, RuntimeError, ValueError, TimeoutError) as exc:
+    except (GhostHandsDaemonError, DaemonError, OSError, RuntimeError, ValueError, TimeoutError) as exc:
         return {
             "attempted": True,
             "daemon_warm_ok": False,
@@ -344,7 +344,7 @@ def probe_warm_daemon_rtt(
         }
     finally:
         if supervisor is not None:
-            with contextlib.suppress(OSError, RuntimeError, CuldError):
+            with contextlib.suppress(OSError, RuntimeError, DaemonError):
                 supervisor.stop()
 
 

@@ -60,7 +60,7 @@ from fractalpus.ghost_hands.web_swarm import TabTaskSpec, WebSwarmOrchestrator
 from fractalpus.ghost_hands_pool import (
     BACKEND_BLOOD_BROWSER_MCP,
     BloodBrowserMcpDriver,
-    CulSessionPool,
+    GhostHandsSessionPool,
     FencingViolationError,
     KillSwitchTrippedError,
 )
@@ -312,7 +312,7 @@ def test_tiered_farm_tier01_happy_path_skips_tier2() -> None:
     assert outcome.http_status == 200
     assert outcome.title == "Docs"
     assert outcome.body == "static html content"
-    assert outcome.headers.get("x-cul-engine-tier") == "blood_tier0"
+    assert outcome.headers.get("x-ghost_hands-engine-tier") == "blood_tier0"
     assert adapter.calls == ["https://93.184.216.34/docs"]
     assert tier2.calls == []
     assert farm_backend.stats["tier01_hits"] == 1
@@ -857,7 +857,7 @@ def test_blood_browser_mcp_driver_protocol_execution_fencing_kill_switch(
     assert direct_res["fenced_text"] == "isolated mcp content"
     driver.close_handle(handle)
 
-    pool = CulSessionPool(
+    pool = GhostHandsSessionPool(
         drivers=[driver],
         kill_switch_path=tmp_path / "kill.sentinel",
         telemetry_path=tmp_path / "receipts.jsonl",

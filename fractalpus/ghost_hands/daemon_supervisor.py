@@ -47,6 +47,8 @@ _LEGACY_BINARY_NAMES: tuple[str, ...] = (
 _STALE_LEGACY_CLEANUP_NAMES: tuple[str, ...] = (
     "ghost-hands-daemon.exe",
     "daemon",
+    "culd.exe",
+    "culd",
     "ghost_hands_cli.exe",
     "ghost_hands_cli",
 )

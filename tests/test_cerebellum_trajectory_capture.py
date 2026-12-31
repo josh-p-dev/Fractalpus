@@ -898,7 +898,7 @@ def test_p2_11_same_second_executions_have_distinct_ids_and_explicit_id_retained
     id1, id2 = r1["trajectory_id"], r2["trajectory_id"]
     assert id1 != id2
     assert id1.startswith("ghost_hands-") and len(id1) == 28
-    assert id2.startswith("cul-") and len(id2) == 20
+    assert id2.startswith("ghost_hands-") and len(id2) == 28
 
     outcomes_path = tmp_path / ".ops" / "ghost_hands_outcomes.jsonl"
     explicit = build_ghost_hands_trajectory_record(

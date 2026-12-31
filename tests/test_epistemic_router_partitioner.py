@@ -539,7 +539,7 @@ def test_speciation_engine_temp_cul_repo(tmp_path: Path) -> None:
     )
     assert report.squads, "Expected birthed squads from temp CUL repo"
     squad_ids = {s.squad_id for s in report.squads}
-    assert "rust-win32-cul-squad" in squad_ids, f"Expected rust-win32-cul-squad in {sorted(squad_ids)}"
+    assert "rust-win32-gh-squad" in squad_ids, f"Expected rust-win32-gh-squad in {sorted(squad_ids)}"
 
     for squad in report.squads:
         ok, errs = validate_squad_blueprint_disjointness(squad)

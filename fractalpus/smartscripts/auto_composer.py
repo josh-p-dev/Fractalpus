@@ -545,6 +545,8 @@ def infer_goal_ports(
     pack descriptions, tags, names, and port metadata so custom/future packs
     are discovered automatically without brittle single-phrase hardcoding.
     """
+    if not isinstance(goal, str):
+        raise TypeError(f"goal must be a str, got {type(goal).__name__}")
     tokens = _tokenize(goal)
     token_set = set(tokens)
     goal_lower = goal.lower()
@@ -1411,7 +1413,9 @@ def crystallize_composition(
 
     _validate_manifest_dag(manifest)
     manifest.setdefault("expr", build_plan_depot_expr(manifest))
-    validate_manifest_via_ssdepot(manifest)
+    depot_check = validate_manifest_via_ssdepot(manifest)
+    if depot_check.get("calls_ssdepot") and not depot_check.get("ok"):
+        raise ValueError(f"ssdepot manifest validation denied: {depot_check.get('errors')}")
     manifest = seal_smartscript_manifest(manifest)
 
     target = _composition_manifest_path(slug, store_dir)
@@ -1461,7 +1465,9 @@ def load_crystallized_composition(
     if "content_sha256" in data and not verify_smartscript_manifest_seal(data):
         raise ValueError("Crystallized composition SHA-256 seal mismatch")
     _validate_manifest_dag(data)
-    validate_manifest_via_ssdepot(data)
+    depot_check = validate_manifest_via_ssdepot(data)
+    if depot_check.get("calls_ssdepot") and not depot_check.get("ok"):
+        raise ValueError(f"ssdepot manifest validation denied: {depot_check.get('errors')}")
     return data
 
 

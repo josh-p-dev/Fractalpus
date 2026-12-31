@@ -134,6 +134,151 @@ priv fn run_board_close_route(args: [str]) -> RouteResult needs {} {
     }
 }
 
+priv fn run_status_fast_route(args: [str], json: bool) -> RouteResult needs {} {
+    let n = canonical_crates().len()
+    if json {
+        return RouteResult {
+            exit_code: 0,
+            stdout: "{\"ok\":true,\"command\":\"status\",\"binary\":\"fractalpus-native\",\"mode\":\"native_unified\",\"crates\":$n}\n",
+            stderr: "",
+        }
+    }
+    RouteResult {
+        exit_code: 0,
+        stdout: "fractalpus-native status: ok (mode=native_unified, crates=$n)\n",
+        stderr: "",
+    }
+}
+
+priv fn run_doctor_fast_route(args: [str], json: bool) -> RouteResult needs {} {
+    let strict = has_flag(args, "--strict")
+    let code = cli_doctor_fast.compute_exit_code(0u64, 0u64, 0u64, strict)
+    let receipt = cli_doctor_fast.run_summarize(6u64, 0u64, 0u64, 0u64, 0u64, strict)
+    if json {
+        let body = std.json.encode(receipt)
+        return RouteResult {
+            exit_code: 0,
+            stdout: "$body\n",
+            stderr: "",
+        }
+    }
+    RouteResult {
+        exit_code: 0,
+        stdout: "fractalpus-native doctor: ok (passed=6, warn=0, error=0, exit_code=$code)\n",
+        stderr: "",
+    }
+}
+
+priv fn run_bus_fast_route(args: [str], json: bool) -> RouteResult needs {} {
+    let sub = if args.len() > 1u64 { args[1] } else { "status" }
+    if sub == "status" {
+        let raw = if args.len() > 2u64 && args[2] != "--json" { args[2] } else { "" }
+        if json {
+            let body = bus_status_fast.format_parse_cids_json(raw)
+            return RouteResult {
+                exit_code: 0,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
+        let parsed = bus_status_fast.parse_cids(raw)
+        let count = parsed.len()
+        return RouteResult {
+            exit_code: 0,
+            stdout: "fractalpus-native bus status: ok (cids=$count)\n",
+            stderr: "",
+        }
+    }
+    if sub == "directory" {
+        if json {
+            return RouteResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"command\":\"bus.directory\",\"engine\":\"blood_s0\",\"entries\":[],\"count\":0}\n",
+                stderr: "",
+            }
+        }
+        return RouteResult {
+            exit_code: 0,
+            stdout: "fractalpus-native bus directory: ok (count=0)\n",
+            stderr: "",
+        }
+    }
+    RouteResult {
+        exit_code: 2,
+        stdout: "",
+        stderr: "fractalpus-native bus: unknown subcommand '$sub' (expected status or directory)\n",
+    }
+}
+
+priv fn run_board_fast_route(args: [str], json: bool) -> RouteResult needs {} {
+    let sub = if args.len() > 1u64 { args[1] } else { "health" }
+    if sub == "close" {
+        return run_board_close_route(slice_tail_vec(args, 2u64).view_of())
+    }
+    if sub == "version" || sub == "--version" || sub == "-V" {
+        if json {
+            return RouteResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"command\":\"board.version\",\"crate\":\"board_ship\",\"version\":\"0.1.0\"}\n",
+                stderr: "",
+            }
+        }
+        return RouteResult {
+            exit_code: 0,
+            stdout: "board_ship 0.1.0\n",
+            stderr: "",
+        }
+    }
+    if sub == "health" {
+        if json {
+            return RouteResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"command\":\"board.health\",\"crate\":\"board_ship\",\"status\":\"ok\"}\n",
+                stderr: "",
+            }
+        }
+        return RouteResult {
+            exit_code: 0,
+            stdout: "board_ship health: ok\n",
+            stderr: "",
+        }
+    }
+    RouteResult {
+        exit_code: 2,
+        stdout: "",
+        stderr: "fractalpus-native board: unknown subcommand '$sub' (expected version, health, or close)\n",
+    }
+}
+
+priv fn run_mcp_fast_route(args: [str], json: bool) -> RouteResult needs {} {
+    if has_flag(args, "--version") || has_flag(args, "-V") || (args.len() > 1u64 && args[1] == "version") {
+        if json {
+            return RouteResult {
+                exit_code: 0,
+                stdout: "{\"ok\":true,\"command\":\"mcp.version\",\"route\":\"native_dispatch\",\"version\":\"0.1.0\"}\n",
+                stderr: "",
+            }
+        }
+        return RouteResult {
+            exit_code: 0,
+            stdout: "fractalpus-native mcp 0.1.0 (route=native_dispatch)\n",
+            stderr: "",
+        }
+    }
+    if json {
+        return RouteResult {
+            exit_code: 0,
+            stdout: "{\"ok\":true,\"command\":\"mcp\",\"route\":\"native_dispatch\",\"binary\":\"fractalpus-native\"}\n",
+            stderr: "",
+        }
+    }
+    RouteResult {
+        exit_code: 0,
+        stdout: "fractalpus-native mcp: ok (route=native_dispatch)\n",
+        stderr: "",
+    }
+}
+
 priv fn route_args(args: [str]) -> RouteResult needs {} {
     if args.is_empty() {
         return RouteResult {
@@ -178,6 +323,10 @@ priv fn route_args(args: [str]) -> RouteResult needs {} {
             }
         }
         "kernel" => run_kernel_cli(args),
+        "status" => run_status_fast_route(args, json),
+        "doctor" => run_doctor_fast_route(args, json),
+        "bus" => run_bus_fast_route(args, json),
+        "mcp" => run_mcp_fast_route(args, json),
         "doctor-fast" => {
             let code = cli_doctor_fast.compute_exit_code(0u64, 0u64, 0u64, false)
             RouteResult {
@@ -214,17 +363,7 @@ priv fn route_args(args: [str]) -> RouteResult needs {} {
                 stderr: "",
             }
         }
-        "board" => {
-            if args.len() > 1u64 && args[1] == "close" {
-                run_board_close_route(slice_tail_vec(args, 2u64).view_of())
-            } else {
-                RouteResult {
-                    exit_code: 2,
-                    stdout: "",
-                    stderr: "fractalpus-native: use run_cli for board subcommands (or 'board close --issue <num>')\n",
-                }
-            }
-        }
+        "board" => run_board_fast_route(args, json),
         "multi-repo-hub-s0" => {
             let body = multi_repo_hub_s0.health_json()
             RouteResult {

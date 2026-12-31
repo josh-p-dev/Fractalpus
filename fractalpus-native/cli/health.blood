@@ -191,6 +191,8 @@ priv fn capabilities_json() -> str needs {} {
             "init",
             "upgrade",
             "doctor",
+            "doctor-fast",
+            "bus-status-fast",
             "vitals",
             "world-ring-shm",
             "dirty-tile-s0",

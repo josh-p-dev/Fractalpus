@@ -248,14 +248,24 @@ def record_helper_receipt(ops_dir: Path | str, receipt: EphemeralHelperReceipt) 
     )
 
 
-def load_helper_receipts(ops_dir: Path | str) -> list[EphemeralHelperReceipt]:
-    """Load valid ephemeral helper receipts, skipping malformed records."""
+def load_helper_receipts(
+    ops_dir: Path | str,
+    *,
+    strict: bool = False,
+) -> list[EphemeralHelperReceipt]:
+    """Load valid ephemeral helper receipts.
+
+    When ``strict=True``, raise ``ValueError`` on the first malformed record
+    instead of silently skipping it.
+    """
     raw_records = read_jsonl_safe(default_receipts_path(ops_dir))
     receipts: list[EphemeralHelperReceipt] = []
-    for raw in raw_records:
+    for idx, raw in enumerate(raw_records):
         try:
             receipts.append(EphemeralHelperReceipt.from_dict(raw))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
+            if strict:
+                raise ValueError(f"malformed helper receipt at index {idx}: {exc}") from exc
             continue
     return receipts
 
@@ -312,6 +322,9 @@ def detect_promotable_helpers(
         if receipt.exit_code != 0:
             continue
         if not receipt.stdout_digest or not receipt.task_id or not receipt.repo_id:
+            continue
+        ok, _reasons = verify_receipt_integrity(receipt)
+        if not ok:
             continue
         grouped.setdefault(receipt.content_sha256, []).append(receipt)
 
@@ -427,6 +440,10 @@ def propose_helper_promotion(
     leak_reasons = scan_for_leaks(helper_content)
     if leak_reasons:
         return _reject([f"leak_detected:{r}" for r in leak_reasons])
+
+    actual_sha = hashlib.sha256(helper_content.encode("utf-8")).hexdigest()
+    if actual_sha.lower() != content_sha256.lower():
+        return _reject(["content_sha256_mismatch"])
 
     if evotrace_rejector is not None:
         check_result = evotrace_rejector.check_added_lines(

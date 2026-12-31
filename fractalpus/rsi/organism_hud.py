@@ -61,13 +61,17 @@ def _rel_path(path: Path, repo_root: Path) -> str:
         return path.as_posix()
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
 def _read_json(path: Path) -> Any:
     if not path.is_file():
         return None
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
-            return json.load(fh)
-    except (OSError, json.JSONDecodeError):
+            return json.load(fh, parse_constant=_reject_non_finite_json_constant)
+    except (OSError, json.JSONDecodeError, ValueError):
         return None
 
 
@@ -181,13 +185,15 @@ def _collect_organ_activation(root: Path, scorecard: Mapping[str, Any]) -> dict[
                     )
                 )
 
-    if total_count <= 0 or active_count < 0:
+    if total_count <= 0 or active_count < 0 or active_count > total_count:
         return {
             "status": "unavailable",
             "active_count": 0,
             "total_count": 0,
             "ratio": 0.0,
-            "summary": "unavailable (no local audit receipt)",
+            "summary": "unavailable (no local audit receipt)"
+            if total_count <= 0
+            else "unavailable (inconsistent organ activation counts)",
             "source_path": source_path,
         }
 
@@ -700,8 +706,9 @@ def render_organism_hud(snapshot: OrganismHudSnapshot) -> str:
     """Render a compact 1-screen plain-English terminal HUD (<= 20 lines)."""
     ver = snapshot.release_version.get("version") or "n/a"
     ver_label = ver if ver == "n/a" else f"v{ver}"
+    elapsed = snapshot.elapsed_ms if math.isfinite(snapshot.elapsed_ms) and snapshot.elapsed_ms >= 0.0 else 0.0
     lines = [
-        f"FRACTALPUS LIVING ORGANISM HUD | {ver_label} | {snapshot.elapsed_ms:.1f}ms",
+        f"FRACTALPUS LIVING ORGANISM HUD | {ver_label} | {elapsed:.1f}ms",
         f"Repo: {snapshot.repo_root} | UTC: {snapshot.generated_utc}",
         "-" * 72,
         f"  1. Organ Activation   {_badge(snapshot.organ_activation_audit['status']):<10} {snapshot.organ_activation_audit['summary']}",

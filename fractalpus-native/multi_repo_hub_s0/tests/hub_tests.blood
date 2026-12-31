@@ -52,3 +52,45 @@ test "run_cli_args health entrypoint returns exit 0" {
         }
     }
 }
+
+pub fn test_hub_determinism_and_health() -> u8 {
+    let h1 = health_json()
+    let h2 = health_json()
+    if h1 != h2 { return 1u8 }
+    if !std.text.contains(h1, "\"zero_gil\":true") { return 2u8 }
+    let raw = "{\"repos\":{\"r1\":{\"status\":\"active\",\"tick_count\":5,\"error_count\":0}}}"
+    let a1 = aggregate_registry_json(raw)
+    let a2 = aggregate_registry_json(raw)
+    if a1 != a2 { return 3u8 }
+    0u8
+}
+
+pub fn test_hub_boundary_empty_and_large_ticks() -> u8 {
+    let empty_repos = aggregate_registry_json("{\"repos\":{}}")
+    if !std.text.contains(empty_repos, "\"enrolled_repos_count\":0") { return 1u8 }
+    if !std.text.contains(empty_repos, "\"hud_status\":\"healthy\"") { return 2u8 }
+    let large = aggregate_registry_json("{\"repos\":{\"r1\":{\"status\":\"active\",\"tick_count\":1000000,\"error_count\":0}}}")
+    if !std.text.contains(large, "\"total_tick_count\":1000000") { return 3u8 }
+    0u8
+}
+
+pub fn test_hub_fail_closed_malformed_and_negative() -> u8 {
+    let bad1 = aggregate_registry_json("")
+    if !std.text.contains(bad1, "\"enrolled_repos_count\":0") { return 1u8 }
+    let bad2 = aggregate_registry_json("{\"repos\":not_an_object}")
+    if !std.text.contains(bad2, "\"enrolled_repos_count\":0") { return 2u8 }
+    let neg = aggregate_registry_json("{\"repos\":{\"r1\":{\"status\":\"active\",\"tick_count\":-5,\"error_count\":-1}}}")
+    if !std.text.contains(neg, "\"total_tick_count\":0") { return 3u8 }
+    if !std.text.contains(neg, "\"total_error_count\":0") { return 4u8 }
+    0u8
+}
+
+pub fn test_hub_degraded_status_variants() -> u8 {
+    let raw = "{\"repos\":{\"a\":{\"status\":\"error\",\"tick_count\":1,\"error_count\":0},\"b\":{\"status\":\"unhealthy\",\"tick_count\":2,\"error_count\":0},\"c\":{\"status\":\"active\",\"tick_count\":3,\"last_errors\":[\"e1\",\"e2\"]}}}"
+    let out = aggregate_registry_json(raw)
+    if !std.text.contains(out, "\"enrolled_repos_count\":3") { return 1u8 }
+    if !std.text.contains(out, "\"degraded_repos_count\":3") { return 2u8 }
+    if !std.text.contains(out, "\"total_error_count\":2") { return 3u8 }
+    if !std.text.contains(out, "\"hud_status\":\"degraded\"") { return 4u8 }
+    0u8
+}

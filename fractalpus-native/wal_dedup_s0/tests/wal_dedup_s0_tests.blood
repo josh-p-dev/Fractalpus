@@ -8,3 +8,63 @@ pub fn test_cli_live_entrypoint_dispatch() -> bool needs { std.sys.Fs, std.sys.S
 pub fn test_wal_dedup_s0_smoke() -> bool {
     smoke_check()
 }
+
+pub fn test_wal_dedup_determinism() -> u8 {
+    let d1 = fnv1a_64_hex("evt-1", "payload-alpha")
+    let d2 = fnv1a_64_hex("evt-1", "payload-alpha")
+    let d3 = fnv1a_64_hex("evt-1", "payload-beta")
+    if d1 != d2 { return 1u8 }
+    if d1.len() != 16u64 { return 2u8 }
+    if d1 == d3 { return 3u8 }
+    0u8
+}
+
+pub fn test_wal_dedup_boundary_empty_events() -> u8 {
+    let events: Vec<WalEvent> = Vec.new()
+    let resp = dedup_and_verify(events)
+    if !resp.ok || !resp.valid { return 1u8 }
+    if resp.total_input != 0u64 || resp.unique_count != 0u64 { return 2u8 }
+    if resp.duplicates_removed != 0u64 || resp.mismatch_count != 0u64 { return 3u8 }
+    if resp.conflict_count != 0u64 || resp.malformed_count != 0u64 { return 4u8 }
+    0u8
+}
+
+pub fn test_wal_dedup_removes_duplicates_and_counts() -> u8 {
+    let d = fnv1a_64_hex("e1", "hello")
+    let events: Vec<WalEvent> = [
+        WalEvent { event_id: "e1", payload: "hello", digest: d.clone() },
+        WalEvent { event_id: "e1", payload: "hello", digest: d },
+        WalEvent { event_id: "e2", payload: "world", digest: "" },
+    ]
+    let resp = dedup_and_verify(events)
+    if !resp.ok || !resp.valid { return 1u8 }
+    if resp.total_input != 3u64 { return 2u8 }
+    if resp.unique_count != 2u64 { return 3u8 }
+    if resp.duplicates_removed != 1u64 { return 4u8 }
+    0u8
+}
+
+pub fn test_wal_dedup_fail_closed_malformed_and_mismatch() -> u8 {
+    let events: Vec<WalEvent> = [
+        WalEvent { event_id: "", payload: "p", digest: "" },
+        WalEvent { event_id: "e-bad", payload: "p", digest: "0000000000000000" },
+    ]
+    let resp = dedup_and_verify(events)
+    if resp.valid { return 1u8 }
+    if resp.malformed_count != 1u64 { return 2u8 }
+    if resp.mismatch_count != 1u64 { return 3u8 }
+    if resp.unique_count != 0u64 { return 4u8 }
+    0u8
+}
+
+pub fn test_wal_dedup_fail_closed_conflict() -> u8 {
+    let events: Vec<WalEvent> = [
+        WalEvent { event_id: "e-conflict", payload: "v1", digest: "" },
+        WalEvent { event_id: "e-conflict", payload: "v2", digest: "" },
+    ]
+    let resp = dedup_and_verify(events)
+    if resp.valid { return 1u8 }
+    if resp.conflict_count != 1u64 { return 2u8 }
+    if resp.unique_count != 1u64 { return 3u8 }
+    0u8
+}

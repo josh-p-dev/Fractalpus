@@ -273,6 +273,66 @@ def _extract_gear_catalog_and_order(
     return catalog, order
 
 
+def resolve_canonical_active_gear(
+    cfg: dict[str, Any],
+    *,
+    gs_mod: Any | None = None,
+    slot: str | None = None,
+    epic: str | None = None,
+    path: str | None = None,
+) -> dict[str, Any]:
+    """Single canonical active-gear resolver backed by ``scripts/gear_shifting.resolve_gear``."""
+    mod = gs_mod if gs_mod is not None else _load_script_module("gear_shifting")
+    if mod is not None and callable(getattr(mod, "resolve_gear", None)):
+        try:
+            resolved = mod.resolve_gear(cfg, slot=slot, epic=epic, path=path)
+            if isinstance(resolved, dict):
+                out = dict(resolved)
+                gear_name = str(out.get("gear") or "cruise").strip().lower()
+                out["gear"] = gear_name
+                out["active_gear"] = gear_name
+                return out
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    raw_gs = cfg.get("gear_state") if isinstance(cfg.get("gear_state"), dict) else {}
+    gear_name = str(raw_gs.get("active_gear") or raw_gs.get("default") or "cruise").strip().lower()
+    min_gear = str(raw_gs.get("min_gear") or _DEFAULT_GEAR_ORDER[0]).strip().lower()
+    max_gear = str(raw_gs.get("max_gear") or _DEFAULT_GEAR_ORDER[-1]).strip().lower()
+    return {
+        "gear": gear_name,
+        "active_gear": gear_name,
+        "min_gear": min_gear,
+        "max_gear": max_gear,
+        "scope": "org",
+        "reason": "fallback",
+        "models": {},
+    }
+
+
+def detect_repo_override_notice(
+    repo_root: Path | None,
+    *,
+    scope: str,
+) -> str | None:
+    """Return a plain-English precedence notice when global scope runs inside a repo with local overrides."""
+    if normalize_gearing_scope(scope, default="repo") != "global" or repo_root is None:
+        return None
+    override_candidates = (
+        ".ops/fractalpus.json",
+        ".ops/fractalpus.local.json",
+        ".ops/ORG_CONFIG.json",
+    )
+    found = [rel for rel in override_candidates if (repo_root / rel).is_file()]
+    if not found:
+        return None
+    files_str = ", ".join(found)
+    return (
+        f"Note: {repo_root.name} has repo-local override(s) ({files_str}) "
+        "which take priority over global defaults in this repo."
+    )
+
+
 def _extract_gear_state(
     cfg: dict[str, Any],
     gear_order: list[str],
@@ -287,21 +347,30 @@ def _extract_gear_state(
         except Exception:  # noqa: BLE001
             parsed_state = {}
 
-    default_gear = str(
-        parsed_state.get("active_gear")
-        or parsed_state.get("default")
-        or raw_gs.get("active_gear")
-        or raw_gs.get("default")
+    canonical = resolve_canonical_active_gear(cfg, gs_mod=gs_mod)
+    active_gear = str(
+        canonical.get("active_gear")
+        or canonical.get("gear")
         or (gear_order[1] if len(gear_order) > 1 else gear_order[0])
     ).strip().lower()
-    min_gear = str(parsed_state.get("min_gear") or raw_gs.get("min_gear") or gear_order[0]).strip().lower()
-    max_gear = str(parsed_state.get("max_gear") or raw_gs.get("max_gear") or gear_order[-1]).strip().lower()
+    min_gear = str(
+        canonical.get("min_gear")
+        or parsed_state.get("min_gear")
+        or raw_gs.get("min_gear")
+        or gear_order[0]
+    ).strip().lower()
+    max_gear = str(
+        canonical.get("max_gear")
+        or parsed_state.get("max_gear")
+        or raw_gs.get("max_gear")
+        or gear_order[-1]
+    ).strip().lower()
     scopes = parsed_state.get("scopes") if isinstance(parsed_state.get("scopes"), dict) else {}
 
     return {
         "auto_transmission": auto_tx,
-        "default": default_gear,
-        "active_gear": default_gear,
+        "default": active_gear,
+        "active_gear": active_gear,
         "min_gear": min_gear,
         "max_gear": max_gear,
         "scopes": dict(scopes),
@@ -999,6 +1068,10 @@ def build_model_gearing_execution_spec(
         after_gs["min_gear"] = eco_name
         after_gs["max_gear"] = high_cap
         after_models.update(_resolve_gear_models(eco_name, state))
+
+    # Preserve existing peer_sniper across all Easy Mode presets unless explicitly overridden below.
+    if raw_preset in ("auto_cruise", "overdrive_frontier", "eco_savings") and before_models.get("peer_sniper"):
+        after_models["peer_sniper"] = before_models["peer_sniper"]
 
     # Apply explicit gear/transmission overrides (used by custom and flexible callers)
     if "auto_transmission" in answers:

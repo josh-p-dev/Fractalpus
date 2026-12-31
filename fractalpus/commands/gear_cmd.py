@@ -343,6 +343,10 @@ def _resolve_gear_ledger_path(repo_arg: str | None, target: Path, cfg: dict[str,
 
 def cmd_gear_show(args: argparse.Namespace) -> int:
     """Show the active transmission gear, envelope, and safe model buckets."""
+    from fractalpus.skill_prefs.model_gearing_interview import (
+        resolve_canonical_active_gear,
+    )
+
     cli = get_cli_module()
     gs = _import_gear_shifting()
     target = cli._resolve_target_config_path(
@@ -362,7 +366,7 @@ def cmd_gear_show(args: argparse.Namespace) -> int:
         epic = scope.split(":", 1)[1]
     elif scope.startswith("path:"):
         path = scope.split(":", 1)[1]
-    resolved = gs.resolve_gear(cfg, slot=slot, epic=epic, path=path)
+    resolved = resolve_canonical_active_gear(cfg, gs_mod=gs, slot=slot, epic=epic, path=path)
     if args.json:
         print(json.dumps(resolved, indent=2, sort_keys=True))
         return 0
@@ -460,17 +464,27 @@ def _load_json_payload(
 ) -> dict[str, Any]:
     raw_text: str | None = None
     if json_str is not None:
-        raw_text = json_str
+        if json_str.startswith("@"):
+            ref = json_str[1:]
+            if ref == "-":
+                raw_text = sys.stdin.read().lstrip("\ufeff")
+            else:
+                p = Path(ref).expanduser()
+                if not p.is_file():
+                    raise ValueError(f"{label} file not found: {p}")
+                raw_text = p.read_text(encoding="utf-8-sig")
+        else:
+            raw_text = json_str
     elif file_path is not None:
         if file_path == "-":
-            raw_text = sys.stdin.read()
+            raw_text = sys.stdin.read().lstrip("\ufeff")
         else:
             p = Path(file_path).expanduser()
             if not p.is_file():
                 raise ValueError(f"{label} file not found: {p}")
             raw_text = p.read_text(encoding="utf-8-sig")
     if raw_text is None:
-        raise ValueError(f"missing {label}: pass --{label}-file or --{label}-json")
+        raise ValueError(f"missing {label}: pass --{label}-file, --{label} @<path>, or --{label}-json")
     parsed = json.loads(raw_text)
     if not isinstance(parsed, dict):
         raise TypeError(f"{label} must be a JSON object")
@@ -584,11 +598,15 @@ def cmd_gear_interview(args: argparse.Namespace) -> int:
     hub_dir = getattr(args, "hub_dir", None)
 
     answers: dict[str, Any] = {}
-    if getattr(args, "answers_json", None) is not None or getattr(args, "answers_file", None) is not None:
+    answers_inline = getattr(args, "answers", None)
+    if answers_inline is None:
+        answers_inline = getattr(args, "answers_json", None)
+    answers_file = getattr(args, "answers_file", None)
+    if answers_inline is not None or answers_file is not None:
         try:
             answers = _load_json_payload(
-                json_str=getattr(args, "answers_json", None),
-                file_path=getattr(args, "answers_file", None),
+                json_str=answers_inline,
+                file_path=answers_file,
                 label="answers",
             )
         except (ValueError, TypeError, json.JSONDecodeError, OSError) as exc:
@@ -673,14 +691,20 @@ def _prepare_target_gearing_update(
     )
     cfg = cli._read_json(target) if target.is_file() else cli._load_base_config(plugin_root)
 
+    from fractalpus.skill_prefs.model_gearing_interview import (
+        resolve_canonical_active_gear,
+    )
+
     before_models = cli._with_l3_model_defaults(cli._get_models_dict(effective_cfg))
     before_gs_raw = effective_cfg.get("gear_state") if isinstance(effective_cfg.get("gear_state"), dict) else {}
+    before_canonical = resolve_canonical_active_gear(effective_cfg, gs_mod=gs)
+    before_active = str(before_canonical.get("active_gear") or before_canonical.get("gear") or "cruise")
     before_gs = {
         "auto_transmission": bool(before_gs_raw.get("auto_transmission", True)),
-        "default": str(before_gs_raw.get("active_gear") or before_gs_raw.get("default") or "cruise"),
-        "active_gear": str(before_gs_raw.get("active_gear") or before_gs_raw.get("default") or "cruise"),
-        "min_gear": str(before_gs_raw.get("min_gear") or "eco"),
-        "max_gear": str(before_gs_raw.get("max_gear") or "overdrive"),
+        "default": before_active,
+        "active_gear": before_active,
+        "min_gear": str(before_canonical.get("min_gear") or before_gs_raw.get("min_gear") or "eco"),
+        "max_gear": str(before_canonical.get("max_gear") or before_gs_raw.get("max_gear") or "overdrive"),
     }
     before_bm = cli._merge_banned_models(effective_cfg.get("banned_models"))
 
@@ -883,9 +907,12 @@ def _resolve_enrolled_target_repos(
 
 def cmd_gear_apply_spec(args: argparse.Namespace) -> int:
     """Validate and dry-run or atomically apply a ``model-gearing`` execution spec."""
+    from fractalpus.skill_prefs.emergent_interview import inspect_project_context
     from fractalpus.skill_prefs.model_gearing_interview import (
         MODEL_TIER_KEYS,
         _compute_diff_lines,
+        build_model_gearing_execution_spec,
+        detect_repo_override_notice,
         normalize_gearing_scope,
         render_model_gearing_diff,
         render_multi_repo_gearing_table,
@@ -894,13 +921,39 @@ def cmd_gear_apply_spec(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     gs = _import_gear_shifting()
     emit_json = bool(getattr(args, "json", False))
+    repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+    cfg_path = Path(args.config).expanduser().resolve() if getattr(args, "config", None) else None
+
+    spec_inline = getattr(args, "spec", None)
+    if spec_inline is None:
+        spec_inline = getattr(args, "spec_json", None)
+    spec_file = getattr(args, "spec_file", None)
+    answers_inline = getattr(args, "answers", None)
+    answers_file = getattr(args, "answers_file", None)
 
     try:
-        spec = _load_json_payload(
-            json_str=getattr(args, "spec_json", None),
-            file_path=getattr(args, "spec_file", None),
-            label="spec",
-        )
+        if spec_inline is not None or spec_file is not None:
+            spec = _load_json_payload(
+                json_str=spec_inline,
+                file_path=spec_file,
+                label="spec",
+            )
+        elif answers_inline is not None or answers_file is not None:
+            answers = _load_json_payload(
+                json_str=answers_inline,
+                file_path=answers_file,
+                label="answers",
+            )
+            context = inspect_project_context(repo_dir)
+            spec = build_model_gearing_execution_spec(
+                context,
+                answers,
+                repo_root=repo_dir,
+                config_path=cfg_path,
+                hub_dir=getattr(args, "hub_dir", None),
+            )
+        else:
+            spec = _load_json_payload(json_str=None, file_path=None, label="spec")
     except (ValueError, TypeError, json.JSONDecodeError, OSError) as exc:
         return _emit_gear_error(str(exc), emit_json=emit_json, code=2)
 
@@ -1055,6 +1108,7 @@ def cmd_gear_apply_spec(args: argparse.Namespace) -> int:
         if refresh_flag and raw_scope == "repo":
             agents_md_updated = _refresh_agents_md_tiers(repo_dir, plan_item["after_models"])
 
+    repo_override_notice = detect_repo_override_notice(repo_dir, scope=raw_scope)
     receipt = {
         "ok": True,
         "dry_run": dry_run,
@@ -1062,6 +1116,7 @@ def cmd_gear_apply_spec(args: argparse.Namespace) -> int:
         "scope": raw_scope,
         "target_path": str(target),
         "agents_md_updated": agents_md_updated,
+        "repo_override_notice": repo_override_notice,
         "diff_lines": plan_item["diff_lines"],
         "summary_text": plan_item["summary_text"],
         "before": plan_item["before"],
@@ -1071,6 +1126,8 @@ def cmd_gear_apply_spec(args: argparse.Namespace) -> int:
         print(json.dumps(receipt, indent=2))
     else:
         print(plan_item["summary_text"])
+        if repo_override_notice:
+            print(repo_override_notice)
         if not dry_run and agents_md_updated:
             print(f"Refreshed managed model-tier summary in {repo_dir / 'AGENTS.md'}")
     return 0
@@ -1144,7 +1201,8 @@ def register_gear_parser(subparsers: argparse._SubParsersAction[argparse.Argumen
     p_g_interview.add_argument("--repo", help="Repository directory to inspect.")
     p_g_interview.add_argument("--config", help="Explicit config JSON path.")
     p_g_interview.add_argument("--hub-dir", dest="hub_dir", help="Optional multi-repo autopilot hub directory for enrolled repo discovery.")
-    p_g_interview.add_argument("--answers-json", dest="answers_json", help="Inline JSON object of prior/selected answers.")
+    p_g_interview.add_argument("--answers", dest="answers", help="Inline JSON object of prior/selected answers or @<path> (use @- for stdin).")
+    p_g_interview.add_argument("--answers-json", dest="answers_json", help="Inline JSON object of prior/selected answers (or @<path>).")
     p_g_interview.add_argument("--answers-file", dest="answers_file", help="Path to JSON file of answers (or '-' for stdin).")
     p_g_interview.add_argument("--round", choices=("1", "2", "all"), default="all", help="Interview round to emit.")
     p_g_interview.add_argument(
@@ -1166,8 +1224,11 @@ def register_gear_parser(subparsers: argparse._SubParsersAction[argparse.Argumen
         "apply-spec",
         help="Validate and dry-run or atomically apply a model-gearing execution spec.",
     )
+    p_g_apply.add_argument("--spec", dest="spec", help="Inline spec JSON object or @<path> (use @- for stdin).")
     p_g_apply.add_argument("--spec-file", dest="spec_file", help="Path to spec JSON file (or '-' for stdin).")
-    p_g_apply.add_argument("--spec-json", dest="spec_json", help="Inline spec JSON object.")
+    p_g_apply.add_argument("--spec-json", dest="spec_json", help="Inline spec JSON object (or @<path>).")
+    p_g_apply.add_argument("--answers", dest="answers", help="Inline interview answers JSON object or @<path> (compiles spec automatically).")
+    p_g_apply.add_argument("--answers-file", dest="answers_file", help="Path to interview answers JSON file (or '-' for stdin; compiles spec automatically).")
     p_g_apply.add_argument(
         "--scope",
         choices=("repo", "global", "all_enrolled"),

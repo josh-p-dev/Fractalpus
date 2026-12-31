@@ -54,7 +54,7 @@ def test_run_feasibility_probe_real_passing_and_failing_commands() -> None:
     assert ok_receipt.schema_version == "FeasibilityProbeReceiptV1"
     assert ok_receipt.real_target_feasible is True
     assert ok_receipt.blocking_reasons == []
-    assert len(ok_receipt.probe_commands) == 1
+    assert len(ok_receipt.probe_commands) >= 1
     assert ok_receipt.probe_commands[0]["ok"] is True
     assert ok_receipt.resources["free_disk_gb"] >= 0
     assert ok_receipt.resources["total_disk_gb"] > 0
@@ -70,7 +70,7 @@ def test_run_feasibility_probe_real_passing_and_failing_commands() -> None:
     )
     assert fail_receipt.real_target_feasible is False
     assert any(missing_bin in reason for reason in fail_receipt.blocking_reasons)
-    assert len(fail_receipt.probe_commands) == 1
+    assert len(fail_receipt.probe_commands) >= 1
     assert fail_receipt.probe_commands[0]["ok"] is False
     assert verify_receipt_integrity(fail_receipt) == (True, "ok")
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fractalpus.world_fabric.native_dirty_hash_bridge import compute_dirty_hash_delta
+from fractalpus.world_fabric.native_tile_cohere_bridge import check_tile_coherence
 
 VALID_SOURCES: frozenset[str] = frozenset({"uia", "som", "jev"})
 
@@ -652,6 +653,31 @@ class DirtyTileIndex:
         return bytes(output)
 
     reconstruct_frame = apply_delta
+
+    def check_tile_coherence(
+        self,
+        *,
+        previous_epoch: int | None = None,
+        prefer_blood: bool = True,
+    ) -> dict[str, Any]:
+        """Verify monotonic frame-version epoch and tile digest coherence via tile_cohere_s0."""
+        with self._lock:
+            current_epoch = self._frame_version
+            resolved_prev = current_epoch if previous_epoch is None else previous_epoch
+            tiles = [
+                {
+                    "tile_key": f"{col},{row}",
+                    "tile_epoch": current_epoch,
+                    "digest": digest,
+                }
+                for (col, row), digest in sorted(self._tile_digests.items())
+            ]
+        return check_tile_coherence(
+            current_epoch,
+            resolved_prev,
+            tiles,
+            prefer_blood=prefer_blood,
+        )
 
     def snapshot_stats(self) -> dict[str, Any]:
         """Return a thread-safe snapshot of index telemetry counters."""

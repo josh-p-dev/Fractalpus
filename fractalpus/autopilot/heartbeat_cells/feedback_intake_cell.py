@@ -8,6 +8,11 @@ from typing import Any
 
 from fractalpus.feedback.discussion_ingestor import ingest_discussions
 
+try:
+    from fractalpus.feedback import discussion_sync
+except ImportError:
+    discussion_sync = None  # type: ignore[assignment]
+
 DEFAULT_FEEDBACK_INTAKE_INTERVAL_SEC: float = 900.0
 
 
@@ -42,11 +47,29 @@ def run_feedback_intake_tick(
         if not _has_github_remote(root):
             return {"ok": True, "skipped": True, "reason": "no_github_remote"}
 
-    return ingest_discussions(
+    result = ingest_discussions(
         repo_root=root,
         dry_run=dry_run,
         fetcher=fetcher,
     )
+    if discussion_sync is not None:
+        try:
+            sync_res = discussion_sync.sync_discussions(
+                repo_root=root,
+                dry_run=dry_run,
+                fetcher=fetcher,
+            )
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
+            sync_res = {"ok": False, "error": str(exc)}
+        if isinstance(result, dict):
+            result["discussion_sync"] = sync_res
+    elif isinstance(result, dict):
+        result["discussion_sync"] = {
+            "ok": False,
+            "skipped": True,
+            "reason": "discussion_sync_unavailable",
+        }
+    return result
 
 
 __all__ = [

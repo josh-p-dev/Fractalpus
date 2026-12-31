@@ -126,9 +126,15 @@ def run_cell(payload: dict[str, Any], repo_root: Path | None = None) -> dict[str
             suggestions = vault.suggest(missing_name)
             if suggestions:
                 hint = ", ".join(suggestions)
-                msg = f"[PromptVault] Unknown @prompt:{missing_name}. Did you mean: {hint}?"
+                msg = (
+                    f"[PromptVault] Unknown @prompt:{missing_name}. "
+                    f"Did you mean: {hint}? (Manage prompts via [pp](slashCommand;pp))"
+                )
             else:
-                msg = f"[PromptVault] Unknown @prompt:{missing_name}."
+                msg = (
+                    f"[PromptVault] Unknown @prompt:{missing_name}. "
+                    f"(Manage prompts via [pp](slashCommand;pp))"
+                )
             receipt_lines.append(msg)
             context_blocks.append(msg)
 

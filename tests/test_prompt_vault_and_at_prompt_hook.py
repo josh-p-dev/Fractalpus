@@ -63,6 +63,7 @@ def test_builtin_presets_universal_and_case_insensitive() -> None:
         assert lower.scope == "builtin"
         assert lower.summary.strip()
         assert len(lower.content.strip()) > 40
+        assert "](slashCommand;" in lower.content
 
     assert get_builtin_preset("NonExistentPresetXYZ") is None
 

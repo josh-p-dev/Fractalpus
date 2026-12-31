@@ -37,6 +37,9 @@ BUILTIN_PRESETS: dict[str, PromptPreset] = {
             "and ergonomics end-to-end rather than leaving rough seams.\n"
             "- **High-leverage generality**: Build reusable, composable abstractions "
             "with clean interfaces and zero unnecessary coupling.\n"
+            "- **Invoke & pair**: Trigger via [ambition-max](slashCommand;ambition-max) "
+            "or pair with [anti-monkey-paw](slashCommand;anti-monkey-paw) and "
+            "[pcp](slashCommand;pcp) to keep the ethos anchored across compactions.\n"
         ),
     ),
     "AntiMonkeyPaw": PromptPreset(
@@ -59,6 +62,8 @@ BUILTIN_PRESETS: dict[str, PromptPreset] = {
             "and edge-case behavior; surface trade-offs explicitly.\n"
             "- **Honest reporting**: Distinguish clearly between what was designed, "
             "implemented, unit-tested, and verified end-to-end.\n"
+            "- **Invoke & pair**: Trigger via [anti-monkey-paw](slashCommand;anti-monkey-paw) "
+            "or manage reusable prompts with [pp](slashCommand;pp).\n"
         ),
     ),
     "StrictVerifier": PromptPreset(
@@ -81,6 +86,8 @@ BUILTIN_PRESETS: dict[str, PromptPreset] = {
             "states, error handling, and idempotency—not just the happy path.\n"
             "- **Zero hand-waving**: If something could not be verified live, "
             "state the exact gap and why.\n"
+            "- **Next-step triggers**: Pair with [ship](slashCommand;ship) when all "
+            "receipts are green or [pcp](slashCommand;pcp) to persist verification rules.\n"
         ),
     ),
 }

@@ -188,7 +188,10 @@ def cmd_prompt(args: Any) -> int:
     handler = getattr(args, "func", None)
     if handler is not None and handler is not cmd_prompt:
         return int(handler(args))
-    print("Usage: fractalpus prompt {list,save,show,get,delete,import,resolve,pcp} ...")
+    print(
+        "Usage: fractalpus prompt {list,save,show,get,delete,import,resolve,pcp} ... "
+        "(chat shortcuts: [pp](slashCommand;pp), [pcp](slashCommand;pcp))"
+    )
     return 1
 
 

@@ -176,7 +176,11 @@ def _dispatch_lane(ob, plan: dict[str, Any] | None, *, cold_start_card: dict[str
             raise
         cid = str(conv.get("id") or "").strip() if isinstance(conv, dict) else ""
         if cid and isinstance(cold_start_card, dict):
-            _lf()._write_cold_start_shift_card(ob, conversation_id=cid, **cold_start_card)
+            safe_card = {
+                k: v for k, v in cold_start_card.items()
+                if k not in ("conversation_id", "ob")
+            }
+            _lf()._write_cold_start_shift_card(ob, conversation_id=cid, **safe_card)
         _lf()._emit_bus_decision_effect(
             action="dispatch_lane",
             consumer_id="org_bus.lane_dispatch_consumer",
@@ -225,7 +229,11 @@ def _dispatch_lane(ob, plan: dict[str, Any] | None, *, cold_start_card: dict[str
         )
         raise
     if cid and isinstance(cold_start_card, dict):
-        _lf()._write_cold_start_shift_card(ob, conversation_id=cid, **cold_start_card)
+        safe_card = {
+            k: v for k, v in cold_start_card.items()
+            if k not in ("conversation_id", "ob")
+        }
+        _lf()._write_cold_start_shift_card(ob, conversation_id=cid, **safe_card)
     try:
         bind_pool_conversation(root, lease, cid)
     except Exception as exc:

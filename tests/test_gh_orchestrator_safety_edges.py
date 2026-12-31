@@ -100,13 +100,17 @@ class TestOrchestratorHeadroomValidation:
 
 
 class TestOrchestratorFailClosedGating:
-    def test_non_mapping_task_raises_type_error(self) -> None:
-        orch = orchestrator.GhostHandsOrchestrator()
+    def test_non_mapping_task_raises_type_error(self, tmp_path) -> None:
+        orch = orchestrator.GhostHandsOrchestrator(
+            orchestrator.OrchestratorConfig(world_state_storage_dir=str(tmp_path))
+        )
         with pytest.raises(TypeError, match="must be a mapping"):
             orch.run_multi_agent_task(["not-a-mapping"])  # type: ignore[list-item]
 
-    def test_non_mapping_context_fails_closed_without_coercion(self) -> None:
-        orch = orchestrator.GhostHandsOrchestrator()
+    def test_non_mapping_context_fails_closed_without_coercion(self, tmp_path) -> None:
+        orch = orchestrator.GhostHandsOrchestrator(
+            orchestrator.OrchestratorConfig(world_state_storage_dir=str(tmp_path))
+        )
         report = orch.run_multi_agent_task(
             [{"agent_id": "a1", "intent": "click", "target": "http://127.0.0.1:8080", "context": "bad-context"}]
         )
@@ -115,8 +119,10 @@ class TestOrchestratorFailClosedGating:
         assert report.results[0]["paused"] is True
         assert report.results[0]["rule_id"] == "MALFORMED_ACTION_DESCRIPTOR"
 
-    def test_tier_b_without_hard_wall_id_pauses_and_never_executes_agent(self) -> None:
-        orch = orchestrator.GhostHandsOrchestrator()
+    def test_tier_b_without_hard_wall_id_pauses_and_never_executes_agent(self, tmp_path) -> None:
+        orch = orchestrator.GhostHandsOrchestrator(
+            orchestrator.OrchestratorConfig(world_state_storage_dir=str(tmp_path))
+        )
         called = False
 
         def _actuator_factory(_agent_id: str):

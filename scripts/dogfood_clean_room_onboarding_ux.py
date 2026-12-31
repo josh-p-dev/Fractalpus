@@ -329,6 +329,8 @@ def check_agent_ergonomics(repo_root: Path) -> dict[str, Any]:
                     "--sniper-file",
                     "README.md",
                     "--no-worktree",
+                    "--project-id",
+                    "dogfood-clean-room-project",
                     "--repo-root",
                     str(repo_root),
                     "--output-dir",
@@ -342,6 +344,9 @@ def check_agent_ergonomics(repo_root: Path) -> dict[str, Any]:
                 patch.object(lf_real, "_resolve_lane_worktree_pool", return_value=None),
                 patch.object(lf_real, "_enforce_prelaunch_disk_guard", return_value=(True, {})),
                 patch.object(lf_real, "_provision_sniper_worktree", return_value=None),
+                patch.object(lf_real, "_route_launch_model", return_value=("test-model", {})),
+                patch.object(org_bus, "_enforce_gh_issue_binding", return_value=None, create=True),
+                patch.object(org_bus, "_enforce_peer_swarm_fairness", return_value=None, create=True),
                 patch.object(org_bus, "validate_gh_issue_binding", return_value=(True, ""), create=True),
                 patch.object(org_bus, "_validate_gh_issue_binding", return_value=(True, ""), create=True),
                 patch.object(
@@ -358,10 +363,12 @@ def check_agent_ergonomics(repo_root: Path) -> dict[str, Any]:
             else:
                 epic_val = str(ctx.get("epic_val", ""))
                 raw_issue = str(ctx.get("raw_issue", ""))
-                if epic_val != "5577" or raw_issue != "5577":
+                is_sniper = ctx.get("is_sniper")
+                if epic_val != "5577" or raw_issue != "5577" or is_sniper is not True:
                     failures.append(
-                        f"prepare_launch_one_context expected epic_val=='5577' and raw_issue=='5577' "
-                        f"without --epic, got epic_val={epic_val!r}, raw_issue={raw_issue!r}"
+                        f"prepare_launch_one_context expected epic_val=='5577', raw_issue=='5577', "
+                        f"and is_sniper is True without --epic, got epic_val={epic_val!r}, "
+                        f"raw_issue={raw_issue!r}, is_sniper={is_sniper!r}"
                     )
 
         # 3b. CLI/docs brief mentioning "browser" in boilerplate/disjointness must NOT auto-route Ghost Hands

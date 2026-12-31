@@ -767,6 +767,9 @@ def build_resurrection_plan(
         memory_sampler=memory_sampler,
         cpu_sampler=cpu_sampler,
     )
+    active_slots = {r.slot for r in healthy if r.slot}
+    if active_slots:
+        actions = [a for a in actions if not (a.slot and a.slot in active_slots)]
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return ResurrectionPlan(
         schema_version=_SCHEMA_ID,

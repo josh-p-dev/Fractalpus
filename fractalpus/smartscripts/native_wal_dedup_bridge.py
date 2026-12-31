@@ -189,7 +189,14 @@ def dedup_and_verify_wal_events(
             native_res, status = _invoke_native_wal_dedup(binary, request)
             if status == "ok" and native_res is not None:
                 malformed_total = int(native_res.get("malformed_count", 0)) + pre_malformed
-                is_valid = bool(native_res["valid"]) and pre_malformed == 0
+                mismatch_total = int(native_res.get("mismatch_count", 0))
+                conflict_total = int(native_res.get("conflict_count", 0))
+                is_valid = (
+                    bool(native_res["valid"])
+                    and malformed_total == 0
+                    and mismatch_total == 0
+                    and conflict_total == 0
+                )
                 return {
                     "ok": bool(native_res["ok"]),
                     "valid": is_valid,
@@ -200,8 +207,8 @@ def dedup_and_verify_wal_events(
                     "total_input": len(events),
                     "unique_count": len(native_res["events"]),
                     "duplicates_removed": int(native_res.get("duplicates_removed", 0)),
-                    "mismatch_count": int(native_res.get("mismatch_count", 0)),
-                    "conflict_count": int(native_res.get("conflict_count", 0)),
+                    "mismatch_count": mismatch_total,
+                    "conflict_count": conflict_total,
                     "malformed_count": malformed_total,
                     "events": native_res["events"],
                     "elapsed_ms": round((time.perf_counter() - started_at) * 1000.0, 3),

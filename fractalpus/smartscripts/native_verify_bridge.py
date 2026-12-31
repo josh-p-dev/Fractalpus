@@ -270,7 +270,12 @@ def verify_smartscript_v2_pack(
             }
             native_res, status = _invoke_native_verify(binary, request)
             if status == "ok" and native_res is not None:
-                is_verified = bool(native_res["ok"] and native_res["verified"])
+                native_schema_errors = [str(e) for e in native_res["schema_errors"]]
+                is_verified = (
+                    bool(native_res["ok"] and native_res["verified"])
+                    and not schema_errors
+                    and not native_schema_errors
+                )
                 return _make_receipt(
                     ok=is_verified,
                     verified=is_verified,
@@ -281,7 +286,7 @@ def verify_smartscript_v2_pack(
                     reason=str(native_res["reason"]),
                     expected_sha256=str(native_res.get("expected_sha256", expected_str)),
                     actual_sha256=str(native_res["actual_sha256"]),
-                    schema_errors=[str(e) for e in native_res["schema_errors"]],
+                    schema_errors=native_schema_errors or list(schema_errors),
                     started_at=started_at,
                 )
             if status == "malformed_output":

@@ -44,6 +44,7 @@ def _run_git(
     check: bool = False,
     timeout: int = 120,
 ) -> subprocess.CompletedProcess[str]:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd),
@@ -53,6 +54,7 @@ def _run_git(
         errors="replace",
         timeout=timeout,
         check=False,
+        creationflags=creationflags,
     )
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -69,6 +71,7 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
                 capture_output=True,
                 timeout=15,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
             )
         except Exception:
             try:
@@ -164,12 +167,15 @@ def _run_cmd_with_pg_kill(
         "errors": "replace",
         "env": env,
     }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-    else:
+    creationflags = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if os.name == "nt"
+        else 0
+    )
+    if os.name != "nt":
         popen_kwargs["start_new_session"] = True
-
-    proc = subprocess.Popen(argv, **popen_kwargs)
+    proc = subprocess.Popen(argv, creationflags=creationflags, **popen_kwargs)
     if stream_output:
         out_chunks: list[str] = []
         err_chunks: list[str] = []

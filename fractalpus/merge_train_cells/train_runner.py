@@ -5,7 +5,9 @@ import inspect
 import json
 import os
 import secrets
+import threading
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -88,6 +90,41 @@ def _record_merge_train_closed_loop_outcomes(
     return summary
 
 
+def _resolve_branch_shas_parallel(
+    branch_list: Sequence[str],
+    *,
+    cwd: Path,
+    run_git_fn: Callable[..., Any],
+) -> tuple[dict[str, str], list[str]]:
+    """Resolve branch commit SHAs in parallel while preserving input order."""
+    if not branch_list:
+        return {}, []
+
+    def _resolve_one(br: str) -> tuple[str, str | None]:
+        proc = run_git_fn(["rev-parse", "--verify", f"{br}^{{commit}}"], cwd=cwd, check=False)
+        if proc.returncode != 0:
+            return br, None
+        return br, proc.stdout.strip()
+
+    if len(branch_list) == 1:
+        br, sha = _resolve_one(branch_list[0])
+        if sha is None:
+            return {}, [br]
+        return {br: sha}, []
+
+    with ThreadPoolExecutor(max_workers=len(branch_list)) as pool:
+        results = list(pool.map(_resolve_one, branch_list))
+
+    branch_shas: dict[str, str] = {}
+    missing_branches: list[str] = []
+    for br, sha in results:
+        if sha is None:
+            missing_branches.append(br)
+        else:
+            branch_shas[br] = sha
+    return branch_shas, missing_branches
+
+
 def _bisect_ghprits(
     branches: list[str],
     eval_fn: Callable[[list[str]], EvalResult],
@@ -95,19 +132,32 @@ def _bisect_ghprits(
     """Isolate culprit branches via binary bisect, including 2-branch interaction failures."""
     cache: dict[tuple[str, ...], EvalResult] = {}
     trace: list[dict[str, Any]] = []
+    state_lock = threading.Lock()
 
     def check(subset: list[str]) -> bool:
         key = tuple(subset)
-        if key in cache:
-            return cache[key].passed
+        with state_lock:
+            cached = cache.get(key)
+        if cached is not None:
+            return cached.passed
         res = eval_fn(subset)
-        cache[key] = res
-        trace.append({
-            "branches": list(subset),
-            "status": "pass" if res.passed else "fail",
-            "failure_stage": res.failure_stage,
-        })
+        with state_lock:
+            cache[key] = res
+            trace.append({
+                "branches": list(subset),
+                "status": "pass" if res.passed else "fail",
+                "failure_stage": res.failure_stage,
+            })
         return res.passed
+
+    def check_pair(left: list[str], right: list[str]) -> tuple[bool, bool]:
+        """Evaluate left and right bisect halves concurrently."""
+        if len(left) == 0 or len(right) == 0:
+            return check(left), check(right)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_left = pool.submit(check, left)
+            f_right = pool.submit(check, right)
+            return f_left.result(), f_right.result()
 
     def narrow_side(target: list[str], fixed: list[str]) -> list[str]:
         """Return minimal subset of `target` that still fails when merged with `fixed`."""
@@ -115,9 +165,10 @@ def _bisect_ghprits(
             return list(target)
         mid = len(target) // 2
         left, right = target[:mid], target[mid:]
-        if not check(left + fixed):
+        left_ok, right_ok = check_pair(left + fixed, right + fixed)
+        if not left_ok:
             return narrow_side(left, fixed)
-        if not check(right + fixed):
+        if not right_ok:
             return narrow_side(right, fixed)
         # Need elements from both halves of target to trigger failure with fixed.
         min_l = narrow_side(left, right + fixed)
@@ -133,8 +184,7 @@ def _bisect_ghprits(
             return list(subset)
         mid = len(subset) // 2
         left, right = subset[:mid], subset[mid:]
-        left_ok = check(left)
-        right_ok = check(right)
+        left_ok, right_ok = check_pair(left, right)
         culprits: list[str] = []
         if not left_ok:
             culprits.extend(isolate(left, True))
@@ -252,6 +302,7 @@ def run_merge_train(
     wt_prefix = f"_train_{run_id}"
     ref_prefix = f"_train/{run_id}"
     step_counter = [0]
+    eval_lock = threading.Lock()
 
     receipt: dict[str, Any] = {
         "status": "fail",
@@ -314,14 +365,11 @@ def run_merge_train(
             return receipt
         base_sha = base_proc.stdout.strip()
 
-        missing_branches: list[str] = []
-        branch_shas: dict[str, str] = {}
-        for br in branch_list:
-            proc = run_git_fn(["rev-parse", "--verify", f"{br}^{{commit}}"], cwd=resolved_repo, check=False)
-            if proc.returncode != 0:
-                missing_branches.append(br)
-            else:
-                branch_shas[br] = proc.stdout.strip()
+        branch_shas, missing_branches = _resolve_branch_shas_parallel(
+            branch_list,
+            cwd=resolved_repo,
+            run_git_fn=run_git_fn,
+        )
         if missing_branches:
             receipt["failure_stage"] = "resolve_refs"
             receipt["culprit_branches"] = missing_branches
@@ -352,8 +400,9 @@ def run_merge_train(
         subset_results: dict[tuple[str, ...], EvalResult] = {}
 
         def eval_subset(subset: Sequence[str]) -> EvalResult:
-            idx = step_counter[0]
-            step_counter[0] += 1
+            with eval_lock:
+                idx = step_counter[0]
+                step_counter[0] += 1
             eval_kwargs: dict[str, Any] = {
                 "repo_root": resolved_repo,
                 "worktree_root": wt_root,
@@ -396,7 +445,8 @@ def run_merge_train(
                     if key not in params or params[key].kind == inspect.Parameter.POSITIONAL_ONLY:
                         eval_kwargs.pop(key, None)
             res = evaluate_subset_fn(**eval_kwargs)
-            subset_results[tuple(subset)] = res
+            with eval_lock:
+                subset_results[tuple(subset)] = res
             return res
 
         batch_res = eval_subset(branch_list)

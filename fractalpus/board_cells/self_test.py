@@ -8,6 +8,7 @@ import io
 import json
 import re
 import warnings
+from collections.abc import Callable
 from typing import Any
 
 from .audit_and_pr import _fetch_audit_data, cmd_pr_closes, format_pr_closes_lines
@@ -336,10 +337,19 @@ def _run_self_test_extended() -> None:
     assert parsed_json["lines"] == ["Fixes #100", "Fixes #101", "Fixes #103", "Fixes #104"]
 
 
+def _execute_self_test_section(name: str, fn: Callable[[], Any]) -> None:
+    """Execute one self-test section and fail closed on non-callable or non-None return."""
+    if not callable(fn):
+        raise TypeError(f"Self-test section {name!r} must be callable")
+    result = fn()
+    if result is not None:
+        raise RuntimeError(f"Self-test section {name!r} returned unexpected non-None result: {result!r}")
+
+
 def _run_self_test() -> int:
     """Run all gh_board self-test suites and print the canonical PASS receipt."""
-    _run_self_test_core()
-    _run_self_test_extended()
+    _execute_self_test_section("core", _run_self_test_core)
+    _execute_self_test_section("extended", _run_self_test_extended)
     print(
         "PASS: portable gh_board self-test verified (Jira label taxonomy including level:L3, "
         "bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, "

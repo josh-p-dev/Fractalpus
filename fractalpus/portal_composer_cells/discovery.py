@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Mapping
@@ -56,8 +57,11 @@ def discover_live_organs(
     t0 = time.perf_counter()
     root = Path(repo_root).resolve()
     resolved_ops = _resolve_ops_dir(root, ops_dir).resolve()
-    now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
-    stale_limit = max(0.0, float(stale_hours))
+    now = now_utc.astimezone(timezone.utc) if isinstance(now_utc, datetime) else datetime.now(timezone.utc)
+    if isinstance(stale_hours, bool) or not isinstance(stale_hours, (int, float)) or not math.isfinite(float(stale_hours)):
+        stale_limit = float(DEFAULT_STALE_HOURS)
+    else:
+        stale_limit = max(0.0, float(stale_hours))
 
     repo_profile = _detect_repo_profile(root, resolved_ops)
     fractalpus_cfg = _read_json_safe(resolved_ops / "fractalpus.json")
@@ -73,6 +77,8 @@ def discover_live_organs(
     desktop_count = 0
     desktop_latest: datetime | None = None
     for row in gh_rows:
+        if not isinstance(row, Mapping):
+            continue
         kind = _classify_gh_outcome_row(row)
         dt = _resolve_timestamp_from_row(row)
         if kind == "browser":
@@ -93,9 +99,9 @@ def discover_live_organs(
         "gh_daemon_path",
     )
     desk_probe: Mapping[str, Any] | None = None
-    if probe is not None and isinstance(probe.get("desktop"), Mapping):
+    if isinstance(probe, Mapping) and isinstance(probe.get("desktop"), Mapping):
         desk_probe = probe["desktop"]
-    elif probe is not None and any(k in probe for k in _flat_desk_keys):
+    elif isinstance(probe, Mapping) and any(k in probe for k in _flat_desk_keys):
         desk_probe = probe
 
     if desk_probe is not None:
@@ -169,9 +175,9 @@ def discover_live_organs(
         "cdp_live",
     )
     br_probe: Mapping[str, Any] | None = None
-    if probe is not None and isinstance(probe.get("browser"), Mapping):
+    if isinstance(probe, Mapping) and isinstance(probe.get("browser"), Mapping):
         br_probe = probe["browser"]
-    elif probe is not None and any(k in probe for k in _flat_br_keys):
+    elif isinstance(probe, Mapping) and any(k in probe for k in _flat_br_keys):
         br_probe = probe
 
     if br_probe is not None:
@@ -357,6 +363,8 @@ def discover_live_organs(
     jev_latest: datetime | None = None
     jev_models_seen: set[str] = set()
     for row in jev_rows:
+        if not isinstance(row, Mapping):
+            continue
         dt = _resolve_timestamp_from_row(row)
         jev_latest = _max_dt(jev_latest, dt)
         if str(row.get("status", "")).strip().lower() == "ok":
@@ -365,8 +373,10 @@ def discover_live_organs(
         if cost_val is None:
             cost_val = row.get("cost_usd")
         if isinstance(cost_val, (int, float)) and not isinstance(cost_val, bool):
-            jev_priced_calls += 1
-            jev_cost_total += float(cost_val)
+            cost_float = float(cost_val)
+            if math.isfinite(cost_float):
+                jev_priced_calls += 1
+                jev_cost_total += cost_float
         mname = row.get("answered_model") or row.get("model")
         if isinstance(mname, str) and mname.strip():
             jev_models_seen.add(mname.strip())

@@ -1,0 +1,90 @@
+namespace meld_sync_s0
+
+pub fn test_meld_sync_s0_live_entrypoint() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+        0u8
+    }
+}
+
+pub fn test_ok_and_quarantined_verdicts() -> u8 {
+    let ok_v = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: 2i64,
+        semantic_merge: 1i64,
+        quarantine_conflict: 0i64,
+        reject_regression: 0i64,
+        hold_needs_evidence: 0i64,
+        expected_revision: 3i64,
+        current_revision: 3i64,
+        consent_allowed: true,
+    })
+    assert(ok_v.valid)
+    assert(ok_v.status == "ok")
+    assert(ok_v.total_outcomes == 3i64)
+    assert(ok_v.next_revision == 4i64)
+
+    let q_v = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: 1i64,
+        semantic_merge: 0i64,
+        quarantine_conflict: 1i64,
+        reject_regression: 0i64,
+        hold_needs_evidence: 0i64,
+        expected_revision: 3i64,
+        current_revision: 3i64,
+        consent_allowed: true,
+    })
+    assert(q_v.valid)
+    assert(q_v.status == "quarantined")
+    assert(q_v.total_outcomes == 2i64)
+    0u8
+}
+
+pub fn test_blocked_partial_and_invalid_verdicts() -> u8 {
+    let partial_v = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: 0i64,
+        semantic_merge: 0i64,
+        quarantine_conflict: 0i64,
+        reject_regression: 1i64,
+        hold_needs_evidence: 2i64,
+        expected_revision: 0i64,
+        current_revision: 0i64,
+        consent_allowed: true,
+    })
+    assert(partial_v.valid)
+    assert(partial_v.status == "partial")
+    assert(partial_v.total_outcomes == 3i64)
+
+    let blocked_v = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: 1i64,
+        semantic_merge: 0i64,
+        quarantine_conflict: 0i64,
+        reject_regression: 0i64,
+        hold_needs_evidence: 0i64,
+        expected_revision: 1i64,
+        current_revision: 1i64,
+        consent_allowed: false,
+    })
+    assert(blocked_v.valid)
+    assert(blocked_v.status == "blocked")
+    assert(blocked_v.next_revision == 1i64)
+
+    let bad_v = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: -1i64,
+        semantic_merge: 0i64,
+        quarantine_conflict: 0i64,
+        reject_regression: 0i64,
+        hold_needs_evidence: 0i64,
+        expected_revision: 2i64,
+        current_revision: 3i64,
+        consent_allowed: true,
+    })
+    assert(!bad_v.valid)
+    assert(bad_v.status == "invalid")
+    assert(bad_v.reason_codes.len() >= 2)
+    0u8
+}

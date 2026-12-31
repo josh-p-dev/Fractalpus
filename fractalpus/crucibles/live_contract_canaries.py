@@ -110,6 +110,7 @@ def _run_hook_command(
     """Run a hooks.json command string with JSON stdin and no Windows console popup."""
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     env["FRACTALPUS_DISABLE_HOOK_DAEMON"] = "1"
     if disable_native:
         env["FRACTALPUS_DISABLE_NATIVE_HOOKS"] = "1"
@@ -532,6 +533,67 @@ def _check_cli_contract_health(repo_root: Path, timeout_s: float) -> dict[str, A
     }
 
 
+def _run_python_parity_batch(
+    repo_root: Path,
+    timeout_s: float,
+    pre_inv_payload: dict[str, Any],
+    inv1_payload: dict[str, Any],
+    pre_tool_payload: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Run all 3 Python-parity hook dispatches in one warm Python subprocess.
+
+    Eliminates 2 redundant cold Windows Python/Defender boots while preserving
+    exact schema validation and the <5000ms Tier-1 wall-time budget.
+    """
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
+    env["FRACTALPUS_DISABLE_HOOK_DAEMON"] = "1"
+    env["FRACTALPUS_DISABLE_NATIVE_HOOKS"] = "1"
+    env["PYTHONPATH"] = str(repo_root)
+
+    script = (
+        "import json, sys\n"
+        "from hooks import pre_invocation_dispatcher as pid, pre_tool_use_dispatcher as ptd\n"
+        "batch = json.loads(sys.stdin.read())\n"
+        "out = {\n"
+        "  'pre_invocation_python_parity': pid.dispatch_pre_invocation(batch['pre_inv'], allow_native=False),\n"
+        "  'invocation_num_1_debounce': pid.dispatch_pre_invocation(batch['inv1'], allow_native=False),\n"
+        "  'pre_tool_use_python_parity': ptd.dispatch_pre_tool_use(batch['pre_tool'], allow_native=False),\n"
+        "}\n"
+        "print(json.dumps(out))\n"
+    )
+    stdin_text = json.dumps(
+        {
+            "pre_inv": pre_inv_payload,
+            "inv1": inv1_payload,
+            "pre_tool": pre_tool_payload,
+        }
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            input=stdin_text,
+            check=False,
+            text=True,
+            capture_output=True,
+            cwd=str(repo_root),
+            env=env,
+            timeout=max(0.5, float(timeout_s)),
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"timeout after {timeout_s:.2f}s"
+    except OSError as exc:
+        return None, f"os error: {exc}"
+    if proc.returncode != 0:
+        return None, f"exit={proc.returncode}: {proc.stderr[:200]}"
+    parsed, parse_err = _parse_json_output(proc.stdout)
+    if parse_err is not None or not isinstance(parsed, dict):
+        return None, parse_err or f"expected dict, got {type(parsed).__name__}"
+    return parsed, None
+
+
 def run_live_contract_canaries(
     repo_root: Path | str | None = None,
     *,
@@ -548,14 +610,41 @@ def run_live_contract_canaries(
         root, timeout_s
     )
 
+    native_subtasks = [s for s in parity_subtasks if not s[3]]
+    py_subtasks = [s for s in parity_subtasks if s[3]]
+    use_warm_py_batch = len(py_subtasks) == 2
+
+    pre_inv_payload = {
+        "lastUserInput": "check status",
+        "invocationNum": 2,
+        "cwd": str(root),
+        "workspacePaths": [str(root)],
+    }
+    inv1_payload = {
+        "lastUserInput": "hello",
+        "invocationNum": 1,
+        "cwd": str(root),
+        "workspacePaths": [str(root)],
+    }
+    pre_tool_payload = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_command",
+        "tool_input": {"CommandLine": "git status"},
+        "cwd": str(root),
+    }
+
     tasks: list[tuple[str, Any]] = [
-        ("invocation_num_1_debounce", lambda: _check_invocation_num_1_debounce(root, timeout_s)),
         ("readme_copy_paste_prompts", lambda: _check_readme_copy_paste_prompts(root)),
     ]
+    if not use_warm_py_batch:
+        tasks.append(
+            ("invocation_num_1_debounce", lambda: _check_invocation_num_1_debounce(root, timeout_s))
+        )
     if include_cli:
         tasks.append(("cli_contract_health", lambda: _check_cli_contract_health(root, timeout_s)))
 
-    total_workers = max(1, len(parity_subtasks) + len(tasks))
+    active_subtasks = native_subtasks if use_warm_py_batch else parity_subtasks
+    total_workers = max(1, len(active_subtasks) + len(tasks) + (1 if use_warm_py_batch else 0))
     checks: list[dict[str, Any]] = []
     pool = ThreadPoolExecutor(max_workers=total_workers)
     try:
@@ -573,8 +662,20 @@ def run_live_contract_canaries(
                     validate_pre_inv=vpi,
                 ),
             )
-            for lbl, cmd, pl, dis, vpi in parity_subtasks
+            for lbl, cmd, pl, dis, vpi in active_subtasks
         ]
+        py_batch_fut = (
+            pool.submit(
+                _run_python_parity_batch,
+                root,
+                timeout_s,
+                pre_inv_payload,
+                inv1_payload,
+                pre_tool_payload,
+            )
+            if use_warm_py_batch
+            else None
+        )
         futures = [(cid, pool.submit(fn)) for cid, fn in tasks]
 
         if early_error is not None:
@@ -590,6 +691,69 @@ def run_live_contract_canaries(
                 except Exception as exc:  # noqa: BLE001
                     parity_receipt[lbl] = {"ok": False, "error": f"canary raised exception: {exc}"}
                     parity_errors.append(f"{lbl} raised exception: {exc}")
+
+            if py_batch_fut is not None:
+                batch_t0 = time.perf_counter()
+                try:
+                    batch_out, batch_err = py_batch_fut.result(timeout=fut_timeout)
+                except Exception as exc:  # noqa: BLE001
+                    batch_out, batch_err = None, f"canary raised exception: {exc}"
+                batch_ms = round((time.perf_counter() - batch_t0) * 1000.0, 2)
+
+                if batch_err or batch_out is None:
+                    for lbl in ("pre_invocation_python_parity", "pre_tool_use_python_parity"):
+                        parity_receipt[lbl] = {"ok": False, "error": batch_err}
+                        parity_errors.append(f"{lbl} failed: {batch_err}")
+                    checks.append(
+                        {
+                            "id": "invocation_num_1_debounce",
+                            "ok": False,
+                            "elapsed_ms": batch_ms,
+                            "detail": f"PreInvocation invocationNum=1 failed: {batch_err}",
+                            "receipt": {"error": batch_err},
+                        }
+                    )
+                else:
+                    pi_res = batch_out.get("pre_invocation_python_parity")
+                    pi_ok, pi_errs = validate_pre_invocation_hook_result(pi_res)
+                    parity_receipt["pre_invocation_python_parity"] = {
+                        "ok": pi_ok,
+                        "returncode": 0,
+                        "keys": sorted(pi_res.keys()) if isinstance(pi_res, dict) else None,
+                    }
+                    if not pi_ok:
+                        parity_errors.append(
+                            f"pre_invocation_python_parity schema invalid: {'; '.join(pi_errs)}"
+                        )
+
+                    pt_res = batch_out.get("pre_tool_use_python_parity")
+                    pt_ok = isinstance(pt_res, dict)
+                    parity_receipt["pre_tool_use_python_parity"] = {
+                        "ok": pt_ok,
+                        "returncode": 0,
+                        "keys": sorted(pt_res.keys()) if pt_ok else None,
+                    }
+                    if not pt_ok:
+                        parity_errors.append(
+                            f"pre_tool_use_python_parity invalid output: {type(pt_res).__name__}"
+                        )
+
+                    inv1_res = batch_out.get("invocation_num_1_debounce")
+                    inv1_ok, inv1_errs = validate_pre_invocation_hook_result(inv1_res)
+                    checks.append(
+                        {
+                            "id": "invocation_num_1_debounce",
+                            "ok": inv1_ok,
+                            "elapsed_ms": batch_ms,
+                            "detail": "ok" if inv1_ok else "; ".join(inv1_errs),
+                            "receipt": {
+                                "returncode": 0,
+                                "keys": sorted(inv1_res.keys()) if isinstance(inv1_res, dict) else None,
+                                "schema_valid": inv1_ok,
+                            },
+                        }
+                    )
+
             checks.append(
                 {
                     "id": "hooks_json_pre_invocation_parity",

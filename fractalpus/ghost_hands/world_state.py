@@ -175,6 +175,7 @@ class WorldStateEntry:
     expires_at: float | None
     hits: int = 0
     stale: bool = False
+    epoch: int = 0
 
     def is_expired(self, now: float | None = None) -> bool:
         """Return True if entry is expired or carries corrupted/invalid epoch timestamps."""
@@ -206,6 +207,7 @@ class WorldStateEntry:
             "expires_at": self.expires_at,
             "hits": self.hits,
             "stale": self.stale,
+            "epoch": self.epoch,
         }
 
 
@@ -294,6 +296,7 @@ class WorldStateFabric:
         self._init_schema()
 
         self._index: dict[tuple[str, str], WorldStateEntry] = {}
+        self._monotonic_epoch = 0
         self._load_index()
 
         self._total_lookups = 0
@@ -325,10 +328,21 @@ class WorldStateFabric:
                 expires_at REAL,
                 hits INTEGER NOT NULL DEFAULT 0,
                 stale INTEGER NOT NULL DEFAULT 0,
+                epoch INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (surface_key, intent)
             )
             """
         )
+        cols = {
+            row["name"]
+            for row in self._conn.execute(
+                "PRAGMA table_info(world_state_entries)"
+            ).fetchall()
+        }
+        if "epoch" not in cols:
+            self._conn.execute(
+                "ALTER TABLE world_state_entries ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0"
+            )
 
     def _load_index(self) -> None:
         rows = self._conn.execute("SELECT * FROM world_state_entries").fetchall()
@@ -377,7 +391,9 @@ class WorldStateFabric:
                 expires_at=expires_at,
                 hits=int(row["hits"]),
                 stale=bool(row["stale"]),
+                epoch=int(row["epoch"]) if "epoch" in row.keys() and row["epoch"] is not None else 0,  # noqa: SIM118
             )
+            self._monotonic_epoch = max(self._monotonic_epoch, entry.epoch)
             self._index[(entry.surface_key, entry.intent)] = entry
 
     def _ensure_agent_stats(self, agent_id: str) -> dict[str, Any]:
@@ -401,8 +417,8 @@ class WorldStateFabric:
                 surface_key, intent, target_bbox, action_spec,
                 agent_id, source_gear, confidence, pixel_delta,
                 frame_hash, metadata, created_at, updated_at,
-                expires_at, hits, stale
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                expires_at, hits, stale, epoch
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(surface_key, intent) DO UPDATE SET
                 target_bbox = excluded.target_bbox,
                 action_spec = excluded.action_spec,
@@ -415,7 +431,8 @@ class WorldStateFabric:
                 updated_at = excluded.updated_at,
                 expires_at = excluded.expires_at,
                 hits = excluded.hits,
-                stale = excluded.stale
+                stale = excluded.stale,
+                epoch = excluded.epoch
             """,
             (
                 entry.surface_key,
@@ -433,6 +450,7 @@ class WorldStateFabric:
                 entry.expires_at,
                 entry.hits,
                 1 if entry.stale else 0,
+                entry.epoch,
             ),
         )
 
@@ -444,6 +462,7 @@ class WorldStateFabric:
         *,
         agent_id: str = "default",
         max_age_s: float | None = None,
+        min_epoch: int | None = None,
     ) -> WorldStateEntry | None:
         """Look up a fresh, non-stale entry for (surface_key, intent)."""
         started = time.perf_counter()
@@ -455,6 +474,17 @@ class WorldStateFabric:
             agent_stats["lookups"] += 1
 
             entry = self._index.get(key)
+            if (
+                entry is not None
+                and min_epoch is not None
+                and (isinstance(min_epoch, bool) or entry.epoch < min_epoch)
+            ):
+                self._misses += 1
+                agent_stats["misses"] += 1
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                self._lookup_latencies_ms.append(elapsed_ms)
+                return None
+
             invalid = False
             if entry is not None and (
                 entry.stale
@@ -519,6 +549,7 @@ class WorldStateFabric:
         frame_hash: str | None = None,
         metadata: Mapping[str, Any] | None = None,
         ttl_s: float | None = None,
+        epoch: int | None = None,
     ) -> WorldStateEntry:
         """Persist a newly discovered UI target and index it for Gear-0 lookup."""
         now = time.time()
@@ -538,6 +569,17 @@ class WorldStateFabric:
 
         with self._lock:
             existing = self._index.get((surface_key, intent))
+            if epoch is not None:
+                if isinstance(epoch, bool) or not isinstance(epoch, int):
+                    raise TypeError(f"epoch must be an int, got {type(epoch).__name__}")
+                if existing is not None and not existing.stale and epoch < existing.epoch:
+                    self._invalidations += 1
+                    return existing
+                next_epoch = epoch
+                self._monotonic_epoch = max(self._monotonic_epoch, next_epoch)
+            else:
+                self._monotonic_epoch += 1
+                next_epoch = self._monotonic_epoch
             created_at = existing.created_at if existing is not None else now
             entry = WorldStateEntry(
                 surface_key=surface_key,
@@ -555,6 +597,7 @@ class WorldStateFabric:
                 expires_at=expires_at,
                 hits=0,
                 stale=False,
+                epoch=next_epoch,
             )
             self._index[(surface_key, intent)] = entry
             self._persist_entry(entry)
@@ -739,6 +782,7 @@ class WorldStateFabric:
         pixel_delta: float = 0.0,
         metadata: Mapping[str, Any] | None = None,
         ttl_s: float | None = None,
+        epoch: int | None = None,
     ) -> WorldStateEntry:
         """Broadcast a packed read-only UIA/Jev Vision grounding snapshot for cross-agent reuse."""
         packed = [dict(item) for item in elements]
@@ -757,6 +801,7 @@ class WorldStateFabric:
             frame_hash=frame_hash,
             metadata=meta,
             ttl_s=ttl_s,
+            epoch=epoch,
         )
 
     def lookup_grounding_snapshot(
@@ -767,6 +812,7 @@ class WorldStateFabric:
         agent_id: str = "default",
         max_age_s: float | None = None,
         max_pixel_delta: float | None = None,
+        min_epoch: int | None = None,
     ) -> dict[str, Any] | None:
         """Look up a fresh packed grounding snapshot with staleness gating."""
         entry = self.lookup(
@@ -775,6 +821,7 @@ class WorldStateFabric:
             frame_hash=frame_hash,
             agent_id=agent_id,
             max_age_s=max_age_s,
+            min_epoch=min_epoch,
         )
         if entry is None:
             return None
@@ -801,6 +848,7 @@ class WorldStateFabric:
             "pixel_delta": entry.pixel_delta,
             "updated_at": entry.updated_at,
             "hits": entry.hits,
+            "epoch": entry.epoch,
             "reused": True,
         }
 

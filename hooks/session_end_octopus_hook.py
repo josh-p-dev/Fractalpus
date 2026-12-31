@@ -1164,7 +1164,8 @@ def _phase_memory_rollup(
     }
     _atomic_write_json(rollup_path, rollup_doc)
 
-    if not _budget_exceeded(deadline):
+    has_delta = bool(tier_a_promoted or tier_b_queued or scars_harvested)
+    if has_delta and not _budget_exceeded(deadline):
         pheromone_rec = {
             "schema_version": "1.0",
             "organ": ORGAN_NAME,
@@ -1177,7 +1178,7 @@ def _phase_memory_rollup(
             "tier_a_promoted": tier_a_promoted,
             "tier_b_queued": tier_b_queued,
             "scars_harvested": scars_harvested,
-            "valid_from_utc": valid_from,
+            "valid_from_utc": now_iso,
             "observed_at_utc": now_iso,
             "ts_utc": now_iso,
         }

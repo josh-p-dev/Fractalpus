@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import math
+import os
 from pathlib import Path
 
 import pytest
@@ -69,7 +70,7 @@ def test_find_gh_cli_rejects_null_bytes_in_path_override() -> None:
 def test_find_gh_cli_discovers_synthetic_executable_via_path_override(tmp_path: Path) -> None:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    exe_name = "gh.exe"
+    exe_name = "gh.exe" if os.name == "nt" else "gh"
     exe_path = fake_bin / exe_name
     exe_path.write_bytes(b"#!/bin/sh\necho gh\n")
     exe_path.chmod(0o755)

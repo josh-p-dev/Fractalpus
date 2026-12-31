@@ -551,19 +551,22 @@ def terminate_process_tree(
     if pid_int == os.getpid():
         return False, "refused_self_pid"
 
+    parsed_timeout = _to_finite_float(timeout)
+    timeout_val = max(0.0, parsed_timeout) if parsed_timeout is not None else 5.0
+
     target_platform = platform if platform is not None else sys.platform
     if target_platform == "win32":
         cmd = ["taskkill", "/F", "/T", "/PID", str(pid_int)]
         detail: str | None = None
         try:
             if runner_fn is not None:
-                result = runner_fn(cmd, timeout=timeout)
+                result = runner_fn(cmd, timeout=timeout_val)
             else:
                 result = subprocess.run(
                     cmd,
                     capture_output=True,
                     text=True,
-                    timeout=timeout,
+                    timeout=timeout_val,
                     check=False,
                     **windows_silent_subprocess_kwargs(platform="win32"),
                 )
@@ -622,7 +625,7 @@ def terminate_process_tree(
     except OSError as exc:
         return False, str(exc)
 
-    deadline = time.monotonic() + max(0.0, float(timeout))
+    deadline = time.monotonic() + timeout_val
     while time.monotonic() < deadline:
         if not is_pid_alive(pid_int, platform=target_platform):
             return True, None
@@ -1206,15 +1209,20 @@ def resolve_gh_timeout_seconds(
     if override is not None and override > 0.0:
         return override
 
+    raw_base = _to_finite_float(cfg.base_timeout_sec)
+    base_sec = raw_base if raw_base is not None and raw_base > 0.0 else DEFAULT_GH_TIMEOUT_BASE_SEC
+    raw_floor = _to_finite_float(cfg.load_floor_sec)
+    floor_sec = raw_floor if raw_floor is not None and raw_floor > 0.0 else DEFAULT_GH_TIMEOUT_LOAD_FLOOR_SEC
+
     if isinstance(backpressure, Mapping):
         cpu_percent = _to_finite_float(backpressure.get("cpu_percent"))
         free_ram_gb = _to_finite_float(backpressure.get("free_ram_gb"))
         cpu_high = cpu_percent is not None and cpu_percent >= cfg.cpu_load_threshold
         ram_low = free_ram_gb is not None and free_ram_gb < cfg.ram_headroom_gb
         if cpu_high or ram_low:
-            return max(cfg.base_timeout_sec, cfg.load_floor_sec)
+            return max(base_sec, floor_sec)
 
-    return cfg.base_timeout_sec
+    return base_sec
 
 
 # ---------------------------------------------------------------------------
@@ -1246,7 +1254,10 @@ def inspect_autopilot_health(
 ) -> DaemonHealthReport:
     """Inspect autopilot daemon state file, PID liveness, and heartbeat freshness."""
     state_path = Path(repo_root) / DAEMON_STATE_REL_PATH
-    now = float(now_epoch) if now_epoch is not None else time.time()
+    now_parsed = _to_finite_float(now_epoch)
+    now = now_parsed if now_parsed is not None else time.time()
+    threshold_parsed = _to_finite_float(stale_threshold_sec)
+    stale_threshold_sec = threshold_parsed if threshold_parsed is not None and threshold_parsed >= 0.0 else DEFAULT_STALE_THRESHOLD_SEC
     alive_checker = pid_alive_fn if pid_alive_fn is not None else is_pid_alive
 
     data, err = _read_json_dict(state_path)
@@ -1544,7 +1555,8 @@ def emit_endurance_health_receipt(
 ) -> EnduranceHealthReceipt:
     """Compute and optionally persist an EnduranceHealthReceipt for overnight monitoring."""
     root = Path(repo_root)
-    now = float(now_epoch) if now_epoch is not None else time.time()
+    now_parsed = _to_finite_float(now_epoch)
+    now = now_parsed if now_parsed is not None else time.time()
     report = health if health is not None else inspect_autopilot_health(root, now_epoch=now)
     state = watchdog_state if watchdog_state is not None else load_watchdog_state(root)
 
@@ -1639,7 +1651,10 @@ def ensure_autopilot_alive(
 ) -> dict[str, Any]:
     """Reclaim expired leases and ensure the autopilot daemon is alive with backoff/circuit-breaker."""
     root = Path(repo_root)
-    now = float(now_epoch) if now_epoch is not None else time.time()
+    now_parsed = _to_finite_float(now_epoch)
+    now = now_parsed if now_parsed is not None else time.time()
+    window_parsed = _to_finite_float(window_sec)
+    safe_window = max(0.0, window_parsed) if window_parsed is not None else DEFAULT_WINDOW_SEC
     quarantined_states: list[StateQuarantineReceipt] = []
     if not dry_run:
         quarantined_states = rescue_corrupt_daemon_states(root, now_epoch=now)
@@ -1693,7 +1708,7 @@ def ensure_autopilot_alive(
         return result
 
     # Prune restart timestamps outside rolling window
-    state.restart_timestamps = [ts for ts in state.restart_timestamps if (now - ts) <= window_sec]
+    state.restart_timestamps = [ts for ts in state.restart_timestamps if (now - ts) <= safe_window]
 
     if len(state.restart_timestamps) >= max_restarts_per_window:
         state.circuit_open = True
@@ -1764,7 +1779,15 @@ def ensure_autopilot_alive(
             "watchdog_state": state.to_dict(),
         }
 
-    backoff_sec = min(float(backoff_max_sec), float(backoff_base_sec) * (2 ** state.consecutive_failures))
+    safe_base = _to_finite_float(backoff_base_sec)
+    safe_max = _to_finite_float(backoff_max_sec)
+    base_val = max(0.0, safe_base) if safe_base is not None else DEFAULT_BACKOFF_BASE_SEC
+    max_val = max(0.0, safe_max) if safe_max is not None else DEFAULT_BACKOFF_MAX_SEC
+    try:
+        scaled = base_val * (2 ** state.consecutive_failures)
+    except OverflowError:
+        scaled = max_val
+    backoff_sec = max_val if not math.isfinite(scaled) else min(max_val, scaled)
     cmd = (
         [str(part) for part in respawn_cmd]
         if respawn_cmd is not None

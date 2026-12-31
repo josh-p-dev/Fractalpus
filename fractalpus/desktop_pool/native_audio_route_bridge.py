@@ -64,9 +64,10 @@ def classify_audio_route_reason(entry: dict[str, Any]) -> str:
     endpoint = str(entry.get("endpoint_id", ""))
     if expected_endpoint and endpoint != expected_endpoint:
         return "endpoint_mismatch"
-    if int(entry.get("sample_rate_hz", 0)) == 0:
+    if int(entry.get("sample_rate_hz", 0)) <= 0:
         return "invalid_sample_rate"
-    if int(entry.get("volume_pct", 0)) > 100:
+    volume_pct = int(entry.get("volume_pct", 0))
+    if volume_pct < 0 or volume_pct > 100:
         return "invalid_volume"
     if bool(entry.get("muted", False)):
         return "muted"

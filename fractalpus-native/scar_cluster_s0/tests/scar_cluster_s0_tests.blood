@@ -29,3 +29,67 @@ test "scar_cluster_s0_dispatch_cluster_and_noise" {
     assert(resp.cluster_count == 1u64)
     assert(resp.clusters[0].count == 2u64)
 }
+
+test "scar_cluster_s0_prose_noise_filtering_matrix" {
+    assert(is_prose_noise(""))
+    assert(is_prose_noise("   \t\n  "))
+    assert(is_prose_noise("# Markdown heading"))
+    assert(is_prose_noise("> quoted prose note"))
+    assert(is_prose_noise("---"))
+    assert(is_prose_noise("ok done"))
+    assert(is_prose_noise("Just a routine status update with no failure markers."))
+
+    assert(!is_prose_noise("ValueError: invalid configuration"))
+    assert(!is_prose_noise("Unhandled Exception in worker"))
+    assert(!is_prose_noise("Command failed with exit=2"))
+    assert(!is_prose_noise("Traceback (most recent call last):"))
+    assert(!is_prose_noise("thread main panicked at line 10"))
+    assert(!is_prose_noise("operation timeout after 500ms"))
+    assert(!is_prose_noise("errno 13 permission denied"))
+    assert(!is_prose_noise("module not found in path"))
+    assert(!is_prose_noise("assertion failed: x == y"))
+}
+
+test "scar_cluster_s0_severity_stratification_and_determinism" {
+    let items: Vec<ScarInput> = [
+        ScarInput { id: "c1", text: "panic at 0x0010 line 12: boom", file: "a.blood", error_signature: "" },
+        ScarInput { id: "c2", text: "TimeoutError: wait 30s exceeded", file: "b.blood", error_signature: "" },
+        ScarInput { id: "c3", text: "panic at 0x00ff line 99: boom", file: "c.blood", error_signature: "" },
+        ScarInput { id: "c4", text: "ignored benign note about release", file: "d.blood", error_signature: "errno 13 permission denied" },
+    ]
+    let resp1 = cluster_scars(items)
+    let resp2 = cluster_scars(items)
+    assert(resp1.ok)
+    assert(resp1.total_input == 4u64)
+    assert(resp1.noise_filtered == 0u64)
+    assert(resp1.cluster_count == 3u64)
+    assert(resp1.clusters[0].count == 2u64)
+    assert(resp1.clusters[0].cluster_id == resp2.clusters[0].cluster_id)
+    assert(resp1.clusters[0].signature == resp2.clusters[0].signature)
+    assert(resp1.clusters[1].count == 1u64)
+    assert(resp1.clusters[2].count == 1u64)
+    assert(resp1.clusters[2].ids[0] == "c4")
+}
+
+test "scar_cluster_s0_empty_and_edge_inputs" {
+    let empty: Vec<ScarInput> = []
+    let resp_empty = cluster_scars(empty)
+    assert(resp_empty.ok)
+    assert(resp_empty.total_input == 0u64)
+    assert(resp_empty.noise_filtered == 0u64)
+    assert(resp_empty.cluster_count == 0u64)
+
+    assert(normalize_error_signature("") == "")
+    assert(normalize_error_signature("   ") == "")
+    assert(normalize_error_signature("src\\mod\\file.py:42") == "src/mod/file.py:<n>")
+
+    let all_noise: Vec<ScarInput> = [
+        ScarInput { id: "n1", text: "", file: "", error_signature: "" },
+        ScarInput { id: "n2", text: "# only a comment", file: "", error_signature: "" },
+    ]
+    let resp_noise = cluster_scars(all_noise)
+    assert(resp_noise.ok)
+    assert(resp_noise.total_input == 2u64)
+    assert(resp_noise.noise_filtered == 2u64)
+    assert(resp_noise.cluster_count == 0u64)
+}

@@ -26,3 +26,101 @@ test "pheromone_decay_s0_unknown_command" {
     }
     assert(code == 2u8)
 }
+
+test "pheromone_decay_s0_half_life_ttl_and_boundaries" {
+    let w0 = decay_weight(1.0, 0.0, 30.0)
+    assert(std.f64.abs(w0 - 1.0) < 1e-9)
+
+    let wneg = decay_weight(0.8, -10.0, 30.0)
+    assert(std.f64.abs(wneg - 0.8) < 1e-9)
+
+    let w1 = decay_weight(1.0, 30.0, 30.0)
+    assert(std.f64.abs(w1 - 0.5) < 1e-9)
+
+    let w3 = decay_weight(1.0, 90.0, 30.0)
+    assert(std.f64.abs(w3 - 0.125) < 1e-9)
+
+    let wlarge = decay_weight(1.0, 3000.0, 30.0)
+    assert(wlarge >= 0.0)
+    assert(wlarge < 1e-12)
+}
+
+test "pheromone_decay_s0_deterministic_tie_break_and_pruning" {
+    let batch = DecayBatchInput {
+        entries: [
+            DecayEntryInput {
+                id: "zeta",
+                weight: 1.0,
+                age_s: 60.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.5,
+                kind: "attract",
+            },
+            DecayEntryInput {
+                id: "alpha",
+                weight: 1.0,
+                age_s: 60.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.5,
+                kind: "attract",
+            },
+            DecayEntryInput {
+                id: "expired",
+                weight: 1.0,
+                age_s: 6000.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.01,
+                kind: "repel",
+            },
+        ],
+    }
+    let receipt = evaluate_batch(batch)
+    assert(receipt.ok)
+    assert(receipt.evaluated == 3u64)
+    assert(receipt.pruned == 1u64)
+    assert(receipt.active.len() == 2u64)
+    assert(receipt.active[0u64].id == "alpha")
+    assert(receipt.active[1u64].id == "zeta")
+}
+
+test "pheromone_decay_s0_empty_and_invalid_inputs" {
+    let empty_receipt = evaluate_batch(DecayBatchInput { entries: [] })
+    assert(empty_receipt.ok)
+    assert(empty_receipt.evaluated == 0u64)
+    assert(empty_receipt.pruned == 0u64)
+    assert(empty_receipt.active.len() == 0u64)
+
+    let bad_hl = evaluate_batch(DecayBatchInput {
+        entries: [
+            DecayEntryInput {
+                id: "neg-hl",
+                weight: 1.0,
+                age_s: 5.0,
+                half_life_s: -1.0,
+                floor_threshold: 0.1,
+                kind: "attract",
+            },
+        ],
+    })
+    assert(!bad_hl.ok)
+    assert(bad_hl.error == "invalid_half_life")
+
+    let bad_id = evaluate_batch(DecayBatchInput {
+        entries: [
+            DecayEntryInput {
+                id: "   ",
+                weight: 1.0,
+                age_s: 5.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.1,
+                kind: "attract",
+            },
+        ],
+    })
+    assert(!bad_id.ok)
+    assert(bad_id.error == "empty_id")
+
+    let bad_json = evaluate_batch_json("{not json")
+    assert(!bad_json.ok)
+    assert(bad_json.error == "malformed_json")
+}

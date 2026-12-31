@@ -1,0 +1,401 @@
+namespace scar_cluster_s0
+
+@derive(std.Json)
+pub struct ScarInput {
+    pub id: str = ""
+    pub text: str = ""
+    pub file: str = ""
+    pub error_signature: str = ""
+}
+
+@derive(std.Json)
+pub struct ScarCluster {
+    pub cluster_id: str = ""
+    pub signature: str = ""
+    pub count: u64 = 0
+    pub representative: str = ""
+    pub ids: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub op: str = ""
+    pub text: str = ""
+    pub scars: Vec<ScarInput>
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool = false
+    pub backend: str = "native_blood_s0"
+    pub error: str = ""
+    pub error_code: str = ""
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool = true
+    pub backend: str = "native_blood_s0"
+    pub engine: str = "scar_cluster_s0"
+    pub version: str = "0.1.0"
+}
+
+@derive(std.Json)
+pub struct NoiseResponse {
+    pub ok: bool = true
+    pub backend: str = "native_blood_s0"
+    pub is_noise: bool = false
+}
+
+@derive(std.Json)
+pub struct NormalizeResponse {
+    pub ok: bool = true
+    pub backend: str = "native_blood_s0"
+    pub signature: str = ""
+    pub cluster_id: str = ""
+}
+
+@derive(std.Json)
+pub struct ClusterResponse {
+    pub ok: bool = true
+    pub backend: str = "native_blood_s0"
+    pub total_input: u64 = 0
+    pub noise_filtered: u64 = 0
+    pub cluster_count: u64 = 0
+    pub clusters: Vec<ScarCluster>
+}
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false
+        backend: "native_blood_s0"
+        error: msg.clone()
+        error_code: code.clone()
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) { b + 32u8 } else { b }
+}
+
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let i: u64 = 0
+    while (i < s.len()) {
+        h = (h ^ (s.byte(i) as u64)) * prime
+        i += 1
+    }
+    h
+}
+
+pub fn is_prose_noise(text: str) -> bool {
+    let trimmed = text.trim()
+    if (trimmed.is_empty()) {
+        return true
+    }
+    if (trimmed.starts_with("#") || trimmed.starts_with(">") || trimmed.starts_with("---")) {
+        return true
+    }
+    let lower = trimmed.to_ascii_lower()
+    if (lower.contains("error")
+        || lower.contains("exception")
+        || lower.contains("failed")
+        || lower.contains("traceback")
+        || lower.contains("panic")
+        || lower.contains("timeout")
+        || lower.contains("exit=")
+        || lower.contains("errno")
+        || lower.contains("permission")
+        || lower.contains("not found")
+        || lower.contains("assert")) {
+        return false
+    }
+    if (trimmed.len() < 12u64) {
+        return true
+    }
+    true
+}
+
+pub fn normalize_error_signature(raw: str) -> str {
+    let s = raw.trim().to_ascii_lower()
+    if (s.is_empty()) {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let prev_ws = false
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = lower_ascii_byte(s.byte(i))
+        // Collapse ASCII whitespace
+        if (is_ascii_ws(b)) {
+            if (!prev_ws && out.len() > 0u64) {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+            i += 1
+            continue
+        }
+        // Replace hex literals 0x... with <hex>
+        if (b == 48u8 && i + 1u64 < s.len() && lower_ascii_byte(s.byte(i + 1u64)) == 120u8) {
+            let j = i + 2u64
+            while (j < s.len() && is_ascii_hex(s.byte(j))) {
+                j += 1
+            }
+            if (j > i + 2u64) {
+                out.push_str("<hex>")
+                prev_ws = false
+                i = j
+                continue
+            }
+        }
+        // Replace runs of digits (line numbers, timestamps, PIDs) with <n>
+        if (is_ascii_digit(b)) {
+            let j = i
+            while (j < s.len() && is_ascii_digit(s.byte(j))) {
+                j += 1
+            }
+            out.push_str("<n>")
+            prev_ws = false
+            i = j
+            continue
+        }
+        // Normalize backslashes to forward slashes
+        if (b == 92u8) {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(b)
+        }
+        prev_ws = false
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+pub fn cluster_scars(items: Vec<ScarInput>) -> ClusterResponse {
+    let total: u64 = items.len()
+    let noise_filtered: u64 = 0
+    let clusters: Vec<ScarCluster> = []
+
+    let i: u64 = 0
+    while (i < items.len()) {
+        let item = items[i]
+        let source = if (!item.error_signature.trim().is_empty()) {
+            item.error_signature.clone()
+        } else {
+            item.text.clone()
+        }
+        if (is_prose_noise(source)) {
+            noise_filtered += 1
+            i += 1
+            continue
+        }
+        let sig = normalize_error_signature(source)
+        if (sig.is_empty()) {
+            noise_filtered += 1
+            i += 1
+            continue
+        }
+        let cid = "sc-${fnv1a_64(sig)}"
+        let found = false
+        let k: u64 = 0
+        while (k < clusters.len()) {
+            if (clusters[k].signature == sig) {
+                clusters[k].count += 1
+                if (!item.id.trim().is_empty()) {
+                    clusters[k].ids.push(item.id.clone())
+                }
+                found = true
+                break
+            }
+            k += 1
+        }
+        if (!found) {
+            let ids: Vec<str> = []
+            if (!item.id.trim().is_empty()) {
+                ids.push(item.id.clone())
+            }
+            clusters.push(ScarCluster {
+                cluster_id: cid
+                signature: sig
+                count: 1u64
+                representative: source.trim().clone()
+                ids: ids
+            })
+        }
+        i += 1
+    }
+
+    ClusterResponse {
+        ok: true
+        backend: "native_blood_s0"
+        total_input: total
+        noise_filtered: noise_filtered
+        cluster_count: clusters.len()
+        clusters: clusters
+    }
+}
+
+priv fn parse_request_json(raw: str) -> Option<Request> {
+    match (try std.json.decode<Request>(raw)) {
+        .Ok(req) => .Some(req)
+        .Err(_) => .None
+    }
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("scar_cluster_s0 0.1.0\n")?
+            return 0
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1 < args.len()) {
+            input_path = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let req_opt = parse_request_json(raw_json)
+        let req = if (req_opt is .Some(r)) {
+            r
+        } else {
+            return write_err("INVALID_JSON", "failed to decode request JSON")?
+        }
+
+        if (req.op == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true
+                backend: "native_blood_s0"
+                engine: "scar_cluster_s0"
+                version: "0.1.0"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "is_noise") {
+            let out = std.json.encode(NoiseResponse {
+                ok: true
+                backend: "native_blood_s0"
+                is_noise: is_prose_noise(req.text)
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "normalize") {
+            let sig = normalize_error_signature(req.text)
+            let out = std.json.encode(NormalizeResponse {
+                ok: true
+                backend: "native_blood_s0"
+                signature: sig.clone()
+                cluster_id: "sc-${fnv1a_64(sig)}"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "cluster") {
+            let out = std.json.encode(cluster_scars(req.scars))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else {
+            write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
+        }
+    } else {
+        write_err("IO_ERROR", "failed to read input")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_prose_noise_filter" {
+    assert(is_prose_noise(""))
+    assert(is_prose_noise("# Section heading"))
+    assert(is_prose_noise("Just a friendly status update about today."))
+    assert(!is_prose_noise("TimeoutError: operation timed out after 30s"))
+    assert(!is_prose_noise("Command failed with exit=1"))
+}
+
+test "test_normalize_error_signature" {
+    let a = normalize_error_signature("Error at 0x7fff12ab line 42: failed")
+    let b = normalize_error_signature("Error at 0xdeadbeef line 99: failed")
+    assert(a == b)
+}
+
+test "test_cluster_scars_deterministic" {
+    let items: Vec<ScarInput> = [
+        ScarInput { id: "s1", text: "# header note", file: "", error_signature: "" },
+        ScarInput { id: "s2", text: "Error line 10 at 0x1a2b: connection timeout", file: "", error_signature: "" },
+        ScarInput { id: "s3", text: "Error line 25 at 0x9f00: connection timeout", file: "", error_signature: "" },
+    ]
+    let resp = cluster_scars(items)
+    assert(resp.ok)
+    assert(resp.total_input == 3u64)
+    assert(resp.noise_filtered == 1u64)
+    assert(resp.cluster_count == 1u64)
+    assert(resp.clusters[0].count == 2u64)
+}
+
+test "test_cli_live_entrypoint" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -59,12 +60,27 @@ def _count_leaks(repo_root: Path, wt_prefix: str, ref_prefix: str) -> tuple[int,
     return leaked_wt, leaked_refs
 
 
+def _has_non_finite(value: Any) -> bool:
+    """Return True if value contains any NaN or Inf float recursively."""
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, dict):
+        return any(_has_non_finite(k) or _has_non_finite(v) for k, v in value.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_has_non_finite(item) for item in value)
+    return False
+
+
 def evaluate_crosscheck_gate(
     crosscheck_result: dict[str, Any],
     *,
     policy: str = "advisory",
 ) -> tuple[bool, str | None]:
     """Evaluate a behavioral crosscheck result under the configured policy."""
+    if not isinstance(crosscheck_result, dict):
+        return (False, "invalid_crosscheck_result_type")
+    if _has_non_finite(crosscheck_result):
+        return (False, "non_finite_crosscheck_value")
     if policy == "advisory":
         return (True, None)
     verdict = crosscheck_result.get("verdict")
@@ -141,7 +157,7 @@ def _append_routing_ledger_receipt(repo_root: Path, entry: dict[str, Any]) -> No
     try:
         ledger_path = repo_root / ".ops" / "routing_ledger.jsonl"
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(entry, sort_keys=True) + "\n"
+        payload = json.dumps(entry, sort_keys=True, allow_nan=False) + "\n"
         with ledger_path.open("a", encoding="utf-8") as fh:
             fh.write(payload)
     except Exception:
@@ -193,8 +209,25 @@ def _run_behavioral_crosscheck(
             },
         )
 
-    if len(branches) < 2:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         out: dict[str, Any] = {
+            "enabled": True,
+            "verdict": "inconclusive_env_error",
+            "inconclusive_reason": "invalid crosscheck timeout",
+            "policy": crosscheck_policy,
+            "passed": False,
+            "pairs_checked": 0,
+            "checked_pairs": [],
+            "pair_verdicts": [],
+            "jev_live": False,
+            "ranking_mode": "deterministic_fallback",
+            "ranking_fallback_reason": "ranking_fallback",
+        }
+        _emit_ledger(out)
+        return out
+
+    if len(branches) < 2:
+        out = {
             "enabled": True,
             "verdict": "no_interaction_in_probes",
             "policy": crosscheck_policy,
@@ -277,7 +310,8 @@ def _run_behavioral_crosscheck(
             return 3
         return 2
 
-    pairs = list(itertools.combinations(branches, 2))
+    sorted_branches = sorted(branches)
+    pairs = list(itertools.combinations(sorted_branches, 2))
     pair_verdicts: list[dict[str, Any]] = []
     best_rank: int | None = None
     best_raw: dict[str, Any] = {}
@@ -342,7 +376,40 @@ def _run_behavioral_crosscheck(
             _emit_ledger(out)
             return out
 
-        pair_raw = pair_res if isinstance(pair_res, dict) else {}
+        if not isinstance(pair_res, dict) or _has_non_finite(pair_res):
+            reason_msg = (
+                "malformed crosscheck result"
+                if not isinstance(pair_res, dict)
+                else "non-finite value in crosscheck result"
+            )
+            pair_verdicts.append(
+                {
+                    "branch_a": branch_a,
+                    "branch_b": branch_b,
+                    "verdict": "inconclusive_env_error",
+                    "passed": False,
+                    "jev_live": False,
+                    "ranking_mode": "error",
+                    "ranking_fallback_reason": "ranking_fallback",
+                }
+            )
+            out = {
+                "enabled": True,
+                "verdict": "inconclusive_env_error",
+                "inconclusive_reason": reason_msg,
+                "policy": crosscheck_policy,
+                "passed": False,
+                "jev_live": False,
+                "ranking_mode": "error",
+                "ranking_fallback_reason": "ranking_fallback",
+                "pairs_checked": len(pair_verdicts),
+                "checked_pairs": [list(p) for p in pairs[: len(pair_verdicts)]],
+                "pair_verdicts": pair_verdicts,
+            }
+            _emit_ledger(out)
+            return out
+
+        pair_raw = pair_res
         if not jev_cfg["configured"]:
             pair_jev_live, pair_ranking_mode, pair_reason = (
                 False,

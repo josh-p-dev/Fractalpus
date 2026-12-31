@@ -5,9 +5,10 @@ from __future__ import annotations
 import contextlib
 import datetime as _dt
 import json
-from typing import Any, Callable, Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 
-from . import _common
+from . import _common, audit_and_pr
 from ._common import STANDARD_LABELS, get_facade_module, graphql
 from .audit_and_pr import cmd_audit
 from .cli import _build_parser
@@ -43,19 +44,27 @@ from .wave_plan import cmd_apply_plan, collect_plan_labels, ensure_plan_labels
 @contextlib.contextmanager
 def _patch_run_gh(fn: Callable[..., str]) -> Iterator[None]:
     """Patch run_gh on both _common and the facade module (if bound)."""
+    if not callable(fn):
+        raise TypeError("run_gh patch target must be callable")
     facade = get_facade_module()
     orig_common = _common.run_gh
+    has_audit_attr = hasattr(audit_and_pr, "run_gh")
+    orig_audit = audit_and_pr.run_gh if has_audit_attr else None
     has_facade_attr = facade is not None and hasattr(facade, "run_gh")
-    orig_facade = getattr(facade, "run_gh") if has_facade_attr else None
+    orig_facade = facade.run_gh if has_facade_attr else None
     _common.run_gh = fn  # type: ignore[assignment]
+    if has_audit_attr:
+        audit_and_pr.run_gh = fn
     if has_facade_attr and facade is not None:
-        setattr(facade, "run_gh", fn)
+        facade.run_gh = fn
     try:
         yield
     finally:
         _common.run_gh = orig_common  # type: ignore[assignment]
+        if has_audit_attr:
+            audit_and_pr.run_gh = orig_audit
         if has_facade_attr and facade is not None:
-            setattr(facade, "run_gh", orig_facade)
+            facade.run_gh = orig_facade
 
 
 def _run_self_test_core() -> None:

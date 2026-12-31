@@ -73,15 +73,23 @@ def ensure_plan_labels(
     runner=None,
 ) -> dict[str, Any]:
     """Verify (and optionally idempotently create) every label required by a wave plan."""
+    if not isinstance(repo, str) or not repo.strip():
+        raise ValueError("repo must be a non-empty string")
     run = runner or _facade_attr("run_gh", _default_run_gh)
     parse_pages = _facade_attr("_parse_paginated_json_list", _default_parse_paginated_json_list)
     std_labels = _facade_attr("STANDARD_LABELS", _DEFAULT_STANDARD_LABELS)
     req = _normalize_plan_labels(required_labels)
     raw = run(["label", "list", "-R", repo, "--limit", "500", "--json", "name"])
     existing_items = json.loads(raw or "[]")
+    if not isinstance(existing_items, list):
+        raise ValueError(f"Expected JSON list for existing labels in {repo}, got {type(existing_items).__name__}")
     if len(existing_items) >= 500:
         raw = run(["api", "--paginate", f"repos/{repo}/labels"])
         existing_items = parse_pages(raw)
+        if not isinstance(existing_items, list):
+            raise ValueError(
+                f"Expected JSON list for paginated labels in {repo}, got {type(existing_items).__name__}"
+            )
     existing_names: set[str] = set()
     for item in existing_items:
         if isinstance(item, dict) and item.get("name"):
@@ -111,6 +119,8 @@ def ensure_plan_labels(
 
 def ensure_parent_epic_body(body: str, epic_number: int) -> str:
     """Ensure created sub-issue body declares `Parent Epic: #<N>` without duplicating existing refs."""
+    if isinstance(epic_number, bool) or not isinstance(epic_number, int) or epic_number < 1:
+        raise ValueError(f"epic_number must be a positive integer, got {epic_number!r}")
     text = body or ""
     if re.search(
         rf"(?i)(?:\b(?:epic|parent(?:\s+epic)?)\s*[:#-]?\s*#{epic_number}|\bpart\s+of\s+#{epic_number})\b",
@@ -164,13 +174,28 @@ def validate_wave_plan(
     if not isinstance(plan, dict):
         return ["plan root must be a JSON object"]
 
+    if "repo" in plan and plan["repo"] is not None:
+        raw_repo = plan["repo"]
+        if not isinstance(raw_repo, str):
+            errs.append("'repo' must be a string")
+        elif raw_repo.strip():
+            repo_parts = raw_repo.strip().split("/")
+            if len(repo_parts) != 2 or not repo_parts[0].strip() or not repo_parts[1].strip():
+                errs.append(f"invalid 'repo' {raw_repo!r}: expected 'owner/name'")
+
     seen_keys: set[str] = set()
+    seen_existing_issues: dict[int, str] = {}
 
     def _check_entry(item: Any, ctx: str) -> None:
         if not isinstance(item, dict):
             errs.append(f"{ctx}: must be a JSON object")
             return
-        key = str(item.get("key") or "").strip()
+        raw_key = item.get("key")
+        if raw_key is not None and not isinstance(raw_key, str):
+            errs.append(f"{ctx}: 'key' must be a string")
+            key = ""
+        else:
+            key = (raw_key or "").strip()
         if not key:
             errs.append(f"{ctx}: missing non-empty 'key'")
         elif key in seen_keys:
@@ -180,19 +205,44 @@ def validate_wave_plan(
 
         ex = item.get("existing_issue", 0)
         has_existing = False
-        if ex not in (None, 0, ""):
-            if isinstance(ex, bool) or not isinstance(ex, int) or ex < 1:
+        if isinstance(ex, bool):
+            errs.append(f"{ctx} ({key or '?'}): invalid existing_issue {ex!r}")
+        elif ex not in (None, 0, ""):
+            if not isinstance(ex, int) or ex < 1:
                 errs.append(f"{ctx} ({key or '?'}): invalid existing_issue {ex!r}")
             else:
                 has_existing = True
-        if not has_existing and not str(item.get("title") or "").strip():
+                prev_key = seen_existing_issues.get(ex)
+                if prev_key is not None:
+                    errs.append(
+                        f"{ctx} ({key or '?'}): duplicate existing_issue #{ex} (already used by {prev_key!r})"
+                    )
+                else:
+                    seen_existing_issues[ex] = key or ctx
+
+        raw_title = item.get("title")
+        if raw_title is not None and not isinstance(raw_title, str):
+            errs.append(f"{ctx} ({key or '?'}): 'title' must be a string")
+        elif not has_existing and not (raw_title or "").strip():
             errs.append(f"{ctx} ({key or '?'}): missing non-empty 'title'")
 
-        status = str(item.get("status") or "").strip()
-        if status:
-            norm_st = status.removeprefix("status:")
-            if norm_st not in valid_statuses:
-                errs.append(f"{ctx} ({key or '?'}): invalid status {status!r}")
+        raw_body = item.get("body")
+        if raw_body is not None and not isinstance(raw_body, str):
+            errs.append(f"{ctx} ({key or '?'}): 'body' must be a string")
+
+        raw_milestone = item.get("milestone")
+        if raw_milestone is not None and not isinstance(raw_milestone, str):
+            errs.append(f"{ctx} ({key or '?'}): 'milestone' must be a string")
+
+        raw_status = item.get("status")
+        if raw_status is not None and not isinstance(raw_status, str):
+            errs.append(f"{ctx} ({key or '?'}): 'status' must be a string")
+        else:
+            status = (raw_status or "").strip()
+            if status:
+                norm_st = status.removeprefix("status:")
+                if norm_st not in valid_statuses:
+                    errs.append(f"{ctx} ({key or '?'}): invalid status {status!r}")
 
         labels = item.get("labels")
         if labels is not None and (not isinstance(labels, list) or not all(isinstance(x, str) for x in labels)):
@@ -258,6 +308,8 @@ def apply_wave_plan(
     gql=None,
 ) -> dict[str, Any]:
     """Declaratively create/reuse Epics, native Sub-Issues, labels & status transitions."""
+    if not isinstance(repo, str) or not repo.strip():
+        raise ValueError("repo must be a non-empty string")
     errs = _facade_attr("validate_wave_plan", validate_wave_plan)(plan)
     if errs:
         raise ValueError("Invalid wave plan: " + "; ".join(errs))
@@ -290,7 +342,7 @@ def apply_wave_plan(
 
     def _create_or_reuse(spec: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         ex = spec.get("existing_issue", 0)
-        if isinstance(ex, int) and ex > 0:
+        if not isinstance(ex, bool) and isinstance(ex, int) and ex > 0:
             info = _get_node(ex)
             return ex, info
         title = str(spec["title"]).strip()
@@ -303,7 +355,12 @@ def apply_wave_plan(
         for lb in labels:
             cmd.extend(["--label", lb])
         url = run(cmd, stdin_text=body)
-        num = int(url.rstrip("/").split("/")[-1])
+        tail = str(url or "").strip().rstrip("/").split("/")[-1]
+        if not tail.isdigit() or int(tail) < 1:
+            raise ValueError(
+                f"Could not parse positive issue number from created issue URL {url!r}"
+            )
+        num = int(tail)
         info = _get_node(num)
         return num, info
 
@@ -324,7 +381,7 @@ def apply_wave_plan(
         for ep in epics_spec:
             ek = str(ep["key"]).strip()
             ex = ep.get("existing_issue", 0)
-            id_map[ek] = ex if isinstance(ex, int) and ex > 0 else None
+            id_map[ek] = ex if not isinstance(ex, bool) and isinstance(ex, int) and ex > 0 else None
             planned_ops.append({
                 "op": "reuse_epic" if id_map[ek] else "create_epic",
                 "key": ek,
@@ -337,7 +394,7 @@ def apply_wave_plan(
             for sub in ep.get("sub_issues") or []:
                 sk = str(sub["key"]).strip()
                 sex = sub.get("existing_issue", 0)
-                id_map[sk] = sex if isinstance(sex, int) and sex > 0 else None
+                id_map[sk] = sex if not isinstance(sex, bool) and isinstance(sex, int) and sex > 0 else None
                 planned_ops.append({
                     "op": "reuse_sub_issue" if id_map[sk] else "create_sub_issue",
                     "key": sk,
@@ -353,7 +410,7 @@ def apply_wave_plan(
         for it in standalone_spec:
             ik = str(it["key"]).strip()
             iex = it.get("existing_issue", 0)
-            id_map[ik] = iex if isinstance(iex, int) and iex > 0 else None
+            id_map[ik] = iex if not isinstance(iex, bool) and isinstance(iex, int) and iex > 0 else None
             planned_ops.append({
                 "op": "reuse_issue" if id_map[ik] else "create_issue",
                 "key": ik,
@@ -399,7 +456,7 @@ def apply_wave_plan(
             sk = str(sub["key"]).strip()
             sub_spec = dict(sub)
             sub_ex = sub_spec.get("existing_issue", 0)
-            if not (isinstance(sub_ex, int) and sub_ex > 0):
+            if not (not isinstance(sub_ex, bool) and isinstance(sub_ex, int) and sub_ex > 0):
                 sub_spec["body"] = ensure_parent_epic_body(str(sub_spec.get("body") or ""), ep_num)
             s_num, s_info = _create_or_reuse(sub_spec)
             link_res = link_sub(

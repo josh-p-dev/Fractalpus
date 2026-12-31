@@ -17,6 +17,7 @@ import difflib
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -167,6 +168,15 @@ def _split_train_holdout(
     holdout_fraction: float = 0.35,
 ) -> tuple[list[Any], list[Any], dict[str, Any]]:
     """Deterministically split records into strictly disjoint train and holdout lists."""
+    if (
+        isinstance(holdout_fraction, bool)
+        or not isinstance(holdout_fraction, (int, float))
+        or not math.isfinite(float(holdout_fraction))
+        or not (0.0 < float(holdout_fraction) < 1.0)
+    ):
+        raise ValueError(
+            f"holdout_fraction must be a finite number in (0, 1), got {holdout_fraction!r}"
+        )
     n = len(records)
     if n < 2:
         ids = [_record_id(r, i) for i, r in enumerate(records)]
@@ -280,7 +290,10 @@ def _load_or_create_archive(
             raw_data = json.loads(raw_text)
             if not isinstance(raw_data, dict):
                 raise ValueError("archive root must be a JSON object")
-            loaded_gen = int(raw_data.get("generation", 0))
+            raw_gen = raw_data.get("generation", 0)
+            if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
+                raise ValueError(f"archive generation must be a non-negative int, got {raw_gen!r}")
+            loaded_gen = raw_gen
             if hasattr(archive_cls, "load_from_disk"):
                 archive = archive_cls.load_from_disk(archive_path)
             else:
@@ -306,17 +319,25 @@ def _save_archive_atomic(
 ) -> int:
     """Persist archive with generation-checked atomic CAS (os.replace)."""
     archive_path.parent.mkdir(parents=True, exist_ok=True)
-    expected_gen = (
-        int(expected_generation)
+    raw_expected = (
+        expected_generation
         if expected_generation is not None
-        else int(getattr(archive, "_cas_generation", 0))
+        else getattr(archive, "_cas_generation", 0)
     )
+    if isinstance(raw_expected, bool) or not isinstance(raw_expected, int) or raw_expected < 0:
+        raise ValueError(
+            f"archive_cas_invalid_expected_generation: {raw_expected!r}"
+        )
+    expected_gen = raw_expected
     if archive_path.is_file():
         try:
             disk_data = json.loads(archive_path.read_text(encoding="utf-8"))
             if not isinstance(disk_data, dict):
                 raise ValueError("on-disk archive root is not a JSON object")
-            disk_gen = int(disk_data.get("generation", 0))
+            raw_disk_gen = disk_data.get("generation", 0)
+            if isinstance(raw_disk_gen, bool) or not isinstance(raw_disk_gen, int) or raw_disk_gen < 0:
+                raise ValueError(f"on-disk archive generation must be a non-negative int, got {raw_disk_gen!r}")
+            disk_gen = raw_disk_gen
         except Exception as exc:
             raise RuntimeError(
                 f"archive_cas_unreadable_on_disk: {archive_path}: {exc}"
@@ -443,7 +464,12 @@ class ShadowCycleReport:
 
 
 def _clamp01(value: float) -> float:
-    return max(0.0, min(1.0, float(value)))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"expected finite numeric value, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"expected finite numeric value, got {value!r}")
+    return max(0.0, min(1.0, fval))
 
 
 def _sanitize_json_payload(payload: Any, sanitize_fn: Any) -> Any:
@@ -493,6 +519,13 @@ class ShadowRSIDaemon:
         holdout_fraction: float = 0.35,
         dry_run: bool = False,
     ) -> ShadowCycleReport:
+        if (
+            isinstance(alpha, bool)
+            or not isinstance(alpha, (int, float))
+            or not math.isfinite(float(alpha))
+            or not (0.0 < float(alpha) < 1.0)
+        ):
+            raise ValueError(f"alpha must be a finite number in (0, 1), got {alpha!r}")
         if dry_run:
             from ._io import suppress_rsi_telemetry
 

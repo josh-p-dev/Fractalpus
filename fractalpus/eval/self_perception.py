@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pure eval snapshotter invoked by CLI/tests and wave-boundary checks; runtime seam wiring tracked separately expiry=2027-06-30
 """Wave-boundary collective self-perception snapshotter.
 
 Maps live organs across a repository, computes caller counts and utilization
@@ -8,6 +9,7 @@ cleanly bridging ``fractalpus.eval.prior_art_gate`` when available.
 from __future__ import annotations
 
 import ast
+import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -21,6 +23,31 @@ from fractalpus.pilots.unhollow.unhollow_engine import (
     _path_to_module,
 )
 
+_VALID_ORGAN_STATUSES: frozenset[str] = frozenset(
+    {"ACTIVE", "UNDERUTILIZED", "UNREALIZED_POTENTIAL"}
+)
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return value
+
+
+def _require_non_negative_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    return value
+
+
+def _require_finite_ratio(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{field_name} must be a finite number in [0.0, 1.0]")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+        raise ValueError(f"{field_name} must be a finite number in [0.0, 1.0]")
+    return numeric
+
 
 @dataclass(frozen=True)
 class OrganPerceptionNode:
@@ -33,6 +60,21 @@ class OrganPerceptionNode:
     hollow_stub_count: int
     status: str  # ACTIVE | UNDERUTILIZED | UNREALIZED_POTENTIAL
     capabilities: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.organ_name, "organ_name")
+        _require_non_empty_str(self.file_path, "file_path")
+        _require_non_empty_str(self.domain, "domain")
+        _require_non_negative_int(self.caller_count, "caller_count")
+        _require_non_negative_int(self.hollow_stub_count, "hollow_stub_count")
+        if not isinstance(self.status, str) or self.status not in _VALID_ORGAN_STATUSES:
+            raise ValueError(
+                f"status must be one of {sorted(_VALID_ORGAN_STATUSES)}, got {self.status!r}"
+            )
+        if not isinstance(self.capabilities, tuple) or any(
+            not isinstance(c, str) or not c.strip() for c in self.capabilities
+        ):
+            raise ValueError("capabilities must be a tuple of non-empty strings")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -55,6 +97,18 @@ class PriorArtOverlapReceipt:
     passed: bool
     citation_count: int
     violations: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bridge_available, bool):
+            raise TypeError("bridge_available must be a bool")
+        if not isinstance(self.passed, bool):
+            raise TypeError("passed must be a bool")
+        _require_non_negative_int(self.checked_documents, "checked_documents")
+        _require_non_negative_int(self.citation_count, "citation_count")
+        if not isinstance(self.violations, tuple) or any(
+            not isinstance(v, str) for v in self.violations
+        ):
+            raise ValueError("violations must be a tuple of strings")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +139,26 @@ class SelfPerceptionSnapshot:
             citation_count=0,
         )
     )
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.root, "root")
+        _require_non_negative_int(self.total_organs, "total_organs")
+        _require_non_negative_int(self.active_organs, "active_organs")
+        _require_non_negative_int(self.underutilized_organs, "underutilized_organs")
+        _require_non_negative_int(
+            self.unrealized_potential_organs, "unrealized_potential_organs"
+        )
+        self.utilization_ratio = _require_finite_ratio(
+            self.utilization_ratio, "utilization_ratio"
+        )
+        if not isinstance(self.organs, list) or any(
+            not isinstance(o, OrganPerceptionNode) for o in self.organs
+        ):
+            raise ValueError("organs must be a list of OrganPerceptionNode instances")
+        if not isinstance(self.prior_art_receipt, PriorArtOverlapReceipt):
+            raise TypeError(
+                "prior_art_receipt must be a PriorArtOverlapReceipt instance"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -120,7 +194,16 @@ def compute_prior_art_receipt(
     documents: Sequence[str] | None = None,
 ) -> PriorArtOverlapReceipt:
     """Safely bridge ``fractalpus.eval.prior_art_gate`` if available."""
-    docs = list(documents or ())
+    if documents is None:
+        docs: list[str] = []
+    elif isinstance(documents, (str, bytes)) or not isinstance(documents, Sequence):
+        raise ValueError("documents must be a sequence of strings or None")
+    else:
+        docs = []
+        for idx, doc in enumerate(documents):
+            if not isinstance(doc, str):
+                raise TypeError(f"documents[{idx}] must be a string")
+            docs.append(doc)
     try:
         from fractalpus.eval import prior_art_gate  # type: ignore[import-not-found]
     except ImportError:
@@ -178,7 +261,16 @@ def snapshot_self_perception(
     prior_art_docs: Sequence[str] | None = None,
 ) -> SelfPerceptionSnapshot:
     """Build a collective wave-boundary self-perception snapshot of ``root``."""
+    if isinstance(root, str):
+        if not root.strip():
+            raise ValueError("root must be a non-empty path")
+    elif not isinstance(root, Path):
+        raise TypeError("root must be a str or Path")
     root_path = Path(root).resolve()
+    if not root_path.exists():
+        raise FileNotFoundError(f"root path does not exist: {root_path}")
+    if not root_path.is_dir():
+        raise NotADirectoryError(f"root path is not a directory: {root_path}")
     unhollow_report = UnhollowEngine(skip_dirs=skip_dirs).scan(root_path)
     stubs_by_file: dict[str, int] = defaultdict(int)
     for stub in unhollow_report.hollow_stubs:

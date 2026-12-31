@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pure synergy card synthesizer invoked by CLI/tests and wave-boundary checks; runtime seam wiring tracked separately expiry=2027-06-30
 """Cross-organ synergy synthesizer and deterministic wave-injection card emitter.
 
 Detects high-leverage pairwise and triadic organ compositions (both known
@@ -9,12 +10,28 @@ behavioral leverage.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import combinations
 from typing import Any
 
 from fractalpus.eval.self_perception import OrganPerceptionNode, SelfPerceptionSnapshot
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return value
+
+
+def _require_finite_score(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{field_name} must be a finite number in [0.0, 1.0]")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+        raise ValueError(f"{field_name} must be a finite number in [0.0, 1.0]")
+    return numeric
 
 
 @dataclass(frozen=True)
@@ -29,6 +46,25 @@ class SynergyProposal:
     behavioral_leverage: float
     rationale: str
     suggested_wave_action: str
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.proposal_id, "proposal_id")
+        _require_non_empty_str(self.archetype, "archetype")
+        _require_non_empty_str(self.rationale, "rationale")
+        _require_non_empty_str(self.suggested_wave_action, "suggested_wave_action")
+        if isinstance(self.arity, bool) or not isinstance(self.arity, int) or self.arity < 2:
+            raise ValueError("arity must be an integer >= 2")
+        if not isinstance(self.organs, tuple) or any(
+            not isinstance(o, str) or not o.strip() for o in self.organs
+        ):
+            raise ValueError("organs must be a tuple of non-empty strings")
+        if not isinstance(self.organ_files, tuple) or any(
+            not isinstance(f, str) or not f.strip() for f in self.organ_files
+        ):
+            raise ValueError("organ_files must be a tuple of non-empty strings")
+        if len(self.organs) != self.arity or len(self.organ_files) != self.arity:
+            raise ValueError("organs and organ_files lengths must match arity")
+        _require_finite_score(self.behavioral_leverage, "behavioral_leverage")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,7 +116,20 @@ def synthesize_synergies(
     min_leverage: float = 0.70,
 ) -> list[SynergyProposal]:
     """Discover pairwise and triadic cross-organ synergies ranked deterministically."""
-    organs = list(source.organs) if isinstance(source, SelfPerceptionSnapshot) else list(source)
+    threshold = _require_finite_score(min_leverage, "min_leverage")
+    if isinstance(source, SelfPerceptionSnapshot):
+        organs = list(source.organs)
+    elif isinstance(source, (str, bytes)) or not isinstance(source, Sequence):
+        raise TypeError(
+            "source must be a SelfPerceptionSnapshot or a sequence of OrganPerceptionNode"
+        )
+    else:
+        organs = list(source)
+        for idx, item in enumerate(organs):
+            if not isinstance(item, OrganPerceptionNode):
+                raise TypeError(
+                    f"source[{idx}] must be an OrganPerceptionNode instance"
+                )
     if len(organs) < 2:
         return []
 
@@ -125,7 +174,7 @@ def synthesize_synergies(
                 continue
             unrealized_count = sum(1 for o in trio if o.status == "UNREALIZED_POTENTIAL")
             leverage = min(0.95, 0.86 + 0.02 * unrealized_count)
-            if leverage >= min_leverage:
+            if leverage >= threshold:
                 proposals[pid] = SynergyProposal(
                     proposal_id=pid,
                     arity=3,
@@ -162,7 +211,7 @@ def synthesize_synergies(
         )
         cross_domain_bonus = 0.03 if left.domain != right.domain else 0.0
         leverage = min(0.93, base_score + cross_domain_bonus + 0.02 * unrealized_count)
-        if leverage < min_leverage:
+        if leverage < threshold:
             continue
         names = (left.organ_name, right.organ_name)
         pid = f"syn-pair-{'__'.join(sorted(names))}"

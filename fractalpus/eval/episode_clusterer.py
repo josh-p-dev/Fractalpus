@@ -9,10 +9,11 @@ with zero overlapping surface family names still cluster cleanly.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
 import re
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOP_WORDS = frozenset(
@@ -190,12 +191,27 @@ def _extract_raw_features(episode: FailureEpisode) -> dict[str, float]:
     return features
 
 
+def _require_finite_float(value: Any, *, name: str) -> float:
+    """Validate that *value* is a finite real number (rejects bool, NaN, Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {type(value).__name__}")  # noqa: TRY004
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
 def _l2_normalize(vec: Mapping[str, float]) -> dict[str, float]:
-    norm_sq = sum(v * v for v in vec.values())
+    norm_sq = 0.0
+    for key, val in vec.items():
+        fval = _require_finite_float(val, name=f"feature[{key!r}]")
+        norm_sq += fval * fval
+    if not math.isfinite(norm_sq):
+        raise ValueError("feature vector L2 norm overflowed to non-finite value")
     if norm_sq <= 0.0:
         return {}
     inv_norm = 1.0 / math.sqrt(norm_sq)
-    return {k: v * inv_norm for k, v in vec.items()}
+    return {k: float(v) * inv_norm for k, v in vec.items()}
 
 
 def _build_tfidf_vectors(episodes: Sequence[FailureEpisode]) -> list[dict[str, float]]:
@@ -226,9 +242,13 @@ def _cosine(vec_a: Mapping[str, float], vec_b: Mapping[str, float]) -> float:
         vec_a, vec_b = vec_b, vec_a
     dot = 0.0
     for key, val in vec_a.items():
+        fval = _require_finite_float(val, name=f"vec_a[{key!r}]")
         other = vec_b.get(key)
         if other is not None:
-            dot += val * other
+            fother = _require_finite_float(other, name=f"vec_b[{key!r}]")
+            dot += fval * fother
+    if not math.isfinite(dot):
+        raise ValueError("cosine similarity overflowed to non-finite value")
     return max(0.0, min(1.0, dot))
 
 
@@ -259,7 +279,7 @@ def _dominant_value(values: Sequence[str]) -> str:
             counts[cleaned] = counts.get(cleaned, 0) + 1
     if not counts:
         return "unknown"
-    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
 
 
 def _centroid_terms(vectors: Sequence[Mapping[str, float]], top_k: int = 8) -> tuple[str, ...]:
@@ -305,12 +325,18 @@ def cluster_episodes(
     similarity_threshold: float = 0.22,
 ) -> ClusteringResult:
     """Cluster failure episodes via deterministic average-linkage agglomerative clustering."""
+    threshold = _require_finite_float(similarity_threshold, name="similarity_threshold")
+    if not (0.0 <= threshold <= 1.0):
+        raise ValueError(f"similarity_threshold must be in [0.0, 1.0], got {threshold!r}")
+    for idx, ep in enumerate(episodes):
+        if not isinstance(ep, FailureEpisode):
+            raise TypeError(f"episodes[{idx}] must be FailureEpisode, got {type(ep).__name__}")
     ordered = sorted(episodes, key=lambda ep: ep.episode_id)
     count = len(ordered)
     if count == 0:
         return ClusteringResult(
             clusters=(),
-            similarity_threshold=similarity_threshold,
+            similarity_threshold=threshold,
             episode_count=0,
             cluster_count=0,
             merge_history=(),
@@ -338,7 +364,7 @@ def cluster_episodes(
                     best_sim = sim
                     best_pair = (a_idx, b_idx)
 
-        if best_pair is None or best_sim < similarity_threshold:
+        if best_pair is None or best_sim < threshold:
             break
 
         i_a, i_b = best_pair
@@ -373,7 +399,7 @@ def cluster_episodes(
 
     return ClusteringResult(
         clusters=tuple(clusters),
-        similarity_threshold=similarity_threshold,
+        similarity_threshold=threshold,
         episode_count=count,
         cluster_count=len(clusters),
         merge_history=tuple(merge_history),

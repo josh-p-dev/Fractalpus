@@ -8,6 +8,7 @@ with truthful, schema-validated fallback to the pure-Python reference modules.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -215,6 +216,12 @@ def _run_native_or_fallback(
     if not bin_path.is_file():
         return _fallback(f"binary_not_found:{bin_path}", binary_path=str(bin_path))
 
+    try:
+        raw_timeout = float(timeout_s)
+        eff_timeout = max(0.1, raw_timeout) if math.isfinite(raw_timeout) else DEFAULT_TIMEOUT_S
+    except (TypeError, ValueError):
+        eff_timeout = DEFAULT_TIMEOUT_S
+
     cmd = [str(bin_path), *native_args]
     try:
         proc = subprocess.run(
@@ -224,12 +231,12 @@ def _run_native_or_fallback(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(0.1, float(timeout_s)),
+            timeout=eff_timeout,
             check=False,
             **windows_silent_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:
-        return _fallback(f"timeout:{timeout_s}s", binary_path=str(bin_path))
+        return _fallback(f"timeout:{eff_timeout}s", binary_path=str(bin_path))
     except OSError as exc:
         return _fallback(f"spawn_error:{exc}", binary_path=str(bin_path))
 
@@ -538,6 +545,11 @@ def dispatch_rebind(
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> NativeDispatchResult:
     """Dispatch ``bus rebind`` with truthful fallback to Python directory/card rebind."""
+    if not str(role_key or "").strip():
+        raise ValueError("dispatch_rebind() requires non-empty role_key")
+    if not str(new_cid or "").strip():
+        raise ValueError("dispatch_rebind() requires non-empty new_cid")
+
     from fractalpus.bus.s0_ipc_client import ipc_rebind
 
     ipc_res = _try_s0_ipc_dispatch(
@@ -622,6 +634,15 @@ def _python_send_fallback(
         and d.get("pushed") is not True
         and d.get("spooled") is not True
     ]
+    errors = [
+        str(d.get("error") or d.get("reason") or "").strip()
+        for d in deliveries
+        if isinstance(d, dict)
+        and d.get("state") not in ("pushed_live", "spooled_inbox", "duplicate_suppressed")
+        and d.get("pushed") is not True
+        and d.get("spooled") is not True
+        and str(d.get("error") or d.get("reason") or "").strip()
+    ]
     pushed_count = int(receipt.get("pushed_count") or len(delivered))
     spooled_count = int(receipt.get("spooled_count") or len(spooled))
     failed_count = len(failed)
@@ -647,7 +668,7 @@ def _python_send_fallback(
         "delivered": delivered,
         "spooled": spooled,
         "failed": failed,
-        "errors": [],
+        "errors": errors,
     }
 
 

@@ -173,12 +173,17 @@ class LWWRegister:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LWWRegister:
+        if not isinstance(data, dict):
+            raise ValueError("LWWRegister data must be a dict")
         raw_ts = data.get("timestamp")
-        ts = float("-inf") if raw_ts is None else float(raw_ts)
+        ts = float("-inf") if raw_ts is None else _require_finite_float(raw_ts, "timestamp")
+        raw_nid = data.get("node_id", "")
+        if not isinstance(raw_nid, str):
+            raise ValueError("node_id must be a string")
         return cls(
             value=data.get("value"),
             timestamp=ts,
-            node_id=str(data.get("node_id", "")),
+            node_id=raw_nid,
             _dirty=False,
         )
 
@@ -294,18 +299,45 @@ class ORSet:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ORSet:
+        if not isinstance(data, dict):
+            raise ValueError("ORSet data must be a dict")
+        raw_tombs = data.get("tombstones", [])
+        raw_clocks = data.get("clocks", {})
+        raw_entries = data.get("entries", [])
+        if not isinstance(raw_tombs, list):
+            raise ValueError("ORSet tombstones must be a list")
+        if not isinstance(raw_clocks, dict):
+            raise ValueError("ORSet clocks must be a dict")
+        if not isinstance(raw_entries, list):
+            raise ValueError("ORSet entries must be a list")
         orset = cls()
-        for raw_tomb in data.get("tombstones", []):
-            orset._tombstones.add((str(raw_tomb[0]), int(raw_tomb[1])))
-        for nid, clock in data.get("clocks", {}).items():
-            orset._clocks[str(nid)] = int(clock)
-        for item in data.get("entries", []):
+        for raw_tomb in raw_tombs:
+            if not isinstance(raw_tomb, (list, tuple)) or len(raw_tomb) != 2:
+                raise ValueError("ORSet tombstone must be a 2-element sequence")
+            t_nid = _require_non_empty_str(raw_tomb[0], "tombstone node_id")
+            t_dot = _require_non_negative_int(raw_tomb[1], "tombstone dot")
+            orset._tombstones.add((t_nid, t_dot))
+        for nid, clock in raw_clocks.items():
+            orset._clocks[_require_non_empty_str(nid, "clock node_id")] = (
+                _require_non_negative_int(clock, "clock")
+            )
+        for item in raw_entries:
+            if not isinstance(item, dict) or "elem" not in item:
+                raise ValueError("ORSet entry must be a dict with 'elem'")
             elem = item["elem"]
-            tags = {
-                (str(t[0]), int(t[1]))
-                for t in item.get("tags", [])
-                if (str(t[0]), int(t[1])) not in orset._tombstones
-            }
+            raw_tags = item.get("tags", [])
+            if not isinstance(raw_tags, list):
+                raise ValueError("ORSet entry tags must be a list")
+            tags: set[tuple[str, int]] = set()
+            for t in raw_tags:
+                if not isinstance(t, (list, tuple)) or len(t) != 2:
+                    raise ValueError("ORSet tag must be a 2-element sequence")
+                tag = (
+                    _require_non_empty_str(t[0], "tag node_id"),
+                    _require_non_negative_int(t[1], "tag dot"),
+                )
+                if tag not in orset._tombstones:
+                    tags.add(tag)
             if tags:
                 orset._entries[elem] = tags
         return orset
@@ -374,11 +406,21 @@ class PNCounter:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PNCounter:
+        if not isinstance(data, dict):
+            raise ValueError("PNCounter data must be a dict")
+        raw_pos = data.get("pos", {})
+        raw_neg = data.get("neg", {})
+        if not isinstance(raw_pos, dict) or not isinstance(raw_neg, dict):
+            raise ValueError("PNCounter pos and neg must be dicts")
         counter = cls()
-        for nid, val in data.get("pos", {}).items():
-            counter._pos[str(nid)] = _require_non_negative_int(val, "pos")
-        for nid, val in data.get("neg", {}).items():
-            counter._neg[str(nid)] = _require_non_negative_int(val, "neg")
+        for nid, val in raw_pos.items():
+            counter._pos[_require_non_empty_str(nid, "pos node_id")] = (
+                _require_non_negative_int(val, "pos")
+            )
+        for nid, val in raw_neg.items():
+            counter._neg[_require_non_empty_str(nid, "neg node_id")] = (
+                _require_non_negative_int(val, "neg")
+            )
         return counter
 
 
@@ -453,17 +495,24 @@ class DeltaCRDTState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeltaCRDTState:
+        if not isinstance(data, dict):
+            raise ValueError("DeltaCRDTState data must be a dict")
+        raw_regs = data.get("registers", {})
+        raw_sets = data.get("sets", {})
+        raw_ctrs = data.get("counters", {})
+        if not isinstance(raw_regs, dict) or not isinstance(raw_sets, dict) or not isinstance(raw_ctrs, dict):
+            raise ValueError("DeltaCRDTState registers, sets, and counters must be dicts")
         regs = {
-            str(k): LWWRegister.from_dict(v)
-            for k, v in data.get("registers", {}).items()
+            _require_non_empty_str(k, "register key"): LWWRegister.from_dict(v)
+            for k, v in raw_regs.items()
         }
         sets = {
-            str(k): ORSet.from_dict(v)
-            for k, v in data.get("sets", {}).items()
+            _require_non_empty_str(k, "set key"): ORSet.from_dict(v)
+            for k, v in raw_sets.items()
         }
         ctrs = {
-            str(k): PNCounter.from_dict(v)
-            for k, v in data.get("counters", {}).items()
+            _require_non_empty_str(k, "counter key"): PNCounter.from_dict(v)
+            for k, v in raw_ctrs.items()
         }
         return cls(registers=regs, sets=sets, counters=ctrs)
 
@@ -569,6 +618,14 @@ class BlackboardEntry:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> BlackboardEntry:
+        if not isinstance(data, dict):
+            raise ValueError("BlackboardEntry data must be a dict")
+        raw_payload = data.get("payload", {})
+        if not isinstance(raw_payload, dict):
+            raise ValueError("BlackboardEntry payload must be a dict")
+        raw_tags = data.get("scope_tags", ())
+        if not isinstance(raw_tags, (list, tuple)):
+            raise ValueError("BlackboardEntry scope_tags must be a list or tuple")
         return cls(
             artifact_id=data["artifact_id"],
             kind=data["kind"],
@@ -577,8 +634,8 @@ class BlackboardEntry:
             salience=data["salience"],
             created_at=data["created_at"],
             ttl_seconds=data["ttl_seconds"],
-            scope_tags=tuple(data.get("scope_tags", ())),
-            payload=dict(data.get("payload", {})),
+            scope_tags=tuple(raw_tags),
+            payload=dict(raw_payload),
         )
 
 
@@ -606,6 +663,8 @@ class DeliveryRecord:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeliveryRecord:
+        if not isinstance(data, dict):
+            raise ValueError("DeliveryRecord data must be a dict")
         return cls(
             artifact_id=data["artifact_id"],
             consumer_id=data["consumer_id"],
@@ -964,6 +1023,10 @@ class CausalScar:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CausalScar:
+        if not isinstance(data, dict):
+            raise ValueError("CausalScar data must be a dict")
+        if not isinstance(data.get("summary"), str):
+            raise ValueError("CausalScar summary must be a string")
         return cls(
             scar_id=data["scar_id"],
             signature=data["signature"],
@@ -1487,6 +1550,8 @@ class ExecutionReceipt:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExecutionReceipt:
+        if not isinstance(data, dict):
+            raise ValueError("ExecutionReceipt data must be a dict")
         return cls(
             exit_code=data["exit_code"],
             failing_test=data["failing_test"],
@@ -1522,6 +1587,8 @@ class PeerAuditRecord:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PeerAuditRecord:
+        if not isinstance(data, dict):
+            raise ValueError("PeerAuditRecord data must be a dict")
         raw_receipt = data.get("receipt")
         return cls(
             audit_id=data["audit_id"],
@@ -1554,6 +1621,8 @@ class CivicReputationEvent:
         _require_non_empty_str(self.event_type, "event_type")
         _require_finite_float(self.delta, "delta")
         _require_non_empty_str(self.timestamp, "timestamp")
+        if not isinstance(self.metadata, dict):
+            raise ValueError("metadata must be a dict")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1570,16 +1639,21 @@ class CivicReputationEvent:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CivicReputationEvent:
+        if not isinstance(data, dict):
+            raise ValueError("CivicReputationEvent data must be a dict")
+        raw_meta = data.get("metadata", {})
+        if not isinstance(raw_meta, dict):
+            raise ValueError("CivicReputationEvent metadata must be a dict")
         return cls(
             event_id=data["event_id"],
             actor_id=data["actor_id"],
             event_type=data["event_type"],
-            delta=float(data["delta"]),
+            delta=_require_finite_float(data["delta"], "delta"),
             timestamp=data["timestamp"],
             pr_id=data.get("pr_id"),
             issue_number=data.get("issue_number"),
             evidence_ref=data.get("evidence_ref", ""),
-            metadata=dict(data.get("metadata", {})),
+            metadata=dict(raw_meta),
         )
 
 
@@ -1928,6 +2002,10 @@ class PeerReputationLedger:
 def publish_civic_event_to_blackboard(
     board: StigmergicBlackboard, event: CivicReputationEvent
 ) -> BlackboardEntry:
+    if not isinstance(board, StigmergicBlackboard):
+        raise ValueError("board must be a StigmergicBlackboard")
+    if not isinstance(event, CivicReputationEvent):
+        raise ValueError("event must be a CivicReputationEvent")
     summary = sanitize_public_text(f"civic:{event.event_type} ({event.delta:+.2f})")[
         :DEFAULT_INJECTION_BUDGET_CHARS
     ]

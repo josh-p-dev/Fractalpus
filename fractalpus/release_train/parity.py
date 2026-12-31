@@ -74,31 +74,49 @@ def run_parity_check(
     if expected_version:
         cmd.extend(["--expected-version", expected_version.lstrip("v")])
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        **windows_silent_subprocess_kwargs(),
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ParityResult(
+            ok=False,
+            exit_code=1,
+            status="subprocess_error",
+            expected_version=expected_version or "",
+            raw={"error": f"{type(exc).__name__}: {exc}"},
+        )
 
     parsed: dict[str, Any] = {}
+    json_valid = False
     try:
         loaded = json.loads(proc.stdout)
         if isinstance(loaded, dict):
             parsed = loaded
+            json_valid = True
+        else:
+            parsed = {"stdout": proc.stdout, "stderr": proc.stderr, "error": "expected JSON object"}
     except json.JSONDecodeError:
-        parsed = {"stdout": proc.stdout, "stderr": proc.stderr}
+        parsed = {"stdout": proc.stdout, "stderr": proc.stderr, "error": "invalid JSON output"}
 
     mismatches = parsed.get("mismatches")
     advisories = parsed.get("advisories")
     missing_files = parsed.get("missing_files")
+    ok = proc.returncode == 0 and json_valid
+    status = str(
+        parsed.get("status")
+        or ("ok" if ok else ("invalid_json" if not json_valid and proc.returncode == 0 else "failed"))
+    )
     return ParityResult(
-        ok=proc.returncode == 0,
+        ok=ok,
         exit_code=proc.returncode,
-        status=str(parsed.get("status") or ("ok" if proc.returncode == 0 else "failed")),
+        status=status,
         expected_version=str(parsed.get("expected_version") or (expected_version or "")),
         mismatches=mismatches if isinstance(mismatches, list) else [],
         advisories=advisories if isinstance(advisories, list) else [],

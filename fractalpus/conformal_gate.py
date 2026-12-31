@@ -68,7 +68,13 @@ def _is_valid_number(value: Any) -> bool:
 
 
 def _clip(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
+    if not (_is_valid_number(value) and _is_valid_number(low) and _is_valid_number(high)):
+        raise ValueError("_clip inputs must be finite numbers")
+    return max(float(low), min(float(high), float(value)))
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
 def _safe_unlink(
@@ -200,6 +206,8 @@ class ConformalGate:
 
         tier_targets: dict[str, float] = {tier: alpha_target for tier in RISK_TIERS}
         if per_tier_alpha_target is not None:
+            if not isinstance(per_tier_alpha_target, Mapping):
+                raise ValueError("per_tier_alpha_target must be a mapping")
             for tier, target in per_tier_alpha_target.items():
                 if tier not in RISK_TIERS:
                     raise ValueError(f"unknown risk_tier in per_tier_alpha_target: {tier!r}")
@@ -239,6 +247,10 @@ class ConformalGate:
         n = len(state.scores)
         if n < self.n_min:
             return None
+        if not _is_valid_number(state.alpha) or not (0.0 < state.alpha < 1.0):
+            raise ValueError(f"invalid alpha state for tier {risk_tier!r}: {state.alpha!r}")
+        if any(not _is_valid_number(s) for s in state.scores):
+            raise ValueError(f"non-finite score detected in calibration buffer for tier {risk_tier!r}")
         sorted_scores = sorted(state.scores)
         q_level = math.ceil((n + 1) * (1.0 - state.alpha)) / n
         if q_level >= 1.0:
@@ -261,7 +273,8 @@ class ConformalGate:
         threshold = self.threshold_for(risk_tier)
         score_val = float(nonconformity_score) if _is_valid_number(nonconformity_score) else math.nan
 
-        if jev_status in FAIL_CLOSED_JEV_STATUSES:
+        if not isinstance(jev_status, str) or not jev_status.strip() or jev_status in FAIL_CLOSED_JEV_STATUSES:
+            norm_status = jev_status if isinstance(jev_status, str) and jev_status.strip() else "invalid"
             return ConformalDecision(
                 risk_tier=risk_tier,
                 nonconformity_score=score_val,
@@ -269,8 +282,8 @@ class ConformalGate:
                 alpha=state.alpha,
                 n_samples=n_samples,
                 should_escalate=True,
-                escalation_reason=f"jev_status_{jev_status}",
-                jev_status=jev_status,
+                escalation_reason=f"jev_status_{norm_status}",
+                jev_status=norm_status,
             )
         if n_samples < self.n_min or threshold is None:
             return ConformalDecision(
@@ -357,6 +370,14 @@ class ConformalGate:
         ece_adj = min(0.30, ece_val) if ece_val is not None else 0.0
         scar_adj = min(0.35, scar_val)
         eff_score = raw_score + 0.5 * ece_adj + 0.5 * scar_adj
+        if not math.isfinite(eff_score):
+            return VerificationLadderDecision(
+                tier=VERIFICATION_TIERS[2], tier_level=3, risk_tier=risk_tier,
+                nonconformity_score=raw_score, effective_score=math.nan, threshold=threshold,
+                alpha=state.alpha, n_samples=n_samples, brier_ece=ece_val, scar_proximity=scar_val,
+                should_escalate=True, run_bon_mav=True, run_astra_1pass=True,
+                reason="invalid_risk_signal", jev_status=jev_status,
+            )
         decision = self.evaluate(risk_tier, eff_score, jev_status=jev_status)
 
         if scar_val >= 0.5 or (ece_val is not None and ece_val >= 0.15):
@@ -435,6 +456,12 @@ class ConformalGate:
     @classmethod
     def from_state_dict(cls, data: Mapping[str, Any]) -> ConformalGate:
         """Reconstruct a ConformalGate from a serialized state dict."""
+        if not isinstance(data, Mapping):
+            raise ValueError("conformal gate state must be a mapping")
+        required = ("alpha_target", "gamma", "alpha_min", "alpha_max", "window_size", "n_min")
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise ValueError(f"conformal gate state missing required keys: {missing}")
         gate = cls(
             alpha_target=data["alpha_target"],
             gamma=data["gamma"],
@@ -445,14 +472,32 @@ class ConformalGate:
             per_tier_alpha_target=data.get("per_tier_alpha_target"),
         )
         tiers_data = data.get("tiers", {})
+        if not isinstance(tiers_data, Mapping):
+            raise ValueError("conformal gate state 'tiers' must be a mapping")
         for tier, tdata in tiers_data.items():
+            if not isinstance(tdata, Mapping):
+                raise ValueError(f"tier state for {tier!r} must be a mapping")
             state = gate._get_tier(tier)
             scores = tdata.get("scores", [])
-            state.scores = deque((float(s) for s in scores), maxlen=gate.window_size)
+            if not isinstance(scores, Sequence) or isinstance(scores, (str, bytes)):
+                raise ValueError(f"scores for tier {tier!r} must be a sequence")
+            validated_scores: list[float] = []
+            for s in scores:
+                if not _is_valid_number(s):
+                    raise ValueError(f"non-finite or invalid score for tier {tier!r}: {s!r}")
+                validated_scores.append(float(s))
+            state.scores = deque(validated_scores, maxlen=gate.window_size)
+            if "alpha" not in tdata or not _is_valid_number(tdata["alpha"]):
+                raise ValueError(f"invalid alpha for tier {tier!r}: {tdata.get('alpha')!r}")
             state.alpha = _clip(float(tdata["alpha"]), gate.alpha_min, gate.alpha_max)
-            state.total_seen = int(tdata.get("total_seen", len(state.scores)))
-            state.error_count = int(tdata.get("error_count", 0))
-            state.update_count = int(tdata.get("update_count", 0))
+            total_seen = tdata.get("total_seen", len(state.scores))
+            error_count = tdata.get("error_count", 0)
+            update_count = tdata.get("update_count", 0)
+            if not all(_is_non_negative_int(v) for v in (total_seen, error_count, update_count)):
+                raise ValueError(f"counters for tier {tier!r} must be non-negative integers")
+            state.total_seen = total_seen
+            state.error_count = error_count
+            state.update_count = update_count
         return gate
 
     def save(self, path: Path | str) -> Path:
@@ -699,6 +744,8 @@ def _python_conformal_holdout_fallback(payload: Mapping[str, Any]) -> dict[str, 
     idx = max(0, min(n - 1, math.ceil((n + 1) * (1.0 - alpha)) - 1))
     q = residuals[idx]
     lower, upper = point_pred - q, point_pred + q
+    if not (math.isfinite(lower) and math.isfinite(upper)):
+        return {"ok": False, "error": "numeric_overflow", "contamination": contamination}
     return {
         "ok": True,
         "conformal": {
@@ -762,6 +809,12 @@ def compute_conformal_interval_checked(
     install_root: Path | str | None = None, search_path: bool | None = None, timeout_s: float = 3.0,
 ) -> dict[str, Any]:
     """Run split-conformal + holdout check via native Blood ``quality-gates`` or Python fallback."""
+    if isinstance(residuals, (str, bytes)) or not isinstance(residuals, Sequence):
+        return {
+            "result": {"ok": False, "error": "invalid_numeric_input", "contamination": {"clean": True, "leaked_count": 0, "leaked_ids": [], "contamination_rate": 0.0}},
+            "backend": "python_fallback", "used_native": False, "reason": "invalid_numeric_input",
+            "elapsed_ms": 0.0, "binary_sha256": None,
+        }
     raw_res = list(residuals)
     if any(not _is_valid_number(r) for r in raw_res) or not all(_is_valid_number(v) for v in (alpha, point_pred, observed_y)):
         payload_bad: dict[str, Any] = {

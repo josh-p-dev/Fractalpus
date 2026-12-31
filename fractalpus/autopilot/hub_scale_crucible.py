@@ -17,6 +17,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import math
 import os
 import secrets
 import shutil
@@ -142,9 +143,24 @@ def _rmtree_safe(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _require_positive_finite(name: str, value: float) -> float:
+    """Validate that a numeric threshold/timeout is a finite float > 0."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a positive finite number, got bool")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return parsed
+
+
 def _percentile(samples: list[float], pct: float) -> float:
+    if not math.isfinite(pct) or pct < 0.0 or pct > 100.0:
+        raise ValueError(f"pct must be a finite number in [0, 100], got {pct!r}")
     if not samples:
         return 0.0
+    for sample in samples:
+        if not math.isfinite(sample):
+            raise ValueError(f"non-finite sample in latency percentiles: {sample!r}")
     ordered = sorted(samples)
     if len(ordered) == 1:
         return round(ordered[0], 3)
@@ -232,6 +248,8 @@ def _verify_cross_repo_isolation(
     expected_ticks: int,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Verify zero cross-repo file or sentinel leakage across all repositories."""
+    if not repo_specs or int(expected_ticks) < 1:
+        return False, [], {}
     all_tokens = {spec["repo_id"]: spec["token"] for spec in repo_specs}
     leaks: list[dict[str, Any]] = []
     per_repo_isolation: dict[str, dict[str, Any]] = {}
@@ -288,7 +306,8 @@ def _verify_cross_repo_isolation(
                 unexpected.append(rel)
             try:
                 content = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
+            except OSError as exc:
+                repo_errors.append(f"file_read_error:{rel}:{exc}")
                 continue
             for other_id, other_token in all_tokens.items():
                 if other_id != repo_id and other_token in content:
@@ -326,15 +345,16 @@ def run_hub_scale_crucible(
     git_timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Run the Multi-Project Hub N-repo scale stress crucible in-process."""
-    if int(repo_count) < 1:
+    if isinstance(repo_count, bool) or int(repo_count) < 1:
         raise ValueError("repo_count must be >= 1")
-    if int(ticks) < 1:
+    if isinstance(ticks, bool) or int(ticks) < 1:
         raise ValueError("ticks must be >= 1")
 
     n_repos = int(repo_count)
     n_ticks = int(ticks)
-    rss_budget = float(max_rss_delta_mb)
-    p95_budget = float(max_p95_ms)
+    rss_budget = _require_positive_finite("max_rss_delta_mb", max_rss_delta_mb)
+    p95_budget = _require_positive_finite("max_p95_ms", max_p95_ms)
+    git_timeout = _require_positive_finite("git_timeout", git_timeout)
 
     started_wall = time.perf_counter()
     temp_root = Path(tempfile.mkdtemp(prefix="fractalpus_hub_scale_")).resolve()
@@ -454,6 +474,8 @@ def run_hub_scale_crucible(
             for rec in pass_receipts:
                 ticks_executed += 1
                 dur = float(rec.get("duration_ms", 0.0))
+                if not math.isfinite(dur) or dur < 0.0:
+                    raise ValueError(f"non-finite or negative tick duration_ms: {dur!r}")
                 all_latencies_ms.append(dur)
                 rec_dir = Path(str(rec.get("repo_dir", ""))).resolve()
                 norm = os.path.normcase(str(rec_dir)) if os.name == "nt" else str(rec_dir)
@@ -477,13 +499,23 @@ def run_hub_scale_crucible(
             _rmtree_safe(temp_root)
         temp_cleaned = not temp_root.exists()
 
-    rss_delta_mb = round(max(0.0, rss_after_mb - rss_before_mb), 3)
-    rss_within_budget = rss_delta_mb <= rss_budget
+    rss_finite = (
+        math.isfinite(rss_before_mb)
+        and math.isfinite(rss_after_mb)
+        and rss_before_mb >= 0.0
+        and rss_after_mb >= 0.0
+    )
+    rss_delta_mb = round(max(0.0, rss_after_mb - rss_before_mb), 3) if rss_finite else float("nan")
+    rss_within_budget = rss_finite and math.isfinite(rss_delta_mb) and rss_delta_mb <= rss_budget
 
     p50_tick_ms = _percentile(all_latencies_ms, 50.0)
     p95_tick_ms = _percentile(all_latencies_ms, 95.0)
     max_tick_ms = round(max(all_latencies_ms), 3) if all_latencies_ms else 0.0
-    latency_within_budget = p95_tick_ms <= p95_budget
+    latency_within_budget = (
+        bool(all_latencies_ms)
+        and math.isfinite(p95_tick_ms)
+        and p95_tick_ms <= p95_budget
+    )
     zero_timeouts = timeouts == 0
 
     per_repo_receipts: list[dict[str, Any]] = []

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -52,8 +53,33 @@ def _make_finding(
 
 
 def _compute_score(p1_count: int, p2_count: int) -> int:
+    if (
+        isinstance(p1_count, bool)
+        or not isinstance(p1_count, int)
+        or p1_count < 0
+    ):
+        raise ValueError(f"p1_count must be a non-negative int, got {p1_count!r}")
+    if (
+        isinstance(p2_count, bool)
+        or not isinstance(p2_count, int)
+        or p2_count < 0
+    ):
+        raise ValueError(f"p2_count must be a non-negative int, got {p2_count!r}")
     raw = 100 - (p1_count * _P1_PENALTY) - (p2_count * _P2_PENALTY)
     return max(0, min(100, raw))
+
+
+def _validate_thresholds(
+    max_func_lines: int,
+    max_nesting: int,
+    min_dup_lines: int,
+) -> None:
+    if isinstance(max_func_lines, bool) or not isinstance(max_func_lines, int) or max_func_lines < 1:
+        raise ValueError(f"max_func_lines must be an int >= 1, got {max_func_lines!r}")
+    if isinstance(max_nesting, bool) or not isinstance(max_nesting, int) or max_nesting < 1:
+        raise ValueError(f"max_nesting must be an int >= 1, got {max_nesting!r}")
+    if isinstance(min_dup_lines, bool) or not isinstance(min_dup_lines, int) or min_dup_lines < 0:
+        raise ValueError(f"min_dup_lines must be an int >= 0, got {min_dup_lines!r}")
 
 
 def _build_report(
@@ -238,6 +264,9 @@ def analyze_source_elegance(
     Handles syntax errors gracefully by returning a structured P1 finding instead
     of raising.
     """
+    if not isinstance(source, str):
+        raise TypeError(f"source must be str, got {type(source).__name__}")
+    _validate_thresholds(max_func_lines, max_nesting, min_dup_lines)
     source_lines = source.splitlines()
     try:
         tree = ast.parse(source, filename=path)
@@ -295,6 +324,11 @@ def check_elegance_regression(
     Pre-existing P1 findings in unchanged functions are subtracted using multiset
     difference so legacy debt does not trigger false regressions.
     """
+    if before_source is not None and not isinstance(before_source, str):
+        raise TypeError(f"before_source must be str or None, got {type(before_source).__name__}")
+    if not isinstance(after_source, str):
+        raise TypeError(f"after_source must be str, got {type(after_source).__name__}")
+    _validate_thresholds(max_func_lines, max_nesting, min_dup_lines)
     opts = {
         "max_func_lines": max_func_lines,
         "max_nesting": max_nesting,
@@ -347,6 +381,7 @@ def analyze_file_elegance(
     Handles missing files, non-UTF-8 encodings, and syntax errors gracefully by
     returning a structured finding instead of raising.
     """
+    _validate_thresholds(max_func_lines, max_nesting, min_dup_lines)
     file_path = Path(path)
 
     if not file_path.is_file():
@@ -422,6 +457,8 @@ def audit_changed_elegance(
     Returns an aggregate report with average ``elegance_score``, total ``p1_count``
     and ``p2_count``, per-file results in ``files``, ``strict``, and ``ok``.
     """
+    if not isinstance(strict, bool):
+        raise TypeError(f"strict must be bool, got {type(strict).__name__}")
     root = Path(repo_root)
     git_errors: list[str] = []
     if files is None:
@@ -469,6 +506,8 @@ def audit_changed_elegance(
         avg_score = round(sum(r["elegance_score"] for r in results) / len(results), 2)
     else:
         avg_score = 0 if git_errors else 100
+    if not math.isfinite(avg_score):
+        raise ValueError(f"avg_score must be finite, got {avg_score!r}")
 
     has_blocking_error = any(
         f["rule"] in {"syntax_error", "git_error", "read_error", "missing_file"}

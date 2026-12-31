@@ -22,6 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.hardware.native_headroom_bridge import (
+    evaluate_headroom as evaluate_headroom_gate,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 PRESSURE_AMPLE = "ample"
@@ -1055,6 +1058,28 @@ def _compute_pacing(
     return (round(max(1.0, multiplier), 4), True)
 
 
+def check_headroom_gate(
+    *,
+    ram_used_pct: float = 0.0,
+    cpu_used_pct: float = 0.0,
+    latency_ms: float = 0.0,
+    rate_limit_429: bool = False,
+    retry_after_s: float = 0.0,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Evaluate real-time headroom pressure via ``headroom_s0`` native bridge."""
+    return evaluate_headroom_gate(
+        {
+            "ram_used_pct": ram_used_pct,
+            "cpu_used_pct": cpu_used_pct,
+            "latency_ms": latency_ms,
+            "rate_limit_429": rate_limit_429,
+            "retry_after_s": retry_after_s,
+        },
+        prefer_native=prefer_native,
+    )
+
+
 __all__ = [
     "DEFAULT_LOCK_STALE_SECONDS",
     "DEFAULT_LOCK_TIMEOUT_SECONDS",
@@ -1069,7 +1094,9 @@ __all__ = [
     "HeadroomArbitration",
     "RepoTenantLease",
     "WaveConcurrencyRecommendation",
+    "check_headroom_gate",
     "compute_pressure_state",
+    "evaluate_headroom_gate",
     "recommend_wave_concurrency",
     "sample_gpu_vram_telemetry",
     "sample_hardware_headroom",

@@ -11,6 +11,7 @@ import argparse
 import copy
 import difflib
 import json
+import math
 import os
 import re
 import subprocess
@@ -645,23 +646,28 @@ def propose_deterministic_repair(
 
     if failure_ctx.exit_code == 124 or any(hint in haystack_lower for hint in _TIMEOUT_HINTS):
         old_t = float(patched.timeout_s)
-        if old_t < _MAX_TIMEOUT_S:
-            new_t = min(max(_MIN_ADAPTIVE_TIMEOUT_S, old_t * 2.0, old_t + 30.0), _MAX_TIMEOUT_S)
-            if new_t > old_t:
+        safe_old_t = old_t if math.isfinite(old_t) and old_t >= 0.0 else 0.0
+        if safe_old_t < _MAX_TIMEOUT_S:
+            new_t = min(
+                max(_MIN_ADAPTIVE_TIMEOUT_S, safe_old_t * 2.0, safe_old_t + 30.0),
+                _MAX_TIMEOUT_S,
+            )
+            if new_t > safe_old_t or not math.isfinite(old_t) or old_t < 0.0:
                 patched.timeout_s = new_t
-                changes["timeout_s"] = {"old": old_t, "new": new_t}
-                reasons.append(f"bumped timeout_s from {old_t} to {new_t}")
+                changes["timeout_s"] = {"old": safe_old_t, "new": new_t}
+                reasons.append(f"bumped timeout_s from {safe_old_t} to {new_t}")
 
     if failure_ctx.exit_code in {124, 137} or any(hint in haystack_lower for hint in _TRANSIENT_HINTS):
         old_r = int(patched.retry_max)
         if old_r < _MAX_RETRY_MAX:
             new_r = min(old_r + 1, _MAX_RETRY_MAX)
             old_b = float(patched.retry_backoff_s)
-            new_b = max(old_b, _MIN_RETRY_BACKOFF_S)
+            safe_old_b = max(0.0, old_b) if math.isfinite(old_b) else _MIN_RETRY_BACKOFF_S
+            new_b = max(safe_old_b, _MIN_RETRY_BACKOFF_S)
             patched.retry_max = new_r
             patched.retry_backoff_s = new_b
             changes["retry_max"] = {"old": old_r, "new": new_r}
-            changes["retry_backoff_s"] = {"old": old_b, "new": new_b}
+            changes["retry_backoff_s"] = {"old": safe_old_b, "new": new_b}
             reasons.append(f"bumped retry_max from {old_r} to {new_r}")
 
     if not changes:
@@ -698,6 +704,8 @@ def _validate_proposal_safety(step: SmartScriptStep) -> tuple[bool, str]:
         argv = params.get("argv")
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
             return False, "shell step argv must be a non-empty list of strings"
+        if not argv[0].strip():
+            return False, "shell step argv[0] must be a non-empty executable name"
     return True, "ok"
 
 
@@ -742,7 +750,12 @@ class SelfHealingEngine:
                     "last_failure_utc": "",
                     "last_error": "",
                 }
-            count = int(entry.get("consecutive_failures", 0)) + 1
+            raw_count = entry.get("consecutive_failures", 0)
+            if isinstance(raw_count, bool) or not isinstance(raw_count, (int, float)):
+                prior_count = 0
+            else:
+                prior_count = max(0, int(raw_count)) if math.isfinite(float(raw_count)) else 0
+            count = prior_count + 1
             entry["consecutive_failures"] = count
             entry["degraded"] = count >= self.max_consecutive_failures
             entry["last_failure_utc"] = _utc_now_iso()
@@ -779,15 +792,16 @@ class SelfHealingEngine:
         if failure_ctx.exit_code != 124 and not any(hint in haystack for hint in _TIMEOUT_HINTS):
             return None
         cur = float(failure_ctx.failed_step.timeout_s)
-        if cur >= _MAX_TIMEOUT_S:
+        safe_cur = cur if math.isfinite(cur) and cur >= 0.0 else 0.0
+        if safe_cur >= _MAX_TIMEOUT_S:
             return None
-        new_timeout = min(max(_MIN_ADAPTIVE_TIMEOUT_S, cur * 2.0, cur + 30.0), _MAX_TIMEOUT_S)
+        new_timeout = min(max(_MIN_ADAPTIVE_TIMEOUT_S, safe_cur * 2.0, safe_cur + 30.0), _MAX_TIMEOUT_S)
         patched = copy.deepcopy(failure_ctx.failed_step)
         patched.timeout_s = new_timeout
         return RepairProposal(
             patched_step=patched,
-            reason=f"Bumped timeout_s from {cur} to {new_timeout} after timeout error",
-            patch_diff={"field": "timeout_s", "old": cur, "new": new_timeout},
+            reason=f"Bumped timeout_s from {safe_cur} to {new_timeout} after timeout error",
+            patch_diff={"field": "timeout_s", "old": safe_cur, "new": new_timeout},
             repair_tokens_used=0,
             strategy_name="deterministic_timeout_bump",
         )
@@ -804,7 +818,8 @@ class SelfHealingEngine:
             return None
         new_retry = min(cur_retry + 1, _MAX_RETRY_MAX)
         cur_backoff = float(failure_ctx.failed_step.retry_backoff_s)
-        new_backoff = max(cur_backoff, _MIN_RETRY_BACKOFF_S)
+        safe_cur_backoff = max(0.0, cur_backoff) if math.isfinite(cur_backoff) else _MIN_RETRY_BACKOFF_S
+        new_backoff = max(safe_cur_backoff, _MIN_RETRY_BACKOFF_S)
         patched = copy.deepcopy(failure_ctx.failed_step)
         patched.retry_max = new_retry
         patched.retry_backoff_s = new_backoff
@@ -813,7 +828,7 @@ class SelfHealingEngine:
             reason=f"Bumped retry_max from {cur_retry} to {new_retry} after transient error",
             patch_diff={
                 "retry_max": {"old": cur_retry, "new": new_retry},
-                "retry_backoff_s": {"old": cur_backoff, "new": new_backoff},
+                "retry_backoff_s": {"old": safe_cur_backoff, "new": new_backoff},
             },
             repair_tokens_used=0,
             strategy_name="deterministic_retry_bump",
@@ -1490,7 +1505,7 @@ class SelfHealingEngine:
             step_res = runtime.execute_step(
                 step, resolved_params, context, health_target=(skill_dir, manifest.version),
             )
-            if step_res.get("health_veto"):
+            if isinstance(step_res, dict) and step_res.get("health_veto"):
                 return HealResult(healed=False, error_message=step_res["health_veto"], tokens_used=total_tokens)
             step_tokens = int(step_res.get("tokens_used", 0)) if isinstance(step_res, dict) else 0
             total_tokens += step_tokens
@@ -1901,8 +1916,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.jev:
         try:
             drift_resolver = build_hosted_jev_drift_resolver()
-        except Exception:
+        except Exception as exc:
             drift_resolver = None
+            if not args.json:
+                print(
+                    f"warning: hosted Jev drift resolver unavailable ({type(exc).__name__}: {exc})",
+                    file=sys.stderr,
+                )
 
     engine = SelfHealingEngine(
         flag_hints=merged_hints,

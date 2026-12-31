@@ -30,6 +30,24 @@ def _normalize_role_key_arg(raw: str) -> str:
     return val
 
 
+def _validate_recipient_key(value: str) -> str | None:
+    """Return an error string if a recipient/role key is empty or contains control characters."""
+    if not value or not value.strip():
+        return "Recipient key must be non-empty"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "Recipient key must not contain control characters"
+    return None
+
+
+def _validate_ttl_s(ttl_s: Any) -> str | None:
+    """Return an error string if ttl_s is provided and not a positive integer."""
+    if ttl_s is None:
+        return None
+    if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or ttl_s <= 0:
+        return "--ttl-s must be a positive integer"
+    return None
+
+
 def _emit_bus_decision_effect(
     *,
     action: str,
@@ -45,7 +63,7 @@ def _emit_bus_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except ImportError:
         return None
     organ_id = "fractalpus.bus.send"
     eff_ops = ops_dir or None
@@ -81,7 +99,7 @@ def _emit_bus_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, RuntimeError, ValueError, TypeError):
         return None
 
 
@@ -107,7 +125,7 @@ def _install_subparser_collision_guard(subparsers: Any) -> None:
         return original_add_parser(name, *args, **kwargs)
 
     subparsers.add_parser = _guarded_add_parser
-    setattr(subparsers, "_comms_v2_collision_guarded", True)
+    subparsers._comms_v2_collision_guarded = True
 
 
 def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
@@ -164,6 +182,40 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
             return 2
         payload = parsed
 
+    if to:
+        to_err = _validate_recipient_key(to)
+        if to_err:
+            _emit_bus_decision_effect(
+                action="handle_send",
+                consumer_id="fractalpus.comms.router_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_send",
+                before=f"send:{to}",
+                after="send:error",
+                receipt_id=f"send:err:{to}",
+                effective=False,
+                crash=True,
+                ops_dir=ops_dir,
+            )
+            _emit_json({"ok": False, "error": to_err})
+            return 2
+
+    ttl_s = getattr(args, "ttl_s", None)
+    ttl_err = _validate_ttl_s(ttl_s)
+    if ttl_err:
+        _emit_bus_decision_effect(
+            action="handle_send",
+            consumer_id="fractalpus.comms.router_consumer",
+            activation_mechanism="fractalpus.bus.send:_handle_send",
+            before=f"send:{to}",
+            after="send:error",
+            receipt_id=f"send:err:{to}",
+            effective=False,
+            crash=True,
+            ops_dir=ops_dir,
+        )
+        _emit_json({"ok": False, "error": ttl_err})
+        return 2
+
     from fractalpus.comms.router import send_comms_message
 
     message = str(getattr(args, "message", "") or getattr(args, "msg", "") or "")
@@ -179,7 +231,7 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
             sender_role=str(getattr(args, "from_role", "") or "").strip(),
             correlation_id=str(getattr(args, "correlation_id", "") or "").strip(),
             idempotency_key=str(getattr(args, "idempotency_key", "") or "").strip(),
-            ttl_s=getattr(args, "ttl_s", None),
+            ttl_s=ttl_s,
             wave_complete=bool(getattr(args, "wave_complete", False)),
             ops_dir=ops_dir,
         )
@@ -232,11 +284,15 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         ops_dir=ops_dir,
         detail={"to": to, "kind": kind, "delivery_state": delivery_state},
     )
-    if isinstance(receipt, dict):
-        _emit_json(receipt)
-    else:
-        _emit_json({"ok": True, "receipt": receipt})
-    return 0
+    if not isinstance(receipt, dict):
+        _emit_json({
+            "ok": False,
+            "error": "send_comms_message returned non-dict receipt",
+            "receipt_type": type(receipt).__name__,
+        })
+        return 2
+    _emit_json(receipt)
+    return 0 if receipt.get("ok") is True else 1
 
 
 def _handle_directory(args: argparse.Namespace) -> int:
@@ -427,6 +483,22 @@ def _handle_inbox(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
             )
             _emit_json({"ok": False, "error": "Specify --recipient or --cid/--conversation-id"})
             return 2
+
+        for key in recipient_keys:
+            key_err = _validate_recipient_key(key)
+            if key_err:
+                _emit_bus_decision_effect(
+                    action=f"inbox_{inbox_action or 'list'}",
+                    consumer_id="fractalpus.comms.inbox_consumer",
+                    activation_mechanism="fractalpus.bus.send:_handle_inbox",
+                    before="inbox:pending",
+                    after="inbox:error",
+                    receipt_id="inbox:error",
+                    effective=False,
+                    ops_dir=ops_dir,
+                )
+                _emit_json({"ok": False, "error": key_err})
+                return 2
 
         effective_action = inbox_action or "list"
         try:

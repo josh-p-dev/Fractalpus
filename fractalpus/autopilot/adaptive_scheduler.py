@@ -425,12 +425,17 @@ class AdaptiveScheduler:
         wall_delta = now_wall - self._last_wall
         cpu_delta = now_cpu - self._last_cpu
 
-        if wall_delta > 0.0:
-            self._cpu_pct = max(0.0, (cpu_delta / wall_delta) * 100.0)
+        if math.isfinite(wall_delta) and math.isfinite(cpu_delta) and wall_delta > 0.0:
+            cpu_pct = (cpu_delta / wall_delta) * 100.0
+            self._cpu_pct = max(0.0, cpu_pct) if math.isfinite(cpu_pct) else 0.0
             self._last_wall = now_wall
             self._last_cpu = now_cpu
 
-        self._rss_mb = self._rss_sampler()
+        raw_rss = self._rss_sampler()
+        if raw_rss is not None and (not math.isfinite(raw_rss) or raw_rss < 0.0):
+            self._rss_mb = None
+        else:
+            self._rss_mb = raw_rss
 
         factor = 1.0
         if self._cpu_pct > self.config.cpu_budget_pct:

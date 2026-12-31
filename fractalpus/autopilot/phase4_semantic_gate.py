@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-from pathlib import Path
 import sys
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
@@ -81,11 +81,12 @@ def _bind_cell_symbols() -> None:
 _bind_cell_symbols()
 
 # Preserve the monolith's wildcard surface, excluding new cell/bootstrap helpers.
-__all__ = sorted(
-    name for name in globals()
+__all__: list[str] = [
+    name
+    for name in sorted(globals())
     if not name.startswith("_")
     and name not in {"ModuleType", "get_facade_module", "importlib"}
-)
+]
 
 
 def __getattr__(name: str) -> Any:

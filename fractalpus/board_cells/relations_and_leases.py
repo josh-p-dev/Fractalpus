@@ -6,12 +6,10 @@ import json
 import re
 from typing import Any
 
-from ._common import (
-    _facade_attr,
-    _flatten_gh_pages as _default_flatten_gh_pages,
-    resolve_repo as _default_resolve_repo,
-    run_gh as _default_run_gh,
-)
+from ._common import _facade_attr
+from ._common import _flatten_gh_pages as _default_flatten_gh_pages
+from ._common import resolve_repo as _default_resolve_repo
+from ._common import run_gh as _default_run_gh
 
 VALID_RELATION_KINDS: frozenset[str] = frozenset({
     "depends_on",
@@ -25,20 +23,33 @@ _RELATION_COMMENT_RE = re.compile(
 )
 
 
+def _require_non_empty_str(val: Any, name: str) -> str:
+    """Validate that val is a non-empty string after stripping whitespace."""
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{name} must be a non-empty string, got {val!r}")
+    return val.strip()
+
+
+def _require_positive_int(val: Any, name: str) -> int:
+    """Validate that val is a positive int (rejecting bool, non-int, and <= 0)."""
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"{name} must be a positive int, got {val!r}")
+    return val
+
+
 def format_relation_entry(kind: str, target_issue: int, note: str = "") -> str:
     """Format a machine-parseable HTML comment marker plus human-readable relation line."""
     norm_kind = str(kind or "").strip().lower()
     if norm_kind not in VALID_RELATION_KINDS:
         raise ValueError(f"Invalid relation kind {kind!r}; expected one of {sorted(VALID_RELATION_KINDS)}")
-    if isinstance(target_issue, bool) or not isinstance(target_issue, int) or target_issue <= 0:
-        raise ValueError(f"target_issue must be a positive int, got {target_issue!r}")
+    _require_positive_int(target_issue, "target_issue")
     marker = f"<!-- fractalpus:relation kind={norm_kind} target=#{target_issue} -->"
     clean_note = (note or "").strip()
     line = f"- **{norm_kind}**: #{target_issue}" + (f" — {clean_note}" if clean_note else "")
     return f"{marker}\n{line}"
 
 
-def parse_issue_relations(text: str) -> list[dict[str, Any]]:
+def parse_issue_relations(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
     """Parse deduplicated fractalpus relation markers from issue body/comments."""
     if not text:
         return []
@@ -47,7 +58,15 @@ def parse_issue_relations(text: str) -> list[dict[str, Any]]:
     for match in _RELATION_COMMENT_RE.finditer(text):
         kind = match.group(1).strip().lower()
         target = int(match.group(2))
-        if kind not in VALID_RELATION_KINDS or target <= 0:
+        if kind not in VALID_RELATION_KINDS:
+            if strict:
+                raise ValueError(
+                    f"Unknown relation kind {kind!r}; expected one of {sorted(VALID_RELATION_KINDS)}"
+                )
+            continue
+        if target <= 0:
+            if strict:
+                raise ValueError(f"Relation target must be a positive int, got {target!r}")
             continue
         key = (kind, target)
         if key not in seen:
@@ -68,10 +87,9 @@ def relate_issues(
     gql=None,
 ) -> dict[str, Any]:
     """Post a structured relation comment on from_issue and optionally link native sub-issue."""
-    if isinstance(from_issue, bool) or not isinstance(from_issue, int) or from_issue <= 0:
-        raise ValueError(f"from_issue must be a positive int, got {from_issue!r}")
-    if isinstance(to_issue, bool) or not isinstance(to_issue, int) or to_issue <= 0:
-        raise ValueError(f"to_issue must be a positive int, got {to_issue!r}")
+    repo = _require_non_empty_str(repo, "repo")
+    _require_positive_int(from_issue, "from_issue")
+    _require_positive_int(to_issue, "to_issue")
     if from_issue == to_issue:
         raise ValueError(f"Cannot relate issue #{from_issue} to itself.")
     norm_kind = str(kind or "").strip().lower()
@@ -84,9 +102,15 @@ def relate_issues(
 
         parent = json.loads(run(["issue", "view", str(from_issue), "-R", repo, "--json", "id,number,title,labels,url"]))
         child = json.loads(run(["issue", "view", str(to_issue), "-R", repo, "--json", "id,number,title,labels,url"]))
+        if not isinstance(parent, dict):
+            raise ValueError(f"Expected dict for parent issue #{from_issue}, got {type(parent).__name__}")
+        if not isinstance(child, dict):
+            raise ValueError(f"Expected dict for child issue #{to_issue}, got {type(child).__name__}")
+        parent_id = _require_non_empty_str(parent.get("id"), f"parent issue #{from_issue} id")
+        child_id = _require_non_empty_str(child.get("id"), f"child issue #{to_issue} id")
         _facade_attr("link_subissue", _default_link_subissue)(
-            parent["id"],
-            child["id"],
+            parent_id,
+            child_id,
             epic_number=from_issue,
             child_number=to_issue,
             replace_parent=False,
@@ -104,14 +128,14 @@ def relate_issues(
 
 
 _LEASE_COMMENT_RE = re.compile(
-    r"<!--\s*fractalpus:lease\s+(\{[^\r\n]*?\})\s*-->"
+    r"<!--\s*fractalpus:lease\s+([^\r\n]*?)\s*-->"
 )
 
 
 def format_lease_comment(payload: dict[str, Any]) -> str:
     """Format a canonical single-line lease HTML marker plus human-readable summary line."""
     if not isinstance(payload, dict):
-        raise ValueError(f"lease payload must be a dict, got {type(payload).__name__}")
+        raise ValueError(f"lease payload must be a dict, got {type(payload).__name__}")  # noqa: TRY004
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     marker = f"<!-- fractalpus:lease {encoded} -->"
     parts: list[str] = []
@@ -123,7 +147,7 @@ def format_lease_comment(payload: dict[str, Any]) -> str:
     return f"{marker}\n{summary}"
 
 
-def parse_lease_comments(text: str) -> list[dict[str, Any]]:
+def parse_lease_comments(text: str, *, strict: bool = False) -> list[dict[str, Any]]:
     """Extract valid JSON dict payloads from fractalpus lease comment markers."""
     if not text:
         return []
@@ -131,15 +155,21 @@ def parse_lease_comments(text: str) -> list[dict[str, Any]]:
     for match in _LEASE_COMMENT_RE.finditer(text):
         try:
             data = json.loads(match.group(1))
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"Malformed lease comment JSON: {exc}") from exc
             continue
-        if isinstance(data, dict):
-            leases.append(data)
+        if not isinstance(data, dict):
+            if strict:
+                raise ValueError(f"Lease comment payload must be a dict, got {type(data).__name__}")
+            continue
+        leases.append(data)
     return leases
 
 
 def list_issue_lease_comments(repo: str, *, runner=None) -> list[dict[str, Any]]:
     """Fetch open issues and their comments via gh api, returning {issue, comment_id, payload}."""
+    repo = _require_non_empty_str(repo, "repo")
     run = runner or _facade_attr("run_gh", _default_run_gh)
     flatten_pages = _facade_attr("_flatten_gh_pages", _default_flatten_gh_pages)
     issues_raw = run([
@@ -178,8 +208,9 @@ def list_issue_lease_comments(repo: str, *, runner=None) -> list[dict[str, Any]]
 
 def create_issue_lease_comment(repo: str, issue: int, body: str, *, runner=None) -> int:
     """Create a lease comment on an issue via gh api POST and return its comment_id."""
-    if isinstance(issue, bool) or not isinstance(issue, int) or issue <= 0:
-        raise ValueError(f"issue must be a positive int, got {issue!r}")
+    repo = _require_non_empty_str(repo, "repo")
+    _require_positive_int(issue, "issue")
+    _require_non_empty_str(body, "body")
     run = runner or _facade_attr("run_gh", _default_run_gh)
     payload = json.dumps({"body": body})
     out = run(
@@ -187,13 +218,16 @@ def create_issue_lease_comment(repo: str, issue: int, body: str, *, runner=None)
         stdin_text=payload,
     )
     data = json.loads(out)
-    return int(data["id"])
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected dict response when creating lease comment, got {type(data).__name__}")  # noqa: TRY004
+    return _require_positive_int(data.get("id"), "created comment id")
 
 
 def update_issue_lease_comment(repo: str, comment_id: int, body: str, *, runner=None) -> int:
     """Update an existing lease comment via gh api PATCH and return its comment_id."""
-    if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id <= 0:
-        raise ValueError(f"comment_id must be a positive int, got {comment_id!r}")
+    repo = _require_non_empty_str(repo, "repo")
+    _require_positive_int(comment_id, "comment_id")
+    _require_non_empty_str(body, "body")
     run = runner or _facade_attr("run_gh", _default_run_gh)
     payload = json.dumps({"body": body})
     out = run(
@@ -206,8 +240,8 @@ def update_issue_lease_comment(repo: str, comment_id: int, body: str, *, runner=
 
 def delete_issue_lease_comment(repo: str, comment_id: int, *, runner=None) -> bool:
     """Delete a lease comment via gh api DELETE and return True."""
-    if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id <= 0:
-        raise ValueError(f"comment_id must be a positive int, got {comment_id!r}")
+    repo = _require_non_empty_str(repo, "repo")
+    _require_positive_int(comment_id, "comment_id")
     run = runner or _facade_attr("run_gh", _default_run_gh)
     run(["api", f"repos/{repo}/issues/comments/{comment_id}", "-X", "DELETE"])
     return True
@@ -247,13 +281,25 @@ def evaluate_peer_swarm_lanes(
         if not isinstance(peer, dict) or not str(peer.get("owner_label") or "").strip():
             continue
         owner_lb = str(peer["owner_label"]).strip()
-        min_req = int(peer.get("min_ready_feature_tickets") or 2)
+        raw_min_req = peer.get("min_ready_feature_tickets")
+        if raw_min_req is None:
+            min_req = 2
+        elif isinstance(raw_min_req, bool) or not isinstance(raw_min_req, int) or raw_min_req < 0:
+            raise ValueError(
+                f"min_ready_feature_tickets must be a non-negative int, got {raw_min_req!r}"
+            )
+        else:
+            min_req = raw_min_req
         matched_lines: list[str] = []
         feature_count = 0
         for it in issues:
             lbs = {lb["name"] for lb in it.get("labels", []) if isinstance(lb, dict) and "name" in lb}
             if owner_lb not in lbs or check_container(lbs):
                 continue
+            if "number" not in it or "title" not in it:
+                raise ValueError(
+                    f"Matched issue for owner_label {owner_lb!r} is missing required 'number' or 'title': {it!r}"
+                )
             is_feat = is_first_class_feature_ticket(lbs)
             if is_feat:
                 feature_count += 1

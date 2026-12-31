@@ -1,0 +1,6 @@
+Package {
+    name: "audio_route_s0"
+    version: "0.1.0"
+    entry: "audio_route_s0.main"
+    caps: [.Env, .Stdio]
+}

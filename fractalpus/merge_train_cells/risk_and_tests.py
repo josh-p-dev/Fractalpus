@@ -1,12 +1,14 @@
 """Risk assessment, high-risk glob matching, and impacted test command resolution."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from ._common import (
     HIGH_RISK_EXACT_FILES,
@@ -24,7 +26,7 @@ def _glob_match_path(path: str, pattern: str) -> bool:
     norm_rel = _facade_attr("_norm_rel", _norm_rel)
     norm_path = norm_rel(path)
     norm_pat = norm_rel(pattern)
-    if not norm_pat:
+    if not norm_pat or not norm_path:
         return False
     parts: list[str] = ["^"]
     i = 0
@@ -226,7 +228,7 @@ def _resolve_impacted_test_cmd(
                 valid_targets.append(target)
             if valid_targets:
                 return cmd_from_argv([sys.executable, "-B", "-m", "pytest", "-q", *valid_targets])
-    except Exception:
+    except (OSError, ImportError, ModuleNotFoundError, AttributeError, TypeError, ValueError):
         pass
     if default_test_cmd:
         return default_test_cmd
@@ -249,7 +251,7 @@ def _resolve_configured_high_risk_globs(repo_root: Path) -> list[str] | None:
                 if isinstance(raw_globs, (list, tuple)):
                     return [g for g in raw_globs if isinstance(g, str) and g.strip()]
             return None
-    except Exception:
+    except (OSError, ImportError, ModuleNotFoundError, AttributeError, TypeError, ValueError, json.JSONDecodeError):
         pass
 
     from .policy_config import _load_raw_json_config
@@ -307,7 +309,7 @@ def assess_risk(
     high_risk_legacy: set[str] = set()
     for raw in touched_files:
         norm = norm_rel(raw)
-        if norm in exact_files or any(norm.startswith(p) for p in prefixes):
+        if norm and (norm in exact_files or any(norm.startswith(p) for p in prefixes)):
             high_risk_legacy.add(norm)
     ordered = sorted(high_risk_legacy)
     return len(ordered), ordered
@@ -384,19 +386,19 @@ def dispatch_merge_train_cli(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
-    "_SHELL_META_TOKENS",
     "_PYTEST_QUIET_FLAGS",
-    "_PYTHON_BASENAME_RE",
     "_PYTEST_SCAN_PRUNE_DIRS",
-    "_glob_match_path",
-    "_resolve_repo_default_test_cmd_raw",
-    "_resolve_repo_default_test_cmd",
-    "_is_standalone_default_pytest_cmd",
+    "_PYTHON_BASENAME_RE",
+    "_SHELL_META_TOKENS",
     "_dir_has_python_tests",
+    "_glob_match_path",
+    "_is_standalone_default_pytest_cmd",
     "_repo_has_pytest_config",
-    "_resolve_impacted_test_cmd",
     "_resolve_configured_high_risk_globs",
+    "_resolve_impacted_test_cmd",
+    "_resolve_repo_default_test_cmd",
+    "_resolve_repo_default_test_cmd_raw",
     "assess_risk",
-    "execute_merge_train_batch",
     "dispatch_merge_train_cli",
+    "execute_merge_train_batch",
 ]

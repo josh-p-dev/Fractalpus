@@ -5,15 +5,82 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
 
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("github_token", re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{16,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}\b")),
+)
+_HOST_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("windows_user_path", re.compile(r"(?i)\b[A-Z]:[\\/]+Users[\\/]+[^\\/\s]+")),
+    ("macos_user_path", re.compile(r"/Users/[^/\s]+")),
+    ("linux_home_path", re.compile(r"/home/[^/\s]+")),
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _reject_non_finite(value: Any, *, path: str = "$") -> None:
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        raise ValueError(f"Non-finite float not allowed at {path}")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _reject_non_finite(v, path=f"{path}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _reject_non_finite(item, path=f"{path}[{idx}]")
+
+
+def _scan_bucket_a(value: Any, *, allow_local_paths: bool, path: str = "$") -> None:
+    if isinstance(value, str):
+        for label, pattern in _SECRET_PATTERNS:
+            if pattern.search(value):
+                raise ValueError(f"Bucket-A violation at {path}: detected {label}")
+        if not allow_local_paths:
+            for label, pattern in _HOST_PATH_PATTERNS:
+                if pattern.search(value):
+                    raise ValueError(f"Bucket-A violation at {path}: detected {label}")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str):
+                _scan_bucket_a(k, allow_local_paths=allow_local_paths, path=f"{path}.<key:{k}>")
+            _scan_bucket_a(v, allow_local_paths=allow_local_paths, path=f"{path}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _scan_bucket_a(item, allow_local_paths=allow_local_paths, path=f"{path}[{idx}]")
+
+
+def validate_receipt_payload(
+    payload: Any,
+    *,
+    required_fields: tuple[str, ...] = (),
+    allow_local_paths: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed validation for receipt dictionaries (schema, finiteness, Bucket-A)."""
+    if not isinstance(payload, dict):
+        raise TypeError("Receipt payload must be a dict")
+    _reject_non_finite(payload)
+    for field in required_fields:
+        if field not in payload:
+            raise ValueError(f"Receipt payload missing required field: {field}")
+    _scan_bucket_a(payload, allow_local_paths=allow_local_paths)
+    return payload
+
 
 def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+    validate_receipt_payload(payload, allow_local_paths=True)
     target.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent),
         prefix=f".{target.name}.",
@@ -58,7 +125,7 @@ def load_latest_receipt(
     if not latest.is_file():
         return None
     try:
-        loaded = json.loads(latest.read_text(encoding="utf-8"))
+        loaded = json.loads(latest.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
         return loaded if isinstance(loaded, dict) else None
     except (OSError, json.JSONDecodeError, ValueError):
         return None
@@ -91,7 +158,7 @@ def load_latest_behavioral_delta_receipt(
     if not latest.is_file():
         return None
     try:
-        loaded = json.loads(latest.read_text(encoding="utf-8"))
+        loaded = json.loads(latest.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
         return loaded if isinstance(loaded, dict) else None
     except (OSError, json.JSONDecodeError, ValueError):
         return None
@@ -118,6 +185,8 @@ def record_clean_micro_release(
     state_relative_path: str = ".ops/release_train_state.json",
 ) -> dict[str, Any]:
     """Monotonically update `clean_micro_releases` in `.ops/release_train_state.json`."""
+    if not isinstance(tag, str) or not tag.strip():
+        raise ValueError("tag must be a non-empty string")
     state_path = Path(repo_root) / state_relative_path
     existing: dict[str, Any] = {}
     if state_path.is_file():

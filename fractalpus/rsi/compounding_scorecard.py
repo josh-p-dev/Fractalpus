@@ -11,6 +11,7 @@ Designed to stay well under 100ms on hot paths:
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Mapping, Sequence
@@ -35,11 +36,13 @@ def _utc_now(now_utc: datetime | None = None) -> datetime:
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         try:
             ts = float(value)
+            if not math.isfinite(ts):
+                return None
             # Treat millisecond epoch values cleanly.
             if ts > 1e12:
                 ts /= 1000.0
@@ -78,9 +81,12 @@ def _extract_float(entry: Mapping[str, Any], keys: tuple[str, ...]) -> float | N
             if isinstance(val, bool):
                 continue
             try:
-                return float(val)
+                num = float(val)
             except (TypeError, ValueError):
                 continue
+            if not math.isfinite(num):
+                continue
+            return num
     return None
 
 
@@ -91,6 +97,8 @@ def _extract_bool(entry: Mapping[str, Any], keys: tuple[str, ...]) -> bool | Non
             if isinstance(val, bool):
                 return val
             if isinstance(val, (int, float)):
+                if not math.isfinite(val):
+                    continue
                 return bool(val)
             if isinstance(val, str):
                 low = val.strip().lower()
@@ -322,7 +330,7 @@ def _compute_zero_rot(
 
         if expires_ts is None:
             ttl_sec = _extract_float(rec, ("ttl_seconds", "ttl_sec"))
-            if entry_ts is not None and ttl_sec is not None:
+            if entry_ts is not None and ttl_sec is not None and ttl_sec >= 0.0:
                 expires_ts = entry_ts + timedelta(seconds=ttl_sec)
             elif entry_ts is not None:
                 expires_ts = entry_ts + default_ttl
@@ -353,8 +361,17 @@ def _compute_zero_rot(
 def _extract_organ_counts(obj: Mapping[str, Any]) -> tuple[int, int]:
     active_val = obj.get("active_count")
     total_val = obj.get("total_count")
-    if isinstance(active_val, (int, float)) and isinstance(total_val, (int, float)):
-        return int(active_val), int(total_val)
+    if (
+        not isinstance(active_val, bool)
+        and not isinstance(total_val, bool)
+        and isinstance(active_val, (int, float))
+        and isinstance(total_val, (int, float))
+        and math.isfinite(active_val)
+        and math.isfinite(total_val)
+        and active_val >= 0
+        and total_val >= 0
+    ):
+        return min(int(active_val), int(total_val)), int(total_val)
 
     organs = obj.get("organs")
     if isinstance(organs, list):
@@ -550,10 +567,10 @@ def _compute_routing_ledger_samples(
                 acc_vals.append(1.0 if ok else 0.0)
             else:
                 score = _extract_float(rec, ("accuracy", "score"))
-                if score is not None:
+                if score is not None and 0.0 <= score <= 1.0:
                     acc_vals.append(score)
             lat = _extract_float(rec, ("latency_ms", "elapsed_ms", "duration_ms", "ms"))
-            if lat is not None:
+            if lat is not None and lat >= 0.0:
                 lat_vals.append(lat)
         mean_acc = round(sum(acc_vals) / len(acc_vals), 4) if acc_vals else None
         mean_lat = round(sum(lat_vals) / len(lat_vals), 2) if lat_vals else None
@@ -776,8 +793,11 @@ def _normalize_reuse_savings(raw: Any) -> dict[str, float]:
     if raw is None or isinstance(raw, bool):
         return {}
     if isinstance(raw, (int, float)):
+        num = float(raw)
+        if not math.isfinite(num) or num < 0.0:
+            return {}
         return {
-            "tokens_saved": float(raw),
+            "tokens_saved": num,
             "wall_ms_saved": 0.0,
             "usd_saved": 0.0,
             "reuse_hits": 0.0,
@@ -789,10 +809,15 @@ def _normalize_reuse_savings(raw: Any) -> dict[str, float]:
             val = raw.get(key)
             if val is not None and not isinstance(val, bool):
                 try:
-                    normalized[key] = float(val)
-                    has_any = True
+                    num = float(val)
                 except (TypeError, ValueError):
                     normalized[key] = 0.0
+                    continue
+                if not math.isfinite(num) or num < 0.0:
+                    normalized[key] = 0.0
+                    continue
+                normalized[key] = num
+                has_any = True
             else:
                 normalized[key] = 0.0
         return normalized if has_any else {}
@@ -869,21 +894,27 @@ class CycleMetricsSnapshot:
             data,
             ("scar_to_gate_turnaround_s", "scar_to_gate_s", "turnaround_s"),
         )
+        if scar_to_gate is not None and scar_to_gate < 0.0:
+            scar_to_gate = None
 
         cap_ratio = _extract_float(
             data,
             ("capability_effectiveness_ratio", "effectiveness_ratio"),
         )
+        if cap_ratio is not None and not (0.0 <= cap_ratio <= 1.0):
+            cap_ratio = None
         if cap_ratio is None:
             invoked = _extract_float(data, ("invoked", "invoked_count"))
             effective = _extract_float(data, ("effective", "effective_count"))
-            if invoked is not None and invoked > 0.0 and effective is not None:
-                cap_ratio = round(effective / invoked, 6)
+            if invoked is not None and invoked > 0.0 and effective is not None and effective >= 0.0:
+                cap_ratio = round(min(effective / invoked, 1.0), 6)
 
         release_latency = _extract_float(
             data,
             ("release_latency_s", "release_cycle_latency_s"),
         )
+        if release_latency is not None and release_latency < 0.0:
+            release_latency = None
 
         reuse_savings = _normalize_reuse_savings(data.get("smartscript_reuse_savings"))
 
@@ -1252,7 +1283,7 @@ def record_cycle_snapshot(
     ops_dir.mkdir(parents=True, exist_ok=True)
     path = ops_dir / "rsi_cycles.jsonl"
     snap = _coerce_snapshot(snapshot)
-    payload = (json.dumps(snap.to_dict(), sort_keys=False) + "\n").encode("utf-8")
+    payload = (json.dumps(snap.to_dict(), sort_keys=False, allow_nan=False) + "\n").encode("utf-8")
     with path.open("ab") as fh:
         fh.write(payload)
         fh.flush()
@@ -1393,7 +1424,7 @@ def _extract_metric_series(
             val = _reuse_savings_score(snap.smartscript_reuse_savings) if snap.smartscript_reuse_savings else None
         else:
             val = None
-        if val is not None:
+        if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val):
             series.append({"cycle_id": snap.cycle_id, "value": float(val)})
     return series
 
@@ -1405,12 +1436,14 @@ def _extract_reuse_field_series(
     series: list[dict[str, Any]] = []
     for snap in snapshots:
         if snap.smartscript_reuse_savings and field_name in snap.smartscript_reuse_savings:
-            series.append(
-                {
-                    "cycle_id": snap.cycle_id,
-                    "value": float(snap.smartscript_reuse_savings[field_name]),
-                }
-            )
+            val = snap.smartscript_reuse_savings[field_name]
+            if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val):
+                series.append(
+                    {
+                        "cycle_id": snap.cycle_id,
+                        "value": float(val),
+                    }
+                )
     return series
 
 
@@ -1422,6 +1455,8 @@ def evaluate_regression_watchdog(
     absolute_epsilon: float = 0.0,
 ) -> dict[str, Any]:
     """Evaluate consecutive-cycle regression and pendulum oscillation alerts."""
+    if isinstance(min_consecutive_cycles, bool) or min_consecutive_cycles < 1:
+        min_consecutive_cycles = 1
     snapshots = [_coerce_snapshot(c) for c in cycles]
     alerts: list[RegressionAlert] = []
     pendulum_alerts: list[RegressionAlert] = []
@@ -1652,7 +1687,11 @@ def format_longitudinal_scorecard(scorecard: Mapping[str, Any]) -> str:
         pct = data.get("pct_delta")
         n = data.get("sample_count", 0)
         streak = data.get("consecutive_degradation_streak", 0)
-        pct_str = f"{pct:+.2f}%" if isinstance(pct, (int, float)) else "n/a"
+        pct_str = (
+            f"{pct:+.2f}%"
+            if not isinstance(pct, bool) and isinstance(pct, (int, float)) and math.isfinite(pct)
+            else "n/a"
+        )
         lines.append(
             f"  - {metric}: {direction} ({first_v} -> {latest_v}, delta={pct_str}, "
             f"n={n}, deg_streak={streak})"

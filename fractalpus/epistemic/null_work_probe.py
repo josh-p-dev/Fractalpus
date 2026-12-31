@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -341,13 +342,21 @@ def _run_specimens(
 
         if dry_run:
             stats = runtime.get_stats()
-            total_runs = stats.get("total_runs")
-            if not _is_zero_counter(total_runs):
+            if not isinstance(stats, dict):
                 evidence.append(
-                    f"{name}: dry_run recorded get_stats()['total_runs']={total_runs} (expected 0)"
+                    f"{name}: dry_run get_stats() returned non-dict {type(stats).__name__}"
                 )
+            else:
+                total_runs = stats.get("total_runs")
+                if not _is_zero_counter(total_runs):
+                    evidence.append(
+                        f"{name}: dry_run recorded get_stats()['total_runs']={total_runs!r} (expected 0)"
+                    )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+        evidence.append(f"non_finite_elapsed_ms:{elapsed_ms!r}")
+        elapsed_ms = 0.0
     verdict: TabletVerdict = "BLOCKED_P0" if evidence else "CONFIRMED"
     return FalsificationDiff(
         tablet_id=_PROBE_ID,

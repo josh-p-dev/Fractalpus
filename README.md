@@ -20,7 +20,7 @@
       <p>Paste the <strong>Step 1</strong> install prompt below to get started in 30 seconds. Once installed, type <strong><code>/fractalpus</code></strong> in any Antigravity chat.</p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.21.31" src="https://img.shields.io/badge/version-5.21.31-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+        <img alt="Version: 5.21.32" src="https://img.shields.io/badge/version-5.21.32-7e22ce?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
       </p>
@@ -163,7 +163,7 @@ vision.
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.31/fractalpus-5.21.31-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.32/fractalpus-5.21.32-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
 fractalpus doctor                   # verify hooks, rules, and environment health
@@ -319,7 +319,7 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.21.31` | `pyproject.toml` |
+| **Version** | `v5.21.32` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `210` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `47` (`15` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |

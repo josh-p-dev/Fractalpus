@@ -1,5 +1,10 @@
 namespace motif_hash_s0
 
+pub fn test_cli_live_entrypoint_dispatch() -> u8 needs { std.sys.Stdio } {
+    let payload = "{\"motifs\":[{\"id\":\"m1\",\"steps\":[{\"action\":\"Run\",\"tool\":\"ruff\",\"params\":\"\"}]}]}"
+    run_cli_args(["hash", payload])
+}
+
 test "test_motif_hash_s0_health_entrypoint" {
     let code = provide { std.sys.Stdio.Capture } {
         run_cli_args(["--health"])
@@ -8,9 +13,8 @@ test "test_motif_hash_s0_health_entrypoint" {
 }
 
 test "test_motif_hash_s0_fingerprint_entrypoint" {
-    let payload = "{\"motifs\":[{\"id\":\"m1\",\"steps\":[{\"action\":\"Run\",\"tool\":\"ruff\",\"params\":\"\"}]}]}"
     let code = provide { std.sys.Stdio.Capture } {
-        run_cli_args(["hash", payload])
+        test_cli_live_entrypoint_dispatch()
     }
     assert(code == 0u8)
 }

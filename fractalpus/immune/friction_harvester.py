@@ -18,6 +18,10 @@ import os
 from pathlib import Path
 from typing import Any
 
+from fractalpus.immune.negative_ledger_antibodies import (
+    normalize_root_cause_fingerprint,
+    normalize_root_cause_text,
+)
 from fractalpus.immune.pipeline_core import (
     normalize_posix_path,
     normalize_severity,
@@ -78,6 +82,8 @@ __all__ = [
     "HarvestResult",
     "VerifiedFriction",
     "harvest_verified_friction",
+    "normalize_root_cause_fingerprint",
+    "normalize_root_cause_text",
 ]
 
 
@@ -481,6 +487,7 @@ def _record_candidate(
     as_of_valid: str | None,
     as_of_recorded: str | None,
     active_by_id: dict[str, VerifiedFriction],
+    active_by_fp: dict[str, str] | None = None,
     skipped_superseded: list[str],
     skipped_superseded_seen: set[str],
     skipped_negative: list[str],
@@ -509,12 +516,20 @@ def _record_candidate(
         _append_unique(skipped_immutable, skipped_immutable_seen, fid)
         return
 
-    # 4. Deduplicate active friction by friction_id, summing recurrence_count
+    # 4. Deduplicate active friction by friction_id or normalized root-cause fingerprint
+    norm_scope = ",".join(sorted(normalize_root_cause_text(p) for p in candidate.file_scope))
+    fp_key = normalize_root_cause_fingerprint(f"{candidate.title}\n{candidate.symptom}\n{norm_scope}")
+    canonical_id: str | None = None
     if fid in active_by_id:
-        existing = active_by_id[fid]
+        canonical_id = fid
+    elif active_by_fp is not None and fp_key in active_by_fp:
+        canonical_id = active_by_fp[fp_key]
+
+    if canonical_id is not None:
+        existing = active_by_id[canonical_id]
         merged_scope = tuple(dict.fromkeys((*existing.file_scope, *candidate.file_scope)))
         merged_tags = tuple(dict.fromkeys((*existing.tags, *candidate.tags)))
-        active_by_id[fid] = VerifiedFriction(
+        active_by_id[canonical_id] = VerifiedFriction(
             friction_id=existing.friction_id,
             source=existing.source,
             title=existing.title,
@@ -529,6 +544,8 @@ def _record_candidate(
         )
     else:
         active_by_id[fid] = candidate
+        if active_by_fp is not None:
+            active_by_fp[fp_key] = fid
 
 
 def harvest_verified_friction(
@@ -560,6 +577,7 @@ def harvest_verified_friction(
     negative_entries = _load_negative_ledger_entries(neg_path)
 
     active_by_id: dict[str, VerifiedFriction] = {}
+    active_by_fp: dict[str, str] = {}
     skipped_superseded: list[str] = []
     skipped_superseded_seen: set[str] = set()
     skipped_negative: list[str] = []
@@ -576,6 +594,7 @@ def harvest_verified_friction(
         "as_of_valid": as_of_valid,
         "as_of_recorded": as_of_recorded,
         "active_by_id": active_by_id,
+        "active_by_fp": active_by_fp,
         "skipped_superseded": skipped_superseded,
         "skipped_superseded_seen": skipped_superseded_seen,
         "skipped_negative": skipped_negative,

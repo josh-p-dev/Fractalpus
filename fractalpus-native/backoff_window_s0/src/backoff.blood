@@ -1,0 +1,288 @@
+namespace backoff_window_s0
+
+@derive(std.Json)
+pub struct BackoffWindowResponse {
+    pub ok: bool
+    pub engine: str
+    pub backend: str
+    pub used_native: bool
+    pub delay_seconds: f64
+    pub retry_after_used: bool
+    pub pressure_multiplier: f64
+    pub pressure_state: str
+    pub should_shed: bool
+    pub recommended_scale_factor: f64
+    pub elapsed_ms: f64
+}
+
+@derive(std.Json)
+pub struct RetryAfterResponse {
+    pub ok: bool
+    pub engine: str
+    pub backend: str
+    pub used_native: bool
+    pub parsed: bool
+    pub delay_seconds: f64
+    pub elapsed_ms: f64
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+pub struct WindowRequest {
+    pub op: str
+    pub consecutive_failures: u64
+    pub base_delay_seconds: f64
+    pub max_delay_seconds: f64
+    pub retry_after: str
+    pub has_retry_after: bool
+    pub now_wall: f64
+    pub ram_pressure: f64
+    pub cpu_pressure: f64
+    pub latency_ratio: f64
+    pub http_429: bool
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if (x < lo) {
+        lo
+    } else if (x > hi) {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && x > -1.0e308 && x < 1.0e308
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if (a >= b) { a } else { b }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if (a <= b) { a } else { b }
+}
+
+priv fn pow2_u64(exp: u64) -> f64 {
+    let result: f64 = 1.0
+    let i: u64 = 0
+    while (i < exp && i < 62u64) {
+        result = result * 2.0
+        i += 1
+    }
+    result
+}
+
+priv fn parse_retry_after_secs(raw: str) -> Option<f64> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    let val = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => return .None
+    }
+    if (!is_finite_f64(val)) {
+        return .None
+    }
+    if (val < 0.0) {
+        .Some(0.0)
+    } else {
+        .Some(val)
+    }
+}
+
+priv fn json_field_str(cursor: std.json.Cursor, name: str) -> Option<str> {
+    let c = cursor.field(name) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let s = c.as_str() catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(s)
+}
+
+priv fn json_field_u64(cursor: std.json.Cursor, name: str) -> Option<u64> {
+    let c = cursor.field(name) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let v = c.as_u64() catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn json_field_f64(cursor: std.json.Cursor, name: str) -> Option<f64> {
+    let c = cursor.field(name) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let v = c.as_f64() catch {
+        std.json.Bad { .. } => return .None
+    }
+    if (!is_finite_f64(v)) {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn json_field_bool(cursor: std.json.Cursor, name: str) -> Option<bool> {
+    let c = cursor.field(name) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let v = c.as_bool() catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(v)
+}
+
+pub fn parse_request_json(raw: str) -> Option<WindowRequest> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let op = json_field_str(cursor, "op") ?? "compute_window"
+    let failures = json_field_u64(cursor, "consecutive_failures") ?? 0u64
+    let base_delay = json_field_f64(cursor, "base_delay_seconds") ?? 1.0
+    let max_delay = json_field_f64(cursor, "max_delay_seconds") ?? 60.0
+    let retry_opt = json_field_str(cursor, "retry_after")
+    let has_retry = retry_opt is .Some(_)
+    let retry_after = retry_opt ?? ""
+    let now_wall = json_field_f64(cursor, "now_wall") ?? 0.0
+    let ram = json_field_f64(cursor, "ram_pressure") ?? 0.0
+    let cpu = json_field_f64(cursor, "cpu_pressure") ?? 0.0
+    let lat = json_field_f64(cursor, "latency_ratio") ?? 1.0
+    let http_429 = json_field_bool(cursor, "http_429") ?? false
+
+    .Some(WindowRequest {
+        op: op
+        consecutive_failures: failures
+        base_delay_seconds: max_f64(0.0, base_delay)
+        max_delay_seconds: max_f64(max_f64(0.0, base_delay), max_delay)
+        retry_after: retry_after
+        has_retry_after: has_retry
+        now_wall: now_wall
+        ram_pressure: clamp_f64(ram, 0.0, 1.0)
+        cpu_pressure: clamp_f64(cpu, 0.0, 1.0)
+        latency_ratio: max_f64(0.0, lat)
+        http_429: http_429
+    })
+}
+
+pub fn compute_retry_after_response(retry_after: str) -> RetryAfterResponse {
+    let parsed_opt = parse_retry_after_secs(retry_after)
+    if (parsed_opt is .Some(secs)) {
+        RetryAfterResponse {
+            ok: true
+            engine: "backoff_window_s0"
+            backend: "native_blood_s0"
+            used_native: true
+            parsed: true
+            delay_seconds: secs
+            elapsed_ms: 0.0
+        }
+    } else {
+        RetryAfterResponse {
+            ok: true
+            engine: "backoff_window_s0"
+            backend: "native_blood_s0"
+            used_native: true
+            parsed: false
+            delay_seconds: 0.0
+            elapsed_ms: 0.0
+        }
+    }
+}
+
+pub fn compute_window(req: WindowRequest) -> BackoffWindowResponse {
+    let base = max_f64(0.0, req.base_delay_seconds)
+    let max_d = max_f64(base, req.max_delay_seconds)
+    let ram = clamp_f64(req.ram_pressure, 0.0, 1.0)
+    let cpu = clamp_f64(req.cpu_pressure, 0.0, 1.0)
+    let lat = max_f64(0.0, req.latency_ratio)
+
+    let peak_pressure = max_f64(ram, cpu)
+    let pressure_mult: f64 = 1.0
+    if (peak_pressure >= 0.9) {
+        pressure_mult = 4.0
+    } else if (peak_pressure >= 0.75) {
+        pressure_mult = 2.0
+    } else if (peak_pressure >= 0.5) {
+        pressure_mult = 1.5
+    }
+    if (lat > 2.0) {
+        pressure_mult = pressure_mult * min_f64(lat, 4.0)
+    }
+
+    let retry_used = false
+    let delay: f64 = 0.0
+    if (req.has_retry_after) {
+        let ra_opt = parse_retry_after_secs(req.retry_after)
+        if (ra_opt is .Some(secs)) {
+            delay = secs
+            retry_used = true
+        }
+    }
+
+    if (!retry_used && (req.http_429 || req.consecutive_failures > 0u64)) {
+        let eff_failures = if (req.consecutive_failures > 0u64) {
+            req.consecutive_failures
+        } else {
+            1u64
+        }
+        let exp = eff_failures - 1u64
+        let raw = min_f64(max_d, base * pow2_u64(exp))
+        delay = min_f64(max_d, raw * pressure_mult)
+    } else if (!retry_used && peak_pressure >= 0.75) {
+        delay = min_f64(max_d, base * (pressure_mult - 1.0))
+    }
+
+    let state = if (req.http_429 || retry_used) {
+        "rate_limited"
+    } else if (peak_pressure >= 0.85 || lat >= 3.0) {
+        "backpressure"
+    } else if (peak_pressure >= 0.5 || lat > 1.5) {
+        "elevated"
+    } else {
+        "clear"
+    }
+
+    let should_shed = req.http_429 || peak_pressure >= 0.9 || lat >= 4.0
+    let scale_factor = if (should_shed) {
+        0.25
+    } else if (state == "backpressure") {
+        0.5
+    } else if (state == "elevated") {
+        0.75
+    } else {
+        1.0
+    }
+
+    BackoffWindowResponse {
+        ok: true
+        engine: "backoff_window_s0"
+        backend: "native_blood_s0"
+        used_native: true
+        delay_seconds: delay
+        retry_after_used: retry_used
+        pressure_multiplier: pressure_mult
+        pressure_state: state
+        should_shed: should_shed
+        recommended_scale_factor: scale_factor
+        elapsed_ms: 0.0
+    }
+}

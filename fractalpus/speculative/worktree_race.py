@@ -348,7 +348,7 @@ class SpeculativeWorktreeRace:
                 )
                 self._created_branches.append(branch_name)
                 self._created_worktrees.append((arm, branch_name, wt_path))
-        except Exception:
+        except BaseException:
             self.cleanup()
             raise
         return self
@@ -363,27 +363,41 @@ class SpeculativeWorktreeRace:
         return False
 
     def cleanup(self) -> None:
-        """Remove all created worktrees via git and delete temporary spec branches."""
+        """Remove all created worktrees via git and delete temporary spec branches.
+
+        Isolates per-worktree and per-branch failures so every remaining worktree,
+        branch, and ``git worktree prune`` step is still attempted without raising.
+        Never uses ``rm -rf`` and never mutates the primary root checkout.
+        """
         remaining_worktrees = list(self._created_worktrees)
         remaining_branches = list(self._created_branches)
         self._created_worktrees = []
         self._created_branches = []
 
         for _arm, _branch, wt_path in remaining_worktrees:
-            _run_git(
-                self.repo_root,
-                ["worktree", "remove", "--force", str(wt_path)],
-                check=False,
-            )
+            try:
+                _run_git(
+                    self.repo_root,
+                    ["worktree", "remove", "--force", str(wt_path)],
+                    check=False,
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
 
         for branch_name in remaining_branches:
-            _run_git(
-                self.repo_root,
-                ["branch", "-D", branch_name],
-                check=False,
-            )
+            try:
+                _run_git(
+                    self.repo_root,
+                    ["branch", "-D", branch_name],
+                    check=False,
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
 
-        _run_git(self.repo_root, ["worktree", "prune"], check=False)
+        try:
+            _run_git(self.repo_root, ["worktree", "prune"], check=False)
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     def _wait_for_capacity(self) -> dict[str, Any]:
         start = time.perf_counter()

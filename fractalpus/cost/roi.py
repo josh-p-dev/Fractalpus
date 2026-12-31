@@ -8,7 +8,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from fractalpus.budget.ledger import _find_budget_ledger_s0_binary
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ModuleNotFoundError:
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 
 ROI_SCHEMA_VERSION = "cascade_roi.v1"
 

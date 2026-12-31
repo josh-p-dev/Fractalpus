@@ -5,15 +5,15 @@ Pure Python 3.10+ standard library only, ``python -I`` safe, zero network calls.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
 import tempfile
 import time
-from typing import Any
 import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from fractalpus.capability_discovery import record_capability_event
 from fractalpus.federation_consent.capsule_guard import (
@@ -25,6 +25,9 @@ from fractalpus.federation_consent.consent_store import (
     ConsentRecord,
     canonicalize_repo_ref,
     load_consent_record,
+)
+from fractalpus.security.smartscript_share_consent import (
+    verify_verbatim_smartscript_share_consent,
 )
 
 __all__ = [
@@ -259,10 +262,28 @@ class ConsentGatedFederation:
         *,
         global_consent_path: str | Path | None = None,
         peer_repo: str | Path | None = None,
+        consent_receipt: Mapping[str, Any] | None = None,
+        source_repo_name: str | None = None,
+        pack_sha256: str | None = None,
+        payload: Any = None,
+        source_is_private: bool = False,
+        bypass_flags: Sequence[str] = (),
     ) -> FederationBoundaryStatus:
         """Enforce fail-closed consent, airgap, and peer allowlist with zero disk writes."""
         record = load_consent_record(repo_root, global_consent_path=global_consent_path)
         allowed, reason = _check_consent_and_peer(record, peer_repo)
+        if allowed and (consent_receipt is not None or bypass_flags):
+            ok, share_reason = verify_verbatim_smartscript_share_consent(
+                consent_receipt,
+                source_repo_name=source_repo_name or Path(repo_root).name,
+                target_repo=str(peer_repo or ""),
+                pack_sha256=pack_sha256 or "",
+                payload=payload,
+                source_is_private=source_is_private,
+                bypass_flags=bypass_flags,
+            )
+            if not ok:
+                allowed, reason = False, share_reason
         return FederationBoundaryStatus(
             allowed=allowed,
             reason=reason,

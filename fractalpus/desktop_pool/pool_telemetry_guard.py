@@ -231,6 +231,54 @@ class DesktopPoolTelemetryGuard:
     _seats: dict[str, SeatHealthSnapshot] = field(default_factory=dict, init=False, repr=False)
     _focus_events: list[FocusEventReceipt] = field(default_factory=list, init=False, repr=False)
     _event_seq: int = field(default=0, init=False, repr=False)
+    _reclaimed_dead_pid_count: int = field(default=0, init=False, repr=False)
+    _reclaimed_expired_count: int = field(default=0, init=False, repr=False)
+    _last_reclaim_ts: float | None = field(default=None, init=False, repr=False)
+    _fairness_wait_samples: int = field(default=0, init=False, repr=False)
+    _fairness_wait_total_seconds: float = field(default=0.0, init=False, repr=False)
+    _fairness_max_wait_seconds: float = field(default=0.0, init=False, repr=False)
+
+    def record_reclamation(
+        self,
+        *,
+        dead_pid_count: int = 0,
+        expired_count: int = 0,
+        timestamp: float | None = None,
+    ) -> dict[str, Any]:
+        """Record reclaimed dead-PID and expired-lease counts."""
+        if dead_pid_count < 0 or expired_count < 0:
+            raise ValueError("reclamation counts must be >= 0")
+        ts = time.time() if timestamp is None else float(timestamp)
+        with self._lock:
+            self._reclaimed_dead_pid_count += int(dead_pid_count)
+            self._reclaimed_expired_count += int(expired_count)
+            if dead_pid_count > 0 or expired_count > 0:
+                self._last_reclaim_ts = ts
+            return {
+                "reclaimed_dead_pid_count": self._reclaimed_dead_pid_count,
+                "reclaimed_expired_count": self._reclaimed_expired_count,
+                "total_reclaimed_leases": (
+                    self._reclaimed_dead_pid_count + self._reclaimed_expired_count
+                ),
+                "last_reclaim_ts": self._last_reclaim_ts,
+            }
+
+    def record_fairness_wait(self, *, wait_age_seconds: float) -> dict[str, Any]:
+        """Record a seat-acquisition wait-age sample for fairness telemetry."""
+        if wait_age_seconds < 0.0:
+            raise ValueError("wait_age_seconds must be >= 0.0")
+        age = float(wait_age_seconds)
+        with self._lock:
+            self._fairness_wait_samples += 1
+            self._fairness_wait_total_seconds += age
+            self._fairness_max_wait_seconds = max(self._fairness_max_wait_seconds, age)
+            return {
+                "fairness_wait_samples": self._fairness_wait_samples,
+                "fairness_avg_wait_seconds": round(
+                    self._fairness_wait_total_seconds / self._fairness_wait_samples, 3
+                ),
+                "fairness_max_wait_seconds": round(self._fairness_max_wait_seconds, 3),
+            }
 
     def record_seat(
         self,
@@ -370,6 +418,19 @@ class DesktopPoolTelemetryGuard:
             "desktop1_compliant": desktop1_compliant,
             "focus_steal_count": focus_steal_count,
             "human_yield_count": len(yield_events),
+            "reclaimed_dead_pid_count": self._reclaimed_dead_pid_count,
+            "reclaimed_expired_count": self._reclaimed_expired_count,
+            "total_reclaimed_leases": (
+                self._reclaimed_dead_pid_count + self._reclaimed_expired_count
+            ),
+            "last_reclaim_ts": self._last_reclaim_ts,
+            "fairness_wait_samples": self._fairness_wait_samples,
+            "fairness_avg_wait_seconds": round(
+                self._fairness_wait_total_seconds / self._fairness_wait_samples, 3
+            )
+            if self._fairness_wait_samples > 0
+            else 0.0,
+            "fairness_max_wait_seconds": round(self._fairness_max_wait_seconds, 3),
             "alerts": alerts,
             "seats": [seat.to_dict() for seat in seats],
             "human_yield_receipts": [ev.to_dict() for ev in yield_events],

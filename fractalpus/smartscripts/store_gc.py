@@ -89,7 +89,7 @@ _POWERSHELL_WRAPPER_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
-_SKIP_DIR_NAMES: frozenset[str] = frozenset({"history", "exports_s2"})
+_SKIP_DIR_NAMES: frozenset[str] = frozenset({"history", "exports_s2", "receipts"})
 
 _EPHEMERAL_PROVENANCES: frozenset[str] = frozenset(
     {"ephemeral", "unverified", "jit", "auto_mined"}
@@ -222,6 +222,18 @@ def _step_is_shell_fragment(step: Any, *, is_jit: bool) -> str | None:
 
 def _is_pinned(data: Mapping[str, Any] | None) -> bool:
     return isinstance(data, Mapping) and data.get("pinned") is True
+
+
+def _has_receipts(entry: Path) -> bool:
+    if (entry / "receipt.json").is_file() or (entry / "receipts.json").is_file():
+        return True
+    receipts_dir = entry / "receipts"
+    if receipts_dir.is_dir():
+        try:
+            return any(receipts_dir.iterdir())
+        except OSError:
+            return True
+    return False
 
 
 def _classify_jit_noise_id(normalized: str) -> str | None:
@@ -800,13 +812,18 @@ def run_store_gc(
 
         scanned_count += 1
         manifest_data = _load_primary_manifest_dict(entry)
+        active_data = _safe_read_json_dict(entry / "active.json")
+        is_protected = (
+            _is_pinned(manifest_data)
+            or _is_pinned(active_data)
+            or _has_receipts(entry)
+        )
 
         if remove_noise:
-            active_data = _safe_read_json_dict(entry / "active.json")
             is_noise, noise_reason = is_noise_skill_id(
                 entry.name, manifest_data, active_data=active_data
             )
-            if is_noise:
+            if is_noise and not is_protected:
                 if not dry_run:
                     try:
                         shutil.rmtree(entry)
@@ -827,7 +844,7 @@ def run_store_gc(
                 )
                 continue
 
-        if _is_ephemeral_unverified(entry.name, manifest_data):
+        if _is_ephemeral_unverified(entry.name, manifest_data) and not is_protected:
             age_days = _compute_dir_age_days(entry, manifest_data, now_utc)
             if age_days > float(ttl_days):
                 if not dry_run:

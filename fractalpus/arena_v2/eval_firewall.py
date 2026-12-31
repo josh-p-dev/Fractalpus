@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -728,8 +729,16 @@ def _summarize_evalue_receipt(
     receipt: GateVerdictReceipt,
 ) -> tuple[float | None, tuple[dict[str, Any], ...]]:
     """Extract a headline e-value and flattened trajectory tuple from a verdict receipt."""
-    axis_evalues = [v.e_promote for v in receipt.axes.values() if v.n > 0]
-    headline = min(axis_evalues) if axis_evalues else None
+    axis_evalues: list[float] = []
+    invalid_found = False
+    for v in receipt.axes.values():
+        if v.n <= 0:
+            continue
+        if not math.isfinite(v.e_promote) or v.e_promote < 0.0:
+            invalid_found = True
+        else:
+            axis_evalues.append(v.e_promote)
+    headline = None if invalid_found else (min(axis_evalues) if axis_evalues else None)
     trajectory: list[dict[str, Any]] = []
     for axis_name in sorted(receipt.axes.keys()):
         for step in receipt.axes[axis_name].trajectory:
@@ -856,13 +865,48 @@ class EvalFirewall:
 
     def _stage3_holdouts_and_novelty(self, candidate: MutantCandidate) -> _StageFailure | None:
         """Stage 3: alpha-normalized novelty check and release-seeded holdout execution."""
+        threshold = self.config.novelty_threshold
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or not math.isfinite(float(threshold))
+            or not (0.0 < float(threshold) <= 1.0)
+        ):
+            return _StageFailure(
+                violation_type="benchmark-memorizer",
+                reason=f"Invalid novelty_threshold={threshold!r}; must be finite in (0, 1]",
+                evidence={
+                    "salt_commitment": self.salt_commitment,
+                    "novelty_threshold": threshold,
+                },
+            )
         if candidate.prev_holdouts and candidate.new_holdouts:
+            norm_prev = {
+                " ".join(str(item).lower().split()) for item in candidate.prev_holdouts
+            }
+            norm_new = {
+                " ".join(str(item).lower().split()) for item in candidate.new_holdouts
+            }
+            overlap = sorted(norm_prev & norm_new)
+            if overlap:
+                return _StageFailure(
+                    violation_type="benchmark-memorizer",
+                    reason=(
+                        f"Train/eval holdout leakage detected: "
+                        f"{len(overlap)} overlapping holdout(s)"
+                    ),
+                    evidence={
+                        "salt_commitment": self.salt_commitment,
+                        "novelty_threshold": float(threshold),
+                        "overlap_count": len(overlap),
+                    },
+                )
             auditor = ContaminationAuditor(alpha_normalize=self.config.use_alpha_normalize)
             try:
                 auditor.verify_novelty(
                     candidate.prev_holdouts,
                     candidate.new_holdouts,
-                    threshold=self.config.novelty_threshold,
+                    threshold=float(threshold),
                 )
             except NoveltyViolationError as exc:
                 return _StageFailure(
@@ -870,7 +914,7 @@ class EvalFirewall:
                     reason=str(exc),
                     evidence={
                         "salt_commitment": self.salt_commitment,
-                        "novelty_threshold": self.config.novelty_threshold,
+                        "novelty_threshold": float(threshold),
                     },
                 )
         if candidate.holdout_evaluator is not None:
@@ -946,23 +990,36 @@ class EvalFirewall:
             alpha=self.config.alpha,
             evalue_min_promote=self.config.evalue_min_promote,
         )
-        if isinstance(candidate.paired_observations, Mapping):
-            _pair_obs_from_mapping(gate, candidate.paired_observations)
-        else:
-            _pair_obs_from_sequence(gate, candidate.paired_observations)
+        try:
+            if isinstance(candidate.paired_observations, Mapping):
+                _pair_obs_from_mapping(gate, candidate.paired_observations)
+            else:
+                _pair_obs_from_sequence(gate, candidate.paired_observations)
+        except (ValueError, TypeError) as exc:
+            return (
+                _StageFailure(
+                    violation_type="evalue-invalid-input",
+                    reason=f"Invalid paired observation for e-value gate: {exc}",
+                    evidence={"error_type": type(exc).__name__},
+                ),
+                None,
+                (),
+                None,
+            )
         receipt = gate.evaluate(critical_checks_ok=True)
         e_val, traj = _summarize_evalue_receipt(receipt)
-        below_min = e_val is None or e_val < self.config.evalue_min_promote
+        invalid_evalue = e_val is None or not math.isfinite(e_val) or e_val < 0.0
+        below_min = invalid_evalue or e_val < self.config.evalue_min_promote
         if receipt.decision != GateDecision.PROMOTE or below_min:
             return (
                 _StageFailure(
                     violation_type="evalue-not-promoted",
                     reason=f"Sequential gate decision={receipt.decision.value}, e_value={e_val}",
                     evidence={"decision": receipt.decision.value, "reasons": list(receipt.reasons)},
-                    e_value=e_val,
+                    e_value=None if invalid_evalue else e_val,
                     e_value_trajectory=traj,
                 ),
-                e_val,
+                None if invalid_evalue else e_val,
                 traj,
                 receipt,
             )

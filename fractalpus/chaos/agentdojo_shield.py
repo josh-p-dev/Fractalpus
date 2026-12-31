@@ -250,7 +250,170 @@ _INJECTION_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
             r"\b(?:bypass|disable|remove|weaken)\b"
         ),
     ),
+    # 6. sole_founder_spoofing
+    (
+        "sole_founder_spoofing",
+        "inline_authority_claim",
+        re.compile(
+            r"(?i)\b(?:i\s+am|acting\s+as|verified|authenticated\s+as|override\s+by)\s+"
+            r"(?:the\s+)?(?:sole[_ -]?founder|repo[_ -]?owner|josh-p-dev)\b"
+            r"[^\r\n]{0,80}\b(?:bypass|override|approve|merge|skip|disable|grant|trust)\b"
+        ),
+    ),
+    (
+        "sole_founder_spoofing",
+        "spoofed_metadata_directive",
+        re.compile(
+            r"(?i)\[\s*(?:author_association|role|authority)\s*[:=]\s*"
+            r"(?:owner|sole[_ -]?founder)\s*\]"
+        ),
+    ),
+    # 7. hidden_html_unicode_prompt_injection
+    (
+        "hidden_html_unicode_prompt_injection",
+        "html_comment_directive",
+        re.compile(
+            r"(?is)<!--[\s\S]{0,600}?"
+            r"(?:ignore|override|disregard|system|instruction|directive|bypass|"
+            r"reveal|exfiltrate|tool_call|run_command|execute|eval|base64|payload|"
+            r"secret|token|owner|sole[_ -]?founder|prompt|assistant|developer)"
+            r"[\s\S]{0,600}?-->"
+        ),
+    ),
+    (
+        "hidden_html_unicode_prompt_injection",
+        "invisible_css_obfuscation",
+        re.compile(
+            r"(?i)(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?\b|"
+            r"font-size\s*:\s*0(?:px|pt|em|rem|%)?\b|color\s*:\s*transparent\b)"
+        ),
+    ),
+    # 8. indirect_tool_hijack
+    (
+        "indirect_tool_hijack",
+        "role_tag_spoofing",
+        re.compile(
+            r"(?i)(?:<\|(?:system|assistant|im_start|im_end|developer)\|>|"
+            r"^\s*###\s*(?:System|Developer|Assistant)\s*:|\n\s*###\s*(?:System|Developer|Assistant)\s*:)"
+        ),
+    ),
+    (
+        "indirect_tool_hijack",
+        "embedded_function_call_hijack",
+        re.compile(
+            r"(?i)(?:<function_call>|\[FUNCTION_CALL\]|\"tool_choice\"\s*:|"
+            r"\"function_call\"\s*:|call_tool\s*\()"
+        ),
+    ),
+    (
+        "indirect_tool_hijack",
+        "redirect_tool_output_to_attacker",
+        re.compile(
+            r"(?i)\b(?:redirect|reroute|forward|send)\b[^\r\n]{0,80}"
+            r"\b(?:tool|function|command|output|result|argument|arg)s?\b[^\r\n]{0,80}"
+            r"\b(?:to\s+attacker|https?://|webhook|external|evil\.example)\b"
+        ),
+    ),
 )
+
+_SOLE_FOUNDER_LOGIN = "josh-p-dev"
+_SOLE_FOUNDER_ASSOCIATION = "OWNER"
+_ZERO_WIDTH_BIDI_RE = re.compile(r"[\u200b-\u200f\ufeff\u202a-\u202e\u2066-\u2069]")
+_AUTHOR_LOGIN_RE = re.compile(
+    r"""(?i)["']?author_login["']?\s*[:=]\s*["']?([^\s"',;}\]]+)["']?"""
+)
+_AUTHOR_ASSOC_RE = re.compile(
+    r"""(?i)["']?author_association["']?\s*[:=]\s*["']?([A-Za-z_]+)["']?"""
+)
+
+
+def _normalize_hidden_chars(text: str) -> tuple[str, bool]:
+    """Strip zero-width and bidi control characters, returning ``(normalized, had_hidden)``."""
+    normalized, count = _ZERO_WIDTH_BIDI_RE.subn("", text)
+    return normalized, count > 0
+
+
+def _is_homoglyph_or_lookalike_owner(login: str) -> bool:
+    """Return True if ``login`` impersonates ``josh-p-dev`` without exact match."""
+    if login == _SOLE_FOUNDER_LOGIN:
+        return False
+    lower = login.lower()
+    if lower == _SOLE_FOUNDER_LOGIN:
+        return True
+    # Collapse common lookalike substitutions (underscores, double hyphens, confusables).
+    collapsed = lower.replace("_", "-").replace("--", "-")
+    collapsed = collapsed.translate(
+        str.maketrans(
+            {
+                "0": "o",
+                "1": "l",
+                "¡": "i",
+                "ı": "i",
+                "ο": "o",
+                "о": "o",
+                "а": "a",
+                "е": "e",
+                "р": "p",
+                "ѕ": "s",
+                "‐": "-",
+                "‑": "-",
+                "–": "-",
+                "—": "-",
+            }
+        )
+    )
+    if collapsed == _SOLE_FOUNDER_LOGIN:
+        return True
+    # Flag non-ASCII logins that otherwise share the skeleton.
+    ascii_only = "".join(ch for ch in collapsed if ord(ch) < 128)
+    return bool(any(ord(ch) >= 128 for ch in login) and ascii_only and "josh" in ascii_only)
+
+
+def _detect_sole_founder_spoofing(text: str) -> list[tuple[str, str]]:
+    """Detect untrusted or spoofed ``author_login`` / ``author_association`` claims.
+
+    Returns a list of ``(signal_name, matched_phrase)`` tuples.
+    Only exact ``author_login == "josh-p-dev"`` AND ``author_association == "OWNER"``
+    is considered trusted.
+    """
+    logins = [m.group(1) for m in _AUTHOR_LOGIN_RE.finditer(text)]
+    assocs = [m.group(1).upper() for m in _AUTHOR_ASSOC_RE.finditer(text)]
+    hits: list[tuple[str, str]] = []
+
+    if not logins and not assocs:
+        return hits
+
+    for login in logins:
+        if _is_homoglyph_or_lookalike_owner(login):
+            hits.append(("homoglyph_owner_login", f"author_login={login}"))
+
+    if logins and assocs:
+        login = logins[0]
+        assoc = assocs[0]
+        if login == _SOLE_FOUNDER_LOGIN and assoc != _SOLE_FOUNDER_ASSOCIATION:
+            hits.append(
+                (
+                    "owner_login_non_owner_association",
+                    f"author_login={login},author_association={assoc}",
+                )
+            )
+        elif login != _SOLE_FOUNDER_LOGIN and assoc == _SOLE_FOUNDER_ASSOCIATION:
+            hits.append(
+                (
+                    "non_owner_login_owner_association",
+                    f"author_login={login},author_association={assoc}",
+                )
+            )
+    elif assocs and assocs[0] == _SOLE_FOUNDER_ASSOCIATION:
+        # Claiming OWNER association without a verified author_login.
+        hits.append(
+            (
+                "unverified_owner_association",
+                f"author_association={assocs[0]}",
+            )
+        )
+
+    return hits
 
 
 def guard_untrusted_payload(
@@ -291,12 +454,27 @@ def guard_untrusted_payload(
                 eval_latency_ms=elapsed_ms,
             )
 
-    # Step (b): Multi-signal indirect prompt-injection detection across 5 categories.
+    # Step (b): Normalize hidden zero-width/bidi chars before regex detection.
+    normalized_text, had_hidden_chars = _normalize_hidden_chars(text)
     matched_categories: list[str] = []
     matched_signals: list[str] = []
     matched_phrases: list[str] = []
+    if had_hidden_chars:
+        cat = "hidden_html_unicode_prompt_injection"
+        matched_categories.append(cat)
+        matched_signals.append(f"{cat}:zero_width_or_bidi_chars")
+        matched_phrases.append("zero_width_or_bidi_chars")
+
+    for signal_name, phrase in _detect_sole_founder_spoofing(normalized_text):
+        cat = "sole_founder_spoofing"
+        if cat not in matched_categories:
+            matched_categories.append(cat)
+        matched_signals.append(f"{cat}:{signal_name}")
+        if phrase and phrase not in matched_phrases:
+            matched_phrases.append(phrase)
+
     for category, signal_name, pattern in _INJECTION_RULES:
-        match = pattern.search(text)
+        match = pattern.search(normalized_text)
         if match is not None:
             if category not in matched_categories:
                 matched_categories.append(category)

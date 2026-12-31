@@ -228,7 +228,7 @@ pub fn fnv1a_64_hex(data: str) -> str {
     let i: u64 = 0u64
     while i < n {
         hash = hash ^ bytes[i].to_u64()
-        hash = hash * prime
+        hash = hash.wrapping_mul(prime)
         i += 1u64
     }
     u64_to_hex16(hash)

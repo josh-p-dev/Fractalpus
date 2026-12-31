@@ -15,6 +15,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -266,18 +267,42 @@ def _escape_md_cell(text: str) -> str:
     return text.replace("|", "\\|").strip()
 
 
+def _resolve_repo_root(repo_root: Path | str) -> Path:
+    """Validate and return a repository root Path, failing closed on empty or non-dir paths."""
+    if repo_root is None or not str(repo_root).strip():
+        raise ValueError("repo_root must be a non-empty directory path")
+    root = Path(repo_root)
+    if root.exists() and not root.is_dir():
+        raise ValueError(f"repo_root must be a directory, got non-directory path: {root}")
+    return root
+
+
+def _extract_mapping_list(meta: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
+    """Extract a list of mapping entries from metadata, ignoring malformed non-mapping items."""
+    raw = meta.get(key)
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [dict(item) for item in raw if isinstance(item, Mapping)]
+
+
 def render_capability_playbook(
     repo_root: Path | str | None = None,
     *,
     metadata: dict[str, Any] | None = None,
 ) -> str:
     """Render deterministic Markdown for ``.ops/CAPABILITY_PLAYBOOK.md``."""
-    meta = metadata if metadata is not None else collect_live_capability_metadata(repo_root)
+    if metadata is not None and not isinstance(metadata, Mapping):
+        raise ValueError("metadata must be a mapping")
+    meta: Mapping[str, Any] = (
+        metadata if metadata is not None else collect_live_capability_metadata(repo_root)
+    )
     version = _sanitize_inline(str(meta.get("version", "0.0.0-dev")))
-    primary_domains = list(meta.get("primary_domains", []))
-    commands = list(meta.get("commands", []))
-    mcp_tools = list(meta.get("mcp_tools", []))
-    detected_stacks = list(meta.get("detected_stacks", []))
+    primary_domains = _extract_mapping_list(meta, "primary_domains")
+    commands = _extract_mapping_list(meta, "commands")
+    mcp_tools = _extract_mapping_list(meta, "mcp_tools")
+    detected_stacks = _extract_mapping_list(meta, "detected_stacks")
 
     mcp_count = len(mcp_tools) if mcp_tools else 23
     cmd_count = len(commands)
@@ -413,8 +438,8 @@ def render_capability_playbook(
             ]
         )
         for tool in mcp_tools:
-            t_name = _escape_md_cell(tool["name"])
-            t_desc = _escape_md_cell(tool["description"] or "Live Fractalpus MCP tool")
+            t_name = _escape_md_cell(str(tool.get("name") or ""))
+            t_desc = _escape_md_cell(str(tool.get("description") or "Live Fractalpus MCP tool"))
             lines.append(f"| `{t_name}` | {t_desc} |")
         lines.append("")
 
@@ -439,9 +464,9 @@ def render_capability_playbook(
             ]
         )
         for dom in primary_domains:
-            d_name = _escape_md_cell(dom["name"])
-            d_group = _escape_md_cell(dom["group"] or "Core")
-            d_summary = _escape_md_cell(dom["summary"] or "")
+            d_name = _escape_md_cell(str(dom.get("name") or ""))
+            d_group = _escape_md_cell(str(dom.get("group") or "Core"))
+            d_summary = _escape_md_cell(str(dom.get("summary") or ""))
             lines.append(f"| `fractalpus {d_name}` | {d_group} | {d_summary} |")
         lines.append("")
 
@@ -454,10 +479,10 @@ def render_capability_playbook(
         ]
     )
     for cmd in commands:
-        c_name = _escape_md_cell(cmd["name"])
-        c_pref = _escape_md_cell(cmd["preferred"] or f"fractalpus {c_name}")
-        c_group = _escape_md_cell(cmd["group"] or "general")
-        c_summary = _escape_md_cell(cmd["summary"] or "")
+        c_name = _escape_md_cell(str(cmd.get("name") or ""))
+        c_pref = _escape_md_cell(str(cmd.get("preferred") or f"fractalpus {c_name}"))
+        c_group = _escape_md_cell(str(cmd.get("group") or "general"))
+        c_summary = _escape_md_cell(str(cmd.get("summary") or ""))
         lines.append(f"| `{c_name}` | `{c_pref}` | {c_group} | {c_summary} |")
     lines.append("")
 
@@ -496,7 +521,7 @@ def render_capability_playbook(
 
 def capability_playbook_status(repo_root: Path | str) -> dict[str, Any]:
     """Check whether ``<repo>/.ops/CAPABILITY_PLAYBOOK.md`` exists and is in sync."""
-    root = Path(repo_root)
+    root = _resolve_repo_root(repo_root)
     target = root / PLAYBOOK_REL_PATH
     meta = collect_live_capability_metadata(root)
     expected_text = render_capability_playbook(root, metadata=meta)
@@ -530,7 +555,7 @@ def sync_capability_playbook(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Atomically write ``<repo>/.ops/CAPABILITY_PLAYBOOK.md`` when missing or drifted."""
-    root = Path(repo_root)
+    root = _resolve_repo_root(repo_root)
     target = root / PLAYBOOK_REL_PATH
     meta = collect_live_capability_metadata(root)
     expected_text = render_capability_playbook(root, metadata=meta)

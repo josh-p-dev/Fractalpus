@@ -1,0 +1,207 @@
+"""Behavioral tests for Ghost Hands Stage A-2 superlinear telemetry & mosaic pack (#5512)."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+from scripts.ghost_hands_stage_a_telemetry import (
+    main,
+    run_stage_a_telemetry,
+    run_superlinear_benchmark,
+)
+
+from fractalpus.ghost_hands.closed_loop_agent import encode_png_rgb
+from fractalpus.ghost_hands.mosaic_recorder import PrivacyRailError
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPT_PATH = _REPO_ROOT / "scripts" / "ghost_hands_stage_a_telemetry.py"
+_REQUIRED_TELEMETRY_KEYS = (
+    "passed",
+    "superlinear_speedup_verified",
+    "headroom_budget",
+    "concurrency_runs",
+    "speedup_summary",
+    "mosaic_receipt",
+    "keyframe_paths",
+    "proof_receipt_ingested",
+    "telemetry_json_path",
+)
+
+
+def _solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
+    """Create a real RGB PNG buffer with the given dimensions and color."""
+    return encode_png_rgb(width, height, bytes(rgb) * (width * height))
+
+
+def test_real_multithreaded_superlinear_benchmark(tmp_path: Path) -> None:
+    """Shared WorldStateFabric across N=4,8 outperforms N=1 on hit rate, latency, and cost."""
+    result = run_superlinear_benchmark(
+        concurrency_levels=(1, 4, 8),
+        steps_per_agent=6,
+        gear1_latency_ms=12.0,
+        gear2_latency_ms=24.0,
+        output_dir=tmp_path,
+    )
+
+    assert result["superlinear_speedup_verified"] is True
+
+    summary = result["speedup_summary"]
+    assert summary["speedup_factor"] > 1.0
+    assert summary["hit_rate_peak"] > summary["hit_rate_n1"]
+    assert summary["latency_ms_peak"] < summary["latency_ms_n1"]
+    assert summary["cost_reduction_pct"] > 0.0
+    assert summary["accuracy_peak"] >= summary["accuracy_n1"]
+
+    budget = result["headroom_budget"]
+    assert isinstance(budget, dict) and budget
+
+    runs = result["concurrency_runs"]
+    assert [r["concurrency"] for r in runs] == [1, 4, 8]
+    for run in runs:
+        assert run["total_steps"] == run["concurrency"] * 6
+        assert run["gear0_steps"] + run["gear1_steps"] + run["gear2_steps"] == run["total_steps"]
+        assert run["avg_action_latency_ms"] > 0.0
+        assert run["p95_action_latency_ms"] >= run["avg_action_latency_ms"]
+
+
+def test_mosaic_mp4_keyframes_and_telemetry_json(tmp_path: Path) -> None:
+    """run_stage_a_telemetry produces valid MP4, 3 PNG keyframes, and complete JSON telemetry."""
+    out_dir = tmp_path / "stage_a"
+    payload = run_stage_a_telemetry(
+        output_dir=out_dir,
+        concurrency_levels=(1, 4),
+        steps_per_agent=6,
+        gear1_latency_ms=10.0,
+        gear2_latency_ms=20.0,
+        fps=6,
+        frames_per_phase=3,
+    )
+
+    assert payload["passed"] is True
+    assert payload["superlinear_speedup_verified"] is True
+
+    telemetry_path = out_dir / "stage_a_superlinear_telemetry.json"
+    assert telemetry_path.is_file()
+    disk_data = json.loads(telemetry_path.read_text(encoding="utf-8"))
+    for key in _REQUIRED_TELEMETRY_KEYS:
+        assert key in disk_data, f"Missing telemetry key: {key}"
+
+    keyframe_paths = payload["keyframe_paths"]
+    assert len(keyframe_paths) == 3
+    for raw_kf in keyframe_paths:
+        kf_path = Path(raw_kf)
+        assert kf_path.is_file()
+        assert kf_path.read_bytes().startswith(_PNG_SIGNATURE)
+
+    mosaic_receipt = payload["mosaic_receipt"]
+    assert mosaic_receipt["ok"] is True
+    assert mosaic_receipt["bytes_written"] > 0
+    mp4_path = Path(mosaic_receipt["output_path"])
+    assert mp4_path.is_file()
+    assert mp4_path.stat().st_size > 0
+
+
+def test_proof_receipt_ingestion(tmp_path: Path) -> None:
+    """Real PNG frames referenced in a proof receipt are ingested without error."""
+    seat_png = tmp_path / "seat_01.png"
+    popup_png = tmp_path / "popup_recovery.png"
+    seat_png.write_bytes(_solid_png(64, 36, (40, 120, 200)))
+    popup_png.write_bytes(_solid_png(64, 36, (200, 100, 40)))
+
+    receipt_path = tmp_path / "stage_a_proof_receipt.json"
+    receipt_path.write_text(
+        json.dumps(
+            {
+                "seat_frames_manifest": [
+                    {"seat_id": "seat-1", "label": "Primary Seat", "path": str(seat_png)},
+                ],
+                "popup_recovery": {
+                    "label": "Popup Dismissed",
+                    "after_png": str(popup_png),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    payload = run_stage_a_telemetry(
+        output_dir=tmp_path / "out",
+        proof_receipt=receipt_path,
+        concurrency_levels=(1, 4),
+        steps_per_agent=4,
+        gear1_latency_ms=8.0,
+        gear2_latency_ms=16.0,
+        fps=6,
+        frames_per_phase=2,
+    )
+
+    assert payload["passed"] is True
+    assert payload["proof_receipt_ingested"] is not None
+    assert Path(payload["proof_receipt_ingested"]).resolve() == receipt_path.resolve()
+
+
+@pytest.mark.parametrize("tracked_dir", ("scripts", "fractalpus", "tests"))
+def test_privacy_rail_blocks_tracked_repo_dirs(tracked_dir: str) -> None:
+    """Hard Privacy Rail fails closed before creating directories inside tracked paths."""
+    leak_dir = _REPO_ROOT / tracked_dir / "leak_test"
+    assert not leak_dir.exists()
+
+    with pytest.raises(PrivacyRailError):
+        run_stage_a_telemetry(
+            output_dir=leak_dir,
+            concurrency_levels=(1, 4),
+            steps_per_agent=2,
+            gear1_latency_ms=5.0,
+            gear2_latency_ms=10.0,
+            fps=6,
+            frames_per_phase=1,
+            repo_root=_REPO_ROOT,
+        )
+
+    assert not leak_dir.exists()
+
+
+def test_cli_json_smoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """CLI exits 0 and emits valid JSON with passed=True when invoked with --json."""
+    out_dir = tmp_path / "cli_out"
+    exit_code = main(
+        [
+            "--output-dir",
+            str(out_dir),
+            "--concurrency-levels",
+            "1,4",
+            "--steps-per-agent",
+            "4",
+            "--gear1-latency-ms",
+            "8",
+            "--gear2-latency-ms",
+            "16",
+            "--fps",
+            "6",
+            "--frames-per-phase",
+            "2",
+            "--json",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    data = json.loads(captured.out)
+    assert data["passed"] is True
+    assert data["superlinear_speedup_verified"] is True
+
+
+def test_script_zero_overfit_and_zero_invented_caps() -> None:
+    """Telemetry script defines no MAX_WORKERS/HARD_CAP and imports MODEL_SLUG_JEV_1_16_0."""
+    source = _SCRIPT_PATH.read_text(encoding="utf-8")
+
+    assert re.search(r"^\s*MAX_WORKERS\s*(?::[^=]+)?=", source, re.MULTILINE) is None
+    assert re.search(r"^\s*HARD_CAP\w*\s*(?::[^=]+)?=", source, re.MULTILINE) is None
+    assert re.search(
+        r"from\s+scripts\.config_loader\s+import\s+[^\n]*MODEL_SLUG_JEV_1_16_0",
+        source,
+    ) is not None

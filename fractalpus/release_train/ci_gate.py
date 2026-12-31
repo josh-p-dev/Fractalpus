@@ -37,6 +37,13 @@ class CIStatus:
 StatusProvider = Callable[[Path, str], CIStatus]
 
 _GREEN_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+_TERMINAL_CI_STATES = frozenset({"success", "failure"})
+_CI_STATUS_CACHE: dict[tuple[str, str, str], CIStatus] = {}
+
+
+def clear_ci_status_cache() -> None:
+    """Clear the module-level terminal CI status memoization cache."""
+    _CI_STATUS_CACHE.clear()
 
 
 def bisect_ci_regression(
@@ -138,6 +145,13 @@ def check_ci_status(
             source="gh",
         )
 
+    cache_allowed = not bisect_good_ref.strip()
+    cache_key = (str(Path(repo_root).resolve()), repo, head_sha)
+    if cache_allowed:
+        cached_status = _CI_STATUS_CACHE.get(cache_key)
+        if cached_status is not None and cached_status.state in _TERMINAL_CI_STATES:
+            return cached_status
+
     try:
         proc = subprocess.run(
             ["gh", "api", f"repos/{repo}/commits/{head_sha}/check-runs"],
@@ -223,17 +237,20 @@ def check_ci_status(
             failed += 1
 
     if failed > 0:
+        failure_status = CIStatus(
+            green=False,
+            state="failure",
+            head_sha=head_sha,
+            checks_total=total,
+            checks_failed=failed,
+            detail=f"{failed} of {total} check run(s) failed",
+            source="gh",
+        )
+        if cache_allowed:
+            _CI_STATUS_CACHE[cache_key] = failure_status
         return _maybe_attach_bisect_witness(
             repo_root,
-            CIStatus(
-                green=False,
-                state="failure",
-                head_sha=head_sha,
-                checks_total=total,
-                checks_failed=failed,
-                detail=f"{failed} of {total} check run(s) failed",
-                source="gh",
-            ),
+            failure_status,
             branch=branch,
             bisect_good_ref=bisect_good_ref,
             bisect_predicate=bisect_predicate,
@@ -248,7 +265,7 @@ def check_ci_status(
             detail=f"{pending} of {total} check run(s) still pending",
             source="gh",
         )
-    return CIStatus(
+    success_status = CIStatus(
         green=True,
         state="success",
         head_sha=head_sha,
@@ -257,3 +274,6 @@ def check_ci_status(
         detail=f"All {total} check run(s) green",
         source="gh",
     )
+    if cache_allowed:
+        _CI_STATUS_CACHE[cache_key] = success_status
+    return success_status

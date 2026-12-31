@@ -29,10 +29,18 @@ __all__ = [
     "CumulativeVerifyResult",
     "MergeTreeResult",
     "SpeculativeCumulativeGateResult",
+    "clear_merge_tree_cache",
     "run_speculative_cumulative_gate",
     "synthesize_cumulative_merge_tree",
     "verify_cumulative_tree",
 ]
+
+_MERGE_TREE_CACHE: dict[tuple[str, str, tuple[str, ...]], MergeTreeResult] = {}
+
+
+def clear_merge_tree_cache() -> None:
+    """Clear the module-level speculative merge-tree memoization cache."""
+    _MERGE_TREE_CACHE.clear()
 
 _TAIL_MAX_CHARS = 2000
 _CONFLICT_LINE_RE = re.compile(r"^CONFLICT\s*\([^)]*\):.*?\bin\s+(.+?)\s*$")
@@ -330,6 +338,7 @@ def synthesize_cumulative_merge_tree(
     pr_refs: Sequence[str],
     *,
     timeout: int = 60,
+    cache: dict[tuple[str, str, tuple[str, ...]], MergeTreeResult] | None = None,
 ) -> MergeTreeResult:
     """Synthesize an in-object-db cumulative merge tree with zero working-tree mutation."""
     start_ns = time.monotonic_ns()
@@ -353,6 +362,7 @@ def synthesize_cumulative_merge_tree(
             duration_ms=_elapsed_ms(start_ns),
         )
     repo = Path(repo_root).resolve()
+    mt_cache = _MERGE_TREE_CACHE if cache is None else cache
 
     base_proc = _run_git_text(
         ["rev-parse", "--verify", f"{base_ref}^{{commit}}"],
@@ -366,11 +376,22 @@ def synthesize_cumulative_merge_tree(
             stderr=(base_proc.stderr or base_proc.stdout or "").strip(),
             duration_ms=_elapsed_ms(start_ns),
         )
-    current_commit = base_proc.stdout.strip()
+    base_sha = base_proc.stdout.strip()
+    current_commit = base_sha
 
     if not pr_refs:
+        empty_key = (str(repo), base_sha, ())
+        cached_empty = mt_cache.get(empty_key)
+        if cached_empty is not None and cached_empty.ok:
+            return MergeTreeResult(
+                ok=True,
+                tree_oid=cached_empty.tree_oid,
+                commit_oid=cached_empty.commit_oid,
+                merged_refs=[],
+                duration_ms=_elapsed_ms(start_ns),
+            )
         tree_proc = _run_git_text(
-            ["rev-parse", "--verify", f"{base_ref}^{{tree}}"],
+            ["rev-parse", "--verify", f"{base_sha}^{{tree}}"],
             cwd=repo,
             timeout=timeout,
         )
@@ -381,18 +402,24 @@ def synthesize_cumulative_merge_tree(
                 stderr=(tree_proc.stderr or tree_proc.stdout or "").strip(),
                 duration_ms=_elapsed_ms(start_ns),
             )
-        return MergeTreeResult(
+        res = MergeTreeResult(
             ok=True,
             tree_oid=tree_proc.stdout.strip(),
             commit_oid=current_commit,
             merged_refs=[],
             duration_ms=_elapsed_ms(start_ns),
         )
+        mt_cache[empty_key] = res
+        return MergeTreeResult(
+            ok=True,
+            tree_oid=res.tree_oid,
+            commit_oid=res.commit_oid,
+            merged_refs=[],
+            duration_ms=res.duration_ms,
+        )
 
-    env = _git_identity_env()
-    current_tree = ""
-    merged_so_far: list[str] = []
-
+    # Resolve all PR refs to immutable commit SHAs upfront so ref updates invalidate cache keys.
+    pr_shas: list[str] = []
     for pr_ref in pr_refs:
         ref_proc = _run_git_text(
             ["rev-parse", "--verify", f"{pr_ref}^{{commit}}"],
@@ -402,13 +429,29 @@ def synthesize_cumulative_merge_tree(
         if ref_proc.returncode != 0:
             return MergeTreeResult(
                 ok=False,
-                merged_refs=list(merged_so_far),
+                merged_refs=[],
                 failing_ref=pr_ref,
                 stderr=(ref_proc.stderr or ref_proc.stdout or "").strip(),
                 duration_ms=_elapsed_ms(start_ns),
             )
-        pr_sha = ref_proc.stdout.strip()
+        pr_shas.append(ref_proc.stdout.strip())
 
+    cache_key = (str(repo), base_sha, tuple(pr_shas))
+    cached = mt_cache.get(cache_key)
+    if cached is not None and cached.ok:
+        return MergeTreeResult(
+            ok=True,
+            tree_oid=cached.tree_oid,
+            commit_oid=cached.commit_oid,
+            merged_refs=list(pr_refs),
+            duration_ms=_elapsed_ms(start_ns),
+        )
+
+    env = _git_identity_env()
+    current_tree = ""
+    merged_so_far: list[str] = []
+
+    for pr_ref, pr_sha in zip(pr_refs, pr_shas):
         mt_proc = _run_git_text(
             ["merge-tree", "--write-tree", "--name-only", current_commit, pr_sha],
             cwd=repo,
@@ -465,12 +508,20 @@ def synthesize_cumulative_merge_tree(
         current_tree = tree_oid
         merged_so_far.append(pr_ref)
 
-    return MergeTreeResult(
+    result = MergeTreeResult(
         ok=True,
         tree_oid=current_tree,
         commit_oid=current_commit,
         merged_refs=merged_so_far,
         duration_ms=_elapsed_ms(start_ns),
+    )
+    mt_cache[cache_key] = result
+    return MergeTreeResult(
+        ok=True,
+        tree_oid=result.tree_oid,
+        commit_oid=result.commit_oid,
+        merged_refs=list(result.merged_refs),
+        duration_ms=result.duration_ms,
     )
 
 

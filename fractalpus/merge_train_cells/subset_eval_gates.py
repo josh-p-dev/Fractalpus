@@ -14,6 +14,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+_IMMUTABLE_GATE_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+
+def clear_immutable_gate_cache() -> None:
+    """Clear the module-level immutable-SHA gate input memoization cache."""
+    _IMMUTABLE_GATE_CACHE.clear()
+
 
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
@@ -104,6 +111,7 @@ def _run_subset_immutable_and_ast_gates(
     base: str = "",
     jev_drift_policy: str = "advisory",
     dry_run: bool = False,
+    gate_cache: dict[tuple[str, str, str], dict[str, Any]] | None = None,
 ) -> tuple[bool, list[str], int, list[str], str]:
     """Run risk scoring, fail-closed immutable rails check, and AST drift validator.
 
@@ -128,31 +136,60 @@ def _run_subset_immutable_and_ast_gates(
     eval_jev_drift_fn = _facade_attr("evaluate_jev_semantic_drift_gate", _def_jev_drift)
     check_ir_fn = _facade_attr("_check_pr_immutable_rails", _def_check_ir)
 
-    # 2. Compute touched files & risk score using trusted operator repo_root policy.
-    changed = get_changed_files_status(wt_path, base_sha)
-    touched_files = [rel for _, rel in changed]
-    configured_globs = resolve_configured_high_risk_globs(repo_root)
-    risk_score, high_risk_files = assess_risk_fn(
-        touched_files, high_risk_globs=configured_globs, repo_root=wt_path,
+    cache_store = _IMMUTABLE_GATE_CACHE if gate_cache is None else gate_cache
+    head_proc = run_git(["rev-parse", "--verify", "HEAD^{commit}"], cwd=wt_path, check=False)
+    head_sha = (getattr(head_proc, "stdout", "") or "").strip() if getattr(head_proc, "returncode", 1) == 0 else ""
+    cache_key: tuple[str, str, str] | None = (
+        (str(repo_root), base_sha, head_sha) if (base_sha and head_sha) else None
     )
-    if not _is_finite_number(risk_score):
-        result.failure_stage = "risk_score"
-        result.error_summary = f"invalid risk_score (type={type(risk_score).__name__}, value={risk_score!r})"
-        return False, touched_files, risk_score, high_risk_files, ""
-    result.risk_score = risk_score
-    result.high_risk_files = high_risk_files
+    cached_entry = cache_store.get(cache_key) if cache_key is not None else None
 
-    # 2b. Fail-closed immutable rails check on diff & (for autonomous RSI PRs) touched/deleted paths.
-    diff_proc = run_git(["diff", "--no-color", base_sha, "HEAD"], cwd=wt_path, check=False)
-    if diff_proc.returncode != 0:
-        result.failure_stage = "git_diff"
-        stderr_detail = (getattr(diff_proc, "stderr", "") or "").strip()
-        result.error_summary = (
-            f"git diff failed (rc={diff_proc.returncode})"
-            + (f": {stderr_detail[:200]}" if stderr_detail else "")
+    if cached_entry is not None:
+        changed = list(cached_entry["changed"])
+        touched_files = list(cached_entry["touched_files"])
+        risk_score = cached_entry["risk_score"]
+        high_risk_files = list(cached_entry["high_risk_files"])
+        diff_text = cached_entry["diff_text"]
+        ast_findings = list(cached_entry["ast_findings"])
+        result.risk_score = risk_score
+        result.high_risk_files = high_risk_files
+    else:
+        # 2. Compute touched files & risk score using trusted operator repo_root policy.
+        changed = get_changed_files_status(wt_path, base_sha)
+        touched_files = [rel for _, rel in changed]
+        configured_globs = resolve_configured_high_risk_globs(repo_root)
+        risk_score, high_risk_files = assess_risk_fn(
+            touched_files, high_risk_globs=configured_globs, repo_root=wt_path,
         )
-        return False, touched_files, risk_score, high_risk_files, ""
-    diff_text = diff_proc.stdout
+        if not _is_finite_number(risk_score):
+            result.failure_stage = "risk_score"
+            result.error_summary = f"invalid risk_score (type={type(risk_score).__name__}, value={risk_score!r})"
+            return False, touched_files, risk_score, high_risk_files, ""
+        result.risk_score = risk_score
+        result.high_risk_files = high_risk_files
+
+        # 2b. Fail-closed immutable rails check on diff & (for autonomous RSI PRs) touched/deleted paths.
+        diff_proc = run_git(["diff", "--no-color", base_sha, "HEAD"], cwd=wt_path, check=False)
+        if diff_proc.returncode != 0:
+            result.failure_stage = "git_diff"
+            stderr_detail = (getattr(diff_proc, "stderr", "") or "").strip()
+            result.error_summary = (
+                f"git diff failed (rc={diff_proc.returncode})"
+                + (f": {stderr_detail[:200]}" if stderr_detail else "")
+            )
+            return False, touched_files, risk_score, high_risk_files, ""
+        diff_text = diff_proc.stdout
+        ast_findings = validate_ast_drift_fn(wt_path, base_sha)
+        if cache_key is not None and not ast_findings:
+            cache_store[cache_key] = {
+                "changed": list(changed),
+                "touched_files": list(touched_files),
+                "risk_score": risk_score,
+                "high_risk_files": list(high_risk_files),
+                "diff_text": diff_text,
+                "ast_findings": [],
+            }
+
     ir_ok, ir_violations = check_ir_fn(
         changed_files=changed, diff_text=diff_text, branches=branches,
         labels=labels, enforce_immutable_rails=enforce_immutable_rails, repo_root=wt_path,
@@ -168,7 +205,6 @@ def _run_subset_immutable_and_ast_gates(
         return False, touched_files, risk_score, high_risk_files, diff_text
 
     # 3. Semantic AST public-symbol & CLI-parser drift validator.
-    ast_findings = validate_ast_drift_fn(wt_path, base_sha)
     result.ast_findings = ast_findings
     if ast_findings:
         result.failure_stage = "ast_drift"

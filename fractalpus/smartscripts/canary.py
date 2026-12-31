@@ -564,6 +564,11 @@ def probe_runtime_drift(
         drift_kind = "dry_run_failure"
         severity = "warning"
         recommended_action = "recompile"
+    elif breaker_state not in ("closed", "half_open"):
+        drifted = True
+        drift_kind = "invalid_breaker_state"
+        severity = "critical"
+        recommended_action = "recompile"
     elif err_text:
         drifted = True
         drift_kind = "runtime_degradation"

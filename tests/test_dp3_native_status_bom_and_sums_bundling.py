@@ -35,6 +35,21 @@ from fractalpus.native_cutover.manifest import (
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
+@pytest.fixture(autouse=True)
+def _isolate_host_native_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Strictly isolate all DP-3 native binary tests from live host ~/.config/fractalpus/bin/."""
+    fake_home = tmp_path / "isolated_home"
+    fake_xdg = fake_home / ".config"
+    fake_bin_dir = fake_xdg / "fractalpus" / "bin"
+    fake_bin_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_xdg))
+    monkeypatch.setenv("FRACTALPUS_NATIVE_BIN_DIR", str(fake_bin_dir))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    return fake_home
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

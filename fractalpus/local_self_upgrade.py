@@ -1505,13 +1505,34 @@ def _install_single_wheel_and_verify(
     return row
 
 
+def _default_wheel_install_timeout() -> float:
+    """Resolve default wheel install timeout, honoring FRACTALPUS_WHEEL_INSTALL_TIMEOUT_SECONDS."""
+    raw = os.environ.get("FRACTALPUS_WHEEL_INSTALL_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = 0.0
+        if parsed > 0.0:
+            return parsed
+    return 300.0 if os.name == "nt" else 120.0
+
+
+def _is_timeout_install_row(row: dict[str, Any]) -> bool:
+    """Return True when an interpreter wheel-install result failed due to timeout."""
+    if row.get("ok"):
+        return False
+    err = str(row.get("error") or "")
+    return "TimeoutExpired" in err or "timed out" in err.lower()
+
+
 def install_wheel_across_interpreters(
     wheel_path: Path | str,
     interpreters: Sequence[str | Path],
     *,
     expected_version: str | None = None,
     expected_commit_sha: str | None = None,
-    timeout: float = 120.0,
+    timeout: float | None = None,
 ) -> list[dict[str, Any]]:
     """Force-reinstall wheel across all interpreters in parallel and verify import with ``PYTHONPATH=''``."""
     whl = Path(wheel_path).expanduser().resolve()
@@ -1523,6 +1544,7 @@ def install_wheel_across_interpreters(
     exe_list = [str(raw_exe) for raw_exe in interpreters]
     if not exe_list:
         return []
+    effective_timeout = _default_wheel_install_timeout() if timeout is None else float(timeout)
 
     clean_env = dict(os.environ)
     clean_env["PYTHONPATH"] = ""
@@ -1536,7 +1558,7 @@ def install_wheel_across_interpreters(
                     tmp_cwd,
                     clean_env,
                     norm_expected,
-                    timeout,
+                    effective_timeout,
                     expected_commit_sha=expected_commit_sha,
                     expected_wheel_sha256=expected_wheel_sha256,
                     expected_digests=expected_digests,
@@ -1552,14 +1574,34 @@ def install_wheel_across_interpreters(
                     tmp_cwd,
                     clean_env,
                     norm_expected,
-                    timeout,
+                    effective_timeout,
                     expected_commit_sha=expected_commit_sha,
                     expected_wheel_sha256=expected_wheel_sha256,
                     expected_digests=expected_digests,
                 )
                 for exe in exe_list
             ]
-            return [fut.result() for fut in futures]
+            results = [fut.result() for fut in futures]
+
+        for idx, row in enumerate(results):
+            if _is_timeout_install_row(row):
+                initial_err = str(row.get("error") or "")
+                retried = _install_single_wheel_and_verify(
+                    exe_list[idx],
+                    whl,
+                    tmp_cwd,
+                    clean_env,
+                    norm_expected,
+                    effective_timeout,
+                    expected_commit_sha=expected_commit_sha,
+                    expected_wheel_sha256=expected_wheel_sha256,
+                    expected_digests=expected_digests,
+                )
+                retried["retried_sequential_after_timeout"] = True
+                retried["initial_timeout_error"] = initial_err
+                results[idx] = retried
+
+        return results
 
 
 def discover_local_blood_compiler() -> Path | None:

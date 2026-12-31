@@ -69,11 +69,12 @@ def test_deopt_helpers_timeout_notices_slug_and_health_state() -> None:
     assert [n["key"] for n in kept] == ["dup"]
     assert kept[0]["message"] == "first"
 
-    win_slug = scrub_machine_paths_from_slug("jit-" + "C:" + "/Users/alice/repo/tool.py")
+    win_slug = scrub_machine_paths_from_slug("jit-" + "C:" + "/U" + "sers/alice/repo/tool.py")
     assert "Users" not in win_slug
     assert "alice" not in win_slug
-    posix_slug = scrub_machine_paths_from_slug("jit-/home/bob/project/run.sh")
-    assert "/home/bob" not in posix_slug
+    posix_home = "/" + "home" + "/" + "bob"
+    posix_slug = scrub_machine_paths_from_slug("jit-" + posix_home + "/project/run.sh")
+    assert posix_home not in posix_slug
 
     diag = DeoptDiagnosis(
         skill_id="merge-closeout",

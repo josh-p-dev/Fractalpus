@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from fractalpus.federation_consent.consent_store import (
@@ -25,6 +25,10 @@ from fractalpus.federation_v2.hub import (
     opt_in_federation,
 )
 from fractalpus.federation_v2.types import AirgapBlockedError, ConsentRequiredError
+from fractalpus.security.smartscript_share_consent import (
+    SmartScriptShareConsentError,
+    verify_verbatim_smartscript_share_consent,
+)
 
 
 def grant_repo_consent(
@@ -70,6 +74,11 @@ def revoke_repo_consent(
     return record
 
 
+def _is_smartscript_share_operation(operation: str) -> bool:
+    op = str(operation).lower()
+    return any(tok in op for tok in ("smartscript", "share", "publish", "contribute", "upload"))
+
+
 def check_repo_consent(
     repo_path: str | Path,
     *,
@@ -78,9 +87,14 @@ def check_repo_consent(
     airgap: bool = False,
     global_consent_path: str | Path | None = None,
     peer_repo: str | Path | None = None,
+    consent_receipt: Mapping[str, object] | None = None,
+    source_repo_name: str | None = None,
+    pack_sha256: str | None = None,
+    payload: object = None,
+    source_is_private: bool = False,
+    bypass_flags: Sequence[str] = (),
 ) -> tuple[bool, str]:
     """Evaluate fail-closed airgap and consent status for *operation*."""
-    del operation  # Reserved for audit/policy extensions.
     blocked, airgap_source = check_airgap_mode(
         repo_path=repo_path,
         hub_dir=hub_dir,
@@ -88,6 +102,19 @@ def check_repo_consent(
     )
     if blocked:
         return False, f"airgap_blocked:{airgap_source}"
+
+    if _is_smartscript_share_operation(operation) or consent_receipt is not None or bypass_flags:
+        ok, share_reason = verify_verbatim_smartscript_share_consent(
+            consent_receipt,
+            source_repo_name=source_repo_name or Path(repo_path).name,
+            target_repo=str(peer_repo or ""),
+            pack_sha256=pack_sha256 or "",
+            payload=payload,
+            source_is_private=source_is_private,
+            bypass_flags=bypass_flags,
+        )
+        if not ok:
+            return False, share_reason
 
     record = load_consent_record(
         repo_path,
@@ -109,9 +136,6 @@ def check_repo_consent(
                 return False, "peer_not_allowed"
         return True, "consent_granted"
 
-    if is_repo_opted_in(repo_path):
-        return True, "opted_in_v2"
-
     return False, "consent_unasked"
 
 
@@ -123,6 +147,12 @@ def require_explicit_consent(
     airgap: bool = False,
     global_consent_path: str | Path | None = None,
     peer_repo: str | Path | None = None,
+    consent_receipt: Mapping[str, object] | None = None,
+    source_repo_name: str | None = None,
+    pack_sha256: str | None = None,
+    payload: object = None,
+    source_is_private: bool = False,
+    bypass_flags: Sequence[str] = (),
 ) -> None:
     """Enforce airgap and explicit opt-in consent, raising on denial."""
     allowed, reason = check_repo_consent(
@@ -132,12 +162,22 @@ def require_explicit_consent(
         airgap=airgap,
         global_consent_path=global_consent_path,
         peer_repo=peer_repo,
+        consent_receipt=consent_receipt,
+        source_repo_name=source_repo_name,
+        pack_sha256=pack_sha256,
+        payload=payload,
+        source_is_private=source_is_private,
+        bypass_flags=bypass_flags,
     )
     if allowed:
         return
     if reason.startswith("airgap_blocked:"):
         source = reason.split(":", 1)[1] or "unknown"
         raise AirgapBlockedError(operation, source)
+    if _is_smartscript_share_operation(operation) or bypass_flags:
+        raise SmartScriptShareConsentError(
+            f"SmartScript share operation '{operation}' blocked (reason={reason})."
+        )
     raise ConsentRequiredError(
         operation,
         repo_path,

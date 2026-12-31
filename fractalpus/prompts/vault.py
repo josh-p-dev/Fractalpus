@@ -405,15 +405,19 @@ class PromptVault:
 
             def _replace(match: re.Match[str]) -> str:
                 ref_name = match.group(1)
-                if ref_name.casefold() not in allowed_refs:
-                    return match.group(0)
-                entry = merged.get(ref_name.casefold())
+                lookup_name = ref_name
+                if lookup_name.casefold() not in allowed_refs:
+                    stripped = lookup_name.rstrip(".")
+                    if stripped.casefold() not in allowed_refs:
+                        return match.group(0)
+                    lookup_name = stripped
+                entry = merged.get(lookup_name.casefold())
                 if entry is None:
-                    if ref_name not in missing:
-                        missing[ref_name] = tuple(self.suggest(ref_name))
+                    if lookup_name not in missing:
+                        missing[lookup_name] = tuple(self.suggest(lookup_name))
                     return match.group(0)
                 resolved_by_key.setdefault(entry.name.casefold(), entry)
-                return entry.content
+                return entry.content + ref_name[len(lookup_name) :]
 
             expanded_text = _PROMPT_REF_RE.sub(_replace, text)
         else:

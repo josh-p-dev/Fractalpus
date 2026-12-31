@@ -184,3 +184,55 @@ def test_native_blood_s0_parity() -> None:
     assert native_res["dual_surface_commands"] == py_res["dual_surface_commands"]
     assert native_res["bare_slash_commands"] == py_res["bare_slash_commands"]
     assert native_res["fenced_blocks_skipped"] == py_res["fenced_blocks_skipped"]
+
+
+def test_live_entrypoint_prompt_vault_and_commands_wiring(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+    import json
+
+    import fractalpus.commands as commands_registry
+    from fractalpus.prompts.vault import PromptVault
+
+    repo_root = tmp_path / "repo"
+    global_dir = tmp_path / "global_prompts"
+    repo_root.mkdir(parents=True)
+
+    vault = PromptVault(repo_root=repo_root, global_dir=global_dir)
+    text = (
+        "Apply @prompt:AmbitionMaxx.\n"
+        "Skip `@prompt:InlineGhost` and user@prompt:EmailGhost.\n"
+        "```\n"
+        "@prompt:FencedGhost\n"
+        "```\n"
+    )
+    resolved = vault.resolve_text(text)
+    assert [e.name for e in resolved.resolved] == ["AmbitionMaxx"]
+    assert resolved.missing == {}
+    assert "@prompt:InlineGhost" in resolved.expanded_text
+    assert "@prompt:FencedGhost" in resolved.expanded_text
+    assert "user@prompt:EmailGhost" in resolved.expanded_text
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    registered = commands_registry.register_all_commands(subparsers)
+    assert "prompt" in registered
+
+    args = parser.parse_args(
+        [
+            "prompt",
+            "resolve",
+            text,
+            "--repo-root",
+            str(repo_root),
+            "--global-dir",
+            str(global_dir),
+            "--json",
+        ]
+    )
+    assert args.func(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["name"] for item in payload["resolved"]] == ["AmbitionMaxx"]
+    assert payload["missing"] == []

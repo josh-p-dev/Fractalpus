@@ -135,17 +135,15 @@ def _extract_failed_gates(status: str, receipt: dict[str, Any] | None) -> list[s
             _add(gate)
             continue
         gate_val = receipt.get(gate)
-        if gate_val is False:
-            _add(gate)
-        elif isinstance(gate_val, dict) and gate_val.get("passed") is False:
+        if gate_val is False or (isinstance(gate_val, dict) and gate_val.get("passed") is False):
             _add(gate)
 
     gates_map = receipt.get("gates")
     if isinstance(gates_map, dict):
         for gate_name, gate_state in gates_map.items():
-            if gate_state is False:
-                _add(str(gate_name))
-            elif isinstance(gate_state, dict) and gate_state.get("passed") is False:
+            if gate_state is False or (
+                isinstance(gate_state, dict) and gate_state.get("passed") is False
+            ):
                 _add(str(gate_name))
 
     return failed
@@ -301,6 +299,29 @@ def _build_runner_up_insight(
     return summary, details
 
 
+def _resolve_safe_output_path(output_path: Path | str) -> Path:
+    """Validate output_path containment before writing lesson artifacts.
+
+    Relative paths must stay strictly inside ``.ops/`` with zero ``..`` traversal.
+    Absolute paths (such as test ``tmp_path`` targets) are allowed only without ``..`` parts.
+    """
+    out_path = Path(output_path)
+    if ".." in out_path.parts:
+        raise ValueError(f"Unsafe lesson output path traversal rejected: {output_path!r}")
+    if not out_path.is_absolute():
+        if not out_path.parts or out_path.parts[0] != ".ops":
+            raise ValueError(
+                f"Relative lesson output path must stay inside .ops/: {output_path!r}"
+            )
+        ops_root = Path(".ops").resolve()
+        resolved = out_path.resolve()
+        if ops_root not in resolved.parents and resolved != ops_root:
+            raise ValueError(
+                f"Relative lesson output path escapes .ops/: {output_path!r}"
+            )
+    return out_path
+
+
 def harvest_loser_lessons(
     winner: Any,
     losers: Sequence[Any],
@@ -359,7 +380,7 @@ def harvest_loser_lessons(
         records.append(_sanitize_obj(record))
 
     if records:
-        out_path = Path(output_path)
+        out_path = _resolve_safe_output_path(output_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("a", encoding="utf-8", newline="\n") as handle:
             for rec in records:

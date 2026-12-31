@@ -17,6 +17,7 @@ import fnmatch
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import shutil
@@ -195,6 +196,37 @@ def check_airlock(
         "passed": len(violations) == 0,
         "violations": violations,
     }
+
+
+def _coerce_finite_float(value: Any) -> float | None:
+    """Parse a finite float, returning None for bools, NaN, Inf, or malformed values."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
+def _coerce_optional_int(value: Any) -> int | None:
+    """Parse an integer safely, returning None for bools, non-finite floats, or bad strings."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _estimate_diff_stats(
@@ -542,12 +574,13 @@ def _run_openrouter_adversarial_judge(
             a2_res.model or a1_res.model or DEFAULT_TOURNAMENT_OPENROUTER_MODEL,
         )
 
+    raw_confidence = _coerce_finite_float(verdict.get("confidence", 0.0))
     critique: dict[str, Any] = {
         "status": "COMPLETED",
         "mode": "openrouter_a1_a2",
         "a_1_proposal": _truncate_text(a1_res.text, 4000),
         "winner_arm_id": winner_arm_id,
-        "confidence": float(verdict.get("confidence", 0.0) or 0.0),
+        "confidence": raw_confidence if raw_confidence is not None else 0.0,
         "rationale": str(verdict.get("rationale") or ""),
         "runner_up_insights": (
             dict(verdict["runner_up_insights"])
@@ -589,16 +622,17 @@ def judge_candidates(
         diff_patch = str(_get_field(candidate, "diff_patch", "") or "")
         files_changed_raw = _get_field(candidate, "files_changed", ()) or ()
         files_changed = [str(f) for f in files_changed_raw]
-        raw_ins = int(_get_field(candidate, "insertions", 0) or 0)
-        raw_dels = int(_get_field(candidate, "deletions", 0) or 0)
-        raw_net = _get_field(candidate, "net_loc_delta", None)
-        latency_ms = float(_get_field(candidate, "latency_ms", 0.0) or 0.0)
+        raw_ins_val = _get_field(candidate, "insertions", 0)
+        raw_dels_val = _get_field(candidate, "deletions", 0)
+        raw_net_val = _get_field(candidate, "net_loc_delta", None)
+        raw_latency_val = _get_field(candidate, "latency_ms", 0.0)
         error = _get_field(candidate, "error", None)
         metadata = _get_field(candidate, "metadata", None)
 
-        insertions, deletions, net_loc_delta = _estimate_diff_stats(
-            diff_patch, raw_ins, raw_dels, raw_net
-        )
+        raw_ins = _coerce_optional_int(raw_ins_val)
+        raw_dels = _coerce_optional_int(raw_dels_val)
+        raw_net = None if raw_net_val is None else _coerce_optional_int(raw_net_val)
+        latency_ms = _coerce_finite_float(raw_latency_val)
 
         arm_s0: dict[str, Any] = {
             "arm_id": arm_id,
@@ -629,6 +663,39 @@ def judge_candidates(
                 }
             )
             continue
+
+        malformed_reasons: list[str] = []
+        if latency_ms is None:
+            malformed_reasons.append(f"malformed_latency_ms: {raw_latency_val!r}")
+        elif latency_ms < 0.0:
+            malformed_reasons.append(f"negative_latency_ms: {latency_ms}")
+        if raw_ins is None or raw_dels is None or (raw_net_val is not None and raw_net is None):
+            malformed_reasons.append("malformed_diff_stats")
+
+        if malformed_reasons:
+            reason = "; ".join(malformed_reasons)
+            arm_s0["s0_passed"] = False
+            arm_s0["eliminated_reason"] = reason
+            eliminated_arms.append(
+                {
+                    "arm_id": arm_id,
+                    "model_family": model_family,
+                    "branch_name": branch_name,
+                    "status": status,
+                    "s0_passed": False,
+                    "eliminated_reason": reason,
+                    "error": str(error) if error is not None else None,
+                    "behavioral_score": 0.0,
+                    "simplicity_score": 0.0,
+                    "latency_score": 0.0,
+                    "composite_score": 0.0,
+                }
+            )
+            continue
+
+        insertions, deletions, net_loc_delta = _estimate_diff_stats(
+            diff_patch, raw_ins, raw_dels, raw_net
+        )
 
         elimination_reasons: list[str] = []
         worktree_dir: Path | None = None
@@ -694,6 +761,29 @@ def judge_candidates(
             0.50 * behavioral_score + 0.40 * simplicity_score + 0.10 * latency_score,
             6,
         )
+        if not all(
+            math.isfinite(s)
+            for s in (behavioral_score, simplicity_score, latency_score, composite_score)
+        ):
+            reason = "non_finite_score"
+            arm_s0["s0_passed"] = False
+            arm_s0["eliminated_reason"] = reason
+            eliminated_arms.append(
+                {
+                    "arm_id": arm_id,
+                    "model_family": model_family,
+                    "branch_name": branch_name,
+                    "status": status,
+                    "s0_passed": False,
+                    "eliminated_reason": reason,
+                    "error": str(error) if error is not None else None,
+                    "behavioral_score": 0.0,
+                    "simplicity_score": 0.0,
+                    "latency_score": 0.0,
+                    "composite_score": 0.0,
+                }
+            )
+            continue
 
         s0_passing.append(
             {
@@ -717,6 +807,7 @@ def judge_candidates(
             }
         )
 
+    eliminated_arms.sort(key=lambda item: str(item["arm_id"]))
     s0_passing.sort(
         key=lambda item: (
             -float(item["composite_score"]),

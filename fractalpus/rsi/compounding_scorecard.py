@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -106,13 +107,11 @@ def _read_jsonl_tail(path: Path, tail_bytes: int = DEFAULT_TAIL_BYTES) -> list[d
     When the file exceeds ``tail_bytes``, seek to ``size - tail_bytes`` and skip
     the potentially truncated first line.
     """
-    if not path.is_file():
-        return []
     try:
-        size = path.stat().st_size
-        if size == 0:
-            return []
         with path.open("rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if size == 0:
+                return []
             if tail_bytes > 0 and size > tail_bytes:
                 fh.seek(size - tail_bytes)
                 raw = fh.read()
@@ -140,8 +139,6 @@ def _read_jsonl_tail(path: Path, tail_bytes: int = DEFAULT_TAIL_BYTES) -> list[d
 
 
 def _read_json_file(path: Path) -> Any:
-    if not path.is_file():
-        return None
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             return json.load(fh)
@@ -195,6 +192,8 @@ def _compute_four_system_share(
     repo_root: Path,
     tail_bytes: int,
     routing_records: list[dict[str, Any]],
+    *,
+    cap_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     ops_dir = repo_root / ".ops"
     cap_path = ops_dir / "capability_ledger.jsonl"
@@ -202,7 +201,8 @@ def _compute_four_system_share(
     tier_path = ops_dir / "tier_outcomes.jsonl"
     routing_path = ops_dir / "routing_ledger.jsonl"
 
-    cap_records = _read_jsonl_tail(cap_path, tail_bytes)
+    if cap_records is None:
+        cap_records = _read_jsonl_tail(cap_path, tail_bytes)
     jev_records = _read_jsonl_tail(jev_path, tail_bytes)
     tier_records = _read_jsonl_tail(tier_path, tail_bytes)
 
@@ -617,11 +617,35 @@ def compute_compounding_scorecard(
     now = _utc_now(now_utc)
 
     routing_records = _read_jsonl_tail(root / ".ops" / "routing_ledger.jsonl", tail_bytes)
-    four_system_share = _compute_four_system_share(root, tail_bytes, routing_records)
+    cap_records = _read_jsonl_tail(root / ".ops" / "capability_ledger.jsonl", tail_bytes)
+    four_system_share = _compute_four_system_share(root, tail_bytes, routing_records, cap_records=cap_records)
     zero_rot = _compute_zero_rot(root, now, tail_bytes)
     organ_activation = _compute_organ_activation(root, tail_bytes)
     smartscripts = _compute_smartscripts(root, now, tail_bytes)
     routing_ledger_samples = _compute_routing_ledger_samples(root, routing_records)
+
+    longitudinal = compute_longitudinal_scorecard(
+        root,
+        now_utc=now,
+        tail_bytes=tail_bytes,
+        _cap_records=cap_records,
+    )
+    longitudinal_summary = {
+        "cycle_count": longitudinal["cycle_count"],
+        "overall_direction": longitudinal["overall_direction"],
+        "watchdog_status": longitudinal["watchdog"]["status"],
+        "alert_count": longitudinal["watchdog"]["alert_count"],
+        "pendulum_count": longitudinal["watchdog"]["pendulum_count"],
+        "metrics_summary": {
+            metric_name: {
+                "direction": metric_data.get("direction"),
+                "latest_value": metric_data.get("latest_value"),
+                "pct_delta": metric_data.get("pct_delta"),
+                "sample_count": metric_data.get("sample_count"),
+            }
+            for metric_name, metric_data in longitudinal["metrics"].items()
+        },
+    }
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
@@ -635,6 +659,7 @@ def compute_compounding_scorecard(
         "organ_activation_audit": organ_activation,
         "smartscript_graduation": smartscripts,
         "routing_ledger_samples": routing_ledger_samples,
+        "longitudinal_rsi": longitudinal_summary,
     }
 
 
@@ -684,4 +709,967 @@ def format_compounding_scorecard(scorecard: Mapping[str, Any]) -> str:
         f"acc_delta={rl.get('accuracy_delta')} "
         f"lat_delta_ms={rl.get('latency_delta_ms')}"
     )
+
+    lrsi = scorecard.get("longitudinal_rsi", {})
+    if isinstance(lrsi, Mapping):
+        lines.append(
+            f"  Longitudinal RSI: cycles={lrsi.get('cycle_count', 0)} "
+            f"direction={lrsi.get('overall_direction', 'insufficient_data')} "
+            f"watchdog={lrsi.get('watchdog_status', 'insufficient_data')} "
+            f"alerts={lrsi.get('alert_count', 0)} "
+            f"pendulums={lrsi.get('pendulum_count', 0)}"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Longitudinal RSI Compounding Scorecard & Regression Watchdog (ASI-F2 #5612)
+# ---------------------------------------------------------------------------
+
+_REUSE_SAVINGS_FIELDS: tuple[str, ...] = (
+    "tokens_saved",
+    "wall_ms_saved",
+    "usd_saved",
+    "reuse_hits",
+)
+
+_CORE_METRIC_PREFERENCES: tuple[tuple[str, str], ...] = (
+    ("scar_to_gate_turnaround_s", "lower_is_better"),
+    ("capability_effectiveness_ratio", "higher_is_better"),
+    ("release_latency_s", "lower_is_better"),
+    ("smartscript_reuse_savings", "higher_is_better"),
+)
+
+_METRIC_RECOMMENDED_ACTIONS: dict[str, str] = {
+    "scar_to_gate_turnaround_s": (
+        "Audit RSI event-to-gate crystallization bottlenecks and remove manual stalls between scar discovery and gate promotion."
+    ),
+    "capability_effectiveness_ratio": (
+        "Inspect capability ledger misses and prune or recalibrate low-yield capability triggers."
+    ),
+    "release_latency_s": (
+        "Profile release train verification steps and parallelize independent checks to cut cycle latency."
+    ),
+    "smartscript_reuse_savings": (
+        "Review SmartScript matching and depot indexing to restore pack reuse hit rates and savings."
+    ),
+}
+
+_PENDULUM_RECOMMENDED_ACTIONS: dict[str, str] = {
+    "scar_to_gate_turnaround_s": (
+        "Stabilize RSI crystallization thresholds with hysteresis to stop turnaround oscillation."
+    ),
+    "capability_effectiveness_ratio": (
+        "Hold capability promotion thresholds steady for a full window and inspect flip-flopping triggers."
+    ),
+    "release_latency_s": (
+        "Identify alternating queue/flake variance in the release train and enforce deterministic timing baselines."
+    ),
+    "smartscript_reuse_savings": (
+        "Stabilize SmartScript pack ranking/eviction rules to eliminate reuse oscillation."
+    ),
+}
+
+
+def _normalize_reuse_savings(raw: Any) -> dict[str, float]:
+    """Normalize smartscript_reuse_savings into canonical 4-key dict, or {} when absent."""
+    if raw is None or isinstance(raw, bool):
+        return {}
+    if isinstance(raw, (int, float)):
+        return {
+            "tokens_saved": float(raw),
+            "wall_ms_saved": 0.0,
+            "usd_saved": 0.0,
+            "reuse_hits": 0.0,
+        }
+    if isinstance(raw, Mapping):
+        has_any = False
+        normalized: dict[str, float] = {}
+        for key in _REUSE_SAVINGS_FIELDS:
+            val = raw.get(key)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    normalized[key] = float(val)
+                    has_any = True
+                except (TypeError, ValueError):
+                    normalized[key] = 0.0
+            else:
+                normalized[key] = 0.0
+        return normalized if has_any else {}
+    return {}
+
+
+def _reuse_savings_score(savings: Mapping[str, float]) -> float:
+    """Monotonic composite score reflecting all four reuse savings fields."""
+    return (
+        float(savings.get("tokens_saved", 0.0))
+        + float(savings.get("wall_ms_saved", 0.0))
+        + float(savings.get("usd_saved", 0.0)) * 1000.0
+        + float(savings.get("reuse_hits", 0.0)) * 100.0
+    )
+
+
+def _normalize_timestamp_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        return text if text else None
+    dt = _parse_timestamp(value)
+    if dt is not None:
+        return dt.isoformat()
+    return None
+
+
+@dataclass
+class CycleMetricsSnapshot:
+    """Single RSI cycle snapshot capturing the 4 core longitudinal metrics."""
+
+    cycle_id: str
+    timestamp_utc: str | None = None
+    scar_to_gate_turnaround_s: float | None = None
+    capability_effectiveness_ratio: float | None = None
+    release_latency_s: float | None = None
+    smartscript_reuse_savings: dict[str, float] = field(default_factory=dict)
+    repo_id: str | None = None
+    source_paths: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cycle_id": self.cycle_id,
+            "timestamp_utc": self.timestamp_utc,
+            "scar_to_gate_turnaround_s": self.scar_to_gate_turnaround_s,
+            "capability_effectiveness_ratio": self.capability_effectiveness_ratio,
+            "release_latency_s": self.release_latency_s,
+            "smartscript_reuse_savings": dict(self.smartscript_reuse_savings),
+            "repo_id": self.repo_id,
+            "source_paths": list(self.source_paths),
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> CycleMetricsSnapshot:
+        cycle_id_raw = None
+        for key in ("cycle_id", "id", "wave", "cycle"):
+            val = data.get(key)
+            if val is not None and str(val).strip():
+                cycle_id_raw = str(val).strip()
+                break
+        cycle_id = cycle_id_raw or ""
+
+        ts_utc: str | None = None
+        for key in ("timestamp_utc", "utc", "ts", "timestamp", "created_at", "recorded_at", "at"):
+            if key in data and data.get(key) is not None:
+                ts_utc = _normalize_timestamp_str(data.get(key))
+                if ts_utc is not None:
+                    break
+
+        scar_to_gate = _extract_float(
+            data,
+            ("scar_to_gate_turnaround_s", "scar_to_gate_s", "turnaround_s"),
+        )
+
+        cap_ratio = _extract_float(
+            data,
+            ("capability_effectiveness_ratio", "effectiveness_ratio"),
+        )
+        if cap_ratio is None:
+            invoked = _extract_float(data, ("invoked", "invoked_count"))
+            effective = _extract_float(data, ("effective", "effective_count"))
+            if invoked is not None and invoked > 0.0 and effective is not None:
+                cap_ratio = round(effective / invoked, 6)
+
+        release_latency = _extract_float(
+            data,
+            ("release_latency_s", "release_cycle_latency_s"),
+        )
+
+        reuse_savings = _normalize_reuse_savings(data.get("smartscript_reuse_savings"))
+
+        repo_id_val = data.get("repo_id")
+        repo_id = str(repo_id_val).strip() if isinstance(repo_id_val, str) and repo_id_val.strip() else None
+
+        src_raw = data.get("source_paths")
+        source_paths: list[str] = []
+        if isinstance(src_raw, (list, tuple)):
+            for item in src_raw:
+                if isinstance(item, str) and item.strip():
+                    source_paths.append(item.strip())
+
+        meta_raw = data.get("metadata")
+        metadata = dict(meta_raw) if isinstance(meta_raw, Mapping) else {}
+
+        return cls(
+            cycle_id=cycle_id,
+            timestamp_utc=ts_utc,
+            scar_to_gate_turnaround_s=scar_to_gate,
+            capability_effectiveness_ratio=cap_ratio,
+            release_latency_s=release_latency,
+            smartscript_reuse_savings=reuse_savings,
+            repo_id=repo_id,
+            source_paths=source_paths,
+            metadata=metadata,
+        )
+
+
+@dataclass
+class MetricTrend:
+    """Trend summary for a single longitudinal RSI metric."""
+
+    metric: str
+    direction_preference: str
+    first_value: float | None
+    latest_value: float | None
+    absolute_delta: float | None
+    pct_delta: float | None
+    direction: str
+    consecutive_degradation_streak: int
+    sample_count: int
+    series: list[dict[str, Any]]
+    breakdown: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "direction_preference": self.direction_preference,
+            "first_value": self.first_value,
+            "latest_value": self.latest_value,
+            "absolute_delta": self.absolute_delta,
+            "pct_delta": self.pct_delta,
+            "direction": self.direction,
+            "consecutive_degradation_streak": self.consecutive_degradation_streak,
+            "sample_count": self.sample_count,
+            "series": list(self.series),
+            "breakdown": dict(self.breakdown),
+        }
+
+
+@dataclass
+class RegressionAlert:
+    """Alert emitted by the automatic regression / pendulum watchdog."""
+
+    metric: str
+    consecutive_cycles: int
+    severity: str
+    series_tail: list[float]
+    delta_total: float
+    recommended_action: str
+    cycle_ids: list[str]
+    kind: str = "consecutive_regression"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "consecutive_cycles": self.consecutive_cycles,
+            "severity": self.severity,
+            "series_tail": list(self.series_tail),
+            "delta_total": self.delta_total,
+            "recommended_action": self.recommended_action,
+            "cycle_ids": list(self.cycle_ids),
+            "kind": self.kind,
+        }
+
+
+@dataclass
+class LongitudinalScorecard:
+    """Full longitudinal multi-cycle RSI compounding scorecard."""
+
+    schema_version: str
+    generated_utc: str
+    repo_root: str
+    elapsed_ms: float
+    cycle_count: int
+    cycles: list[dict[str, Any]]
+    metrics: dict[str, dict[str, Any]]
+    watchdog: dict[str, Any]
+    overall_direction: str
+    source_paths: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "generated_utc": self.generated_utc,
+            "repo_root": self.repo_root,
+            "elapsed_ms": self.elapsed_ms,
+            "cycle_count": self.cycle_count,
+            "cycles": list(self.cycles),
+            "metrics": dict(self.metrics),
+            "watchdog": dict(self.watchdog),
+            "overall_direction": self.overall_direction,
+            "source_paths": list(self.source_paths),
+        }
+
+
+def _coerce_snapshot(item: Mapping[str, Any] | CycleMetricsSnapshot) -> CycleMetricsSnapshot:
+    if isinstance(item, CycleMetricsSnapshot):
+        return item
+    return CycleMetricsSnapshot.from_mapping(item)
+
+
+def _derive_cycle_id(rec: Mapping[str, Any], default: str = "default") -> str:
+    for key in ("cycle_id", "wave", "cycle", "id"):
+        val = rec.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    dt = _extract_entry_ts(rec)
+    if dt is not None:
+        return dt.strftime("%Y-%m-%d")
+    return default
+
+
+def _append_source_path(snap: CycleMetricsSnapshot, rel: str) -> None:
+    if rel and rel not in snap.source_paths:
+        snap.source_paths.append(rel)
+
+
+def load_rsi_cycle_snapshots(
+    repo_root: Path | str,
+    *,
+    tail_bytes: int = DEFAULT_TAIL_BYTES,
+    _cap_records: list[dict[str, Any]] | None = None,
+) -> list[CycleMetricsSnapshot]:
+    """Load and aggregate multi-cycle RSI snapshots from ``.ops/`` ledgers.
+
+    Returns ``[]`` truthfully when no cycle receipts exist.
+    """
+    root = Path(repo_root)
+    ops_dir = root / ".ops"
+    try:
+        ops_entries = set(os.listdir(ops_dir))
+    except OSError:
+        return []
+
+    by_id: dict[str, CycleMetricsSnapshot] = {}
+    order: list[str] = []
+
+    def _get_or_create(cid: str, ts_utc: str | None = None) -> CycleMetricsSnapshot:
+        if cid not in by_id:
+            by_id[cid] = CycleMetricsSnapshot(cycle_id=cid, timestamp_utc=ts_utc)
+            order.append(cid)
+        elif ts_utc and by_id[cid].timestamp_utc is None:
+            by_id[cid].timestamp_utc = ts_utc
+        return by_id[cid]
+
+    # 1. Primary explicit cycle ledger: .ops/rsi_cycles.jsonl
+    if "rsi_cycles.jsonl" in ops_entries:
+        cycles_path = ops_dir / "rsi_cycles.jsonl"
+        rel_cycles = _rel_path(cycles_path, root)
+        for idx, rec in enumerate(_read_jsonl_tail(cycles_path, tail_bytes)):
+            snap = CycleMetricsSnapshot.from_mapping(rec)
+            if not snap.cycle_id:
+                snap.cycle_id = _derive_cycle_id(rec, default=f"cycle_{idx}")
+            _append_source_path(snap, rel_cycles)
+            if snap.cycle_id in by_id:
+                existing = by_id[snap.cycle_id]
+                if snap.timestamp_utc is not None:
+                    existing.timestamp_utc = snap.timestamp_utc
+                if snap.scar_to_gate_turnaround_s is not None:
+                    existing.scar_to_gate_turnaround_s = snap.scar_to_gate_turnaround_s
+                if snap.capability_effectiveness_ratio is not None:
+                    existing.capability_effectiveness_ratio = snap.capability_effectiveness_ratio
+                if snap.release_latency_s is not None:
+                    existing.release_latency_s = snap.release_latency_s
+                if snap.smartscript_reuse_savings:
+                    existing.smartscript_reuse_savings = dict(snap.smartscript_reuse_savings)
+                if snap.repo_id is not None:
+                    existing.repo_id = snap.repo_id
+                for sp in snap.source_paths:
+                    _append_source_path(existing, sp)
+                if snap.metadata:
+                    existing.metadata.update(snap.metadata)
+            else:
+                by_id[snap.cycle_id] = snap
+                order.append(snap.cycle_id)
+
+    # 2. Scar-to-gate turnaround from .ops/rsi_events.jsonl & .ops/rsi_loop_state.json
+    scar_samples: dict[str, list[float]] = {}
+    if "rsi_events.jsonl" in ops_entries:
+        rsi_events_path = ops_dir / "rsi_events.jsonl"
+        rel_events = _rel_path(rsi_events_path, root)
+        scar_seen: dict[str, tuple[str, datetime]] = {}
+        for rec in _read_jsonl_tail(rsi_events_path, tail_bytes):
+            cid = _derive_cycle_id(rec)
+            ts = _extract_entry_ts(rec)
+            direct_turnaround = _extract_float(
+                rec,
+                ("scar_to_gate_turnaround_s", "scar_to_gate_s", "turnaround_s"),
+            )
+            if direct_turnaround is not None:
+                scar_samples.setdefault(cid, []).append(direct_turnaround)
+                _append_source_path(_get_or_create(cid, ts.isoformat() if ts else None), rel_events)
+                continue
+
+            scar_id = rec.get("scar_id") or rec.get("fingerprint") or rec.get("issue_id")
+            event_type = str(rec.get("event") or rec.get("type") or rec.get("kind") or "").strip().lower()
+            if isinstance(scar_id, str) and scar_id.strip() and ts is not None:
+                key = scar_id.strip()
+                if any(tok in event_type for tok in ("scar", "discover", "detect", "open")):
+                    scar_seen.setdefault(key, (cid, ts))
+                elif key in scar_seen and any(
+                    tok in event_type for tok in ("gate", "crystalliz", "smartscript", "promot", "graduat")
+                ):
+                    start_cid, start_ts = scar_seen.pop(key)
+                    delta_s = (ts - start_ts).total_seconds()
+                    if delta_s >= 0.0:
+                        target_cid = cid or start_cid
+                        scar_samples.setdefault(target_cid, []).append(delta_s)
+                        _append_source_path(_get_or_create(target_cid, ts.isoformat()), rel_events)
+
+    if "rsi_loop_state.json" in ops_entries:
+        rsi_state_path = ops_dir / "rsi_loop_state.json"
+        state_obj = _read_json_file(rsi_state_path)
+        if isinstance(state_obj, Mapping):
+            rel_state = _rel_path(rsi_state_path, root)
+            direct = _extract_float(
+                state_obj,
+                ("scar_to_gate_turnaround_s", "scar_to_gate_s", "turnaround_s"),
+            )
+            if direct is not None:
+                cid = _derive_cycle_id(state_obj)
+                ts = _extract_entry_ts(state_obj)
+                scar_samples.setdefault(cid, []).append(direct)
+                _append_source_path(_get_or_create(cid, ts.isoformat() if ts else None), rel_state)
+
+    for cid, vals in scar_samples.items():
+        snap = _get_or_create(cid)
+        if snap.scar_to_gate_turnaround_s is None and vals:
+            snap.scar_to_gate_turnaround_s = round(sum(vals) / len(vals), 4)
+
+    # 3. Capability effectiveness ratio from .ops/capability_ledger.jsonl
+    if _cap_records is not None or "capability_ledger.jsonl" in ops_entries:
+        cap_path = ops_dir / "capability_ledger.jsonl"
+        rel_cap = _rel_path(cap_path, root)
+        cap_agg: dict[str, list[float]] = {}
+        cap_ratios: dict[str, list[float]] = {}
+        cap_source = _cap_records if _cap_records is not None else _read_jsonl_tail(cap_path, tail_bytes)
+        for rec in cap_source:
+            cid = _derive_cycle_id(rec)
+            ts = _extract_entry_ts(rec)
+            explicit_ratio = _extract_float(
+                rec,
+                ("capability_effectiveness_ratio", "effectiveness_ratio"),
+            )
+            if explicit_ratio is not None:
+                cap_ratios.setdefault(cid, []).append(explicit_ratio)
+                _append_source_path(_get_or_create(cid, ts.isoformat() if ts else None), rel_cap)
+                continue
+
+            invoked = _extract_float(rec, ("invoked", "invoked_count"))
+            effective = _extract_float(rec, ("effective", "effective_count"))
+            if invoked is not None and invoked > 0.0 and effective is not None:
+                totals = cap_agg.setdefault(cid, [0.0, 0.0])
+                totals[0] += effective
+                totals[1] += invoked
+                _append_source_path(_get_or_create(cid, ts.isoformat() if ts else None), rel_cap)
+                continue
+
+            ok = _extract_bool(rec, ("effective", "success", "ok", "passed", "hit"))
+            if ok is not None:
+                totals = cap_agg.setdefault(cid, [0.0, 0.0])
+                totals[0] += 1.0 if ok else 0.0
+                totals[1] += 1.0
+                _append_source_path(_get_or_create(cid, ts.isoformat() if ts else None), rel_cap)
+
+        for cid in set(cap_ratios) | set(cap_agg):
+            snap = _get_or_create(cid)
+            if snap.capability_effectiveness_ratio is not None:
+                continue
+            if cap_ratios.get(cid):
+                snap.capability_effectiveness_ratio = round(
+                    sum(cap_ratios[cid]) / len(cap_ratios[cid]), 6
+                )
+            elif cid in cap_agg and cap_agg[cid][1] > 0.0:
+                snap.capability_effectiveness_ratio = round(
+                    cap_agg[cid][0] / cap_agg[cid][1], 6
+                )
+
+    # 4. Release cycle latency from .ops/release_receipts.jsonl & .ops/release_train_history.jsonl
+    for rel_name in ("release_receipts.jsonl", "release_train_history.jsonl"):
+        if rel_name not in ops_entries:
+            continue
+        rpath = ops_dir / rel_name
+        rel_r = _rel_path(rpath, root)
+        rel_lat_samples: dict[str, list[float]] = {}
+        for rec in _read_jsonl_tail(rpath, tail_bytes):
+            lat = _extract_float(
+                rec,
+                ("release_latency_s", "release_cycle_latency_s", "duration_s", "elapsed_s"),
+            )
+            if lat is None:
+                lat_ms = _extract_float(rec, ("duration_ms", "elapsed_ms", "latency_ms"))
+                if lat_ms is not None:
+                    lat = lat_ms / 1000.0
+            if lat is None:
+                continue
+            cid = _derive_cycle_id(rec)
+            ts = _extract_entry_ts(rec)
+            rel_lat_samples.setdefault(cid, []).append(lat)
+            _append_source_path(_get_or_create(cid, ts.isoformat() if ts else None), rel_r)
+
+        for cid, vals in rel_lat_samples.items():
+            snap = _get_or_create(cid)
+            if snap.release_latency_s is None and vals:
+                snap.release_latency_s = round(sum(vals) / len(vals), 4)
+
+    # 5. SmartScript reuse savings from .ops/smartscript_reuse.jsonl & .ops/federation_transfer_receipts.jsonl
+    for ss_name in ("smartscript_reuse.jsonl", "federation_transfer_receipts.jsonl"):
+        if ss_name not in ops_entries:
+            continue
+        spath = ops_dir / ss_name
+        rel_s = _rel_path(spath, root)
+        savings_agg: dict[str, dict[str, float]] = {}
+        for rec in _read_jsonl_tail(spath, tail_bytes):
+            raw_nested = rec.get("smartscript_reuse_savings")
+            rec_savings = _normalize_reuse_savings(raw_nested) if raw_nested is not None else _normalize_reuse_savings(rec)
+            if not rec_savings:
+                continue
+            cid = _derive_cycle_id(rec)
+            ts = _extract_entry_ts(rec)
+            bucket = savings_agg.setdefault(
+                cid,
+                {k: 0.0 for k in _REUSE_SAVINGS_FIELDS},
+            )
+            for key in _REUSE_SAVINGS_FIELDS:
+                bucket[key] += rec_savings.get(key, 0.0)
+            _append_source_path(_get_or_create(cid, ts.isoformat() if ts else None), rel_s)
+
+        for cid, bucket in savings_agg.items():
+            snap = _get_or_create(cid)
+            if not snap.smartscript_reuse_savings:
+                snap.smartscript_reuse_savings = {k: round(v, 6) for k, v in bucket.items()}
+
+    return [by_id[cid] for cid in order]
+
+
+def record_cycle_snapshot(
+    repo_root: Path | str,
+    snapshot: Mapping[str, Any] | CycleMetricsSnapshot,
+) -> Path:
+    """Atomically append a single cycle snapshot JSON line to ``.ops/rsi_cycles.jsonl``."""
+    root = Path(repo_root)
+    ops_dir = root / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    path = ops_dir / "rsi_cycles.jsonl"
+    snap = _coerce_snapshot(snapshot)
+    payload = (json.dumps(snap.to_dict(), sort_keys=False) + "\n").encode("utf-8")
+    with path.open("ab") as fh:
+        fh.write(payload)
+        fh.flush()
+    return path
+
+
+def _delta_threshold(prev_val: float, curr_val: float, relative_epsilon: float, absolute_epsilon: float) -> float:
+    return max(absolute_epsilon, relative_epsilon * max(abs(prev_val), abs(curr_val)))
+
+
+def _transition_sign(
+    prev_val: float,
+    curr_val: float,
+    relative_epsilon: float,
+    absolute_epsilon: float,
+) -> int:
+    delta = curr_val - prev_val
+    thresh = _delta_threshold(prev_val, curr_val, relative_epsilon, absolute_epsilon)
+    if abs(delta) <= thresh:
+        return 0
+    return 1 if delta > 0.0 else -1
+
+
+def _is_degrading_transition(
+    prev_val: float,
+    curr_val: float,
+    direction_preference: str,
+    relative_epsilon: float,
+    absolute_epsilon: float,
+) -> bool:
+    sign = _transition_sign(prev_val, curr_val, relative_epsilon, absolute_epsilon)
+    if direction_preference == "lower_is_better":
+        return sign > 0
+    return sign < 0
+
+
+def _compute_single_series_trend(
+    metric: str,
+    direction_preference: str,
+    series: list[dict[str, Any]],
+    *,
+    relative_epsilon: float = 1e-6,
+    absolute_epsilon: float = 0.0,
+    breakdown: dict[str, Any] | None = None,
+) -> MetricTrend:
+    sample_count = len(series)
+    if sample_count == 0:
+        return MetricTrend(
+            metric=metric,
+            direction_preference=direction_preference,
+            first_value=None,
+            latest_value=None,
+            absolute_delta=None,
+            pct_delta=None,
+            direction="insufficient_data",
+            consecutive_degradation_streak=0,
+            sample_count=0,
+            series=[],
+            breakdown=breakdown or {},
+        )
+
+    values = [float(pt["value"]) for pt in series]
+    first_val = values[0]
+    latest_val = values[-1]
+    if sample_count == 1:
+        return MetricTrend(
+            metric=metric,
+            direction_preference=direction_preference,
+            first_value=round(first_val, 6),
+            latest_value=round(latest_val, 6),
+            absolute_delta=None,
+            pct_delta=None,
+            direction="insufficient_data",
+            consecutive_degradation_streak=0,
+            sample_count=1,
+            series=series,
+            breakdown=breakdown or {},
+        )
+
+    abs_delta = round(latest_val - first_val, 6)
+    if first_val == 0.0:
+        pct_delta: float | None = 0.0 if latest_val == 0.0 else None
+    else:
+        pct_delta = round(((latest_val - first_val) / abs(first_val)) * 100.0, 4)
+
+    sign = _transition_sign(first_val, latest_val, relative_epsilon, absolute_epsilon)
+    if sign == 0:
+        direction = "stable"
+    elif (direction_preference == "lower_is_better" and sign < 0) or (
+        direction_preference == "higher_is_better" and sign > 0
+    ):
+        direction = "improving"
+    else:
+        direction = "regressing"
+
+    streak = 0
+    for idx in range(len(values) - 1, 0, -1):
+        if _is_degrading_transition(
+            values[idx - 1],
+            values[idx],
+            direction_preference,
+            relative_epsilon,
+            absolute_epsilon,
+        ):
+            streak += 1
+        else:
+            break
+
+    return MetricTrend(
+        metric=metric,
+        direction_preference=direction_preference,
+        first_value=round(first_val, 6),
+        latest_value=round(latest_val, 6),
+        absolute_delta=abs_delta,
+        pct_delta=pct_delta,
+        direction=direction,
+        consecutive_degradation_streak=streak,
+        sample_count=sample_count,
+        series=series,
+        breakdown=breakdown or {},
+    )
+
+
+def _extract_metric_series(
+    snapshots: Sequence[CycleMetricsSnapshot],
+    metric: str,
+) -> list[dict[str, Any]]:
+    series: list[dict[str, Any]] = []
+    for snap in snapshots:
+        val: float | None
+        if metric == "scar_to_gate_turnaround_s":
+            val = snap.scar_to_gate_turnaround_s
+        elif metric == "capability_effectiveness_ratio":
+            val = snap.capability_effectiveness_ratio
+        elif metric == "release_latency_s":
+            val = snap.release_latency_s
+        elif metric == "smartscript_reuse_savings":
+            val = _reuse_savings_score(snap.smartscript_reuse_savings) if snap.smartscript_reuse_savings else None
+        else:
+            val = None
+        if val is not None:
+            series.append({"cycle_id": snap.cycle_id, "value": float(val)})
+    return series
+
+
+def _extract_reuse_field_series(
+    snapshots: Sequence[CycleMetricsSnapshot],
+    field_name: str,
+) -> list[dict[str, Any]]:
+    series: list[dict[str, Any]] = []
+    for snap in snapshots:
+        if snap.smartscript_reuse_savings and field_name in snap.smartscript_reuse_savings:
+            series.append(
+                {
+                    "cycle_id": snap.cycle_id,
+                    "value": float(snap.smartscript_reuse_savings[field_name]),
+                }
+            )
+    return series
+
+
+def evaluate_regression_watchdog(
+    cycles: Sequence[Mapping[str, Any] | CycleMetricsSnapshot],
+    *,
+    min_consecutive_cycles: int = 2,
+    relative_epsilon: float = 1e-6,
+    absolute_epsilon: float = 0.0,
+) -> dict[str, Any]:
+    """Evaluate consecutive-cycle regression and pendulum oscillation alerts."""
+    snapshots = [_coerce_snapshot(c) for c in cycles]
+    alerts: list[RegressionAlert] = []
+    pendulum_alerts: list[RegressionAlert] = []
+    checked_metrics: list[str] = []
+    any_sufficient = False
+
+    for metric, pref in _CORE_METRIC_PREFERENCES:
+        checked_metrics.append(metric)
+        series = _extract_metric_series(snapshots, metric)
+        if len(series) < 2:
+            continue
+        any_sufficient = True
+        values = [float(pt["value"]) for pt in series]
+        cids = [str(pt["cycle_id"]) for pt in series]
+
+        # 1. Trailing consecutive degradation transitions
+        streak = 0
+        for idx in range(len(values) - 1, 0, -1):
+            if _is_degrading_transition(
+                values[idx - 1],
+                values[idx],
+                pref,
+                relative_epsilon,
+                absolute_epsilon,
+            ):
+                streak += 1
+            else:
+                break
+
+        if streak >= min_consecutive_cycles:
+            tail_vals = [round(v, 6) for v in values[-(streak + 1) :]]
+            tail_cids = cids[-(streak + 1) :]
+            delta_total = round(values[-1] - values[-(streak + 1)], 6)
+            severity = "critical" if streak >= max(min_consecutive_cycles + 1, 3) else "warning"
+            alerts.append(
+                RegressionAlert(
+                    metric=metric,
+                    consecutive_cycles=streak,
+                    severity=severity,
+                    series_tail=tail_vals,
+                    delta_total=delta_total,
+                    recommended_action=_METRIC_RECOMMENDED_ACTIONS.get(
+                        metric,
+                        f"Investigate consecutive regressions in {metric}.",
+                    ),
+                    cycle_ids=tail_cids,
+                    kind="consecutive_regression",
+                )
+            )
+
+        # 2. Pendulum / oscillation detection (>= 3 alternating significant transitions)
+        signs: list[int] = [
+            _transition_sign(values[i - 1], values[i], relative_epsilon, absolute_epsilon)
+            for i in range(1, len(values))
+        ]
+        # Build trailing run of strictly alternating non-zero signs
+        alt_len = 0
+        if signs and signs[-1] != 0:
+            alt_len = 1
+            for idx in range(len(signs) - 2, -1, -1):
+                if signs[idx] != 0 and signs[idx] == -signs[idx + 1]:
+                    alt_len += 1
+                else:
+                    break
+
+        if alt_len >= 3:
+            seg_vals = values[-(alt_len + 1) :]
+            seg_cids = cids[-(alt_len + 1) :]
+            total_variation = sum(abs(seg_vals[i] - seg_vals[i - 1]) for i in range(1, len(seg_vals)))
+            net_progress = abs(seg_vals[-1] - seg_vals[0])
+            if total_variation > 0.0 and net_progress <= 0.25 * total_variation:
+                pendulum_alerts.append(
+                    RegressionAlert(
+                        metric=metric,
+                        consecutive_cycles=alt_len,
+                        severity="warning",
+                        series_tail=[round(v, 6) for v in seg_vals],
+                        delta_total=round(seg_vals[-1] - seg_vals[0], 6),
+                        recommended_action=_PENDULUM_RECOMMENDED_ACTIONS.get(
+                            metric,
+                            f"Stabilize oscillating control signals for {metric}.",
+                        ),
+                        cycle_ids=seg_cids,
+                        kind="pendulum_oscillation",
+                    )
+                )
+
+    if alerts:
+        status = "regression_detected"
+    elif pendulum_alerts:
+        status = "pendulum_detected"
+    elif not any_sufficient:
+        status = "insufficient_data"
+    else:
+        status = "healthy"
+
+    return {
+        "status": status,
+        "min_consecutive_cycles": min_consecutive_cycles,
+        "alerts": [a.to_dict() for a in alerts],
+        "pendulum_alerts": [p.to_dict() for p in pendulum_alerts],
+        "alert_count": len(alerts),
+        "pendulum_count": len(pendulum_alerts),
+        "checked_metrics": checked_metrics,
+    }
+
+
+def compute_longitudinal_scorecard(
+    repo_root: Path | str | None = None,
+    *,
+    cycles: Sequence[Mapping[str, Any] | CycleMetricsSnapshot] | None = None,
+    min_consecutive_cycles: int = 2,
+    relative_epsilon: float = 1e-6,
+    absolute_epsilon: float = 0.0,
+    now_utc: datetime | None = None,
+    tail_bytes: int = DEFAULT_TAIL_BYTES,
+    _cap_records: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute the multi-cycle Longitudinal RSI Compounding Scorecard."""
+    t0 = time.perf_counter()
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    now = _utc_now(now_utc)
+
+    if cycles is not None:
+        snapshots = [_coerce_snapshot(c) for c in cycles]
+    else:
+        snapshots = load_rsi_cycle_snapshots(root, tail_bytes=tail_bytes, _cap_records=_cap_records)
+
+    metrics_out: dict[str, dict[str, Any]] = {}
+    directions: list[str] = []
+    source_paths: list[str] = []
+
+    for snap in snapshots:
+        for sp in snap.source_paths:
+            if sp not in source_paths:
+                source_paths.append(sp)
+
+    for metric, pref in _CORE_METRIC_PREFERENCES:
+        series = _extract_metric_series(snapshots, metric)
+        breakdown: dict[str, Any] = {}
+        if metric == "smartscript_reuse_savings":
+            for fname in _REUSE_SAVINGS_FIELDS:
+                fseries = _extract_reuse_field_series(snapshots, fname)
+                ftrend = _compute_single_series_trend(
+                    fname,
+                    "higher_is_better",
+                    fseries,
+                    relative_epsilon=relative_epsilon,
+                    absolute_epsilon=absolute_epsilon,
+                )
+                breakdown[fname] = ftrend.to_dict()
+
+        trend = _compute_single_series_trend(
+            metric,
+            pref,
+            series,
+            relative_epsilon=relative_epsilon,
+            absolute_epsilon=absolute_epsilon,
+            breakdown=breakdown,
+        )
+        metrics_out[metric] = trend.to_dict()
+        if trend.direction != "insufficient_data":
+            directions.append(trend.direction)
+
+    watchdog = evaluate_regression_watchdog(
+        snapshots,
+        min_consecutive_cycles=min_consecutive_cycles,
+        relative_epsilon=relative_epsilon,
+        absolute_epsilon=absolute_epsilon,
+    )
+
+    if not directions:
+        overall_direction = "insufficient_data"
+    else:
+        dir_set = set(directions)
+        if "improving" in dir_set and "regressing" in dir_set:
+            overall_direction = "mixed"
+        elif "regressing" in dir_set:
+            overall_direction = "regressing"
+        elif "improving" in dir_set:
+            overall_direction = "improving"
+        else:
+            overall_direction = "stable"
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    card = LongitudinalScorecard(
+        schema_version=SCHEMA_VERSION,
+        generated_utc=now.isoformat(),
+        repo_root=str(root),
+        elapsed_ms=elapsed_ms,
+        cycle_count=len(snapshots),
+        cycles=[s.to_dict() for s in snapshots],
+        metrics=metrics_out,
+        watchdog=watchdog,
+        overall_direction=overall_direction,
+        source_paths=source_paths,
+    )
+    return card.to_dict()
+
+
+def format_longitudinal_scorecard(scorecard: Mapping[str, Any]) -> str:
+    """Format a longitudinal RSI scorecard dict as concise human-readable text."""
+    lines: list[str] = []
+    schema = scorecard.get("schema_version", SCHEMA_VERSION)
+    elapsed_ms = scorecard.get("elapsed_ms", 0.0)
+    cycle_count = scorecard.get("cycle_count", 0)
+    overall = scorecard.get("overall_direction", "insufficient_data")
+    watchdog = scorecard.get("watchdog", {})
+    w_status = watchdog.get("status", "insufficient_data")
+    alert_count = watchdog.get("alert_count", 0)
+    pendulum_count = watchdog.get("pendulum_count", 0)
+
+    lines.append(
+        f"Longitudinal RSI Compounding Scorecard (v{schema}, {elapsed_ms}ms, "
+        f"cycles={cycle_count}, overall={overall})"
+    )
+    lines.append(
+        f"  Watchdog: {w_status} | alerts={alert_count} pendulums={pendulum_count}"
+    )
+
+    metrics = scorecard.get("metrics", {})
+    for metric, _pref in _CORE_METRIC_PREFERENCES:
+        data = metrics.get(metric, {})
+        direction = data.get("direction", "insufficient_data")
+        first_v = data.get("first_value")
+        latest_v = data.get("latest_value")
+        pct = data.get("pct_delta")
+        n = data.get("sample_count", 0)
+        streak = data.get("consecutive_degradation_streak", 0)
+        pct_str = f"{pct:+.2f}%" if isinstance(pct, (int, float)) else "n/a"
+        lines.append(
+            f"  - {metric}: {direction} ({first_v} -> {latest_v}, delta={pct_str}, "
+            f"n={n}, deg_streak={streak})"
+        )
+
+    for alert in watchdog.get("alerts", []):
+        lines.append(
+            f"  [ALERT:{alert.get('severity', 'warning').upper()}] {alert.get('metric')}: "
+            f"{alert.get('consecutive_cycles')} consecutive regressions "
+            f"(delta={alert.get('delta_total')}) -> {alert.get('recommended_action')}"
+        )
+
+    for p_alert in watchdog.get("pendulum_alerts", []):
+        lines.append(
+            f"  [PENDULUM:{p_alert.get('severity', 'warning').upper()}] {p_alert.get('metric')}: "
+            f"{p_alert.get('consecutive_cycles')} alternating flips "
+            f"-> {p_alert.get('recommended_action')}"
+        )
+
     return "\n".join(lines)

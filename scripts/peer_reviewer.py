@@ -655,6 +655,52 @@ def _count_prior_passes(ledger_path: Path, *, pr: str | None, diff_hash: str | N
     return count
 
 
+def _latest_prior_pass_record(
+    ledger_path: Path, *, pr: str | None, diff_hash: str | None
+) -> dict[str, Any] | None:
+    """Return the most recent completed pass record matching pr or diff_hash."""
+    if not ledger_path.is_file():
+        return None
+    latest: dict[str, Any] | None = None
+    try:
+        with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped)
+                except Exception:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if record.get("exit_code") != 0 and record.get("status") not in ("success", "completed", "ok"):
+                    continue
+                matched = False
+                if pr and str(record.get("pr")) == str(pr):
+                    matched = True
+                elif diff_hash and str(record.get("diff_hash")) == str(diff_hash):
+                    matched = True
+                if matched:
+                    latest = record
+    except OSError:
+        return None
+    return latest
+
+
+def _is_clean_lgtm(output_text: str | None) -> bool:
+    """Return True when review output indicates a clean LGTM with no blocking findings."""
+    if not output_text or not isinstance(output_text, str):
+        return False
+    low = output_text.lower()
+    if any(tok in low for tok in ("[p0]", "[p1]", "verdict: fail", "verdict:fail", "block merge")):
+        return False
+    return any(
+        tok in low
+        for tok in ("verdict: pass", "verdict:pass", "lgtm", "no blocking findings", "no issues found")
+    )
+
+
 def _append_ledger(ledger_path: Path, record: dict[str, Any]) -> None:
     """Safely append a completed pass record to .ops/peer_review_ledger.jsonl."""
     try:
@@ -828,7 +874,7 @@ def run_peer_review(
                 "dry_run": dry_run,
             }
 
-    # 4. Anti-Slop Hard Cap
+    # 4. Anti-Slop Hard Cap & Clean Pass-1 LGTM Early Exit
     ledger_path = eff_cwd / ".ops" / "peer_review_ledger.jsonl"
     prior_passes = _count_prior_passes(ledger_path, pr=pr, diff_hash=eff_diff_hash)
     if not force and prior_passes >= max_passes:
@@ -845,6 +891,25 @@ def run_peer_review(
             "provider": chosen_provider,
             "dry_run": dry_run,
         }
+    if not force and prior_passes >= 1 and max_passes >= 2:
+        latest_pass = _latest_prior_pass_record(ledger_path, pr=pr, diff_hash=eff_diff_hash)
+        if isinstance(latest_pass, dict) and (
+            bool(latest_pass.get("clean_lgtm"))
+            or str(latest_pass.get("verdict") or "").upper() == "LGTM"
+        ):
+            return {
+                "ok": True,
+                "status": "skipped_clean_lgtm",
+                "skipped": True,
+                "exit_code": 0,
+                "reason": "Prior pass returned clean LGTM; skipping unnecessary follow-up pass.",
+                "passes_recorded": prior_passes,
+                "max_passes_per_pr": max_passes,
+                "pr": pr,
+                "diff_hash": eff_diff_hash,
+                "provider": chosen_provider,
+                "dry_run": dry_run,
+            }
 
     # 5. Resolve model, effort, and review prompt
     eff_model = model or prov_info.get("default_model") or _resolve_ssot_default_model(provider_key)
@@ -888,6 +953,13 @@ def run_peer_review(
     dispatcher_skipped = False
     dispatcher_status: str | None = None
     dispatcher_reason: str | None = None
+    token_telemetry: dict[str, Any] = {
+        "input_tokens": None,
+        "cached_input_tokens": None,
+        "output_tokens": None,
+        "reasoning_tokens": None,
+        "token_source": None,
+    }
 
     if chosen_provider == "claude-code":
         claude_mod = _get_claude_portable()
@@ -943,6 +1015,7 @@ def run_peer_review(
                 "--cwd", str(eff_cwd),
                 "--model", eff_model,
                 "--effort", eff_effort,
+                "--pass-index", str(prior_passes + 1),
                 "--prompt", eff_prompt,
                 "--timeout", str(timeout),
                 "-o", str(out_file),
@@ -966,6 +1039,15 @@ def run_peer_review(
                                 dispatcher_skipped = True
                                 dispatcher_status = str(meta.get("status") or "skipped")
                                 dispatcher_reason = meta.get("reason")
+                            for tok_key in (
+                                "input_tokens",
+                                "cached_input_tokens",
+                                "output_tokens",
+                                "reasoning_tokens",
+                                "token_source",
+                            ):
+                                if meta.get(tok_key) is not None:
+                                    token_telemetry[tok_key] = meta.get(tok_key)
                     except Exception:
                         pass
             except Exception as exc:
@@ -1007,6 +1089,19 @@ def run_peer_review(
         return skipped_result
 
     astra_scars: dict[str, Any] | None = None
+    clean_lgtm = _is_clean_lgtm(output_text) if exit_code == 0 else False
+    verdict = ("LGTM" if clean_lgtm else "FINDINGS") if exit_code == 0 else "ERROR"
+    if exit_code == 0 and token_telemetry.get("token_source") is None:
+        in_chars = len(eff_prompt)
+        out_chars = len(output_text or "")
+        if in_chars > 0 or out_chars > 0:
+            token_telemetry = {
+                "input_tokens": max(1, (in_chars + 3) // 4) if in_chars > 0 else 0,
+                "cached_input_tokens": 0,
+                "output_tokens": max(1, (out_chars + 3) // 4) if out_chars > 0 else 0,
+                "reasoning_tokens": 0,
+                "token_source": "estimated_from_chars",
+            }
     if exit_code == 0:
         astra_scars = _maybe_ingest_astra_scars(
             output_text,
@@ -1021,11 +1116,20 @@ def run_peer_review(
             "pr": pr,
             "diff_hash": eff_diff_hash,
             "scope": scope,
+            "pass_index": prior_passes + 1,
+            "max_passes_per_pr": max_passes,
+            "clean_lgtm": clean_lgtm,
+            "verdict": verdict,
             "files_count": len(files),
             "files": files,
             "exit_code": 0,
             "status": "success",
             "elapsed_s": elapsed_s,
+            "input_tokens": token_telemetry.get("input_tokens"),
+            "cached_input_tokens": token_telemetry.get("cached_input_tokens"),
+            "output_tokens": token_telemetry.get("output_tokens"),
+            "reasoning_tokens": token_telemetry.get("reasoning_tokens"),
+            "token_source": token_telemetry.get("token_source"),
         }
         if astra_scars and (
             astra_scars["accepted_count"] > 0 or astra_scars["rejected_count"] > 0
@@ -1041,6 +1145,10 @@ def run_peer_review(
         "provider": chosen_provider,
         "model": eff_model,
         "effort": eff_effort,
+        "pass_index": prior_passes + 1,
+        "max_passes_per_pr": max_passes,
+        "clean_lgtm": clean_lgtm,
+        "verdict": verdict,
         "elapsed_s": elapsed_s,
         "summary": summary_text,
         "output": output_text,
@@ -1049,6 +1157,11 @@ def run_peer_review(
         "diff_hash": eff_diff_hash,
         "files": files,
         "dry_run": False,
+        "input_tokens": token_telemetry.get("input_tokens"),
+        "cached_input_tokens": token_telemetry.get("cached_input_tokens"),
+        "output_tokens": token_telemetry.get("output_tokens"),
+        "reasoning_tokens": token_telemetry.get("reasoning_tokens"),
+        "token_source": token_telemetry.get("token_source"),
     }
     if astra_scars is not None:
         result_payload["astra_scars"] = astra_scars

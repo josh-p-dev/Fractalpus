@@ -424,6 +424,10 @@ priv fn smoke_scar_cluster_s0() -> bool needs { std.sys.Fs } {
 priv fn smoke_sniper_scope_s0() -> bool needs { std.sys.Fs } {
     provide { std.sys.Stdio.Capture } {
         let code = sniper_scope_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_headroom_s0() -> bool needs {} {
     provide { std.sys.Stdio.Capture } {
         let code = headroom_s0.run_cli_args(["--health"])

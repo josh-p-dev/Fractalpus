@@ -848,3 +848,195 @@ test "property: LedgerClient build_request_line and parse_response_line round-tr
         }
     }
 }
+
+// ── 5. UTF-8 BOM Tolerance, Staleness Sidecar Exclusion & Summary Tests ──
+
+priv fn with_utf8_bom(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 3u64)
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBBu8)
+    b.push_byte(0xBFu8)
+    b.push_str(s)
+    std.bytes.Bytes.into_str(move b) ?? s.clone()
+}
+
+test "MemFs UTF-8 BOM DONE.json and shift cards parse cleanly in read_status and read_shift_cards_json" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/bom-repo"
+            let ops = std.path.join(root, ".ops")
+            let shifts = std.path.join(ops, "shifts")
+            let card_dir = std.path.join(shifts, "shift-bom")
+            std.sys.Fs.make_dir_all(card_dir)?
+
+            std.sys.write_text(
+                std.path.join(ops, "MISSION.json"),
+                with_utf8_bom("{\"title\":\"BOM Test Mission\",\"state\":\"ACTIVE\",\"objective\":\"Handle PS 5.1 BOM\"}"),
+            )?
+            std.sys.write_text(
+                std.path.join(ops, "fractalpus.json"),
+                with_utf8_bom("{\"schema_version\":\"1.0\",\"paths\":{\"shifts_dir\":\".ops/shifts\"}}"),
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "bom_work.json"),
+                with_utf8_bom("{\"name\":\"bom-work\",\"state\":\"working\",\"model\":\"test-model-a\",\"summary\":\"active shift\"}"),
+            )?
+            std.sys.write_text(
+                std.path.join(card_dir, "DONE.json"),
+                with_utf8_bom("{\"name\":\"bom-done\",\"state\":\"done\",\"model\":\"test-model-b\",\"cost_usd\":0.12,\"summary\":\"done shift\"}"),
+            )?
+            std.sys.write_text(
+                std.path.join(ops, "routing_ledger.jsonl"),
+                with_utf8_bom("{\"timestamp\":\"2026-12-30T10:00:00Z\",\"summary\":\"bom event\"}\n"),
+            )?
+
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: root,
+                ops_dir: "",
+                shifts_dir: "",
+                ledger_addr: "",
+                include_telemetry: true,
+            }
+            let view = bus_comms.status.read_status(opts)
+            assert view.exit_code == 0
+            assert view.mission_title == "BOM Test Mission"
+            assert view.total_lanes == 2
+            assert view.done_lanes == 1
+            assert view.working_lanes == 1
+            assert view.stuck_lanes == 0
+            assert view.blockers.is_empty()
+            assert view.recent_events.len() == 1
+
+            let cards_json = bus_comms.status.read_shift_cards_json(shifts, ops)
+            assert cards_json.starts_with("[")
+            assert cards_json.ends_with("]")
+            assert cards_json.contains("\"bom-work\"")
+            assert cards_json.contains("\"bom-done\"")
+            // Verify zero embedded UTF-8 BOM bytes in emitted JSON array
+            let bs = std.bytes.of_str(cards_json)
+            for i in 0u64..(bs.len() - 2u64) {
+                let is_bom = bs.byte(i) == 0xEFu8 && bs.byte(i + 1u64) == 0xBBu8 && bs.byte(i + 2u64) == 0xBFu8
+                assert !is_bom
+            }
+            let cur = std.json.Cursor.new(std.bytes.of_str(cards_json))
+            let count: u64 = 0
+            while cur.next_elem()? is .Some(_) {
+                count += 1
+            }
+            assert count == 2
+        }
+    }
+}
+
+test "MemFs excludes .staleness and .staleness.json sidecars from lane counts" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/staleness-repo"
+            let ops = std.path.join(root, ".ops")
+            let shifts = std.path.join(ops, "shifts")
+            let card_dir = std.path.join(shifts, "shift-real")
+            std.sys.Fs.make_dir_all(card_dir)?
+
+            std.sys.write_text(
+                std.path.join(ops, "MISSION.json"),
+                "{\"title\":\"Staleness Filter\",\"state\":\"ACTIVE\"}",
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "real_lane.json"),
+                "{\"name\":\"real-lane\",\"state\":\"done\",\"model\":\"test-model-b\"}",
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "real_lane.staleness"),
+                "stale-marker",
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "real_lane.staleness.json"),
+                "{\"stale\":true}",
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "other.staleness.meta.json"),
+                "{\"stale\":true}",
+            )?
+            std.sys.write_text(
+                std.path.join(card_dir, "DONE.json"),
+                "{\"name\":\"nested-done\",\"state\":\"done\",\"model\":\"test-model-b\"}",
+            )?
+            std.sys.write_text(
+                std.path.join(card_dir, "pcp_card.staleness.json"),
+                "{\"stale\":true}",
+            )?
+
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: root,
+                ops_dir: "",
+                shifts_dir: "",
+                ledger_addr: "",
+                include_telemetry: false,
+            }
+            let view = bus_comms.status.read_status(opts)
+            assert view.exit_code == 0
+            assert view.total_lanes == 2
+            assert view.done_lanes == 2
+            assert view.working_lanes == 0
+            assert view.stuck_lanes == 0
+
+            let cards_json = bus_comms.status.read_shift_cards_json(shifts, ops)
+            assert cards_json.contains("\"real-lane\"")
+            assert cards_json.contains("\"nested-done\"")
+            assert !cards_json.contains("staleness")
+        }
+    }
+}
+
+test "MemFs format_summary reports non-zero shift counts with --ops-dir and BOM shifts" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, MockLedgerOk } {
+            let root = "/summary-repo"
+            let ops = std.path.join(root, ".ops")
+            let shifts = std.path.join(ops, "shifts")
+            let card_dir = std.path.join(shifts, "s-alpha")
+            std.sys.Fs.make_dir_all(card_dir)?
+
+            std.sys.write_text(
+                std.path.join(ops, "MISSION.json"),
+                with_utf8_bom("{\"title\":\"Summary Mission\",\"state\":\"ACTIVE\"}"),
+            )?
+            std.sys.write_text(
+                std.path.join(ops, "fractalpus.json"),
+                "{\"paths\":{\"shifts_dir\":\".ops/shifts\"}}",
+            )?
+            std.sys.write_text(
+                std.path.join(card_dir, "DONE.json"),
+                with_utf8_bom("{\"name\":\"alpha\",\"state\":\"done\",\"model\":\"test-model-b\"}"),
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "beta.json"),
+                "{\"name\":\"beta\",\"state\":\"working\",\"model\":\"test-model-a\"}",
+            )?
+            std.sys.write_text(
+                std.path.join(shifts, "beta.staleness.json"),
+                "{\"stale\":true}",
+            )?
+
+            // Simulate `bus status --summary --ops-dir /summary-repo/.ops` (repo_root left as ".")
+            let opts = bus_comms.status.StatusOptions {
+                repo_root: ".",
+                ops_dir: ops,
+                shifts_dir: "",
+                ledger_addr: "",
+                include_telemetry: false,
+            }
+            let view = bus_comms.status.read_status(opts)
+            assert view.exit_code == 0
+            assert view.total_lanes == 2
+            assert view.done_lanes == 1
+            assert view.working_lanes == 1
+            assert view.stuck_lanes == 0
+
+            let summary = bus_comms.status.format_summary(view)
+            check_summary_bounds(summary)
+            check_dad_clean(summary)
+            assert summary.contains("1/2 done, 1 working, 0 stuck")
+        }
+    }
+}

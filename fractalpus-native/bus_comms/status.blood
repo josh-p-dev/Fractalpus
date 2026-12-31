@@ -180,6 +180,19 @@ priv fn strip_suffix(s: str, suffix: str) -> str {
     s.clone()
 }
 
+priv fn strip_utf8_bom(text: str) -> str {
+    let n: u64 = text.len()
+    if n >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        let v: view str = text[3..n]
+        return v.to_owned()
+    }
+    text.clone()
+}
+
+priv fn is_staleness_sidecar(name: str) -> bool {
+    name.ends_with(".staleness") || name.ends_with(".staleness.json") || name.contains(".staleness.")
+}
+
 priv fn match_ci_at(bs: [u8], pos: u64, needle: str) -> bool {
     let nb: [u8] = needle
     if pos + nb.len > bs.len { return false }
@@ -516,9 +529,10 @@ priv fn read_tail_bounded(path: str, tail_bytes: u64) -> TailReadResult needs { 
 priv fn parse_jsonl_records(text: str) -> JsonlParseResult needs { std.sys.Random } {
     let records: Vec<std.SecureMap<str, std.json.Value>> = []
     let bad_lines: u64 = 0u64
-    let lines: Vec<str> = text.lines()
+    let clean_text: str = strip_utf8_bom(text)
+    let lines: Vec<str> = clean_text.lines()
     for i in 0u64..lines.len() {
-        let trimmed: str = lines[i].trim()
+        let trimmed: str = strip_utf8_bom(lines[i]).trim()
         if trimmed.is_empty() { continue }
         let parsed: Option<std.SecureMap<str, std.json.Value>> = try {
             let m: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(trimmed)?
@@ -557,13 +571,28 @@ priv fn read_jsonl_tail(path: str, tail_bytes: u64) -> JsonlParseResult needs { 
 }
 
 priv fn decode_json_object(text: str) -> Option<std.SecureMap<str, std.json.Value>> needs { std.sys.Random } {
+    let clean: str = strip_utf8_bom(text)
     try {
-        let m: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(text)?
+        let m: std.SecureMap<str, std.json.Value> = std.json.decode_secure_map<std.json.Value>(clean)?
         .Some(m)
     } catch {
         std.json.Bad { .. } => .None,
         std.sys.IoError { .. } => .None,
     }
+}
+
+priv fn effective_repo_root(opts: StatusOptions) -> str {
+    if !opts.ops_dir.is_empty() && (opts.repo_root.is_empty() || opts.repo_root == ".") {
+        let p: str = strip_suffix(strip_suffix(opts.ops_dir, "/"), "\\")
+        if p.ends_with("/.ops") || p.ends_with("\\.ops") {
+            let end: u64 = p.len() - 5u64
+            if end > 0u64 {
+                let v: view str = p[0..end]
+                return v.to_owned()
+            }
+        }
+    }
+    if opts.repo_root.is_empty() { "." } else { opts.repo_root.clone() }
 }
 
 priv fn resolve_shifts_dir(opts: StatusOptions, ops_dir: str, cfg: Option<view std.SecureMap<str, std.json.Value>>) -> str {
@@ -579,7 +608,7 @@ priv fn resolve_shifts_dir(opts: StatusOptions, ops_dir: str, cfg: Option<view s
                         if is_abs_path(sd) {
                             return sd
                         }
-                        return std.path.join(opts.repo_root, sd)
+                        return std.path.join(effective_repo_root(opts), sd)
                     }
                 }
             }
@@ -602,7 +631,7 @@ priv fn discover_shift_files(shifts_dir: str, include_telemetry: bool) -> Vec<Sh
         let entry: view std.sys.DirEntry = entries[i]
         let full_path: str = std.path.join(shifts_dir, entry.name)
         if entry.kind is .File {
-            if entry.name.ends_with(".json") {
+            if entry.name.ends_with(".json") && !is_staleness_sidecar(entry.name) {
                 out.push(ShiftFile {
                     kind: "shift_card",
                     path: full_path,
@@ -624,7 +653,7 @@ priv fn discover_shift_files(shifts_dir: str, include_telemetry: bool) -> Vec<Sh
                 let sub: view std.sys.DirEntry = sub_entries[j]
                 if !(sub.kind is .File) { continue }
                 let fname: str = sub.name.clone()
-                if !fname.ends_with(".json") { continue }
+                if !fname.ends_with(".json") || is_staleness_sidecar(fname) { continue }
                 let is_telemetry: bool = fname.starts_with("manifest_telemetry_")
                 if is_telemetry && !include_telemetry { continue }
                 if fname == "pcp_card.json" || fname == "DONE.json" || is_telemetry {
@@ -1346,9 +1375,10 @@ pub fn read_shift_cards_json(shifts_dir: str, _ops_dir: str) -> str needs { std.
         let sf: view ShiftFile = shift_files[i]
         let fr: FileReadResult = read_file_bounded(sf.path, MAX_FILE_BYTES)
         if fr.state != "ok" { continue }
-        if decode_json_object(fr.text) is .Some(_) {
+        let clean_text: str = strip_utf8_bom(fr.text)
+        if decode_json_object(clean_text) is .Some(_) {
             if emitted > 0u64 { out.push_byte(',') }
-            out.push_str(fr.text.trim())
+            out.push_str(clean_text.trim())
             emitted += 1u64
         }
     }

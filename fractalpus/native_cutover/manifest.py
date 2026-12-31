@@ -1017,6 +1017,10 @@ def atomic_cocommit_slot_manifests(
     installed_name = installed_binary_name(validated_target, validated_platform)
     root = Path(slot_dir)
     bin_candidate = Path(binary_path) if binary_path is not None else root / installed_name
+    if binary_path is None and not bin_candidate.is_file():
+        asset_candidate = root / asset_name
+        if asset_candidate.is_file():
+            bin_candidate = asset_candidate
     gen_id = (generation_id or "").strip() or generate_manifest_generation_id()
 
     with slot_manifest_lock(root, timeout_seconds=timeout_seconds):
@@ -1104,6 +1108,176 @@ def atomic_cocommit_slot_manifests(
         "size_bytes": size_bytes,
         "updated_sums_files": updated_sums_files,
         "manifest_path": str(manifest_path),
+    }
+
+
+def sync_native_directory_bundle(
+    target_dir: Path | str,
+    *,
+    source_binary: Path | str | None = None,
+    target: str = UNIFIED_BINARY_TARGET,
+    platform_name: str | None = None,
+    version: str = "0.0.0",
+    commit_sha: str = "",
+    generation_id: str | None = None,
+    extra_entries: Mapping[str, str] | None = None,
+    verify: bool = True,
+    timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Atomically install/sync a native binary together with dual SHA256SUMS and unified manifest.
+
+    Co-commits ``SHA256SUMS.txt``, ``fractalpus-native-SHA256SUMS.txt``, and
+    ``fractalpus-native-unified-manifest.json`` under the per-slot advisory lock,
+    and optionally verifies the resulting bundle fail-closed.
+    """
+    validated_target = _validate_target(target)
+    validated_platform = (
+        resolve_host_platform()
+        if platform_name is None
+        else _validate_platform(platform_name)
+    )
+    installed_name = installed_binary_name(validated_target, validated_platform)
+    root = Path(target_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    dest_binary = root / installed_name
+
+    if source_binary is not None:
+        src_path = Path(source_binary)
+        if not src_path.is_file():
+            return {
+                "ok": False,
+                "verified": False,
+                "tampered": False,
+                "slot": str(root),
+                "target": validated_target,
+                "platform": validated_platform,
+                "binary_path": str(dest_binary),
+                "reason": "source_binary_absent",
+            }
+        try:
+            is_same = src_path.resolve() == dest_binary.resolve()
+        except OSError:
+            is_same = False
+        if not is_same:
+            import shutil
+
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{installed_name}.", suffix=".tmp", dir=str(root)
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                shutil.copy2(src_path, tmp_path)
+                if os.name != "nt":
+                    os.chmod(tmp_path, 0o755)
+                try:
+                    os.replace(str(tmp_path), str(dest_binary))
+                except OSError:
+                    aside = root / f"{installed_name}.old.{os.getpid()}.{secrets.token_hex(4)}"
+                    if dest_binary.exists():
+                        os.replace(str(dest_binary), str(aside))
+                    try:
+                        os.replace(str(tmp_path), str(dest_binary))
+                    except Exception:
+                        if aside.exists() and not dest_binary.exists():
+                            try:
+                                os.replace(str(aside), str(dest_binary))
+                            except OSError:
+                                pass
+                        raise
+                    try:
+                        aside.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            finally:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    receipt = atomic_cocommit_slot_manifests(
+        root,
+        target=validated_target,
+        platform_name=validated_platform,
+        version=version,
+        commit_sha=commit_sha,
+        generation_id=generation_id,
+        include_prefixed_sums=True,
+        include_main_sums=True,
+        extra_entries=extra_entries,
+        binary_path=dest_binary if dest_binary.is_file() else None,
+        timeout_seconds=timeout_seconds,
+    )
+
+    verified = True
+    tampered = False
+    reason = "ok"
+    verification: dict[str, Any] = {}
+    if verify:
+        sums_main = root / MAIN_RELEASE_SHA256SUMS_FILENAME
+        sums_prefixed = root / SHA256SUMS_FILENAME
+        manifest_path = Path(receipt["manifest_path"])
+        bin_vr = verify_binary_sha256(
+            dest_binary if dest_binary.is_file() else (root / receipt["asset_name"]),
+            sha256sums_path=sums_prefixed,
+            fallback_sha256sums_path=sums_main,
+            manifest_path=manifest_path,
+            target=validated_target,
+            platform_name=validated_platform,
+        )
+        dir_results = verify_manifest_directory(
+            root,
+            sums_filename=SHA256SUMS_FILENAME,
+            manifest_filename=manifest_path.name,
+            require_manifest=True,
+        )
+        main_dir_results = verify_manifest_directory(
+            root,
+            sums_filename=MAIN_RELEASE_SHA256SUMS_FILENAME,
+            manifest_filename=manifest_path.name,
+            require_manifest=True,
+        )
+        verification = {
+            "binary": bin_vr.to_dict(),
+            "prefixed_sums_dir": {k: v.to_dict() for k, v in dir_results.items()},
+            "main_sums_dir": {k: v.to_dict() for k, v in main_dir_results.items()},
+        }
+        all_prefixed_ok = bool(dir_results) and all(v.verified for v in dir_results.values())
+        all_main_ok = bool(main_dir_results) and all(v.verified for v in main_dir_results.values())
+        verified = bool(bin_vr.verified and all_prefixed_ok and all_main_ok)
+        tampered = bool(
+            bin_vr.tampered
+            or any(v.tampered for v in dir_results.values())
+            or any(v.tampered for v in main_dir_results.values())
+        )
+        if not verified:
+            reason = (
+                bin_vr.reason
+                if not bin_vr.verified
+                else (
+                    next((v.reason for v in dir_results.values() if not v.verified), None)
+                    or next((v.reason for v in main_dir_results.values() if not v.verified), None)
+                    or "verification_failed"
+                )
+            )
+
+    return {
+        "ok": verified,
+        "verified": verified,
+        "tampered": tampered,
+        "reason": reason,
+        "slot": receipt["slot"],
+        "generation_id": receipt["generation_id"],
+        "target": receipt["target"],
+        "platform": receipt["platform"],
+        "asset_name": receipt["asset_name"],
+        "installed_name": receipt["installed_name"],
+        "binary_path": str(dest_binary),
+        "sha256": receipt["sha256"],
+        "size_bytes": receipt["size_bytes"],
+        "sums_paths": receipt["updated_sums_files"],
+        "manifest_path": receipt["manifest_path"],
+        "verification": verification,
     }
 
 
@@ -1610,19 +1784,23 @@ def verify_manifest_directory(
                     reason="manifest_entry_missing_from_sums",
                 )
             else:
-                key = entry.asset_name if entry.asset_name in sums else entry.installed_name
-                if not hmac.compare_digest(sums[key], entry.sha256):
-                    results[key] = BinaryVerificationResult(
-                        verified=False,
-                        tampered=True,
-                        target=entry.target,
-                        platform=entry.platform,
-                        asset_name=key,
-                        binary_path=str(root / key),
-                        expected_sha256=entry.sha256,
-                        actual_sha256=None,
-                        reason="sums_manifest_mismatch",
-                    )
+                checked_keys: list[str] = []
+                for key in (entry.asset_name, entry.installed_name):
+                    if key in sums and key not in checked_keys:
+                        checked_keys.append(key)
+                for key in checked_keys:
+                    if not hmac.compare_digest(sums[key], entry.sha256):
+                        results[key] = BinaryVerificationResult(
+                            verified=False,
+                            tampered=True,
+                            target=entry.target,
+                            platform=entry.platform,
+                            asset_name=key,
+                            binary_path=str(root / key),
+                            expected_sha256=entry.sha256,
+                            actual_sha256=None,
+                            reason="sums_manifest_mismatch",
+                        )
 
     for filename in sorted(sums):
         if filename in results:

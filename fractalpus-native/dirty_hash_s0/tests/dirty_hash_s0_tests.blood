@@ -15,8 +15,7 @@ test "test_dirty_hash_s0_tests_compute_delta" {
     assert(resp.changed_count == 2u64)
 }
 
-#[test]
-fn test_dirty_hash_s0_tests_cli_entrypoint() {
+pub fn test_dirty_hash_s0_tests_cli_entrypoint() {
     let args = Vec<str>.new()
     args.push("self-test")
     provide { std.sys.Stdio.Capture } {

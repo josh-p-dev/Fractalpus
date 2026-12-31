@@ -57,7 +57,7 @@ priv fn find_tile_index(tiles: [TileDigest], tile_id: str) -> i64 needs {} {
     let i: u64 = 0
     while (i < tiles.len()) {
         if (tiles[i].tile_id == tile_id) {
-            return i as i64
+            return i.to_i64()
         }
         i += 1
     }
@@ -84,7 +84,7 @@ pub fn compute_delta(req: DeltaRequest) -> DeltaResponse needs {} {
                 change: "added",
             })
         } else {
-            let prev = prev_view[prev_idx as u64]
+            let prev = prev_view[prev_idx.to_u64()]
             if (prev.digest != curr.digest) {
                 dirty.push(DeltaTile {
                     tile_id: curr.tile_id.clone(),
@@ -127,7 +127,7 @@ pub fn compute_delta(req: DeltaRequest) -> DeltaResponse needs {} {
     let dirty_ratio = if (union_count == 0u64) {
         0.0f64
     } else {
-        (changed_count as f64) / (union_count as f64)
+        changed_count.to_f64() / union_count.to_f64()
     }
 
     DeltaResponse {

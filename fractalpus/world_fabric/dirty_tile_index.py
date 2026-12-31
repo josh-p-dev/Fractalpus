@@ -1,0 +1,449 @@
+"""Dirty-tile frame diffing and UIA/SoM/Jev-box spatial cache index.
+
+Pure Python 3.10+ stdlib implementation that partitions raw 8-bit frame
+buffers into deterministic BLAKE2b-hashed tiles and maintains a thread-safe
+inverted spatial index mapping grid tiles to cached grounding boxes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+
+VALID_SOURCES: frozenset[str] = frozenset({"uia", "som", "jev"})
+
+
+def _validate_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _validate_bbox(bbox: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    if not isinstance(bbox, tuple) or len(bbox) != 4:
+        raise ValueError(f"bbox must be a 4-tuple (x, y, w, h), got {bbox!r}")
+    x, y, w, h = bbox
+    for coord_name, coord_val in (("x", x), ("y", y), ("w", w), ("h", h)):
+        if isinstance(coord_val, bool) or not isinstance(coord_val, int):
+            raise TypeError(f"bbox.{coord_name} must be an int, got {coord_val!r}")
+    if w <= 0 or h <= 0:
+        raise ValueError(f"bbox width and height must be positive, got w={w}, h={h}")
+    return (x, y, w, h)
+
+
+def _validate_source(source: str) -> str:
+    if source not in VALID_SOURCES:
+        raise ValueError(
+            f"source must be one of {sorted(VALID_SOURCES)}, got {source!r}"
+        )
+    return source
+
+
+def _rects_intersect(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+) -> bool:
+    """Return True iff rectangles strictly overlap (edge-touching is False)."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
+
+
+def _tiles_for_rect(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    tile_size: int,
+) -> set[tuple[int, int]]:
+    col_start = x // tile_size
+    col_end = (x + w - 1) // tile_size
+    row_start = y // tile_size
+    row_end = (y + h - 1) // tile_size
+    return {
+        (col, row)
+        for row in range(row_start, row_end + 1)
+        for col in range(col_start, col_end + 1)
+    }
+
+
+def _hash_frame_tiles(
+    frame_bytes: bytes,
+    width: int,
+    height: int,
+    channels: int,
+    tile_size: int,
+) -> dict[tuple[int, int], str]:
+    row_stride = width * channels
+    cols = (width + tile_size - 1) // tile_size
+    rows = (height + tile_size - 1) // tile_size
+    digests: dict[tuple[int, int], str] = {}
+    view = memoryview(frame_bytes)
+
+    for tile_row in range(rows):
+        y0 = tile_row * tile_size
+        y1 = min(y0 + tile_size, height)
+        for tile_col in range(cols):
+            x0 = tile_col * tile_size
+            x1 = min(x0 + tile_size, width)
+            byte_x0 = x0 * channels
+            byte_x1 = x1 * channels
+            hasher = hashlib.blake2b(digest_size=16)
+            for y in range(y0, y1):
+                offset = y * row_stride
+                hasher.update(view[offset + byte_x0 : offset + byte_x1])
+            digests[(tile_col, tile_row)] = hasher.hexdigest()
+
+    return digests
+
+
+@dataclass(frozen=True)
+class GroundingBox:
+    """Cached spatial grounding box produced by UIA, SoM, or Jev."""
+
+    box_id: str
+    bbox: tuple[int, int, int, int]
+    source: str = "uia"
+    label: str = ""
+    confidence: float = 1.0
+    frame_version: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of this box."""
+        return {
+            "box_id": self.box_id,
+            "bbox": list(self.bbox),
+            "source": self.source,
+            "label": self.label,
+            "confidence": self.confidence,
+            "frame_version": self.frame_version,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class CachedBoxEntry(GroundingBox):
+    """Cached grounding box entry stored in ``DirtyTileIndex``."""
+
+
+@dataclass(frozen=True)
+class FrameDiffResult:
+    """Result of ingesting a raw frame buffer into ``DirtyTileIndex``."""
+
+    frame_id: str
+    frame_version: int
+    width: int
+    height: int
+    tile_size: int
+    total_tiles: int
+    dirty_tiles: tuple[tuple[int, int], ...]
+    clean_tiles_count: int
+    invalidated_box_ids: tuple[str, ...]
+    preserved_box_count: int
+
+
+@dataclass(frozen=True)
+class InvalidationResult:
+    """Result of explicitly invalidating a rectangular region."""
+
+    region: tuple[int, int, int, int]
+    reason: str
+    touched_tiles: tuple[tuple[int, int], ...]
+    invalidated_box_ids: tuple[str, ...]
+    remaining_box_count: int
+
+
+class DirtyTileIndex:
+    """Thread-safe spatial tile inverted index for grounding box caching."""
+
+    def __init__(self, tile_size: int = 64) -> None:
+        self._tile_size = _validate_positive_int("tile_size", tile_size)
+        self._lock = threading.RLock()
+
+        self._tile_to_boxes: dict[tuple[int, int], set[str]] = {}
+        self._box_to_tiles: dict[str, set[tuple[int, int]]] = {}
+        self._boxes: dict[str, CachedBoxEntry] = {}
+
+        self._tile_digests: dict[tuple[int, int], str] = {}
+        self._frame_dims: tuple[int, int, int] | None = None
+
+        self._frame_version = 0
+        self._frames_processed = 0
+        self._dirty_tiles_total = 0
+        self._clean_tiles_preserved = 0
+        self._boxes_invalidated = 0
+        self._cache_hits = 0
+        self._cache_misses = 0
+
+    @property
+    def tile_size(self) -> int:
+        return self._tile_size
+
+    def _remove_box_locked(self, box_id: str) -> None:
+        self._boxes.pop(box_id, None)
+        tiles = self._box_to_tiles.pop(box_id, None)
+        if not tiles:
+            return
+        for tile in tiles:
+            bucket = self._tile_to_boxes.get(tile)
+            if bucket is not None:
+                bucket.discard(box_id)
+                if not bucket:
+                    del self._tile_to_boxes[tile]
+
+    def update_frame(
+        self,
+        frame_bytes: bytes,
+        width: int,
+        height: int,
+        *,
+        channels: int = 4,
+        frame_id: str | None = None,
+    ) -> FrameDiffResult:
+        """Hash a raw frame buffer by tile and invalidate only dirty-tile boxes."""
+        width = _validate_positive_int("width", width)
+        height = _validate_positive_int("height", height)
+        channels = _validate_positive_int("channels", channels)
+        if not isinstance(frame_bytes, (bytes, bytearray)):
+            raise TypeError(
+                f"frame_bytes must be bytes or bytearray, got {type(frame_bytes).__name__}"
+            )
+        expected_len = width * height * channels
+        if len(frame_bytes) != expected_len:
+            raise ValueError(
+                f"frame_bytes length mismatch: expected {expected_len} "
+                f"({width}*{height}*{channels}), got {len(frame_bytes)}"
+            )
+
+        raw = bytes(frame_bytes)
+        new_digests = _hash_frame_tiles(raw, width, height, channels, self._tile_size)
+        new_dims = (width, height, channels)
+
+        with self._lock:
+            self._frame_version += 1
+            self._frames_processed += 1
+            version = self._frame_version
+            resolved_frame_id = frame_id if frame_id is not None else f"frame-{version}"
+
+            if self._frame_dims != new_dims:
+                dirty_list = sorted(new_digests.keys())
+            else:
+                dirty_list = sorted(
+                    tile
+                    for tile, digest in new_digests.items()
+                    if self._tile_digests.get(tile) != digest
+                )
+
+            invalidated: set[str] = set()
+            for tile in dirty_list:
+                bucket = self._tile_to_boxes.get(tile)
+                if bucket:
+                    invalidated.update(bucket)
+
+            for box_id in invalidated:
+                self._remove_box_locked(box_id)
+
+            self._tile_digests = new_digests
+            self._frame_dims = new_dims
+
+            total_tiles = len(new_digests)
+            dirty_count = len(dirty_list)
+            clean_count = total_tiles - dirty_count
+            self._dirty_tiles_total += dirty_count
+            self._clean_tiles_preserved += clean_count
+            self._boxes_invalidated += len(invalidated)
+
+            return FrameDiffResult(
+                frame_id=resolved_frame_id,
+                frame_version=version,
+                width=width,
+                height=height,
+                tile_size=self._tile_size,
+                total_tiles=total_tiles,
+                dirty_tiles=tuple(dirty_list),
+                clean_tiles_count=clean_count,
+                invalidated_box_ids=tuple(sorted(invalidated)),
+                preserved_box_count=len(self._boxes),
+            )
+
+    def register_box(
+        self,
+        box_id: str,
+        bbox: tuple[int, int, int, int],
+        *,
+        source: str = "uia",
+        label: str = "",
+        confidence: float = 1.0,
+        metadata: dict[str, Any] | None = None,
+    ) -> CachedBoxEntry:
+        """Insert or replace a grounding box in the spatial tile index."""
+        if not isinstance(box_id, str) or not box_id.strip():
+            raise ValueError(f"box_id must be a non-empty string, got {box_id!r}")
+        validated_bbox = _validate_bbox(bbox)
+        validated_source = _validate_source(source)
+        x, y, w, h = validated_bbox
+        tiles = _tiles_for_rect(x, y, w, h, self._tile_size)
+
+        with self._lock:
+            if box_id in self._boxes:
+                self._remove_box_locked(box_id)
+
+            entry = CachedBoxEntry(
+                box_id=box_id,
+                bbox=validated_bbox,
+                source=validated_source,
+                label=label,
+                confidence=float(confidence),
+                frame_version=self._frame_version,
+                metadata=dict(metadata) if metadata is not None else {},
+            )
+            self._boxes[box_id] = entry
+            self._box_to_tiles[box_id] = tiles
+            for tile in tiles:
+                self._tile_to_boxes.setdefault(tile, set()).add(box_id)
+            return entry
+
+    put_box = register_box
+
+    def query_box(
+        self,
+        box_id: str | None = None,
+        *,
+        region: tuple[int, int, int, int] | None = None,
+        point: tuple[int, int] | None = None,
+        source: str | None = None,
+    ) -> list[CachedBoxEntry] | CachedBoxEntry | None:
+        """Query cached boxes by id, point, region, or optional source filter."""
+        if source is not None:
+            _validate_source(source)
+
+        with self._lock:
+            if box_id is not None:
+                entry = self._boxes.get(box_id)
+                if entry is not None and source is not None and entry.source != source:
+                    entry = None
+                if entry is not None:
+                    self._cache_hits += 1
+                else:
+                    self._cache_misses += 1
+                return entry
+
+            if point is not None:
+                if not isinstance(point, tuple) or len(point) != 2:
+                    raise ValueError(f"point must be a 2-tuple (x, y), got {point!r}")
+                px, py = point
+                if (
+                    isinstance(px, bool)
+                    or not isinstance(px, int)
+                    or isinstance(py, bool)
+                    or not isinstance(py, int)
+                ):
+                    raise ValueError(f"point coordinates must be ints, got {point!r}")
+                tile = (px // self._tile_size, py // self._tile_size)
+                candidates = self._tile_to_boxes.get(tile, set())
+                results: list[CachedBoxEntry] = []
+                for cid in candidates:
+                    entry = self._boxes[cid]
+                    if source is not None and entry.source != source:
+                        continue
+                    bx, by, bw, bh = entry.bbox
+                    if bx <= px < bx + bw and by <= py < by + bh:
+                        results.append(entry)
+                results.sort(key=lambda item: item.box_id)
+                if results:
+                    self._cache_hits += 1
+                else:
+                    self._cache_misses += 1
+                return results
+
+            if region is not None:
+                validated_region = _validate_bbox(region)
+                rx, ry, rw, rh = validated_region
+                tiles = _tiles_for_rect(rx, ry, rw, rh, self._tile_size)
+                candidate_ids: set[str] = set()
+                for tile in tiles:
+                    bucket = self._tile_to_boxes.get(tile)
+                    if bucket:
+                        candidate_ids.update(bucket)
+                results = []
+                for cid in candidate_ids:
+                    entry = self._boxes[cid]
+                    if source is not None and entry.source != source:
+                        continue
+                    if _rects_intersect(validated_region, entry.bbox):
+                        results.append(entry)
+                results.sort(key=lambda item: item.box_id)
+                if results:
+                    self._cache_hits += 1
+                else:
+                    self._cache_misses += 1
+                return results
+
+            results = [
+                entry
+                for entry in self._boxes.values()
+                if source is None or entry.source == source
+            ]
+            results.sort(key=lambda item: item.box_id)
+            if results:
+                self._cache_hits += 1
+            else:
+                self._cache_misses += 1
+            return results
+
+    def invalidate_region(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        *,
+        reason: str = "region_mutation",
+    ) -> InvalidationResult:
+        """Invalidate only boxes that strictly intersect the given rectangle."""
+        region = _validate_bbox((x, y, width, height))
+        tiles = _tiles_for_rect(x, y, width, height, self._tile_size)
+
+        with self._lock:
+            candidate_ids: set[str] = set()
+            for tile in tiles:
+                bucket = self._tile_to_boxes.get(tile)
+                if bucket:
+                    candidate_ids.update(bucket)
+
+            invalidated: list[str] = []
+            for cid in candidate_ids:
+                entry = self._boxes[cid]
+                if _rects_intersect(region, entry.bbox):
+                    invalidated.append(cid)
+
+            invalidated.sort()
+            for cid in invalidated:
+                self._remove_box_locked(cid)
+            self._boxes_invalidated += len(invalidated)
+
+            return InvalidationResult(
+                region=region,
+                reason=reason,
+                touched_tiles=tuple(sorted(tiles)),
+                invalidated_box_ids=tuple(invalidated),
+                remaining_box_count=len(self._boxes),
+            )
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of index telemetry counters."""
+        with self._lock:
+            return {
+                "frames_processed": self._frames_processed,
+                "dirty_tiles_total": self._dirty_tiles_total,
+                "clean_tiles_preserved": self._clean_tiles_preserved,
+                "boxes_cached": len(self._boxes),
+                "boxes_invalidated": self._boxes_invalidated,
+                "cache_hits": self._cache_hits,
+                "cache_misses": self._cache_misses,
+                "frame_version": self._frame_version,
+                "tile_size": self._tile_size,
+            }

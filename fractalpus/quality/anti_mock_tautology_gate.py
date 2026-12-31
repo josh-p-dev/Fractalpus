@@ -960,18 +960,21 @@ def scan_source(
     lines = source.splitlines()
     try:
         tree = ast.parse(source, filename=file_display)
-    except SyntaxError as exc:
+    except (SyntaxError, ValueError, TypeError, RecursionError) as exc:
+        lineno = getattr(exc, "lineno", None) or 1
+        col = getattr(exc, "offset", None) or 0
+        msg = getattr(exc, "msg", None) or str(exc)
         return [
             Finding(
                 rule_id="PARSE_ERROR",
                 category="PARSE_ERROR",
                 severity="error",
                 file=file_display,
-                line=exc.lineno or 1,
-                col=exc.offset or 0,
+                line=lineno,
+                col=col,
                 symbol="syntax",
-                message=f"SyntaxError while parsing Python source: {exc.msg}",
-                snippet=_get_snippet(lines, exc.lineno or 1),
+                message=f"{type(exc).__name__} while parsing Python source: {msg}",
+                snippet=_get_snippet(lines, lineno),
             )
         ]
 
@@ -989,7 +992,22 @@ def scan_file(file_path: str | Path, repo_root: str | Path | None = None) -> lis
     path = Path(file_path)
     root = Path(repo_root).resolve() if repo_root is not None else None
     display = _normalize_display_path(path, root)
-    source = path.read_text(encoding="utf-8")
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [
+            Finding(
+                rule_id="PARSE_ERROR",
+                category="PARSE_ERROR",
+                severity="error",
+                file=display,
+                line=1,
+                col=0,
+                symbol="io",
+                message=f"{type(exc).__name__} while reading Python source: {exc}",
+                snippet="",
+            )
+        ]
     return scan_source(source, display)
 
 

@@ -33,6 +33,7 @@ EXPECTED_VISIBLE_HUMAN_SKILLS: frozenset[str] = frozenset(
         "plan",
         "prompts",
         "feedback",
+        "depot-contribute",
         "podcast",
         "guide",
     }

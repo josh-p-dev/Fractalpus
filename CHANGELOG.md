@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.17] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering octopus-mesh fail-closed routing validation & wire-mesh peer hardening (`#6029`), docs-sync S0 offline facts & zero-drift pipeline hardening (`#6003`), SmartScripts fail-closed drift recompiler & constitution kernel hardening (`#6018`), epistemic calibration CRC & Brier bounds hardening (`#6017`), consolidation contradiction_detector tie-breaking & fail-closed guards (`#6015`), Pure-Blood S0 `bus_envelope_lint_s0` validator (`#5939`), fleet handoff schema fail-closed field checks (`#6012`), and world_fabric dirty_tile_index & freshness_decay fail-closed validation (`#6011`) (8 merged commits since `v5.21.16`, `5d79a4a6..62f9b40f`).
+
+### Added — Pure-Blood S0 & Docs Sync (`#5909`, `#5977`)
+- **Pure-Blood S0 `bus_envelope_lint_s0` (`#5909`, `#5939`):** Added PB5-1 `bus_envelope_lint_s0` pure-Blood S0 validator.
+- **Docs-Sync S0 Offline Facts & Zero-Drift Pipeline (`#5977`, `#6003`):** Hardened S0 offline facts and zero-drift living-docs pipeline.
+
+### Fixed — Routing, SmartScripts, Epistemic, Consolidation, Fleet & World Fabric (`#5993`, `#5997`, `#5996`, `#5995`, `#5994`, `#5992`)
+- **Octopus-Mesh Routing Validation & Wire-Mesh Peer Hardening (`#5993`, `#6029`):** Added fail-closed routing validation and wire-mesh peer hardening.
+- **SmartScripts Drift Recompiler & Constitution Kernel (`#5997`, `#6018`):** Hardened fail-closed drift recompiler and constitution kernel.
+- **Epistemic Calibration CRC & Brier Bounds (`#5996`, `#6017`):** Hardened CRC and Brier bounds with fail-closed validation.
+- **Consolidation Contradiction Detector (`#5995`, `#6015`):** Hardened `contradiction_detector` tie-breaking and fail-closed guards.
+- **Fleet Handoff Schema Validation (`#5994`, `#6012`):** Added fail-closed blank/invalid field check in handoff schema and tests.
+- **World Fabric Index & Decay Validation (`#5992`, `#6011`):** Added fail-closed validation for `dirty_tile_index` and `freshness_decay`.
+
 ## [5.21.16] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering local+depot recombiner, anti-slop quality gate & consent-gated PR packager (`#5963`), periodic read-only inbound depot auto-refresh (`#5972`), specialization firewall/negative-ledger/BAI/overlay/receipt hardening (`#5982`, `#5983`, `#5984`), release-train bisector bounds check (`#5998`), supervisor liveness/stall watchdog clock-skew hardening (`#5991`), sovereign harness telemetry & mission handoff hardening (`#5981`), quality noul verdict hardening (`#5980`), speculative tournament judge determinism & lesson harvester containment (`#5978`), and metacognition gravity well/impulse sensor fail-closed validation (`#5979`) (11 merged commits since `v5.21.15`, `e21d01ce..da5d4733`).

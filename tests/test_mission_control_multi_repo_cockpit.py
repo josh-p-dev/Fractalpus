@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from fractalpus.autopilot.multi_repo_hub import enroll_repo
 from fractalpus.mission_control import (
+    MULTI_REPO_COCKPIT_SCHEMA_VERSION,
     collect_multi_repo_cockpit,
+    create_cockpit_server,
     render_multi_repo_cockpit_json,
     render_multi_repo_cockpit_plain,
 )
@@ -175,3 +180,35 @@ def test_empty_hub_returns_clean_zero_totals(tmp_path: Path) -> None:
     assert snapshot["totals"]["degraded_repos"] == 0
     plain = render_multi_repo_cockpit_plain(snapshot)
     assert "No enrolled repositories discovered." in plain
+
+
+def test_cockpit_server_multi_repo_endpoint(tmp_path: Path) -> None:
+    server, url, token = create_cockpit_server(repo_root=tmp_path, include_prs=False)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = url.split("/?token=", 1)[0]
+        endpoint = f"{base_url}/api/multi-repo"
+
+        # Without token -> 401
+        try:
+            urllib.request.urlopen(endpoint, timeout=5)
+            raise AssertionError("Expected 401 Unauthorized without token")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+
+        # With bearer token -> 200 JSON matching multi-repo cockpit schema
+        req = urllib.request.Request(
+            endpoint,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+        assert payload["schema_version"] == MULTI_REPO_COCKPIT_SCHEMA_VERSION
+        assert isinstance(payload["totals"], dict)
+        assert isinstance(payload["repos"], list)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

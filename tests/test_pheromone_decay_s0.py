@@ -158,3 +158,37 @@ def test_native_vs_python_parity() -> None:
     assert [x["id"] for x in native_res["active"]] == [x["id"] for x in py_res["active"]]
     for n_item, p_item in zip(native_res["active"], py_res["active"], strict=True):
         assert math.isclose(n_item["decayed_weight"], p_item["decayed_weight"], rel_tol=1e-9)
+
+
+def test_stigmergic_board_live_entrypoint() -> None:
+    from fractalpus import stigmergic_board
+
+    assert callable(stigmergic_board.evaluate_decay_batch)
+    assert callable(stigmergic_board.evaluate_decay_batch_python)
+    assert callable(stigmergic_board.resolve_pheromone_decay_s0_binary)
+
+    entries = [
+        {
+            "id": "live-a",
+            "weight": 1.0,
+            "age_s": 60.0,
+            "half_life_s": 60.0,
+            "floor_threshold": 0.1,
+            "kind": "attract",
+        },
+        {
+            "id": "live-pruned",
+            "weight": 0.2,
+            "age_s": 180.0,
+            "half_life_s": 60.0,
+            "floor_threshold": 0.1,
+            "kind": "repel",
+        },
+    ]
+    res = stigmergic_board.evaluate_decay_batch(entries)
+    assert res["ok"] is True
+    assert res["evaluated"] == 2
+    assert res["pruned"] == 1
+    assert [item["id"] for item in res["active"]] == ["live-a"]
+    assert math.isclose(res["active"][0]["decayed_weight"], 0.5, rel_tol=1e-9)
+

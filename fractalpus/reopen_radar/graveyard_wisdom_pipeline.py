@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -543,6 +544,41 @@ def _extract_conditions_from_text(text: str) -> list[dict[str, Any]]:
     return found
 
 
+def _is_valid_threshold(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return math.isfinite(float(value))
+    if isinstance(value, str):
+        return bool(value.strip())
+    return False
+
+
+def _is_valid_condition(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    metric_key = item.get("metric_key")
+    operator = item.get("operator")
+    if not isinstance(metric_key, str) or not metric_key.strip():
+        return False
+    if not isinstance(operator, str) or operator.strip() not in VALID_OPERATORS:
+        return False
+    return "threshold" in item and _is_valid_threshold(item.get("threshold"))
+
+
+def _coerce_reopen_count(raw: Any, default: int = 1) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return default
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _extract_graveyard_candidates(
     graveyard_path: Path,
 ) -> tuple[list[dict[str, Any]], int]:
@@ -580,17 +616,13 @@ def _extract_graveyard_candidates(
         conditions: list[dict[str, Any]] = []
         if isinstance(raw_conditions, list):
             for item in raw_conditions:
-                if isinstance(item, Mapping) and "metric_key" in item and "operator" in item and "threshold" in item:
+                if _is_valid_condition(item):
                     conditions.append(dict(item))
-        elif (
-            isinstance(obj.get("metric_key"), str)
-            and isinstance(obj.get("operator"), str)
-            and "threshold" in obj
-        ):
+        elif _is_valid_condition(obj):
             conditions.append(
                 {
-                    "metric_key": obj["metric_key"],
-                    "operator": obj["operator"],
+                    "metric_key": obj["metric_key"].strip(),
+                    "operator": obj["operator"].strip(),
                     "threshold": obj["threshold"],
                     "unit": str(obj.get("unit", "")),
                 }
@@ -617,7 +649,7 @@ def _extract_graveyard_candidates(
                 "description": str(obj.get("description") or obj.get("reason") or ""),
                 "conditions": conditions,
                 "match_mode": str(obj.get("match_mode", "all")),
-                "tags": tuple(str(t) for t in (obj.get("tags") or ("graveyard",))),
+                "tags": _coerce_str_tuple(obj.get("tags") or ("graveyard",)),
                 "reason_deferred": str(obj.get("reason_deferred") or obj.get("reason") or ""),
                 "proposed_wave_action": str(obj.get("proposed_wave_action") or ""),
                 "source_kind": "graveyard",
@@ -1191,14 +1223,16 @@ class GraveyardWisdomCard:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> GraveyardWisdomCard:
-        raw_reopen = data.get("reopen_count", 1)
-        try:
-            reopen_count = max(1, int(raw_reopen))
-        except (TypeError, ValueError):
-            reopen_count = 1
+        if not isinstance(data, Mapping):
+            raise TypeError("GraveyardWisdomCard payload must be a mapping")
+        card_id = str(data.get("card_id") or "").strip()
+        signature = str(data.get("signature") or "").strip()
+        if not card_id or not signature:
+            raise ValueError("GraveyardWisdomCard requires non-empty card_id and signature")
+        reopen_count = _coerce_reopen_count(data.get("reopen_count", 1))
         return cls(
-            card_id=str(data["card_id"]),
-            signature=str(data["signature"]),
+            card_id=card_id,
+            signature=signature,
             title=str(data.get("title", "")),
             summary=str(data.get("summary", "")),
             source_kind=str(data.get("source_kind", "")),
@@ -1300,11 +1334,7 @@ def synthesize_wisdom_cards(
         raw_card_id = str(rec.get("card_id") or "").strip()
         card_id = raw_card_id or f"gwc-{signature[:16]}"
 
-        raw_reopen = rec.get("reopen_count", 1)
-        try:
-            incoming_reopen = max(1, int(raw_reopen))
-        except (TypeError, ValueError):
-            incoming_reopen = 1
+        incoming_reopen = _coerce_reopen_count(rec.get("reopen_count", 1))
 
         incoming_severity = _normalize_severity(rec.get("severity"))
         incoming_expiry = str(
@@ -1408,7 +1438,7 @@ def load_wisdom_cards(cards_path: Path) -> list[GraveyardWisdomCard]:
             continue
         try:
             cards.append(GraveyardWisdomCard.from_dict(obj))
-        except KeyError:
+        except (KeyError, ValueError, TypeError):
             continue
     return cards
 

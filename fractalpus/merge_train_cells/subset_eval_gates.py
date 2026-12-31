@@ -6,12 +6,37 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
 import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _validate_severity_counts(counts: Any) -> tuple[bool, dict[str, int]]:
+    zero = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+    if not isinstance(counts, dict):
+        return False, zero
+    normalized: dict[str, int] = {}
+    for key in ("P0", "P1", "P2", "P3"):
+        if key not in counts:
+            normalized[key] = 0
+            continue
+        val = counts[key]
+        if not _is_nonneg_int(val):
+            return False, zero
+        normalized[key] = val
+    return True, normalized
 
 
 def _invoke_astra_cmd(
@@ -110,6 +135,10 @@ def _run_subset_immutable_and_ast_gates(
     risk_score, high_risk_files = assess_risk_fn(
         touched_files, high_risk_globs=configured_globs, repo_root=wt_path,
     )
+    if not _is_finite_number(risk_score):
+        result.failure_stage = "risk_score"
+        result.error_summary = f"invalid risk_score (type={type(risk_score).__name__}, value={risk_score!r})"
+        return False, touched_files, risk_score, high_risk_files, ""
     result.risk_score = risk_score
     result.high_risk_files = high_risk_files
 
@@ -170,6 +199,17 @@ def _run_subset_immutable_and_ast_gates(
                 f"(type={type(jev_drift_result).__name__})"
             )
             return False, touched_files, risk_score, high_risk_files, diff_text
+    elif (
+        jev_drift_policy == "gate"
+        and "verdict" in jev_drift_result
+        and not (isinstance(jev_drift_result["verdict"], str) and jev_drift_result["verdict"].strip())
+    ):
+        result.failure_stage = "jev_semantic_drift"
+        result.error_summary = (
+            f"Jev semantic drift gate returned malformed verdict "
+            f"(type={type(jev_drift_result['verdict']).__name__})"
+        )
+        return False, touched_files, risk_score, high_risk_files, diff_text
     elif jev_drift_result.get("blocked"):
         result.failure_stage = "jev_semantic_drift"
         result.error_summary = (
@@ -310,6 +350,14 @@ def _run_subset_risk_and_astra_gates(
         "MERGE_TRAIN_BASE": base,
     }
 
+    if not _is_finite_number(risk_score) or not _is_finite_number(risk_threshold):
+        result.failure_stage = "risk_gate"
+        result.error_summary = (
+            f"risk gate failed (invalid numeric inputs: "
+            f"risk_score={risk_score!r}, risk_threshold={risk_threshold!r})"
+        )
+        return False
+
     # 7. Uncorrelated dual-family adversarial risk gate (strictly after test_cmd & crosscheck pass).
     rg_reusable: dict[str, Any] | None = None
     if risk_gate and risk_score >= risk_threshold:
@@ -336,15 +384,20 @@ def _run_subset_risk_and_astra_gates(
                 )
             )
             rg_parsed = parse_astra_output(rg_output_text, rc)
-            if not isinstance(rg_parsed, dict):
+            if not isinstance(rg_parsed, dict) or not isinstance(rg_parsed.get("ok"), bool):
                 rg_parsed = {
                     "ok": False,
                     "reason": "malformed_parse_result",
                     "severity_counts": {"P0": 0, "P1": 0, "P2": 0, "P3": 0},
                 }
-            rg_counts = rg_parsed.get("severity_counts")
-            if not isinstance(rg_counts, dict):
-                rg_counts = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+            rg_counts_ok, rg_counts = _validate_severity_counts(rg_parsed.get("severity_counts"))
+            if not rg_counts_ok and rg_parsed["ok"]:
+                rg_parsed = {
+                    **rg_parsed,
+                    "ok": False,
+                    "reason": "malformed_severity_counts",
+                    "severity_counts": rg_counts,
+                }
             if rg_session_id is None and isinstance(rg_parsed.get("session_id"), str):
                 rg_session_id = rg_parsed["session_id"]
             rg_stubbed = bool(astra_cmd) or bool(rg_meta_stubbed) or bool(rg_parsed.get("stubbed"))
@@ -431,9 +484,11 @@ def _run_subset_risk_and_astra_gates(
         return True
 
     if rg_reusable is not None:
-        rc = int(rg_reusable["rc"])
+        raw_rc = rg_reusable["rc"]
+        raw_elapsed = rg_reusable["elapsed_s"]
+        rc = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else 1
         output_text = str(rg_reusable["output_text"])
-        elapsed_s = float(rg_reusable["elapsed_s"])
+        elapsed_s = float(raw_elapsed) if _is_finite_number(raw_elapsed) else 0.0
         session_id = rg_reusable["session_id"]
         model_used = str(rg_reusable["model_used"])
         effort_used = str(rg_reusable["effort_used"])
@@ -465,11 +520,14 @@ def _run_subset_risk_and_astra_gates(
             )
         )
         parsed = parse_astra_output(output_text, rc)
-        if session_id is None and isinstance(parsed.get("session_id"), str):
-            session_id = parsed["session_id"]
-        stubbed = bool(astra_cmd) or bool(meta_stubbed) or bool(parsed.get("stubbed"))
+        if isinstance(parsed, dict):
+            if session_id is None and isinstance(parsed.get("session_id"), str):
+                session_id = parsed["session_id"]
+            stubbed = bool(astra_cmd) or bool(meta_stubbed) or bool(parsed.get("stubbed"))
+        else:
+            stubbed = bool(astra_cmd) or bool(meta_stubbed)
 
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("ok"), bool):
         parsed = {
             "ok": False,
             "reason": "malformed_parse_result",
@@ -479,9 +537,14 @@ def _run_subset_risk_and_astra_gates(
         hashlib.sha256(output_text.encode("utf-8", errors="replace")).hexdigest()
         if output_text else None
     )
-    counts = parsed.get("severity_counts")
-    if not isinstance(counts, dict):
-        counts = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+    counts_ok, counts = _validate_severity_counts(parsed.get("severity_counts"))
+    if not counts_ok and parsed["ok"]:
+        parsed = {
+            **parsed,
+            "ok": False,
+            "reason": "malformed_severity_counts",
+            "severity_counts": counts,
+        }
     has_blocking = counts["P0"] > 0 or counts["P1"] > 0
     if not parsed["ok"]:
         raw_reason = str(parsed["reason"])

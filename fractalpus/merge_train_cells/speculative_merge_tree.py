@@ -8,6 +8,7 @@ O(log N) prefix bisection & quarantine when a batch fails.
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 import shlex
@@ -296,6 +297,29 @@ def _auto_detect_verify_cmd(tmp_path: Path, touched_files: Sequence[str]) -> lis
     return None
 
 
+def _is_valid_positive_timeout(timeout: Any) -> bool:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return False
+    if math.isnan(timeout) or math.isinf(timeout):
+        return False
+    return timeout > 0
+
+
+def _validate_ref_str(ref: Any) -> bool:
+    return isinstance(ref, str) and bool(ref.strip())
+
+
+def _validate_pr_refs(pr_refs: Any, *, allow_empty: bool = False) -> tuple[bool, str]:
+    if isinstance(pr_refs, (str, bytes)) or not isinstance(pr_refs, Sequence):
+        return False, "pr_refs must be a sequence of non-empty strings"
+    if not allow_empty and len(pr_refs) == 0:
+        return False, "pr_refs must not be empty"
+    for idx, ref in enumerate(pr_refs):
+        if not _validate_ref_str(ref):
+            return False, f"pr_refs[{idx}] must be a non-empty string"
+    return True, ""
+
+
 def _elapsed_ms(start_ns: int) -> int:
     return max(0, int((time.monotonic_ns() - start_ns) / 1_000_000))
 
@@ -309,6 +333,25 @@ def synthesize_cumulative_merge_tree(
 ) -> MergeTreeResult:
     """Synthesize an in-object-db cumulative merge tree with zero working-tree mutation."""
     start_ns = time.monotonic_ns()
+    if not _is_valid_positive_timeout(timeout):
+        return MergeTreeResult(
+            ok=False,
+            stderr=f"invalid timeout: {timeout!r} (must be a finite positive number)",
+            duration_ms=_elapsed_ms(start_ns),
+        )
+    if not _validate_ref_str(base_ref):
+        return MergeTreeResult(
+            ok=False,
+            stderr=f"invalid base_ref: {base_ref!r} (must be a non-empty string)",
+            duration_ms=_elapsed_ms(start_ns),
+        )
+    pr_refs_ok, pr_refs_err = _validate_pr_refs(pr_refs, allow_empty=True)
+    if not pr_refs_ok:
+        return MergeTreeResult(
+            ok=False,
+            stderr=pr_refs_err,
+            duration_ms=_elapsed_ms(start_ns),
+        )
     repo = Path(repo_root).resolve()
 
     base_proc = _run_git_text(
@@ -442,6 +485,24 @@ def verify_cumulative_tree(
 ) -> CumulativeVerifyResult:
     """Synthesize the cumulative merge tree and verify it inside an ephemeral temp directory."""
     start_ns = time.monotonic_ns()
+    if not _is_valid_positive_timeout(timeout):
+        diag = f"invalid timeout: {timeout!r} (must be a finite positive number)"
+        return CumulativeVerifyResult(
+            ok=False,
+            failure_stage="invalid_input",
+            stderr_tail=diag,
+            duration_ms=_elapsed_ms(start_ns),
+            diagnostic=diag,
+        )
+    if not _validate_ref_str(base_ref):
+        diag = f"invalid base_ref: {base_ref!r} (must be a non-empty string)"
+        return CumulativeVerifyResult(
+            ok=False,
+            failure_stage="invalid_input",
+            stderr_tail=diag,
+            duration_ms=_elapsed_ms(start_ns),
+            diagnostic=diag,
+        )
     repo = Path(repo_root).resolve()
 
     mt = synthesize_cumulative_merge_tree(repo, base_ref, pr_refs, timeout=min(timeout, 60))
@@ -626,6 +687,43 @@ def run_speculative_cumulative_gate(
 ) -> SpeculativeCumulativeGateResult:
     """Run the speculative pre-merge cumulative integration gate with O(log N) quarantine."""
     start_ns = time.monotonic_ns()
+    if not _is_valid_positive_timeout(timeout):
+        return SpeculativeCumulativeGateResult(
+            ok=False,
+            base_ref=base_ref if isinstance(base_ref, str) else "",
+            requested_prs=[],
+            clean_prs=[],
+            quarantined_prs=[],
+            quarantine_diagnostics={},
+            failure_stage="invalid_input",
+            diagnostic=f"invalid timeout: {timeout!r} (must be a finite positive number)",
+            duration_ms=_elapsed_ms(start_ns),
+        )
+    if not _validate_ref_str(base_ref):
+        return SpeculativeCumulativeGateResult(
+            ok=False,
+            base_ref=base_ref if isinstance(base_ref, str) else "",
+            requested_prs=[],
+            clean_prs=[],
+            quarantined_prs=[],
+            quarantine_diagnostics={},
+            failure_stage="invalid_input",
+            diagnostic=f"invalid base_ref: {base_ref!r} (must be a non-empty string)",
+            duration_ms=_elapsed_ms(start_ns),
+        )
+    pr_refs_ok, pr_refs_err = _validate_pr_refs(pr_refs, allow_empty=True)
+    if not pr_refs_ok:
+        return SpeculativeCumulativeGateResult(
+            ok=False,
+            base_ref=base_ref,
+            requested_prs=[],
+            clean_prs=[],
+            quarantined_prs=[],
+            quarantine_diagnostics={},
+            failure_stage="invalid_input",
+            diagnostic=pr_refs_err,
+            duration_ms=_elapsed_ms(start_ns),
+        )
     repo = Path(repo_root).resolve()
     requested = list(dict.fromkeys(pr_refs))
 

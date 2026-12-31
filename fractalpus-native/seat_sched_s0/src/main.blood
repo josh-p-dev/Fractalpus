@@ -1,6 +1,6 @@
 namespace seat_sched_s0
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 pub struct SeatSchedRequest {
     pub requested_desktop_index: u64
     pub hdesk_forbidden: bool

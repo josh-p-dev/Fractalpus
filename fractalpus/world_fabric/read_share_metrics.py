@@ -1,0 +1,346 @@
+"""Multi-agent World-Fabric read-share telemetry ledger and coherency witness.
+
+Pure Python 3.10+ stdlib implementation with ``threading.RLock`` synchronization.
+Tracks cache hits/misses, cross-agent reuse, empirical single-agent baseline
+lift, concurrency-level scaling curves, stale-read coherency faults, and
+SHA-256-sealed witness receipts.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import hmac
+import json
+import threading
+from typing import Any
+
+_WITNESS_SCHEMA_VERSION = "1.0"
+
+
+def _compute_witness_sha256(payload: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest over a JSON-serializable payload."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def verify_witness_receipt(receipt: dict[str, Any]) -> bool:
+    """Verify the SHA-256 integrity seal of a witness receipt."""
+    if not isinstance(receipt, dict):
+        return False
+    recorded_sha = receipt.get("witness_sha256")
+    if not isinstance(recorded_sha, str) or not recorded_sha:
+        return False
+    payload_without_sha = {k: v for k, v in receipt.items() if k != "witness_sha256"}
+    try:
+        expected_sha = _compute_witness_sha256(payload_without_sha)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(recorded_sha, expected_sha)
+
+
+@dataclasses.dataclass(frozen=True)
+class LookupReceipt:
+    """Immutable telemetry receipt emitted for each recorded cache lookup."""
+
+    sequence: int
+    agent_id: str
+    cache_key: str
+    hit: bool
+    write_back: bool
+    stale_read_fault: bool
+    cross_agent_reuse: bool
+    populator_agent_id: str | None
+    latency_ms: float
+    cost_usd: float
+    cold_baseline_latency_ms: float
+    cold_baseline_cost_usd: float
+    entry_version: int | None
+    current_version: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return dataclasses.asdict(self)
+
+
+@dataclasses.dataclass(frozen=True)
+class ScalingSummary:
+    """Aggregated read-share scaling and coherency summary across agents."""
+
+    total_lookups: int
+    hits: int
+    misses: int
+    write_backs: int
+    stale_read_faults: int
+    cross_agent_reuse_hits: int
+    active_agents: int
+    unique_keys: int
+    per_agent_counts: dict[str, dict[str, int]]
+    hit_rate_n: float
+    hit_rate_1: float
+    read_share_lift: float
+    cross_agent_reuse_ratio: float
+    latency_reduction_pct: float
+    cost_reduction_pct: float
+    coherency_fault_rate: float
+    coherency_verified: bool
+    hit_rate_by_agent_count: dict[int, float]
+    plain_english_summary: str
+    verification_level: str = "unit_verified"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return dataclasses.asdict(self)
+
+    def to_witness_receipt(self) -> dict[str, Any]:
+        """Build a deterministic SHA-256-sealed witness receipt dictionary."""
+        payload: dict[str, Any] = {
+            "schema_version": _WITNESS_SCHEMA_VERSION,
+            "verification_level": self.verification_level,
+            "coherency_verified": self.coherency_verified,
+            "raw_counters": {
+                "total_lookups": self.total_lookups,
+                "hits": self.hits,
+                "misses": self.misses,
+                "write_backs": self.write_backs,
+                "stale_read_faults": self.stale_read_faults,
+                "cross_agent_reuse_hits": self.cross_agent_reuse_hits,
+                "active_agents": self.active_agents,
+                "unique_keys": self.unique_keys,
+                "per_agent_counts": self.per_agent_counts,
+            },
+            "metrics": {
+                "hit_rate_n": self.hit_rate_n,
+                "hit_rate_1": self.hit_rate_1,
+                "read_share_lift": self.read_share_lift,
+                "cross_agent_reuse_ratio": self.cross_agent_reuse_ratio,
+                "latency_reduction_pct": self.latency_reduction_pct,
+                "cost_reduction_pct": self.cost_reduction_pct,
+                "coherency_fault_rate": self.coherency_fault_rate,
+                "hit_rate_by_agent_count": {
+                    str(k): v for k, v in sorted(self.hit_rate_by_agent_count.items())
+                },
+            },
+            "plain_english_summary": self.plain_english_summary,
+        }
+        payload["witness_sha256"] = _compute_witness_sha256(payload)
+        return payload
+
+
+class ReadShareLedger:
+    """Thread-safe ledger tracking multi-agent cache read-share telemetry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._sequence = 0
+        self._total_lookups = 0
+        self._hits = 0
+        self._misses = 0
+        self._write_backs = 0
+        self._stale_read_faults = 0
+        self._cross_agent_reuse_hits = 0
+        self._solo_hits = 0
+        self._total_latency_ms = 0.0
+        self._total_cost_usd = 0.0
+        self._total_cold_latency_ms = 0.0
+        self._total_cold_cost_usd = 0.0
+        self._key_populators: dict[str, str] = {}
+        self._active_agents_order: list[str] = []
+        self._active_agents_set: set[str] = set()
+        self._seen_keys_by_agent: dict[str, set[str]] = {}
+        self._per_agent_counts: dict[str, dict[str, int]] = {}
+        self._hit_rate_by_agent_count: dict[int, float] = {}
+
+    def record_lookup(
+        self,
+        agent_id: str,
+        cache_key: str,
+        *,
+        hit: bool,
+        latency_ms: float,
+        cost_usd: float = 0.0,
+        cold_baseline_latency_ms: float = 0.0,
+        cold_baseline_cost_usd: float = 0.0,
+        entry_version: int | None = None,
+        current_version: int | None = None,
+        write_back: bool = False,
+    ) -> LookupReceipt:
+        """Record a single cache lookup and return its immutable receipt."""
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise ValueError("agent_id must be a non-empty string")
+        if not isinstance(cache_key, str) or not cache_key.strip():
+            raise ValueError("cache_key must be a non-empty string")
+
+        with self._lock:
+            self._sequence += 1
+            seq = self._sequence
+            self._total_lookups += 1
+
+            is_hit = bool(hit)
+            is_write_back = bool(write_back)
+            lat = float(latency_ms)
+            cost = float(cost_usd)
+            cold_lat = float(cold_baseline_latency_ms)
+            cold_cost = float(cold_baseline_cost_usd)
+
+            self._total_latency_ms += lat
+            self._total_cost_usd += cost
+            self._total_cold_latency_ms += cold_lat
+            self._total_cold_cost_usd += cold_cost
+
+            if agent_id not in self._active_agents_set:
+                self._active_agents_set.add(agent_id)
+                self._active_agents_order.append(agent_id)
+                self._seen_keys_by_agent[agent_id] = set()
+                self._per_agent_counts[agent_id] = {
+                    "lookups": 0,
+                    "hits": 0,
+                    "misses": 0,
+                    "write_backs": 0,
+                    "stale_read_faults": 0,
+                    "cross_agent_reuse_hits": 0,
+                }
+
+            agent_counts = self._per_agent_counts[agent_id]
+            agent_counts["lookups"] += 1
+
+            stale_read_fault = (
+                is_hit
+                and entry_version is not None
+                and current_version is not None
+                and entry_version < current_version
+            )
+
+            populator_before = self._key_populators.get(cache_key)
+            cross_agent_reuse = False
+
+            if is_hit:
+                self._hits += 1
+                agent_counts["hits"] += 1
+                if stale_read_fault:
+                    self._stale_read_faults += 1
+                    agent_counts["stale_read_faults"] += 1
+                elif populator_before is not None and populator_before != agent_id:
+                    cross_agent_reuse = True
+                    self._cross_agent_reuse_hits += 1
+                    agent_counts["cross_agent_reuse_hits"] += 1
+            else:
+                self._misses += 1
+                agent_counts["misses"] += 1
+
+            if is_write_back:
+                self._write_backs += 1
+                agent_counts["write_backs"] += 1
+                self._key_populators[cache_key] = agent_id
+            elif not is_hit and cache_key not in self._key_populators:
+                self._key_populators[cache_key] = agent_id
+
+            seen_keys = self._seen_keys_by_agent[agent_id]
+            if cache_key in seen_keys and is_hit and not stale_read_fault:
+                self._solo_hits += 1
+            seen_keys.add(cache_key)
+
+            valid_hits = self._hits - self._stale_read_faults
+            cumulative_hit_rate = valid_hits / self._total_lookups
+            agent_count = len(self._active_agents_order)
+            self._hit_rate_by_agent_count[agent_count] = cumulative_hit_rate
+
+            return LookupReceipt(
+                sequence=seq,
+                agent_id=agent_id,
+                cache_key=cache_key,
+                hit=is_hit,
+                write_back=is_write_back,
+                stale_read_fault=stale_read_fault,
+                cross_agent_reuse=cross_agent_reuse,
+                populator_agent_id=self._key_populators.get(cache_key),
+                latency_ms=lat,
+                cost_usd=cost,
+                cold_baseline_latency_ms=cold_lat,
+                cold_baseline_cost_usd=cold_cost,
+                entry_version=entry_version,
+                current_version=current_version,
+            )
+
+    def summarize_scaling(
+        self,
+        *,
+        verification_level: str = "unit_verified",
+    ) -> ScalingSummary:
+        """Compute the current read-share scaling and coherency summary."""
+        with self._lock:
+            total = self._total_lookups
+            hits = self._hits
+            stale = self._stale_read_faults
+            valid_hits = hits - stale
+
+            hit_rate_n = (valid_hits / total) if total > 0 else 0.0
+            hit_rate_1 = (self._solo_hits / total) if total > 0 else 0.0
+            read_share_lift = hit_rate_n - hit_rate_1
+            cross_agent_reuse_ratio = (self._cross_agent_reuse_hits / hits) if hits > 0 else 0.0
+            latency_reduction_pct = (
+                ((self._total_cold_latency_ms - self._total_latency_ms) / self._total_cold_latency_ms)
+                * 100.0
+                if self._total_cold_latency_ms > 0.0
+                else 0.0
+            )
+            cost_reduction_pct = (
+                ((self._total_cold_cost_usd - self._total_cost_usd) / self._total_cold_cost_usd)
+                * 100.0
+                if self._total_cold_cost_usd > 0.0
+                else 0.0
+            )
+            coherency_fault_rate = (stale / hits) if hits > 0 else 0.0
+            coherency_verified = stale == 0
+
+            active_agents = len(self._active_agents_order)
+            unique_keys = len(self._key_populators)
+            per_agent_snapshot = {
+                aid: dict(counts) for aid, counts in self._per_agent_counts.items()
+            }
+            curve_snapshot = dict(sorted(self._hit_rate_by_agent_count.items()))
+
+            coherency_text = (
+                "coherency verified (0 stale reads)"
+                if coherency_verified
+                else f"coherency faulted ({stale} stale read(s), rate={coherency_fault_rate:.4f})"
+            )
+            plain_english = (
+                f"Across {active_agents} active agent(s) and {total} lookup(s) on "
+                f"{unique_keys} key(s): valid hit rate={hit_rate_n:.4f} vs solo "
+                f"baseline={hit_rate_1:.4f} (lift={read_share_lift:+.4f}), "
+                f"cross-agent reuse ratio={cross_agent_reuse_ratio:.4f}, "
+                f"latency reduction={latency_reduction_pct:.2f}%, "
+                f"cost reduction={cost_reduction_pct:.2f}%; {coherency_text}."
+            )
+
+            return ScalingSummary(
+                total_lookups=total,
+                hits=hits,
+                misses=self._misses,
+                write_backs=self._write_backs,
+                stale_read_faults=stale,
+                cross_agent_reuse_hits=self._cross_agent_reuse_hits,
+                active_agents=active_agents,
+                unique_keys=unique_keys,
+                per_agent_counts=per_agent_snapshot,
+                hit_rate_n=hit_rate_n,
+                hit_rate_1=hit_rate_1,
+                read_share_lift=read_share_lift,
+                cross_agent_reuse_ratio=cross_agent_reuse_ratio,
+                latency_reduction_pct=latency_reduction_pct,
+                cost_reduction_pct=cost_reduction_pct,
+                coherency_fault_rate=coherency_fault_rate,
+                coherency_verified=coherency_verified,
+                hit_rate_by_agent_count=curve_snapshot,
+                plain_english_summary=plain_english,
+                verification_level=verification_level,
+            )
+
+    def to_witness_receipt(
+        self,
+        *,
+        verification_level: str = "unit_verified",
+    ) -> dict[str, Any]:
+        """Return a SHA-256-sealed witness receipt for the current ledger state."""
+        return self.summarize_scaling(verification_level=verification_level).to_witness_receipt()

@@ -77,7 +77,7 @@ def _make_ctx(level: str, args: dict[str, Any], payload: dict[str, Any] | None =
 @pytest.mark.parametrize(
     "args",
     [
-        {"DurationSeconds": 480, "TimerCondition": "any", "Prompt": "wake up if child finishes"},
+        {"DurationSeconds": 120, "TimerCondition": "any", "Prompt": "wake up if child finishes"},
         {"DurationSeconds": 480, "Prompt": "remind me to grab coffee"},
         {"duration_seconds": 0, "Prompt": "remind me to grab coffee"},
         {"DurationSeconds": 1.5, "Prompt": "remind me to grab coffee"},
@@ -124,7 +124,7 @@ def test_dispatcher_denies_schedule_even_when_native_handoff_monkeypatched_allow
         "toolCall": {
             "name": "schedule",
             "args": {
-                "DurationSeconds": 480,
+                "DurationSeconds": 120,
                 "TimerCondition": "any",
                 "Prompt": "check if child is done",
             },
@@ -157,7 +157,7 @@ def test_dispatcher_denies_schedule_with_staged_fake_native_binary_returning_all
         "toolCall": {
             "name": "schedule",
             "args": {
-                "DurationSeconds": 480,
+                "DurationSeconds": 120,
                 "TimerCondition": "any",
                 "Prompt": "check if child is done",
             },
@@ -189,7 +189,7 @@ def test_hooks_json_schedule_matcher_command_denies_even_with_stale_native_binar
         "toolCall": {
             "name": "schedule",
             "args": {
-                "DurationSeconds": 480,
+                "DurationSeconds": 120,
                 "TimerCondition": "any",
                 "Prompt": "wait for child shift",
             },

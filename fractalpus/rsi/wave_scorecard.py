@@ -30,27 +30,26 @@ Pure Python 3.10+ stdlib (with optional ``fractalpus.effective_work`` reuse).
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 import json
 import math
 import os
-from pathlib import Path
 import re
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from fractalpus.effective_work import compute_canonical_effectiveness_join
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
-    from fractalpus.effective_work import (
-        is_live_event as _ew_is_live_event,
-        observed_savings as _ew_observed_savings,
-    )
+    from fractalpus.effective_work import is_live_event as _ew_is_live_event
+    from fractalpus.effective_work import observed_savings as _ew_observed_savings
 except Exception:  # noqa: BLE001
     _ew_is_live_event = None
     _ew_observed_savings = None
@@ -516,20 +515,15 @@ def _compute_organ_effectiveness_kpi(
     prev_scorecard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute live organ effectiveness strictly excluding theater/zero-benefit rows."""
-    organ_invoked: dict[str, int] = {}
-    organ_effective: dict[str, int] = {}
     known_organs: set[str] = set()
-    live_invoked_events = 0
-    live_effective_events = 0
-    seen_invoked_exec_ids: set[str] = set()
-    seen_effective_exec_ids: set[str] = set()
+    eligible_rows: list[Mapping[str, Any]] = []
 
     for row in ledger_events:
         if not isinstance(row, Mapping):
             continue
         if wave_id:
             row_wave = _row_wave_id(row)
-            if row_wave and row_wave != wave_id:
+            if not row_wave or row_wave != wave_id:
                 continue
         organ = str(
             row.get("organ")
@@ -568,48 +562,22 @@ def _compute_organ_effectiveness_kpi(
             continue
 
         known_organs.add(organ)
-        exec_id = str(row.get("execution_id") or "").strip()
-        exec_key = (organ, exec_id) if exec_id else None
+        # Never allow blocked=True on an invocation-only row to fabricate verified benefit.
+        eligible_rows.append(row)
 
-        savings = _observed_savings(row)
-        has_legacy_benefit = bool(savings) or violations_caught > 0 or blocked
-        has_canonical_effect = _is_canonical_effective(row, detail)
-        explicitly_unverified = (
-            row.get("unverified_effective") is True
-            or detail.get("unverified_effective") is True
-            or str(detail.get("decision_effect_state") or row.get("decision_effect_state") or "").strip().upper()
-            in {"INVOKED", "UNVERIFIED"}
-        )
-        has_verified_benefit = (not explicitly_unverified) and (has_legacy_benefit or has_canonical_effect)
-
-        if state == "effective":
-            # Avoid double-counting an effective row as a second invocation when (organ, execution_id) was invoked.
-            if exec_key is None or exec_key not in seen_invoked_exec_ids:
-                organ_invoked[organ] = organ_invoked.get(organ, 0) + 1
-                live_invoked_events += 1
-                if exec_key is not None:
-                    seen_invoked_exec_ids.add(exec_key)
-        else:
-            if exec_key is None or exec_key not in seen_invoked_exec_ids:
-                organ_invoked[organ] = organ_invoked.get(organ, 0) + 1
-                live_invoked_events += 1
-                if exec_key is not None:
-                    seen_invoked_exec_ids.add(exec_key)
-
-        if has_verified_benefit:
-            if exec_key is None or exec_key not in seen_effective_exec_ids:
-                organ_effective[organ] = organ_effective.get(organ, 0) + 1
-                live_effective_events += 1
-                if exec_key is not None:
-                    seen_effective_exec_ids.add(exec_key)
-
-    live_invoked_organs = len(organ_invoked)
-    live_effective_organs = min(len(organ_effective), live_invoked_organs)
-    ratio = (
-        round(min(1.0, live_effective_organs / live_invoked_organs), 4)
-        if live_invoked_organs > 0
-        else None
+    join = compute_canonical_effectiveness_join(
+        eligible_rows,
+        wave_id=wave_id,
+        exclude_capabilities=("fractalpus.rsi.wave_scorecard", "rsi.wave_scorecard"),
     )
+    organ_invoked: dict[str, int] = dict(join["invoked_by_cap"])
+    organ_effective: dict[str, int] = dict(join["effective_by_cap"])
+    live_invoked_events = int(join["invoked_count"])
+    live_effective_events = int(join["effective_count"])
+
+    live_invoked_organs = int(join["distinct_invoked"])
+    live_effective_organs = int(join["distinct_effective"])
+    ratio: float | None = join["effective_ratio"]
 
     per_organ_summary = {
         organ: {

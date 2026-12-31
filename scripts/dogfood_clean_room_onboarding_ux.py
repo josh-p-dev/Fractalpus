@@ -443,7 +443,13 @@ def check_readme_dual_surface(
     repo_root: Path,
     readme_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Check 4: README has zero [cmd](slashCommand;cmd) links and prompt fences <= 86 chars."""
+    """Check 4: Box A+Z Dual-Surface Law for README.md.
+
+    - Outside copy-paste prompt fences: zero [cmd](slashCommand;cmd) links.
+    - Inside copy-paste prompt fences (excluding ASCII diagrams):
+      allow [cmd](slashCommand;cmd), reject bare /cmd for known commands,
+      and enforce <= 86 chars/line.
+    """
     name = "readme_dual_surface"
     target = readme_path if readme_path is not None else (repo_root / "README.md")
     if not target.is_file():
@@ -454,19 +460,28 @@ def check_readme_dual_surface(
     except OSError as exc:
         return {"name": name, "ok": False, "detail": f"Failed to read {target}: {exc}"}
 
+    from scripts.slash_command_syntax_gate import (
+        _compile_bare_slash_re,
+        _load_commands,
+        _mask_safe_spans,
+    )
+
+    bare_cmd_re = _compile_bare_slash_re(_load_commands(repo_root))
+
     broken_links: list[str] = []
+    bare_prompt_cmds: list[str] = []
     long_prompt_lines: list[str] = []
 
     in_fence = False
     fence_char = ""
     fence_len = 0
     fence_is_prompt = False
+    fence_buf: list[tuple[int, str]] = []
 
     for lineno, line in enumerate(lines, start=1):
-        for match in _SLASH_COMMAND_LINK_RE.finditer(line):
-            broken_links.append(f"L{lineno}: {match.group(0)}")
-
         if not in_fence:
+            for match in _SLASH_COMMAND_LINK_RE.finditer(line):
+                broken_links.append(f"L{lineno}: {match.group(0)}")
             m = _FENCE_OPEN_RE.match(line)
             if m:
                 marker, lang = m.group(1), m.group(2).lower()
@@ -474,6 +489,7 @@ def check_readme_dual_surface(
                 fence_char = marker[0]
                 fence_len = len(marker)
                 fence_is_prompt = lang in _PROMPT_FENCE_LANGS
+                fence_buf = []
         else:
             stripped = line.strip()
             if (
@@ -481,18 +497,49 @@ def check_readme_dual_surface(
                 and set(stripped) == {fence_char}
                 and len(stripped) >= fence_len
             ):
+                if fence_is_prompt:
+                    body = "\n".join(text for _, text in fence_buf)
+                    is_diagram = (
+                        "└──" in body
+                        or "├──" in body
+                        or ("L0 (" in body and "-> L1 (" in body and "-> L2 (" in body)
+                    )
+                    if not is_diagram:
+                        for buf_lineno, buf_line in fence_buf:
+                            masked = _mask_safe_spans(buf_line)
+                            for bare_match in bare_cmd_re.finditer(masked):
+                                bare_prompt_cmds.append(
+                                    f"L{buf_lineno}: /{bare_match.group('cmd')}"
+                                )
+                            if len(buf_line) > _MAX_PROMPT_LINE_LEN:
+                                long_prompt_lines.append(
+                                    f"L{buf_lineno} ({len(buf_line)} chars > {_MAX_PROMPT_LINE_LEN}): "
+                                    f"{buf_line[:60]}..."
+                                )
+                    else:
+                        for buf_lineno, buf_line in fence_buf:
+                            for match in _SLASH_COMMAND_LINK_RE.finditer(buf_line):
+                                broken_links.append(f"L{buf_lineno}: {match.group(0)}")
+                else:
+                    for buf_lineno, buf_line in fence_buf:
+                        for match in _SLASH_COMMAND_LINK_RE.finditer(buf_line):
+                            broken_links.append(f"L{buf_lineno}: {match.group(0)}")
                 in_fence = False
                 fence_is_prompt = False
+                fence_buf = []
                 continue
-            if fence_is_prompt and len(line) > _MAX_PROMPT_LINE_LEN:
-                long_prompt_lines.append(
-                    f"L{lineno} ({len(line)} chars > {_MAX_PROMPT_LINE_LEN}): {line[:60]}..."
-                )
+            fence_buf.append((lineno, line))
 
     violations: list[str] = []
     if broken_links:
         violations.append(
-            f"Found {len(broken_links)} broken slashCommand links: {', '.join(broken_links[:5])}"
+            f"Found {len(broken_links)} broken slashCommand links outside prompt fences: "
+            f"{', '.join(broken_links[:5])}"
+        )
+    if bare_prompt_cmds:
+        violations.append(
+            f"Found {len(bare_prompt_cmds)} bare /cmd references inside prompt fences: "
+            f"{', '.join(bare_prompt_cmds[:5])}"
         )
     if long_prompt_lines:
         violations.append(
@@ -506,14 +553,16 @@ def check_readme_dual_surface(
             "ok": False,
             "detail": "; ".join(violations),
             "broken_links": broken_links,
+            "bare_prompt_cmds": bare_prompt_cmds,
             "long_prompt_lines": long_prompt_lines,
         }
     return {
         "name": name,
         "ok": True,
         "detail": (
-            f"{target.name}: zero broken slashCommand links and all prompt-fence lines "
-            f"<= {_MAX_PROMPT_LINE_LEN} chars."
+            f"{target.name}: Box A+Z Dual-Surface Law clean (zero broken slashCommand links "
+            f"outside prompt fences, zero bare /cmd inside prompt fences, and all prompt-fence "
+            f"lines <= {_MAX_PROMPT_LINE_LEN} chars)."
         ),
     }
 

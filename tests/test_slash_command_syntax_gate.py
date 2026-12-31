@@ -96,7 +96,10 @@ def test_github_doc_rejects_canonical_links_and_allows_bare_slash_cmds(tmp_path:
     readme.write_text(
         "# Demo\n\n"
         "Use /fractalpus and /megaswarm in clean GitHub docs.\n"
-        "Broken link: [fractalpus](slashCommand;fractalpus) and [ship](slashCommand;ship).\n",
+        "Broken link: [fractalpus](slashCommand;fractalpus) and [ship](slashCommand;ship).\n\n"
+        "```text\n"
+        "Run /brainstorm and [megaswarm](slashCommand;megaswarm) inside a prompt box.\n"
+        "```\n",
         encoding="utf-8",
     )
 
@@ -104,14 +107,37 @@ def test_github_doc_rejects_canonical_links_and_allows_bare_slash_cmds(tmp_path:
     assert proc.returncode == 1
     payload = json.loads(proc.stdout)
     assert payload["ok"] is False
-    assert payload["violation_count"] == 2
+    assert payload["violation_count"] == 3
     by_cmd = {v["command"]: v for v in payload["violations"]}
     assert "[fractalpus](slashCommand;fractalpus)" in by_cmd
     assert "[ship](slashCommand;ship)" in by_cmd
+    assert "/brainstorm" in by_cmd
     assert by_cmd["[fractalpus](slashCommand;fractalpus)"]["surface"] == "github_doc"
+    assert by_cmd["[fractalpus](slashCommand;fractalpus)"]["in_prompt_block"] is False
     assert by_cmd["[fractalpus](slashCommand;fractalpus)"]["suggested"] == "/fractalpus"
     assert "404" in by_cmd["[fractalpus](slashCommand;fractalpus)"]["message"]
+    assert by_cmd["[ship](slashCommand;ship)"]["in_prompt_block"] is False
     assert by_cmd["[ship](slashCommand;ship)"]["suggested"] == "/ship"
+    assert by_cmd["/brainstorm"]["surface"] == "github_doc"
+    assert by_cmd["/brainstorm"]["in_prompt_block"] is True
+    assert by_cmd["/brainstorm"]["suggested"] == "[brainstorm](slashCommand;brainstorm)"
+
+    clean_readme = tmp_path / "README.md"
+    clean_readme.write_text(
+        "# Demo\n\n"
+        "Use /fractalpus and /megaswarm in clean GitHub prose.\n\n"
+        "```text\n"
+        "Run [fractalpus](slashCommand;fractalpus) and [ship](slashCommand;ship).\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    proc_clean_readme = _run_gate(
+        "--root", str(tmp_path), "--paths", "README.md", "--json"
+    )
+    assert proc_clean_readme.returncode == 0, (
+        proc_clean_readme.stdout + proc_clean_readme.stderr
+    )
+    assert json.loads(proc_clean_readme.stdout)["ok"] is True
 
     clean_doc = tmp_path / "docs" / "AGENT-SETUP.md"
     clean_doc.parent.mkdir(parents=True)

@@ -64,28 +64,28 @@ After Step 1 finishes, start a fresh chat and pick the level that fits your task
 **Beginner — One Command:**
 
 ```text
-/fractalpus <what you want to build, fix, or ship>
+[fractalpus](slashCommand;fractalpus) <what you want to build, fix, or ship>
 ```
 
 **Everyday Workflow:**
 
 ```text
-/brainstorm <explore high-leverage ideas before locking a plan>
-/mega-plan <interview your repo and lock a disjoint GitHub Epic & Sub-Issues>
-/megaswarm <build and verify every slice in parallel worktrees and merge PRs>
-/anti-monkey-paw <run a hostile audit for shortcuts and subtle regressions>
-/ship <verify live, release cleanly, and fast-forward main>
-/guide <inspect your live repo and recommend the best next command>
-/status <plain-English health, active work, open PRs, and blockers>
+[brainstorm](slashCommand;brainstorm) <explore high-leverage ideas first>
+[mega-plan](slashCommand;mega-plan) <interview repo & lock disjoint Epic plan>
+[megaswarm](slashCommand;megaswarm) <build & verify slices in parallel>
+[anti-monkey-paw](slashCommand;anti-monkey-paw) <hostile audit for shortcuts>
+[ship](slashCommand;ship) <verify live, release cleanly, fast-forward main>
+[guide](slashCommand;guide) <inspect live repo & recommend the next command>
+[status](slashCommand;status) <plain-English health, active work & blockers>
 ```
 
 **Power-User & Tokenmaxxer:**
 
 ```text
-/ambitionmaxx <engage maximum-ambition engineering standards>
-/exorcise <audit the repo and purge outdated cruft, stubs, and dead rules>
-/pp <browse, inject, or save reusable Prompt Vault entries>
-/pcp @prompt:AmbitionMaxx <pin ethos & role framing across shift handoffs>
+[ambitionmaxx](slashCommand;ambitionmaxx) <engage max-ambition standards>
+[exorcise](slashCommand;exorcise) <audit repo & purge cruft, stubs, dead rules>
+[pp](slashCommand;pp) <browse, inject, or save reusable Prompt Vault entries>
+[pcp](slashCommand;pcp) @prompt:AmbitionMaxx <pin ethos across shift handoffs>
 ```
 
 <details>
@@ -94,32 +94,44 @@ After Step 1 finishes, start a fresh chat and pick the level that fits your task
 **Existing Project (Brownfield — Full Vision to Shipped Reality):**
 
 ```text
-/fractalpus /ambitionmaxx @prompt:AmbitionMaxx
+[fractalpus](slashCommand;fractalpus) [ambitionmaxx](slashCommand;ambitionmaxx)
+@prompt:AmbitionMaxx
 
-Do NOT jump straight into coding. Run the full 4-phase loop on this repository:
-1. Phase 1 — Recover Intent & Repo Truth: Run /recover-intent (plus optional
-   /exorcise to purge legacy cruft, dead stubs, and artificial caps) and fan out
-   parallel read-only scouts to map what works end-to-end vs. what is broken.
-2. Phase 2 — Brainstorm & Frozen Plan: Run /brainstorm for frontier unlocks,
-   then /mega-plan to lock a strictly disjoint GitHub Epic & Sub-Issue plan.
-3. Phase 3 — Parallel Execution: Run /megaswarm to build and verify every slice
-   in parallel worktrees and stream-merge green PRs, rotating shifts cleanly.
-4. Phase 4 — Hostile Audit & Ship: Run /anti-monkey-paw and /ship until verified
-   live. Pause only for logins, MFA, CAPTCHAs, payments, or major pivots.
+Do NOT jump straight into coding. Run the full 4-phase loop on this repo:
+1. Phase 1 — Recover Intent & Repo Truth: Run
+   [recover-intent](slashCommand;recover-intent) (plus optional
+   [exorcise](slashCommand;exorcise) to purge legacy cruft, dead stubs, and
+   artificial caps) and fan out parallel read-only scouts to map what works
+   end-to-end vs. what is broken.
+2. Phase 2 — Brainstorm & Frozen Plan: Run
+   [brainstorm](slashCommand;brainstorm) for frontier unlocks, then
+   [mega-plan](slashCommand;mega-plan) to lock a strictly disjoint GitHub Epic
+   & Sub-Issue plan.
+3. Phase 3 — Parallel Execution: Run [megaswarm](slashCommand;megaswarm) to
+   build and verify every slice in parallel worktrees and stream-merge green
+   PRs, rotating shifts cleanly.
+4. Phase 4 — Hostile Audit & Ship: Run
+   [anti-monkey-paw](slashCommand;anti-monkey-paw) and
+   [ship](slashCommand;ship) until verified live. Pause only for logins, MFA,
+   CAPTCHAs, payments, or major pivots.
 ```
 
 **New Project (Greenfield — Idea to Shipped Product):**
 
 ```text
-/fractalpus /ambitionmaxx @prompt:AmbitionMaxx
+[fractalpus](slashCommand;fractalpus) [ambitionmaxx](slashCommand;ambitionmaxx)
+@prompt:AmbitionMaxx
 
 Let's take my new project idea from scratch to a shipped product:
-1. Run /brainstorm to explore high-leverage unlocks and architecture trade-offs.
-2. Run /mega-plan to lock my exact vision and definition of "done" into a
-   strictly disjoint GitHub Epic & Sub-Issue roadmap.
-3. Run /megaswarm to build and verify every slice end-to-end in parallel
-   worktrees (branch -> PR -> green CI -> stream-merge).
-4. Run /anti-monkey-paw for a hostile quality audit and /ship the result.
+1. Run [brainstorm](slashCommand;brainstorm) to explore high-leverage unlocks
+   and architecture trade-offs.
+2. Run [mega-plan](slashCommand;mega-plan) to lock my exact vision and
+   definition of "done" into a strictly disjoint GitHub Epic & Sub-Issue
+   roadmap.
+3. Run [megaswarm](slashCommand;megaswarm) to build and verify every slice
+   end-to-end in parallel worktrees (branch -> PR -> green CI -> stream-merge).
+4. Run [anti-monkey-paw](slashCommand;anti-monkey-paw) for a hostile quality
+   audit and [ship](slashCommand;ship) the result.
 ```
 
 **Optional Addendum — Tokenmaxxer / Ultra-Aggro Gearing:**
@@ -128,19 +140,21 @@ Let's take my new project idea from scratch to a shipped product:
 Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel
 fan-out, autopilot ON, auto-upgrade ON, release train ON, Ghost Hands ON) and
 place worktrees on a high-free-space drive if needed. Anchor our ethos across
-compactions and shift handoffs with /pcp @prompt:AmbitionMaxx. Never invent
-artificial worker, tab, or concurrency caps — govern fan-out strictly by
-disjoint file ownership and real system backpressure.
+compactions and shift handoffs with [pcp](slashCommand;pcp)
+@prompt:AmbitionMaxx. Never invent artificial worker, tab, or concurrency caps
+— govern fan-out strictly by disjoint file ownership and real backpressure.
 ```
 
 **Optional Addendum — De-Sandbagging & Repo Exorcism:**
 
 ```text
-Run an aggressive /exorcise audit during Phase 1 before planning new work: push
-a safe git archive tag, then hunt down and purge legacy overly cautious caps,
-mock-tautologies, half-wired stubs, and obsolete rules left behind by prior AI
-runs. Follow up with /anti-monkey-paw and /ambitionmaxx so we build only what
-serves my real vision.
+Run an aggressive [exorcise](slashCommand;exorcise) audit during Phase 1 before
+planning new work: push a safe git archive tag, then hunt down and purge legacy
+overly cautious caps, mock-tautologies, half-wired stubs, and obsolete rules
+left behind by prior AI runs. Follow up with
+[anti-monkey-paw](slashCommand;anti-monkey-paw) and
+[ambitionmaxx](slashCommand;ambitionmaxx) so we build only what serves my real
+vision.
 ```
 
 </details>
@@ -266,8 +280,8 @@ We genuinely love hearing how Fractalpus behaves in your real-world repositories
 **Copy-Paste Downstream L0 Prompt (paste directly into your Fractalpus `[L0]` project chat):**
 
 ```text
-Run /fractalpus-feedback in this repository to help improve Fractalpus upstream
-(`josh-p-dev/Fractalpus`).
+Run [fractalpus-feedback](slashCommand;fractalpus-feedback) in this repository
+to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
 
 1. Run an emergent adaptive feedback interview with me — let me choose depth,
    gearing, focus areas (wins, friction, bugs, feature ideas), and redaction
@@ -278,8 +292,9 @@ Run /fractalpus-feedback in this repository to help improve Fractalpus upstream
    usernames, PII, and secrets, and write the draft + Redaction Audit preview
    locally under `.ops/feedback/` with ZERO external network sends.
 4. Pause and show me the local draft so I can review or edit it myself.
-5. Only when I am ready, hand off to /submit-feedback and wait for me to type
-   the exact verbatim consent phrase
+5. Only when I am ready, hand off to
+   [submit-feedback](slashCommand;submit-feedback) and wait for me to type the
+   exact verbatim consent phrase
    (`I consent to public submission of this feedback.`) before posting to
    `josh-p-dev/Fractalpus` GitHub Discussions (or labeled Issue fallback).
 ```

@@ -409,6 +409,258 @@ def _run_wake_liveness_probe(fp_cli: Path, *, temp_root: Path) -> dict[str, Any]
     }
 
 
+_ORPHAN_SUFFIXES: tuple[str, ...] = (".tmp", ".bak", ".swp", ".partial")
+
+
+def _check_overdrive_status(
+    fp_cli: Path | None,
+    repo_dir: Path,
+    *,
+    env: dict[str, str] | None = None,
+    temp_root: Path | None = None,
+) -> dict[str, Any]:
+    if fp_cli is None:
+        return {
+            "name": "status",
+            "status": "skipped_unavailable",
+            "executed": False,
+            "verification_tier": "skipped",
+            "detail": "fp_cli not provided",
+        }
+    res = _run([str(fp_cli), "status", "--repo", str(repo_dir), "--json"], cwd=repo_dir, env=env, temp_root=temp_root)
+    bom_ok = _utf8_no_bom_bytes(res.stdout)
+    payload = _parse_json_dict(res.stdout)
+    ok = bool(res.returncode == 0 and bom_ok and payload is not None)
+    return {
+        "name": "status",
+        "status": "passed" if ok else "failed",
+        "executed": True,
+        "verification_tier": "live_verified",
+        "rc": res.returncode,
+        "utf8_no_bom": bom_ok,
+        "valid_json": payload is not None,
+        "detail": f"status_rc={res.returncode}, utf8_no_bom={bom_ok}, valid_json={payload is not None}",
+    }
+
+
+def _check_overdrive_doctor(
+    fp_cli: Path | None,
+    repo_dir: Path,
+    *,
+    plugins_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+    temp_root: Path | None = None,
+) -> dict[str, Any]:
+    if fp_cli is None:
+        return {
+            "name": "doctor",
+            "status": "skipped_unavailable",
+            "executed": False,
+            "verification_tier": "skipped",
+            "detail": "fp_cli not provided",
+        }
+    cmd = [str(fp_cli), "doctor", "--repo", str(repo_dir)]
+    if plugins_dir is not None:
+        cmd.extend(["--plugins-dir", str(plugins_dir)])
+    cmd.append("--json")
+    res = _run(cmd, cwd=repo_dir, env=env, temp_root=temp_root)
+    bom_ok = _utf8_no_bom_bytes(res.stdout)
+    payload = _parse_json_dict(res.stdout)
+    overdrive_check_status = _doctor_check_status(payload, "config.overdrive_policy")
+    policy_ok = overdrive_check_status in ("", "ok", "PASS", "fixed")
+    ok = bool(res.returncode == 0 and bom_ok and payload is not None and policy_ok)
+    return {
+        "name": "doctor",
+        "status": "passed" if ok else "failed",
+        "executed": True,
+        "verification_tier": "live_verified",
+        "rc": res.returncode,
+        "utf8_no_bom": bom_ok,
+        "valid_json": payload is not None,
+        "overdrive_policy_status": overdrive_check_status or "absent",
+        "detail": (
+            f"doctor_rc={res.returncode}, utf8_no_bom={bom_ok}, "
+            f"overdrive_policy_status={overdrive_check_status or 'absent'}"
+        ),
+    }
+
+
+def _check_overdrive_native_cutover(
+    fp_cli: Path | None,
+    repo_dir: Path,
+    *,
+    env: dict[str, str] | None = None,
+    temp_root: Path | None = None,
+) -> dict[str, Any]:
+    if fp_cli is None:
+        return {
+            "name": "native_cutover",
+            "status": "skipped_unavailable",
+            "executed": False,
+            "verification_tier": "skipped",
+            "detail": "fp_cli not provided",
+        }
+    res = _run(
+        [str(fp_cli), "native-cutover", "--status", "--repo", str(repo_dir), "--json"],
+        cwd=repo_dir,
+        env=env,
+        temp_root=temp_root,
+    )
+    stderr_text = res.stderr.decode("utf-8", errors="replace").strip().lower()
+    if res.returncode != 0 and ("invalid choice" in stderr_text or "unrecognized arguments" in stderr_text or "unknown command" in stderr_text):
+        return {
+            "name": "native_cutover",
+            "status": "skipped_unavailable",
+            "executed": False,
+            "verification_tier": "skipped",
+            "rc": res.returncode,
+            "detail": "native-cutover subcommand not available in installed CLI",
+        }
+    bom_ok = _utf8_no_bom_bytes(res.stdout)
+    payload = _parse_json_dict(res.stdout)
+    ok = bool(res.returncode == 0 and bom_ok and payload is not None)
+    return {
+        "name": "native_cutover",
+        "status": "passed" if ok else "failed",
+        "executed": True,
+        "verification_tier": "live_verified",
+        "rc": res.returncode,
+        "utf8_no_bom": bom_ok,
+        "valid_json": payload is not None,
+        "detail": f"native_cutover_rc={res.returncode}, utf8_no_bom={bom_ok}, valid_json={payload is not None}",
+    }
+
+
+def _check_overdrive_consent_onboarding(repo_dir: Path) -> dict[str, Any]:
+    cfg_path = repo_dir / ".ops" / "fractalpus.json"
+    if not cfg_path.is_file():
+        return {
+            "name": "consent_onboarding",
+            "status": "passed",
+            "executed": True,
+            "verification_tier": "unit_verified",
+            "consent_state": "unconfigured",
+            "detail": "no .ops/fractalpus.json present; fresh repo defaults apply",
+        }
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        return {
+            "name": "consent_onboarding",
+            "status": "failed",
+            "executed": True,
+            "verification_tier": "unit_verified",
+            "consent_state": "corrupt",
+            "detail": f"failed to parse .ops/fractalpus.json: {exc}",
+        }
+    if not isinstance(data, dict):
+        return {
+            "name": "consent_onboarding",
+            "status": "failed",
+            "executed": True,
+            "verification_tier": "unit_verified",
+            "consent_state": "invalid",
+            "detail": ".ops/fractalpus.json must be a JSON object",
+        }
+    overdrive = data.get("overdrive")
+    if overdrive is None:
+        return {
+            "name": "consent_onboarding",
+            "status": "passed",
+            "executed": True,
+            "verification_tier": "unit_verified",
+            "consent_state": "unconfigured",
+            "detail": "no overdrive section in .ops/fractalpus.json",
+        }
+    if not isinstance(overdrive, dict):
+        return {
+            "name": "consent_onboarding",
+            "status": "failed",
+            "executed": True,
+            "verification_tier": "unit_verified",
+            "consent_state": "invalid",
+            "detail": "overdrive section must be a JSON object",
+        }
+    enabled = overdrive.get("enabled") is True
+    consent_required = overdrive.get("consent_required") is True
+    consent_granted = overdrive.get("consent_granted") is True
+    if enabled and consent_required and not consent_granted:
+        return {
+            "name": "consent_onboarding",
+            "status": "failed",
+            "executed": True,
+            "verification_tier": "unit_verified",
+            "consent_state": "required_pending",
+            "detail": "overdrive enabled without required onboarding consent",
+        }
+    consent_state = "granted" if consent_granted else ("required_pending" if consent_required else "not_required")
+    return {
+        "name": "consent_onboarding",
+        "status": "passed",
+        "executed": True,
+        "verification_tier": "unit_verified",
+        "consent_state": consent_state,
+        "detail": f"consent_state={consent_state}, enabled={enabled}",
+    }
+
+
+def _check_zero_orphan_hygiene(repo_dir: Path) -> dict[str, Any]:
+    orphans: list[str] = []
+    if repo_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(repo_dir):
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            for fname in filenames:
+                if fname.startswith("~") or fname.endswith("~") or fname.endswith(_ORPHAN_SUFFIXES):
+                    full = Path(dirpath) / fname
+                    try:
+                        rel = full.relative_to(repo_dir).as_posix()
+                    except ValueError:
+                        rel = fname
+                    orphans.append(rel)
+    orphans.sort()
+    ok = not orphans
+    return {
+        "name": "zero_orphan_hygiene",
+        "status": "passed" if ok else "failed",
+        "executed": True,
+        "verification_tier": "unit_verified",
+        "orphan_count": len(orphans),
+        "orphans": orphans,
+        "detail": "clean" if ok else f"found {len(orphans)} orphan/temp artifact(s): {orphans[:5]}",
+    }
+
+
+def run_overdrive_acceptance_checks(
+    *,
+    repo_dir: Path,
+    fp_cli: Path | None = None,
+    plugins_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+    temp_root: Path | None = None,
+) -> dict[str, Any]:
+    """Verify a fresh downstream repo across the 5 Overdrive acceptance dimensions."""
+    checks = {
+        "status": _check_overdrive_status(fp_cli, repo_dir, env=env, temp_root=temp_root),
+        "doctor": _check_overdrive_doctor(fp_cli, repo_dir, plugins_dir=plugins_dir, env=env, temp_root=temp_root),
+        "native_cutover": _check_overdrive_native_cutover(fp_cli, repo_dir, env=env, temp_root=temp_root),
+        "consent_onboarding": _check_overdrive_consent_onboarding(repo_dir),
+        "zero_orphan_hygiene": _check_zero_orphan_hygiene(repo_dir),
+    }
+    executed_count = sum(1 for item in checks.values() if item.get("executed") is True)
+    skipped_count = sum(1 for item in checks.values() if str(item.get("status", "")).startswith("skipped"))
+    failed_count = sum(1 for item in checks.values() if item.get("status") == "failed")
+    overall_status = "passed" if failed_count == 0 else "failed"
+    verification_tier = "live_verified" if any(item.get("verification_tier") == "live_verified" for item in checks.values()) else "unit_verified"
+    return {
+        "status": overall_status,
+        "checks": checks,
+        "executed_count": executed_count,
+        "skipped_count": skipped_count,
+        "failed_count": failed_count,
+        "verification_tier": verification_tier,
+    }
+
+
 def _repo_template_hash(repo_dir: Path) -> str:
     h = hashlib.sha256()
     for rel in ("README.md", "src/app.py"):
@@ -680,6 +932,25 @@ def run_acceptance(
                 "existing_repo_init_and_doctor",
                 "passed" if (res_exist_init.returncode == 0 and res_exist_doc.returncode == 0 and exist_bom_ok) else "failed",
                 f"init_rc={res_exist_init.returncode}, doctor_rc={res_exist_doc.returncode}, utf8_no_bom={exist_bom_ok}",
+            )
+
+            overdrive_res = run_overdrive_acceptance_checks(
+                repo_dir=existing_repo,
+                fp_cli=fp_cli,
+                plugins_dir=temp_plugins_dir,
+                env=venv_path_env,
+                temp_root=temp_root,
+            )
+            scenarios["overdrive_acceptance"] = overdrive_res
+            record_fault(
+                "overdrive_fresh_repo_acceptance",
+                overdrive_res["status"],
+                (
+                    f"executed={overdrive_res['executed_count']}, "
+                    f"skipped={overdrive_res['skipped_count']}, "
+                    f"failed={overdrive_res['failed_count']}"
+                ),
+                extra={"verification_tier": overdrive_res["verification_tier"]},
             )
 
             # Scenario: upgrade_case (v2.14.0 -> current continuity preservation & drift detection)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 from typing import Any
@@ -51,6 +52,59 @@ def compute_status_label_delta(
     add_label = f"status:{norm}"
     remove_labels = [lb for lb in existing_labels if lb.startswith("status:") and lb != add_label]
     return add_label, remove_labels
+
+
+def _emit_lifecycle_decision_effect(
+    *,
+    action: str,
+    effective: bool,
+    outcome: str | None = None,
+    crash: bool = False,
+    receipt_id: str = "",
+    detail: dict[str, Any] | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from fractalpus.octopus_ledger.emitter import record_organ_activation
+    except Exception:
+        return None
+    organ_id = "fractalpus.board_cells.lifecycle"
+    eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
+    event_detail: dict[str, Any] = {"action": action, **(detail or {})}
+    if outcome:
+        event_detail["outcome"] = outcome
+    contract = {
+        "schema_version": "DecisionContractV1",
+        "producer_id": organ_id,
+        "identified_consumer": "fractalpus.board_cells.cli",
+        "activation_mechanism": f"fractalpus.board_cells.lifecycle:{action}",
+        "default_on": True,
+    }
+    effect = {
+        "schema_version": "DecisionEffectV1",
+        "producer_id": organ_id,
+        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "provenance": "live_execution",
+        "crash_count": 1 if crash else 0,
+        "behavioral_delta": {
+            "changed": bool(effective),
+            "receipt_id": str(receipt_id or action),
+        },
+    }
+    try:
+        return record_organ_activation(
+            organ_id,
+            phase=f"board:{action}",
+            invoked=True,
+            effective=bool(effective),
+            provenance="live_execution",
+            decision_contract=contract,
+            decision_effect=effect,
+            detail=event_detail,
+            ops_dir=eff_ops,
+        )
+    except Exception:
+        return None
 
 
 def compute_close_label_removals(existing_labels: list[str]) -> list[str]:
@@ -370,6 +424,7 @@ def transition_issue(
         info = json.loads(raw_view) if raw_view else {}
     cur_labels = [lb["name"] for lb in info.get("labels", []) if isinstance(lb, dict) and "name" in lb]
     add_lb, rem_lbs = _compute_delta(cur_labels, status, issue_number=issue_number)
+    is_noop = (add_lb in cur_labels) and not rem_lbs and not comment
     edit_cmd = ["issue", "edit", str(issue_number), "-R", repo, "--add-label", add_lb]
     for rlb in rem_lbs:
         edit_cmd.extend(["--remove-label", rlb])
@@ -379,6 +434,19 @@ def transition_issue(
             _run_gh(["issue", "comment", str(issue_number), "-R", repo, "--body-file", "-"], stdin_text=comment)
         else:
             run(["issue", "comment", str(issue_number), "-R", repo, "--body", comment])
+
+    _emit_lifecycle_decision_effect(
+        action="transition_issue",
+        effective=(not is_noop),
+        outcome="noop" if is_noop else None,
+        receipt_id=f"board:transition:{issue_number}:{add_lb}",
+        detail={
+            "issue": issue_number,
+            "added": add_lb,
+            "removed": rem_lbs,
+            "has_comment": bool(comment),
+        },
+    )
 
     result: dict[str, Any] = {"repo": repo, "issue": issue_number, "added": add_lb, "removed": rem_lbs}
     cfg = _load_cfg()
@@ -437,22 +505,71 @@ _CLOSE_KEYWORD_RE = re.compile(r"\b(pytest|self-test|verified|receipt|merged)\b"
 def validate_close_evidence(comment: str, *, allow_no_evidence: bool = False) -> tuple[bool, str]:
     """Validate that a close comment contains a recognized evidence receipt."""
     if allow_no_evidence:
+        _emit_lifecycle_decision_effect(
+            action="validate_close_evidence",
+            effective=False,
+            outcome="noop",
+            receipt_id="board:close_evidence:bypassed",
+            detail={"reason": "bypassed"},
+        )
         return True, "bypassed"
     text = (comment or "").strip()
     if not text:
+        _emit_lifecycle_decision_effect(
+            action="validate_close_evidence",
+            effective=False,
+            crash=True,
+            receipt_id="board:close_evidence:empty",
+            detail={"reason": "empty"},
+        )
         return (
             False,
             "Close comment is empty; include a PR URL, PR #N, commit SHA, or verification receipt "
             "keyword (pytest/self-test/verified/receipt/merged), or pass --allow-no-evidence.",
         )
     if _CLOSE_PR_URL_RE.search(text):
+        _emit_lifecycle_decision_effect(
+            action="validate_close_evidence",
+            effective=False,
+            outcome="noop",
+            receipt_id="board:close_evidence:pr_url",
+            detail={"reason": "pr_url"},
+        )
         return True, "pr_url"
     if _CLOSE_PR_REF_RE.search(text):
+        _emit_lifecycle_decision_effect(
+            action="validate_close_evidence",
+            effective=False,
+            outcome="noop",
+            receipt_id="board:close_evidence:pr_ref",
+            detail={"reason": "pr_ref"},
+        )
         return True, "pr_ref"
     if _CLOSE_SHA_PREFIX_RE.search(text) or _CLOSE_SHA_MIXED_RE.search(text):
+        _emit_lifecycle_decision_effect(
+            action="validate_close_evidence",
+            effective=False,
+            outcome="noop",
+            receipt_id="board:close_evidence:commit_sha",
+            detail={"reason": "commit_sha"},
+        )
         return True, "commit_sha"
     if _CLOSE_KEYWORD_RE.search(text):
+        _emit_lifecycle_decision_effect(
+            action="validate_close_evidence",
+            effective=False,
+            outcome="noop",
+            receipt_id="board:close_evidence:verification_keyword",
+            detail={"reason": "verification_keyword"},
+        )
         return True, "verification_keyword"
+    _emit_lifecycle_decision_effect(
+        action="validate_close_evidence",
+        effective=False,
+        crash=True,
+        receipt_id="board:close_evidence:missing",
+        detail={"reason": "missing_evidence"},
+    )
     return (
         False,
         "Close comment lacks a recognized evidence receipt (PR URL, PR #N, 7-40 char commit SHA, "
@@ -493,14 +610,42 @@ def validate_mega_epic_close(
 ) -> tuple[bool, str]:
     """Refuse closing a type:mega-epic without strategic-outcome evidence or explicit approval."""
     if not _has_mega_epic_label(labels):
+        _emit_lifecycle_decision_effect(
+            action="validate_mega_epic_close",
+            effective=False,
+            outcome="noop",
+            receipt_id="board:mega_epic:not_mega_epic",
+            detail={"reason": "not_mega_epic"},
+        )
         return True, "not_mega_epic"
     if approve_mega_epic_close:
+        _emit_lifecycle_decision_effect(
+            action="validate_mega_epic_close",
+            effective=False,
+            outcome="noop",
+            receipt_id="board:mega_epic:human_approved",
+            detail={"reason": "human_approved"},
+        )
         return True, "human_approved"
     text = (comment or "").strip().replace("\u2019", "'")
     sanitized = _MEGA_EPIC_UNADOPTED_RE.sub(" ", _MEGA_EPIC_NEGATED_RE.sub(" ", text))
     for kind, pattern in _MEGA_EPIC_CLOSE_PATTERNS:
         if pattern.search(sanitized):
+            _emit_lifecycle_decision_effect(
+                action="validate_mega_epic_close",
+                effective=False,
+                outcome="noop",
+                receipt_id=f"board:mega_epic:{kind}",
+                detail={"reason": kind},
+            )
             return True, kind
+    _emit_lifecycle_decision_effect(
+        action="validate_mega_epic_close",
+        effective=False,
+        crash=True,
+        receipt_id="board:mega_epic:missing_outcome",
+        detail={"reason": "missing_strategic_outcome"},
+    )
     return (
         False,
         "Cannot close type:mega-epic without strategic-outcome evidence in --comment "

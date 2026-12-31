@@ -76,6 +76,7 @@ def _canonical_json(payload: Mapping[str, Any]) -> str:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+        allow_nan=False,
     )
 
 
@@ -768,6 +769,14 @@ def evaluate_proof_bundle(
     """Evaluate a 60-minute RSI proof bundle against all 5 fail-closed conditions."""
     if not isinstance(bundle, Mapping):
         raise TypeError("bundle must be a Mapping")
+    if not _is_real_number(required_window_seconds) or float(required_window_seconds) < 0.0:
+        raise ValueError(
+            f"required_window_seconds must be a finite non-negative number, got {required_window_seconds!r}"
+        )
+    if not _is_strict_int(min_distinct_scars) or min_distinct_scars < 0:
+        raise ValueError(
+            f"min_distinct_scars must be a non-negative int, got {min_distinct_scars!r}"
+        )
 
     c1 = _eval_condition_1(bundle, required_window_seconds=required_window_seconds)
     c2, qualifying_scars = _eval_condition_2(
@@ -923,13 +932,23 @@ def persist_proof_receipt(
         md_path = root / DEFAULT_RECEIPT_MD_REL_PATH
 
     receipt_to_write = dict(receipt)
-    if _non_empty_str(receipt_to_write.get("receipt_sha256")) is None:
+    claimed_digest = _non_empty_str(receipt_to_write.get("receipt_sha256"))
+    if claimed_digest is None:
         receipt_to_write["receipt_sha256"] = compute_proof_receipt_sha256(
             receipt_to_write
         )
+    elif not verify_proof_receipt_digest(receipt_to_write):
+        raise ValueError("receipt_sha256 digest verification failed")
 
     json_text = (
-        json.dumps(receipt_to_write, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        json.dumps(
+            receipt_to_write,
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        + "\n"
     )
     md_text = render_proof_receipt_markdown(receipt_to_write)
 

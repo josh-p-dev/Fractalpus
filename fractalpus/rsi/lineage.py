@@ -725,7 +725,14 @@ class MutationManifest:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = (
-            json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            json.dumps(
+                self.to_dict(),
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            + "\n"
         ).encode("utf-8")
         target.write_bytes(payload)
         return sha256_bytes(payload)

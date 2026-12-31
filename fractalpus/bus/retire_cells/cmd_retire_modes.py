@@ -6,17 +6,30 @@ import argparse
 import json
 import pathlib
 import sys
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from fractalpus.bus.retire_cells.cards import (
-    _archive_retired_card_files, _merge_active_shift_cards_map, _read_shift_card_active_or_legacy,
+    _archive_retired_card_files,
+    _merge_active_shift_cards_map,
+    _read_shift_card_active_or_legacy,
 )
 from fractalpus.bus.retire_cells.cmd_retire_batch import (
-    _archive_and_reap_lanes, _run_all_completed_mode, _run_batch_mode, _run_parallel_or_serial_lanes,
+    _archive_and_reap_lanes,
+    _run_all_completed_mode,
+    _run_batch_mode,
+    _run_parallel_or_serial_lanes,
 )
-from fractalpus.bus.retire_cells.common import _log_degraded_hook, _should_skip_auto_reap
+from fractalpus.bus.retire_cells.common import (
+    _log_degraded_hook,
+    _should_skip_auto_reap,
+)
 from fractalpus.bus.retire_cells.post_retire import run_post_retire_hooks
-from fractalpus.bus.retire_cells.targets import _extract_confirmed_retired_cids, resolve_retire_targets
+from fractalpus.bus.retire_cells.targets import (
+    _extract_confirmed_retired_cids,
+    discover_live_descendants_for_retire,
+    resolve_retire_targets,
+)
 from fractalpus.bus.retire_cells.transport import _slim_retire_output
 
 
@@ -264,16 +277,55 @@ def run_cmd_retire(
     def _call_retire_tree(target_cid: str, *, manifest_path_val: str = "", exclude_cids_override: list[str] | None = None) -> dict[str, Any]:
         eff_excludes = exclude_cids_arg if exclude_cids_override is None else exclude_cids_override
         try:
-            return ob.retire_conversation_tree(
+            res = ob.retire_conversation_tree(
                 target_cid, archive=archive_flag, recursive=recursive_flag, prefix=prefix_arg,
                 shifts_dir=shifts_dir_arg, repo_root=repo_root_arg, manifest_path=manifest_path_val,
                 cascade_active=cascade_active_flag, exclude_cids=eff_excludes,
             )
         except TypeError:
-            return ob.retire_conversation_tree(
+            res = ob.retire_conversation_tree(
                 target_cid, archive=archive_flag, recursive=recursive_flag, prefix=prefix_arg,
                 shifts_dir=shifts_dir_arg, repo_root=repo_root_arg, manifest_path=manifest_path_val,
             )
+        if isinstance(res, dict) and recursive_flag and archive_flag and not dry_run_flag:
+            already_confirmed = set(_extract_confirmed_retired_cids(target_cid, res))
+            skip_set = already_confirmed | set(eff_excludes)
+            base_cards: dict[str, Any] = {}
+            try:
+                loaded = ob._load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo)
+                if isinstance(loaded, dict):
+                    base_cards = loaded
+            except Exception:
+                base_cards = {}
+            call_cs_fn = getattr(ob, "call_cs", None)
+            missed = discover_live_descendants_for_retire(
+                target_cid,
+                shifts_dir=resolved_shifts_dir,
+                base_cards_map=base_cards,
+                call_cs_fn=call_cs_fn,
+                exclude_cids=skip_set,
+                cascade_active=cascade_active_flag,
+            )
+            for desc in missed:
+                d_cid = desc["conversation_id"]
+                ann: dict[str, Any] = {"pinned": False, "archived": True}
+                d_title = str(desc.get("title") or "").strip()
+                if d_title:
+                    ann["title"] = d_title if d_title.startswith(prefix_arg) else f"{prefix_arg} {d_title}"
+                d_tags = desc.get("tags")
+                if isinstance(d_tags, list) and d_tags:
+                    ann["tags"] = d_tags
+                try:
+                    if callable(call_cs_fn):
+                        call_cs_fn("UpdateConversation", {"conversationId": d_cid, "annotations": ann})
+                    res.setdefault("retired_descendants", []).append(
+                        {"conversation_id": d_cid, "archived": True, "source": desc["source"]},
+                    )
+                except Exception as exc:
+                    res.setdefault("descendant_errors", []).append(
+                        {"conversation_id": d_cid, "error": str(exc)},
+                    )
+        return res
 
     def _retire_one_cid(target_cid: str) -> dict[str, Any]:
         return _call_retire_tree(target_cid, manifest_path_val=manifest_arg)

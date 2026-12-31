@@ -293,7 +293,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     fanout_law = topo.get("fanout_law") or {}
     law_val = str(fanout_law.get(level, "")).strip().lower()
     l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
-    sniper_max_files = _parse_optional_positive_int(topo.get("sniper_max_files", None))
+    sniper_max_files = None
 
     if tool_name is not None:
         if not tool_name:

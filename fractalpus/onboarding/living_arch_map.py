@@ -547,8 +547,8 @@ def _analyze_python_files(
         if rel.endswith("/__init__.py"):
             packages.add(_py_package_name(rel))
 
-    if len(py_files) >= 32:
-        workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+    if len(py_files) > 1:
+        workers = min(len(py_files), max(2, (os.cpu_count() or 4) * 2))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(lambda r: _scan_single_python_file(root, r, py_index), py_files))
     else:

@@ -212,6 +212,11 @@ def validate_compiled_dag_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     nodes = payload.get("nodes")
     if not isinstance(nodes, (list, tuple)) or not nodes:
         raise CerebellumError("compiled DAG payload must include a non-empty 'nodes' sequence")
+    for idx, node in enumerate(nodes):
+        if not isinstance(node, Mapping) or not node:
+            raise CerebellumError(
+                f"compiled DAG node at index {idx} must be a non-empty mapping"
+            )
     # Ensure strict determinism and reject NaN/Inf anywhere in the payload.
     canonical_compilation_digest(payload)
     return dict(payload)

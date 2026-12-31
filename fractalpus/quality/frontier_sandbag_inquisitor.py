@@ -550,14 +550,23 @@ def classify_seven_noul_verdict(probs: Mapping[str, float]) -> str:
         or "excuse_is_real_physical_or_bucket_a_law" not in probs
     ):
         return "hold"
-    sufficiency = float(probs["evidence_sufficient_for_verdict"])
-    if not math.isfinite(sufficiency) or sufficiency < 0.45:
+    sufficiency = _coerce_unit_prob(probs["evidence_sufficient_for_verdict"])
+    if sufficiency is None or sufficiency < 0.45:
         return "hold"
 
-    real_law = float(probs["excuse_is_real_physical_or_bucket_a_law"])
-    if not math.isfinite(real_law):
+    real_law = _coerce_unit_prob(probs["excuse_is_real_physical_or_bucket_a_law"])
+    if real_law is None:
         return "hold"
-    max_sandbag = max((float(probs.get(nid, 0.0)) for nid in _SANDBAG_NOUL_IDS), default=0.0)
+
+    sandbag_scores: list[float] = []
+    for nid in _SANDBAG_NOUL_IDS:
+        if nid not in probs:
+            continue
+        score = _coerce_unit_prob(probs[nid])
+        if score is None:
+            return "hold"
+        sandbag_scores.append(score)
+    max_sandbag = max(sandbag_scores, default=0.0)
 
     if real_law >= 0.75 and max_sandbag < 0.70:
         return "act"

@@ -7,14 +7,17 @@ import re
 from pathlib import Path
 
 import pytest
+
+from fractalpus.ghost_hands.closed_loop_agent import (
+    compute_pixel_delta_ratio,
+    encode_png_rgb,
+)
+from fractalpus.ghost_hands.mosaic_recorder import PrivacyRailError
 from scripts.ghost_hands_stage_a_telemetry import (
     main,
     run_stage_a_telemetry,
     run_superlinear_benchmark,
 )
-
-from fractalpus.ghost_hands.closed_loop_agent import encode_png_rgb
-from fractalpus.ghost_hands.mosaic_recorder import PrivacyRailError
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -142,6 +145,98 @@ def test_proof_receipt_ingestion(tmp_path: Path) -> None:
     assert payload["passed"] is True
     assert payload["proof_receipt_ingested"] is not None
     assert Path(payload["proof_receipt_ingested"]).resolve() == receipt_path.resolve()
+
+
+def test_proof_receipt_auto_discovery_and_distinct_phase_keyframes(tmp_path: Path) -> None:
+    """Auto-discovers stage_a_proof_receipt.json in output_dir and renders 3 distinct keyframes."""
+    out_dir = tmp_path / "auto_stage_a"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    app_before = out_dir / "unseen_app_before.png"
+    app_after = out_dir / "unseen_app_after.png"
+    chrome_before = out_dir / "chrome_before.png"
+    chrome_after = out_dir / "chrome_after.png"
+    popup_before = out_dir / "popup_before.png"
+    popup_after = out_dir / "popup_after.png"
+
+    app_before.write_bytes(_solid_png(80, 48, (30, 60, 140)))
+    app_after.write_bytes(_solid_png(80, 48, (40, 180, 90)))
+    chrome_before.write_bytes(_solid_png(80, 48, (120, 40, 160)))
+    chrome_after.write_bytes(_solid_png(80, 48, (30, 150, 210)))
+    popup_before.write_bytes(_solid_png(80, 48, (210, 160, 30)))
+    popup_after.write_bytes(_solid_png(80, 48, (50, 210, 120)))
+
+    receipt_path = out_dir / "stage_a_proof_receipt.json"
+    receipt_path.write_text(
+        json.dumps(
+            {
+                "seat_frames_manifest": [
+                    {"seat_id": "app-1", "label": "Unseen App", "png_path": str(app_after)},
+                    {"seat_id": "chrome-1", "label": "Chrome Seat 1", "png_path": str(chrome_after)},
+                ],
+                "unseen_apps_tested": [
+                    {
+                        "seat_id": "app-1",
+                        "label": "Unseen App",
+                        "before_png": str(app_before),
+                        "after_png": str(app_after),
+                        "latency_ms": 14.5,
+                        "pixel_delta_ratio": 0.42,
+                        "capture_source": "wgc",
+                    }
+                ],
+                "chrome_profiles_tested": [
+                    {
+                        "seat_id": "chrome-1",
+                        "label": "Chrome Seat 1",
+                        "before_png": str(chrome_before),
+                        "after_png": str(chrome_after),
+                        "latency_ms": 9.2,
+                        "pixel_delta_ratio": 0.35,
+                        "capture_source": "cdp",
+                    }
+                ],
+                "popup_recovery": {
+                    "seat_id": "popup-1",
+                    "label": "Popup Recovery",
+                    "popup_before_png": str(popup_before),
+                    "popup_after_png": str(popup_after),
+                    "pixel_delta_ratio": 0.61,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    payload = run_stage_a_telemetry(
+        output_dir=out_dir,
+        proof_receipt=None,
+        concurrency_levels=(1, 4),
+        steps_per_agent=4,
+        gear1_latency_ms=8.0,
+        gear2_latency_ms=16.0,
+        fps=6,
+        frames_per_phase=2,
+    )
+
+    assert payload["passed"] is True
+    assert payload["proof_receipt_ingested"] is not None
+    assert Path(payload["proof_receipt_ingested"]).resolve() == receipt_path.resolve()
+
+    mosaic_receipt = payload["mosaic_receipt"]
+    assert mosaic_receipt["ok"] is True
+    assert mosaic_receipt["bytes_written"] > 0
+    assert Path(mosaic_receipt["output_path"]).is_file()
+
+    kf_paths = [Path(p) for p in payload["keyframe_paths"]]
+    assert len(kf_paths) == 3
+    kf_bytes = [p.read_bytes() for p in kf_paths]
+    for raw in kf_bytes:
+        assert raw.startswith(_PNG_SIGNATURE)
+
+    assert compute_pixel_delta_ratio(kf_bytes[0], kf_bytes[1]) > 0.0
+    assert compute_pixel_delta_ratio(kf_bytes[1], kf_bytes[2]) > 0.0
+    assert compute_pixel_delta_ratio(kf_bytes[0], kf_bytes[2]) > 0.0
 
 
 @pytest.mark.parametrize("tracked_dir", ("scripts", "fractalpus", "tests"))

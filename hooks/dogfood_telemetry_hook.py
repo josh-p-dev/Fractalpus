@@ -31,14 +31,17 @@ import importlib.util
 
 try:
     from hooks._hook_envelope import (
+        Harness,
         append_jsonl_locked,
         atomic_write_json,
+        detect_harness,
         find_repo_root,
         read_json_file,
         read_stdin_json,
         redact_secret_text,
         resolve_ops_dir,
         safe_cid,
+        sanitize_antigravity_hook_response,
     )
 except ImportError:
     _env_path = Path(__file__).resolve().parent / "_hook_envelope.py"
@@ -48,14 +51,17 @@ except ImportError:
     _env_mod = importlib.util.module_from_spec(_env_spec)
     sys.modules.setdefault("hooks._hook_envelope", _env_mod)
     _env_spec.loader.exec_module(_env_mod)
+    Harness = _env_mod.Harness
     append_jsonl_locked = _env_mod.append_jsonl_locked
     atomic_write_json = _env_mod.atomic_write_json
+    detect_harness = _env_mod.detect_harness
     find_repo_root = _env_mod.find_repo_root
     read_json_file = _env_mod.read_json_file
     read_stdin_json = _env_mod.read_stdin_json
     redact_secret_text = _env_mod.redact_secret_text
     resolve_ops_dir = _env_mod.resolve_ops_dir
     safe_cid = _env_mod.safe_cid
+    sanitize_antigravity_hook_response = _env_mod.sanitize_antigravity_hook_response
 
 SCHEMA_VERSION = "2.0"
 TRACE_FILENAME = "cognitive_traces.jsonl"
@@ -1668,6 +1674,8 @@ def _format_advisory_output(
     advisories: list[dict[str, Any]],
     antibody_mode: bool,
     stigmergy_advisories: list[dict[str, Any]] | None = None,
+    *,
+    is_antigravity: bool = False,
 ) -> str | None:
     stigs = stigmergy_advisories or []
     if not advisories and not stigs:
@@ -1687,6 +1695,9 @@ def _format_advisory_output(
         summary = st.get("summary") or scope
         parts.append(f"[STIGMERGY {kind} scope={scope}] {summary}")
     combined, _ = _redact_string(" | ".join(parts))
+    if is_antigravity:
+        payload = sanitize_antigravity_hook_response({"systemMessage": combined})
+        return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
     return json.dumps({"additionalContext": combined}, ensure_ascii=True, separators=(",", ":"))
 
 
@@ -1715,6 +1726,7 @@ def main(argv: list[str] | None = None) -> int:
         record, advisories, resolved_ops = _process_internal(
             event, ops_dir=None, event_hint=event_hint
         )
+        is_ag = detect_harness(event) == Harness.ANTIGRAVITY
         if event_hint == "pre":
             cid = record.get("conversation_id") or record.get("session_id") or "default"
             emit = _filter_and_update_cooldown(resolved_ops, str(cid), advisories)
@@ -1729,10 +1741,15 @@ def main(argv: list[str] | None = None) -> int:
                 emit,
                 antibody_mode=True,
                 stigmergy_advisories=stigs,
+                is_antigravity=is_ag,
             )
             sys.stdout.write((output or "{}") + "\n")
         else:
-            output = _format_advisory_output(advisories, antibody_mode=False)
+            output = _format_advisory_output(
+                advisories,
+                antibody_mode=False,
+                is_antigravity=is_ag,
+            )
             if output:
                 sys.stdout.write(output + "\n")
     except Exception:

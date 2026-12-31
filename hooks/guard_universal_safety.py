@@ -3002,6 +3002,8 @@ def main() -> None:
             harness=event.harness,
             event_type=_hook_envelope.EventType.PRE_TOOL_USE,
         )
+        if event.harness == _hook_envelope.Harness.ANTIGRAVITY:
+            resp = _hook_envelope.sanitize_antigravity_hook_response(resp)
         _hook_envelope.emit_response(resp)
     except Exception as exc:
         _log_degraded("main", exc)

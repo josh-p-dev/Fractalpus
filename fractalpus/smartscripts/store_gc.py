@@ -7,6 +7,7 @@ Uses atomic temp-file + ``os.replace`` writes for all mutations.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -101,6 +102,17 @@ _TIMESTAMP_KEYS: tuple[str, ...] = (
     "created_at_utc",
     "timestamp_utc",
 )
+
+
+def _validate_store_path(value: Any, name: str) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise TypeError(f"{name} must be a str or Path, got {type(value).__name__}")
+    raw = str(value)
+    if not raw.strip():
+        raise ValueError(f"{name} must not be empty or whitespace-only")
+    if "\x00" in raw:
+        raise ValueError(f"{name} must not contain null bytes")
+    return Path(value)
 
 
 def _atomic_write_text(path: Path, text: str) -> Path:
@@ -534,7 +546,7 @@ def repair_manifest_integrity(
     tampered: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
-    target_dir = Path(skill_dir)
+    target_dir = _validate_store_path(skill_dir, "skill_dir")
     if target_dir.is_symlink():
         errors.append(
             {
@@ -632,7 +644,27 @@ def repair_manifest_integrity(
         script_hash_filled = False
         script_generated = False
         if manifest.script_filename:
+            if "\x00" in manifest.script_filename or Path(manifest.script_filename).is_absolute():
+                errors.append(
+                    {
+                        "skill_id": manifest.skill_id,
+                        "version": manifest.version,
+                        "path": str(manifest_path),
+                        "error": f"invalid script_filename: {manifest.script_filename!r}",
+                    }
+                )
+                continue
             script_path = target_dir / manifest.script_filename
+            if script_path.is_symlink():
+                errors.append(
+                    {
+                        "skill_id": manifest.skill_id,
+                        "version": manifest.version,
+                        "path": str(manifest_path),
+                        "error": f"refusing to follow symlinked script_filename: {manifest.script_filename!r}",
+                    }
+                )
+                continue
             try:
                 resolved_target = target_dir.resolve()
                 resolved_script = script_path.resolve()
@@ -837,7 +869,11 @@ def run_store_gc(
 ) -> dict[str, Any]:
     """Garbage-collect noise/stale SmartScript dirs and repair missing manifest seals."""
     t0 = time.perf_counter()
-    store_path = Path(store_dir)
+    store_path = _validate_store_path(store_dir, "store_dir")
+    if isinstance(ttl_days, bool) or not isinstance(ttl_days, (int, float)):
+        raise TypeError(f"ttl_days must be an int or float, got {type(ttl_days).__name__}")
+    if not math.isfinite(ttl_days) or ttl_days < 0:
+        raise ValueError(f"ttl_days must be finite and non-negative, got {ttl_days!r}")
     now_utc = datetime.now(timezone.utc)
 
     noise_removed: list[dict[str, Any]] = []

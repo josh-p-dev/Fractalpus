@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -96,10 +97,38 @@ except ImportError:
     assert_valid_receipt = canonical_json_dumps = capture_substrate_manifest = check_airlock = check_intelligence_availability = compute_cache_key = compute_hmac_signature = dedup_fingerprint = detect_prompt_injection = diff_substrate_manifests = _depot_evaluate_candidate_amendment = _depot_evaluate_waiver = fence_untrusted_content = sign_receipt = verify_hmac_signature = verify_receipt = _unavail
 
 _QUOTED_MOCK_RET_RE = re.compile(r"mock\w*\.return_value\s*=\s*(['\"][^'\"\n]+['\"])")
+
+def _validate_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value}")
+    return value
+
+def _validate_non_negative_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {value}")
+    return result
+
+def _validate_path_arg(value: Any, name: str) -> Path:
+    if not isinstance(value, (str, Path)):
+        raise TypeError(f"{name} must be a str or Path, got {type(value).__name__}")
+    raw = str(value)
+    if isinstance(value, str) and not value.strip():
+        raise ValueError(f"{name} must not be empty or whitespace")
+    if "\x00" in raw:
+        raise ValueError(f"{name} must not contain null bytes")
+    return Path(value)
+
 def scan_artifact_findings(content: str, *, file_label: str = "<inline>") -> list[dict[str, str]]:
     """Delegate to depot v0.2.2 scanner and catch quoted-literal mock tautologies."""
     if not isinstance(content, str):
         raise TypeError(f"content must be a str, got {type(content).__name__}")
+    if not isinstance(file_label, str):
+        raise TypeError(f"file_label must be a str, got {type(file_label).__name__}")
     findings = list(_depot_scan_artifact_findings(content, file_label=file_label))
     if not content:
         return findings
@@ -132,7 +161,7 @@ def _ignored_bypasses(content: str, env: Mapping[str, str] | None = None) -> lis
 
 def load_doctrine_text(repo_root: Path | str = ".") -> tuple[str, str]:
     """Load ``docs/DOCTRINE.json`` raw text and SHA-256 hash."""
-    path = Path(repo_root) / DEFAULT_DOCTRINE_REL
+    path = _validate_path_arg(repo_root, "repo_root") / DEFAULT_DOCTRINE_REL
     text = path.read_text(encoding="utf-8") if path.is_file() else "{}"
     return text, _sha256_text(text)
 
@@ -141,12 +170,23 @@ class FractalpusConstitutionKernel(ConstitutionKernel, ConstitutionalMixin):
     def __init__(self, repo_root: Path | str = ".", *, pin_path: Path | str | None = None, max_depth: int = MAX_AUDIT_DEPTH) -> None:
         if not DEPOT_AVAILABLE:
             raise ImportError("smartscript-depot is required")
-        self.repo_root = Path(repo_root)
-        super().__init__(pin_path=Path(pin_path) if pin_path is not None else self.repo_root / DEFAULT_PIN_REL, max_depth=max_depth)
+        self.repo_root = _validate_path_arg(repo_root, "repo_root")
+        validated_pin = _validate_path_arg(pin_path, "pin_path") if pin_path is not None else self.repo_root / DEFAULT_PIN_REL
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int):
+            raise TypeError(f"max_depth must be an int, got {type(max_depth).__name__}")
+        if max_depth < 1:
+            raise ValueError(f"max_depth must be >= 1, got {max_depth}")
+        super().__init__(pin_path=validated_pin, max_depth=max_depth)
         self.constitution_text, self.doctrine_sha256 = load_doctrine_text(self.repo_root)
     def review_artifact(self, content: str, *, file_label: str = "<inline>", target_id: str | None = None, env: Mapping[str, str] | None = None, require_intelligence: bool = False, enforce_airlock: bool = True, secret_key: str | None = None) -> dict[str, Any]:
         if not isinstance(content, str):
             raise TypeError(f"content must be a str, got {type(content).__name__}")
+        if not isinstance(file_label, str):
+            raise TypeError(f"file_label must be a str, got {type(file_label).__name__}")
+        if target_id is not None and not isinstance(target_id, str):
+            raise TypeError(f"target_id must be a str or None, got {type(target_id).__name__}")
+        if secret_key is not None and not isinstance(secret_key, str):
+            raise TypeError(f"secret_key must be a str or None, got {type(secret_key).__name__}")
         if env is not None and not isinstance(env, Mapping):
             raise TypeError(f"env must be a Mapping or None, got {type(env).__name__}")
         t0 = time.perf_counter()
@@ -163,6 +203,12 @@ def run_constitution_review(content: str, *, repo_root: Path | str = ".", file_l
     return FractalpusConstitutionKernel(repo_root=repo_root).review_artifact(content, file_label=file_label, target_id=target_id, env=env, require_intelligence=require_intelligence, enforce_airlock=enforce_airlock, secret_key=secret_key)
 
 def run_constitution_drift(*, prev_manifest: SubstrateManifestV1, curr_manifest: SubstrateManifestV1, history_calls: int = 0, sustained_hours: float = 0.0, cooldown_ledger: Mapping[str, str] | None = None, binding_id: str = "global", secret_key: str | None = None) -> dict[str, Any]:
+    history_calls = _validate_non_negative_int(history_calls, "history_calls")
+    sustained_hours = _validate_non_negative_finite_float(sustained_hours, "sustained_hours")
+    if cooldown_ledger is not None and not isinstance(cooldown_ledger, Mapping):
+        raise TypeError(f"cooldown_ledger must be a Mapping or None, got {type(cooldown_ledger).__name__}")
+    if not isinstance(binding_id, str) or not binding_id.strip():
+        raise ValueError("binding_id must be a non-empty str")
     t0, diff = time.perf_counter(), diff_substrate_manifests(prev_manifest, curr_manifest, history_calls=history_calls, sustained_hours=sustained_hours, cooldown_ledger=cooldown_ledger, binding_id=binding_id)
     return sign_receipt({"portal": PORTAL_URIS["drift"], "changed": diff.changed, "should_evolve": diff.should_evolve, "short_circuited": diff.short_circuited, "reasons": list(diff.reasons), "suppressed_by_cooldown": list(diff.suppressed_by_cooldown), "trigger_fingerprints": list(diff.trigger_fingerprints), "prev_sha256": prev_manifest.manifest_sha256, "curr_sha256": curr_manifest.manifest_sha256, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3)}, _resolve_hmac_key(secret_key))
 
@@ -172,8 +218,16 @@ def run_constitution_amend(*, repo_root: Path | str = ".", pin_path: Path | str 
 def run_constitution_evolve(repo_root: Path | str = ".", *, prev_manifest: SubstrateManifestV1 | None = None, curr_manifest: SubstrateManifestV1 | None = None, history_calls: int = 0, sustained_hours: float = 0.0, cooldown_ledger: Mapping[str, str] | None = None, binding_id: str = "global", secret_key: str | None = None) -> dict[str, Any]:
     if not DEPOT_AVAILABLE:
         raise ImportError("smartscript-depot is required")
-    t0, root = time.perf_counter(), Path(repo_root)
+    history_calls = _validate_non_negative_int(history_calls, "history_calls")
+    sustained_hours = _validate_non_negative_finite_float(sustained_hours, "sustained_hours")
+    if cooldown_ledger is not None and not isinstance(cooldown_ledger, Mapping):
+        raise TypeError(f"cooldown_ledger must be a Mapping or None, got {type(cooldown_ledger).__name__}")
+    if not isinstance(binding_id, str) or not binding_id.strip():
+        raise ValueError("binding_id must be a non-empty str")
+    t0, root = time.perf_counter(), _validate_path_arg(repo_root, "repo_root")
     mp = root / DEFAULT_MANIFEST_REL
+    if mp.is_symlink():
+        raise ConstitutionError(f"substrate manifest at {mp} must not be a symlink")
     if mp.is_file():
         try:
             loaded_manifest = json.loads(mp.read_text(encoding="utf-8"))

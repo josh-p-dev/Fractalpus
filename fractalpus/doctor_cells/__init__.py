@@ -11,7 +11,8 @@ from __future__ import annotations
 import importlib
 import pkgutil
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 CheckFn = Callable[..., dict[str, Any]]
 
@@ -49,4 +50,30 @@ def build_check_registry() -> dict[str, CheckFn]:
         return dict(CELL_CHECKS)
 
 
-__all__ = ["CELL_CHECKS", "build_check_registry"]
+from fractalpus.doctor_cells.auto_remediation_engine import (
+    ARCHIVE_DIR_NAME,
+    SUPPORTED_FINDING_KINDS,
+    RemediationAction,
+    RemediationFinding,
+    RemediationPlan,
+    RemediationReceipt,
+    execute_remediation_plan,
+    plan_remediations,
+    remediate_findings,
+    rollback_remediation,
+)
+
+__all__ = [
+    "ARCHIVE_DIR_NAME",
+    "CELL_CHECKS",
+    "SUPPORTED_FINDING_KINDS",
+    "RemediationAction",
+    "RemediationFinding",
+    "RemediationPlan",
+    "RemediationReceipt",
+    "build_check_registry",
+    "execute_remediation_plan",
+    "plan_remediations",
+    "remediate_findings",
+    "rollback_remediation",
+]

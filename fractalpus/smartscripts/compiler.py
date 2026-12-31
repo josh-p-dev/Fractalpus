@@ -254,7 +254,42 @@ class SmartScriptStep:
             if req_key not in data:
                 raise ValueError(f"SmartScriptStep missing required field: {req_key!r}")
         raw_when = data.get("when")
-        when = SkillCondition.from_dict(raw_when) if isinstance(raw_when, dict) else None
+        if raw_when is None:
+            when = None
+        elif isinstance(raw_when, dict):
+            when = SkillCondition.from_dict(raw_when)
+        else:
+            raise ValueError(
+                f"SmartScriptStep.when must be a dict or None, got {type(raw_when).__name__}"
+            )
+        raw_params = data.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = copy.deepcopy(raw_params)
+        else:
+            raise ValueError(
+                f"SmartScriptStep.params must be a dict or None, got {type(raw_params).__name__}"
+            )
+        raw_optional = data.get("optional", False)
+        if not isinstance(raw_optional, bool):
+            raise ValueError(
+                f"SmartScriptStep.optional must be a bool, got {raw_optional!r}"
+            )
+        raw_tiers = data.get("gh_fallback_tiers")
+        if raw_tiers is None:
+            raw_tiers = data.get(_LEGACY_V520_FALLBACK_TIERS_KEY)
+        if raw_tiers is None:
+            gh_fallback_tiers: list[str] = []
+        elif isinstance(raw_tiers, list):
+            gh_fallback_tiers = [
+                _require_non_empty_str(t, f"SmartScriptStep.gh_fallback_tiers[{idx}]")
+                for idx, t in enumerate(raw_tiers)
+            ]
+        else:
+            raise ValueError(
+                f"SmartScriptStep.gh_fallback_tiers must be a list of non-empty str, got {type(raw_tiers).__name__}"
+            )
         raw_exit = data.get("expected_exit_code", 0)
         if type(raw_exit) is not int:
             raise ValueError(
@@ -265,21 +300,14 @@ class SmartScriptStep:
             step_kind=_require_non_empty_str(data["step_kind"], "SmartScriptStep.step_kind"),
             modality=_require_non_empty_str(data["modality"], "SmartScriptStep.modality"),
             action=_require_non_empty_str(data["action"], "SmartScriptStep.action"),
-            params=copy.deepcopy(data.get("params") or {}),
+            params=params,
             expected_exit_code=raw_exit,
             timeout_s=_require_finite_float(data.get("timeout_s", 60.0), "SmartScriptStep.timeout_s", positive=True),
             retry_max=_require_non_neg_int(data.get("retry_max", 0), "SmartScriptStep.retry_max"),
             retry_backoff_s=_require_finite_float(data.get("retry_backoff_s", 0.25), "SmartScriptStep.retry_backoff_s"),
-            optional=bool(data.get("optional", False)),
+            optional=raw_optional,
             when=when,
-            gh_fallback_tiers=[
-                str(t)
-                for t in (
-                    data.get("gh_fallback_tiers")
-                    or data.get(_LEGACY_V520_FALLBACK_TIERS_KEY)
-                    or []
-                )
-            ],
+            gh_fallback_tiers=gh_fallback_tiers,
             avg_latency_ms=_require_finite_float(data.get("avg_latency_ms", 0.0), "SmartScriptStep.avg_latency_ms"),
             avg_tokens_used=_require_non_neg_int(data.get("avg_tokens_used", 0), "SmartScriptStep.avg_tokens_used"),
         )
@@ -580,17 +608,55 @@ class SmartScriptManifest:
             if isinstance(raw_deopt, dict)
             else copy.deepcopy(_DEFAULT_DEOPT_POLICY)
         )
-        steps = [SmartScriptStep.from_dict(s) for s in data.get("steps") or []]
+        raw_steps = data.get("steps")
+        if raw_steps is None:
+            raw_steps = []
+        elif not isinstance(raw_steps, list):
+            raise ValueError(
+                f"SmartScriptManifest.steps must be a list, got {type(raw_steps).__name__}"
+            )
+        steps = [SmartScriptStep.from_dict(s) for s in raw_steps]
         seen_indices: set[int] = set()
         for step in steps:
             if step.step_index in seen_indices:
                 raise ValueError(f"SmartScriptManifest contains duplicate step_index: {step.step_index}")
             seen_indices.add(step.step_index)
+        raw_input_schema = data.get("input_schema")
+        if raw_input_schema is None:
+            raw_input_schema = []
+        elif not isinstance(raw_input_schema, list):
+            raise ValueError(
+                f"SmartScriptManifest.input_schema must be a list, got {type(raw_input_schema).__name__}"
+            )
+        raw_pre = data.get("preconditions")
+        if raw_pre is None:
+            raw_pre = []
+        elif not isinstance(raw_pre, list):
+            raise ValueError(
+                f"SmartScriptManifest.preconditions must be a list, got {type(raw_pre).__name__}"
+            )
+        raw_post = data.get("postconditions")
+        if raw_post is None:
+            raw_post = []
+        elif not isinstance(raw_post, list):
+            raise ValueError(
+                f"SmartScriptManifest.postconditions must be a list, got {type(raw_post).__name__}"
+            )
+        parent_version = (
+            _require_non_neg_int(raw_parent, "SmartScriptManifest.parent_version", minimum=1)
+            if raw_parent is not None
+            else None
+        )
+        commit_point_index = (
+            _require_non_neg_int(raw_commit_pt, "SmartScriptManifest.commit_point_index")
+            if raw_commit_pt is not None
+            else None
+        )
         return cls(
             skill_id=skill_id,
             workflow_name=workflow_name,
             version=version,
-            parent_version=int(raw_parent) if raw_parent is not None else None,
+            parent_version=parent_version,
             heal_reason=str(data.get("heal_reason", "")),
             heal_patch=copy.deepcopy(data.get("heal_patch")),
             schema_version=raw_schema_ver,
@@ -600,13 +666,13 @@ class SmartScriptManifest:
                 data.get("fractalpus_version_compat", DEFAULT_FRACTALPUS_VERSION_COMPAT)
             ),
             auto_reverify_on_upgrade=bool(data.get("auto_reverify_on_upgrade", True)),
-            commit_point_index=int(raw_commit_pt) if raw_commit_pt is not None else None,
+            commit_point_index=commit_point_index,
             deopt_policy=deopt_policy,
-            input_schema=[InputParamSpec.from_dict(s) for s in data.get("input_schema") or []],
+            input_schema=[InputParamSpec.from_dict(s) for s in raw_input_schema],
             input_patterns={str(k): str(v) for k, v in (data.get("input_patterns") or {}).items()},
-            preconditions=[SkillCondition.from_dict(c) for c in data.get("preconditions") or []],
+            preconditions=[SkillCondition.from_dict(c) for c in raw_pre],
             steps=steps,
-            postconditions=[SkillCondition.from_dict(c) for c in data.get("postconditions") or []],
+            postconditions=[SkillCondition.from_dict(c) for c in raw_post],
             source_trajectory_ids=[str(t) for t in data.get("source_trajectory_ids") or []],
             provenance=str(data.get("provenance", "live_execution")),
             verified_run_count=int(data.get("verified_run_count", 0)),
@@ -646,7 +712,18 @@ def validate_step_safety(step: SmartScriptStep) -> tuple[bool, str]:
         return False, f"step {step.step_index}: retry_backoff_s must be finite and >= 0"
     if isinstance(step.avg_latency_ms, bool) or not isinstance(step.avg_latency_ms, (int, float)) or not math.isfinite(float(step.avg_latency_ms)) or float(step.avg_latency_ms) < 0.0:
         return False, f"step {step.step_index}: avg_latency_ms must be finite and >= 0"
-    params = step.params or {}
+    if isinstance(step.step_index, bool) or type(step.step_index) is not int or step.step_index < 0:
+        return False, f"step {step.step_index}: step_index must be a non-negative int"
+    if isinstance(step.retry_max, bool) or type(step.retry_max) is not int or step.retry_max < 0:
+        return False, f"step {step.step_index}: retry_max must be a non-negative int"
+    if isinstance(step.avg_tokens_used, bool) or type(step.avg_tokens_used) is not int or step.avg_tokens_used < 0:
+        return False, f"step {step.step_index}: avg_tokens_used must be a non-negative int"
+    if step.params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(step.params, dict):
+        params = step.params
+    else:
+        return False, f"step {step.step_index}: params must be a dict, got {type(step.params).__name__}"
     if params.get("shell") is True:
         return False, f"step {step.step_index}: shell=True is forbidden"
     if _FORBIDDEN_ACTION_RE.search(step.action or ""):

@@ -53,7 +53,8 @@ class SignatureRingBuffer:
     """Fixed-capacity ring buffer of `(tool, target_hash, error_hash)` signatures."""
 
     def __init__(self, max_size: int = DEFAULT_RING_BUFFER_SIZE) -> None:
-        self.max_size = max(1, int(max_size))
+        raw_size = DEFAULT_RING_BUFFER_SIZE if isinstance(max_size, bool) or not _is_finite_num(max_size) else max_size
+        self.max_size = max(1, int(raw_size))
         self._buf: collections.deque[ToolSignature] = collections.deque(maxlen=self.max_size)
 
     def push(
@@ -88,7 +89,8 @@ class SignatureRingBuffer:
         return sig, count
 
     def detect_loop(self, threshold: int = DEFAULT_LOOP_THRESHOLD) -> dict[str, Any] | None:
-        limit = max(2, int(threshold))
+        raw_thresh = DEFAULT_LOOP_THRESHOLD if isinstance(threshold, bool) or not _is_finite_num(threshold) else threshold
+        limit = max(2, int(raw_thresh))
         sig, count = self.max_repeat_count()
         if sig is not None and count >= limit:
             return {
@@ -188,13 +190,17 @@ def extract_transcript_signatures(
 ) -> SignatureRingBuffer:
     """Populate a `SignatureRingBuffer` from child `transcript.jsonl` and JSON sidecar files."""
     ring = SignatureRingBuffer(max_size=max_size)
+    safe_tail_bytes = 0 if isinstance(tail_bytes, bool) or not _is_finite_num(tail_bytes) else max(0, int(tail_bytes))
+    safe_max_json_bytes = (
+        0 if isinstance(max_json_bytes, bool) or not _is_finite_num(max_json_bytes) else max(0, int(max_json_bytes))
+    )
     offsets = start_offsets or {}
     for raw_path in paths:
         p = pathlib.Path(raw_path)
         if not p.is_file():
             continue
         if p.suffix.lower() == ".json":
-            text = _read_json_sidecar_text(p, max_bytes=max_json_bytes)
+            text = _read_json_sidecar_text(p, max_bytes=safe_max_json_bytes)
             if not text.strip():
                 continue
             try:
@@ -206,8 +212,9 @@ def extract_transcript_signatures(
                 for tool, target, error in _iter_signature_records(item, include_non_errors=include_non_errors):
                     ring.push(tool, target, error)
         else:
-            start_off = int(offsets.get(os.path.normcase(str(p)), 0))
-            text = _read_tail_text(p, tail_bytes=tail_bytes, start_offset=start_off)
+            raw_off = offsets.get(os.path.normcase(str(p)), 0)
+            start_off = 0 if isinstance(raw_off, bool) or not _is_finite_num(raw_off) else max(0, int(raw_off))
+            text = _read_tail_text(p, tail_bytes=safe_tail_bytes, start_offset=start_off)
             if not text.strip():
                 continue
             for line in text.splitlines():
@@ -466,6 +473,30 @@ def evaluate_stall_idle(
             nonblocking=nonblocking,
         )
         return None
+    if float(now_ts) < 0 or float(last_progress_ts) < 0:
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_idle",
+            consumer_id="supervisor.stall_idle_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_idle",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state},
+            after={"event": None, "reason": "negative_timestamp"},
+            nonblocking=nonblocking,
+        )
+        return None
+    if not _is_finite_num(stall_seconds) or float(stall_seconds) < 0:
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_idle",
+            consumer_id="supervisor.stall_idle_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_idle",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state},
+            after={"event": None, "reason": "invalid_stall_seconds"},
+            nonblocking=nonblocking,
+        )
+        return None
     idle_for = max(0.0, float(now_ts) - float(last_progress_ts))
     threshold = max(0.0, float(stall_seconds))
     if idle_for < threshold:
@@ -568,6 +599,30 @@ def evaluate_stall_subtree(
             nonblocking=nonblocking,
         )
         return None
+    if float(now_ts) < 0 or float(last_subtree_progress_ts) < 0:
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_subtree",
+            consumer_id="supervisor.stall_subtree_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_subtree",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state},
+            after={"event": None, "reason": "negative_timestamp"},
+            nonblocking=nonblocking,
+        )
+        return None
+    if not _is_finite_num(stall_seconds) or float(stall_seconds) < 0:
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_subtree",
+            consumer_id="supervisor.stall_subtree_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_subtree",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state},
+            after={"event": None, "reason": "invalid_stall_seconds"},
+            nonblocking=nonblocking,
+        )
+        return None
     idle_age_s = max(0.0, float(now_ts) - float(last_subtree_progress_ts))
     threshold = max(0.0, float(stall_seconds))
     if idle_age_s < threshold:
@@ -591,7 +646,7 @@ def evaluate_stall_subtree(
         known = [
             (float(member_mtimes[d]), -idx, d)
             for idx, d in enumerate(active_desc)
-            if member_mtimes.get(d) is not None
+            if _is_finite_num(member_mtimes.get(d)) and float(member_mtimes[d]) >= 0
         ]
         offending_cid = min(known)[2] if known else active_desc[-1]
     else:
@@ -962,7 +1017,11 @@ class ZeroPollStallDetector:
     ) -> None:
         self.slot = str(slot)
         self.cid = str(cid)
-        self.stall_seconds = float(stall_seconds)
+        self.stall_seconds = (
+            float(stall_seconds)
+            if _is_finite_num(stall_seconds) and float(stall_seconds) >= 0
+            else float(DEFAULT_STALL_SECONDS)
+        )
         self.last_progress_ts = time.time() if last_progress_ts is None else float(last_progress_ts)
         self.last_detail: str = ""
         self.last_event_kind: str = ""
@@ -980,7 +1039,7 @@ class ZeroPollStallDetector:
     def notify_progress(self, now_ts: float | None = None, *, detail: str = "") -> None:
         ts = time.time() if now_ts is None else float(now_ts)
         with self._lock:
-            if _is_finite_num(ts) and (
+            if _is_finite_num(ts) and ts >= 0 and (
                 not _is_finite_num(self.last_progress_ts) or ts >= self.last_progress_ts
             ):
                 self.last_progress_ts = ts
@@ -991,7 +1050,8 @@ class ZeroPollStallDetector:
         ts = time.time() if now_ts is None else float(now_ts)
         with self._lock:
             self.last_event_kind = str(event_kind)
-            self.last_event_ts = ts
+            if _is_finite_num(ts) and ts >= 0:
+                self.last_event_ts = ts
         self._event.set()
 
     def wait_for_event(self, timeout_s: float | None = None) -> bool:
@@ -1110,6 +1170,8 @@ def evaluate_and_rescue_stalled_daemon(
                 effective_pid = read_pid_fn()
             except Exception:
                 effective_pid = None
+    if isinstance(effective_pid, bool) or not isinstance(effective_pid, int) or effective_pid <= 0:
+        effective_pid = None
 
     dead_detected = bool(force_dead_check)
     if not dead_detected and effective_pid is not None and inspector is not None:

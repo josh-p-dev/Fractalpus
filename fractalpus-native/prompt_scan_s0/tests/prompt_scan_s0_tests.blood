@@ -159,3 +159,80 @@ test "json request parsing for scan and self_test" {
         assert(bad is .None)
     }
 }
+
+pub fn test_boundary_empty_and_whitespace() -> u8 needs { std.sys.Random } {
+    let r_empty = scan_text("")
+    if (!r_empty.ok) { return 1u8 }
+    if (r_empty.prompts.len() != 0) { return 2u8 }
+    if (r_empty.bare_slash_commands.len() != 0) { return 3u8 }
+    if (r_empty.dual_surface_commands.len() != 0) { return 4u8 }
+    if (r_empty.fenced_blocks_skipped != 0) { return 5u8 }
+
+    let r_ws = scan_text("   \t\r\n  \n")
+    if (!r_ws.ok) { return 6u8 }
+    if (r_ws.prompts.len() != 0) { return 7u8 }
+    if (r_ws.bare_slash_commands.len() != 0) { return 8u8 }
+    if (r_ws.dual_surface_commands.len() != 0) { return 9u8 }
+    0u8
+}
+
+test "boundary empty and whitespace inputs" {
+    provide { std.sys.Host } {
+        assert(test_boundary_empty_and_whitespace() == 0u8)
+    }
+}
+
+pub fn test_boundary_email_and_identifier_prefixes() -> u8 needs { std.sys.Random } {
+    let resp = scan_text("user@prompt:Nope foo_@prompt:Nope2 bar-@prompt:Nope3 123@prompt:Nope4 @prompt:Valid")
+    if (!resp.ok) { return 1u8 }
+    if (resp.prompts.len() != 1) { return 2u8 }
+    if (resp.prompts[0].name != "Valid") { return 3u8 }
+    0u8
+}
+
+test "boundary email and identifier prefixes do not match prompts" {
+    provide { std.sys.Host } {
+        assert(test_boundary_email_and_identifier_prefixes() == 0u8)
+    }
+}
+
+pub fn test_boundary_unicode_and_unclosed_fence() -> u8 needs { std.sys.Random } {
+    let resp = scan_text("prefix \u{4E2D}\u{6587} @prompt:Alpha\n```\n@prompt:HiddenInsideUnclosed\n/hidden\n")
+    if (!resp.ok) { return 1u8 }
+    if (resp.prompts.len() != 1) { return 2u8 }
+    if (resp.prompts[0].name != "Alpha") { return 3u8 }
+    if (resp.fenced_blocks_skipped != 1) { return 4u8 }
+    if (resp.bare_slash_commands.len() != 0) { return 5u8 }
+    0u8
+}
+
+test "boundary unicode prefix and unclosed fenced code block" {
+    provide { std.sys.Host } {
+        assert(test_boundary_unicode_and_unclosed_fence() == 0u8)
+    }
+}
+
+pub fn test_malformed_json_and_missing_fields() -> u8 {
+    if (parse_request_json("") is .Some(_)) { return 1u8 }
+    if (parse_request_json("[]") is .Some(_)) { return 2u8 }
+    if (parse_request_json("null") is .Some(_)) { return 3u8 }
+    if (parse_request_json("{\"op\":123}") is .Some(_)) { return 4u8 }
+    0u8
+}
+
+test "malformed json and empty payload fail closed" {
+    assert(test_malformed_json_and_missing_fields() == 0u8)
+}
+
+pub fn test_cli_unknown_flag_and_invalid_input_path() -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args: Vec<str> = ["--input", "__nonexistent_wd3_prompt_scan_input__.json"]
+    let code = run_cli_args(args.view_of())
+    if (code == 0u8) { return 1u8 }
+    0u8
+}
+
+test "cli fails closed on missing input file" {
+    provide { std.sys.Host } {
+        assert(test_cli_unknown_flag_and_invalid_input_path() == 0u8)
+    }
+}

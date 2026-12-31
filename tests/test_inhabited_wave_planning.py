@@ -427,8 +427,8 @@ def test_cmd_launch_skips_voi_rejected_scout_and_binds_pre_dispatch_context(
     assert captured_rpc[0]["title"] == "[L0] Shift 64"
 
     prompt = captured_rpc[0]["prompt"][0]["text"]
-    # Char index 0 MUST remain literal "/goal "
-    assert prompt.index("/goal ") == 0
+    # Char index 0 MUST remain canonical "[goal](slashCommand;goal) "
+    assert prompt.index("[goal](slashCommand;goal) ") == 0
     # All 5 pre-dispatch signals altered the dispatched prompt BEFORE RPC send
     assert "OV64" in prompt
     assert "AST Conflict Cones" in prompt
@@ -670,13 +670,13 @@ def test_pre_dispatch_overlay_firewall_and_l0_receipt_honesty(
     assert rc == 0
     assert len(captured) == 1
     rpc_prompt = captured[0]["prompt"][0]["text"]
-    assert rpc_prompt.startswith("/goal EXPLICIT_GOAL_OVERRIDE_65")
+    assert rpc_prompt.startswith("[goal](slashCommand;goal) EXPLICIT_GOAL_OVERRIDE_65")
     assert "X" * 100 not in rpc_prompt
 
     receipt = json.loads((tmp_path / "out_rot" / "L0StartupReceipt.json").read_text(encoding="utf-8"))
     # Prompt SHA-256 matches exact final RPC payload byte-for-byte
     assert receipt["prompt_sha256"] == hashlib.sha256(rpc_prompt.encode("utf-8")).hexdigest()
-    assert receipt["l0_goal_line_1"] == "/goal EXPLICIT_GOAL_OVERRIDE_65"
+    assert receipt["l0_goal_line_1"] == "[goal](slashCommand;goal) EXPLICIT_GOAL_OVERRIDE_65"
     # Predecessor retirement failure is reported honestly (never claimed retired)
     assert receipt["retired_old_cid"] == ""
     assert receipt["predecessor_retirement"]["ok"] is False

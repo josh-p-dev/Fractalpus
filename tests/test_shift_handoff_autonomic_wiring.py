@@ -451,7 +451,7 @@ def test_cmd_launch_one_impl_injects_full_synthesized_handoff_and_preserves_goal
 
     combined = captured_brief.get("new", "")
     assert combined, "Expected _cmd_launch_one_impl to build combined brief with handoff"
-    assert combined.startswith("/goal "), f"Leading /goal was lost: {combined[:40]!r}"
+    assert combined.startswith(("[goal](slashCommand;goal) ", "/goal ")), f"Leading /goal was lost: {combined[:40]!r}"
     assert d1 in combined
     assert d125 in combined
     assert len(combined.splitlines()) > 120
@@ -528,7 +528,7 @@ def test_cmd_launch_one_impl_injects_full_explicit_handoff_file(
         bus_launch._cmd_launch_one_impl(args, ob=ob)
 
     combined = captured_brief.get("new", "")
-    assert combined.startswith("/goal ")
+    assert combined.startswith(("[goal](slashCommand;goal) ", "/goal "))
     assert d1 in combined
     assert d125 in combined
     assert len(combined.splitlines()) > 120

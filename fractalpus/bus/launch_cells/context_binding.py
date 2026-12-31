@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.slash_command_format import parse_leading_slash_command
 
 
 def _build_smartscripts_cheat_card(
@@ -463,5 +464,11 @@ def _bind_pre_dispatch_context(
         meta["triad_briefing_engine"] = "s0_compact"
 
     meta["prompt_sha256_pre_dispatch"] = hashlib.sha256(bound_prompt.encode("utf-8")).hexdigest()
-    meta["goal_at_char_zero"] = bound_prompt.startswith("/goal ") if norm_bus_lvl == "l0" else False
+    first_line = bound_prompt.splitlines()[0] if bound_prompt else ""
+    leading_cmd, _ = parse_leading_slash_command(first_line)
+    meta["goal_at_char_zero"] = (
+        bool(first_line) and not first_line[0].isspace() and leading_cmd == "goal"
+        if norm_bus_lvl == "l0"
+        else False
+    )
     return bound_prompt, meta, effective_overlay, auto_overlay_id

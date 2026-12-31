@@ -106,7 +106,7 @@ def test_launch_one_l0_with_goal_defaults_slot_title_and_bypasses_fast_spawn(
     assert captured["allow_l0"] is True
     assert captured["title"] == "[L0] Ship feature X"
     prompt_text = str(captured["prompt_text"])
-    assert prompt_text.startswith("/goal ")
+    assert prompt_text.startswith("[goal](slashCommand;goal) ")
     assert "Ship feature X" in prompt_text
 
 

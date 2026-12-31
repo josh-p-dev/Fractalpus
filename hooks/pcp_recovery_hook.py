@@ -1989,6 +1989,324 @@ def _build_and_record_capability_hints(
         return ""
 
 
+HUMAN_PCP_ANCHOR_SCHEMA_VERSION = 1
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _human_pcp_anchor_path(
+    *,
+    repo_root: Path | None = None,
+    conversation_id: str | None = None,
+    artifact_dir: Path | None = None,
+    scope: str = "conversation",
+) -> Path | None:
+    """Return the canonical path for a human PCP anchor file."""
+    eff_scope = (scope or "conversation").strip().lower()
+    if repo_root is not None:
+        root = Path(repo_root)
+        if eff_scope == "repo":
+            return root / ".ops" / "pcp_anchor.json"
+        if conversation_id:
+            return root / ".ops" / "pcp_anchors" / f"{_safe_cid(conversation_id)}.json"
+        return root / ".ops" / "pcp_anchor.json"
+    if artifact_dir is not None:
+        return Path(artifact_dir) / ".pcp_human_anchor.json"
+    return None
+
+
+def _human_pcp_candidate_paths(
+    *,
+    repo_root: Path | None = None,
+    conversation_id: str | None = None,
+    artifact_dir: Path | None = None,
+) -> list[tuple[str, Path]]:
+    """Return ordered `(scope, path)` candidates: conversation > repo-default > artifact fallback."""
+    candidates: list[tuple[str, Path]] = []
+    if repo_root is not None:
+        root = Path(repo_root)
+        if conversation_id:
+            candidates.append(("conversation", root / ".ops" / "pcp_anchors" / f"{_safe_cid(conversation_id)}.json"))
+        candidates.append(("repo", root / ".ops" / "pcp_anchor.json"))
+    elif artifact_dir is not None:
+        candidates.append(("conversation", Path(artifact_dir) / ".pcp_human_anchor.json"))
+    return candidates
+
+
+def _read_human_pcp_anchor_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def arm_human_pcp_anchor(
+    *,
+    repo_root: Path | None = None,
+    conversation_id: str | None = None,
+    artifact_dir: Path | None = None,
+    scope: str = "conversation",
+    prompt_ref: str | None = None,
+    inline_text: str | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Arm (create or overwrite) a human post-compaction anchor atomically on disk."""
+    eff_scope = (scope or "conversation").strip().lower()
+    if eff_scope not in ("conversation", "repo"):
+        eff_scope = "conversation"
+    if eff_scope == "conversation" and not conversation_id and repo_root is not None:
+        eff_scope = "repo"
+    target = _human_pcp_anchor_path(
+        repo_root=repo_root,
+        conversation_id=conversation_id,
+        artifact_dir=artifact_dir,
+        scope=eff_scope,
+    )
+    if target is None:
+        raise ValueError("Cannot arm human PCP anchor without repo_root or artifact_dir")
+
+    now = _utc_now_iso()
+    clean_ref = prompt_ref.strip() if isinstance(prompt_ref, str) and prompt_ref.strip() else None
+    clean_inline = inline_text.strip() if isinstance(inline_text, str) and inline_text.strip() else None
+    if clean_ref and clean_ref.lower().startswith("@prompt:"):
+        clean_ref = clean_ref.split(":", 1)[1].strip() or None
+
+    doc: dict[str, Any] = {
+        "schema_version": HUMAN_PCP_ANCHOR_SCHEMA_VERSION,
+        "scope": eff_scope,
+        "conversation_id": conversation_id if (conversation_id and eff_scope == "conversation") else None,
+        "active": True,
+        "paused": False,
+        "prompt_ref": clean_ref,
+        "inline_text": clean_inline,
+        "compactions_survived": 0,
+        "armed_at": now,
+        "updated_at": now,
+        "last_injected_at": None,
+    }
+    _atomic_write_json(target, doc)
+    return target, doc
+
+
+def load_human_pcp_anchor(
+    *,
+    repo_root: Path | None = None,
+    conversation_id: str | None = None,
+    artifact_dir: Path | None = None,
+    scope: str | None = None,
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """Load the effective human PCP anchor (conversation > repo-default > artifact fallback)."""
+    if scope is not None:
+        target = _human_pcp_anchor_path(
+            repo_root=repo_root,
+            conversation_id=conversation_id,
+            artifact_dir=artifact_dir,
+            scope=scope,
+        )
+        if target is None:
+            return None, None
+        doc = _read_human_pcp_anchor_file(target)
+        return (target, doc) if doc is not None else (None, None)
+
+    for _cand_scope, path in _human_pcp_candidate_paths(
+        repo_root=repo_root,
+        conversation_id=conversation_id,
+        artifact_dir=artifact_dir,
+    ):
+        doc = _read_human_pcp_anchor_file(path)
+        if doc is not None:
+            return path, doc
+    return None, None
+
+
+def set_human_pcp_paused(
+    paused: bool,
+    *,
+    repo_root: Path | None = None,
+    conversation_id: str | None = None,
+    artifact_dir: Path | None = None,
+    scope: str | None = None,
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """Pause or resume an existing human PCP anchor atomically."""
+    path, doc = load_human_pcp_anchor(
+        repo_root=repo_root,
+        conversation_id=conversation_id,
+        artifact_dir=artifact_dir,
+        scope=scope,
+    )
+    if path is None or doc is None:
+        return None, None
+    updated = dict(doc)
+    updated["paused"] = bool(paused)
+    updated["updated_at"] = _utc_now_iso()
+    _atomic_write_json(path, updated)
+    return path, updated
+
+
+def clear_human_pcp_anchor(
+    *,
+    repo_root: Path | None = None,
+    conversation_id: str | None = None,
+    artifact_dir: Path | None = None,
+    scope: str | None = None,
+) -> bool:
+    """Remove the target (or effective) human PCP anchor file if it exists."""
+    if scope is not None:
+        target = _human_pcp_anchor_path(
+            repo_root=repo_root,
+            conversation_id=conversation_id,
+            artifact_dir=artifact_dir,
+            scope=scope,
+        )
+        if target is None or not target.is_file():
+            return False
+        target.unlink(missing_ok=True)
+        return True
+
+    path, _doc = load_human_pcp_anchor(
+        repo_root=repo_root,
+        conversation_id=conversation_id,
+        artifact_dir=artifact_dir,
+    )
+    if path is None or not path.is_file():
+        return False
+    path.unlink(missing_ok=True)
+    return True
+
+
+def _resolve_prompt_ref_text(prompt_ref: str, repo_root: Path | None = None) -> str:
+    """Resolve `@prompt:<Name>` via PV-1 PromptVault if available, else local fallback."""
+    name = prompt_ref.strip()
+    if name.lower().startswith("@prompt:"):
+        name = name.split(":", 1)[1].strip()
+    if not name:
+        return ""
+
+    # 1. Dynamic PV-1 PromptVault integration (when merged/available)
+    try:
+        from fractalpus.prompts.vault import PromptVault  # type: ignore[import-not-found]
+
+        try:
+            vault = PromptVault(repo_root=repo_root) if repo_root is not None else PromptVault()
+        except TypeError:
+            vault = PromptVault()
+        for meth_name in ("resolve", "get_text", "get", "load"):
+            meth = getattr(vault, meth_name, None)
+            if not callable(meth):
+                continue
+            try:
+                res = meth(name)
+            except (OSError, KeyError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+                _warn_degraded(f"prompt_vault.{meth_name}", exc)
+                continue
+            if isinstance(res, str) and res.strip():
+                return res.strip()
+            if isinstance(res, dict):
+                for key in ("content", "text", "body", "prompt"):
+                    val = res.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    except ImportError:
+        pass
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        _warn_degraded("prompt_vault.resolve", exc)
+
+    # 2. Standalone fallback: <repo>/.ops/prompts/<Name>.md|.txt and ~/.config/fractalpus/prompts/<Name>.md|.txt
+    search_dirs: list[Path] = []
+    if repo_root is not None:
+        search_dirs.append(Path(repo_root) / ".ops" / "prompts")
+    search_dirs.append(Path.home() / ".config" / "fractalpus" / "prompts")
+
+    target_lower = name.lower()
+    for base_dir in search_dirs:
+        if not base_dir.is_dir():
+            continue
+        for ext in (".md", ".txt"):
+            exact = base_dir / f"{name}{ext}"
+            if exact.is_file():
+                try:
+                    return exact.read_text(encoding="utf-8-sig").strip()
+                except OSError:
+                    pass
+        try:
+            for entry in sorted(base_dir.iterdir()):
+                if not entry.is_file():
+                    continue
+                if entry.suffix.lower() not in (".md", ".txt"):
+                    continue
+                if entry.stem.lower() == target_lower:
+                    try:
+                        return entry.read_text(encoding="utf-8-sig").strip()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return ""
+
+
+def resolve_human_pcp_anchor_text(
+    anchor: dict[str, Any] | None,
+    *,
+    repo_root: Path | None = None,
+) -> str:
+    """Resolve the combined text for a human PCP anchor (expanding `prompt_ref` if set)."""
+    if not isinstance(anchor, dict):
+        return ""
+    if not anchor.get("active", False) or anchor.get("paused", False):
+        return ""
+    parts: list[str] = []
+    prompt_ref = anchor.get("prompt_ref")
+    if isinstance(prompt_ref, str) and prompt_ref.strip():
+        resolved_ref = _resolve_prompt_ref_text(prompt_ref, repo_root=repo_root)
+        if resolved_ref:
+            parts.append(resolved_ref)
+        else:
+            parts.append(f"@prompt:{prompt_ref.strip()}")
+    inline_text = anchor.get("inline_text")
+    if isinstance(inline_text, str) and inline_text.strip():
+        parts.append(inline_text.strip())
+    return "\n\n".join(parts)
+
+
+def _consume_human_pcp_anchor_for_compaction(
+    *,
+    repo_root: Path | None,
+    conversation_id: str,
+    artifact_dir: Path | None,
+) -> str:
+    """If an active non-paused human anchor exists, increment its counter and return formatted block."""
+    path, doc = load_human_pcp_anchor(
+        repo_root=repo_root,
+        conversation_id=conversation_id or None,
+        artifact_dir=artifact_dir,
+    )
+    if path is None or doc is None:
+        return ""
+    if not doc.get("active", False) or doc.get("paused", False):
+        return ""
+    body = resolve_human_pcp_anchor_text(doc, repo_root=repo_root)
+    if not body:
+        return ""
+
+    now = _utc_now_iso()
+    survived = _sanitize_nonneg_int(doc.get("compactions_survived"), 0) + 1
+    updated = dict(doc)
+    updated["compactions_survived"] = survived
+    updated["last_injected_at"] = now
+    updated["updated_at"] = now
+    try:
+        _atomic_write_json(path, updated)
+    except OSError as exc:
+        _warn_degraded("human_pcp_anchor.write", exc)
+
+    scope_label = str(doc.get("scope") or "conversation")
+    return f"## [HUMAN PCP ANCHOR | scope={scope_label} | compactions_survived={survived}]\n{body}"
+
+
 def format_rotation_health_pointer(ws_root: Path | None, *, max_chars: int = 260) -> str:
     """Return a crisp fail-open (<5ms, pure stdlib) rotation health pointer for board & autopilot."""
     board_part = "missing"
@@ -2161,18 +2479,23 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
             else ""
         )
         ghost_hands_hint = build_ghost_hands_readiness_hint(ws_root)
+        human_pcp_block = _consume_human_pcp_anchor_for_compaction(
+            repo_root=ws_root,
+            conversation_id=conv_id,
+            artifact_dir=art_path,
+        )
         task_ctx = str(card.get("slot") or card.get("role") or conv_id) if isinstance(card, dict) else conv_id
         trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
         if rendered["rotation_triggered"]:
             rotation_pointer = format_rotation_health_pointer(ws_root)
             anchor_block = "\n\n".join(
-                part for part in (rotation_pointer, portfolio_anchor, ghost_hands_hint, trail) if part
+                part for part in (human_pcp_block, rotation_pointer, portfolio_anchor, ghost_hands_hint, trail) if part
             )
         else:
             portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=task_ctx)
             cap_hints = _build_and_record_capability_hints(ws_root, conv_id, newest_id, task_ctx, state)
             anchor_block = "\n\n".join(
-                part for part in (portfolio_anchor, ghost_hands_hint, portal_reflex_hint, cap_hints, trail) if part
+                part for part in (human_pcp_block, portfolio_anchor, ghost_hands_hint, portal_reflex_hint, cap_hints, trail) if part
             )
         final_text = _append_compaction_trail(rendered["text"], anchor_block, max_pcp_chars)
 

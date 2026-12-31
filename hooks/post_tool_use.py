@@ -1261,6 +1261,30 @@ def _dispatch_optional_tool_output_filter(payload: dict[str, Any]) -> dict[str, 
                                 }
                             }
                         )
+                    elif harness == _env.Harness.ANTIGRAVITY:
+                        try:
+                            ws_root = _resolve_workspace_root_from_payload(payload)
+                            if ws_root is not None and not _is_plugin_install_dir(ws_root):
+                                comp_mod = _load_script_module(
+                                    "composition_reflex_hook",
+                                    directory=Path(__file__).resolve().parent,
+                                )
+                                append_notice = getattr(comp_mod, "_append_pending_notice_locked", None)
+                                if callable(append_notice):
+                                    append_notice(
+                                        ws_root,
+                                        {
+                                            "portal_id": "post-tool-use-spool-receipt",
+                                            "summary": card_text,
+                                            "advisory": card_text,
+                                            "source": "post_tool_use_spool_filter",
+                                            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                        },
+                                        replace_by_key=None,
+                                    )
+                        except Exception:  # noqa: BLE001
+                            pass
+                        _env.emit_response({})
                     else:
                         _env.emit_response({"systemMessage": card_text})
                 return dict(result)

@@ -1317,9 +1317,27 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
                                 "inject_steps_count": len(inject_steps),
                             },
                         )
+                    advisory_parts = [p for p in (merged_sm, merged_ac) if p]
+                    if advisory_parts:
+                        advisory_text = "\n".join(advisory_parts)
+                        comp_mod = _load_sibling_module("composition_reflex_hook")
+                        append_notice = getattr(comp_mod, "_append_pending_notice_locked", None)
+                        if callable(append_notice):
+                            append_notice(
+                                repo_root,
+                                {
+                                    "portal_id": f"post-tool-use-{tool_lower or 'tool'}",
+                                    "summary": advisory_text,
+                                    "advisory": advisory_text,
+                                    "source": "post_tool_use_dispatcher",
+                                    "tool": tool_lower,
+                                    "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                },
+                                replace_by_key=None,
+                            )
             except Exception:
                 pass
-        return env.sanitize_antigravity_hook_response(resp)
+        return {}
     return resp
 
 

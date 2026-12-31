@@ -20,7 +20,7 @@
       <p>Paste the <strong>Step 1</strong> install prompt below to get started in 30 seconds. Once installed, type <strong><code>/fractalpus</code></strong> in any Antigravity chat.</p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.21.5" src="https://img.shields.io/badge/version-5.21.5-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+        <img alt="Version: 5.21.6" src="https://img.shields.io/badge/version-5.21.6-7e22ce?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
       </p>
@@ -170,7 +170,7 @@ vision.
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.5/fractalpus-5.21.5-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.6/fractalpus-5.21.6-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
 fractalpus doctor                   # verify hooks, rules, and environment health
@@ -322,12 +322,12 @@ to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.21.5` | `pyproject.toml` |
-| **Top-Level CLI Commands** | `256` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
+| **Version** | `v5.21.6` | `pyproject.toml` |
+| **Top-Level CLI Commands** | `209` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `39` (`21` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `77` | `scripts/*.py` |
-| **Core Python Modules** | `1752` | `fractalpus/**/*.py` |
+| **Live Scripts** | `79` | `scripts/*.py` |
+| **Core Python Modules** | `1494` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `52` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
@@ -351,7 +351,7 @@ to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
 
 </details>
 
-Full CLI inventory (256 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
+Full CLI inventory (209 commands): see [`llms.txt`](llms.txt) and [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:END -->
 
 </details>

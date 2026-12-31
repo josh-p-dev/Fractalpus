@@ -340,6 +340,13 @@ class DesktopPoolTelemetryGuard:
             self._seats[snapshot.seat_id] = snapshot
         return snapshot
 
+    def remove_seat(self, seat_id: str) -> bool:
+        """Remove a torn-down or reaped seat snapshot to prevent unbounded telemetry retention."""
+        if not isinstance(seat_id, str) or not seat_id.strip():
+            return False
+        with self._lock:
+            return self._seats.pop(seat_id.strip(), None) is not None
+
     def record_focus_event(
         self,
         *,

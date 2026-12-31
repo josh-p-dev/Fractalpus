@@ -643,8 +643,8 @@ def _metric_live_cost_latency_governor(ops_dir: Path) -> dict[str, Any]:
         "hosted_jev_provenance": {
             "observed": jev_count > 0,
             "count": jev_count,
-            "models": jev_models,
-            "provenances": jev_provenances,
+            "models": sorted(jev_models),
+            "provenances": sorted(jev_provenances),
             "local_only_claimed": False,
         },
         "samples": len(live_receipts),
@@ -1005,7 +1005,7 @@ def _collect_velocity_metrics(
             "window_hours": round(window_hours, 4) if window_hours is not None else None,
             "data_status": data_status,
         },
-        missing_fields,
+        sorted(set(missing_fields)),
     )
 
 

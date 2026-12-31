@@ -225,7 +225,8 @@ def _rel_posix(path: Path, repo_root: Path) -> str:
     try:
         return path.resolve().relative_to(repo_root.resolve()).as_posix()
     except ValueError:
-        return path.as_posix()
+        # Never leak raw absolute host paths in serialized reports.
+        return path.name
 
 
 def discover_blood_crates(repo_root: Path | str) -> list[dict[str, Any]]:
@@ -475,7 +476,7 @@ def _aggregate_ledger(ledger_path: Path) -> tuple[bool, dict[str, dict[str, Any]
             },
             "speedup_factor": speedup,
             "total_saved_ms": round(b["saved_ms_total"], 3),
-            "fallback_reasons": dict(b["fallback_reasons"]),
+            "fallback_reasons": dict(sorted(b["fallback_reasons"].items())),
             "consecutive_degraded": b["consecutive_degraded"],
             "rss_savings_mb": rss_savings_mb,
             "observed_binary_sha256s": sorted(b["observed_binary_shas"]),

@@ -32,12 +32,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.ghost_hands.seat_runtime import (
     CanonLawViolationError,
     CapturedFrame,
     SeatSurface,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ImportError:
+    MODEL_SLUG_JEV_1_16_0 = HOSTED_JEV_MODEL_ID
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _FORBIDDEN_AX_ACTIONS: frozenset[str] = frozenset(

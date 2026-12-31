@@ -7,13 +7,13 @@ machine paths, emails, or IP patterns.
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-import json
-import os
 from pathlib import Path
-import re
 from typing import Any
 
 from fractalpus.merkle_provenance import (
@@ -34,12 +34,12 @@ from .schema import (
 )
 
 __all__ = [
-    "find_privacy_leaks",
-    "scrub_text",
-    "scrub_structure",
     "attach_cartridge_merkle_proofs",
-    "sign_cartridge",
     "export_cartridge",
+    "find_privacy_leaks",
+    "scrub_structure",
+    "scrub_text",
+    "sign_cartridge",
 ]
 
 _PLACEHOLDER_VALUES: frozenset[str] = frozenset(
@@ -75,7 +75,7 @@ def _emit_cartridge_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     organ_id = "fractalpus.cartridges.packager"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -111,7 +111,7 @@ def _emit_cartridge_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -357,9 +357,7 @@ def _is_ignorable_secret_value(val: str) -> bool:
     lower = stripped.lower()
     if lower in _PLACEHOLDER_VALUES:
         return True
-    if lower.startswith("your_") or lower.startswith("example_"):
-        return True
-    return False
+    return lower.startswith(("your_", "example_"))
 
 
 def _apply_rule(
@@ -784,6 +782,7 @@ def export_cartridge(
     ed25519_signer: Callable[[bytes], bytes] | None = None,
     attach_merkle: bool = False,
     ast_witnesses: Sequence[Mapping[str, Any]] = (),
+    portable_project_out: Path | str | None = None,
 ) -> CartridgeV1:
     """Harvest, privacy-scrub, seal, write, and self-verify a portable domain cartridge."""
     root = Path(repo_root)
@@ -836,6 +835,12 @@ def export_cartridge(
     scrubbed_version, rep_ver = scrub_text(str(version).strip() or "1.0.0")
     reports.append(rep_ver)
 
+    from .portable_packager import (
+        build_portable_hygiene_summary,
+        export_portable_cartridge,
+    )
+
+    portable_summary = build_portable_hygiene_summary(root)
     raw_provenance: dict[str, Any] = {
         "schema_version": CARTRIDGE_SCHEMA_VERSION,
         "source_type": "fractalpus_ops_export",
@@ -845,7 +850,22 @@ def export_cartridge(
             "smartscripts": len(smartscripts),
             "invariant_probes": len(probes),
         },
+        "portable_project_summary": portable_summary,
     }
+    if portable_project_out is not None:
+        portable_receipt = export_portable_cartridge(
+            root,
+            portable_project_out,
+            name=scrubbed_name,
+            version=scrubbed_version,
+        )
+        raw_provenance["portable_project_export"] = {
+            "manifest_sha256": portable_receipt.manifest_sha256,
+            "bundle_sha256": portable_receipt.bundle_sha256,
+            "files_exported": portable_receipt.files_exported,
+            "files_blocked_count": len(portable_receipt.files_blocked),
+            "redactions_count": portable_receipt.redactions_count,
+        }
     scrubbed_provenance, rep_prov = scrub_structure(raw_provenance)
     reports.append(rep_prov)
 

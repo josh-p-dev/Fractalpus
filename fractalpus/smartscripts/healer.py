@@ -419,6 +419,7 @@ def _extract_help_flags_for_argv(
     argv: Sequence[str],
     *,
     cwd: Path | None = None,
+    timeout_s: float = 15.0,
 ) -> set[str]:
     """Query ``--help`` for safe known CLIs to discover valid long flags."""
     if not argv:
@@ -440,6 +441,8 @@ def _extract_help_flags_for_argv(
             break
         prefix.append(tok)
         idx += 1
+    raw_timeout = float(timeout_s)
+    safe_timeout = raw_timeout if math.isfinite(raw_timeout) and raw_timeout > 0.0 else 15.0
     try:
         proc = subprocess.run(
             [*prefix, "--help"],
@@ -449,7 +452,7 @@ def _extract_help_flags_for_argv(
             encoding="utf-8",
             errors="replace",
             shell=False,
-            timeout=5.0,
+            timeout=safe_timeout,
             **windows_silent_subprocess_kwargs(),
         )
         help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -1564,7 +1567,13 @@ class SelfHealingEngine:
                 postcondition_violations=violations,
             )
 
-        if not any("baseline_tokens" in output for output in step_outputs):
+        if not any(
+            isinstance(output, dict)
+            and "baseline_tokens" in output
+            and not output.get("skipped")
+            and bool(output.get("succeeded", False))
+            for output in step_outputs
+        ):
             return HealResult(healed=False, error_message="no_live_steps_executed", tokens_used=total_tokens)
 
         # Activation replaces active.json, so serialize minting + health reset +

@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -139,6 +140,13 @@ def validate_canary_pass_gate(
             return False, "out_of_range:error_rate"
         if er_f > float(max_error_rate):
             return False, f"error_rate_above_threshold:{er_f}>{float(max_error_rate)}"
+
+    if (
+        "pass_rate" in metrics
+        and "error_rate" in metrics
+        and float(metrics["pass_rate"]) + float(metrics["error_rate"]) > 1.0 + 1e-9
+    ):
+        return False, "inconsistent_rates:pass_rate+error_rate>1.0"
 
     return True, "ok"
 
@@ -1304,19 +1312,24 @@ class SmartScriptCanary:
                 dry_run_error = plan_err
         else:
             supports_preview = _manifest_supports_preview(manifest)
-            probe_receipt = runtime.run(
-                skill_id,
-                probe_inputs,
-                version=prev_version,
-                dry_run=not supports_preview,
-                auto_heal=False,
-                repo_root=self.repo_root,
-            )
-            dry_run_passed = bool(probe_receipt.success)
-            if dry_run_passed and supports_preview:
-                live_preview_executed = True
-            elif not dry_run_passed:
-                dry_run_error = str(probe_receipt.fallback_reason or "unknown")
+            try:
+                probe_receipt = runtime.run(
+                    skill_id,
+                    probe_inputs,
+                    version=prev_version,
+                    dry_run=not supports_preview,
+                    auto_heal=False,
+                    repo_root=self.repo_root,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                dry_run_passed = False
+                dry_run_error = f"{type(exc).__name__}: {exc}"
+            else:
+                dry_run_passed = bool(probe_receipt.success)
+                if dry_run_passed and supports_preview:
+                    live_preview_executed = True
+                elif not dry_run_passed:
+                    dry_run_error = str(probe_receipt.fallback_reason or "unknown")
 
         last_failure_class = str(health.get("last_failure_class") or "").strip().upper()
         transient_or_cooling = (

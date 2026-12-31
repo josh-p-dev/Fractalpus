@@ -48,5 +48,5 @@ Resolve models via `scripts/config_loader.py` (no hardcoded IDs/`--effort xhigh`
 
 ## 5. Invocable Slash Commands
 <!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:START -->
-`/exorcise` · `/fractalpus` · `/fractalpus-feedback` · `/ghost-hands` · `/init-org` · `/podcast` · `/recover-intent` · `/setup-keys` · `/smartscripts` · `/status` · `/submit-feedback` · `/upgrade`
+[exorcise](slashCommand;exorcise) · [fractalpus](slashCommand;fractalpus) · [fractalpus-feedback](slashCommand;fractalpus-feedback) · [ghost-hands](slashCommand;ghost-hands) · [guide](slashCommand;guide) · [init-org](slashCommand;init-org) · [pcp](slashCommand;pcp) · [podcast](slashCommand;podcast) · [pp](slashCommand;pp) · [recover-intent](slashCommand;recover-intent) · [setup-keys](slashCommand;setup-keys) · [smartscripts](slashCommand;smartscripts) · [status](slashCommand;status) · [submit-feedback](slashCommand;submit-feedback) · [upgrade](slashCommand;upgrade)
 <!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:END -->

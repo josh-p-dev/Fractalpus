@@ -148,12 +148,12 @@ def test_prompt_skill_ssot_invariants() -> None:
     assert m is not None, "Missing SLASH_COMMANDS autogen block in rules/AGENTS.md"
     slash_block = m.group(1)
     for skill_name in user_invocable:
-        assert f"`/{skill_name}`" in slash_block, (
-            f"User-invocable skill /{skill_name} missing from rules/AGENTS.md slash commands"
+        assert f"[{skill_name}](slashCommand;{skill_name})" in slash_block, (
+            f"User-invocable skill [{skill_name}](slashCommand;{skill_name}) missing from rules/AGENTS.md slash commands"
         )
     for hidden_name in hidden_skills:
-        assert f"`/{hidden_name}`" not in slash_block, (
-            f"Hidden skill /{hidden_name} leaked into rules/AGENTS.md slash commands"
+        assert f"[{hidden_name}](slashCommand;{hidden_name})" not in slash_block, (
+            f"Hidden skill [{hidden_name}](slashCommand;{hidden_name}) leaked into rules/AGENTS.md slash commands"
         )
 
     peer_reviewer = _read_text("skills/peer-reviewer/SKILL.md")

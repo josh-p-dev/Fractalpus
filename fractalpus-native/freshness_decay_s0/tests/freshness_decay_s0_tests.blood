@@ -1,11 +1,44 @@
 namespace freshness_decay_s0
 
+fn make_base_input() -> FreshnessEvalInput {
+    FreshnessEvalInput {
+        base_confidence: 1.0,
+        source_weight: 1.0,
+        elapsed_seconds: 0.0,
+        half_life_seconds: 30.0,
+        pixel_delta_magnitude: 0.0,
+        pixel_decay_rate: 2.0,
+        focus_transitions: 0u64,
+        focus_decay_rate: 0.35,
+        input_mutations: 0u64,
+        input_decay_rate: 0.55,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+        pixel_evict_threshold: 0.45,
+        pixel_verify_threshold: 0.02,
+        focus_evict_threshold: 3u64,
+        input_evict_threshold: 2u64,
+    }
+}
+
 fn test_freshness_decay_s0_cli_entrypoint() {
     let args_health: Vec<str> = ["health"]
     let code_health = provide { std.sys.Stdio.Capture } {
         run_cli_args(args_health.view_of())
     }
     assert(code_health == 0u8)
+
+    let args_version: Vec<str> = ["--version"]
+    let code_version = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args_version.view_of())
+    }
+    assert(code_version == 0u8)
+
+    let args_empty: Vec<str> = []
+    let code_empty = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args_empty.view_of())
+    }
+    assert(code_empty == 0u8)
 
     let payload = "{\"base_confidence\":0.98,\"source_weight\":1.0,\"elapsed_seconds\":0.0,\"half_life_seconds\":30.0,\"pixel_delta_magnitude\":0.0,\"pixel_decay_rate\":2.0,\"focus_transitions\":0,\"focus_decay_rate\":0.35,\"input_mutations\":0,\"input_decay_rate\":0.55,\"fresh_threshold\":0.78,\"verify_threshold\":0.42,\"pixel_evict_threshold\":0.45,\"pixel_verify_threshold\":0.02,\"focus_evict_threshold\":3,\"input_evict_threshold\":2}"
     let args_eval: Vec<str> = ["eval", payload]
@@ -25,4 +58,172 @@ test "freshness_decay_s0_unknown_command" {
         run_cli_args(args.view_of())
     }
     assert(code == 2u8)
+}
+
+test "freshness_decay_s0_malformed_json_fail_closed" {
+    let bad_args: Vec<str> = ["eval", "{not-valid-json"]
+    let code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(bad_args.view_of())
+    }
+    assert(code == 2u8)
+
+    let r = evaluate_freshness_json("{}")
+    assert(!r.ok)
+    assert(r.error == "malformed_json")
+
+    let r_empty = evaluate_freshness_json("")
+    assert(!r_empty.ok)
+    assert(r_empty.error == "malformed_json")
+}
+
+test "freshness_decay_s0_half_life_accuracy" {
+    let inp0 = make_base_input()
+    let r0 = evaluate_freshness(inp0)
+    assert(r0.ok)
+    assert(std.f64.abs(r0.age_factor - 1.0) < 1e-9)
+    assert(r0.decision == "hit_fresh")
+
+    let inp1 = FreshnessEvalInput { elapsed_seconds: 30.0, ..make_base_input() }
+    let r1 = evaluate_freshness(inp1)
+    assert(r1.ok)
+    assert(std.f64.abs(r1.age_factor - 0.5) < 1e-9)
+    assert(std.f64.abs(r1.effective_confidence - 0.5) < 1e-9)
+    assert(r1.decision == "verify_gear1")
+
+    let inp2 = FreshnessEvalInput { elapsed_seconds: 60.0, ..make_base_input() }
+    let r2 = evaluate_freshness(inp2)
+    assert(r2.ok)
+    assert(std.f64.abs(r2.age_factor - 0.25) < 1e-9)
+    assert(r2.decision == "evict_stale")
+
+    let inp3 = FreshnessEvalInput { elapsed_seconds: 90.0, ..make_base_input() }
+    let r3 = evaluate_freshness(inp3)
+    assert(r3.ok)
+    assert(std.f64.abs(r3.age_factor - 0.125) < 1e-9)
+    assert(r3.decision == "evict_stale")
+}
+
+test "freshness_decay_s0_monotonicity" {
+    let r_t0 = evaluate_freshness(FreshnessEvalInput { elapsed_seconds: 0.0, ..make_base_input() })
+    let r_t1 = evaluate_freshness(FreshnessEvalInput { elapsed_seconds: 5.0, ..make_base_input() })
+    let r_t2 = evaluate_freshness(FreshnessEvalInput { elapsed_seconds: 15.0, ..make_base_input() })
+    let r_t3 = evaluate_freshness(FreshnessEvalInput { elapsed_seconds: 45.0, ..make_base_input() })
+    assert(r_t0.effective_confidence >= r_t1.effective_confidence)
+    assert(r_t1.effective_confidence >= r_t2.effective_confidence)
+    assert(r_t2.effective_confidence >= r_t3.effective_confidence)
+
+    let r_p0 = evaluate_freshness(FreshnessEvalInput { pixel_delta_magnitude: 0.0, ..make_base_input() })
+    let r_p1 = evaluate_freshness(FreshnessEvalInput { pixel_delta_magnitude: 0.05, ..make_base_input() })
+    let r_p2 = evaluate_freshness(FreshnessEvalInput { pixel_delta_magnitude: 0.25, ..make_base_input() })
+    let r_p3 = evaluate_freshness(FreshnessEvalInput { pixel_delta_magnitude: 0.80, ..make_base_input() })
+    assert(r_p0.effective_confidence >= r_p1.effective_confidence)
+    assert(r_p1.effective_confidence >= r_p2.effective_confidence)
+    assert(r_p2.effective_confidence >= r_p3.effective_confidence)
+
+    let r_f0 = evaluate_freshness(FreshnessEvalInput { focus_transitions: 0u64, ..make_base_input() })
+    let r_f1 = evaluate_freshness(FreshnessEvalInput { focus_transitions: 1u64, ..make_base_input() })
+    let r_f2 = evaluate_freshness(FreshnessEvalInput { focus_transitions: 2u64, ..make_base_input() })
+    let r_f3 = evaluate_freshness(FreshnessEvalInput { focus_transitions: 4u64, ..make_base_input() })
+    assert(r_f0.effective_confidence >= r_f1.effective_confidence)
+    assert(r_f1.effective_confidence >= r_f2.effective_confidence)
+    assert(r_f2.effective_confidence >= r_f3.effective_confidence)
+
+    let r_i0 = evaluate_freshness(FreshnessEvalInput { input_mutations: 0u64, ..make_base_input() })
+    let r_i1 = evaluate_freshness(FreshnessEvalInput { input_mutations: 1u64, ..make_base_input() })
+    let r_i2 = evaluate_freshness(FreshnessEvalInput { input_mutations: 2u64, ..make_base_input() })
+    assert(r_i0.effective_confidence >= r_i1.effective_confidence)
+    assert(r_i1.effective_confidence >= r_i2.effective_confidence)
+}
+
+test "freshness_decay_s0_clamping_and_boundaries" {
+    let clamped = evaluate_freshness(FreshnessEvalInput {
+        base_confidence: 1.5,
+        source_weight: 2.0,
+        pixel_delta_magnitude: -0.5,
+        ..make_base_input()
+    })
+    assert(clamped.ok)
+    assert(std.f64.abs(clamped.base_confidence - 1.0) < 1e-9)
+    assert(std.f64.abs(clamped.source_weight - 1.0) < 1e-9)
+    assert(std.f64.abs(clamped.pixel_penalty - 0.0) < 1e-9)
+    assert(std.f64.abs(clamped.effective_confidence - 1.0) < 1e-9)
+
+    let neg_elapsed = evaluate_freshness(FreshnessEvalInput {
+        elapsed_seconds: -0.01,
+        ..make_base_input()
+    })
+    assert(!neg_elapsed.ok)
+    assert(neg_elapsed.error == "negative_elapsed_seconds")
+
+    let tiny_hl = evaluate_freshness(FreshnessEvalInput {
+        half_life_seconds: 1e-6,
+        elapsed_seconds: 1.0,
+        ..make_base_input()
+    })
+    assert(tiny_hl.ok)
+    assert(tiny_hl.age_factor == 0.0)
+    assert(tiny_hl.effective_confidence == 0.0)
+    assert(tiny_hl.decision == "evict_stale")
+
+    let huge_elapsed = evaluate_freshness(FreshnessEvalInput {
+        elapsed_seconds: 1e9,
+        ..make_base_input()
+    })
+    assert(huge_elapsed.ok)
+    assert(huge_elapsed.age_factor == 0.0)
+    assert(huge_elapsed.effective_confidence == 0.0)
+    assert(huge_elapsed.decision == "evict_stale")
+}
+
+test "freshness_decay_s0_decision_thresholds" {
+    let pixel_verify = evaluate_freshness(FreshnessEvalInput {
+        pixel_delta_magnitude: 0.02,
+        ..make_base_input()
+    })
+    assert(pixel_verify.ok)
+    assert(pixel_verify.decision == "verify_gear1")
+    assert(pixel_verify.reason == "pixel_perturbation")
+
+    let pixel_evict = evaluate_freshness(FreshnessEvalInput {
+        pixel_delta_magnitude: 0.45,
+        ..make_base_input()
+    })
+    assert(pixel_evict.ok)
+    assert(pixel_evict.decision == "evict_stale")
+
+    let focus_verify = evaluate_freshness(FreshnessEvalInput {
+        focus_transitions: 1u64,
+        ..make_base_input()
+    })
+    assert(focus_verify.ok)
+    assert(focus_verify.decision == "verify_gear1")
+
+    let focus_evict = evaluate_freshness(FreshnessEvalInput {
+        focus_transitions: 3u64,
+        ..make_base_input()
+    })
+    assert(focus_evict.ok)
+    assert(focus_evict.decision == "evict_stale")
+
+    let input_verify = evaluate_freshness(FreshnessEvalInput {
+        input_mutations: 1u64,
+        ..make_base_input()
+    })
+    assert(input_verify.ok)
+    assert(input_verify.decision == "verify_gear1")
+
+    let input_evict = evaluate_freshness(FreshnessEvalInput {
+        input_mutations: 2u64,
+        ..make_base_input()
+    })
+    assert(input_evict.ok)
+    assert(input_evict.decision == "evict_stale")
+
+    let bad_pixel_thresh = evaluate_freshness(FreshnessEvalInput {
+        pixel_evict_threshold: 0.01,
+        pixel_verify_threshold: 0.05,
+        ..make_base_input()
+    })
+    assert(!bad_pixel_thresh.ok)
+    assert(bad_pixel_thresh.error == "pixel_evict_below_verify_threshold")
 }

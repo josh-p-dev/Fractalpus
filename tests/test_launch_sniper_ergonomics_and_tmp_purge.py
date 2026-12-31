@@ -81,7 +81,7 @@ class TestSniperNewFileValidation:
         except OSError:
             pytest.skip("Symlinks not permitted in this environment")
 
-        with pytest.raises(ValueError, match="escapes"):
+        with pytest.raises(ValueError, match="resolves outside repo/worktree root"):
             self._validate(["link/new_file.py"], repo_root)
 
 

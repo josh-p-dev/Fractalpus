@@ -12,6 +12,7 @@ private Chrome-profile seat leases across concurrent agents by combining:
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import re
 import sys
@@ -81,6 +82,22 @@ def _parse_hdesk_index(raw_uri: str) -> int | None:
     if match is None:
         return None
     return int(match.group(1))
+
+
+def _is_valid_non_negative_finite(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value)) and float(value) >= 0.0
+
+
+def _is_valid_positive_finite(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value)) and float(value) > 0.0
+
+
+def _is_valid_positive_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
 
 
 def _default_pid_alive(pid: int) -> bool:
@@ -279,11 +296,15 @@ class SeatPoolScheduler:
 
     def register_waiter(self, agent_id: str, *, wait_age_seconds: float = 0.0) -> float:
         """Register an agent in the FIFO/aging wait queue and return its effective wait age."""
+        if not _is_valid_non_negative_finite(wait_age_seconds):
+            raise ValueError("wait_age_seconds must be a finite number >= 0.0")
         clean_agent = agent_id.strip()
         if not clean_agent:
             return 0.0
         now = float(self._clock())
-        explicit_age = max(0.0, float(wait_age_seconds or 0.0))
+        if not math.isfinite(now):
+            raise ValueError("clock returned non-finite timestamp")
+        explicit_age = float(wait_age_seconds)
         with self._lock:
             existing = self._wait_queue.get(clean_agent)
             if existing is None:
@@ -302,10 +323,10 @@ class SeatPoolScheduler:
         with self._lock:
             if not self._wait_queue:
                 return None
-            # Highest effective wait age first; tie-break deterministically by FIFO sequence.
+            # Highest effective wait age first; tie-break deterministically by FIFO sequence, then agent_id.
             ranked = sorted(
                 self._wait_queue.items(),
-                key=lambda item: (-(now - item[1][0]), item[1][1]),
+                key=lambda item: (-(now - item[1][0]), item[1][1], item[0]),
             )
             return ranked[0][0]
 
@@ -335,7 +356,12 @@ class SeatPoolScheduler:
 
     def reclaim_stale_leases(self, *, now: float | None = None) -> dict[str, Any]:
         """Automatically reclaim leases whose owner PID exited or whose TTL expired."""
-        current_now = float(self._clock()) if now is None else float(now)
+        raw_now = self._clock() if now is None else now
+        if isinstance(raw_now, bool) or not isinstance(raw_now, (int, float)):
+            raise ValueError("now must be a finite number")  # noqa: TRY004
+        current_now = float(raw_now)
+        if not math.isfinite(current_now):
+            raise ValueError("now must be a finite number")
         with self._lock:
             stale: list[tuple[SeatLease, str]] = []
             for lease in self._seats.values():
@@ -430,6 +456,31 @@ class SeatPoolScheduler:
                 retry_after_seconds=0.0,
             )
         clean_agent = agent_id.strip()
+
+        if not _is_valid_non_negative_finite(wait_age_seconds):
+            return SeatAcquireResult(
+                ok=False,
+                admitted=False,
+                action="reject",
+                reason="invalid_wait_age",
+                retry_after_seconds=0.0,
+            )
+        if owner_pid is not None and not _is_valid_positive_int(owner_pid):
+            return SeatAcquireResult(
+                ok=False,
+                admitted=False,
+                action="reject",
+                reason="invalid_owner_pid",
+                retry_after_seconds=0.0,
+            )
+        if lease_ttl_seconds is not None and not _is_valid_positive_finite(lease_ttl_seconds):
+            return SeatAcquireResult(
+                ok=False,
+                admitted=False,
+                action="reject",
+                reason="invalid_lease_ttl",
+                retry_after_seconds=0.0,
+            )
 
         # 1. Hard Desktop-1 & default Chrome-profile non-interference checks
         if requested_desktop_index is not None:

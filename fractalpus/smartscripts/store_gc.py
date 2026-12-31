@@ -336,7 +336,7 @@ def _find_manifest_files(skill_dir: Path) -> list[tuple[int | None, Path]]:
     except OSError:
         return []
     for child in children:
-        if not child.is_file():
+        if child.is_symlink() or not child.is_file():
             continue
         match = _VERSION_MANIFEST_RE.match(child.name)
         if match:
@@ -344,7 +344,7 @@ def _find_manifest_files(skill_dir: Path) -> list[tuple[int | None, Path]]:
     versioned.sort(key=lambda item: item[0])
     results: list[tuple[int | None, Path]] = [(ver, path) for ver, path in versioned]
     legacy = skill_dir / "manifest.json"
-    if legacy.is_file():
+    if legacy.is_file() and not legacy.is_symlink():
         results.append((None, legacy))
     return results
 
@@ -486,6 +486,20 @@ def repair_manifest_integrity(
     errors: list[dict[str, Any]] = []
 
     target_dir = Path(skill_dir)
+    if target_dir.is_symlink():
+        errors.append(
+            {
+                "skill_id": target_dir.name,
+                "path": str(target_dir),
+                "error": "refusing to repair symlinked skill directory",
+            }
+        )
+        return {
+            "repaired": repaired,
+            "skipped": skipped,
+            "tampered": tampered,
+            "errors": errors,
+        }
     if not target_dir.is_dir():
         return {
             "repaired": repaired,

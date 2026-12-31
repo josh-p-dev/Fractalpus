@@ -23,6 +23,7 @@ from fractalpus.mission_control.data import (
     collect_swarm_status,
 )
 from fractalpus.mission_control.html import render_dashboard_html
+from fractalpus.mission_control.multi_repo_cockpit import collect_multi_repo_cockpit
 
 STRICT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
@@ -267,6 +268,12 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
                         self.server.repo_root,
                         include_prs=self.server.include_prs,
                     ),
+                )
+                return
+            if path == "/api/multi-repo":
+                self._send_json(
+                    HTTPStatus.OK,
+                    collect_multi_repo_cockpit(include_prs=self.server.include_prs),
                 )
                 return
             if path == "/api/live-feed":

@@ -16,6 +16,10 @@ from fractalpus.cartridges.cartridge_verifier import (
     run_clean_room_compatibility_check,
     verify_cartridge_manifest,
 )
+from fractalpus.cartridges.portable_packager import (
+    export_portable_cartridge,
+    import_portable_cartridge,
+)
 from fractalpus.cartridges.verifier import verify_cartridge
 from fractalpus.topology_ledger import canonical_json_sha256
 
@@ -292,3 +296,157 @@ def test_cross_harness_bom_crlf_and_backslash_separator(tmp_path: Path) -> None:
     }
     sep_codes = _codes(check_cross_harness_compatibility(backslash_payload))
     assert "non_portable_path_separator" in sep_codes
+
+
+def _make_pc2_source_repo(base_dir: Path) -> Path:
+    src = base_dir / "pc2_source"
+    src.mkdir(parents=True, exist_ok=True)
+    _write_lf_json(
+        src / "fractalpus.config.json",
+        {
+            "project": "pc2-e2e-smoke",
+            "command": "echo /ship",
+            "notes": "Configured with [ship](slashCommand;ship) and ambitionmaxx.",
+        },
+    )
+    (src / "AGENTS.md").write_text(
+        "# Agent Contract\nUse [ship](slashCommand;ship) with ambitionmaxx.\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    role_file = src / "pcp" / "roles" / "verifier.md"
+    role_file.parent.mkdir(parents=True, exist_ok=True)
+    role_file.write_text(
+        "# Verifier Role\nAudit bundles cleanly without bare commands.\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    # Blocked dotenv file to verify scrub_report.blocked_files does not trigger false positives.
+    (src / ".env").write_text("DUMMY_KEY=placeholder\n", encoding="utf-8", newline="\n")
+    return src
+
+
+def test_pc2_exported_json_bundle_clean_room_and_import_e2e(tmp_path: Path) -> None:
+    src = _make_pc2_source_repo(tmp_path)
+    out_bundle = tmp_path / "exported_pc2.json"
+
+    export_receipt = export_portable_cartridge(
+        src,
+        out_bundle,
+        name="pc2-e2e-smoke",
+        version="1.2.3",
+        include_globs=[
+            "fractalpus.config.json",
+            "AGENTS.md",
+            "pcp/roles/*.md",
+            ".env",
+        ],
+    )
+    assert export_receipt.ok is True
+    assert ".env" in export_receipt.files_blocked
+
+    assert verify_cartridge_manifest(out_bundle) == []
+
+    receipt = run_clean_room_compatibility_check(
+        out_bundle,
+        check_greenfield=True,
+        check_brownfield=True,
+    )
+    assert receipt.ok is True
+    assert receipt.honesty_level == "clean_room_dry_run_verified"
+    assert receipt.greenfield_ok is True
+    assert receipt.brownfield_ok is True
+    assert receipt.git_status_unmutated is True
+    assert receipt.non_interactive_ok is True
+    assert receipt.dual_surface_ok is True
+    assert receipt.hygiene_ok is True
+    assert receipt.bundle_sha256 == export_receipt.bundle_sha256
+    assert receipt.violations == ()
+
+    target_repo = tmp_path / "pc2_import_target"
+    target_repo.mkdir(parents=True, exist_ok=True)
+    import_receipt = import_portable_cartridge(out_bundle, target_repo)
+    assert import_receipt.ok is True
+    assert (target_repo / "AGENTS.md").is_file()
+
+
+def test_pc2_exported_dir_bundle_clean_room_e2e(tmp_path: Path) -> None:
+    src = _make_pc2_source_repo(tmp_path)
+    out_dir = tmp_path / "exported_pc2_dir"
+
+    export_receipt = export_portable_cartridge(
+        src,
+        out_dir,
+        name="pc2-dir-smoke",
+        version="1.0.0",
+        include_globs=[
+            "fractalpus.config.json",
+            "AGENTS.md",
+            "pcp/roles/*.md",
+            ".env",
+        ],
+    )
+    assert export_receipt.ok is True
+    assert (out_dir / "manifest.json").is_file()
+    assert (out_dir / "files").is_dir()
+
+    assert verify_cartridge_manifest(out_dir) == []
+    receipt = run_clean_room_compatibility_check(
+        out_dir,
+        check_greenfield=True,
+        check_brownfield=True,
+    )
+    assert receipt.ok is True
+    assert receipt.bundle_sha256 == export_receipt.bundle_sha256
+    assert receipt.hygiene_ok is True
+    assert receipt.dual_surface_ok is True
+
+
+def test_pc2_tampered_exported_bundle_fails_closed(tmp_path: Path) -> None:
+    src = _make_pc2_source_repo(tmp_path)
+    clean_bundle = tmp_path / "clean_pc2.json"
+    export_portable_cartridge(
+        src,
+        clean_bundle,
+        name="pc2-tamper",
+        version="1.0.0",
+        include_globs=["fractalpus.config.json", "AGENTS.md", "pcp/roles/*.md"],
+    )
+    base_doc = json.loads(clean_bundle.read_text(encoding="utf-8"))
+
+    # 1. Tampered file_contents
+    tampered_content = json.loads(json.dumps(base_doc))
+    tampered_content["file_contents"]["AGENTS.md"] += "\nTAMPERED\n"
+    p_content = _write_lf_json(tmp_path / "tampered_content.json", tampered_content)
+    codes_content = _codes(verify_cartridge_manifest(p_content))
+    assert "file_sha256_mismatch" in codes_content
+    assert "bundle_sha256_mismatch" in codes_content
+    assert run_clean_room_compatibility_check(p_content).ok is False
+
+    # 2. Tampered manifest_sha256
+    tampered_manifest_sha = json.loads(json.dumps(base_doc))
+    tampered_manifest_sha["manifest"]["manifest_sha256"] = "0" * 64
+    p_msha = _write_lf_json(tmp_path / "tampered_msha.json", tampered_manifest_sha)
+    assert "manifest_sha256_mismatch" in _codes(verify_cartridge_manifest(p_msha))
+    assert run_clean_room_compatibility_check(p_msha).ok is False
+
+    # 3. Tampered bundle_sha256
+    tampered_bundle_sha = json.loads(json.dumps(base_doc))
+    tampered_bundle_sha["manifest"]["bundle_sha256"] = "f" * 64
+    p_bsha = _write_lf_json(tmp_path / "tampered_bsha.json", tampered_bundle_sha)
+    assert "bundle_sha256_mismatch" in _codes(verify_cartridge_manifest(p_bsha))
+    assert run_clean_room_compatibility_check(p_bsha).ok is False
+
+    # 4. Missing manifested file from file_contents
+    missing_file = json.loads(json.dumps(base_doc))
+    missing_file["file_contents"].pop("AGENTS.md")
+    p_missing = _write_lf_json(tmp_path / "missing_file.json", missing_file)
+    assert "artifact_missing" in _codes(verify_cartridge_manifest(p_missing))
+    assert run_clean_room_compatibility_check(p_missing).ok is False
+
+    # 5. Extra unmanifested file in file_contents
+    extra_file = json.loads(json.dumps(base_doc))
+    extra_file["file_contents"]["EXTRA.md"] = "# Unmanifested\n"
+    p_extra = _write_lf_json(tmp_path / "extra_file.json", extra_file)
+    assert "unmanifested_file" in _codes(verify_cartridge_manifest(p_extra))
+    assert run_clean_room_compatibility_check(p_extra).ok is False

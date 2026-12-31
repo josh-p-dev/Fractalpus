@@ -403,18 +403,32 @@ def probe_indexless_merge_tree(
     repo_root: Path | str,
     base_ref: str,
     head_ref: str,
+    *,
+    timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Run ``git merge-tree --write-tree`` without mutating worktree index or files."""
     root = Path(repo_root)
     cmd = ["git", "-C", str(root), "merge-tree", "--write-tree", str(base_ref), str(head_ref)]
+    raw_timeout = float(timeout_s)
+    safe_timeout = raw_timeout if math.isfinite(raw_timeout) and raw_timeout > 0.0 else 30.0
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=False,
             check=False,
+            timeout=safe_timeout,
             **windows_silent_subprocess_kwargs(),
         )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "ok": False,
+            "has_conflict": False,
+            "tree_oid": None,
+            "returncode": 124,
+            "output": f"git merge-tree timed out after {safe_timeout:.2f}s: {exc}",
+            "mode": "timeout",
+        }
     except OSError as exc:
         return {
             "ok": False,
@@ -1121,6 +1135,7 @@ class SmartScriptCircuitBreaker:
                     now_s=now,
                     drift_detected=structural_drift,
                 )
+            self.half_open_successes = 0
             self.opened_at_s = now
             return self._record_transition(
                 "open",
@@ -1163,6 +1178,8 @@ class SmartScriptCircuitBreaker:
         return None
 
     def demote(self, reason: str, *, now_s: float | None = None) -> CircuitBreakerTransition:
+        self.opened_at_s = None
+        self.half_open_successes = 0
         self.last_failure_reason = reason
         return self._record_transition("demoted", reason, now_s=now_s)
 

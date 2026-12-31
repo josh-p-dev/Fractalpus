@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=CLI-invoked CoS shard pool manager pending daemon_supervisor wiring expiry=2027-03-31
 """Dynamic Chief-of-Staff (CoS) shard pool, `#pr-ready` router, and shard ops runner.
 
 Coordinates horizontally scalable `@cos-<k>` review/merge shards backed by:

@@ -19,7 +19,11 @@ from typing import Any
 from urllib.parse import quote
 
 from fractalpus.cost.roi import compute_s0_s1_vs_s2_savings
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ModuleNotFoundError:
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 
 SWARM_ROI_FORENSICS_SCHEMA_VERSION = "swarm_roi_forensics.v1"
 VALID_SINCE_WINDOWS: tuple[str, ...] = ("24h", "7d", "all")

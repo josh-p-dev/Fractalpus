@@ -739,6 +739,7 @@ def handle_auto_push_event(
                     "result": alert_result,
                 })
 
+    is_clean_noop = not triggered and not duplicate_suppressed
     _emit_comms_decision_effect(
         ops_dir=resolved_ops,
         action="handle_auto_push_event",
@@ -752,6 +753,7 @@ def handle_auto_push_event(
             if actions
             else (silence_marker or _sha256_hex([event_name or "event", cid]))
         ),
+        detail={"outcome": "noop"} if is_clean_noop else None,
     )
 
     return {

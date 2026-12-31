@@ -313,6 +313,7 @@ class ClosedLoopStepResult:
     model: str | None = None
     popup_recovered: bool = False
     redacted_region_count: int = 0
+    action_trace: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize step result to a JSON-compatible dict."""
@@ -333,6 +334,7 @@ class ClosedLoopStepResult:
             "model": self.model,
             "popup_recovered": bool(self.popup_recovered),
             "redacted_region_count": int(self.redacted_region_count),
+            "action_trace": dict(self.action_trace) if isinstance(self.action_trace, Mapping) else None,
         }
 
 
@@ -1665,6 +1667,20 @@ class ClosedLoopAgent:
                 execution_kind = "hosted_api"
             last_delta = delta
 
+            before_sha = hashlib.sha256(obs.frame_png).hexdigest() if obs.frame_png else None
+            after_sha = hashlib.sha256(after_obs.frame_png).hexdigest() if after_obs.frame_png else None
+            target_xy = target.get("screen_phys_px") or target.get("click_xy")
+            action_trace: dict[str, Any] = {
+                "action_type": action.action_type,
+                "driver": str(act_res.get("driver") or "unknown"),
+                "hardware_write": not bool(act_res.get("blocked", False)),
+                "target_xy": list(target_xy) if isinstance(target_xy, (list, tuple)) and len(target_xy) == 2 else None,
+                "before_frame_sha256": before_sha,
+                "after_frame_sha256": after_sha,
+                "pixel_delta_ratio": float(delta.pixel_delta_ratio),
+                "verified": bool(delta.verified),
+            }
+
             if delta.verified:
                 cache_written = False
                 if source not in {"world_state", "element_store"}:
@@ -1674,6 +1690,7 @@ class ClosedLoopAgent:
                         source,
                         confidence=float(target.get("confidence", 0.9)),
                         model=model,
+                        pixel_delta=float(delta.pixel_delta_ratio),
                     )
                 elif source == "element_store" and self.element_store is not None and target.get("element_key"):
                     self.element_store.record_success(
@@ -1698,6 +1715,7 @@ class ClosedLoopAgent:
                     model=model,
                     popup_recovered=popup_recovered,
                     redacted_region_count=total_redacted,
+                    action_trace=action_trace,
                 )
 
             # Stale Gear 0 cache entry -> invalidate and escalate to Gear 1 on retry.

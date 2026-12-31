@@ -184,7 +184,27 @@ class ProviderBackoffManager:
 
     def _compute_exponential_delay(self, consecutive_failures: int) -> float:
         exponent = max(0, consecutive_failures - 1)
-        raw = min(self._max_delay_seconds, self._base_delay_seconds * (2.0**exponent))
+        raw: float | None = None
+        try:
+            from fractalpus.scale_ops.native_backoff_bridge import (
+                compute_backoff_window,
+            )
+
+            window = compute_backoff_window(
+                consecutive_failures=consecutive_failures,
+                base_delay_seconds=self._base_delay_seconds,
+                max_delay_seconds=self._max_delay_seconds,
+                http_429=True,
+            )
+            delay_val = window.get("delay_seconds") if isinstance(window, Mapping) else None
+            if isinstance(delay_val, (int, float)) and not isinstance(delay_val, bool):
+                candidate = float(delay_val)
+                if math.isfinite(candidate):
+                    raw = max(0.0, min(self._max_delay_seconds, candidate))
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+            raw = None
+        if raw is None:
+            raw = min(self._max_delay_seconds, self._base_delay_seconds * (2.0**exponent))
         if self._jitter_ratio <= 0.0 or raw <= 0.0:
             return raw
         spread = raw * self._jitter_ratio

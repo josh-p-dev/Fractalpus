@@ -1395,6 +1395,12 @@ class VoIScoutAllocator:
         token/time budgets. Stops mathematically when no target has positive
         marginal net VoI.
         """
+        if budget_tokens is not None:
+            if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens < 0:
+                raise ValueError(f"budget_tokens must be an int >= 0, got {budget_tokens!r}")
+        if budget_seconds is not None:
+            budget_seconds = _validate_non_negative_float(budget_seconds, "budget_seconds")
+        min_net_voi = _validate_finite_float(min_net_voi, "min_net_voi")
         valuations = [self.evaluate_target(t) for t in self._targets.values()]
         valuations.sort(
             key=lambda v: (-v.voi_per_cost, -v.net_voi, v.target_id),
@@ -1560,8 +1566,13 @@ class VoIScoutAllocator:
             raise KeyError(f"Unknown scout target: {target_id!r}")
 
         target = self._targets[target_id]
-        signal = max(0.0, min(1.0, float(finding_signal)))
-        conf = max(0.05, min(1.0, float(confidence)))
+        signal = _validate_probability(finding_signal, "finding_signal")
+        conf = max(0.05, _validate_probability(confidence, "confidence"))
+        if actual_tokens is not None:
+            if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int) or actual_tokens < 0:
+                raise ValueError(f"actual_tokens must be an int >= 0, got {actual_tokens!r}")
+        if actual_seconds is not None:
+            actual_seconds = _validate_non_negative_float(actual_seconds, "actual_seconds")
 
         prior_p = target.posterior_risk_prob
         prior_ent = target.entropy_bits
@@ -1625,6 +1636,13 @@ class VoIScoutAllocator:
         - ``dict`` with keys ``signal`` (or ``finding_signal``), optional
           ``confidence``, and optional ``actual_tokens`` / ``actual_seconds``.
         """
+        if budget_tokens is not None:
+            if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens < 0:
+                raise ValueError(f"budget_tokens must be an int >= 0, got {budget_tokens!r}")
+        min_net_voi = _validate_finite_float(min_net_voi, "min_net_voi")
+        if max_rounds is not None:
+            if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 0:
+                raise ValueError(f"max_rounds must be an int >= 0, got {max_rounds!r}")
         tokens_baseline_checklist = sum(
             t.estimated_tokens for t in self._targets.values()
         )
@@ -1797,6 +1815,7 @@ class VoIScoutAllocator:
         ops_dir: Path | str | None = None,
     ) -> Any:
         """Design (and optionally execute) a sequential VoI verification experiment."""
+        init_risk = _validate_probability(initial_risk_prob, "initial_risk_prob")
         from fractalpus.voi_planner.active_experiment_designer import (
             ActiveExperimentDesigner,
         )
@@ -1807,14 +1826,14 @@ class VoIScoutAllocator:
             conformal_crc=self.conformal_crc,
         )
         if observe_fn is None:
-            preview = designer.design_plan_preview(initial_risk_prob, domain=domain)
+            preview = designer.design_plan_preview(init_risk, domain=domain)
             if record_activation:
                 _emit_voi_decision_effect(
                     consumer_id=consumer_id,
                     activation_mechanism="fractalpus.voi_planner.allocator:VoIScoutAllocator.design_verification_experiment",
-                    before=f"initial_risk_prob={float(initial_risk_prob):.6f}:domain={domain}",
+                    before=f"initial_risk_prob={init_risk:.6f}:domain={domain}",
                     after=f"preview:domain={domain}",
-                    receipt_id=f"voi_experiment_preview:{domain}:{float(initial_risk_prob):.6f}",
+                    receipt_id=f"voi_experiment_preview:{domain}:{init_risk:.6f}",
                     effective=True,
                     crashed=False,
                     provenance="live_execution",
@@ -1828,7 +1847,7 @@ class VoIScoutAllocator:
             return preview
 
         receipt = designer.run_sequential_plan(
-            initial_risk_prob,
+            init_risk,
             observe_fn,
             domain=domain,
             record_activation=False,

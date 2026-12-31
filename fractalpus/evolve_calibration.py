@@ -671,12 +671,18 @@ def evaluate_paired_eprocess(
     p1: float = 0.75,
 ) -> EProcessVerdict:
     """Evaluate paired ``(win, loss, tie)`` outcomes using ``SymmetricEProcess``."""
-    proc = SymmetricEProcess(alpha=alpha, p1=p1)
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)) or not (0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must be a finite float in (0.0, 1.0), got {alpha!r}.")
+    if isinstance(p1, bool) or not isinstance(p1, (int, float)) or not math.isfinite(float(p1)) or not (0.5 < float(p1) < 1.0):
+        raise ValueError(f"p1 must be a finite float in (0.5, 1.0), got {p1!r}.")
+    proc = SymmetricEProcess(alpha=float(alpha), p1=float(p1))
     for win, loss, tie in outcomes:
         proc.update(wins=int(bool(win)), losses=int(bool(loss)), ties=int(bool(tie)))
 
     e_value = proc.promotion_e_value
     demotion_e_value = proc.demotion_e_value
+    if not (math.isfinite(e_value) and math.isfinite(demotion_e_value)):
+        raise ValueError("E-process produced non-finite e-values.")
     p_anytime = min(1.0, 2.0 / max(max(e_value, demotion_e_value), 1e-12))
 
     if proc.promote_ready and not proc.demote_ready:
@@ -748,14 +754,48 @@ def fit_irt_2pl(
 
     Models P(y_ij = 1 | theta_i, a_j, b_j) = sigmoid(a_j * (theta_i - b_j)).
     """
+    if isinstance(max_iter, bool) or not isinstance(max_iter, int) or max_iter < 1:
+        raise ValueError(f"max_iter must be an integer >= 1, got {max_iter!r}.")
+    for name, val in (
+        ("tol", tol),
+        ("lr", lr),
+        ("l2_reg", l2_reg),
+        ("min_discrimination", min_discrimination),
+        ("max_discrimination", max_discrimination),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be a finite number, got {val!r}.")
+    if tol <= 0.0:
+        raise ValueError(f"tol must be > 0, got {tol!r}.")
+    if lr <= 0.0:
+        raise ValueError(f"lr must be > 0, got {lr!r}.")
+    if l2_reg < 0.0:
+        raise ValueError(f"l2_reg must be >= 0, got {l2_reg!r}.")
+    if min_discrimination <= 0.0:
+        raise ValueError(f"min_discrimination must be > 0, got {min_discrimination!r}.")
+    if max_discrimination < min_discrimination:
+        raise ValueError(
+            f"max_discrimination ({max_discrimination!r}) must be >= min_discrimination ({min_discrimination!r})."
+        )
+
+    def _validate_irt_outcome(raw_outcome: float | int | bool) -> float:
+        if isinstance(raw_outcome, bool):
+            return 1.0 if raw_outcome else 0.0
+        if not isinstance(raw_outcome, (int, float)):
+            raise ValueError(f"IRT outcome must be numeric in [0.0, 1.0], got {type(raw_outcome).__name__}.")
+        yf = float(raw_outcome)
+        if not math.isfinite(yf) or not (0.0 <= yf <= 1.0):
+            raise ValueError(f"IRT outcome must be finite and in [0.0, 1.0], got {raw_outcome!r}.")
+        return yf
+
     records: list[tuple[str, str, float]] = []
     if isinstance(observations, Mapping):
         for arm_id, suites in observations.items():
             for suite_id, outcome in suites.items():
-                records.append((str(arm_id), str(suite_id), float(outcome)))
+                records.append((str(arm_id), str(suite_id), _validate_irt_outcome(outcome)))
     else:
         for arm_id, suite_id, outcome in observations:
-            records.append((str(arm_id), str(suite_id), float(outcome)))
+            records.append((str(arm_id), str(suite_id), _validate_irt_outcome(outcome)))
 
     if not records:
         return IRT2PLResult(
@@ -855,12 +895,38 @@ def fit_bradley_terry_elo(
     Each outcome may be ``(winner, loser)`` or ``(arm_a, arm_b, score_a)`` where
     ``score_a`` is in ``[0.0, 1.0]`` (1.0 = A wins, 0.5 = tie, 0.0 = B wins).
     """
+    if isinstance(max_iter, bool) or not isinstance(max_iter, int) or max_iter < 1:
+        raise ValueError(f"max_iter must be an integer >= 1, got {max_iter!r}.")
+    for name, val in (
+        ("base_elo", base_elo),
+        ("scale", scale),
+        ("tol", tol),
+        ("lr", lr),
+        ("l2_reg", l2_reg),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be a finite number, got {val!r}.")
+    if scale <= 0.0:
+        raise ValueError(f"scale must be > 0, got {scale!r}.")
+    if tol <= 0.0:
+        raise ValueError(f"tol must be > 0, got {tol!r}.")
+    if lr <= 0.0:
+        raise ValueError(f"lr must be > 0, got {lr!r}.")
+    if l2_reg < 0.0:
+        raise ValueError(f"l2_reg must be >= 0, got {l2_reg!r}.")
+
     pairs: list[tuple[str, str, float]] = []
     for item in outcomes:
         if len(item) == 2:
             pairs.append((str(item[0]), str(item[1]), 1.0))
         elif len(item) == 3:
-            pairs.append((str(item[0]), str(item[1]), float(item[2])))
+            raw_score = item[2]
+            if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                raise ValueError(f"Pairwise score_a must be numeric in [0.0, 1.0], got {raw_score!r}.")
+            score_f = float(raw_score)
+            if not math.isfinite(score_f) or not (0.0 <= score_f <= 1.0):
+                raise ValueError(f"Pairwise score_a must be finite and in [0.0, 1.0], got {raw_score!r}.")
+            pairs.append((str(item[0]), str(item[1]), score_f))
         else:
             raise ValueError(f"Expected 2-tuple or 3-tuple outcome, got length {len(item)}.")
 
@@ -947,14 +1013,40 @@ def check_saturation_confidence(
     min_discrimination: float = 0.25,
 ) -> SaturationCheckResult:
     """Check suite saturation via 95% Wilson lower bound, point rate, and discrimination."""
+    if isinstance(wins, bool) or not isinstance(wins, int) or isinstance(total, bool) or not isinstance(total, int):
+        raise ValueError(f"wins and total must be non-bool integers, got wins={wins!r}, total={total!r}.")
     if total < 0 or wins < 0 or wins > total:
         raise ValueError(f"Invalid wins/total counts: wins={wins}, total={total}")
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(float(threshold))
+        or not (0.0 <= float(threshold) <= 1.0)
+    ):
+        raise ValueError(f"threshold must be a finite float in [0.0, 1.0], got {threshold!r}.")
+    if (
+        isinstance(min_discrimination, bool)
+        or not isinstance(min_discrimination, (int, float))
+        or not math.isfinite(float(min_discrimination))
+        or float(min_discrimination) < 0.0
+    ):
+        raise ValueError(
+            f"min_discrimination must be a finite non-negative float, got {min_discrimination!r}."
+        )
+    if discrimination is not None and (
+        isinstance(discrimination, bool)
+        or not isinstance(discrimination, (int, float))
+        or not math.isfinite(float(discrimination))
+    ):
+        raise ValueError(
+            f"discrimination must be a finite float or None, got {discrimination!r}."
+        )
 
     point_rate = (wins / total) if total > 0 else 0.0
     wilson_lower, wilson_upper = _wilson_ci_95(wins, total - wins)
-    rate_saturated = total > 0 and wilson_lower >= threshold
+    rate_saturated = total > 0 and wilson_lower >= float(threshold)
     discrimination_saturated = (
-        discrimination is not None and discrimination < min_discrimination
+        discrimination is not None and float(discrimination) < float(min_discrimination)
     )
     saturated = rate_saturated or discrimination_saturated
     return SaturationCheckResult(

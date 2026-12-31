@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import math
 import os
 import shutil
 import signal
@@ -140,6 +141,18 @@ def _unique_quarantine_dest(quarantine_dir: Path, entry_name: str) -> Path:
     return candidate
 
 
+def _validate_retry_params(max_attempts: int, retry_delay_s: float) -> tuple[int, float]:
+    """Fail-closed validation for retry count and delay parameters."""
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise ValueError(f"max_attempts must be a positive int, got {max_attempts!r}")
+    if isinstance(retry_delay_s, bool) or not isinstance(retry_delay_s, (int, float)):
+        raise TypeError(f"retry_delay_s must be a finite non-negative number, got {retry_delay_s!r}")
+    delay = float(retry_delay_s)
+    if not math.isfinite(delay) or delay < 0.0:
+        raise ValueError(f"retry_delay_s must be a finite non-negative number, got {retry_delay_s!r}")
+    return max_attempts, delay
+
+
 def _write_json_atomic(
     path: Path,
     payload: dict[str, Any],
@@ -147,9 +160,9 @@ def _write_json_atomic(
     max_attempts: int = 3,
     retry_delay_s: float = 0.05,
 ) -> None:
+    attempts, delay_s = _validate_retry_params(max_attempts, retry_delay_s)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
-    attempts = max(1, int(max_attempts))
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -160,7 +173,7 @@ def _write_json_atomic(
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            json.dump(payload, handle, indent=2)
+            json.dump(payload, handle, indent=2, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -174,8 +187,8 @@ def _write_json_atomic(
                 if not is_transient_lock_error(exc) or attempt >= attempts:
                     raise
                 last_exc = exc
-                if retry_delay_s > 0:
-                    time.sleep(retry_delay_s)
+                if delay_s > 0:
+                    time.sleep(delay_s)
         if last_exc is not None:
             raise last_exc
     except BaseException:
@@ -288,6 +301,8 @@ def _default_list_processes() -> list[dict[str, Any]]:
 
 
 def _default_kill_pid(pid: int) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise ValueError(f"pid must be a positive int, got {pid!r}")
     killed = False
     try:
         os.kill(pid, signal.SIGTERM)
@@ -453,6 +468,7 @@ def evict_shadow_plugin_dirs_resilient(
     JSON retry queue instead of crashing the caller. Non-transient exceptions
     propagate immediately.
     """
+    attempts, delay_s = _validate_retry_params(max_attempts, retry_delay_s)
     plugins_path = Path(plugins_dir)
     queue_path = (
         Path(retry_queue_path).expanduser()
@@ -476,7 +492,6 @@ def evict_shadow_plugin_dirs_resilient(
             "retry_queue_path": str(queue_path),
         }
 
-    attempts = max(1, int(max_attempts))
     mover = move_fn if move_fn is not None else _default_move
     quarantine_dir = plugin_state_dir(plugins_path) / "quarantine"
     live = plugins_path / "fractalpus"
@@ -579,8 +594,8 @@ def evict_shadow_plugin_dirs_resilient(
                 if not is_transient_lock_error(exc):
                     raise
                 last_exc = exc
-                if attempt < attempts and retry_delay_s > 0:
-                    time.sleep(retry_delay_s)
+                if attempt < attempts and delay_s > 0:
+                    time.sleep(delay_s)
 
         terminated_pids: list[int] = []
         if (
@@ -663,7 +678,7 @@ def evict_shadow_plugin_dirs_resilient(
             "deferred": deferred,
         }
         try:
-            _write_json_atomic(queue_path, payload, max_attempts=attempts, retry_delay_s=retry_delay_s)
+            _write_json_atomic(queue_path, payload, max_attempts=attempts, retry_delay_s=delay_s)
         except OSError as exc:
             err_msg = str(exc) or type(exc).__name__
             return {

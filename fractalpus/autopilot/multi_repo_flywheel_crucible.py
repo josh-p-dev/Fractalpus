@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -53,10 +54,20 @@ def _canonical_sha256(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _require_positive_finite(name: str, value: float) -> float:
+    """Validate that a numeric budget/timeout is a finite float > 0."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a positive finite number, got bool")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return parsed
+
+
 def measure_current_rss_mb() -> float:
     """Return real measured resident set size (RSS) in MiB for the current process."""
     measured = get_process_rss_mb()
-    if measured is not None and measured > 0.0:
+    if measured is not None and math.isfinite(measured) and measured > 0.0:
         return float(measured)
 
     # OS fallback if get_process_rss_mb() returned None
@@ -65,6 +76,8 @@ def measure_current_rss_mb() -> float:
 
         usage = resource.getrusage(resource.RUSAGE_SELF)
         rss = float(usage.ru_maxrss)
+        if not math.isfinite(rss) or rss <= 0.0:
+            return 0.0
         # macOS reports bytes; Linux reports KiB
         if sys.platform == "darwin":
             return round(rss / (1024.0 * 1024.0), 3)
@@ -362,6 +375,13 @@ def _discover_and_inherit_pack_in_repo_b(
     session_stdout: str,
 ) -> dict[str, Any]:
     """Verify Repo B discovers the Bucket-A pack from depot and indexes it."""
+    if not expected_pack_id or not expected_pack_sha256:
+        return {
+            "inherited": False,
+            "reason": "missing_expected_pack_identity",
+            "pack_id": expected_pack_id,
+            "sha256_verified": False,
+        }
     packs_dir = depot_dir / "packs"
     pack_dir = packs_dir / expected_pack_id
     manifest_path = pack_dir / "pack_manifest.json"
@@ -373,7 +393,22 @@ def _discover_and_inherit_pack_in_repo_b(
             "sha256_verified": False,
         }
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return {
+            "inherited": False,
+            "reason": f"pack_manifest_read_error:{exc}",
+            "pack_id": expected_pack_id,
+            "sha256_verified": False,
+        }
+    if not isinstance(manifest, dict):
+        return {
+            "inherited": False,
+            "reason": "pack_manifest_not_object",
+            "pack_id": expected_pack_id,
+            "sha256_verified": False,
+        }
     recorded_sha = str(manifest.get("sha256") or "")
     body_without_sha = {k: v for k, v in manifest.items() if k != "sha256"}
     recomputed_sha = _canonical_sha256(body_without_sha)
@@ -420,6 +455,8 @@ def run_multi_repo_flywheel_crucible(
     hook_timeout_seconds: float = DEFAULT_HOOK_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Execute the full clean-room Multi-Repo Flywheel Crucible."""
+    rss_budget_mb = _require_positive_finite("max_rss_mb", max_rss_mb)
+    hook_timeout = _require_positive_finite("hook_timeout_seconds", hook_timeout_seconds)
     t_start = time.perf_counter()
     temp_root = Path(tempfile.mkdtemp(prefix="fractalpus_flywheel_")).resolve()
     timeouts = 0
@@ -485,7 +522,7 @@ def run_multi_repo_flywheel_crucible(
                 env=cryst_env,
                 capture_output=True,
                 text=True,
-                timeout=hook_timeout_seconds,
+                timeout=hook_timeout,
                 check=False,
                 **windows_silent_subprocess_kwargs(),
             )
@@ -500,8 +537,12 @@ def run_multi_repo_flywheel_crucible(
         except (ValueError, OSError) as exc:
             cryst_stderr = f"crystallizer_error: {exc}"
 
-        crystallizer_rss_mb = float(cryst_payload.get("rss_mb", 0.0) or 0.0)
-        if crystallizer_rss_mb <= 0.0:
+        raw_rss = cryst_payload.get("rss_mb", 0.0)
+        try:
+            crystallizer_rss_mb = float(raw_rss or 0.0)
+        except (TypeError, ValueError):
+            crystallizer_rss_mb = 0.0
+        if not math.isfinite(crystallizer_rss_mb) or crystallizer_rss_mb <= 0.0:
             crystallizer_rss_mb = measure_current_rss_mb()
 
         pack_id = str(cryst_payload.get("pack_id") or "")
@@ -554,7 +595,7 @@ def run_multi_repo_flywheel_crucible(
                 env=hook_env,
                 capture_output=True,
                 text=True,
-                timeout=hook_timeout_seconds,
+                timeout=hook_timeout,
                 check=False,
                 **windows_silent_subprocess_kwargs(),
             )
@@ -576,7 +617,10 @@ def run_multi_repo_flywheel_crucible(
         )
 
         total_elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-        rss_under_budget = 0.0 < crystallizer_rss_mb < float(max_rss_mb)
+        rss_under_budget = (
+            math.isfinite(crystallizer_rss_mb)
+            and 0.0 < crystallizer_rss_mb < rss_budget_mb
+        )
 
         ok = bool(
             repo_a_git["all_git_ok"]
@@ -627,7 +671,7 @@ def run_multi_repo_flywheel_crucible(
             },
             "metrics": {
                 "crystallizer_rss_mb": crystallizer_rss_mb,
-                "max_rss_mb": float(max_rss_mb),
+                "max_rss_mb": rss_budget_mb,
                 "rss_under_budget": rss_under_budget,
                 "timeouts": timeouts,
                 "total_elapsed_ms": total_elapsed_ms,

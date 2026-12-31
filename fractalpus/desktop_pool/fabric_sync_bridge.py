@@ -32,6 +32,12 @@ from fractalpus.world_fabric.freshness_decay import (
     FreshnessPolicy,
     FreshnessSignals,
 )
+from fractalpus.world_fabric.native_surface_id_bridge import (
+    canonicalize as canonicalize_surface_id,
+)
+from fractalpus.world_fabric.native_surface_id_bridge import (
+    health as surface_id_s0_health,
+)
 from fractalpus.world_fabric.read_share_metrics import (
     LookupReceipt,
     ReadShareLedger,
@@ -50,6 +56,8 @@ __all__ = [
     "GroundingBox",
     "InvalidationResult",
     "SeatGroundingLookupResult",
+    "canonicalize_surface_id",
+    "surface_id_s0_health",
     "verify_witness_receipt",
 ]
 
@@ -389,5 +397,13 @@ class DesktopPoolFabricSyncBridge:
                 invalidation_events=self._invalidation_events,
                 frame_diffs_applied=self._frame_diffs_applied,
             )
+
+    def canonicalize_surface(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Canonicalize a read-only surface identity and dirty regions via surface_id_s0."""
+        return canonicalize_surface_id(payload)
+
+    def surface_id_health(self) -> dict[str, Any]:
+        """Return health receipt for the surface_id_s0 canonicalizer backend."""
+        return surface_id_s0_health()
 
     summarize_compounding = get_metrics

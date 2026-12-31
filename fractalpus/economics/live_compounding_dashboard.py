@@ -5,6 +5,7 @@ Pure Python 3.10+ stdlib + package-qualified ``fractalpus.*`` imports only (whee
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
@@ -308,29 +309,73 @@ class DashboardSnapshot:
     latest_delta: CompoundingDelta | None
 
 
+def _require_finite_float(value: Any, name: str, *, allow_negative: bool = True) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite float, got bool")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite float, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not allow_negative and parsed < 0.0:
+        raise ValueError(f"{name} must be non-negative, got {parsed!r}")
+    return parsed
+
+
+def _require_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a non-negative int, got bool")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+        parsed = int(value)
+    else:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    if parsed < 0:
+        raise ValueError(f"{name} must be non-negative, got {parsed!r}")
+    return parsed
+
+
 def _safe_float(value: Any, default: float = 0.0) -> float:
     if value is None or isinstance(value, bool):
         return default
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Expected finite float, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"Expected finite float, got {value!r}")
+    return parsed
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
-    if value is None or isinstance(value, bool):
+    if value is None:
         return default
+    if isinstance(value, bool):
+        raise ValueError(f"Expected int, got bool ({value!r})")
+    if isinstance(value, int):
+        return value
     try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return default
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Expected int, got {value!r}") from exc
+    if not math.isfinite(parsed) or not parsed.is_integer():
+        raise ValueError(f"Expected finite integer value, got {value!r}")
+    return int(parsed)
 
 
 def _parse_timestamp(value: Any) -> float:
     if value is None:
         return 0.0
+    if isinstance(value, bool):
+        raise ValueError(f"timestamp must not be bool: {value!r}")
     if isinstance(value, (int, float)):
         ts = float(value)
+        if not math.isfinite(ts):
+            raise ValueError(f"timestamp must be finite, got {value!r}")
         # Normalize millisecond epoch timestamps
         if ts > 1e12:
             ts /= 1000.0
@@ -341,11 +386,14 @@ def _parse_timestamp(value: Any) -> float:
             return 0.0
         try:
             ts = float(raw)
+        except ValueError:
+            ts = None
+        if ts is not None:
+            if not math.isfinite(ts):
+                raise ValueError(f"timestamp must be finite, got {value!r}")
             if ts > 1e12:
                 ts /= 1000.0
             return ts
-        except ValueError:
-            pass
         iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
         try:
             dt = datetime.fromisoformat(iso)
@@ -366,16 +414,19 @@ def _read_json_or_jsonl(path: Path) -> list[dict[str, Any]]:
 
     suffix = path.suffix.lower()
     if suffix == ".jsonl":
-        for line in text.splitlines():
+        for line_no, line in enumerate(text.splitlines(), start=1):
             stripped = line.strip()
             if not stripped:
                 continue
             try:
                 parsed = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(parsed, Mapping):
-                records.append(dict(parsed))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSONL in {path} line {line_no}: {exc}") from exc
+            if not isinstance(parsed, Mapping):
+                raise ValueError(
+                    f"Expected JSON object in {path} line {line_no}, got {type(parsed).__name__}"
+                )
+            records.append(dict(parsed))
         return records
 
     stripped = text.strip()
@@ -383,33 +434,49 @@ def _read_json_or_jsonl(path: Path) -> list[dict[str, Any]]:
         return records
     try:
         parsed = json.loads(stripped)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as json_exc:
         # Fallback: try JSONL even if extension is .json
-        for line in text.splitlines():
+        for line_no, line in enumerate(text.splitlines(), start=1):
             line_s = line.strip()
             if not line_s:
                 continue
             try:
                 item = json.loads(line_s)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(item, Mapping):
-                records.append(dict(item))
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Malformed JSON/JSONL in {path} line {line_no}: {exc}"
+                ) from json_exc
+            if not isinstance(item, Mapping):
+                raise ValueError(
+                    f"Expected JSON object in {path} line {line_no}, got {type(item).__name__}"
+                )
+            records.append(dict(item))
         return records
 
     if isinstance(parsed, list):
-        for item in parsed:
-            if isinstance(item, Mapping):
-                records.append(dict(item))
+        for idx, item in enumerate(parsed):
+            if not isinstance(item, Mapping):
+                raise ValueError(
+                    f"Expected JSON object in {path} index {idx}, got {type(item).__name__}"
+                )
+            records.append(dict(item))
     elif isinstance(parsed, Mapping):
         for container_key in ("records", "receipts", "entries", "items", "benchmarks"):
             nested = parsed.get(container_key)
             if isinstance(nested, list):
-                for item in nested:
-                    if isinstance(item, Mapping):
-                        records.append(dict(item))
+                for idx, item in enumerate(nested):
+                    if not isinstance(item, Mapping):
+                        raise ValueError(
+                            f"Expected JSON object in {path} {container_key}[{idx}], "
+                            f"got {type(item).__name__}"
+                        )
+                    records.append(dict(item))
                 return records
         records.append(dict(parsed))
+    else:
+        raise ValueError(
+            f"Expected JSON object or array in {path}, got {type(parsed).__name__}"
+        )
     return records
 
 
@@ -433,6 +500,8 @@ def _record_from_mapping(
     source: str,
     default_tier: str,
 ) -> ReceiptRecord:
+    if not isinstance(row, Mapping):
+        raise ValueError(f"Expected mapping row for receipt record, got {type(row).__name__}")
     raw_tier = str(row.get("tier") or "")
     tier = _normalize_tier(raw_tier, default_tier)
     cost = _safe_float(
@@ -440,18 +509,32 @@ def _record_from_mapping(
         if "cost_usd" in row
         else row.get("actual_cost_usd", row.get("spend_usd", row.get("cost", 0.0)))
     )
+    if cost < 0.0:
+        raise ValueError(f"cost_usd must be non-negative, got {cost!r}")
     baseline = _safe_float(
         row.get("baseline_cost_usd")
         if "baseline_cost_usd" in row
         else row.get("reference_cost_usd", row.get("unoptimized_cost_usd", cost))
     )
+    if baseline < 0.0:
+        raise ValueError(f"baseline_cost_usd must be non-negative, got {baseline!r}")
     baseline = max(baseline, cost)
 
     tokens_in = _safe_int(row.get("tokens_in", row.get("input_tokens", row.get("prompt_tokens", 0))))
+    if tokens_in < 0:
+        raise ValueError(f"tokens_in must be non-negative, got {tokens_in!r}")
     tokens_out = _safe_int(row.get("tokens_out", row.get("output_tokens", row.get("completion_tokens", 0))))
+    if tokens_out < 0:
+        raise ValueError(f"tokens_out must be non-negative, got {tokens_out!r}")
     latency_ms = _safe_float(row.get("latency_ms", row.get("duration_ms", 0.0)))
+    if latency_ms < 0.0:
+        raise ValueError(f"latency_ms must be non-negative, got {latency_ms!r}")
     prs_merged = _safe_int(row.get("prs_merged", row.get("pr_count", row.get("prs", 0))))
+    if prs_merged < 0:
+        raise ValueError(f"prs_merged must be non-negative, got {prs_merged!r}")
     tasks = _safe_int(row.get("tasks_completed", row.get("tasks", row.get("task_count", 1))))
+    if tasks < 0:
+        raise ValueError(f"tasks_completed must be non-negative, got {tasks!r}")
     if tasks <= 0:
         tasks = 1 if (prs_merged == 0) else prs_merged
 
@@ -461,6 +544,8 @@ def _record_from_mapping(
         or row.get("created_at")
         or row.get("recorded_at")
     )
+    if ts < 0.0:
+        raise ValueError(f"timestamp must be non-negative, got {ts!r}")
     model = str(row.get("model") or row.get("model_id") or "")
     shift_id = str(row.get("shift_id") or row.get("shift") or "")
 
@@ -708,7 +793,9 @@ def build_dashboard_snapshot(
     explicit_receipts: Sequence[ReceiptRecord] | None = None,
 ) -> DashboardSnapshot:
     """Aggregate multi-repo receipts into a compounding dashboard snapshot."""
-    safe_shift_hours = shift_hours if shift_hours > 0 else 8.0
+    safe_shift_hours = _require_finite_float(shift_hours, "shift_hours")
+    if safe_shift_hours <= 0.0:
+        raise ValueError(f"shift_hours must be > 0, got {safe_shift_hours!r}")
     window_sec = safe_shift_hours * 3600.0
 
     repo_labels: list[str] = []
@@ -726,6 +813,14 @@ def build_dashboard_snapshot(
 
     if explicit_receipts is not None:
         for rec in explicit_receipts:
+            _require_finite_float(rec.timestamp, "timestamp", allow_negative=False)
+            _require_finite_float(rec.cost_usd, "cost_usd", allow_negative=False)
+            _require_finite_float(rec.baseline_cost_usd, "baseline_cost_usd", allow_negative=False)
+            _require_finite_float(rec.latency_ms, "latency_ms", allow_negative=False)
+            _require_non_negative_int(rec.tokens_in, "tokens_in")
+            _require_non_negative_int(rec.tokens_out, "tokens_out")
+            _require_non_negative_int(rec.prs_merged, "prs_merged")
+            _require_non_negative_int(rec.tasks_completed, "tasks_completed")
             sanitized_label = sanitize_repo_label(rec.repo_label)
             if sanitized_label not in repo_labels:
                 repo_labels.append(sanitized_label)

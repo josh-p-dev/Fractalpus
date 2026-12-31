@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -117,9 +118,11 @@ def _normalize_version(value: Any) -> str:
 def _safe_int(value: Any, default: int = 0) -> int:
     if value is None or isinstance(value, bool):
         return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -127,9 +130,12 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     if value is None or isinstance(value, bool):
         return default
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
 
 
 def _normalize_provenance(value: Any) -> str:
@@ -741,6 +747,7 @@ def summarize_capability_ledger(
 ) -> dict[str, Any]:
     """Reconcile capability ledger, execution receipts, and disk smartscripts."""
     target_ledger = _resolve_ledger_path(repo_root, ledger_path)
+    prev_ledger = target_ledger.with_suffix(".prev.jsonl")
     target_receipts = _resolve_receipts_path(repo_root, receipts_path)
 
     if smartscripts is None:
@@ -751,6 +758,8 @@ def summarize_capability_ledger(
     cache_key = (
         _normalize_path_key(target_ledger),
         _stat_signature(target_ledger),
+        _normalize_path_key(prev_ledger),
+        _stat_signature(prev_ledger),
         _normalize_path_key(target_receipts),
         _stat_signature(target_receipts),
         skills_sig,
@@ -793,19 +802,22 @@ def summarize_capability_ledger(
         if ex_id:
             receipt_by_exec[ex_id] = rec
 
-    ledger_entries = _read_jsonl_records(target_ledger)
+    ledger_entries: list[dict[str, Any]] = []
+    if prev_ledger.is_file():
+        ledger_entries.extend(_read_jsonl_records(prev_ledger))
+    ledger_entries.extend(_read_jsonl_records(target_ledger))
 
     ledger_available_ids: set[str] = set()
     ledger_enabled_ids: set[str] = set()
     anon_available = 0
     anon_enabled = 0
 
-    seen_exec_ids: dict[str, set[str]] = {
+    seen_exec_ids: dict[str, set[tuple[str, str]]] = {
         "invoked": set(),
         "executed": set(),
         "effective": set(),
     }
-    seen_receipt_ids: dict[str, set[str]] = {
+    seen_receipt_ids: dict[str, set[tuple[str, str]]] = {
         "invoked": set(),
         "executed": set(),
         "effective": set(),
@@ -822,7 +834,7 @@ def summarize_capability_ledger(
     legacy_stub_rows_skipped = 0
     noop_rows_suppressed = 0
     plumbing_rows_coalesced = 0
-    _seen_envelope_redact = False
+    _seen_envelope_redact_states: set[str] = set()
 
     for entry in ledger_entries:
         state = str(entry.get("state") or "").strip()
@@ -846,12 +858,12 @@ def summarize_capability_ledger(
         if (
             cap_id == "fractalpus.comms.envelope"
             and "redact" in str(entry.get("phase") or "").strip().lower()
-            and state in {"invoked", "executed"}
+            and state in {"invoked", "executed", "effective"}
         ):
-            if _seen_envelope_redact:
+            if state in _seen_envelope_redact_states:
                 plumbing_rows_coalesced += 1
                 continue
-            _seen_envelope_redact = True
+            _seen_envelope_redact_states.add(state)
 
         if state == "available":
             if cap_id:
@@ -899,15 +911,17 @@ def summarize_capability_ledger(
             if not ex_id:
                 ex_id = str(matched_receipt.get("execution_id") or "").strip()
 
-        if (ex_id and ex_id in seen_exec_ids[state]) or (
-            rc_id and rc_id in seen_receipt_ids[state]
+        ex_key = (cap_id, ex_id) if ex_id else None
+        rc_key = (cap_id, rc_id) if rc_id else None
+        if (ex_key is not None and ex_key in seen_exec_ids[state]) or (
+            rc_key is not None and rc_key in seen_receipt_ids[state]
         ):
             continue
 
-        if ex_id:
-            seen_exec_ids[state].add(ex_id)
-        if rc_id:
-            seen_receipt_ids[state].add(rc_id)
+        if ex_key is not None:
+            seen_exec_ids[state].add(ex_key)
+        if rc_key is not None:
+            seen_receipt_ids[state].add(rc_key)
 
         bucket = _ensure_skill(cap_id)
         counts[state] += 1
@@ -991,14 +1005,16 @@ def summarize_capability_ledger(
         provenance = _normalize_provenance(rec.get("provenance"))
 
         for state in _receipt_states(rec):
-            if (ex_id and ex_id in seen_exec_ids[state]) or (
-                rc_id and rc_id in seen_receipt_ids[state]
+            ex_key = (skill_id, ex_id) if ex_id else None
+            rc_key = (skill_id, rc_id) if rc_id else None
+            if (ex_key is not None and ex_key in seen_exec_ids[state]) or (
+                rc_key is not None and rc_key in seen_receipt_ids[state]
             ):
                 continue
-            if ex_id:
-                seen_exec_ids[state].add(ex_id)
-            if rc_id:
-                seen_receipt_ids[state].add(rc_id)
+            if ex_key is not None:
+                seen_exec_ids[state].add(ex_key)
+            if rc_key is not None:
+                seen_receipt_ids[state].add(rc_key)
 
             bucket = _ensure_skill(skill_id)
             counts[state] += 1

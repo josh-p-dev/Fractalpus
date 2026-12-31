@@ -8,15 +8,15 @@ logging and ReopenRadarRegistry deferral of low-confidence patterns.
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
 import math
 import random
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fractalpus.consolidation.supersession_graph import BeliefSupersessionGraph
@@ -201,22 +201,65 @@ class CrossProjectKnowledgeCapsuleV1:
         if not isinstance(raw_calibration, Mapping):
             raise ValueError("Capsule field 'calibration_priors' must be a mapping")
 
+        k_anonymity = data.get("k_anonymity", 5)
+        if isinstance(k_anonymity, bool) or not isinstance(k_anonymity, int):
+            raise ValueError(
+                f"Capsule field 'k_anonymity' must be an int (not bool), got {k_anonymity!r}"
+            )
+        suppressed_count = data.get("suppressed_count", 0)
+        if isinstance(suppressed_count, bool) or not isinstance(suppressed_count, int):
+            raise ValueError(
+                f"Capsule field 'suppressed_count' must be an int (not bool), got {suppressed_count!r}"
+            )
+        epsilon_count = data.get("epsilon_count", 1.0)
+        if not _is_finite_real(epsilon_count):
+            raise ValueError(
+                f"Capsule field 'epsilon_count' must be a finite real (not bool), got {epsilon_count!r}"
+            )
+        epsilon_mean = data.get("epsilon_mean", 1.0)
+        if not _is_finite_real(epsilon_mean):
+            raise ValueError(
+                f"Capsule field 'epsilon_mean' must be a finite real (not bool), got {epsilon_mean!r}"
+            )
+        epsilon_spent = data.get("epsilon_spent", 0.0)
+        if not _is_finite_real(epsilon_spent):
+            raise ValueError(
+                f"Capsule field 'epsilon_spent' must be a finite real (not bool), got {epsilon_spent!r}"
+            )
+
+        factor_priors: dict[str, list[float]] = {}
+        for k, v in raw_factors.items():
+            if not isinstance(v, Sequence) or isinstance(v, (str, bytes)):
+                continue
+            cleaned: list[float] = []
+            for x in v:
+                if not _is_finite_real(x):
+                    raise ValueError(
+                        f"Capsule field 'factor_priors[{k!r}]' must contain only finite reals (not bool), got {x!r}"
+                    )
+                cleaned.append(float(x))
+            factor_priors[str(k)] = cleaned
+
+        calibration_priors: dict[str, float] = {}
+        for k, v in raw_calibration.items():
+            if not _is_finite_real(v):
+                raise ValueError(
+                    f"Capsule field 'calibration_priors[{k!r}]' must be a finite real (not bool), got {v!r}"
+                )
+            calibration_priors[str(k)] = float(v)
+
         return cls(
             schema_version=str(data.get("schema_version", CAPSULE_SCHEMA_VERSION)),
             source_project_hash=str(data.get("source_project_hash", "")),
             airlock_mode=str(data.get("airlock_mode", "closed")),
-            k_anonymity=int(data.get("k_anonymity", 5)),
-            epsilon_count=float(data.get("epsilon_count", 1.0)),
-            epsilon_mean=float(data.get("epsilon_mean", 1.0)),
-            epsilon_spent=float(data.get("epsilon_spent", 0.0)),
-            suppressed_count=int(data.get("suppressed_count", 0)),
+            k_anonymity=k_anonymity,
+            epsilon_count=float(epsilon_count),
+            epsilon_mean=float(epsilon_mean),
+            epsilon_spent=float(epsilon_spent),
+            suppressed_count=suppressed_count,
             patterns=[dict(p) for p in raw_patterns if isinstance(p, Mapping)],
-            factor_priors={
-                str(k): [float(x) for x in v]
-                for k, v in raw_factors.items()
-                if isinstance(v, Sequence) and not isinstance(v, (str, bytes))
-            },
-            calibration_priors={str(k): float(v) for k, v in raw_calibration.items()},
+            factor_priors=factor_priors,
+            calibration_priors=calibration_priors,
             created_at_utc=str(data.get("created_at_utc", "2026-01-01T00:00:00Z")),
             capsule_sha256=str(data.get("capsule_sha256", "")),
         )
@@ -323,7 +366,7 @@ def export_knowledge_capsule(
     _scan_privacy_and_paths(*retained_strings)
 
     source_project_hash = hashlib.sha256(
-        f"{_SOURCE_HASH_SALT}{source_project_id}".encode("utf-8")
+        f"{_SOURCE_HASH_SALT}{source_project_id}".encode()
     ).hexdigest()[:24]
 
     rng = random.Random(seed)
@@ -471,10 +514,25 @@ def import_knowledge_capsule(
         )
     if isinstance(expiry_days, bool) or not isinstance(expiry_days, int) or expiry_days <= 0:
         raise ValueError(f"expiry_days must be an integer > 0, got {expiry_days!r}")
+    if not _is_finite_real(low_confidence_threshold) or not (
+        0.0 <= float(low_confidence_threshold) <= 1.0
+    ):
+        raise ValueError(
+            "low_confidence_threshold must be a finite real in [0.0, 1.0], "
+            f"got {low_confidence_threshold!r}"
+        )
+    low_conf_f = float(low_confidence_threshold)
 
     tempered_priors: dict[str, list[float]] = {}
     for factor_key, p_global in sorted(capsule_obj.factor_priors.items()):
-        weights = [math.exp(rho_f * math.log(max(float(p_i), 1e-12))) for p_i in p_global]
+        validated_p: list[float] = []
+        for p_i in p_global:
+            if not _is_finite_real(p_i) or float(p_i) <= 0.0:
+                raise ValueError(
+                    f"factor_priors[{factor_key!r}] entries must be finite reals > 0.0, got {p_i!r}"
+                )
+            validated_p.append(float(p_i))
+        weights = [math.exp(rho_f * math.log(max(p_i, 1e-12))) for p_i in validated_p]
         total = sum(weights)
         tempered_priors[factor_key] = [w / total for w in weights] if total > 0.0 else []
 
@@ -482,11 +540,15 @@ def import_knowledge_capsule(
         "%Y-%m-%dT%H:%M:%SZ"
     )
 
-    deferred_low_confidence = [
-        dict(p)
-        for p in capsule_obj.patterns
-        if float(p.get("mean_score", 0.0)) < low_confidence_threshold
-    ]
+    deferred_low_confidence: list[dict[str, Any]] = []
+    for p in capsule_obj.patterns:
+        raw_mean_score = p.get("mean_score", 0.0)
+        if not _is_finite_real(raw_mean_score):
+            raise ValueError(
+                f"pattern mean_score must be a finite real (not bool), got {raw_mean_score!r}"
+            )
+        if float(raw_mean_score) < low_conf_f:
+            deferred_low_confidence.append(dict(p))
     patterns_accepted = len(capsule_obj.patterns) - len(deferred_low_confidence)
 
     edge_preview: dict[str, str] = {
@@ -550,8 +612,8 @@ def import_knowledge_capsule(
 
 
 __all__ = [
-    "AirlockPrivacyError",
     "CAPSULE_SCHEMA_VERSION",
+    "AirlockPrivacyError",
     "CrossProjectKnowledgeCapsuleV1",
     "PrivacyBudgetExceededError",
     "PrivacyBudgetLedger",

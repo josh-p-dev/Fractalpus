@@ -16,6 +16,7 @@ This module implements an intervention-aware trust updater with:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -31,6 +32,31 @@ from fractalpus.eval.plan_delta_detector import (
 
 MIN_TRUST_WEIGHT: float = 0.05
 MAX_TRUST_WEIGHT: float = 1.0
+_VALID_CLASSIFICATIONS: frozenset[str] = frozenset(
+    {
+        HEEDED_AND_PREVENTED,
+        HEEDED_STILL_FAILED,
+        IGNORED_FAILED,
+        IGNORED_SUCCEEDED,
+        NO_WARNING,
+    }
+)
+
+
+def _require_finite_float(value: Any, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite real number, got {type(value).__name__}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
+def _require_unit_interval(value: Any, *, name: str) -> float:
+    result = _require_finite_float(value, name=name)
+    if result < 0.0 or result > 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {result!r}")
+    return result
 
 
 def _clamp(value: float, lo: float = MIN_TRUST_WEIGHT, hi: float = MAX_TRUST_WEIGHT) -> float:
@@ -114,14 +140,27 @@ class MemoryInterventionCreditUpdater:
         cry_wolf_penalty: float = 0.10,
         partial_mitigation_delta: float = -0.02,
     ) -> None:
-        self._initial_trust = _clamp(initial_trust)
-        self._prevented_boost = float(prevented_boost)
-        self._validated_hazard_boost = float(validated_hazard_boost)
-        self._cry_wolf_penalty = float(cry_wolf_penalty)
-        self._partial_mitigation_delta = float(partial_mitigation_delta)
+        self._initial_trust = _clamp(_require_finite_float(initial_trust, name="initial_trust"))
+        p_boost = _require_finite_float(prevented_boost, name="prevented_boost")
+        if p_boost < 0.0:
+            raise ValueError(f"prevented_boost must be >= 0.0, got {p_boost!r}")
+        vh_boost = _require_finite_float(validated_hazard_boost, name="validated_hazard_boost")
+        if vh_boost < 0.0:
+            raise ValueError(f"validated_hazard_boost must be >= 0.0, got {vh_boost!r}")
+        cw_penalty = _require_finite_float(cry_wolf_penalty, name="cry_wolf_penalty")
+        if cw_penalty < 0.0:
+            raise ValueError(f"cry_wolf_penalty must be >= 0.0, got {cw_penalty!r}")
+        self._prevented_boost = p_boost
+        self._validated_hazard_boost = vh_boost
+        self._cry_wolf_penalty = cw_penalty
+        self._partial_mitigation_delta = _require_finite_float(
+            partial_mitigation_delta, name="partial_mitigation_delta"
+        )
         self._states: dict[str, MemoryConeTrustState] = {}
 
     def get_state(self, source_id: str) -> MemoryConeTrustState:
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise ValueError("source_id must be a non-empty string")
         if source_id not in self._states:
             self._states[source_id] = MemoryConeTrustState(
                 source_id=source_id,
@@ -140,14 +179,41 @@ class MemoryInterventionCreditUpdater:
         """Apply an intervention-aware trust update from a PlanDeltaReceipt."""
         if isinstance(receipt, PlanDeltaReceipt):
             data = receipt.to_dict()
-        else:
+        elif isinstance(receipt, Mapping):
             data = dict(receipt)
+        else:
+            raise TypeError(
+                f"receipt must be PlanDeltaReceipt or Mapping, got {type(receipt).__name__}"
+            )
 
-        resolved_source = source_id or str(data.get("source") or "memory_cone")
+        if source_id is not None:
+            if not isinstance(source_id, str) or not source_id.strip():
+                raise ValueError("source_id must be a non-empty string")
+            resolved_source = source_id
+        else:
+            raw_source = data.get("source")
+            if raw_source is None:
+                resolved_source = "memory_cone"
+            elif isinstance(raw_source, str) and raw_source.strip():
+                resolved_source = raw_source
+            else:
+                raise ValueError("receipt source must be a non-empty string")
+
         warning_id = data.get("warning_id")
-        classification = str(data.get("classification") or NO_WARNING)
-        predicted_risk = max(0.0, min(1.0, float(data.get("predicted_risk", 0.80))))
-        baseline_risk = max(0.0, min(1.0, float(baseline_failure_risk)))
+        if "classification" not in data:
+            classification = NO_WARNING
+        else:
+            raw_classification = data["classification"]
+            if not isinstance(raw_classification, str) or raw_classification not in _VALID_CLASSIFICATIONS:
+                raise ValueError(f"invalid classification: {raw_classification!r}")
+            classification = raw_classification
+
+        predicted_risk = _require_unit_interval(
+            data.get("predicted_risk", 0.80), name="predicted_risk"
+        )
+        baseline_risk = _require_unit_interval(
+            baseline_failure_risk, name="baseline_failure_risk"
+        )
 
         state = self.get_state(resolved_source)
         prev_trust = state.trust_weight

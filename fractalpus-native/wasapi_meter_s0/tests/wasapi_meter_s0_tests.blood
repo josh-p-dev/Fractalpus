@@ -1,0 +1,65 @@
+namespace wasapi_meter_s0_tests
+
+pub fn test_wasapi_meter_s0_clean_isolation() {
+    let target_pids = Vec<u64>.new()
+    target_pids.push(42u64)
+
+    let samples = Vec<wasapi_meter_s0.MeterSample>.new()
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 42u64,
+        session_id: "seat-1-main",
+        peak: 0.45,
+        muted: false,
+        channel: "seat-1",
+        timestamp_ms: 990i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 99u64,
+        session_id: "seat-2-bg",
+        peak: 0.001,
+        muted: false,
+        channel: "seat-2",
+        timestamp_ms: 995i64,
+        state: "active",
+    })
+
+    let resp = wasapi_meter_s0.validate_meters(wasapi_meter_s0.MeterRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        target_pids: target_pids,
+        samples: samples,
+    })
+    assert(resp.ok)
+    assert(resp.active_session_count == 2u64)
+    assert(resp.leak_pids.is_empty())
+    assert(resp.clipping_pids.is_empty())
+    assert(resp.invalid_pids.is_empty())
+    assert(resp.stale_count == 0u64)
+    assert(resp.isolation_ok)
+}
+
+pub fn test_cli_live_entrypoint() {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = wasapi_meter_s0.run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = wasapi_meter_s0.run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}
+
+test "wasapi_meter_s0 clean isolation" {
+    test_wasapi_meter_s0_clean_isolation()
+}
+
+test "wasapi_meter_s0 cli live entrypoint" {
+    test_cli_live_entrypoint()
+}

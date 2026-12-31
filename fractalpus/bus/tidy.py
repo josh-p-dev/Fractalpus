@@ -21,8 +21,8 @@ from fractalpus.bus.reap_orphans import (
     _stamp_card_archived_on_disk,
     _utc_now_iso,
 )
-from fractalpus.supervisor.common import _normalize_bus_level
 from fractalpus.supervisor import lifecycle as _supervisor_lifecycle
+from fractalpus.supervisor.common import _normalize_bus_level
 
 _DONE_TERMINAL_STATUSES = frozenset({"completed", "done", "success"})
 _CARD_TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
@@ -482,10 +482,12 @@ def _is_completed_bus_conversation(card: dict[str, Any] | None, fields: dict[str
     tags_lower = {t.strip().lower() for t in (fields.get("tags") or []) if isinstance(t, str)}
     if "shift-ended" in tags_lower:
         return True
-    if any(title_lower.startswith(pref) for pref in _FINISHED_TITLE_PREFIXES):
-        if card is not None or (tags_lower & _WORKER_SNIPER_MARKERS) or "sniper" in title_lower or "worker" in title_lower:
-            return True
-    return False
+    return any(title_lower.startswith(pref) for pref in _FINISHED_TITLE_PREFIXES) and bool(
+        card is not None
+        or (tags_lower & _WORKER_SNIPER_MARKERS)
+        or "sniper" in title_lower
+        or "worker" in title_lower
+    )
 
 
 def _resolve_brain_root(brain_dir: str | pathlib.Path | None = None) -> pathlib.Path:
@@ -1250,7 +1252,7 @@ def tidy_bus_sidebar(
     )
 
     return {
-        "ok": True,
+        "ok": not errors,
         "dry_run": bool(dry_run),
         "repo_root": effective_repo,
         "auto_pin_levels": list(auto_pin_levels),
@@ -1316,7 +1318,7 @@ def _cmd_tidy(args: Any) -> int:
         effective=changed,
         ops_dir=ops_dir,
         detail={
-            "rc": 0,
+            "rc": 0 if result.get("ok") else 1,
             "ok": bool(result.get("ok")),
             "dry_run": bool(result.get("dry_run")),
             "unpinned_count": len(result.get("unpinned") or []),
@@ -1324,7 +1326,7 @@ def _cmd_tidy(args: Any) -> int:
             "error_count": len(result.get("errors") or []),
         },
     )
-    return 0
+    return 0 if result.get("ok") else 1
 
 
 @register_bus_command(
@@ -1454,7 +1456,7 @@ def _is_hygiene_skip_filename(name: str) -> bool:
     lower = name.lower()
     return (
         lower in {"manifest.json", "index.json", "bus_directory.json", "directory.json"}
-        or lower.endswith("_manifest.json")
+        or lower.endswith(("_manifest.json", ".staleness.json"))
     )
 
 
@@ -1544,9 +1546,12 @@ def run_shift_hygiene(
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError) as exc:
+                # Fail closed: preserve sidecars for unreadable/malformed active cards.
+                remaining_active_stems.add(path.stem)
                 errors.append({"file": str(path), "error": str(exc)})
                 continue
             if not isinstance(data, dict):
+                remaining_active_stems.add(path.stem)
                 continue
             cid = _card_cid(data) or path.stem
             if cid in protected_cids:
@@ -1630,9 +1635,12 @@ def run_shift_hygiene(
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError) as exc:
+                # Fail closed: preserve sidecars for unreadable/malformed active cards.
+                remaining_active_stems.add(path.stem)
                 errors.append({"file": str(path), "error": str(exc)})
                 continue
             if not isinstance(data, dict):
+                remaining_active_stems.add(path.stem)
                 continue
             cid = _card_cid(data) or path.stem
             if cid in protected_cids:
@@ -1644,7 +1652,7 @@ def run_shift_hygiene(
             archive_reason = ""
             if _is_retired_card(data):
                 archive_reason = "retired_historical_record"
-            elif raw_level in {"", "unknown"}:
+            elif raw_level in {"", "unknown"} and live_cids_known and cid not in resolved_live_cids:
                 archive_reason = "level_unknown_historical_record"
             elif live_cids_known and cid not in resolved_live_cids:
                 archive_reason = "orphaned_root_record"

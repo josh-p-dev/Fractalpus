@@ -285,8 +285,8 @@ def _has_valid_publishable_lanes(report: Mapping[str, Any]) -> bool:
         return False
     if not all(isinstance(lane, Mapping) for lane in lanes):
         return False
-    lane_count = int(report.get("lane_count") or 0)
-    return lane_count == len(lanes)
+    lane_count = report.get("lane_count")
+    return isinstance(lane_count, int) and not isinstance(lane_count, bool) and lane_count == len(lanes)
 
 
 def _dispatch_error(root: Path, report: Mapping[str, Any]) -> str:
@@ -310,7 +310,12 @@ def _dispatch_error(root: Path, report: Mapping[str, Any]) -> str:
         return "Conflict cone audit reported conflicting lanes despite a safe verdict"
 
     # The compiler also finds imports via a polyglot fallback outside the cone graph.
-    lanes = report["bus_launch_manifest"]["conversations"]
+    manifest = report.get("bus_launch_manifest")
+    if not isinstance(manifest, Mapping):
+        return "Missing or invalid bus_launch_manifest"
+    lanes = manifest.get("conversations")
+    if not isinstance(lanes, list) or not lanes or not all(isinstance(ln, Mapping) for ln in lanes):
+        return "Missing or invalid manifest conversations"
     if isinstance(exec_dag, Mapping) and isinstance(exec_dag.get("lanes"), list):
         dag_globs = {
             str(ln.get("slot") or ""): list(ln.get("owned_globs") or ())
@@ -331,8 +336,16 @@ def _dispatch_error(root: Path, report: Mapping[str, Any]) -> str:
         _verify_all_lanes_disjoint(named_globs)
     except ValueError as exc:
         return f"Overlapping owned_globs: {exc}"
-    deps = {lane["slot"]: lane["depends_on"] for lane in lanes}
-    if len(deps) != len(lanes) or any(dep not in deps for ds in deps.values() for dep in ds):
+    deps: dict[str, list[str]] = {}
+    for lane in lanes:
+        slot = str(lane.get("slot") or "").strip()
+        if not slot:
+            return "Lane missing non-empty slot identifier"
+        if slot in deps:
+            return "Duplicate lane slot or unknown dependency"
+        raw_deps = lane.get("depends_on") or ()
+        deps[slot] = [str(d) for d in raw_deps]
+    if any(dep not in deps for ds in deps.values() for dep in ds):
         return "Duplicate lane slot or unknown dependency"
     try:
         order = TopologicalSorter(deps).static_order()

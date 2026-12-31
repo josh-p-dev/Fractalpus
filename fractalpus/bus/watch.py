@@ -22,7 +22,7 @@ def _emit_bus_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except ImportError:
         return None
     organ_id = "fractalpus.bus.watch"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -33,21 +33,34 @@ def _emit_bus_decision_effect(
             decision_effect={"schema_version": "DecisionEffectV1", "producer_id": organ_id, "claimed_state": "EFFECTIVE" if effective else "INVOKED", "provenance": "live_execution", "crash_count": 0 if effective else 1, "behavioral_delta": {"changed": bool(effective), "before": str(before), "after": str(after), "receipt_id": str(receipt_id)}},
             detail={"action": action, **(detail or {})}, ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, RuntimeError, ValueError, TypeError):
         return None
 
 
-def _iter_shift_cards(sdir: pathlib.Path | None) -> list[dict[str, Any]]:
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _iter_shift_cards(
+    sdir: pathlib.Path | None,
+    *,
+    errors: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
     if sdir is None or not sdir.is_dir():
         return []
     paths = [*(sorted((sdir / "active").glob("*.json")) if (sdir / "active").is_dir() else ()), *sorted(sdir.glob("*.json")), *sorted(sdir.glob("*/pcp_card.json"))]
     out: list[dict[str, Any]] = []
     for p in paths:
         try:
-            if isinstance(data := json.loads(p.read_text(encoding="utf-8-sig")), dict):
-                out.append(data)
-        except Exception:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if errors is not None:
+                errors.append({"path": str(p), "error": str(exc)})
             continue
+        if isinstance(data, dict):
+            out.append(data)
+        elif errors is not None:
+            errors.append({"path": str(p), "error": f"expected JSON object, got {type(data).__name__}"})
     return out
 
 
@@ -55,13 +68,21 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
     """Single-pass non-blocking event check for active children of --parent-cid (no polling loop)."""
     ob = resolve_org_bus()
     parent_cid, repo_root = str(getattr(args, "parent_cid", "") or "").strip(), str(getattr(args, "repo_root", "") or "").strip()
+    if not parent_cid or _has_control_chars(parent_cid):
+        print(json.dumps({"event": "ERROR", "reason": "invalid_parent_cid", "parent_cid": parent_cid}), flush=True)
+        return 2
     shifts_dir = ob.pcp_engine.resolve_shifts_dir(ws_root=pathlib.Path(repo_root) if repo_root else None, explicit_shifts_dir=str(getattr(args, "shifts_dir", "") or "") or None)
+    parse_errors: list[dict[str, str]] = []
     seen: set[str] = set()
-    children = [c for c in _iter_shift_cards(shifts_dir) if (cid := str(c.get("conversation_id") or "").strip()) and cid not in seen and c.get("retired") is not True and c.get("active") is not False and str(c.get("parent_conversation_id") or "").strip() == parent_cid and not seen.add(cid)]
+    children = [c for c in _iter_shift_cards(shifts_dir, errors=parse_errors) if (cid := str(c.get("conversation_id") or "").strip()) and cid not in seen and c.get("retired") is not True and c.get("active") is not False and str(c.get("parent_conversation_id") or "").strip() == parent_cid and not seen.add(cid)]
     if not children:
-        print(json.dumps({"event": "NO_ACTIVE_CHILDREN", "parent_cid": parent_cid, "deprecated": True, "replacement": "send_message"}), flush=True)
+        payload: dict[str, Any] = {"event": "NO_ACTIVE_CHILDREN", "parent_cid": parent_cid, "deprecated": True, "replacement": "send_message"}
+        if parse_errors:
+            payload["parse_errors"] = parse_errors
+        print(json.dumps(payload), flush=True)
         return 0
     pending: list[str] = []
+    state_errors: list[dict[str, str]] = []
     for card in children:
         cid, slot = str(card.get("conversation_id") or "").strip(), str(card.get("slot") or "").strip()
         done_str = str(card.get("done_sentinel") or "").strip()
@@ -71,13 +92,24 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
         pending.append(cid)
         try:
             state = str(ob.get_conv_state(cid) or "")
-        except Exception:
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
             state = ""
+            state_errors.append({"child_cid": cid, "error": str(exc)})
         if "IDLE" in state.upper() and ob._detect_delivery_failure(cid, done_path) == "recipient_not_found":
-            print(json.dumps({"event": "STALL_DELIVERY_FAILURE", "parent_cid": parent_cid, "child_cid": cid, "slot": slot or cid, "state": state, "reason": "recipient_not_found"}), flush=True)
+            stall_payload: dict[str, Any] = {"event": "STALL_DELIVERY_FAILURE", "parent_cid": parent_cid, "child_cid": cid, "slot": slot or cid, "state": state, "reason": "recipient_not_found"}
+            if parse_errors:
+                stall_payload["parse_errors"] = parse_errors
+            if state_errors:
+                stall_payload["state_errors"] = state_errors
+            print(json.dumps(stall_payload), flush=True)
             return 1
-    evt = {"event": "PENDING", "pending": pending} if pending else {"event": "ALL_DONE"}
-    print(json.dumps({**evt, "parent_cid": parent_cid, "count": len(children), "deprecated": True, "replacement": "send_message"}), flush=True)
+    evt: dict[str, Any] = {"event": "PENDING", "pending": pending} if pending else {"event": "ALL_DONE"}
+    out_payload: dict[str, Any] = {**evt, "parent_cid": parent_cid, "count": len(children), "deprecated": True, "replacement": "send_message"}
+    if parse_errors:
+        out_payload["parse_errors"] = parse_errors
+    if state_errors:
+        out_payload["state_errors"] = state_errors
+    print(json.dumps(out_payload), flush=True)
     return 0
 
 
@@ -112,8 +144,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if requested_slots:
         explicit_sdir = str(getattr(args, "shifts_dir", "") or "").strip()
         sdir = pathlib.Path(explicit_sdir).resolve() if explicit_sdir else (ops_hint / "shifts" if ops_hint else None)
-        if not any(str(c.get("slot") or "").strip() in requested_slots for c in _iter_shift_cards(sdir)):
-            print(json.dumps({"event": "ERROR", "reason": "no_matching_slots_in_shifts_dir", "slots": sorted(requested_slots), "shifts_dir": str(sdir or "")}), flush=True)
+        slot_parse_errors: list[dict[str, str]] = []
+        if not any(str(c.get("slot") or "").strip() in requested_slots for c in _iter_shift_cards(sdir, errors=slot_parse_errors)):
+            err_payload: dict[str, Any] = {"event": "ERROR", "reason": "no_matching_slots_in_shifts_dir", "slots": sorted(requested_slots), "shifts_dir": str(sdir or "")}
+            if slot_parse_errors:
+                err_payload["parse_errors"] = slot_parse_errors
+            print(json.dumps(err_payload), flush=True)
             _emit(False, "watch_slots_requested", "no_matching_slots", "watch:slots:none", {"mode": "manifest", "rc": 1, "reason": "no_matching_slots_in_shifts_dir"})
             return 1
 

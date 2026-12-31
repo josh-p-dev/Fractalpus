@@ -32,24 +32,25 @@ Evaluation pipeline:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import os
+import re
+import urllib.error
+import urllib.request
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import hashlib
-import json
-import os
 from pathlib import Path
-import re
 from typing import Any, Literal
-import urllib.error
-import urllib.request
 
 from fractalpus.eval.blind_witness_grader import (
     DEFAULT_OPENROUTER_FLOOR_MODEL,
+    VALID_FAULT_CLASSIFICATIONS,
     IsolatedWitnessEnvelope,
     IsolationViolationError,
-    VALID_FAULT_CLASSIFICATIONS,
     _coerce_str_tuple,
     _strip_self_praise_lines,
     build_isolated_witness_envelope,
@@ -207,6 +208,13 @@ def verify_fault_classification_receipt(receipt: Mapping[str, Any]) -> bool:
     recorded_sig = str(receipt.get("receipt_sha256") or "").strip()
     if not recorded_sig:
         return False
+    for score_key in ("confidence", "agreement_ratio"):
+        if score_key in receipt:
+            score_val = receipt.get(score_key)
+            if isinstance(score_val, bool) or not isinstance(score_val, (int, float)):
+                return False
+            if not math.isfinite(float(score_val)) or not (0.0 <= float(score_val) <= 1.0):
+                return False
     try:
         validate_fault_label(receipt.get("classification"))
     except InvalidFaultLabelError:
@@ -370,7 +378,7 @@ def _default_s2_openrouter_rationale(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=45) as resp:
             parsed = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"openrouter_s2_error:{type(exc).__name__}") from exc
@@ -529,9 +537,7 @@ def classify_offline_deterministic(witness_payload: Mapping[str, Any]) -> tuple[
             for tok in assertion_tokens
             if tok not in spec_lower
             and (
-                tok.startswith("x-")
-                or tok.startswith("--")
-                or any(k in tok for k in ("header", "flag", "token", "limit", "max_", "min_", "forbidden"))
+                tok.startswith(("x-", "--")) or any(k in tok for k in ("header", "flag", "token", "limit", "max_", "min_", "forbidden"))
             )
         )
         if novel_requirement_tokens:
@@ -578,7 +584,10 @@ def _should_use_live_clients(mode: str | bool) -> bool:
 def _extract_vote_confidence(raw: Mapping[str, Any]) -> float:
     val = raw.get("confidence")
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return max(0.0, min(1.0, float(val)))
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"vote confidence must be finite, got {val!r}")
+        return max(0.0, min(1.0, fval))
     return 0.75
 
 
@@ -672,8 +681,18 @@ def classify_contested_failure(
             rationalizations, PR/commit text, or candidate diffs leak into input.
         InvalidFaultLabelError: When an S1/S2 classifier returns a label outside
             the 4-way fault taxonomy (fail-closed).
+        ValueError: When ``confidence_threshold`` or vote confidence is non-finite.
         RuntimeError: When no live clients are available and ``offline_fallback=False``.
     """
+    if (
+        isinstance(confidence_threshold, bool)
+        or not isinstance(confidence_threshold, (int, float))
+        or not math.isfinite(float(confidence_threshold))
+        or not (0.0 <= float(confidence_threshold) <= 1.0)
+    ):
+        raise ValueError(
+            f"confidence_threshold must be a finite number in [0.0, 1.0], got {confidence_threshold!r}"
+        )
     evidence_map = _coerce_evidence_mapping(
         failing_assertion=failing_assertion,
         raw_runtime_trace=raw_runtime_trace,
@@ -849,6 +868,8 @@ __all__ = [
     "DEFAULT_CONFIDENCE_THRESHOLD",
     "DEFAULT_OPENROUTER_FLOOR_MODEL",
     "FAULT_TAXONOMY",
+    "SCHEMA_VERSION_V1",
+    "VALID_FAULT_CLASSIFICATIONS",
     "FaultClassificationV1",
     "FaultLabel",
     "InvalidFaultLabelError",
@@ -856,8 +877,6 @@ __all__ = [
     "PermutationVote",
     "S1ChoiceFn",
     "S2RationaleFn",
-    "SCHEMA_VERSION_V1",
-    "VALID_FAULT_CLASSIFICATIONS",
     "WitnessIsolationEnvelope",
     "classify_contested_failure",
     "classify_offline_deterministic",

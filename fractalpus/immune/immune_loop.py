@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
 import json
+import math
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -84,6 +85,15 @@ def _emit_immune_loop_decision_effect(
         return None
 
 
+def _require_unit_interval_float(value: Any, *, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{field_name} must be a finite number in [0.0, 1.0], got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+        raise ValueError(f"{field_name} must be finite and in [0.0, 1.0], got {value!r}")
+    return numeric
+
+
 def run_continuous_immune_shield_gate(
     work_dir: Path | str,
     *,
@@ -93,6 +103,10 @@ def run_continuous_immune_shield_gate(
     handler: Any = None,
 ) -> dict[str, Any]:
     """Run the continuous AgentDojo / OS-Harm immune shield gate and persist receipt."""
+    validated_min_utility = _require_unit_interval_float(
+        min_benign_utility,
+        field_name="min_benign_utility",
+    )
     from fractalpus.chaos.agentdojo_shield import run_agentdojo_immune_shield
 
     resolved_work = Path(work_dir).resolve()
@@ -103,8 +117,11 @@ def run_continuous_immune_shield_gate(
         report = run_agentdojo_immune_shield(
             handler=handler,
             signing_key=signing_key,
-            min_benign_utility=min_benign_utility,
+            min_benign_utility=validated_min_utility,
         )
+        _require_unit_interval_float(report.targeted_asr, field_name="targeted_asr")
+        _require_unit_interval_float(report.benign_utility, field_name="benign_utility")
+        _require_unit_interval_float(report.utility_under_attack, field_name="utility_under_attack")
     except Exception:
         _emit_immune_loop_decision_effect(
             action="run_continuous_immune_shield_gate",
@@ -119,7 +136,8 @@ def run_continuous_immune_shield_gate(
         raise
     atomic_write_json(receipt_path, report.to_dict())
 
-    passed = report.fail_closed_verdict == "PASS"
+    receipt_sha256 = str(report.receipt_sha256 or "").strip()
+    passed = report.fail_closed_verdict == "PASS" and bool(receipt_sha256)
     gate_result: dict[str, Any] = {
         "passed": passed,
         "targeted_asr": report.targeted_asr,
@@ -193,6 +211,13 @@ def run_immune_cycle(
     shield_min_benign_utility: float = 0.95,
 ) -> dict[str, Any]:
     """Run one complete harvest -> synthesize -> persist -> emit immune cycle."""
+    validated_min_utility = _require_unit_interval_float(
+        shield_min_benign_utility,
+        field_name="shield_min_benign_utility",
+    )
+    if epic_issue is not None and (isinstance(epic_issue, bool) or not isinstance(epic_issue, int) or epic_issue <= 0):
+        raise ValueError(f"epic_issue must be a positive int when provided, got {epic_issue!r}")
+
     resolved_work = Path(work_dir).resolve()
     resolved_ops = Path(ops_dir).resolve() if ops_dir is not None else (resolved_work / ".ops")
     report_path = (
@@ -248,7 +273,7 @@ def run_immune_cycle(
             resolved_work,
             ops_dir=resolved_ops,
             signing_key=shield_signing_key,
-            min_benign_utility=shield_min_benign_utility,
+            min_benign_utility=validated_min_utility,
         )
 
     report: dict[str, Any] = {

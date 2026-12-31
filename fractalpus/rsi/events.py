@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -85,6 +86,23 @@ def default_events_path(ops_dir: Path | str) -> Path:
     return Path(ops_dir) / "rsi" / "events.jsonl"
 
 
+def _validate_finite(value: Any, path: str = "payload") -> None:
+    """Recursively reject NaN, Inf, and -Inf in event payloads."""
+    if isinstance(value, bool):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite numeric value at {path}: {value!r}")
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _validate_finite(v, f"{path}.{k}")
+        return
+    if isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _validate_finite(item, f"{path}[{idx}]")
+
+
 def make_event(
     event: str,
     *,
@@ -93,9 +111,18 @@ def make_event(
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
     """Construct a schema-v1.0 RSI event dictionary."""
+    if not isinstance(event, str) or not event.strip():
+        raise ValueError("event must be a non-empty string")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("source must be a non-empty string")
+    if payload is not None and not isinstance(payload, Mapping):
+        raise TypeError(f"payload must be a Mapping or None, got {type(payload).__name__}")
     payload_dict = dict(payload) if payload is not None else {}
-    if idempotency_key:
-        ikey = str(idempotency_key)
+    _validate_finite(payload_dict, "payload")
+    if idempotency_key is not None:
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValueError("idempotency_key must be a non-empty string when provided")
+        ikey = idempotency_key.strip()
     else:
         ikey = sha256_canonical_json(
             {"event": event, "source": source, "payload": payload_dict}

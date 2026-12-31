@@ -475,12 +475,16 @@ def verify_published_release_assets(
         size_ok = True
         size_val = 1
         if raw_size is not None:
-            try:
-                size_val = int(raw_size)
-                size_ok = size_val > 0
-            except (TypeError, ValueError):
+            if isinstance(raw_size, bool):
                 size_ok = False
                 size_val = 0
+            else:
+                try:
+                    size_val = int(raw_size)
+                    size_ok = size_val > 0
+                except (TypeError, ValueError):
+                    size_ok = False
+                    size_val = 0
         asset_names.append(name)
         if size_ok:
             valid_assets.append(item)
@@ -589,31 +593,38 @@ def run_release(
     if execute and plan["ready"] and plan["next_tag"]:
         tag_name = str(plan["next_tag"])
         message = f"Release {tag_name}\n\n{plan['changelog_markdown']}"
-        proc = subprocess.run(
-            ["git", "-C", str(root), "tag", "-a", tag_name, "-m", message],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            **windows_silent_subprocess_kwargs(),
-        )
-        if proc.returncode == 0:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "tag", "-a", tag_name, "-m", message],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            proc = None
+            tag_error = f"{type(exc).__name__}: {exc}"
+        if proc is not None and proc.returncode == 0:
             tag_created = True
             if push_tag:
-                push_proc = subprocess.run(
-                    ["git", "-C", str(root), "push", active_policy.remote, tag_name],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    **windows_silent_subprocess_kwargs(),
-                )
-                if push_proc.returncode == 0:
-                    tag_pushed = True
-                else:
-                    tag_error = (push_proc.stderr or push_proc.stdout).strip()
+                try:
+                    push_proc = subprocess.run(
+                        ["git", "-C", str(root), "push", active_policy.remote, tag_name],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                        **windows_silent_subprocess_kwargs(),
+                    )
+                    if push_proc.returncode == 0:
+                        tag_pushed = True
+                    else:
+                        tag_error = (push_proc.stderr or push_proc.stdout).strip()
+                except (OSError, subprocess.SubprocessError) as exc:
+                    tag_error = f"{type(exc).__name__}: {exc}"
 
             should_verify = (
                 verify_assets
@@ -637,7 +648,7 @@ def run_release(
                     rolled_back=False,
                     verified=verified_ok,
                 )
-        else:
+        elif proc is not None:
             tag_error = (proc.stderr or proc.stdout).strip()
 
     post_cut_verification: dict[str, Any] | None = None

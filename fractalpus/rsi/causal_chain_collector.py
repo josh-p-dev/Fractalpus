@@ -10,6 +10,7 @@ previously consumed `evidence_id` values atomically.
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from collections.abc import Iterable, Mapping
@@ -144,9 +145,23 @@ def _hard_rejection_reasons(
     return reasons
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _contains_non_finite_float(obj: Any) -> bool:
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, Mapping):
+        return any(_contains_non_finite_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_non_finite_float(v) for v in obj)
+    return False
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",
@@ -170,8 +185,8 @@ def _load_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.exists():
         return None, "missing"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
         return None, f"read_error:{exc.__class__.__name__}"
     if not isinstance(data, dict):
         return None, "not_object"
@@ -185,15 +200,15 @@ def _load_jsonl_records(path: Path) -> tuple[list[dict[str, Any]], int, str | No
     malformed = 0
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return [], 0, f"read_error:{exc.__class__.__name__}"
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError:
+            parsed = json.loads(stripped, parse_constant=_reject_json_constant)
+        except (ValueError, json.JSONDecodeError):
             malformed += 1
             continue
         if isinstance(parsed, dict):
@@ -280,7 +295,7 @@ def record_real_causal_chain_receipt(
 
     out_path = _resolve_rsi_path(repo_root, CAUSAL_CHAINS_REL_PATH, ops_dir=ops_dir)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+    line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n"
     with out_path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(line)
         handle.flush()
@@ -369,7 +384,7 @@ def _within_window(
     )
     ts = _parse_utc(ts_raw)
     if ts is None:
-        return True
+        return False
     if window_start is not None and ts < window_start:
         return False
     return not (window_end is not None and ts > window_end)
@@ -446,6 +461,16 @@ def collect_real_scar_causal_chains(
     seen_root_causes: set[str] = set()
 
     for idx, raw_rec in enumerate(chain_records):
+        if _contains_non_finite_float(raw_rec):
+            excluded.append(
+                {
+                    "index": idx,
+                    "evidence_id": _extract_scar_id(raw_rec),
+                    "reason": "non_finite_float",
+                }
+            )
+            continue
+
         if not _within_window(raw_rec, window_start=window_start, window_end=window_end):
             excluded.append(
                 {
@@ -509,7 +534,7 @@ def collect_real_scar_causal_chains(
             )
             continue
 
-        root_cause_norm = root_cause_raw.lower()
+        root_cause_norm = " ".join(root_cause_raw.lower().split())
         if root_cause_norm in seen_root_causes:
             excluded.append(
                 {

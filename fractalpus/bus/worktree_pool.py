@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import stat
 import subprocess
@@ -53,6 +54,7 @@ __all__ = [
     "discover_local_volumes",
     "find_reparse_points",
     "format_pool_brief_section",
+    "inspect_pool_hygiene",
     "is_reparse_point",
     "lookup_card_hint",
     "provision_ephemeral_worktree",
@@ -392,6 +394,91 @@ def format_pool_brief_section(plan: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _validate_headroom_gb(headroom_gb: float | None) -> float | None:
+    if headroom_gb is None:
+        return None
+    if isinstance(headroom_gb, bool) or not isinstance(headroom_gb, (int, float)):
+        raise TypeError("headroom_gb must be a finite non-negative number")
+    value = float(headroom_gb)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("headroom_gb must be a finite non-negative number")
+    return value
+
+
+def inspect_pool_hygiene(
+    repo_root: str | Path,
+    *,
+    ops_dir: str | Path | None = None,
+    headroom_gb: float | None = None,
+    volumes: Sequence[VolumeInfo] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read-only worktree pool hygiene telemetry driven by real disk headroom."""
+    validated_headroom = _validate_headroom_gb(headroom_gb)
+    resolved_root = Path(_checked_path(repo_root)).expanduser().resolve()
+    reg_path = _registry_path(resolved_root, ops_dir)
+    registry_error: str | None = None
+    entries: list[dict[str, Any]] = []
+    try:
+        registry = _read_registry(reg_path)
+        entries = list(registry.get("entries") or [])
+    except (OSError, ValueError, TypeError) as exc:
+        registry_error = str(exc)
+
+    seen_cids: dict[str, int] = {}
+    seen_wts: dict[str, int] = {}
+    missing_worktrees: list[str] = []
+    malformed_entries = 0
+    for entry in entries:
+        cid = entry.get("conversation_id")
+        wt_raw = entry.get("worktree_path")
+        if not isinstance(cid, str) or not cid.strip() or not isinstance(wt_raw, str) or not wt_raw.strip():
+            malformed_entries += 1
+            continue
+        seen_cids[cid] = seen_cids.get(cid, 0) + 1
+        seen_wts[wt_raw] = seen_wts.get(wt_raw, 0) + 1
+        if not Path(wt_raw).exists():
+            missing_worktrees.append(wt_raw)
+
+    duplicate_cids = sorted(cid for cid, count in seen_cids.items() if count > 1)
+    duplicate_worktrees = sorted(wt for wt, count in seen_wts.items() if count > 1)
+
+    selection: dict[str, Any] = {}
+    try:
+        selection = select_best_volume(
+            str(resolved_root),
+            headroom_gb=validated_headroom,
+            volumes=volumes,
+            env=env,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        selection = {"error": str(exc)}
+
+    ok = (
+        registry_error is None
+        and malformed_entries == 0
+        and not duplicate_cids
+        and not duplicate_worktrees
+        and "error" not in selection
+    )
+    return {
+        "schema_version": "1.0",
+        "ok": ok,
+        "repo_root": str(resolved_root),
+        "registry_path": str(reg_path),
+        "registry_error": registry_error,
+        "entry_count": len(entries),
+        "malformed_entries": malformed_entries,
+        "duplicate_cids": duplicate_cids,
+        "duplicate_worktrees": duplicate_worktrees,
+        "missing_worktrees": missing_worktrees,
+        "selected_volume": selection.get("selected_volume"),
+        "selected_free_gb": selection.get("selected_free_gb"),
+        "spilled_over": bool(selection.get("spilled_over")),
+        "selection_error": selection.get("error"),
+    }
+
+
 def resolve_worktree_pool_plan(
     repo_root: str | Path,
     *,
@@ -406,6 +493,7 @@ def resolve_worktree_pool_plan(
 ) -> dict[str, Any]:
     """Select the best volume and compute portable worktree/cache paths for a lane."""
     resolved_root = str(Path(_checked_path(repo_root)).expanduser().resolve())
+    headroom_gb = _validate_headroom_gb(headroom_gb)
     effective_slot = str(slot or "default")
     effective_worker_id = str(worker_id or effective_slot or "default")
     effective_exec_id = str(execution_id or f"wtp-plan-{uuid.uuid4().hex[:12]}")

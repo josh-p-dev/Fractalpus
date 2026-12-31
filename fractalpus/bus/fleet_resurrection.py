@@ -16,6 +16,7 @@ from __future__ import annotations
 import concurrent.futures
 import ctypes
 import json
+import math
 import os
 import subprocess
 import sys
@@ -39,6 +40,17 @@ _SCHEMA_ID = "fleet_resurrection_v1"
 _ARCHIVED_STATUSES = frozenset(
     {"completed", "complete", "done", "archived", "retired", "closed", "cancelled", "canceled"}
 )
+_HUMAN_TAKEOVER_STATUSES = frozenset({"human_takeover", "human-takeover", "paused_by_human"})
+
+
+def _is_human_takeover(payload: dict[str, Any], status: str) -> bool:
+    """Return True when a worker record is owned by a human takeover."""
+    if status in _HUMAN_TAKEOVER_STATUSES:
+        return True
+    if bool(payload.get("human_takeover")) or bool(payload.get("taken_over_by_human")):
+        return True
+    owner_mode = str(payload.get("owner_mode") or "").strip().lower()
+    return owner_mode == "human"
 
 
 def _utc_now_iso() -> str:
@@ -130,13 +142,30 @@ def _sample_os_cpu() -> tuple[int, float]:
     return (cpu_count, round(load_ratio, 4))
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Return True only for real finite int/float values (rejecting bool, NaN, Inf)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def _parse_heartbeat_age(payload: dict[str, Any], file_mtime: float, now_ts: float) -> float:
     raw_age = payload.get("heartbeat_age_seconds")
-    if isinstance(raw_age, (int, float)):
-        return max(0.0, float(raw_age))
+    if raw_age is not None:
+        if not _is_finite_number(raw_age) or float(raw_age) < 0.0:
+            return float("inf")
+        return float(raw_age)
     for key in ("heartbeat_utc", "last_heartbeat", "updated_utc", "updated_at", "timestamp"):
         val = payload.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            return float("inf")
         if isinstance(val, (int, float)):
+            if not math.isfinite(float(val)):
+                return float("inf")
             return max(0.0, now_ts - float(val))
         if isinstance(val, str) and val.strip():
             text = val.strip()
@@ -148,7 +177,7 @@ def _parse_heartbeat_age(payload: dict[str, Any], file_mtime: float, now_ts: flo
                     dt = dt.replace(tzinfo=timezone.utc)
                 return max(0.0, now_ts - dt.timestamp())
             except ValueError:
-                continue
+                return float("inf")
     return max(0.0, now_ts - file_mtime)
 
 
@@ -483,6 +512,8 @@ def build_resurrection_plan(
     dry_run: bool = True,
 ) -> ResurrectionPlan:
     """Inspect shift state files and build a non-destructive fleet resurrection plan."""
+    if not _is_finite_number(stale_seconds) or float(stale_seconds) < 0.0:
+        raise ValueError(f"stale_seconds must be a finite non-negative number, got {stale_seconds!r}")
     started = time.perf_counter()
     now_ts = time.time()
     repo_path = Path(repo_dir) if repo_dir else Path.cwd()
@@ -499,6 +530,7 @@ def build_resurrection_plan(
     zombies: list[FleetShiftRecord] = []
     stalled: list[FleetShiftRecord] = []
     actions: list[ResurrectionAction] = []
+    seen_cids: set[str] = set()
     skipped_archived = 0
     scanned_cards = 0
 
@@ -595,6 +627,10 @@ def build_resurrection_plan(
             or payload.get("id")
             or state_file.stem
         ).strip()
+        if cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+
         level = str(payload.get("level") or payload.get("tier") or "").strip().upper()
         role = str(payload.get("role") or "").strip()
         slot = str(payload.get("slot") or "").strip()
@@ -605,8 +641,32 @@ def build_resurrection_plan(
         swarm_active = bool(payload.get("swarm_active", False))
         hb_age = _parse_heartbeat_age(payload, file_mtime, now_ts)
 
+        if _is_human_takeover(payload, status):
+            healthy.append(
+                FleetShiftRecord(
+                    conversation_id=cid,
+                    level=level,
+                    role=role,
+                    slot=slot,
+                    parent_cid=card_parent,
+                    worktree=worktree,
+                    pid=pid,
+                    status=status,
+                    classification=CLASS_HEALTHY,
+                    reason="human takeover active — preserved",
+                    source_path=str(state_file),
+                    heartbeat_age_seconds=round(hb_age, 2),
+                    boot_id=boot_id,
+                    swarm_active=swarm_active,
+                    worktree_preserved=True,
+                )
+            )
+            continue
+
         reasons: list[str] = []
-        if pid is not None and not check_pid(pid):
+        if pid is not None and pid <= 0:
+            reasons.append(f"invalid PID {pid}")
+        elif pid is not None and not check_pid(pid):
             reasons.append(f"dead PID {pid}")
         if current_boot_id and boot_id and boot_id != current_boot_id:
             reasons.append(f"reboot boundary mismatch ({boot_id} != {current_boot_id})")
@@ -629,7 +689,7 @@ def build_resurrection_plan(
                     classification=CLASS_ZOMBIE_SWARM_L3,
                     reason=reason_text,
                     source_path=str(state_file),
-                    heartbeat_age_seconds=round(hb_age, 2),
+                    heartbeat_age_seconds=round(hb_age, 2) if math.isfinite(hb_age) else None,
                     boot_id=boot_id,
                     swarm_active=swarm_active,
                     worktree_preserved=True,
@@ -673,7 +733,7 @@ def build_resurrection_plan(
                     classification=CLASS_STALLED,
                     reason=reason_text,
                     source_path=str(state_file),
-                    heartbeat_age_seconds=round(hb_age, 2),
+                    heartbeat_age_seconds=round(hb_age, 2) if math.isfinite(hb_age) else None,
                     boot_id=boot_id,
                     swarm_active=swarm_active,
                     worktree_preserved=True,
@@ -727,6 +787,9 @@ def build_resurrection_plan(
         memory_sampler=memory_sampler,
         cpu_sampler=cpu_sampler,
     )
+    active_slots = {r.slot for r in healthy if r.slot}
+    if active_slots:
+        actions = [a for a in actions if not (a.slot and a.slot in active_slots)]
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return ResurrectionPlan(
         schema_version=_SCHEMA_ID,
@@ -791,11 +854,24 @@ def execute_resurrection_plan(
         if not src.exists():
             continue
         dst = src.with_name(f"{src.name}.corrupt.{ts}")
+        suffix = 1
+        while dst.exists():
+            dst = src.with_name(f"{src.name}.corrupt.{ts}.{suffix}")
+            suffix += 1
         try:
             src.rename(dst)
             quarantined_files.append(str(dst))
         except OSError as exc:
             errors.append(f"failed to quarantine {src}: {exc}")
+
+    deduped_actions: list[ResurrectionAction] = []
+    seen_action_keys: set[tuple[str, str]] = set()
+    for action in plan.actions:
+        key = (action.action_kind, action.target_cid)
+        if key in seen_action_keys:
+            continue
+        seen_action_keys.add(key)
+        deduped_actions.append(action)
 
     runner = command_runner or (
         lambda cmd: subprocess.run(
@@ -806,7 +882,8 @@ def execute_resurrection_plan(
             **windows_silent_subprocess_kwargs(),
         )
     )
-    max_workers = max(1, int(plan.dispatch_budget.get("parallel_workers", 1)))
+    raw_workers = plan.dispatch_budget.get("parallel_workers", 1)
+    max_workers = max(1, int(raw_workers)) if _is_finite_number(raw_workers) else 1
 
     def _run_action(action: ResurrectionAction) -> dict[str, Any]:
         if not action.command:
@@ -820,13 +897,14 @@ def execute_resurrection_plan(
         try:
             proc = runner(list(action.command))
             rc = getattr(proc, "returncode", 0)
-            ok = rc == 0 if isinstance(rc, int) else bool(proc)
+            is_int_rc = isinstance(rc, int) and not isinstance(rc, bool)
+            ok = rc == 0 if is_int_rc else bool(proc)
             return {
                 "action_kind": action.action_kind,
                 "target_cid": action.target_cid,
                 "command": list(action.command),
                 "ok": ok,
-                "returncode": rc if isinstance(rc, int) else None,
+                "returncode": rc if is_int_rc else None,
                 "preserve_worktree": action.preserve_worktree,
             }
         except Exception as exc:  # noqa: BLE001
@@ -839,9 +917,9 @@ def execute_resurrection_plan(
                 "preserve_worktree": action.preserve_worktree,
             }
 
-    if plan.actions:
+    if deduped_actions:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for item in pool.map(_run_action, plan.actions):
+            for item in pool.map(_run_action, deduped_actions):
                 executed_actions.append(item)
                 if not item.get("ok", False):
                     errors.append(

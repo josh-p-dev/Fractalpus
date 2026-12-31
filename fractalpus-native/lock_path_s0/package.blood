@@ -1,0 +1,6 @@
+Package {
+    name: "lock_path_s0"
+    version: "0.1.0"
+    entry: "lock_path_s0.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+}

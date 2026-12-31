@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import re
 import subprocess
@@ -312,6 +313,24 @@ class SpeculativeWorktreeRace:
             else _default_worktree_base()
         )
         self.base_ref = base_ref
+        if (
+            isinstance(ram_min_free_mb, bool)
+            or not isinstance(ram_min_free_mb, (int, float))
+            or not math.isfinite(float(ram_min_free_mb))
+            or float(ram_min_free_mb) < 0.0
+        ):
+            raise ValueError(
+                f"ram_min_free_mb must be a finite non-negative real number, got {ram_min_free_mb!r}"
+            )
+        if (
+            isinstance(cpu_high_water_pct, bool)
+            or not isinstance(cpu_high_water_pct, (int, float))
+            or not math.isfinite(float(cpu_high_water_pct))
+            or not (0.0 <= float(cpu_high_water_pct) <= 100.0)
+        ):
+            raise ValueError(
+                f"cpu_high_water_pct must be a finite real number in [0.0, 100.0], got {cpu_high_water_pct!r}"
+            )
         self.ram_min_free_mb = float(ram_min_free_mb)
         self.cpu_high_water_pct = float(cpu_high_water_pct)
         self.run_id = _sanitize_token(run_id) if run_id else uuid.uuid4().hex[:8]
@@ -417,8 +436,24 @@ class SpeculativeWorktreeRace:
     def _under_pressure(self, pressure: dict[str, Any]) -> bool:
         free_ram = pressure.get("free_ram_mb")
         cpu_pct = pressure.get("cpu_pct")
-        ram_low = free_ram is not None and float(free_ram) < self.ram_min_free_mb
-        cpu_high = cpu_pct is not None and float(cpu_pct) > self.cpu_high_water_pct
+        ram_low = False
+        if free_ram is not None:
+            if (
+                isinstance(free_ram, bool)
+                or not isinstance(free_ram, (int, float))
+                or not math.isfinite(float(free_ram))
+            ):
+                return True
+            ram_low = float(free_ram) < self.ram_min_free_mb
+        cpu_high = False
+        if cpu_pct is not None:
+            if (
+                isinstance(cpu_pct, bool)
+                or not isinstance(cpu_pct, (int, float))
+                or not math.isfinite(float(cpu_pct))
+            ):
+                return True
+            cpu_high = float(cpu_pct) > self.cpu_high_water_pct
         return ram_low or cpu_high
 
     def _capture_diff(self, worktree_path: Path) -> tuple[str, list[str], int, int]:
@@ -549,6 +584,10 @@ class SpeculativeWorktreeRace:
     ) -> bool:
         """Apply the winning arm's unified diff patch onto target_repo (or repo_root)."""
         outcome = self._find_outcome(winner_arm_id)
+        if outcome.status != "completed":
+            raise ValueError(
+                f"Cannot apply patch from non-completed arm {winner_arm_id!r} (status={outcome.status!r})"
+            )
         if not outcome.diff_patch.strip():
             return True
         dest = Path(target_repo).resolve() if target_repo is not None else self.repo_root

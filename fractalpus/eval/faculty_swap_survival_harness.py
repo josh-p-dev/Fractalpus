@@ -7,15 +7,19 @@ harness/host leakage, and behavioral invariance under substrate swap.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
-from typing import Any, Mapping, Sequence
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from fractalpus.eval.legible_faculty_contract import (
     FacultyBundle,
     validate_bundle,
 )
+
+_VALID_TEXT_TRANSFORMS = frozenset({"identity", "collapse_ws", "case_upper"})
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,18 @@ class SubstrateProfile:
     model_family: str
     harness_id: str
     text_transform: str = "identity"
+
+    def __post_init__(self) -> None:
+        if not self.substrate_id.strip():
+            raise ValueError("substrate_id must be non-empty")
+        if not self.model_family.strip():
+            raise ValueError("model_family must be non-empty")
+        if not self.harness_id.strip():
+            raise ValueError("harness_id must be non-empty")
+        if self.text_transform not in _VALID_TEXT_TRANSFORMS:
+            raise ValueError(
+                f"Unsupported text_transform {self.text_transform!r}; expected one of {sorted(_VALID_TEXT_TRANSFORMS)}"
+            )
 
     def normalize_record(self, record: Mapping[str, Any]) -> dict[str, Any]:
         """Apply benign substrate-specific formatting differences to a benchmark record."""
@@ -136,6 +152,15 @@ def run_swap_survival_harness(
     invariance_tolerance: float = 1.0,
 ) -> SwapSurvivalReport:
     """Replay a portable FacultyBundle across foundation-model and harness swaps."""
+    if isinstance(invariance_tolerance, bool) or not math.isfinite(invariance_tolerance):
+        raise ValueError("invariance_tolerance must be a finite float in [0.0, 1.0]")
+    if invariance_tolerance < 0.0 or invariance_tolerance > 1.0:
+        raise ValueError("invariance_tolerance must be in [0.0, 1.0]")
+
+    for ep_idx, episode in enumerate(benchmark_episodes):
+        if not isinstance(episode, Mapping):
+            raise TypeError(f"benchmark_episodes[{ep_idx}] must be a mapping")
+
     active_substrates = tuple(substrates) if substrates else DEFAULT_SWAP_SUBSTRATES
     if len(active_substrates) < 2:
         raise ValueError("Swap survival harness requires at least 2 substrates")
@@ -202,9 +227,12 @@ def run_swap_survival_harness(
     )
     behavioral_invariance_rate = (total_matches / total_checks) if total_checks > 0 else 1.0
     all_passed = (
-        len(violations) == 0
+        len(outcomes) > 0
+        and len(violations) == 0
         and zero_leakage
         and contract_validity_rate == 1.0
+        and math.isfinite(survival_retention_rate)
+        and math.isfinite(behavioral_invariance_rate)
         and survival_retention_rate >= invariance_tolerance
         and behavioral_invariance_rate >= invariance_tolerance
     )

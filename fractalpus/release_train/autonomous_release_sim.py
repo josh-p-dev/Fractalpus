@@ -33,6 +33,7 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 GENESIS_HASH = "0" * 64
 DEFAULT_SIGNING_KEY = b"fractalpus-hermetic-release-sim-key-v1"
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+_HEX_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
 DEFAULT_RATCHET_BASELINE: dict[str, float | int] = {
     "tests_passed": 100,
@@ -45,8 +46,14 @@ class ReleaseSimError(RuntimeError):
     """Fail-closed error raised by the autonomous release simulator."""
 
 
+def _is_valid_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and bool(_HEX_DIGEST_RE.match(value))
+
+
 def parse_semver(version: str) -> tuple[int, int, int]:
     """Parse a strict X.Y.Z semver string (optional leading 'v')."""
+    if not isinstance(version, str):
+        raise ReleaseSimError(f"Invalid semver version: {version!r}")
     match = _SEMVER_RE.match(version.strip())
     if not match:
         raise ReleaseSimError(f"Invalid semver version: {version!r}")
@@ -100,13 +107,15 @@ def verify_manifest_fail_closed(artifact_dir: Path, manifest: dict[str, Any]) ->
 
     Enforces [scar-108ed97259cb]: missing or mismatched digests raise ReleaseSimError.
     """
+    if not artifact_dir.is_dir():
+        raise ReleaseSimError(f"Artifact directory does not exist: {artifact_dir!r}")
     if not isinstance(manifest, dict):
         raise ReleaseSimError("Manifest must be a mapping (fail-closed)")
     files = manifest.get("files")
     if not isinstance(files, dict) or not files:
         raise ReleaseSimError("Manifest missing non-empty 'files' digest map (fail-closed)")
     expected_top = manifest.get("manifest_sha256")
-    if not isinstance(expected_top, str) or len(expected_top) != 64:
+    if not _is_valid_sha256_hex(expected_top):
         raise ReleaseSimError("Manifest missing valid 'manifest_sha256' digest (fail-closed)")
 
     core = {
@@ -120,10 +129,27 @@ def verify_manifest_fail_closed(artifact_dir: Path, manifest: dict[str, Any]) ->
             f"Manifest top-level SHA-256 mismatch: expected {expected_top}, got {actual_top}"
         )
 
+    root_resolved = artifact_dir.resolve()
     for rel_path, expected_digest in sorted(files.items()):
-        if not isinstance(expected_digest, str) or len(expected_digest) != 64:
+        if (
+            not isinstance(rel_path, str)
+            or not rel_path
+            or "\x00" in rel_path
+            or "\\" in rel_path
+            or rel_path.startswith("/")
+            or Path(rel_path).is_absolute()
+            or ".." in Path(rel_path).parts
+        ):
+            raise ReleaseSimError(f"Invalid manifest path: {rel_path!r}")
+        if not _is_valid_sha256_hex(expected_digest):
             raise ReleaseSimError(f"Missing/invalid SHA-256 digest for {rel_path!r}")
         target = artifact_dir / rel_path
+        if target.is_symlink():
+            raise ReleaseSimError(f"Symlink forbidden in artifact directory: {rel_path!r}")
+        try:
+            target.resolve().relative_to(root_resolved)
+        except ValueError as exc:
+            raise ReleaseSimError(f"Path traversal detected for manifest entry {rel_path!r}") from exc
         if not target.is_file():
             raise ReleaseSimError(f"Artifact file missing for manifest entry {rel_path!r}")
         actual_digest = compute_file_sha256(target)
@@ -131,6 +157,10 @@ def verify_manifest_fail_closed(artifact_dir: Path, manifest: dict[str, Any]) ->
             raise ReleaseSimError(
                 f"SHA-256 mismatch for {rel_path!r}: expected {expected_digest}, got {actual_digest}"
             )
+
+    for entry in artifact_dir.rglob("*"):
+        if entry.is_symlink():
+            raise ReleaseSimError(f"Symlink forbidden in artifact directory: {entry!r}")
 
     actual_files = set(snapshot_directory(artifact_dir).keys())
     extra_files = actual_files - set(files.keys())
@@ -275,6 +305,8 @@ def _atomic_swap_directory(active_dir: Path, staged_dir: Path, backup_dir: Path)
     Uses sibling rename swaps to prevent mixed-version installations on Windows and
     POSIX alike ([scar-f6fdea0d8bd5]).
     """
+    if not staged_dir.exists():
+        raise ReleaseSimError(f"Staged directory does not exist (fail-closed): {staged_dir!r}")
     if backup_dir.exists():
         shutil.rmtree(backup_dir)
     if active_dir.exists():

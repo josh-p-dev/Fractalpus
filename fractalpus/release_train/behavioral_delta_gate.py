@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -36,12 +37,77 @@ def evaluate_behavioral_regression(
     max_regression_ratio: float = MAX_REGRESSION_RATIO,
 ) -> dict[str, Any]:
     """Flag any behavioral regression strictly exceeding ``max_regression_ratio`` (default 25%)."""
-    if not baseline_metrics or not isinstance(baseline_metrics, dict):
+    if baseline_metrics is None:
         return {
             "ok": True,
             "regression_exceeded": False,
             "max_regression_ratio": max_regression_ratio,
             "flagged_metrics": [],
+            "deltas": {},
+        }
+
+    if not isinstance(baseline_metrics, dict):
+        return {
+            "ok": False,
+            "regression_exceeded": True,
+            "max_regression_ratio": max_regression_ratio,
+            "flagged_metrics": [
+                {
+                    "metric": "baseline_metrics",
+                    "direction": "config",
+                    "baseline": None,
+                    "current": None,
+                    "reason": "invalid_baseline_metrics",
+                }
+            ],
+            "deltas": {},
+        }
+
+    if not isinstance(current_metrics, dict):
+        return {
+            "ok": False,
+            "regression_exceeded": True,
+            "max_regression_ratio": max_regression_ratio,
+            "flagged_metrics": [
+                {
+                    "metric": "current_metrics",
+                    "direction": "config",
+                    "baseline": None,
+                    "current": None,
+                    "reason": "invalid_current_metrics",
+                }
+            ],
+            "deltas": {},
+        }
+
+    if not baseline_metrics:
+        return {
+            "ok": True,
+            "regression_exceeded": False,
+            "max_regression_ratio": max_regression_ratio,
+            "flagged_metrics": [],
+            "deltas": {},
+        }
+
+    if (
+        not isinstance(max_regression_ratio, (int, float))
+        or isinstance(max_regression_ratio, bool)
+        or not math.isfinite(max_regression_ratio)
+        or max_regression_ratio < 0
+    ):
+        return {
+            "ok": False,
+            "regression_exceeded": True,
+            "max_regression_ratio": max_regression_ratio,
+            "flagged_metrics": [
+                {
+                    "metric": "max_regression_ratio",
+                    "direction": "config",
+                    "baseline": None,
+                    "current": max_regression_ratio,
+                    "reason": "invalid_max_regression_ratio",
+                }
+            ],
             "deltas": {},
         }
 
@@ -51,13 +117,31 @@ def evaluate_behavioral_regression(
     for key in _HIGHER_IS_BETTER_METRICS:
         cur = current_metrics.get(key)
         base = baseline_metrics.get(key)
-        if (
-            isinstance(cur, (int, float))
-            and not isinstance(cur, bool)
-            and isinstance(base, (int, float))
-            and not isinstance(base, bool)
-            and base > 0
-        ):
+        base_is_num = isinstance(base, (int, float)) and not isinstance(base, bool)
+        cur_is_num = isinstance(cur, (int, float)) and not isinstance(cur, bool)
+        if base is not None and (not base_is_num or not math.isfinite(base)):
+            flagged.append(
+                {
+                    "metric": key,
+                    "direction": "higher_is_better",
+                    "baseline": base,
+                    "current": cur,
+                    "reason": "invalid_baseline_metric",
+                }
+            )
+            continue
+        if base_is_num and math.isfinite(base) and base > 0:
+            if not cur_is_num or not math.isfinite(cur):
+                flagged.append(
+                    {
+                        "metric": key,
+                        "direction": "higher_is_better",
+                        "baseline": base,
+                        "current": cur,
+                        "reason": "missing_or_non_finite_current_metric",
+                    }
+                )
+                continue
             ratio = (base - cur) / float(base)
             deltas[key] = round(ratio, 4)
             if ratio > max_regression_ratio:
@@ -74,12 +158,43 @@ def evaluate_behavioral_regression(
     for key in _LOWER_IS_BETTER_METRICS:
         cur = current_metrics.get(key)
         base = baseline_metrics.get(key)
-        if (
-            isinstance(cur, (int, float))
-            and not isinstance(cur, bool)
-            and isinstance(base, (int, float))
-            and not isinstance(base, bool)
-        ):
+        base_is_num = isinstance(base, (int, float)) and not isinstance(base, bool)
+        cur_is_num = isinstance(cur, (int, float)) and not isinstance(cur, bool)
+        if base is not None and (not base_is_num or not math.isfinite(base)):
+            flagged.append(
+                {
+                    "metric": key,
+                    "direction": "lower_is_better",
+                    "baseline": base,
+                    "current": cur,
+                    "reason": "invalid_baseline_metric",
+                }
+            )
+            continue
+        if base_is_num and math.isfinite(base):
+            if cur is None:
+                if key in current_metrics:
+                    flagged.append(
+                        {
+                            "metric": key,
+                            "direction": "lower_is_better",
+                            "baseline": base,
+                            "current": cur,
+                            "reason": "non_finite_current_metric",
+                        }
+                    )
+                continue
+            if not cur_is_num or not math.isfinite(cur):
+                flagged.append(
+                    {
+                        "metric": key,
+                        "direction": "lower_is_better",
+                        "baseline": base,
+                        "current": cur,
+                        "reason": "non_finite_current_metric",
+                    }
+                )
+                continue
             if base > 0:
                 ratio = (cur - base) / float(base)
             else:
@@ -187,7 +302,7 @@ def _is_regression_payload(payload: dict[str, Any]) -> bool:
     if status in _REGRESSION_STATUSES:
         return True
     regressions = payload.get("regressions")
-    return isinstance(regressions, list) and len(regressions) > 0
+    return isinstance(regressions, (list, dict)) and len(regressions) > 0
 
 
 def _extract_cap_counts(payload: dict[str, Any]) -> dict[str, int]:
@@ -288,7 +403,13 @@ def render_verified_live_delta_markdown(
     arch_status = "PASS" if arch.get("ok") else "FAIL"
     cost_payload = cost.get("payload") if isinstance(cost.get("payload"), dict) else {}
     total_cost = cost_payload.get("total_cost_usd")
-    cost_str = f"${total_cost:.4f}" if isinstance(total_cost, (int, float)) else "n/a"
+    cost_str = (
+        f"${total_cost:.4f}"
+        if isinstance(total_cost, (int, float))
+        and not isinstance(total_cost, bool)
+        and math.isfinite(total_cost)
+        else "n/a"
+    )
 
     lines: list[str] = [
         "### Verified Live Delta",
@@ -338,16 +459,43 @@ def run_behavioral_delta_gate(
     exec_cmd = runner if runner is not None else _default_command_runner
     cli_prefix = _resolve_cli_prefix()
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
+        draft = BehavioralDeltaGateResult(
+            ok=False,
+            timestamp=now_iso,
+            repo_root=str(root),
+            version=version,
+            previous_tag=previous_tag,
+            failure_reasons=[f"invalid timeout_seconds: {timeout_seconds!r}"],
+        )
+        return BehavioralDeltaGateResult(
+            ok=draft.ok,
+            timestamp=draft.timestamp,
+            repo_root=draft.repo_root,
+            version=draft.version,
+            previous_tag=draft.previous_tag,
+            failure_reasons=draft.failure_reasons,
+            verified_live_delta_markdown=render_verified_live_delta_markdown(draft),
+            receipt_path="",
+        )
     failure_reasons: list[str] = []
 
     # 1. capabilities --verify-live --json
     cap_cmd = [*cli_prefix, "capabilities", "--repo", str(root), "--verify-live", "--json"]
     cap_rc, cap_out, cap_err = exec_cmd(cap_cmd, root, timeout_seconds)
+    cap_rc_ok = isinstance(cap_rc, int) and not isinstance(cap_rc, bool) and cap_rc == 0
     cap_payload = _parse_json_output(cap_out)
-    cap_ok = cap_rc == 0 and not _is_regression_payload(cap_payload)
+    cap_ok = cap_rc_ok and bool(cap_payload) and not _is_regression_payload(cap_payload)
     if not cap_ok:
         detail = (cap_err or cap_out).strip().splitlines()
         hint = detail[0][:200] if detail else f"exit {cap_rc}"
+        if cap_rc_ok and not cap_payload:
+            hint = "empty or invalid JSON payload"
         failure_reasons.append(f"capabilities --verify-live failed: {hint}")
     capabilities_record: dict[str, Any] = {
         "command": cap_cmd,
@@ -360,11 +508,14 @@ def run_behavioral_delta_gate(
     # 2. arch-map --check --json
     arch_cmd = [*cli_prefix, "arch-map", "--repo-root", str(root), "--check", "--json"]
     arch_rc, arch_out, arch_err = exec_cmd(arch_cmd, root, timeout_seconds)
+    arch_rc_ok = isinstance(arch_rc, int) and not isinstance(arch_rc, bool) and arch_rc == 0
     arch_payload = _parse_json_output(arch_out)
-    arch_ok = arch_rc == 0 and not _is_regression_payload(arch_payload)
+    arch_ok = arch_rc_ok and bool(arch_payload) and not _is_regression_payload(arch_payload)
     if not arch_ok:
         detail = (arch_err or arch_out).strip().splitlines()
         hint = detail[0][:200] if detail else f"exit {arch_rc}"
+        if arch_rc_ok and not arch_payload:
+            hint = "empty or invalid JSON payload"
         failure_reasons.append(f"arch-map --check failed: {hint}")
     arch_map_record: dict[str, Any] = {
         "command": arch_cmd,
@@ -377,11 +528,12 @@ def run_behavioral_delta_gate(
     # 3. cost --json (non-blocking telemetry)
     cost_cmd = [*cli_prefix, "cost", "--repo", str(root), "--json"]
     cost_rc, cost_out, cost_err = exec_cmd(cost_cmd, root, timeout_seconds)
+    cost_rc_ok = isinstance(cost_rc, int) and not isinstance(cost_rc, bool) and cost_rc == 0
     cost_payload = _parse_json_output(cost_out)
     cost_record: dict[str, Any] = {
         "command": cost_cmd,
         "returncode": cost_rc,
-        "ok": cost_rc == 0,
+        "ok": cost_rc_ok,
         "payload": cost_payload,
         "stderr": cost_err.strip(),
     }
@@ -398,6 +550,25 @@ def run_behavioral_delta_gate(
         cost=cost_record,
         baseline=resolved_baseline,
     )
+
+    if resolved_baseline and isinstance(resolved_baseline, dict):
+        prev_caps_section = (
+            resolved_baseline.get("capabilities")
+            if isinstance(resolved_baseline.get("capabilities"), dict)
+            else {}
+        )
+        prev_caps = _extract_cap_counts(prev_caps_section.get("payload") or {})
+        curr_caps = _extract_cap_counts(cap_payload)
+        regression_check = evaluate_behavioral_regression(curr_caps, prev_caps)
+        organ_delta["behavioral_regression"] = regression_check
+        if regression_check.get("regression_exceeded"):
+            flagged_names = ", ".join(
+                str(item.get("metric") or "unknown")
+                for item in regression_check.get("flagged_metrics", [])
+            )
+            failure_reasons.append(
+                f"behavioral regression exceeded threshold ({flagged_names})"
+            )
 
     ok = len(failure_reasons) == 0
     draft = BehavioralDeltaGateResult(

@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import uuid
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,25 +26,43 @@ from fractalpus.comms.router import route_envelope
 
 
 def _key(value):
-    if not re.fullmatch(r"@?[A-Za-z0-9_][A-Za-z0-9_.:-]*", value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"@?[A-Za-z0-9_][A-Za-z0-9_.:-]*", value
+    ):
         raise ValueError(f"Invalid milestone or lane identifier: {value!r}")
     return value
 
 
 def _members(values):
-    return sorted({_key(item.strip()) for value in values for item in value.split(",")})
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError("Expected a sequence of milestone or lane identifiers")  # noqa: TRY004
+    members = sorted(
+        {_key(item.strip()) for value in values for item in value.split(",")}
+    )
+    if not members:
+        raise ValueError("At least one milestone or lane identifier is required")
+    return members
 
 
 def _proof(lane, sha, receipt):
+    if (
+        not isinstance(lane, str)
+        or not isinstance(sha, str)
+        or not isinstance(receipt, str)
+        or not receipt.strip()
+    ):
+        raise ValueError("Expected non-empty string lane, sha, and receipt")
     sha = sha.lower()
     if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha) or not sha.strip("0"):
         raise ValueError("Expected a full nonzero Git SHA")
     data = Path(receipt).read_bytes()
     doc = json.loads(data)
+    doc_sha = doc.get("sha") if isinstance(doc, dict) else None
     if (
         not isinstance(doc, dict)
         or doc.get("lane") != lane
-        or str(doc.get("sha")).lower() != sha
+        or not isinstance(doc_sha, str)
+        or doc_sha.lower() != sha
         or doc.get("ok") is not True
     ):
         raise ValueError("Receipt must confirm ok=true and match lane and SHA")
@@ -58,7 +77,30 @@ def _load(db, name):
     row = db.execute("SELECT body FROM barriers WHERE name=?", (name,)).fetchone()
     if not row:
         raise ValueError(f"Unknown milestone: {name}")
-    return json.loads(row[0])
+    try:
+        state = json.loads(row[0])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed milestone record: {name}") from exc
+    if (
+        not isinstance(state, dict)
+        or not all(
+            key in state
+            for key in (
+                "name",
+                "id",
+                "required",
+                "subscribers",
+                "arrivals",
+                "deliveries",
+            )
+        )
+        or not isinstance(state["required"], list)
+        or not isinstance(state["subscribers"], list)
+        or not isinstance(state["arrivals"], dict)
+        or not isinstance(state["deliveries"], dict)
+    ):
+        raise ValueError(f"Malformed milestone record: {name}")
+    return state
 
 
 def _save(db, state):

@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
 import contextlib
 import io
 import json
+import math
 import os
 import pathlib
 import re
 import sys
 import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
@@ -67,7 +68,11 @@ def teardown_wave_leases(
 
     eff_ops, eff_shifts = pathlib.Path(ops_dir), pathlib.Path(shifts_dir) if shifts_dir else (pathlib.Path(ops_dir) / "shifts")
     mgr = LeaseManager(eff_ops, shifts_dir=eff_shifts, retire_callback=lambda cid: fast_retire_conversation(cid, archive=archive, shifts_dir=eff_shifts, ops_dir=eff_ops, call_cs_fn=call_cs_fn))
-    targets = list(cids) if cids is not None else [r.cid for r in mgr.list_active_leases() if not r.parent_cid]
+    targets = [
+        str(c).strip()
+        for c in (cids if cids is not None else [r.cid for r in mgr.list_active_leases() if not r.parent_cid])
+        if str(c or "").strip()
+    ]
     if dry_run or not targets:
         return {"ok": True, "dry_run": dry_run, "released": [], "targets": targets}
     return {"ok": True, "dry_run": False, "released": [mgr.release_lease(cid, cascade=True, retired_fields={"retired": True, "active": False}) for cid in targets], "targets": targets}
@@ -96,7 +101,10 @@ def run_post_wave_consolidation(
 
     raw_budget = budget_seconds if budget_seconds is not None else getattr(args, "sleep_budget_seconds", 55.0)
     try:
-        resolved_budget = max(0.05, min(59.0, float(raw_budget)))
+        parsed_budget = float(raw_budget)
+        if not math.isfinite(parsed_budget) or parsed_budget <= 0:
+            raise ValueError("non-finite or non-positive budget")
+        resolved_budget = max(0.05, min(59.0, parsed_budget))
     except (TypeError, ValueError):
         resolved_budget = 55.0
     resolved_dry_run = bool(dry_run) if dry_run is not None else bool(getattr(args, "dry_run", False))
@@ -108,7 +116,9 @@ def run_post_wave_consolidation(
         result = sleep_engine.run_post_wave_consolidation(resolved_repo, ops_dir=resolved_ops, wave_id=resolved_wave, budget_seconds=resolved_budget, dry_run=resolved_dry_run)
         if not resolved_dry_run and resolved_ops is not None and pathlib.Path(resolved_ops).is_dir() and isinstance(result, dict):
             try:
-                from fractalpus.bus_cells.s2_trace_distill_cell import run_s2_trace_distillation_closeout
+                from fractalpus.bus_cells.s2_trace_distill_cell import (
+                    run_s2_trace_distillation_closeout,
+                )
 
                 upd = {**result, "s2_trace_distill": run_s2_trace_distillation_closeout(resolved_repo, ops_dir=resolved_ops)}
                 orig_sha = upd.get("receipt_sha256")
@@ -139,7 +149,10 @@ def _record_wave_scorecard(
     wave = str((wave_id if wave_id is not None else getattr(args, "wave", "")) or "").strip() or "wave-current"
     is_dry = bool(dry_run) if dry_run is not None else bool(getattr(args, "dry_run", False))
     try:
-        from fractalpus.rsi.wave_scorecard import compute_wave_scorecard, record_wave_scorecard
+        from fractalpus.rsi.wave_scorecard import (
+            compute_wave_scorecard,
+            record_wave_scorecard,
+        )
 
         repo, ops = _resolve_repo_and_ops(args, repo_root=repo_root, ops_dir=ops_dir)
         sc, extra = (compute_wave_scorecard(repo, wave_id=wave, ops_dir=ops), {}) if is_dry else ((r := record_wave_scorecard(repo, wave_id=wave, ops_dir=ops))[0], {"history_path": str(r[1]), "latest_path": str(r[2])})
@@ -175,6 +188,10 @@ def _run_wave_frontier_inquisition(
 def cmd_close_wave(args: argparse.Namespace) -> int:
     """Execute close-wave, release active SelfCleaningLeases, and run bounded post-wave consolidation."""
     t0 = time.perf_counter()
+    raw_wave = str(getattr(args, "wave", "") or "").strip()
+    if not raw_wave:
+        print(json.dumps({"ok": False, "action": "close-wave", "error": "Provide a non-empty --wave identifier."}), file=sys.stderr, flush=True)
+        return 2
     setattr(args, "_consolidation_ran", True)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -186,8 +203,8 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
             try:
                 if ((resolved_ops := _resolve_repo_and_ops(args)[1]) / "leases").is_dir():
                     lease_r = teardown_wave_leases(resolved_ops, shifts_dir=getattr(args, "shifts_dir", "") or None, archive=bool(getattr(args, "archive", True)))
-            except Exception:
-                pass
+            except Exception as exc:
+                lease_r = {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
         sleep_r, sc_r, inq_r = run_post_wave_consolidation(args, _force=True), _record_wave_scorecard(args), _run_wave_frontier_inquisition(args)
 
     raw_stdout = buf.getvalue()
@@ -201,7 +218,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
         parsed["post_wave_consolidation"] = sleep_r
         parsed.update({k: sleep_r[k] for k in ("legible_scoreboard_line", "semantic_state_digest") if isinstance(sleep_r, dict) and k in sleep_r})
         parsed.update({k: v for k, v in (("wave_scorecard", sc_r), ("frontier_inquisition", inq_r)) if v is not None})
-        if lease_r and lease_r.get("released"):
+        if lease_r and (lease_r.get("released") or lease_r.get("ok") is False):
             parsed["lease_teardown"] = lease_r
         print(json.dumps(parsed, indent=2), flush=True)
     else:

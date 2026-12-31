@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Starter repository generators for the Downstream Transfer Crucible."""
 
 from __future__ import annotations

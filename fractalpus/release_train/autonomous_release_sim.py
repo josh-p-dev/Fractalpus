@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Hermetic Autonomous Micro-Release & Downstream Auto-Upgrade E2E Simulator.
 
 Implements Lane P8-4 (Issue #4898, Epic #4894):

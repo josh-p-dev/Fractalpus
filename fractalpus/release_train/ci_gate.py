@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """CI status gating via pluggable provider or GitHub CLI (`gh`)."""
 
 from __future__ import annotations

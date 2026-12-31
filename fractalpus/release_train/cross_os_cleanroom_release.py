@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Zero-Touch Cross-OS External Clean-Room Install & Upgrade Crucible.
 
 Pure-stdlib verification engine for validating built Python wheels and staged

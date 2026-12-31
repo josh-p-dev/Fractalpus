@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Fail-closed clean-room acceptance gate for the release train."""
 
 from __future__ import annotations

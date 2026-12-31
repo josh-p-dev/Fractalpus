@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """CLI entrypoint for the Fractalpus RSI spine (`python -m fractalpus.rsi`).
 
 Exit codes:

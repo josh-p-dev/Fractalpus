@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Proprioception reflexes: drift alarms, auto-nudges, escaped-detection KPI, and bus tidy auto-heal."""
 from __future__ import annotations
 

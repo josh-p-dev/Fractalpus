@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Fail-closed behavioral-delta verification gate for release cuts."""
 
 from __future__ import annotations

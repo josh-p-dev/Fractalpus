@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Core runner for the Fractalpus downstream transfer crucible."""
 
 from __future__ import annotations

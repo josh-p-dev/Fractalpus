@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Git history, conventional commit parsing, and semver helpers."""
 
 from __future__ import annotations

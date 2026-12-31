@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Downstream end-user zero-touch release proof pack & clean-room acceptance report.
 
 Implements Issue #4958: generates a signed, auditable proof pack verifying CLI,

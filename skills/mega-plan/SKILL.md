@@ -12,6 +12,7 @@ Transform a complex goal, feature, or architectural shift into a **frozen, stric
 - **Repo-Grounded Emergent Interview (Zero Static Menus):** Always inspect the live repository first via `fractalpus/skill_prefs/emergent_interview.py` (`inspect_project_context`, `generate_emergent_interview`, `render_ask_question_payload`, `build_parameterized_execution_spec`) paired with native `ask_question`. Adapt planning depth and scope to live repo coupling, blast radius, and user risk tolerance—never hardcoded file-count cutoffs.
 - **Unbounded Disjoint Parallelism (Zero Invented Caps):** Fan out read-only codebase and architecture scouts across all relevant subsystems concurrently, governed strictly by real task coupling and live OS headroom.
 - **Cross-Family `@skeptic` Falsification:** Before freezing any plan, run an independent adversarial `@skeptic` pass to challenge assumptions, surface hidden coupling, race conditions, and rollback hazards.
+- **Plain English by Default:** Write roadmap summaries, trade-offs, and user replies in crisp, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) unless the user explicitly asks for verbose or debug details.
 - **Strict Disjoint Ownership:** Every sub-issue in the frozen roadmap MUST declare explicit owned file globs, non-overlapping write boundaries, interface invariants, and objective verification contracts so parallel workers never collide.
 
 ## Execution Protocol
@@ -28,7 +29,7 @@ Transform a complex goal, feature, or architectural shift into a **frozen, stric
 Launch parallel read-only scouts tailored to the repository's actual structure:
 - **Prior Art & Conventions Scout:** Identify existing patterns, idioms, utilities, and tests to reuse rather than reinvent.
 - **Scars & Regression Scout:** Inspect git history, `.ops/` scars, and fragile modules to flag known landmines and invariants.
-- **Dependency Graph & Conflict Cone Scout:** Map module dependencies, shared types/schemas, and write-conflict cones so the plan can partition work into strictly disjoint ownership slices.
+- **Dependency & File-Overlap Scout:** Map module dependencies, shared types/schemas, and overlapping write boundaries so the plan can partition work into strictly non-overlapping ownership slices.
 - **Verification & Contract Scout:** Identify exact build, lint, typecheck, and test commands required to prove each slice works end-to-end.
 
 ### Phase 3: Cross-Family `@skeptic` Falsification Pass
@@ -54,3 +55,7 @@ Present the frozen Epic/Sub-Issue links and 1-tap next steps:
 - Execute the frozen disjoint roadmap with parallel workers: [megaswarm](slashCommand;megaswarm)
 - Run an adversarial spec & reward-hacking audit before or after execution: [anti-monkey-paw](slashCommand;anti-monkey-paw)
 - Ship, verify, and merge completed work cleanly: [ship](slashCommand;ship)
+
+## Advanced / Power-User Options
+- **Cross-Family Skeptic Pinning:** Pin the Phase 3 `@skeptic` pass to an independent model family when evaluating high-risk architectural shifts.
+- **Deep Conflict-Cone Inspection:** Run `fractalpus architect cones . --json` to inspect raw dependency graphs and write-overlap boundaries before freezing large multi-subsystem Epics.

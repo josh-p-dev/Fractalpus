@@ -50,8 +50,14 @@ UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     re.IGNORECASE,
 )
+INTERNAL_KV_RE = re.compile(r"\b(?:cid|slot)=[^\s,;)]+", re.IGNORECASE)
+INTERNAL_JARGON_STRIP_RE = re.compile(
+    r"\b(?:conflict[-_ ]?cone|MAST[-_ ]?tagged|S[0-2])\b",
+    re.IGNORECASE,
+)
 JARGON_RE = re.compile(r"\b(?:pcp_card|headRefOid|MAST)\b", re.IGNORECASE)
 BRACES_RE = re.compile(r"[{}]")
+EMPTY_PARENS_RE = re.compile(r"\(\s*\)")
 
 
 def _resolve_ops_dir(root: Path, *, filename: str | None = None) -> Path:
@@ -331,13 +337,16 @@ def _normalize_timestamp(record: dict[str, Any]) -> str | None:
 
 
 def _clean_text(text: Any) -> str:
-    """Strip UUIDs, raw braces, jargon tokens, and newlines for Dad-mode output."""
+    """Strip UUIDs, raw braces, internal IDs, jargon tokens, and newlines for Dad-mode output."""
     if text is None:
         return ""
     s = str(text).replace("\r", " ").replace("\n", " ").strip()
     s = UUID_RE.sub("", s)
+    s = INTERNAL_KV_RE.sub("", s)
+    s = INTERNAL_JARGON_STRIP_RE.sub("", s)
     s = BRACES_RE.sub("", s)
     s = JARGON_RE.sub("card", s)
+    s = EMPTY_PARENS_RE.sub("", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
@@ -1327,16 +1336,23 @@ def format_dad(view: dict[str, Any]) -> str:
 
     title = _clean_text(mission.get("title") or "Fractalpus")
     m_state = _clean_text(mission.get("state") or "unknown").upper()
-    if m_state == "MISSING":
-        lines.append("[STUCK] Mission: missing | Fix: fractalpus init")
-    else:
-        lines.append(f"[OK] Mission: {title} ({m_state})")
-
     total = int(progress.get("total") or 0)
     done = int(progress.get("done") or 0)
     working = int(progress.get("working") or 0)
     stuck = int(progress.get("stuck") or 0)
     stale = int(progress.get("stale") or 0)
+    has_stuck_blocker = any(
+        _clean_text(b.get("severity") or "").upper() == "STUCK" for b in blockers
+    )
+    if m_state == "MISSING":
+        lines.append("[STUCK] Mission: missing | Fix: fractalpus init")
+    elif stuck > 0 or has_stuck_blocker:
+        lines.append(f"[STUCK] Mission: {title} ({m_state} - attention needed)")
+    elif blockers:
+        lines.append(f"[WARN] Mission: {title} ({m_state} - {len(blockers)} issue(s))")
+    else:
+        lines.append(f"[OK] Mission: {title} ({m_state})")
+
     cost_label = _format_cost_label(cost)
     if stale > 0:
         lines.append(
@@ -1377,10 +1393,12 @@ def format_dad(view: dict[str, Any]) -> str:
             lines.append(f"[{l_state}] {l_name}")
 
     if len(lines) < 15:
-        if not blockers and m_state != "MISSING":
-            lines.append("[NEXT] Run fractalpus status --tree for lane details")
+        if m_state == "MISSING":
+            lines.append("[NEXT] Run fractalpus init to start a mission, or fractalpus doctor to check setup")
+        elif blockers:
+            lines.append("[NEXT] Fix the blocker above, or run fractalpus status --verbose for details")
         else:
-            lines.append("[NEXT] Run fractalpus status --verbose for details")
+            lines.append("[NEXT] Run fractalpus status --tree for lane details")
 
     return "\n".join(lines[:15])
 

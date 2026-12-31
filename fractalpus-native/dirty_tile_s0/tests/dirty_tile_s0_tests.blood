@@ -67,3 +67,89 @@ test "index windows" {
         assert(resp.dirty_windows[3].reason == "new")
     }
 }
+
+test "multi-region dirty-tile coalescing unsorted and duplicate" {
+    provide { std.sys.Host } {
+        let dirty: Vec<DirtyTileOutput> = [
+            DirtyTileOutput { col: 5, row: 2, hash: "a", reason: "new" }
+            DirtyTileOutput { col: 2, row: 0, hash: "b", reason: "new" }
+            DirtyTileOutput { col: 0, row: 0, hash: "c", reason: "new" }
+            DirtyTileOutput { col: 1, row: 0, hash: "d", reason: "new" }
+            DirtyTileOutput { col: 1, row: 0, hash: "d_dup", reason: "mutated" }
+            DirtyTileOutput { col: 4, row: 0, hash: "e", reason: "new" }
+            DirtyTileOutput { col: 5, row: 0, hash: "f", reason: "new" }
+            DirtyTileOutput { col: 6, row: 2, hash: "g", reason: "new" }
+        ]
+        let bboxes = build_dirty_bboxes(dirty.view_of(), 32)
+        // Row 0: cols {0,1,2} -> (0,0,96,32); cols {4,5} -> (128,0,64,32)
+        // Row 2: col {5} -> (160,64,32,32); col {6} -> coalesced into (160,64,64,32)
+        assert(bboxes.len() == 3)
+        assert(bboxes[0].x == 0 && bboxes[0].y == 0 && bboxes[0].w == 96 && bboxes[0].h == 32)
+        assert(bboxes[1].x == 128 && bboxes[1].y == 0 && bboxes[1].w == 64 && bboxes[1].h == 32)
+        assert(bboxes[2].x == 160 && bboxes[2].y == 64 && bboxes[2].w == 64 && bboxes[2].h == 32)
+    }
+}
+
+test "unchanged-frame zero-delta fast path" {
+    provide { std.sys.Host } {
+        let tiles: Vec<TileInput> = [
+            TileInput { col: 0, row: 0, hash: "h0" }
+            TileInput { col: 1, row: 0, hash: "h1" }
+            TileInput { col: 0, row: 1, hash: "h2" }
+        ]
+        let cached: Vec<CachedTileInput> = [
+            CachedTileInput { col: 0, row: 0, hash: "h0", updated_at_ms: 950, ttl_ms: 500, vision_model: "jev", grounding_json: "{\"id\":0}" }
+            CachedTileInput { col: 1, row: 0, hash: "h1", updated_at_ms: 1200, ttl_ms: 500, vision_model: "jev", grounding_json: "{\"id\":1}" }
+            CachedTileInput { col: 0, row: 1, hash: "h2", updated_at_ms: 100, ttl_ms: 0, vision_model: "jev", grounding_json: "{\"id\":2}" }
+        ]
+        let resp = diff_frame(1000, .Some(64), tiles.view_of(), cached.view_of())
+        assert(resp.ok)
+        assert(resp.dirty_tiles.len() == 0)
+        assert(resp.dirty_bboxes.len() == 0)
+        assert(resp.cached_hits.len() == 3)
+        assert(resp.cached_hits[0].age_ms == 50)
+        assert(resp.cached_hits[1].age_ms == 0)
+        assert(resp.cached_hits[2].age_ms == 900)
+    }
+}
+
+test "boundary coordinates empty single-tile default tile_size and ttl edge" {
+    provide { std.sys.Host } {
+        let empty_tiles: Vec<TileInput> = []
+        let empty_cache: Vec<CachedTileInput> = []
+        let empty_resp = diff_frame(1000, .None, empty_tiles.view_of(), empty_cache.view_of())
+        assert(empty_resp.ok)
+        assert(empty_resp.dirty_tiles.len() == 0)
+        assert(empty_resp.cached_hits.len() == 0)
+        assert(empty_resp.dirty_bboxes.len() == 0)
+
+        let single_tile: Vec<TileInput> = [
+            TileInput { col: 0, row: 0, hash: "origin" }
+        ]
+        let single_resp = diff_frame(500, .Some(0), single_tile.view_of(), empty_cache.view_of())
+        assert(single_resp.ok)
+        assert(single_resp.dirty_tiles.len() == 1)
+        assert(single_resp.dirty_tiles[0].reason == "new")
+        assert(single_resp.dirty_bboxes.len() == 1)
+        assert(single_resp.dirty_bboxes[0].x == 0 && single_resp.dirty_bboxes[0].y == 0 && single_resp.dirty_bboxes[0].w == 64 && single_resp.dirty_bboxes[0].h == 64)
+
+        let exact_ttl_cache: Vec<CachedTileInput> = [
+            CachedTileInput { col: 0, row: 0, hash: "origin", updated_at_ms: 500, ttl_ms: 500, vision_model: "jev", grounding_json: "{}" }
+        ]
+        let exact_ttl_resp = diff_frame(1000, .None, single_tile.view_of(), exact_ttl_cache.view_of())
+        assert(exact_ttl_resp.ok)
+        assert(exact_ttl_resp.cached_hits.len() == 0)
+        assert(exact_ttl_resp.dirty_tiles.len() == 1)
+        assert(exact_ttl_resp.dirty_tiles[0].reason == "expired")
+
+        let inv_regions: Vec<RegionBbox> = [
+            RegionBbox { x: 0, y: 0, w: 0, h: 100 }
+            RegionBbox { x: 0, y: 0, w: 100, h: 0 }
+            RegionBbox { x: 0, y: 0, w: 1, h: 1 }
+        ]
+        let inv_resp = invalidate_regions(0, inv_regions.view_of())
+        assert(inv_resp.ok)
+        assert(inv_resp.invalidated_tiles.len() == 1)
+        assert(inv_resp.invalidated_tiles[0].col == 0 && inv_resp.invalidated_tiles[0].row == 0)
+    }
+}

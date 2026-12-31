@@ -1191,3 +1191,251 @@ class NativeHotPathDispatcher:
                         self.breaker.record_failure(domain, "exception:incomplete_probe")
                 except Exception:
                     pass
+
+
+FRONT_DOOR_NATIVE_COMMANDS: dict[tuple[str, ...], str] = {
+    ("bus", "status"): "bus-comms",
+    ("bus", "directory"): "bus-comms",
+    ("status",): "status",
+    ("doctor",): "doctor",
+    ("health",): "health",
+    ("capabilities",): "capabilities",
+    ("version",): "version",
+    ("board",): "board",
+}
+
+_FRONT_DOOR_COUNTS: dict[str, int] = {"native": 0, "fallback": 0}
+
+
+def reset_front_door_telemetry() -> None:
+    """Reset in-process front-door CLI dispatch counters."""
+    _FRONT_DOOR_COUNTS["native"] = 0
+    _FRONT_DOOR_COUNTS["fallback"] = 0
+
+
+def resolve_front_door_native_command(
+    argv: Sequence[str],
+) -> tuple[str, list[str]] | None:
+    """Map a front-door CLI argv to ``(native_domain, normalized_argv)`` if ported."""
+    tokens = [str(tok) for tok in argv]
+    if not tokens:
+        return None
+    if len(tokens) >= 2:
+        pair_key = (tokens[0].strip().lower(), tokens[1].strip().lower())
+        pair_domain = FRONT_DOOR_NATIVE_COMMANDS.get(pair_key)
+        if pair_domain is not None:
+            return pair_domain, tokens
+    single_key = (tokens[0].strip().lower(),)
+    single_domain = FRONT_DOOR_NATIVE_COMMANDS.get(single_key)
+    if single_domain is not None:
+        return single_domain, tokens
+    return None
+
+
+def compute_python_fallback_ratio(
+    ledger_path: Path | str | None = None,
+    *,
+    counts: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Compute live Python fallback ratio from explicit counts, JSONL ledger, or in-process counters."""
+    native_count = 0
+    fallback_count = 0
+    if counts is not None:
+        native_count = max(0, int(counts.get("native", 0)))
+        fallback_count = max(0, int(counts.get("fallback", 0)))
+        source = "explicit_counts"
+    elif ledger_path is not None:
+        source = "ledger"
+        path = Path(ledger_path)
+        if path.is_file():
+            try:
+                for raw_line in path.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(record, Mapping):
+                        continue
+                    if record.get("kind") != "native_blood":
+                        continue
+                    stage = str(record.get("stage") or record.get("state") or "").strip().lower()
+                    if stage == "effective" and record.get("used_native") is True:
+                        native_count += 1
+                    elif stage == "degraded":
+                        fallback_count += 1
+            except OSError:
+                pass
+    else:
+        native_count = _FRONT_DOOR_COUNTS["native"]
+        fallback_count = _FRONT_DOOR_COUNTS["fallback"]
+        source = "in_process"
+
+    total = native_count + fallback_count
+    fallback_ratio = round(fallback_count / total, 6) if total > 0 else 0.0
+    native_ratio = round(native_count / total, 6) if total > 0 else 0.0
+    return {
+        "source": source,
+        "native_count": native_count,
+        "fallback_count": fallback_count,
+        "total_count": total,
+        "python_fallback_ratio": fallback_ratio,
+        "native_ratio": native_ratio,
+    }
+
+
+def dispatch_front_door_cli(
+    argv: Sequence[str],
+    *,
+    repo_root: Path | str | None = None,
+    install_root: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+    timeout_s: float = 5.0,
+    fallback_fn: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Dispatch a front-door CLI invocation native-first with fail-closed fallback and live telemetry."""
+    t0 = time.perf_counter()
+    eff_repo = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    eff_ledger = (
+        Path(ledger_path)
+        if ledger_path is not None
+        else eff_repo / ".ops" / "capability_ledger.jsonl"
+    )
+
+    def _finish_fallback(
+        domain: str,
+        reason: str,
+        *,
+        binary_path: str | None = None,
+        binary_sha256: str = "",
+        returncode: int | None = None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> dict[str, Any]:
+        _FRONT_DOOR_COUNTS["fallback"] += 1
+        value = fallback_fn() if callable(fallback_fn) else None
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        emit_native_dispatch_ledger(
+            eff_ledger,
+            domain=domain,
+            phase="front_door",
+            used_native=False,
+            elapsed_ms=elapsed_ms,
+            binary_sha256=binary_sha256,
+            fallback_reason=reason,
+        )
+        return {
+            "used_native": False,
+            "fallback_used": True,
+            "execution_mode": "python_fallback",
+            "domain": domain,
+            "reason": reason,
+            "fallback_reason": reason,
+            "returncode": returncode,
+            "stdout": stdout,
+            "stderr": stderr,
+            "value": value,
+            "binary_path": binary_path,
+            "binary_sha256": binary_sha256 or None,
+            "elapsed_ms": round(elapsed_ms, 3),
+            "telemetry": compute_python_fallback_ratio(eff_ledger),
+        }
+
+    # Gate 1: explicit environment opt-out
+    resolved = resolve_front_door_native_command(argv)
+    target_domain = resolved[0] if resolved is not None else "cli"
+    if is_native_blood_disabled():
+        return _finish_fallback(target_domain, "env_opt_out")
+
+    # Gate 2: native eligibility
+    if resolved is None:
+        return _finish_fallback("cli", "unported_command")
+
+    domain, cmd_args = resolved
+
+    # Gate 3: SHA-256-verified unified binary
+    dispatcher = NativeHotPathDispatcher(
+        eff_repo,
+        install_root=install_root,
+        ledger_path=eff_ledger,
+        timeout_s=timeout_s,
+    )
+    exe, vr, _source = dispatcher.resolve_verified_unified_binary()
+    gate = evaluate_native_dispatch_gate(
+        verified=vr.verified,
+        has_binary=exe is not None,
+        tampered=vr.tampered,
+        verification_reason=vr.reason,
+    )
+    if not gate.allow_native or exe is None:
+        reason = (
+            f"tampered:{gate.reason}"
+            if gate.tampered
+            else f"binary_unavailable:{gate.reason}"
+        )
+        return _finish_fallback(
+            domain,
+            reason,
+            binary_path=vr.binary_path,
+            binary_sha256=vr.actual_sha256 or "",
+        )
+
+    sha = (vr.actual_sha256 or "").strip().lower()
+    try:
+        proc = subprocess.run(
+            [str(exe), *cmd_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=float(timeout_s),
+            check=False,
+            cwd=str(eff_repo),
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return _finish_fallback(domain, "native_timeout", binary_path=str(exe), binary_sha256=sha)
+    except OSError as exc:
+        return _finish_fallback(
+            domain, f"native_os_error:{exc}", binary_path=str(exe), binary_sha256=sha
+        )
+
+    if proc.returncode != 0:
+        return _finish_fallback(
+            domain,
+            f"native_nonzero_exit:{proc.returncode}",
+            binary_path=str(exe),
+            binary_sha256=sha,
+            returncode=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+        )
+
+    _FRONT_DOOR_COUNTS["native"] += 1
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    emit_native_dispatch_ledger(
+        eff_ledger,
+        domain=domain,
+        phase="front_door",
+        used_native=True,
+        elapsed_ms=elapsed_ms,
+        binary_sha256=sha,
+    )
+    return {
+        "used_native": True,
+        "fallback_used": False,
+        "execution_mode": "native",
+        "domain": domain,
+        "reason": "ok",
+        "fallback_reason": "",
+        "returncode": 0,
+        "stdout": proc.stdout,
+        "stderr": proc.stderr,
+        "value": None,
+        "binary_path": str(exe),
+        "binary_sha256": sha or None,
+        "elapsed_ms": round(elapsed_ms, 3),
+        "telemetry": compute_python_fallback_ratio(eff_ledger),
+    }

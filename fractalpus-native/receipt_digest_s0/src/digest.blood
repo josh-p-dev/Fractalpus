@@ -748,7 +748,7 @@ priv fn verify_one_line(line: str, expected_seq: u64, prev_hash: str) -> Result<
     let p = ParsePos { idx: 0u64 }
     skip_ws(bv, mut p)
     if p.idx >= n || bytes[p.idx] != 123u8 {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "line is not a JSON object"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "line is not a JSON object"))
     }
     p.idx += 1u64
     skip_ws(bv, mut p)
@@ -760,7 +760,7 @@ priv fn verify_one_line(line: str, expected_seq: u64, prev_hash: str) -> Result<
     let entry_hash = ""
 
     if p.idx < n && bytes[p.idx] == 125u8 {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "MISSING_FIELD", "empty JSON object in chain"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "MISSING_FIELD", "empty JSON object in chain"))
     }
 
     loop {
@@ -769,12 +769,12 @@ priv fn verify_one_line(line: str, expected_seq: u64, prev_hash: str) -> Result<
         let key = if key_opt is .Some(k) {
             k
         } else {
-            return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "invalid object key"))
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid object key"))
         }
 
         skip_ws(bv, mut p)
         if p.idx >= n || bytes[p.idx] != 58u8 {
-            return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "missing colon after key"))
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "missing colon after key"))
         }
         p.idx += 1u64
         skip_ws(bv, mut p)
@@ -785,38 +785,38 @@ priv fn verify_one_line(line: str, expected_seq: u64, prev_hash: str) -> Result<
                 has_seq = true
                 seq_val = sv
             } else {
-                return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "invalid seq integer"))
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid seq integer"))
             }
         } else if key == "prev_entry_hash" {
             let s_opt = parse_json_string(bv, mut p)
             if s_opt is .Some(s) {
                 prev_entry_hash = s
             } else {
-                return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "invalid prev_entry_hash string"))
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid prev_entry_hash string"))
             }
         } else if key == "leaf_hash" {
             let s_opt = parse_json_string(bv, mut p)
             if s_opt is .Some(s) {
                 leaf_hash = s
             } else {
-                return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "invalid leaf_hash string"))
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid leaf_hash string"))
             }
         } else if key == "entry_hash" {
             let s_opt = parse_json_string(bv, mut p)
             if s_opt is .Some(s) {
                 entry_hash = s
             } else {
-                return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "invalid entry_hash string"))
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid entry_hash string"))
             }
         } else {
             if !skip_json_value(bv, mut p) {
-                return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "invalid JSON value"))
+                return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "invalid JSON value"))
             }
         }
 
         skip_ws(bv, mut p)
         if p.idx >= n {
-            return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "unterminated JSON object"))
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "unterminated JSON object"))
         }
         if bytes[p.idx] == 125u8 {
             p.idx += 1u64
@@ -825,42 +825,42 @@ priv fn verify_one_line(line: str, expected_seq: u64, prev_hash: str) -> Result<
         if bytes[p.idx] == 44u8 {
             p.idx += 1u64
         } else {
-            return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "expected comma or closing brace"))
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "expected comma or closing brace"))
         }
     }
 
     skip_ws(bv, mut p)
     if p.idx != n {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_JSON", "trailing characters after JSON object"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_JSON", "trailing characters after JSON object"))
     }
 
     if !has_seq {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "MISSING_FIELD", "missing seq field"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "MISSING_FIELD", "missing seq field"))
     }
     if seq_val != expected_seq {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "NON_MONOTONIC_SEQ", "seq mismatch: expected ${expected_seq}, got ${seq_val}"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "NON_MONOTONIC_SEQ", "seq mismatch: expected ${expected_seq}, got ${seq_val}"))
     }
     if !is_valid_sha256_hex(prev_entry_hash) {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_DIGEST", "invalid prev_entry_hash hex digest"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_DIGEST", "invalid prev_entry_hash hex digest"))
     }
     if !digests_equal(prev_entry_hash, prev_hash) {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "BROKEN_CHAIN_LINK", "hash-chain break at seq ${expected_seq}"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "BROKEN_CHAIN_LINK", "hash-chain break at seq ${expected_seq}"))
     }
     if !is_valid_sha256_hex(leaf_hash) {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_DIGEST", "invalid leaf_hash hex digest"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_DIGEST", "invalid leaf_hash hex digest"))
     }
     if !is_valid_sha256_hex(entry_hash) {
-        return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_DIGEST", "invalid entry_hash hex digest"))
+        return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_DIGEST", "invalid entry_hash hex digest"))
     }
 
     let computed_opt = hash_node_hex(prev_entry_hash, leaf_hash)
     if computed_opt is .Some(computed) {
         if !digests_equal(computed, entry_hash) {
-            return .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "ENTRY_HASH_MISMATCH", "entry_hash mismatch at seq ${expected_seq}"))
+            return .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "ENTRY_HASH_MISMATCH", "entry_hash mismatch at seq ${expected_seq}"))
         }
         .Ok(computed)
     } else {
-        .Err(fail_chain(expected_seq, prev_hash.clone(), expected_seq.to_i64(), "INVALID_DIGEST", "failed to decode hex digests"))
+        .Err(fail_chain(expected_seq, prev_hash, expected_seq.to_i64(), "INVALID_DIGEST", "failed to decode hex digests"))
     }
 }
 

@@ -13,8 +13,10 @@ import socket
 import sys
 import tempfile
 import time
+import warnings
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Iterable, Iterator
+
 
 def _load_sibling_loader() -> object:
     """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
@@ -91,7 +93,7 @@ def _is_pid_alive(pid: int) -> bool:
                 return True
             finally:
                 kernel32.CloseHandle(handle)
-        except Exception:
+        except (OSError, AttributeError, ValueError, TypeError):
             return False
     try:
         os.kill(pid, 0)
@@ -127,9 +129,13 @@ def _is_lock_stale(
     pid_val = metadata.get("pid")
     started_val = metadata.get("started_at")
 
-    if isinstance(pid_val, int) and not isinstance(pid_val, bool):
-        if pid_val != os.getpid() and not _is_pid_alive(pid_val):
-            return True, f"holder pid {pid_val} is no longer running"
+    if (
+        isinstance(pid_val, int)
+        and not isinstance(pid_val, bool)
+        and pid_val != os.getpid()
+        and not _is_pid_alive(pid_val)
+    ):
+        return True, f"holder pid {pid_val} is no longer running"
 
     if isinstance(started_val, (int, float)) and not isinstance(started_val, bool):
         age = now - float(started_val)
@@ -236,14 +242,14 @@ def _default_site_packages_dirs() -> list[Path]:
     try:
         for entry in site.getsitepackages():
             dirs.append(Path(entry))
-    except Exception:
-        pass
+    except (AttributeError, OSError):
+        dirs = []
     try:
         user_site = site.getusersitepackages()
         if user_site:
             dirs.append(Path(user_site))
-    except Exception:
-        pass
+    except (AttributeError, OSError):
+        user_site = None
     # Deduplicate while preserving order.
     seen: set[str] = set()
     unique: list[Path] = []
@@ -275,9 +281,13 @@ def cleanup_pip_debris(site_packages_dirs: Iterable[Path] | None = None) -> list
                     try:
                         shutil.rmtree(entry, ignore_errors=False)
                         removed.append(str(entry))
-                    except OSError:
+                    except OSError as exc:
                         # Directory may still be locked by another live process; skip safely.
-                        pass
+                        warnings.warn(
+                            f"Skipped locked pip debris {entry}: {exc}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                 else:
                     keep_dirs.append(dname)
             dirnames[:] = keep_dirs
@@ -287,9 +297,13 @@ def cleanup_pip_debris(site_packages_dirs: Iterable[Path] | None = None) -> list
                     try:
                         entry.unlink()
                         removed.append(str(entry))
-                    except OSError:
+                    except OSError as exc:
                         # File may still be locked by another live process; skip safely.
-                        pass
+                        warnings.warn(
+                            f"Skipped locked pip debris {entry}: {exc}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
     return removed
 
 

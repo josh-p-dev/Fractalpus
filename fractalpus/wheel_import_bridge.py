@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -20,6 +21,90 @@ from typing import Any
 from fractalpus._paths import get_plugin_root, load_plugin_script
 
 SCHEMA_VERSION = "1.0"
+
+ORGAN_IMPORT_PARITY_REGISTRY: tuple[dict[str, Any], ...] = (
+    {"name": "_paths", "module": "fractalpus._paths", "attr": "get_plugin_root", "required": True},
+    {"name": "bus_io", "module": "fractalpus.bus_io", "attr": None, "required": True},
+    {"name": "bus_parallel", "module": "fractalpus.bus_parallel", "attr": None, "required": True},
+    {"name": "gear_shifting", "module": "fractalpus.gear_shifting", "attr": "resolve_gear", "required": True},
+    {"name": "multimodal_qa.types", "module": "fractalpus.multimodal_qa.types", "attr": "VisualQAResult", "required": True},
+    {"name": "federation_consent", "module": "fractalpus.federation_consent", "attr": "DEFAULT_FEDERATION_DIR_REL", "required": True},
+    {"name": "auditor_cells", "module": "fractalpus.auditor_cells", "attr": "audit_repo", "required": True},
+    {"name": "auto_transmission", "module": "fractalpus.auto_transmission", "attr": "select_transmission_gear_and_model", "required": True},
+    {"name": "routing_economy", "module": "fractalpus.routing_economy", "attr": "RoutingEconomy", "required": True},
+    {"name": "stigmergic_bus_bridge", "module": "fractalpus.stigmergic_bus_bridge", "attr": None, "required": False},
+)
+
+
+def utc_now_iso() -> str:
+    """Return current UTC time as an ISO-8601 string with ``Z`` suffix."""
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def format_degraded_organ_last_seen(ts_raw: Any = None) -> str:
+    """Return a real ISO-8601 UTC ``last_seen`` timestamp instead of ``"unknown"``."""
+    if ts_raw is None:
+        return utc_now_iso()
+    text = str(ts_raw).strip()
+    if not text or text.lower() == "unknown":
+        return utc_now_iso()
+    return text
+
+
+def audit_organ_import_parity(
+    registry: tuple[dict[str, Any], ...] | list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Verify every registered wheel/organ entrypoint imports cleanly.
+
+    Degraded organs always carry a real ISO-8601 UTC ``last_seen`` timestamp.
+    """
+    entries = ORGAN_IMPORT_PARITY_REGISTRY if registry is None else tuple(registry)
+    now_iso = utc_now_iso()
+    passed: list[dict[str, Any]] = []
+    degraded: list[dict[str, Any]] = []
+
+    for entry in entries:
+        name = str(entry.get("name") or entry.get("module") or "")
+        module_name = str(entry.get("module") or "")
+        attr_name = entry.get("attr")
+        required = bool(entry.get("required", True))
+        try:
+            mod = importlib.import_module(module_name)
+            if attr_name is not None and not hasattr(mod, str(attr_name)):
+                raise AttributeError(f"{module_name!r} missing required attribute {attr_name!r}")
+            passed.append(
+                {
+                    "name": name,
+                    "module": module_name,
+                    "attr": attr_name,
+                    "required": required,
+                    "status": "ok",
+                    "last_seen": now_iso,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            degraded.append(
+                {
+                    "name": name,
+                    "module": module_name,
+                    "attr": attr_name,
+                    "required": required,
+                    "status": "degraded",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "last_seen": format_degraded_organ_last_seen(None),
+                }
+            )
+
+    required_failures = [item for item in degraded if item["required"]]
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "status": "pass" if not required_failures else "fail",
+        "timestamp_utc": now_iso,
+        "checked": len(entries),
+        "passed": passed,
+        "degraded": degraded,
+        "required_failures": required_failures,
+    }
 
 _CLEAN_ROOM_RUNNER = r"""
 import importlib
@@ -409,12 +494,16 @@ def format_audit_report_text(report: dict[str, Any]) -> str:
 
 
 __all__ = [
+    "ORGAN_IMPORT_PARITY_REGISTRY",
     "SCHEMA_VERSION",
     "audit_clean_room_imports",
+    "audit_organ_import_parity",
     "format_audit_report_text",
+    "format_degraded_organ_last_seen",
     "load_config_safe",
     "resolve_config_loader",
     "resolve_internal_module",
     "resolve_vitals_module",
     "scan_static_scripts_imports",
+    "utc_now_iso",
 ]

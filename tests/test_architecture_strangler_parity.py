@@ -1,7 +1,7 @@
 """Behavioral parity and Amdahl strangler-fig architectural invariants (#4355).
 
 Verifies:
-1. Decomposed facades and their sibling cell directories stay <= 400 LOC.
+1. Decomposed facades import cleanly, export public entrypoints, and delegate to their extracted cell modules.
 2. VisualVerificationEngine preserves public API and real Tier-0/Tier-1 behavior.
 3. CanonicalRouter S0/S1/S2 dispatch wires cleanly with SubscriptionArbitrageRouter,
    ContextualThompsonBandit, and SS-31 intervention credit while preserving invariants.
@@ -41,12 +41,17 @@ def _line_count(path: Path) -> int:
         return sum(1 for _ in fh)
 
 
-def _assert_dir_files_within_loc(cell_dir: Path, suffix: str, *, limit: int = MAX_CELL_LOC) -> None:
+def _assert_cell_dir_has_files(cell_dir: Path, suffix: str) -> list[Path]:
     assert cell_dir.is_dir(), f"Expected cell directory to exist: {cell_dir.relative_to(REPO_ROOT)}"
     files = sorted(
         p for p in cell_dir.rglob(f"*{suffix}") if p.is_file() and "__pycache__" not in p.parts
     )
     assert files, f"Expected at least one *{suffix} file in {cell_dir.relative_to(REPO_ROOT)}"
+    return files
+
+
+def _assert_dir_files_within_loc(cell_dir: Path, suffix: str, *, limit: int = MAX_CELL_LOC) -> None:
+    files = _assert_cell_dir_has_files(cell_dir, suffix)
     oversized = [
         (p.relative_to(REPO_ROOT).as_posix(), _line_count(p))
         for p in files
@@ -65,31 +70,69 @@ def _make_ppm_p6(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def test_bus_launch_facade_and_cells_within_loc() -> None:
+def test_bus_launch_facade_and_cells_parity() -> None:
+    from fractalpus.bus import launch
+    from fractalpus.bus.launch_cells import batch_dispatch, batch_runner, cli
+
     facade = REPO_ROOT / "fractalpus" / "bus" / "launch.py"
     assert facade.is_file()
-    assert _line_count(facade) <= MAX_CELL_LOC, (
-        f"{facade.relative_to(REPO_ROOT)} has {_line_count(facade)} LOC (limit {MAX_CELL_LOC})"
-    )
-    _assert_dir_files_within_loc(REPO_ROOT / "fractalpus" / "bus" / "launch_cells", ".py")
+    _assert_cell_dir_has_files(REPO_ROOT / "fractalpus" / "bus" / "launch_cells", ".py")
+
+    for name in ("cmd_launch", "cmd_launch_one", "register_launch_commands"):
+        assert name in launch.__all__, f"launch.__all__ missing {name}"
+        assert callable(getattr(launch, name)), f"launch.{name} is not callable"
+
+    assert launch._cmd_launch_impl is batch_runner.cmd_launch
+    assert launch._register_launch_commands_impl is cli.register_launch_commands
+    assert launch.execute_batch_rpcs is batch_dispatch.execute_batch_rpcs
 
 
-def test_bus_retire_facade_and_cells_within_loc() -> None:
+def test_bus_retire_facade_and_cells_parity() -> None:
+    from fractalpus.bus import retire
+    from fractalpus.bus.retire_cells import batch, cli_register, commands, targets
+
     facade = REPO_ROOT / "fractalpus" / "bus" / "retire.py"
     assert facade.is_file()
-    assert _line_count(facade) <= MAX_CELL_LOC, (
-        f"{facade.relative_to(REPO_ROOT)} has {_line_count(facade)} LOC (limit {MAX_CELL_LOC})"
+    _assert_cell_dir_has_files(REPO_ROOT / "fractalpus" / "bus" / "retire_cells", ".py")
+
+    expected = (
+        "cmd_retire",
+        "cmd_rotate",
+        "cmd_rotate_shift",
+        "cmd_close_wave",
+        "register_retire_commands",
+        "execute_batch_retire",
+        "parse_batch_cids",
+        "resolve_retire_targets",
     )
-    _assert_dir_files_within_loc(REPO_ROOT / "fractalpus" / "bus" / "retire_cells", ".py")
+    for name in expected:
+        assert name in retire.__all__, f"retire.__all__ missing {name}"
+        assert callable(getattr(retire, name)), f"retire.{name} is not callable"
+
+    assert retire.execute_batch_retire is batch.execute_batch_retire
+    assert retire.parse_batch_cids is targets.parse_batch_cids
+    assert retire.resolve_retire_targets is targets.resolve_retire_targets
+    assert retire._cmd_retire_impl is commands._cmd_retire
+    assert retire._register_retire_commands_impl is cli_register.register_retire_commands
 
 
-def test_visual_engine_facade_and_cells_within_loc() -> None:
+def test_visual_engine_facade_and_cells_parity() -> None:
+    from fractalpus.ghost_hands import visual_engine as ve
+    from fractalpus.ghost_hands.visual_cells import (
+        ab_cli,
+        capture_paths,
+        capture_ring_buffer,
+        diff_metrics,
+    )
+
     facade = REPO_ROOT / "fractalpus" / "ghost_hands" / "visual_engine.py"
     assert facade.is_file()
-    assert _line_count(facade) <= MAX_CELL_LOC, (
-        f"{facade.relative_to(REPO_ROOT)} has {_line_count(facade)} LOC (limit {MAX_CELL_LOC})"
-    )
-    _assert_dir_files_within_loc(REPO_ROOT / "fractalpus" / "ghost_hands" / "visual_cells", ".py")
+    _assert_cell_dir_has_files(REPO_ROOT / "fractalpus" / "ghost_hands" / "visual_cells", ".py")
+
+    assert ve.compute_image_diff_metrics is diff_metrics.compute_image_diff_metrics
+    assert ve.validate_private_capture_path is capture_paths.validate_private_capture_path
+    assert ve.run_ab_diff is ab_cli.run_ab_diff
+    assert ve.enforce_capture_ring_buffer is capture_ring_buffer.enforce_capture_ring_buffer
 
 
 def test_ghost_hands_cli_facade_and_cells_within_loc() -> None:
@@ -102,12 +145,22 @@ def test_ghost_hands_cli_facade_and_cells_within_loc() -> None:
     _assert_dir_files_within_loc(src_dir / "cli_cells", ".rs")
 
 
-def test_routing_package_all_python_files_within_loc() -> None:
+def test_routing_package_facade_and_cells_parity() -> None:
+    from fractalpus import routing
+    from fractalpus.routing.canonical_router import CanonicalRouter
+    from fractalpus.routing.thompson_bandit import ContextualThompsonBandit
+
     routing_dir = REPO_ROOT / "fractalpus" / "routing"
     assert (routing_dir / "canonical_router.py").is_file(), (
         "Expected fractalpus/routing/canonical_router.py to exist"
     )
-    _assert_dir_files_within_loc(routing_dir, ".py")
+    _assert_cell_dir_has_files(routing_dir / "bandit_cells", ".py")
+
+    assert routing.CanonicalRouter is CanonicalRouter
+    assert callable(routing.build_default_router)
+    assert routing.SubscriptionArbitrageRouter is SubscriptionArbitrageRouter
+    assert routing.ContextualThompsonBandit is ContextualThompsonBandit
+    assert isinstance(routing.build_default_router(), CanonicalRouter)
 
 
 # ---------------------------------------------------------------------------

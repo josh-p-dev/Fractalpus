@@ -853,10 +853,24 @@ def _stamp_installed_plugin_hooks_json(
             "hooks_json_path": str(hooks_json),
             "commands_rewritten": 0,
         }
-    from fractalpus.native_cutover.hooks_rewriter import stamp_hooks_json_python_exe
+    from fractalpus.native_cutover.hooks_rewriter import maybe_auto_cutover_hooks_json
+
+    expected_ver: str | None = None
+    plugin_json = plugin_dir / "plugin.json"
+    if plugin_json.is_file():
+        try:
+            pdata = json.loads(plugin_json.read_text(encoding="utf-8"))
+            if isinstance(pdata, dict) and pdata.get("version"):
+                expected_ver = str(pdata["version"])
+        except (OSError, ValueError):
+            expected_ver = None
 
     try:
-        res = stamp_hooks_json_python_exe(hooks_json, python_exe=sys.executable)
+        res = maybe_auto_cutover_hooks_json(
+            hooks_json,
+            expected_version=expected_ver,
+            python_exe=sys.executable,
+        )
         return res.to_dict()
     except Exception as exc:
         return {

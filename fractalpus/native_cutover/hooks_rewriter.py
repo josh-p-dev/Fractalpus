@@ -1009,6 +1009,28 @@ def _resolve_candidate_native_exe(
     return None
 
 
+def _candidate_release_matches_expected(candidate: Path, exp_norm: str) -> bool:
+    """Return True when ``candidate`` is installed under release ``exp_norm``.
+
+    Supports versioned bin directories (``.../bin/<ver>/<exe>``) and sibling
+    ``manifest.json`` records when ``<exe> --version`` reports the crate ABI
+    version rather than the Fractalpus release version.
+    """
+    if _normalize_version_token(candidate.parent.name) == exp_norm:
+        return True
+    manifest_path = candidate.parent / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            manifest_ver = _normalize_version_token(str(data.get("version") or ""))
+            if manifest_ver == exp_norm:
+                return True
+    return False
+
+
 def maybe_auto_cutover_hooks_json(
     hooks_json_path: Path | str,
     *,
@@ -1046,7 +1068,16 @@ def maybe_auto_cutover_hooks_json(
     exp_norm = _normalize_version_token(expected_version)
     if exp_norm:
         actual_ver = _probe_native_version(candidate)
-        if not actual_ver or _normalize_version_token(actual_ver) != exp_norm:
+        if not actual_ver:
+            return stamp_hooks_json_python_exe(
+                target,
+                python_exe=python_exe,
+                create_backup=create_backup,
+            )
+        actual_norm = _normalize_version_token(actual_ver)
+        if actual_norm != exp_norm and not _candidate_release_matches_expected(
+            candidate, exp_norm
+        ):
             return stamp_hooks_json_python_exe(
                 target,
                 python_exe=python_exe,

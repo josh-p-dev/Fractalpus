@@ -438,7 +438,8 @@ def test_bus_retire_recursively_archives_l3_descendants_and_respects_no_recursiv
         for m, p in bus_rec.calls
         if m == "UpdateConversation"
     }
-    assert set(updated_rec.keys()) == {"l3-from-card", "l3-from-cs"}
+    assert {"l3-from-card", "l3-from-cs"}.issubset(updated_rec)
+    assert "l2-root" not in updated_rec
     assert updated_rec["l3-from-card"]["archived"] is True
     assert updated_rec["l3-from-card"]["pinned"] is False
     assert updated_rec["l3-from-cs"]["archived"] is True

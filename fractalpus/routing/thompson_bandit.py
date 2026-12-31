@@ -314,6 +314,11 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
         self._ingested_receipt_keys: set[str] = set()
         self._empirical_receipts: dict[str, EmpiricalOutcomeReceipt] = {}
         self._quality_stats: dict[tuple[BanditContextKey, str], list[float]] = {}
+        self._state_version: int = 0
+        self._pareto_snapshot_cache: dict[
+            tuple[str, str, str, str, tuple[str, ...] | None],
+            tuple[int, tuple[ParetoPosteriorSnapshot, ...]],
+        ] = {}
 
     def observe(self, obs: BanditObservation) -> None:
         if obs.cost_usd is not None:
@@ -321,6 +326,7 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
         if obs.latency_s is not None:
             _validate_finite_float(obs.latency_s, "obs.latency_s", allow_zero=True)
         super().observe(obs)
+        self._state_version += 1
 
     def select(self, *args: Any, **kwargs: Any) -> BanditSelection:
         if "seed" in kwargs:
@@ -407,11 +413,25 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
         repo_stack: str = "unknown",
         gears: Sequence[str] | None = None,
     ) -> tuple[ParetoPosteriorSnapshot, ...]:
+        norm_level = _norm_token(level, "*")
+        norm_role = _norm_token(role, "*")
+        norm_complexity = normalize_complexity_bucket(complexity_bucket)
+        norm_stack = _norm_token(repo_stack, "unknown")
+        target_gears = (
+            tuple(str(g).strip().lower() for g in gears)
+            if gears is not None
+            else None
+        )
+        cache_key = (norm_level, norm_role, norm_complexity, norm_stack, target_gears)
+        cached = self._pareto_snapshot_cache.get(cache_key)
+        if cached is not None and cached[0] == self._state_version:
+            return cached[1]
+
         ctx = BanditContextKey(
-            level=_norm_token(level, "*"),
-            role=_norm_token(role, "*"),
-            complexity_bucket=normalize_complexity_bucket(complexity_bucket),
-            repo_stack=_norm_token(repo_stack, "unknown"),
+            level=norm_level,
+            role=norm_role,
+            complexity_bucket=norm_complexity,
+            repo_stack=norm_stack,
         )
         resolved_key = ctx
         for candidate_key in ctx.backoff_chain():
@@ -420,17 +440,13 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
                 resolved_key = candidate_key
                 break
 
-        target_gears = (
-            tuple(str(g).strip().lower() for g in gears)
-            if gears is not None
-            else self.default_gears
-        )
+        effective_gears = target_gears if target_gears is not None else self.default_gears
         bucket = self._posteriors.get(resolved_key, {})
         prior_denom = self.prior_alpha + self.prior_beta
         prior_pass = self.prior_alpha / prior_denom if prior_denom > 0.0 else 0.5
 
         raw_rows: list[dict[str, Any]] = []
-        for gear in target_gears:
+        for gear in effective_gears:
             post = bucket.get(gear)
             prior_cost, prior_latency = self._gear_prior(gear)
             if post is not None:
@@ -511,7 +527,9 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
                 s.gear,
             )
         )
-        return tuple(snapshots)
+        result = tuple(snapshots)
+        self._pareto_snapshot_cache[cache_key] = (self._state_version, result)
+        return result
 
 __all__ = [
     "BANDIT_GEARS",

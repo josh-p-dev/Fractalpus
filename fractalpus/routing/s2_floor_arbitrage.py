@@ -62,13 +62,35 @@ def normalize_workload(workload: str) -> str:
     return _WORKLOAD_ALIASES.get(cleaned, cleaned)
 
 
+_SLUG_CACHE: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+
+
+def _config_stat_sig(root: Path) -> tuple[int, int, int, int]:
+    """Return compact (mtime_ns, size) signature for repo config files."""
+    sig: list[int] = []
+    for rel in (".ops/fractalpus.json", "fractalpus.config.json"):
+        p = root / rel
+        try:
+            st = p.stat()
+            sig.extend((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.extend((0, 0))
+    return (sig[0], sig[1], sig[2], sig[3])
+
+
 def resolve_s2_floor_model_slug(repo_root: Path | str | None = None) -> str:
     """Resolve the configured S2 ``:floor`` model slug via ``config_loader``.
 
     Never hardcodes raw provider model literals.
     """
-    config_loader = load_plugin_script("config_loader")
     root = Path(repo_root) if repo_root is not None else Path.cwd()
+    cache_key = str(root.resolve())
+    sig = _config_stat_sig(root)
+    cached = _SLUG_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    config_loader = load_plugin_script("config_loader")
     cfg: dict[str, Any] = {}
     if hasattr(config_loader, "load_config"):
         try:
@@ -81,11 +103,14 @@ def resolve_s2_floor_model_slug(repo_root: Path | str | None = None) -> str:
         for key in ("default_model", "fast_model"):
             candidate = str(embedded.get(key) or "").strip()
             if candidate:
+                _SLUG_CACHE[cache_key] = (sig, candidate)
                 return candidate
 
     from fractalpus.cost_arbitrage import OPENROUTER_S2_FLOOR_MODEL
 
-    return str(OPENROUTER_S2_FLOOR_MODEL)
+    resolved = str(OPENROUTER_S2_FLOOR_MODEL)
+    _SLUG_CACHE[cache_key] = (sig, resolved)
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -219,24 +244,35 @@ class S2FloorDiskCache:
 
     def __init__(self, cache_dir: Path | str) -> None:
         self.cache_dir = Path(cache_dir)
+        self._mem_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
     def entry_path(self, key: str) -> Path:
         return self.cache_dir / f"{key}.json"
 
     def get(self, key: str) -> dict[str, Any] | None:
         path = self.entry_path(key)
-        if not path.is_file():
+        try:
+            st = path.stat()
+        except OSError:
+            self._mem_cache.pop(key, None)
             return None
+        cached = self._mem_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return dict(cached[2])
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
+        self._mem_cache[key] = (st.st_mtime_ns, st.st_size, data)
+        return dict(data)
 
     def put(self, key: str, payload: Mapping[str, Any]) -> Path:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         target = self.entry_path(key)
-        serialized = json.dumps(dict(payload), sort_keys=True, indent=2) + "\n"
+        payload_dict = dict(payload)
+        serialized = json.dumps(payload_dict, sort_keys=True, indent=2) + "\n"
         fd, tmp_name = tempfile.mkstemp(
             dir=str(self.cache_dir),
             prefix=f".{key}.",
@@ -255,6 +291,11 @@ class S2FloorDiskCache:
             except OSError:
                 pass
             raise
+        try:
+            st = target.stat()
+            self._mem_cache[key] = (st.st_mtime_ns, st.st_size, payload_dict)
+        except OSError:
+            self._mem_cache.pop(key, None)
         return target
 
 
@@ -647,6 +688,64 @@ class S2FloorArbitrageActivator:
         self.calibrator = calibrator or AdaptiveEscalationCalibrator(
             state_path=default_ops / "calibration_state.json"
         )
+        self._scorecard_offset: int = 0
+        self._scorecard_total: int = 0
+        self._scorecard_s2_events: int = 0
+        self._scorecard_cache_hits: int = 0
+        self._scorecard_savings: float = 0.0
+        self._scorecard_spend: float = 0.0
+        self._scorecard_mtime_ns: int = -1
+        self._scorecard_size: int = -1
+
+    def _reset_scorecard_state(self) -> None:
+        self._scorecard_offset = 0
+        self._scorecard_total = 0
+        self._scorecard_s2_events = 0
+        self._scorecard_cache_hits = 0
+        self._scorecard_savings = 0.0
+        self._scorecard_spend = 0.0
+        self._scorecard_mtime_ns = -1
+        self._scorecard_size = -1
+
+    def _sync_scorecard_incremental(self) -> None:
+        try:
+            st = self.receipts_path.stat()
+        except OSError:
+            self._reset_scorecard_state()
+            return
+        if st.st_size < self._scorecard_offset or (
+            st.st_size == self._scorecard_size
+            and st.st_mtime_ns != self._scorecard_mtime_ns
+        ):
+            self._reset_scorecard_state()
+        if st.st_size == self._scorecard_size and st.st_mtime_ns == self._scorecard_mtime_ns:
+            return
+        try:
+            with self.receipts_path.open("rb") as handle:
+                handle.seek(self._scorecard_offset)
+                chunk = handle.read()
+                self._scorecard_offset = handle.tell()
+        except OSError:
+            return
+        self._scorecard_mtime_ns = st.st_mtime_ns
+        self._scorecard_size = st.st_size
+        for raw_bytes in chunk.splitlines():
+            line = raw_bytes.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            self._scorecard_total += 1
+            if str(parsed.get("model") or "").endswith(":floor"):
+                self._scorecard_s2_events += 1
+            if bool(parsed.get("cache_hit")):
+                self._scorecard_cache_hits += 1
+            self._scorecard_savings += float(parsed.get("cache_savings_usd") or 0.0)
+            self._scorecard_spend += float(parsed.get("cost_usd") or 0.0)
 
     def record_calibration_outcome(
         self, receipt: CalibrationOutcomeReceipt
@@ -863,19 +962,14 @@ class S2FloorArbitrageActivator:
         return result
 
     def scorecard(self) -> dict[str, Any]:
-        """Compute compounding scorecard telemetry from real recorded receipts."""
-        receipts = self.read_receipts()
-        total = len(receipts)
-        s2_events = sum(
-            1 for r in receipts if str(r.get("model") or "").endswith(":floor")
-        )
-        cache_hits = sum(1 for r in receipts if bool(r.get("cache_hit")))
+        """Compute compounding scorecard telemetry incrementally from recorded receipts."""
+        self._sync_scorecard_incremental()
+        total = self._scorecard_total
+        s2_events = self._scorecard_s2_events
+        cache_hits = self._scorecard_cache_hits
         cache_misses = total - cache_hits
-        savings = round(
-            sum(float(r.get("cache_savings_usd") or 0.0) for r in receipts),
-            6,
-        )
-        spend = round(sum(float(r.get("cost_usd") or 0.0) for r in receipts), 6)
+        savings = round(self._scorecard_savings, 6)
+        spend = round(self._scorecard_spend, 6)
         s2_pct = round((s2_events / total) * 100.0, 2) if total > 0 else 0.0
         hit_rate_pct = round((cache_hits / total) * 100.0, 2) if total > 0 else 0.0
         return {

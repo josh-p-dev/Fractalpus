@@ -260,3 +260,35 @@ class TestNativeBackendFallback:
             rel_tol=1e-9,
             abs_tol=1e-9,
         )
+
+
+def test_evaluate_entry_freshness_native_live_entrypoint() -> None:
+    """Verify the live freshness_decay.py wrapper delegates cleanly."""
+    from fractalpus.world_fabric.freshness_decay import evaluate_entry_freshness_native
+
+    entry = CachedGroundingEntry(
+        entry_id="live-wrap-1",
+        label="Save",
+        base_confidence=0.95,
+        source="jev",
+    )
+    signals = FreshnessSignals(
+        pixel_delta_magnitude=0.0,
+        focus_transitions=0,
+        input_mutations=0,
+        elapsed_seconds=5.0,
+    )
+    policy = FreshnessPolicy()
+    expected = policy.evaluate(entry, signals)
+    actual = evaluate_entry_freshness_native(
+        entry, signals, policy=policy, prefer_native=False
+    )
+    assert actual["ok"] is True
+    assert actual["backend"] == "python_stdlib_fallback"
+    assert actual["decision"] == expected.decision
+    assert math.isclose(
+        actual["effective_confidence"],
+        expected.effective_confidence,
+        rel_tol=1e-9,
+        abs_tol=1e-9,
+    )

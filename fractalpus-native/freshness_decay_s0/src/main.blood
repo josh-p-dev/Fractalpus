@@ -153,11 +153,11 @@ pub fn evaluate_freshness(inp: FreshnessEvalInput) -> FreshnessEvalReceipt {
     let pixel_factor = std.f64.exp(-inp.pixel_decay_rate * pixel_delta)
     let pixel_penalty = clamp01(1.0 - pixel_factor)
 
-    let focus_f = inp.focus_transitions as f64
+    let focus_f = inp.focus_transitions.to_f64()
     let focus_factor = std.f64.exp(-inp.focus_decay_rate * focus_f)
     let focus_penalty = clamp01(1.0 - focus_factor)
 
-    let input_f = inp.input_mutations as f64
+    let input_f = inp.input_mutations.to_f64()
     let input_factor = std.f64.exp(-inp.input_decay_rate * input_f)
     let input_penalty = clamp01(1.0 - input_factor)
 

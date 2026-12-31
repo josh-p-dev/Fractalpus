@@ -28,6 +28,38 @@ _TRACKED_SOURCE_DIRS = frozenset(
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+def _validate_bbox_int(name: str, value: Any) -> int:
+    """Validate a bounding box coordinate is a finite numeric value (not bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"Bounding box coordinate '{name}' must be int or float, got {type(value).__name__}"
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"Bounding box coordinate '{name}' must be finite, got {value!r}")
+    return int(value)
+
+
+def _validate_finite_float(
+    name: str,
+    value: Any,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Validate *value* is a finite float (not bool) within optional bounds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be int or float, got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_value is not None and fval < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {fval!r}")
+    if max_value is not None and fval > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {fval!r}")
+    return fval
+
+
 def _normalize_bbox(
     bbox: Sequence[int] | Mapping[str, Any],
 ) -> tuple[int, int, int, int]:
@@ -35,27 +67,34 @@ def _normalize_bbox(
     if isinstance(bbox, Mapping):
         if all(k in bbox for k in ("x1", "y1", "x2", "y2")):
             return (
-                int(bbox["x1"]),
-                int(bbox["y1"]),
-                int(bbox["x2"]),
-                int(bbox["y2"]),
+                _validate_bbox_int("x1", bbox["x1"]),
+                _validate_bbox_int("y1", bbox["y1"]),
+                _validate_bbox_int("x2", bbox["x2"]),
+                _validate_bbox_int("y2", bbox["y2"]),
             )
         if all(k in bbox for k in ("x", "y", "w", "h")):
-            x = int(bbox["x"])
-            y = int(bbox["y"])
-            return (x, y, x + int(bbox["w"]), y + int(bbox["h"]))
+            x = _validate_bbox_int("x", bbox["x"])
+            y = _validate_bbox_int("y", bbox["y"])
+            w = _validate_bbox_int("w", bbox["w"])
+            h = _validate_bbox_int("h", bbox["h"])
+            return (x, y, x + w, y + h)
         if all(k in bbox for k in ("left", "top", "right", "bottom")):
             return (
-                int(bbox["left"]),
-                int(bbox["top"]),
-                int(bbox["right"]),
-                int(bbox["bottom"]),
+                _validate_bbox_int("left", bbox["left"]),
+                _validate_bbox_int("top", bbox["top"]),
+                _validate_bbox_int("right", bbox["right"]),
+                _validate_bbox_int("bottom", bbox["bottom"]),
             )
         raise ValueError(f"Unsupported bounding box mapping keys: {sorted(bbox)}")
     if isinstance(bbox, Sequence) and not isinstance(bbox, (str, bytes)):
         if len(bbox) != 4:
             raise ValueError(f"Bounding box sequence must have length 4, got {len(bbox)}")
-        return (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
+        return (
+            _validate_bbox_int("bbox[0]", bbox[0]),
+            _validate_bbox_int("bbox[1]", bbox[1]),
+            _validate_bbox_int("bbox[2]", bbox[2]),
+            _validate_bbox_int("bbox[3]", bbox[3]),
+        )
     raise TypeError(f"Unsupported bounding box type: {type(bbox).__name__}")
 
 
@@ -77,7 +116,10 @@ def _sanitize_name(name: str) -> str:
 def _percentile_95(samples: Sequence[float]) -> float:
     if not samples:
         return 0.0
-    ordered = sorted(samples)
+    validated = [
+        _validate_finite_float(f"samples[{i}]", s) for i, s in enumerate(samples)
+    ]
+    ordered = sorted(validated)
     idx = math.ceil(0.95 * len(ordered)) - 1
     idx = max(0, min(idx, len(ordered) - 1))
     return float(ordered[idx])
@@ -231,8 +273,12 @@ class WorldStateFabric:
         self._smartscripts_dir = self._storage_dir / "smartscripts"
         self._smartscripts_dir.mkdir(parents=True, exist_ok=True)
 
-        self._default_ttl_s = float(default_ttl_s)
-        self._estimated_hosted_cost_usd = float(estimated_hosted_cost_usd)
+        self._default_ttl_s = _validate_finite_float(
+            "default_ttl_s", default_ttl_s, min_value=0.0
+        )
+        self._estimated_hosted_cost_usd = _validate_finite_float(
+            "estimated_hosted_cost_usd", estimated_hosted_cost_usd, min_value=0.0
+        )
 
         detected_native = _probe_native_backend(native_binary)
         self._native_binary = detected_native
@@ -299,21 +345,31 @@ class WorldStateFabric:
                 continue
             if expires_at is not None and not _is_valid_epoch(expires_at):
                 continue
-            bbox_raw = json.loads(row["target_bbox"])
+            try:
+                bbox_raw = json.loads(row["target_bbox"])
+                if not isinstance(bbox_raw, Sequence) or isinstance(
+                    bbox_raw, (str, bytes)
+                ) or len(bbox_raw) != 4:
+                    continue
+                target_bbox = (
+                    _validate_bbox_int("target_bbox[0]", bbox_raw[0]),
+                    _validate_bbox_int("target_bbox[1]", bbox_raw[1]),
+                    _validate_bbox_int("target_bbox[2]", bbox_raw[2]),
+                    _validate_bbox_int("target_bbox[3]", bbox_raw[3]),
+                )
+                confidence = _validate_finite_float("confidence", row["confidence"])
+                pixel_delta = _validate_finite_float("pixel_delta", row["pixel_delta"])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
             entry = WorldStateEntry(
                 surface_key=row["surface_key"],
                 intent=row["intent"],
-                target_bbox=(
-                    int(bbox_raw[0]),
-                    int(bbox_raw[1]),
-                    int(bbox_raw[2]),
-                    int(bbox_raw[3]),
-                ),
+                target_bbox=target_bbox,
                 action_spec=json.loads(row["action_spec"]),
                 agent_id=row["agent_id"],
                 source_gear=row["source_gear"],
-                confidence=float(row["confidence"]),
-                pixel_delta=float(row["pixel_delta"]),
+                confidence=confidence,
+                pixel_delta=pixel_delta,
                 frame_hash=row["frame_hash"],
                 metadata=json.loads(row["metadata"]),
                 created_at=created_at,
@@ -467,7 +523,17 @@ class WorldStateFabric:
         """Persist a newly discovered UI target and index it for Gear-0 lookup."""
         now = time.time()
         bbox = _normalize_bbox(target_bbox)
-        effective_ttl = self._default_ttl_s if ttl_s is None else float(ttl_s)
+        validated_confidence = _validate_finite_float(
+            "confidence", confidence, min_value=0.0, max_value=1.0
+        )
+        validated_pixel_delta = _validate_finite_float(
+            "pixel_delta", pixel_delta, min_value=0.0
+        )
+        effective_ttl = (
+            self._default_ttl_s
+            if ttl_s is None
+            else _validate_finite_float("ttl_s", ttl_s)
+        )
         expires_at = (now + effective_ttl) if effective_ttl > 0 else None
 
         with self._lock:
@@ -480,8 +546,8 @@ class WorldStateFabric:
                 action_spec=dict(action_spec),
                 agent_id=agent_id,
                 source_gear=source_gear,
-                confidence=float(confidence),
-                pixel_delta=float(pixel_delta),
+                confidence=validated_confidence,
+                pixel_delta=validated_pixel_delta,
                 frame_hash=frame_hash,
                 metadata=dict(metadata) if metadata is not None else {},
                 created_at=created_at,

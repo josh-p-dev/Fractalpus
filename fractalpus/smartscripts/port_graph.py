@@ -1596,6 +1596,20 @@ def validate_port_graph(
         if edge.from_node != "__input__":
             preds[edge.to_node].add(edge.from_node)
 
+    # Check that all required consumer ports are wired by an incoming edge.
+    wired_inputs: set[tuple[str, str]] = {
+        (e_to, e_port) for (_from, _from_port, e_to, e_port) in seen_edges
+    }
+    for nid in sorted(consumes_by_node):
+        for port_name, spec in sorted(consumes_by_node[nid].items()):
+            if spec.required and (nid, port_name) not in wired_inputs:
+                return _graph_validation_error(
+                    "UNSATISFIED_REQUIRED_PORT",
+                    f"node {nid!r} required consumes port {port_name!r} ({spec.schema_type}) has no incoming edge",
+                    node_count=node_count,
+                    edge_count=len(seen_edges),
+                )
+
     sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
     for nid, deps in preds.items():
         sorter.add(nid, *sorted(deps))

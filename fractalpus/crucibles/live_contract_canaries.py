@@ -554,13 +554,17 @@ def _run_python_parity_batch(
 
     script = (
         "import json, sys\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
         "from hooks import pre_invocation_dispatcher as pid, pre_tool_use_dispatcher as ptd\n"
         "batch = json.loads(sys.stdin.read())\n"
-        "out = {\n"
-        "  'pre_invocation_python_parity': pid.dispatch_pre_invocation(batch['pre_inv'], allow_native=False),\n"
-        "  'invocation_num_1_debounce': pid.dispatch_pre_invocation(batch['inv1'], allow_native=False),\n"
-        "  'pre_tool_use_python_parity': ptd.dispatch_pre_tool_use(batch['pre_tool'], allow_native=False),\n"
-        "}\n"
+        "jobs = [\n"
+        "  ('pre_invocation_python_parity', lambda: pid.dispatch_pre_invocation(batch['pre_inv'], allow_native=False)),\n"
+        "  ('invocation_num_1_debounce', lambda: pid.dispatch_pre_invocation(batch['inv1'], allow_native=False)),\n"
+        "  ('pre_tool_use_python_parity', lambda: ptd.dispatch_pre_tool_use(batch['pre_tool'], allow_native=False)),\n"
+        "]\n"
+        "with ThreadPoolExecutor(max_workers=len(jobs)) as ex:\n"
+        "  futs = [(k, ex.submit(fn)) for k, fn in jobs]\n"
+        "  out = {k: fut.result() for k, fut in futs}\n"
         "print(json.dumps(out))\n"
     )
     stdin_text = json.dumps(

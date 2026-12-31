@@ -1,0 +1,6 @@
+Package {
+    name: "read_share_metrics_s0"
+    version: "0.1.0"
+    entry: "read_share_metrics_s0.main"
+    caps: [.Env, .Stdio]
+}

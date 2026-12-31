@@ -1,0 +1,103 @@
+namespace read_share_metrics_s0
+
+test "version_and_health_cli" {
+    provide { std.sys.Stdio.Capture } {
+        let ver_code = read_share_metrics_s0.run_cli_args(["--version"])
+        assert ver_code == 0u8
+        let health_code = read_share_metrics_s0.run_cli_args(["health"])
+        assert health_code == 0u8
+    }
+}
+
+test "score_read_share_metrics_normal" {
+    let res = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 10i64,
+        hits: 8i64,
+        stale_read_faults: 1i64,
+        cross_agent_reuse_hits: 4i64,
+        solo_hits: 2i64,
+        active_agents: 4i64,
+        unique_keys: 2i64,
+        total_latency_ms: 20.0,
+        total_cold_latency_ms: 100.0,
+        total_cost_usd: 0.25,
+        total_cold_cost_usd: 1.0,
+        bytes_served: 300i64,
+        cold_baseline_bytes: 1000i64,
+    })
+    assert res.ok
+    assert res.backend == "native_blood_s0"
+    assert res.valid_hits == 7i64
+    assert res.hit_rate_n == 0.7
+    assert res.hit_rate_1 == 0.2
+    assert res.read_share_lift == 0.5
+    assert res.cross_agent_reuse_ratio == 0.5
+    assert res.fan_out_multiplier == 3.0
+    assert res.latency_reduction_pct == 80.0
+    assert res.cost_reduction_pct == 75.0
+    assert res.coherency_fault_rate == 0.125
+    assert !res.coherency_verified
+    assert res.bytes_saved == 700i64
+}
+
+test "score_read_share_metrics_zero_denominators" {
+    let res = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 0i64,
+        hits: 0i64,
+        stale_read_faults: 0i64,
+        cross_agent_reuse_hits: 0i64,
+        solo_hits: 0i64,
+        active_agents: 0i64,
+        unique_keys: 0i64,
+        total_latency_ms: 0.0,
+        total_cold_latency_ms: 0.0,
+        total_cost_usd: 0.0,
+        total_cold_cost_usd: 0.0,
+        bytes_served: 0i64,
+        cold_baseline_bytes: 0i64,
+    })
+    assert res.ok
+    assert res.valid_hits == 0i64
+    assert res.hit_rate_n == 0.0
+    assert res.hit_rate_1 == 0.0
+    assert res.read_share_lift == 0.0
+    assert res.cross_agent_reuse_ratio == 0.0
+    assert res.fan_out_multiplier == 1.0
+    assert res.latency_reduction_pct == 0.0
+    assert res.cost_reduction_pct == 0.0
+    assert res.coherency_fault_rate == 0.0
+    assert res.coherency_verified
+    assert res.bytes_saved == 0i64
+}
+
+test "score_read_share_metrics_clamping" {
+    let res = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 4i64,
+        hits: 2i64,
+        stale_read_faults: 5i64,
+        cross_agent_reuse_hits: 10i64,
+        solo_hits: 8i64,
+        active_agents: -1i64,
+        unique_keys: -2i64,
+        total_latency_ms: 50.0,
+        total_cold_latency_ms: 100.0,
+        total_cost_usd: 0.5,
+        total_cold_cost_usd: 1.0,
+        bytes_served: 1200i64,
+        cold_baseline_bytes: 1000i64,
+    })
+    assert res.ok
+    assert res.valid_hits == 0i64
+    assert res.hit_rate_n == 0.0
+    assert res.hit_rate_1 == 1.0
+    assert res.read_share_lift == -1.0
+    assert res.cross_agent_reuse_ratio == 1.0
+    assert res.fan_out_multiplier == 1.0
+    assert res.coherency_fault_rate == 1.0
+    assert !res.coherency_verified
+    assert res.bytes_saved == 0i64
+}
+
+pub fn test_read_share_metrics_s0_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    read_share_metrics_s0.run_cli_args(["--version"])
+}

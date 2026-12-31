@@ -183,6 +183,8 @@ def test_live_compaction_reinjects_and_increments_counter(tmp_path: Path) -> Non
     assert "compactions_survived=1" in msg1
     assert "Focus on tests first." in msg1
     assert "Never drop error checks." in msg1
+    for cmd in ("pcp", "pp", "guide", "compact"):
+        assert f"[{cmd}](slashCommand;{cmd})" in msg1
     after1 = json.loads(anchor_path.read_text(encoding="utf-8"))
     assert after1["compactions_survived"] == 1
     assert isinstance(after1["last_injected_at"], str) and after1["last_injected_at"]
@@ -313,3 +315,5 @@ def test_skill_frontmatter_and_hygiene(skill_name: str) -> None:
     assert f"name: {skill_name}" in frontmatter
     assert "description:" in frontmatter
     assert "disable-slash-command: true" not in frontmatter
+    assert f"[{skill_name}](slashCommand;{skill_name})" in text
+    assert "(slashCommand;/" not in text

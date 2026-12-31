@@ -988,7 +988,7 @@ pub fn verify_jsonl_chain(jsonl: str, hmac_key: str) -> VerifyChainResponse {
         ok: true
         valid: true
         entry_count: seq
-        last_entry_hash: prev_hash
+        last_entry_hash: prev_hash.clone()
         failure_seq: -1i64
         error_code: ""
         reason: ""

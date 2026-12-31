@@ -1,16 +1,19 @@
 namespace wal_dedup_s0
 
+@derive(std.Json)
 pub struct WalEvent {
     pub event_id: str
     pub payload: str
     pub digest: str
 }
 
+@derive(std.Json)
 pub struct WalRequest {
     pub op: str
     pub events: [WalEvent]
 }
 
+@derive(std.Json)
 pub struct SelfTestResponse {
     pub ok: bool
     pub backend: str
@@ -18,6 +21,7 @@ pub struct SelfTestResponse {
     pub version: str
 }
 
+@derive(std.Json)
 pub struct ErrorResponse {
     pub ok: bool
     pub backend: str
@@ -25,12 +29,14 @@ pub struct ErrorResponse {
     pub error_code: str
 }
 
+@derive(std.Json)
 pub struct VerifiedEvent {
     pub event_id: str
     pub payload: str
     pub digest: str
 }
 
+@derive(std.Json)
 pub struct DedupResponse {
     pub ok: bool
     pub valid: bool
@@ -50,7 +56,7 @@ priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
     let h: u64 = 14695981039346656037u64
     let prime: u64 = 1099511628211u64
     let combined = "${event_id}\n${payload}"
-    let bytes = combined.as_bytes()
+    let bytes = std.bytes.of_str(combined)
     let i: u64 = 0u64
     while (i < bytes.len()) {
         h = h ^ bytes[i].to_u64()
@@ -69,9 +75,9 @@ priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
 }
 
 priv fn dedup_and_verify(events: [WalEvent]) -> DedupResponse {
-    let seen_ids: [str] = []
-    let seen_digests: [str] = []
-    let kept: [VerifiedEvent] = []
+    let seen_ids: Vec<str> = Vec.new()
+    let seen_digests: Vec<str> = Vec.new()
+    let kept: Vec<VerifiedEvent> = Vec.new()
     let duplicates_removed: u64 = 0u64
     let mismatch_count: u64 = 0u64
     let conflict_count: u64 = 0u64
@@ -131,8 +137,12 @@ priv fn dedup_and_verify(events: [WalEvent]) -> DedupResponse {
         mismatch_count: mismatch_count
         conflict_count: conflict_count
         malformed_count: malformed_count
-        events: kept
+        events: kept.view_of()
     }
+}
+
+pub fn smoke_check() -> bool {
+    !fnv1a_64_hex("ok", "ok").is_empty()
 }
 
 priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {

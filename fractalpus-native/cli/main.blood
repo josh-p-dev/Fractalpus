@@ -340,10 +340,7 @@ priv fn smoke_lease_reap_s0() -> bool needs {} {
 }
 
 priv fn smoke_wal_dedup_s0() -> bool needs {} {
-    provide { std.sys.Host } {
-        let code = wal_dedup_s0.run_cli_args(["--version"])
-        code == 0u8
-    }
+    wal_dedup_s0.smoke_check()
 }
 
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {

@@ -30,3 +30,81 @@ test "test_headroom_s0_invalid_rejected" {
     assert(!receipt.ok)
     assert(receipt.error == "invalid_ram_used_pct")
 }
+
+test "test_headroom_s0_ram_cpu_latency_thresholds" {
+    let ram_crit = headroom_s0.evaluate_headroom(headroom_s0.HeadroomSignalInput {
+        ram_used_pct: 92.0,
+        cpu_used_pct: 10.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+    })
+    assert(ram_crit.ok)
+    assert(ram_crit.decision == "defer")
+    assert(ram_crit.reason == "ram_critical_pressure")
+    assert(ram_crit.recommended_delay_ms == 2000u64)
+
+    let cpu_sat = headroom_s0.evaluate_headroom(headroom_s0.HeadroomSignalInput {
+        ram_used_pct: 50.0,
+        cpu_used_pct: 95.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+    })
+    assert(cpu_sat.ok)
+    assert(cpu_sat.decision == "defer")
+    assert(cpu_sat.reason == "cpu_saturated")
+    assert(cpu_sat.recommended_delay_ms == 1500u64)
+
+    let ram_elev = headroom_s0.evaluate_headroom(headroom_s0.HeadroomSignalInput {
+        ram_used_pct: 80.0,
+        cpu_used_pct: 20.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+    })
+    assert(ram_elev.ok)
+    assert(ram_elev.decision == "throttle")
+    assert(ram_elev.reason == "ram_elevated_pressure")
+    assert(ram_elev.recommended_delay_ms == 500u64)
+
+    let cpu_elev = headroom_s0.evaluate_headroom(headroom_s0.HeadroomSignalInput {
+        ram_used_pct: 40.0,
+        cpu_used_pct: 80.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+    })
+    assert(cpu_elev.ok)
+    assert(cpu_elev.decision == "throttle")
+    assert(cpu_elev.reason == "cpu_elevated_pressure")
+    assert(cpu_elev.recommended_delay_ms == 400u64)
+
+    let lat_elev = headroom_s0.evaluate_headroom(headroom_s0.HeadroomSignalInput {
+        ram_used_pct: 30.0,
+        cpu_used_pct: 30.0,
+        latency_ms: 2000.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+    })
+    assert(lat_elev.ok)
+    assert(lat_elev.decision == "throttle")
+    assert(lat_elev.reason == "latency_elevated")
+    assert(lat_elev.recommended_delay_ms == 300u64)
+}
+
+test "test_headroom_s0_rate_limit_min_floor" {
+    let rl = headroom_s0.evaluate_headroom(headroom_s0.HeadroomSignalInput {
+        ram_used_pct: 10.0,
+        cpu_used_pct: 10.0,
+        latency_ms: 20.0,
+        rate_limit_429: true,
+        retry_after_s: 0.0,
+    })
+    assert(rl.ok)
+    assert(rl.decision == "defer")
+    assert(rl.reason == "rate_limit_429_backoff")
+    assert(rl.recommended_delay_ms == 1000u64)
+    assert(rl.pressure.rate_limit_pressure == 1.0)
+    assert(rl.pressure.max_pressure == 1.0)
+}

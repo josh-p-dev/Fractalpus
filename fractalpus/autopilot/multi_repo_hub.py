@@ -12,6 +12,7 @@ import ctypes
 import gc
 import json
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -89,12 +90,25 @@ def resolve_hub_paths(
     }
 
 
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite number")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be a finite number")
+    return parsed
+
+
 def _read_json(path: Path, default: Any) -> Any:
     if not path.is_file():
         return default
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError) as exc:
+        LOGGER.debug("Failed to parse JSON %s: %s", path, exc)
         return default
 
 
@@ -468,6 +482,7 @@ def enroll_repo(
     raw_repo_str = str(repo_dir).strip() if repo_dir is not None else ""
     if not raw_repo_str:
         raise ValueError("repo_dir must be a non-empty path")
+    interval_val = _require_finite_float(interval, "interval")
     paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
     resolved_repo = Path(raw_repo_str).expanduser().resolve()
     key = _normalize_repo_key(resolved_repo)
@@ -480,7 +495,7 @@ def enroll_repo(
         entry = {
             "repo_dir": str(resolved_repo),
             "repo_key": key,
-            "interval": max(0.05, float(interval)),
+            "interval": max(0.05, interval_val),
             "dry_run": bool(dry_run),
             "subsystems": [str(s) for s in subsystems] if subsystems is not None else None,
             "preset": str(preset) if preset else None,
@@ -505,8 +520,11 @@ def unenroll_repo(
     hub_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Atomically remove a repository from the shared hub registry."""
+    raw_repo_str = str(repo_dir).strip() if repo_dir is not None else ""
+    if not raw_repo_str:
+        raise ValueError("repo_dir must be a non-empty path")
     paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
-    key = _normalize_repo_key(repo_dir)
+    key = _normalize_repo_key(raw_repo_str)
     with interprocess_file_lock(paths["lock"]):
         registry = _load_registry(paths["state"])
         repos = registry.setdefault("repos", {})
@@ -515,7 +533,7 @@ def unenroll_repo(
         return {
             "ok": True,
             "removed": removed is not None,
-            "repo_dir": str(Path(repo_dir).expanduser().resolve()),
+            "repo_dir": str(Path(raw_repo_str).expanduser().resolve()),
             "remaining_count": len(repos),
         }
 
@@ -759,6 +777,7 @@ def stop_hub(
     hub_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Gracefully stop the singleton multi-repo hub daemon."""
+    timeout_val = _require_finite_float(timeout, "timeout")
     paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
     paths["dir"].mkdir(parents=True, exist_ok=True)
     lock_check = inspect_pid_lock(paths["pid"])
@@ -785,7 +804,7 @@ def stop_hub(
     except OSError:
         pass
 
-    deadline = time.monotonic() + max(0.5, float(timeout))
+    deadline = time.monotonic() + max(0.5, timeout_val)
     while time.monotonic() < deadline:
         if not is_pid_alive(target_pid):
             break
@@ -826,6 +845,8 @@ def start_hub_daemon(
     wait_timeout: float = 0.5,
 ) -> dict[str, Any]:
     """Ensure the single detached multi-repo hub daemon process is running."""
+    poll_interval_val = _require_finite_float(poll_interval, "poll_interval")
+    wait_timeout_val = _require_finite_float(wait_timeout, "wait_timeout")
     paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
     paths["dir"].mkdir(parents=True, exist_ok=True)
 
@@ -862,7 +883,7 @@ def start_hub_daemon(
         "--hub-state",
         str(paths["state"]),
         "--interval",
-        str(max(0.05, float(poll_interval))),
+        str(max(0.05, poll_interval_val)),
     ]
     pkg_root = Path(__file__).resolve().parents[2]
     from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
@@ -873,7 +894,7 @@ def start_hub_daemon(
         cmd, cwd=pkg_root, silent_no_window=True
     )
 
-    deadline = time.monotonic() + max(0.05, float(wait_timeout))
+    deadline = time.monotonic() + max(0.05, wait_timeout_val)
     winning_pid: int | None = None
     while time.monotonic() < deadline:
         check = inspect_pid_lock(paths["pid"])
@@ -948,6 +969,7 @@ def write_hub_repo_heartbeat(
     dry_run: bool = False,
 ) -> Path:
     """Atomically write per-repo `.ops/autopilot_daemon.json` heartbeat owned by the hub."""
+    duration_val = _require_finite_float(duration_ms, "duration_ms")
     ops_dir = Path(repo_dir) / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
     status_path = ops_dir / "autopilot_daemon.json"
@@ -962,8 +984,8 @@ def write_hub_repo_heartbeat(
         "status": str(status),
         "last_tick_utc": str(last_tick_utc),
         "tick_count": int(tick_count),
-        "duration_ms": round(float(duration_ms), 3),
-        "tick_latency_ms": round(float(duration_ms), 3),
+        "duration_ms": round(duration_val, 3),
+        "tick_latency_ms": round(duration_val, 3),
         "dry_run": bool(dry_run),
         "last_errors": list(last_errors)[-MAX_REPO_ERROR_HISTORY:],
     }
@@ -990,10 +1012,10 @@ class MultiRepoAutopilotHub:
         enable_cross_repo_smartscript_sync: bool = True,
     ) -> None:
         self.paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
-        self.poll_interval = max(0.05, float(poll_interval))
+        self.poll_interval = max(0.05, _require_finite_float(poll_interval, "poll_interval"))
         self._tick_fn = tick_fn
         self.repo_tick_timeout = (
-            max(0.01, float(repo_tick_timeout))
+            max(0.01, _require_finite_float(repo_tick_timeout, "repo_tick_timeout"))
             if repo_tick_timeout is not None
             else self._default_repo_tick_timeout()
         )
@@ -1271,7 +1293,9 @@ class MultiRepoAutopilotHub:
         raw = str(os.environ.get("FRACTALPUS_HUB_REPO_TICK_TIMEOUT_S", "") or "").strip()
         if raw:
             try:
-                return max(0.01, float(raw))
+                val = float(raw)
+                if math.isfinite(val):
+                    return max(0.01, val)
             except ValueError:
                 pass
         return 30.0

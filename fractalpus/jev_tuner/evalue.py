@@ -8,6 +8,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite number, got {value!r}")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return val
+
+
 @dataclass(frozen=True)
 class EValueStep:
     """Single step in a sequential e-process betting martingale."""
@@ -46,6 +58,8 @@ class EValueReport:
     @property
     def anytime_p_value(self) -> float:
         """Anytime-valid p-value upper bound via Ville's inequality."""
+        if not math.isfinite(self.max_e_value) or self.max_e_value < 0.0:
+            raise ValueError(f"max_e_value must be finite and >= 0, got {self.max_e_value!r}")
         return min(1.0, 1.0 / max(self.max_e_value, 1e-12))
 
     def to_dict(self) -> dict[str, Any]:
@@ -72,12 +86,14 @@ class SequentialEProcess:
     """
 
     def __init__(self, *, threshold: float = 20.0, lambda_max: float = 0.5) -> None:
-        if not math.isfinite(threshold) or threshold <= 0.0:
+        thresh_f = _require_finite_float(threshold, "threshold")
+        if thresh_f <= 0.0:
             raise ValueError(f"threshold must be finite and > 0, got {threshold}")
-        if not math.isfinite(lambda_max) or not (0.0 < lambda_max < 1.0):
+        lam_f = _require_finite_float(lambda_max, "lambda_max")
+        if not (0.0 < lam_f < 1.0):
             raise ValueError(f"lambda_max must be finite and strictly in (0, 1), got {lambda_max}")
-        self.threshold = float(threshold)
-        self.lambda_max = float(lambda_max)
+        self.threshold = thresh_f
+        self.lambda_max = lam_f
         self.reset()
 
     def reset(self) -> None:
@@ -98,6 +114,8 @@ class SequentialEProcess:
     @property
     def anytime_p_value(self) -> float:
         """Anytime-valid p-value upper bound via Ville's inequality."""
+        if not math.isfinite(self._running_max) or self._running_max < 0.0:
+            raise ValueError(f"max_e_value must be finite and >= 0, got {self._running_max!r}")
         return min(1.0, 1.0 / max(self._running_max, 1e-12))
 
     @property
@@ -118,14 +136,15 @@ class SequentialEProcess:
 
     def update(self, diff: float) -> EValueStep:
         """Observe one paired difference d_t = loss_base_t - loss_cand_t and advance E_t."""
-        val = float(diff)
-        if not math.isfinite(val):
-            raise ValueError(f"diff must be finite, got {diff!r}")
+        val = _require_finite_float(diff, "diff")
         clamped = min(1.0, max(-1.0, val))
         lambda_t = self._predictable_lambda()
         factor = 1.0 + lambda_t * clamped
         factor = max(factor, 0.0)
-        self._e_value *= factor
+        next_e = self._e_value * factor
+        if not math.isfinite(next_e):
+            raise ValueError(f"e-value overflowed to non-finite value: {next_e!r}")
+        self._e_value = next_e
         self._running_max = max(self._running_max, self._e_value)
         step = EValueStep(
             index=len(self._history),
@@ -173,9 +192,12 @@ def run_paired_evalue_test(
         raise ValueError(
             f"Length mismatch: {len(baseline_losses)} baseline vs {len(candidate_losses)} candidate losses"
         )
-    if min_steps < 1:
-        raise ValueError(f"min_steps must be >= 1, got {min_steps}")
-    if futility_threshold < 0.0:
+    if not baseline_losses:
+        raise ValueError("run_paired_evalue_test requires at least one sample")
+    if isinstance(min_steps, bool) or not isinstance(min_steps, int) or min_steps < 1:
+        raise ValueError(f"min_steps must be an integer >= 1, got {min_steps!r}")
+    futility_f = _require_finite_float(futility_threshold, "futility_threshold")
+    if futility_f < 0.0:
         raise ValueError(f"futility_threshold must be >= 0, got {futility_threshold}")
 
     proc = SequentialEProcess(threshold=threshold, lambda_max=lambda_max)
@@ -184,7 +206,9 @@ def run_paired_evalue_test(
     total = len(baseline_losses)
 
     for idx, (loss_base, loss_cand) in enumerate(zip(baseline_losses, candidate_losses)):
-        diff = float(loss_base) - float(loss_cand)
+        base_f = _require_finite_float(loss_base, "baseline_loss")
+        cand_f = _require_finite_float(loss_cand, "candidate_loss")
+        diff = base_f - cand_f
         step = proc.update(diff)
         if not early_stop:
             continue
@@ -193,7 +217,7 @@ def run_paired_evalue_test(
             stopped_early = not is_last
             stop_reason = "promotion_threshold_reached"
             break
-        if proc.n_steps >= min_steps and step.e_value <= futility_threshold:
+        if proc.n_steps >= min_steps and step.e_value <= futility_f:
             stopped_early = not is_last
             stop_reason = "futility_threshold_reached"
             break

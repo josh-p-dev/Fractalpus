@@ -42,6 +42,15 @@ def _validate_non_negative_int(name: str, value: Any) -> int:
     return value
 
 
+def _validate_positive_int(name: str, value: Any) -> int:
+    """Validate that ``value`` is a strictly positive, non-boolean integer."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a positive int, got {type(value).__name__}")
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
 def _safe_add_finite(name: str, current: float, delta: float) -> float:
     """Add ``delta`` to ``current`` and raise ``ValueError`` on non-finite overflow."""
     total = current + delta
@@ -452,3 +461,60 @@ class ReadShareLedger:
     ) -> dict[str, Any]:
         """Return a SHA-256-sealed witness receipt for the current ledger state."""
         return self.summarize_scaling(verification_level=verification_level).to_witness_receipt()
+
+
+def emit_scaling_tier_receipts(
+    tiers: dict[int, ReadShareLedger],
+    *,
+    verification_level: str = "unit_verified",
+) -> dict[str, Any]:
+    """Emit a SHA-256-sealed bundle of witness receipts across scaling seat tiers."""
+    if not isinstance(tiers, dict):
+        raise TypeError(f"tiers must be a dict, got {type(tiers).__name__}")
+    if not tiers:
+        raise ValueError("tiers must be a non-empty dict mapping seat counts to ReadShareLedger")
+    if not isinstance(verification_level, str) or not verification_level.strip():
+        raise ValueError("verification_level must be a non-empty string")
+
+    validated_tiers: list[tuple[int, ReadShareLedger]] = []
+    for seat_count, ledger in tiers.items():
+        seats = _validate_positive_int("seat_count", seat_count)
+        if not isinstance(ledger, ReadShareLedger):
+            raise TypeError(
+                f"tiers[{seats}] must be a ReadShareLedger, got {type(ledger).__name__}"
+            )
+        validated_tiers.append((seats, ledger))
+
+    validated_tiers.sort(key=lambda item: item[0])
+
+    seat_counts: list[int] = []
+    tier_receipts: dict[str, dict[str, Any]] = {}
+    reuse_ratios: list[float] = []
+    lifts: list[float] = []
+    all_tiers_coherent = True
+
+    for seats, ledger in validated_tiers:
+        summary = ledger.summarize_scaling(verification_level=verification_level)
+        seat_counts.append(seats)
+        tier_receipts[str(seats)] = summary.to_witness_receipt()
+        reuse_ratios.append(summary.cross_agent_reuse_ratio)
+        lifts.append(summary.read_share_lift)
+        if not summary.coherency_verified:
+            all_tiers_coherent = False
+
+    monotonic_reuse = all(
+        reuse_ratios[i] <= reuse_ratios[i + 1] for i in range(len(reuse_ratios) - 1)
+    )
+    superlinear_lift = lifts[-1] > lifts[0]
+
+    payload: dict[str, Any] = {
+        "schema_version": _WITNESS_SCHEMA_VERSION,
+        "verification_level": verification_level,
+        "seat_counts": seat_counts,
+        "tiers": tier_receipts,
+        "monotonic_reuse": monotonic_reuse,
+        "superlinear_lift": superlinear_lift,
+        "all_tiers_coherent": all_tiers_coherent,
+    }
+    payload["witness_sha256"] = _compute_witness_sha256(payload)
+    return payload

@@ -1,6 +1,26 @@
 namespace pr_queue_rank_s0
 
-pub fn test_priority_ranking_orders_by_ci_priority_risk_age_and_pr_number() {
+priv fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+
+    let empty = rank_pr_queue(RankRequest { prs: [] })
+    assert(empty.ok)
+    assert(empty.backend == "blood_s0")
+    assert(empty.ranked_order.len() == 0)
+    assert(empty.selected.len() == 0)
+    assert(empty.deferred.len() == 0)
+    assert(empty.waves.len() == 0)
+}
+
+test "cli live entrypoint and empty rank" {
+    provide { std.sys.Host } {
+        test_cli_live_entrypoint()
+    }
+}
+
+test "priority ranking orders by ci_green priority risk age and pr_number" {
     let req = RankRequest {
         prs: [
             RankPrInput { pr_number: 10, priority: 5, age_seconds: 100, ci_green: false, risk_score: 1, files: ["a.py"] }
@@ -24,7 +44,7 @@ pub fn test_priority_ranking_orders_by_ci_priority_risk_age_and_pr_number() {
     assert(resp.waves.len() == 1)
 }
 
-pub fn test_disjoint_wave_packing_defers_overlapping_prs_with_sorted_unique_overlaps() {
+test "disjoint wave packing defers overlapping prs with sorted unique overlaps" {
     let req = RankRequest {
         prs: [
             RankPrInput { pr_number: 1, priority: 10, age_seconds: 10, ci_green: true, risk_score: 0, files: ["src/core.py", "src/util.py"] }
@@ -49,7 +69,7 @@ pub fn test_disjoint_wave_packing_defers_overlapping_prs_with_sorted_unique_over
     assert(resp.deferred[1].overlap[0] == "src/*.py")
 }
 
-pub fn test_glob_overlap_handles_star_double_star_question_and_backslash_normalization() {
+test "glob overlap handles star double star question and backslash normalization" {
     assert(globs_overlap("src/a.py", "src/a.py"))
     assert(!globs_overlap("src/a.py", "src/b.py"))
     assert(globs_overlap("src/*.py", "src/foo.py"))
@@ -58,15 +78,4 @@ pub fn test_glob_overlap_handles_star_double_star_question_and_backslash_normali
     assert(!globs_overlap("src/?.py", "src/xy.py"))
     assert(globs_overlap("src/**", "src/deep/nested/file.blood"))
     assert(!globs_overlap("src/*.py", "tests/*.py"))
-}
-
-pub fn test_cli_entrypoint_dispatches_empty_request_cleanly() {
-    let req = RankRequest { prs: [] }
-    let resp = rank_pr_queue(req)
-    assert(resp.ok)
-    assert(resp.backend == "blood_s0")
-    assert(resp.ranked_order.len() == 0)
-    assert(resp.selected.len() == 0)
-    assert(resp.deferred.len() == 0)
-    assert(resp.waves.len() == 0)
 }

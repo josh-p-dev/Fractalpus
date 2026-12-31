@@ -5,11 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
-from fractalpus.autopilot.subsystems.downstream_auto_upgrade import SUBSYSTEM_SPEC
 from fractalpus.commands import CommandSpec
 from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
 from fractalpus.upgrade_cells.downstream_auto_upgrade import (
@@ -20,6 +19,8 @@ from fractalpus.upgrade_cells.downstream_auto_upgrade import (
     run_downstream_auto_upgrade,
     save_auto_upgrade_config,
 )
+
+_AUTOPILOT_SUBSYSTEM_NAME = "downstream_auto_upgrade"
 
 
 def _resolve_repo(repo_arg: str | None) -> Path:
@@ -90,7 +91,7 @@ def cmd_auto_upgrade_status(args: argparse.Namespace) -> int:
         "config": cfg,
         "state_path": str(state_path),
         "state": state,
-        "autopilot_subsystem": SUBSYSTEM_SPEC["name"],
+        "autopilot_subsystem": _AUTOPILOT_SUBSYSTEM_NAME,
     }
     if args.json:
         print(json.dumps(payload, indent=2))

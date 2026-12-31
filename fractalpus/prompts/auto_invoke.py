@@ -7,9 +7,12 @@ canonical ``[cmd](slashCommand;cmd)`` links when saving prompts to the vault.
 from __future__ import annotations
 
 import re
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+
+from fractalpus._paths import get_plugin_root
 
 BUILTIN_ANTIGRAVITY_COMMANDS: frozenset[str] = frozenset(
     {
@@ -23,6 +26,32 @@ BUILTIN_ANTIGRAVITY_COMMANDS: frozenset[str] = frozenset(
         "learn",
         "boost",
         "swarm",
+    }
+)
+
+CANONICAL_FRACTALPUS_COMMANDS: frozenset[str] = frozenset(
+    {
+        "ambitionmaxx",
+        "anti-monkey-paw",
+        "brainstorm",
+        "exorcise",
+        "fractalpus",
+        "fractalpus-feedback",
+        "ghost-hands",
+        "guide",
+        "init-org",
+        "mega-plan",
+        "megaswarm",
+        "pcp",
+        "podcast",
+        "pp",
+        "recover-intent",
+        "setup-keys",
+        "ship",
+        "smartscripts",
+        "status",
+        "submit-feedback",
+        "upgrade",
     }
 )
 
@@ -40,17 +69,39 @@ class AutoInvokeResult:
     converted_commands: tuple[str, ...]
 
 
+def _candidate_skill_roots(repo_root: str | Path | None = None) -> list[Path]:
+    """Return deduplicated candidate roots that may contain a ``skills/`` directory."""
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(Path(repo_root))
+    try:
+        candidates.append(get_plugin_root())
+    except Exception:  # noqa: BLE001, S110
+        pass
+    here = Path(__file__).resolve()
+    candidates.append(here.parents[1] / "_plugin_root")
+    candidates.append(here.parents[2])
+    candidates.append(Path(sys.prefix) / "share" / "fractalpus")
+    try:
+        candidates.append(Path.home() / ".gemini" / "config" / "plugins" / "fractalpus")
+    except RuntimeError:
+        pass
+
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return roots
+
+
 def discover_known_commands(repo_root: str | Path | None = None) -> frozenset[str]:
     """Dynamically discover installed Fractalpus skills and built-in commands."""
-    discovered: set[str] = set(BUILTIN_ANTIGRAVITY_COMMANDS)
-    package_root = Path(__file__).resolve().parents[2]
-    roots: list[Path] = [package_root]
-    if repo_root is not None:
-        resolved_repo = Path(repo_root).resolve()
-        if resolved_repo not in roots:
-            roots.append(resolved_repo)
+    discovered: set[str] = set(BUILTIN_ANTIGRAVITY_COMMANDS) | set(CANONICAL_FRACTALPUS_COMMANDS)
 
-    for root in roots:
+    for root in _candidate_skill_roots(repo_root):
         skills_dir = root / "skills"
         if not skills_dir.is_dir():
             continue

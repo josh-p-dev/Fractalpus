@@ -19,7 +19,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-
 _LOCAL_LOAD_LOCK = threading.RLock()
 
 
@@ -55,23 +54,70 @@ def _ensure_local_fractalpus_package(repo_root: Path) -> None:
 _ensure_local_fractalpus_package(Path(__file__).resolve().parent.parent)
 
 # Preserve the legacy org_vitals import surface for callers of the original monolith.
+from fractalpus.vitals.calibration import (  # noqa: F401
+    _check_jev_calibration,
+    _fallback_brier_score,
+    _fallback_ece_10bin,
+    _import_evolve_calibration,
+    _normalize_ece_result,
+    _suggest_calibrated_threshold,
+    _validate_outcome_label,
+    _validate_outcome_probability,
+)
+from fractalpus.vitals.checks_astra import (  # noqa: F401
+    _check_astra_coverage,
+    _collect_bounded_dirs,
+    _count_astra_receipts,
+    _discover_sibling_ops_runs_dirs,
+    _has_receipt_timestamp,
+    _is_ephemeral_worktree,
+    _is_portable_astra_receipt_obj,
+    _is_valid_astra_receipt_obj,
+    _resolve_extra_astra_dirs,
+    _resolve_proportional_effort_state,
+    inspect_astra_coverage,
+)
+from fractalpus.vitals.checks_core import (  # noqa: F401
+    _check_backlog_queue,
+    _check_borax_stub_audit,
+    _check_compiled_code_guards,
+    _check_config_keys,
+    _check_gh_outcomes,
+    _check_jev_live,
+    _check_showcase_sync,
+    _count_jev_live_receipts,
+    _is_receipt_recent,
+    _is_valid_jev_routing_row,
+)
+from fractalpus.vitals.checks_hygiene import (  # noqa: F401
+    _check_organ_activation,
+    _check_registry_entry_staleness,
+    _collect_enabled_hook_commands,
+    _compare_semver,
+    _derive_health_state,
+    _parse_semver,
+    _resolve_repo_version,
+    _resolve_wheel_version,
+    check_compounding_hooks_unwired,
+    check_plugin_version_drift,
+    check_registry_worktree_hygiene,
+)
+from fractalpus.vitals.checks_topology import (  # noqa: F401
+    _check_topology_parallelism,
+    _classify_topology_artifact,
+    _extract_child_count,
+    _extract_child_refs,
+    _extract_touched_files_count,
+    _has_real_leaf_fanout,
+    _is_retired_record,
+    _is_sniper_record,
+    _iter_bounded_json_files,
+    _normalize_level,
+    _record_cid,
+    _record_slot,
+    check_topology_parallelism,
+)
 from fractalpus.vitals.common import (  # noqa: F401
-    ALARM_REMEDIATION_HINTS,
-    BOARD_AUDIT_CACHE_RELPATH,
-    BOARD_AUDIT_CACHE_SCHEMA,
-    CANONICAL_JEV_LABELS,
-    FRACTALPUS_PKG_DIR,
-    HEALTH_STATES,
-    HIGH_EFFORT_GEARS,
-    HUMAN_INTERVENTION_LEDGER,
-    JEV_OUTCOMES_FILENAME,
-    JEV_THRESHOLDS_FILENAME,
-    KNOWN_LIVE_HOOK_KEYS,
-    OBSERVER_RECOVERY_CONSECUTIVE_WITNESSED,
-    REPO_ROOT,
-    SCRIPTS_DIR,
-    SEMVER_3_0_0,
-    TERMINAL_WITNESS_STAGES,
     _ADVISORY_SEVERITY,
     _ASTRA_SCAN_MAX_DEPTH,
     _ASTRA_SCAN_MAX_DIRS,
@@ -116,6 +162,7 @@ from fractalpus.vitals.common import (  # noqa: F401
     _RECEIPT_TS_FIELDS,
     _SEMVER_RE,
     _SHOWCASE_STALE_THRESHOLD,
+    _TOP_LEVEL_SECTIONS,
     _TOPO_CHILD_COUNT_KEYS,
     _TOPO_CHILD_REF_KEYS,
     _TOPO_COORDINATOR_TIERS,
@@ -123,12 +170,27 @@ from fractalpus.vitals.common import (  # noqa: F401
     _TOPO_TOUCHED_COUNT_KEYS,
     _TOPO_TOUCHED_LIST_KEYS,
     _TOPO_TS_KEYS,
-    _TOP_LEVEL_SECTIONS,
     _VALID_ASTRA_VERDICTS,
     _VALID_DONE_AUDIT_STATUSES,
     _VALID_JEV_STATUSES,
     _VALID_PORTABLE_ASTRA_MODES,
     _WARNING_SEVERITIES,
+    ALARM_REMEDIATION_HINTS,
+    BOARD_AUDIT_CACHE_RELPATH,
+    BOARD_AUDIT_CACHE_SCHEMA,
+    CANONICAL_JEV_LABELS,
+    FRACTALPUS_PKG_DIR,
+    HEALTH_STATES,
+    HIGH_EFFORT_GEARS,
+    HUMAN_INTERVENTION_LEDGER,
+    JEV_OUTCOMES_FILENAME,
+    JEV_THRESHOLDS_FILENAME,
+    KNOWN_LIVE_HOOK_KEYS,
+    OBSERVER_RECOVERY_CONSECUTIVE_WITNESSED,
+    REPO_ROOT,
+    SCRIPTS_DIR,
+    SEMVER_3_0_0,
+    TERMINAL_WITNESS_STAGES,
     _append_jsonl_fsync,
     _atomic_write_json_file,
     _config_candidate_paths,
@@ -151,78 +213,8 @@ from fractalpus.vitals.common import (  # noqa: F401
     get_remediation_hint,
     load_raw_jev_overlay,
 )
-from fractalpus.vitals.observer import (  # noqa: F401
-    _empty_causal_chain,
-    _empty_traffic_counts,
-    _normalize_traffic_bucket,
-    _observer_key,
-    dedup_done_audit_receipts,
-    reconcile_observer_events,
-    record_eligible_event,
-    record_witnessed_event,
-)
-from fractalpus.vitals.checks_core import (  # noqa: F401
-    _check_backlog_queue,
-    _check_borax_stub_audit,
-    _check_compiled_code_guards,
-    _check_config_keys,
-    _check_gh_outcomes,
-    _check_jev_live,
-    _check_showcase_sync,
-    _count_jev_live_receipts,
-    _is_receipt_recent,
-    _is_valid_jev_routing_row,
-)
-from fractalpus.vitals.checks_astra import (  # noqa: F401
-    _check_astra_coverage,
-    inspect_astra_coverage,
-    _collect_bounded_dirs,
-    _count_astra_receipts,
-    _discover_sibling_ops_runs_dirs,
-    _has_receipt_timestamp,
-    _is_ephemeral_worktree,
-    _is_portable_astra_receipt_obj,
-    _is_valid_astra_receipt_obj,
-    _resolve_extra_astra_dirs,
-    _resolve_proportional_effort_state,
-)
-from fractalpus.vitals.checks_topology import (  # noqa: F401
-    _check_topology_parallelism,
-    _classify_topology_artifact,
-    _extract_child_count,
-    _extract_child_refs,
-    _extract_touched_files_count,
-    _has_real_leaf_fanout,
-    _is_retired_record,
-    _is_sniper_record,
-    _iter_bounded_json_files,
-    _normalize_level,
-    _record_cid,
-    _record_slot,
-    check_topology_parallelism,
-)
-from fractalpus.vitals.checks_hygiene import (  # noqa: F401
-    _check_organ_activation,
-    _check_registry_entry_staleness,
-    _collect_enabled_hook_commands,
-    _compare_semver,
-    _derive_health_state,
-    _parse_semver,
-    _resolve_repo_version,
-    _resolve_wheel_version,
-    check_compounding_hooks_unwired,
-    check_plugin_version_drift,
-    check_registry_worktree_hygiene,
-)
-from fractalpus.vitals.calibration import (  # noqa: F401
-    _check_jev_calibration,
-    _fallback_brier_score,
-    _fallback_ece_10bin,
-    _import_evolve_calibration,
-    _normalize_ece_result,
-    _suggest_calibrated_threshold,
-    _validate_outcome_label,
-    _validate_outcome_probability,
+from fractalpus.vitals.foom_receipt_compiler import (
+    compile_foom_receipt,
 )
 from fractalpus.vitals.friction_radar import (  # noqa: F401
     _classify_pr_checks,
@@ -240,6 +232,16 @@ from fractalpus.vitals.friction_radar import (  # noqa: F401
     _resolve_pr_owner_cid,
     _resolve_role_cids,
     run_friction_radar,
+)
+from fractalpus.vitals.observer import (  # noqa: F401
+    _empty_causal_chain,
+    _empty_traffic_counts,
+    _normalize_traffic_bucket,
+    _observer_key,
+    dedup_done_audit_receipts,
+    reconcile_observer_events,
+    record_eligible_event,
+    record_witnessed_event,
 )
 from fractalpus.vitals.reporting import (  # noqa: F401
     _append_step_summary,
@@ -261,9 +263,6 @@ from fractalpus.vitals.runner import (
 )
 from fractalpus.vitals.scoreboard_publisher import (
     publish_scoreboard,
-)
-from fractalpus.vitals.foom_receipt_compiler import (
-    compile_foom_receipt,
 )
 
 
@@ -606,7 +605,7 @@ def run_fast_vitals(
         config_keys_check=config_keys_check,
         observer=observer,
         topology_check=topo_check,
-        cul_check=gh_check,
+        gh_check=gh_check,
     )
     remediation_hints: dict[str, str] = {}
     enriched_alarms: list[dict[str, str]] = []

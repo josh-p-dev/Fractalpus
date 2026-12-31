@@ -30,6 +30,7 @@ from fractalpus.fleet.fleet_manifest import (
     plan_waves,
     transitive_dependents,
     validate_dag,
+    validate_manifest_hygiene,
 )
 from fractalpus.fleet.self_healer import FleetSelfHealer
 from fractalpus.resource_lease import (
@@ -104,7 +105,7 @@ def _compute_repo_state(repo: FleetRepo, by_name: dict[str, FleetRepo]) -> str:
     return "waiting_on_upstream"
 
 
-def plan(manifest: FleetManifest, *, strict: bool = True) -> dict[str, Any]:
+def plan(manifest: FleetManifest, *, strict: bool = True, check_paths: bool = False) -> dict[str, Any]:
     """Validate DAG, check airgap invariants, and produce a deterministic wave plan.
 
     When ``strict=True`` (the default), raises :class:`FleetAirgapViolationError`
@@ -141,7 +142,7 @@ def plan(manifest: FleetManifest, *, strict: bool = True) -> dict[str, Any]:
         )
     shared_leases = sorted({res for repo in manifest.repos for res in repo.required_leases})
 
-    return {
+    result: dict[str, Any] = {
         "ok": len(violations) == 0,
         "name": manifest.name,
         "repo_count": len(manifest.repos),
@@ -151,6 +152,9 @@ def plan(manifest: FleetManifest, *, strict: bool = True) -> dict[str, Any]:
         "shared_leases": shared_leases,
         "airgap_violations": [v.to_dict() for v in violations],
     }
+    if check_paths:
+        result["hygiene"] = validate_manifest_hygiene(manifest, check_paths=True)
+    return result
 
 
 def status(manifest: FleetManifest, *, state_path: str | Path | None = None) -> dict[str, Any]:
@@ -227,7 +231,7 @@ def status(manifest: FleetManifest, *, state_path: str | Path | None = None) -> 
     return result
 
 
-def verify(manifest: FleetManifest) -> dict[str, Any]:
+def verify(manifest: FleetManifest, *, check_paths: bool = False) -> dict[str, Any]:
     """Verify DAG acyclicity, airgap invariants, and upstream-before-downstream ordering."""
     errors: list[str] = []
     ordering_violations: list[dict[str, Any]] = []
@@ -270,13 +274,16 @@ def verify(manifest: FleetManifest) -> dict[str, Any]:
                     errors.append(detail)
 
     ok = len(errors) == 0 and len(airgap_violations) == 0 and len(ordering_violations) == 0
-    return {
+    result: dict[str, Any] = {
         "ok": ok,
         "errors": errors,
         "airgap_violations": [v.to_dict() for v in airgap_violations],
         "ordering_violations": ordering_violations,
         "waves": waves,
     }
+    if check_paths:
+        result["hygiene"] = validate_manifest_hygiene(manifest, check_paths=True)
+    return result
 
 
 def _normalize_runner_result(raw: Any) -> dict[str, Any]:
@@ -736,6 +743,7 @@ def run_wave(
     fail_fast: bool = True,
     heartbeat_interval_seconds: float | None = None,
     dry_run: bool = False,
+    skip_stale_paths: bool = False,
     self_heal: bool = False,
     self_healer: FleetSelfHealer | None = None,
     emit_handoffs: bool = False,
@@ -853,6 +861,40 @@ def run_wave(
                     "fencing_tokens": {},
                     "released_leases": {},
                     "error": f"Repository '{repo.name}' is marked blocked in manifest",
+                }
+            elif skip_stale_paths and repo.path.strip() and not Path(repo.path.strip()).is_dir():
+                raw_path = repo.path.strip()
+                repo_path = Path(raw_path)
+                if not repo_path.exists():
+                    warn_kind = "stale_path"
+                    warn_reason = "path_does_not_exist"
+                    warn_detail = f"Repository '{repo.name}' path does not exist: {raw_path}"
+                else:
+                    warn_kind = "invalid_path"
+                    warn_reason = "path_is_not_directory"
+                    warn_detail = f"Repository '{repo.name}' path is not a directory: {raw_path}"
+                skipped_set.add(repo.name)
+                repo_results[repo.name] = {
+                    "name": repo.name,
+                    "wave": wave_idx,
+                    "status": "skipped",
+                    "outcome": "stale_path",
+                    "ok": False,
+                    "executed": False,
+                    "rolled_back": False,
+                    "rollback_completed": False,
+                    "fencing_tokens": {},
+                    "released_leases": {},
+                    "error": warn_detail,
+                    "warnings": [
+                        {
+                            "repo": repo.name,
+                            "kind": warn_kind,
+                            "reason": warn_reason,
+                            "path": raw_path,
+                            "detail": warn_detail,
+                        }
+                    ],
                 }
             elif dry_run:
                 repo_results[repo.name] = {

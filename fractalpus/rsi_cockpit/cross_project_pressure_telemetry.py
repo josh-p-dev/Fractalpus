@@ -10,6 +10,8 @@ Zero static integer concurrency caps are enforced anywhere in this module:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -625,6 +627,62 @@ def aggregate_cross_project_pressure_telemetry(
     )
 
 
+def build_pressure_telemetry_receipt(
+    snapshot: CrossProjectPressureSnapshot,
+) -> dict[str, Any]:
+    """Build a deterministic rollup receipt with a SHA-256 canonical digest."""
+    advisory_counts: dict[str, int] = {}
+    admitted_count = 0
+    deferred_count = 0
+    paced_count = 0
+    disk_warning_count = 0
+    warning_count = len(snapshot.drive_exhaustion_warnings)
+    max_lease_share_ratio = 0.0
+
+    for repo in snapshot.repos:
+        advisory_counts[repo.advisory] = advisory_counts.get(repo.advisory, 0) + 1
+        if repo.admitted:
+            admitted_count += 1
+        if repo.advisory == "defer_retry_after":
+            deferred_count += 1
+        elif repo.advisory == "pace":
+            paced_count += 1
+        elif repo.advisory == "disk_floor_warning":
+            disk_warning_count += 1
+        warning_count += len(repo.warnings)
+        max_lease_share_ratio = max(max_lease_share_ratio, repo.lease_share_ratio)
+
+    receipt: dict[str, Any] = {
+        "schema_version": snapshot.schema_version,
+        "timestamp": snapshot.timestamp,
+        "sample_source": snapshot.sample_source,
+        "overall_advisory": snapshot.overall_advisory,
+        "admission_mode": snapshot.admission_mode,
+        "cap": None,
+        "repo_count": len(snapshot.repos),
+        "admitted_count": admitted_count,
+        "deferred_count": deferred_count,
+        "paced_count": paced_count,
+        "disk_warning_count": disk_warning_count,
+        "warning_count": warning_count,
+        "active_429_count": len(snapshot.active_429_windows),
+        "total_active_leases": snapshot.total_active_leases,
+        "max_lease_share_ratio": max_lease_share_ratio,
+        "advisory_counts": dict(sorted(advisory_counts.items())),
+    }
+    canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    receipt["receipt_digest"] = hashlib.sha256(canonical).hexdigest()
+    return receipt
+
+
+def aggregate_pressure_rollup(**kwargs: Any) -> dict[str, Any]:
+    """Aggregate cross-project pressure telemetry and return its rollup receipt."""
+    snapshot = aggregate_cross_project_pressure_telemetry(**kwargs)
+    return build_pressure_telemetry_receipt(snapshot)
+
+
 __all__ = [
     "ADVISORY_MODES",
     "DEFAULT_DISK_FREE_CRITICAL_GB",
@@ -636,6 +694,8 @@ __all__ = [
     "DiskFreeReading",
     "RepoPressureSnapshot",
     "aggregate_cross_project_pressure_telemetry",
+    "aggregate_pressure_rollup",
+    "build_pressure_telemetry_receipt",
     "collect_repo_disk_hygiene_receipt",
     "sample_disk_free_reading",
 ]

@@ -109,6 +109,27 @@ class AirgapViolation:
         }
 
 
+@dataclass(frozen=True)
+class ManifestHygieneWarning:
+    """A single warning produced by enrolled-repo manifest hygiene validation."""
+
+    repo: str
+    kind: str
+    reason: str
+    path: str = ""
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the warning to a JSON-compatible dictionary."""
+        return {
+            "repo": self.repo,
+            "kind": self.kind,
+            "reason": self.reason,
+            "path": self.path,
+            "detail": self.detail,
+        }
+
+
 def _require_str(value: Any, field_name: str, context: str, *, allow_empty: bool = True) -> str:
     if value is None:
         if allow_empty:
@@ -552,6 +573,175 @@ def transitive_dependents(manifest: FleetManifest, roots: Iterable[str]) -> list
     return sorted(visited - root_set)
 
 
+def validate_manifest_hygiene(
+    manifest: FleetManifest,
+    *,
+    check_paths: bool = True,
+) -> dict[str, Any]:
+    """Validate enrolled-repo manifest hygiene without mutating the manifest.
+
+    Returns a deterministic report dictionary containing active/skipped repo lists
+    and structured warnings.
+    """
+    warnings: list[ManifestHygieneWarning] = []
+    active_repos: list[str] = []
+    skipped_repos: list[str] = []
+    path_owners: dict[str, list[str]] = {}
+
+    for repo in sorted(manifest.repos, key=lambda r: r.name):
+        raw_path = repo.path.strip()
+        if not raw_path:
+            warnings.append(
+                ManifestHygieneWarning(
+                    repo=repo.name,
+                    kind="missing_path",
+                    reason="path_not_configured",
+                    path="",
+                    detail=f"Repository '{repo.name}' has no path configured",
+                )
+            )
+            active_repos.append(repo.name)
+            continue
+
+        norm_path = _normalize_path_text(raw_path)
+        path_owners.setdefault(norm_path, []).append(repo.name)
+
+        if check_paths:
+            repo_path = Path(raw_path)
+            if not repo_path.exists():
+                warnings.append(
+                    ManifestHygieneWarning(
+                        repo=repo.name,
+                        kind="stale_path",
+                        reason="path_does_not_exist",
+                        path=raw_path,
+                        detail=f"Repository '{repo.name}' path does not exist: {raw_path}",
+                    )
+                )
+                skipped_repos.append(repo.name)
+                continue
+            if not repo_path.is_dir():
+                warnings.append(
+                    ManifestHygieneWarning(
+                        repo=repo.name,
+                        kind="invalid_path",
+                        reason="path_is_not_directory",
+                        path=raw_path,
+                        detail=f"Repository '{repo.name}' path is not a directory: {raw_path}",
+                    )
+                )
+                skipped_repos.append(repo.name)
+                continue
+
+        active_repos.append(repo.name)
+
+    for norm_path, owners in sorted(path_owners.items()):
+        if len(owners) > 1:
+            sorted_owners = sorted(owners)
+            for owner in sorted_owners:
+                others = ", ".join(name for name in sorted_owners if name != owner)
+                warnings.append(
+                    ManifestHygieneWarning(
+                        repo=owner,
+                        kind="duplicate_path",
+                        reason="duplicate_normalized_path",
+                        path=norm_path,
+                        detail=(
+                            f"Repository '{owner}' shares normalized path '{norm_path}' "
+                            f"with: {others}"
+                        ),
+                    )
+                )
+
+    warnings.sort(key=lambda w: (w.repo, w.kind, w.reason, w.path, w.detail))
+    active_sorted = sorted(active_repos)
+    skipped_sorted = sorted(skipped_repos)
+    has_blocking = any(w.kind in {"stale_path", "invalid_path"} for w in warnings)
+
+    return {
+        "ok": not has_blocking,
+        "repo_count": len(manifest.repos),
+        "active_count": len(active_sorted),
+        "skipped_count": len(skipped_sorted),
+        "active_repos": active_sorted,
+        "skipped_repos": skipped_sorted,
+        "warnings": [w.to_dict() for w in warnings],
+    }
+
+
+def prune_stale_manifest_repos(
+    manifest: FleetManifest,
+    *,
+    check_paths: bool = True,
+) -> tuple[FleetManifest, dict[str, Any]]:
+    """Return a pruned :class:`FleetManifest` excluding skipped stale/invalid repos.
+
+    Any ``depends_on`` references to skipped repos are stripped from remaining
+    repos and recorded as ``dangling_dependency`` warnings in the returned report.
+    """
+    report = validate_manifest_hygiene(manifest, check_paths=check_paths)
+    skipped_set = set(report["skipped_repos"])
+    if not skipped_set:
+        return manifest, report
+
+    extra_warnings: list[ManifestHygieneWarning] = []
+    pruned_repos: list[FleetRepo] = []
+    for repo in manifest.repos:
+        if repo.name in skipped_set:
+            continue
+        kept_deps: list[str] = []
+        for dep in repo.depends_on:
+            if dep in skipped_set:
+                extra_warnings.append(
+                    ManifestHygieneWarning(
+                        repo=repo.name,
+                        kind="dangling_dependency",
+                        reason="dependency_pruned",
+                        path=repo.path,
+                        detail=(
+                            f"Stripped dependency '{dep}' from repository '{repo.name}' "
+                            f"because '{dep}' was pruned"
+                        ),
+                    )
+                )
+            else:
+                kept_deps.append(dep)
+        if len(kept_deps) != len(repo.depends_on):
+            pruned_repos.append(
+                FleetRepo(
+                    name=repo.name,
+                    visibility=repo.visibility,
+                    depends_on=tuple(kept_deps),
+                    branch=repo.branch,
+                    pr_url=repo.pr_url,
+                    pr_number=repo.pr_number,
+                    status=repo.status,
+                    path=repo.path,
+                    remote=repo.remote,
+                    required_leases=repo.required_leases,
+                    lease_ttl_seconds=repo.lease_ttl_seconds,
+                    ci_command=repo.ci_command,
+                    rollback_command=repo.rollback_command,
+                    metadata=dict(repo.metadata),
+                )
+            )
+        else:
+            pruned_repos.append(repo)
+
+    if extra_warnings:
+        combined = list(report["warnings"]) + [w.to_dict() for w in extra_warnings]
+        combined.sort(key=lambda w: (w["repo"], w["kind"], w["reason"], w["path"], w["detail"]))
+        report = dict(report)
+        report["warnings"] = combined
+
+    pruned_manifest = FleetManifest(
+        repos=tuple(pruned_repos),
+        name=manifest.name,
+        metadata=dict(manifest.metadata),
+    )
+    return pruned_manifest, report
+
+
 __all__ = [
     "VALID_STATUSES",
     "VALID_VISIBILITIES",
@@ -561,10 +751,13 @@ __all__ = [
     "FleetManifest",
     "FleetManifestError",
     "FleetRepo",
+    "ManifestHygieneWarning",
     "check_airgap",
     "load_manifest",
     "parse_manifest",
     "plan_waves",
+    "prune_stale_manifest_repos",
     "transitive_dependents",
     "validate_dag",
+    "validate_manifest_hygiene",
 ]

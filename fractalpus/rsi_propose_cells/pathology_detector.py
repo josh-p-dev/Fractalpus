@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import collections
 import datetime as _dt
+import math
 from typing import Any
 
 from ._common import (
@@ -107,6 +108,8 @@ def _detect_hollow_chains(
                 continue
             seen_cids.add(dedup)
             wasted = _safe_float(rec.get("wall_sec_wasted"))
+            if wasted is not None and not math.isfinite(wasted):
+                wasted = None
             hits.append({
                 "slot": str(rec.get("slot") or rec.get("name") or cid or "unknown"),
                 "cid": cid,
@@ -306,6 +309,8 @@ def _check_antiserial_pathologies(
                     graph_hit = True
         if explicit_flag or nested_hit or graph_hit:
             wasted = _safe_float(rec.get("wall_sec_wasted"))
+            if wasted is not None and not math.isfinite(wasted):
+                wasted = None
             slot = str(rec.get("slot") or rec.get("name") or cid or "unknown")
             events.append(
                 _new_event(
@@ -424,12 +429,16 @@ def _check_antiserial_pathologies(
 
 def _finding_rank_key(finding: dict[str, Any]) -> tuple[int, float, int, str]:
     """Throughput-first priority ranking: MAST-TOPO-SERIAL strictly precedes paperwork lints."""
+    if not isinstance(finding, dict):
+        return (3, 0.0, 0, "")
     mc = str(finding.get("mast_code") or "").strip().upper()
     cat = str(finding.get("category") or "").strip().upper()
     sig = str(finding.get("signature") or "").strip()
     sev = str(finding.get("severity") or "P1").strip().upper()
     try:
         wall = float(finding.get("wall_sec_wasted") or 0.0)
+        if not math.isfinite(wall):
+            wall = 0.0
     except (TypeError, ValueError):
         wall = 0.0
     try:
@@ -466,6 +475,8 @@ def _check_missing_metadata(
     kind: str,
     events: list[dict[str, Any]],
 ) -> None:
+    if not isinstance(data, dict):
+        return
     missing: list[str] = []
     cid = str(data.get("conversation_id") or "").strip()
     if not cid:
@@ -500,14 +511,16 @@ def _check_step_blowup(
     rel: str,
     events: list[dict[str, Any]],
 ) -> None:
+    if not isinstance(data, dict):
+        return
     level = _norm_level(data.get("pcp_level") or data.get("level") or data.get("role_level"))
     steps_val: int | None = None
-    if _is_num(data.get("steps")):
+    if _is_num(data.get("steps")) and math.isfinite(float(data["steps"])):
         steps_val = int(data["steps"])
     turns_val: int | None = None
-    if _is_num(data.get("turns")):
+    if _is_num(data.get("turns")) and math.isfinite(float(data["turns"])):
         turns_val = int(data["turns"])
-    elif _is_num(data.get("turn_count")):
+    elif _is_num(data.get("turn_count")) and math.isfinite(float(data["turn_count"])):
         turns_val = int(data["turn_count"])
 
     reasons = data.get("trigger_reasons")
@@ -586,8 +599,13 @@ def _check_step_blowup(
 
 def classify_findings(mined: dict[str, Any], *, min_frequency: int = 1) -> dict[str, Any]:
     """Group raw mined events by signature, compute MAST/category breakdowns, and filter."""
-    min_freq = max(1, int(min_frequency))
-    events: list[dict[str, Any]] = list(mined.get("events") or [])
+    try:
+        min_freq_raw = float(min_frequency) if not isinstance(min_frequency, bool) else 1.0
+        min_freq = max(1, int(min_freq_raw)) if math.isfinite(min_freq_raw) else 1
+    except (TypeError, ValueError):
+        min_freq = 1
+    raw_events = mined.get("events") if isinstance(mined, dict) else None
+    events: list[dict[str, Any]] = [ev for ev in raw_events if isinstance(ev, dict)] if isinstance(raw_events, (list, tuple)) else []
 
     grouped: dict[str, dict[str, Any]] = {}
     raw_mast: dict[str, int] = {code: 0 for code in MAST_CODES}
@@ -617,7 +635,10 @@ def classify_findings(mined: dict[str, Any], *, min_frequency: int = 1) -> dict[
             }
         g = grouped[sig]
         g["frequency"] += 1
-        g["wall_sec_wasted"] = round(float(g["wall_sec_wasted"]) + float(ev.get("wall_sec_wasted") or 0.0), 3)
+        ev_wasted = _safe_float(ev.get("wall_sec_wasted"))
+        if ev_wasted is None or not math.isfinite(ev_wasted) or ev_wasted < 0.0:
+            ev_wasted = 0.0
+        g["wall_sec_wasted"] = round(float(g["wall_sec_wasted"]) + ev_wasted, 3)
         if str(ev.get("severity") or "P1") == "P0":
             g["severity"] = "P0"
         receipt = str(ev.get("receipt") or "").strip()

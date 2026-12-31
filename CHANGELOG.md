@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.34] - 2026-12-31
+
+Release shipping **22 merged PRs** since `v5.21.33`, including all **4/4 `F6` live cutover fixes** (`#7169`, `#7170`, `#7171`, `#7172`) and **6 full Gen-2 epics** (`VS`, `VT`, `VV`, `VW`, `VY`, `VZ`).
+
+### Fixed — `F6` Live Cutover Fixes (4/4)
+- **`F6-1` Native Bin Sync & Hub Probe Timeout (`#7143`, `#7169`):** Sync user-config native `bin/<ver>/` and active pointer during upgrade, prefer newest native binary, and raise hub probe timeout to eliminate stale `5.21.24` fallback.
+- **`F6-2` Auto Direct-Blood `hooks.json` Cutover (`#7144`, `#7171`):** Automatically rewrite `hooks.json` to direct Blood hooks during `install`/`upgrade`.
+- **`F6-3` `<100 KB` Win32 GUI Trampoline in `release.yml` (`#7145`, `#7172`):** Wire the thin `<100 KB` Win32 GUI trampoline (`fractalpus-nativew-windows-x86_64.exe`) directly into `.github/workflows/release.yml`.
+- **`F6-4` Wheel-Packaged `worktree gc` (`#7146`, `#7170`):** Route `fractalpus worktree gc` through packaged `fractalpus.worktree_ops` so it runs cleanly from any installed wheel outside the repo.
+
+### Added — Gen-2 Epics (`VS`, `VT`, `VV`, `VW`, `VY`, `VZ`) & Perf
+- **Memory, Routing & Telemetry (`#7073`, `#7074`, `#7075`, `#7157`, `#7163`, `#7166`):** Default-ON `memory_cone_s0` cutover with honest fallback ratio audit, O(1) incremental decision ledger/credit caches, and collapsed repeated Python recomputation in bandit, calibration, and S2 floor.
+- **World-Fabric & Ghost Hands Scale (`#7058`, `#7059`, `#7060`, `#7062`, `#7064`, `#7066`, `#7135`, `#7150`, `#7152`, `#7155`, `#7156`, `#7158`, `#7161`, `#7162`):** 100+ seat `seat_fabric_s0`/`seat_sched_s0` and browser-farm pool lifecycle, hardened `hdesk_lease_s0`/`focus_guard_s0`/`yield_gate_s0`, VT-1/VT-2 UIA & tile-coherence parity, cross-seat semantic tile dedup with hosted `jev-1.16.0` receipts, and perceptual-delta action-trace binding.
+- **RSI S0 Bridges, Blood Gate & Creative Proof (`#7067`, `#7069`, `#7071`, `#7136`, `#7137`, `#7138`, `#7139`, `#7140`, `#7151`, `#7153`, `#7154`, `#7159`, `#7160`, `#7164`, `#7165`, `#7168`):** Native Blood S0 bridges for friction/scar/autophagy/wisdom synthesizers, VY-2 audio/WASAPI/seat-pressure crucible, VY-3 creative artifact proof verifier, collapsed bus launch/retire disk lookups, non-canonical Blood test detection, and sniper L3/new-file/`.tmp.*` cleanup fixes.
+
 ## [5.21.33] - 2026-12-31
 
 Landmark **Operation FOOM** release shipping **39 merged PRs** since `v5.21.32` — including `F1`–`F5` (direct-Blood `hooks.json` cutover, zero-stutter Pure-Blood Autopilot Hub, Blood-fronted CLI & native MCP, `<100 KB` Win32 GUI trampoline + fail-open strip + `.old.*` auto-purge, incremental `<1s` guards & leak-proof worktree reaper), `VQ #7041`, `VM #7009`, and P0 discussion cache reconciliation (`#7111` / `#7130`).

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.23] - 2026-12-31
+
+Patch release shipping 50 merged commits since `v5.21.22` (`c27f8c67..df042ad9`), bringing five Pure-Blood S0 organs live alongside broad fail-closed hardening across RSI, Bus, SmartScripts, Release-Train, Merge-Train, Autopilot, and wheel-smoke CI (`#6449`).
+
+### Added — Pure-Blood S0 Organs (`#6133`, `#6136`, `#6116`, `#6114`, `#6212`)
+- **Pure-Blood S0 `epoch_stamp_s0` (`#6133`, `#6186`):** Added validator crate and Python bridge.
+- **Pure-Blood S0 `scar_cluster_s0` (`#6136`, `#6177`):** Added scar clustering crate and bridge.
+- **Pure-Blood S0 `wal_dedup_s0` (`#6116`, `#6164`):** Added WAL deduplication crate, bridge, and tests.
+- **Pure-Blood S0 `lock_path_s0` (`#6114`, `#6166`):** Added lock path validator crate, bridge, and tests.
+- **Pure-Blood S0 `focus_guard_s0` (`#6212`, `#6247`):** Added zero-focus-steal & lease conflict checker.
+
+### Fixed — Wheel-Smoke CI, RSI, Bus, SmartScripts, Release-Train, Merge-Train & Autopilot
+- **Wheel-Smoke Import Guard (`#6444`, `#6449`):** Guarded `scripts.config_loader` import in `fractalpus/smartscripts/taste_sauce_compiler.py` with `try/except ModuleNotFoundError` falling back to `fractalpus.config_loader` so isolated wheel smoke imports cleanly.
+- **Blood CI Diagnostics (`#6343`, `#6354`):** Preserved Blood lint/test diagnostics on non-zero exit under `set -e`.
+- **RSI Fail-Closed Hardening (`#6427`, `#6416`, `#6403`, `#6412`, `#6408`, `#6394`, `#6390`, `#6364`, `#6360`, `#6345`, `#6340`, `#6327`, `#6335`):** Hardened anomaly synthesis, experiment runner, lineage/proof-receipt NaN/forgery checks, causal lineage integrity & deterministic Pareto frontier, compounding scorecard, harvest validation, reflective mutator, friction gate synthesizer, atomic loop-state CAS, and scar compiler.
+- **Bus Fail-Closed Hardening (`#6415`, `#6411`, `#6402`, `#6398`, `#6393`, `#6407`, `#6389`, `#6378`, `#6373`):** Hardened handoff verifier, `rotate_shift`, `_ledger_lock` stale-lock reclaim & token-verified release, pressure broker, wake/tidy idempotency, fleet resurrection double-spawn prevention, AST-disjoint shatter, fast-spawn/reap-orphans exact-PID safety, directory alias atomicity, and SessionPool claim hygiene.
+- **SmartScripts Hardening (`#6414`, `#6406`, `#6410`, `#6392`, `#6401`, `#6388`, `#6377`, `#6372`, `#6365`, `#6361`, `#6346`, `#6342`, `#6337`, `#6329`):** Hardened `federation_sync`, `store_gc`, auto-composer, cerebellum compiler, `adhoc_interceptor`, canary & deopt auto-healer, runtime/fleet_ops, hybrid workflow validation, capability index, substrate manifest, composer DAG, constitution kernel, and `index.lock` guard.
+- **Release-Train, Merge-Train & Autopilot Hardening (`#6379`, `#6366`, `#6362`, `#6374`, `#6347`, `#6341`, `#6336`, `#6328`):** Hardened sim manifest & git history determinism, CI gate & policy validation, changelog/Bucket-A validation, convergence proof & cross-OS cleanroom validation, AST drift/crosscheck determinism, subset-eval gates, immortality state recovery, Win32 Tier-3 no-window flag, exact-PID validation, and boot watchdog.
+
 ## [5.21.22] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 `#6304` C4 fixes (`#6312`, `#6315`, `#6319`), P0 `#6295` sniper cold-start card & discussion-sync fixes (`#6298`, `#6317`), P0 `#6266` deterministic Blood registry auto-reconciler (`#6287`), P0 `#6283` root-checkout branch isolation guard (`#6301`), Pure-Blood S0 crates (`#6163`, `#6191`, `#6217`, `#6234`), fail-closed release-train/merge-train hardening (`#6289`, `#6299`, `#6314`, `#6318`, `#6324`), autopilot/scheduler/hub-routing hardening (`#6272`, `#6300`, `#6302`, `#6303`), SmartScripts healer/canary/compiler/ROI/GC hardening (`#6259`, `#6265`, `#6288`, `#6297`, `#6316`), security firewall/consent/federation hardening (`#6277`, `#6281`), bus lease/handoff/pressure-broker hardening (`#6270`, `#6271`, `#6282`), RSI numeric/scar/causal-memory hardening (`#6278`, `#6279`), and Ghost Hands read-only readiness/frame validation (`#6280`) (33 merged commits since `v5.21.21`, `2b2ac2a8..7a9f0e13`).

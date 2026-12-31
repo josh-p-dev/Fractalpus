@@ -10,7 +10,7 @@ pub struct WalEvent {
 @derive(std.Json)
 pub struct WalRequest {
     pub op: str
-    pub events: [WalEvent]
+    pub events: Vec<WalEvent>
 }
 
 @derive(std.Json)
@@ -49,7 +49,11 @@ pub struct DedupResponse {
     pub mismatch_count: u64
     pub conflict_count: u64
     pub malformed_count: u64
-    pub events: [VerifiedEvent]
+    pub events: Vec<VerifiedEvent>
+}
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if (n < 10u8) { 48u8 + n } else { 87u8 + n }
 }
 
 priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
@@ -63,18 +67,19 @@ priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
         h = h * prime
         i += 1u64
     }
-    let hex_chars = "0123456789abcdef"
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let shift: i64 = 60
     while (shift >= 0) {
-        let nibble = (h >> shift.to_u64()) & 0xfu64
-        out = "${out}${hex_chars.slice(nibble, nibble + 1u64)}"
+        let nibble = ((h >> shift.to_u64()) & 0xfu64).to_u8()
+        out.push_byte(hex_nibble_lower(nibble))
         shift -= 4
     }
-    out
+    out.to_str() catch {
+        std.Malformed { .. } => ""
+    }
 }
 
-priv fn dedup_and_verify(events: [WalEvent]) -> DedupResponse {
+priv fn dedup_and_verify(events: Vec<WalEvent>) -> DedupResponse {
     let seen_ids: Vec<str> = Vec.new()
     let seen_digests: Vec<str> = Vec.new()
     let kept: Vec<VerifiedEvent> = Vec.new()
@@ -137,7 +142,7 @@ priv fn dedup_and_verify(events: [WalEvent]) -> DedupResponse {
         mismatch_count: mismatch_count
         conflict_count: conflict_count
         malformed_count: malformed_count
-        events: kept.view_of()
+        events: kept
     }
 }
 

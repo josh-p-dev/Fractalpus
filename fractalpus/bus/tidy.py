@@ -39,6 +39,15 @@ _BUS_TAG_MARKERS = frozenset({
 })
 _LEVEL_TAG_RE = re.compile(r"^(?:level:)?(l[0-3])$", re.IGNORECASE)
 _LEVEL_TITLE_RE = re.compile(r"\[(?:SHIFT-ENDED\]\s*\[)?(L[0-3])\b", re.IGNORECASE)
+_SUBORDINATE_BUS_TAG_MARKERS = frozenset({
+    "l2",
+    "l3",
+    "sniper",
+    "shift-ended",
+    "level:l2",
+    "level:l3",
+})
+_RETIRED_SHIFT_SUBDIRS = ("retired", "archive", "archived")
 
 
 def _emit_bus_decision_effect(
@@ -135,6 +144,169 @@ def _extract_conv_id(conv: dict[str, Any]) -> str:
         or conv.get("id")
         or ""
     ).strip()
+
+
+def _extract_parent_conv_id(conv: dict[str, Any]) -> str:
+    for source in (conv, conv.get("metadata"), conv.get("annotations"), conv.get("state")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("parentConversationId", "parent_conversation_id", "parentCid", "parent_cid"):
+            value = str(source.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _iter_card_json_files(directory: pathlib.Path) -> list[pathlib.Path]:
+    files: list[pathlib.Path] = []
+    if not directory.is_dir():
+        return files
+    seen: set[pathlib.Path] = set()
+    for pattern in ("*.json", "*/pcp_card.json"):
+        try:
+            for path in sorted(directory.glob(pattern)):
+                if not path.is_file() or path.name.lower().endswith("manifest.json"):
+                    continue
+                if path not in seen:
+                    seen.add(path)
+                    files.append(path)
+        except OSError:
+            continue
+    return files
+
+
+def _is_retired_card(card: dict[str, Any]) -> bool:
+    if bool(card.get("retired")) or bool(card.get("archived")) or card.get("active") is False:
+        return True
+    status = str(card.get("status") or "").strip().lower()
+    if status in _CARD_TERMINAL_STATUSES:
+        return True
+    if _card_title(card).startswith("[SHIFT-ENDED]"):
+        return True
+    return _has_verified_done_json(card)
+
+
+def _load_active_and_retired_cards(
+    dirs: list[pathlib.Path], *, repo_root: str = ""
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    _ = repo_root
+    active_by_cid: dict[str, dict[str, Any]] = {}
+    retired_by_cid: dict[str, dict[str, Any]] = {}
+    for sdir in dirs:
+        for subdir in _RETIRED_SHIFT_SUBDIRS:
+            for path in _iter_card_json_files(sdir / subdir):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                cid = _card_cid(data)
+                if cid and cid not in retired_by_cid:
+                    retired_by_cid[cid] = data
+        for candidate_dir in (sdir / "active", sdir):
+            for path in _iter_card_json_files(candidate_dir):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                cid = _card_cid(data)
+                if not cid:
+                    continue
+                if _is_retired_card(data):
+                    if cid not in retired_by_cid:
+                        retired_by_cid[cid] = data
+                else:
+                    if cid not in active_by_cid:
+                        active_by_cid[cid] = data
+    return active_by_cid, retired_by_cid
+
+
+def _load_bus_ledger_cids(dirs: list[pathlib.Path], *, repo_root: str = "") -> set[str]:
+    cids: set[str] = set()
+    ops_dirs: list[pathlib.Path] = []
+    if str(repo_root or "").strip():
+        ops_dirs.append(pathlib.Path(repo_root).resolve() / ".ops")
+    for sdir in dirs:
+        if sdir.parent.name == ".ops" and sdir.parent not in ops_dirs:
+            ops_dirs.append(sdir.parent)
+
+    def _collect_entry_cids(entry: Any) -> None:
+        if not isinstance(entry, dict):
+            return
+        for key in ("conversation_id", "cid"):
+            val = str(entry.get(key) or "").strip()
+            if val:
+                cids.add(val)
+        prev = entry.get("previous_cids")
+        if isinstance(prev, list):
+            for val in prev:
+                sval = str(val or "").strip()
+                if sval:
+                    cids.add(sval)
+
+    for ops_dir in ops_dirs:
+        dir_path = ops_dir / "bus_directory.json"
+        try:
+            if dir_path.is_file():
+                data = json.loads(dir_path.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    entries = data.get("entries")
+                    if isinstance(entries, list):
+                        for item in entries:
+                            _collect_entry_cids(item)
+                    elif isinstance(entries, dict):
+                        for item in entries.values():
+                            _collect_entry_cids(item)
+                    roles = data.get("roles")
+                    if isinstance(roles, dict):
+                        for item in roles.values():
+                            if isinstance(item, list):
+                                for sub in item:
+                                    _collect_entry_cids(sub)
+                            else:
+                                _collect_entry_cids(item)
+        except (OSError, ValueError):
+            pass
+
+        ledger_path = ops_dir / "bus_ledger.jsonl"
+        try:
+            if ledger_path.is_file():
+                with ledger_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+                    for line in fh:
+                        raw = line.strip()
+                        if not raw:
+                            continue
+                        try:
+                            rec = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if isinstance(rec, dict):
+                            for key in ("conversation_id", "cid"):
+                                val = str(rec.get(key) or "").strip()
+                                if val:
+                                    cids.add(val)
+        except OSError:
+            pass
+    return cids
+
+
+def _has_subordinate_bus_tag(fields: dict[str, Any]) -> bool:
+    tags = fields.get("tags") or []
+    for raw_tag in tags:
+        if not isinstance(raw_tag, str):
+            continue
+        t = raw_tag.strip().lower()
+        if not t:
+            continue
+        if t in _SUBORDINATE_BUS_TAG_MARKERS:
+            return True
+        m = _LEVEL_TAG_RE.match(t)
+        if m and m.group(1).lower() in ("l2", "l3"):
+            return True
+    return False
 
 
 def _extract_conv_fields(conv: dict[str, Any]) -> dict[str, Any]:
@@ -419,7 +591,7 @@ def reap_empty_untitled_orphans(
     try:
         resp = call_cs("ListConversations", list_payload)
         raw_convs = (resp.get("conversations") or resp.get("items") or []) if isinstance(resp, dict) else []
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - fail-open RPC boundary
         errors.append({"conversation_id": "", "error": f"ListConversations failed: {exc}"})
         return {
             "ok": False,
@@ -504,6 +676,248 @@ def reap_empty_untitled_orphans(
     }
 
 
+def _classify_retired_bus_orphan(
+    conv: dict[str, Any],
+    fields: dict[str, Any],
+    *,
+    cid: str,
+    current_cid: str,
+    target_ws_norm: str,
+    project_id: str,
+    protected_levels: frozenset[str] | set[str] | tuple[str, ...] | list[str],
+    active_cards_by_cid: dict[str, dict[str, Any]],
+    retired_cards_by_cid: dict[str, dict[str, Any]],
+    archived_conv_cids: set[str],
+    ledger_cids: set[str],
+) -> tuple[bool, str]:
+    """Fail-closed classifier for retired/orphaned subordinate bus conversations."""
+    if not cid:
+        return False, "missing_cid"
+    if current_cid and cid == current_cid:
+        return False, "self_conversation"
+
+    active_card = active_cards_by_cid.get(cid)
+    retired_card = retired_cards_by_cid.get(cid)
+    has_card = (active_card is not None) or (retired_card is not None)
+
+    if not _matches_project(conv, target_ws_norm, project_id, has_card=has_card):
+        return False, "foreign_project"
+    if fields.get("archived"):
+        return False, "already_archived"
+    if fields.get("pinned"):
+        return False, "pinned"
+    ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+    if bool(ann.get("starred") or conv.get("starred")):
+        return False, "starred"
+    run_state = str(fields.get("run_state") or "UNKNOWN").strip().upper()
+    if run_state != "IDLE":
+        return False, f"run_state:{run_state or 'UNKNOWN'}"
+
+    card = retired_card or active_card
+    parent_cid = ""
+    if card is not None:
+        for key in ("parent_conversation_id", "parent_cid", "parent"):
+            val = str(card.get(key) or "").strip()
+            if val:
+                parent_cid = val
+                break
+    if not parent_cid:
+        parent_cid = _extract_parent_conv_id(conv)
+
+    parent_retired_card = retired_cards_by_cid.get(parent_cid) if parent_cid else None
+    parent_rotated = bool(
+        parent_retired_card
+        and (parent_retired_card.get("successor_cid") or parent_retired_card.get("successor_conversation_id"))
+    )
+    parent_is_archived_or_retired = (
+        bool(parent_cid)
+        and not parent_rotated
+        and (parent_cid in retired_cards_by_cid or parent_cid in archived_conv_cids)
+    )
+
+    level = _infer_bus_level(fields, card)
+    protected = {str(x).strip().lower() for x in (protected_levels or ()) if str(x).strip()}
+    is_protected_level = bool(level and level.lower() in protected)
+
+    if active_card is not None and retired_card is None:
+        if parent_is_archived_or_retired and not is_protected_level:
+            return True, "orphaned_bus_child_parent_retired"
+        return False, "active_shift"
+
+    if retired_card is not None:
+        return True, "retired_shift_card"
+    if parent_is_archived_or_retired and _is_bus_conversation(fields, None) and not is_protected_level:
+        return True, "orphaned_bus_child_parent_retired"
+    if cid in ledger_cids and not is_protected_level:
+        return True, "bus_ledger_orphan"
+    if _has_subordinate_bus_tag(fields) and not is_protected_level:
+        return True, "bus_tagged_orphan_no_active_card"
+
+    return False, "not_bus_provenance"
+
+
+def reap_retired_bus_orphans(
+    *,
+    repo_root: str = "",
+    shifts_dir: str = "",
+    project_id: str = "",
+    dry_run: bool = False,
+    current_conversation_id: str = "",
+    exclude_cids: set[str] | list[str] | None = None,
+    org_bus_mod: Any = None,
+) -> dict[str, Any]:
+    """Fail-closed sweeper that archives retired or orphaned subordinate bus chats."""
+    org_bus = resolve_org_bus(org_bus_mod)
+    effective_repo_path = (
+        pathlib.Path(repo_root).resolve()
+        if str(repo_root or "").strip()
+        else pathlib.Path.cwd().resolve()
+    )
+    effective_repo = str(effective_repo_path)
+    target_ws_norm = _normalize_ws_path(effective_repo)
+    cfg = config_loader.load_config(effective_repo_path)
+    eff_project_id = str(project_id or "").strip()
+    if not eff_project_id:
+        eff_project_id = (
+            str(cfg.get("antigravity_project_id") or cfg.get("project_id") or "").strip()
+            or effective_repo_path.name
+        )
+    project_id = eff_project_id
+    auto_pin_levels = _supervisor_lifecycle._resolve_auto_pin_levels(cfg=cfg)
+    eff_current_cid = str(
+        current_conversation_id
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("FRACTALPUS_CONVERSATION_ID")
+        or ""
+    ).strip()
+    excluded = {str(x).strip() for x in (exclude_cids or ()) if str(x).strip()}
+
+    dirs = _resolve_shifts_dirs_list(org_bus, shifts_dir=shifts_dir, repo_root=effective_repo)
+    active_cards_by_cid, retired_cards_by_cid = _load_active_and_retired_cards(dirs, repo_root=effective_repo)
+    ledger_cids = _load_bus_ledger_cids(dirs, repo_root=effective_repo)
+
+    call_cs = getattr(org_bus, "call_cs", None)
+    candidates: list[dict[str, Any]] = []
+    archived: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    cards_stamped: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    if not callable(call_cs):
+        return {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "project_id": project_id,
+            "candidates": candidates,
+            "archived": archived,
+            "skipped": skipped,
+            "cards_stamped": cards_stamped,
+            "errors": [{"conversation_id": "", "error": "call_cs unavailable"}],
+        }
+
+    list_payload: dict[str, Any] = {"includeArchived": True}
+    if project_id:
+        list_payload["projectId"] = project_id
+
+    try:
+        resp = call_cs("ListConversations", list_payload)
+        raw_convs = (resp.get("conversations") or resp.get("items") or []) if isinstance(resp, dict) else []
+    except Exception as exc:  # noqa: BLE001 - fail-open RPC boundary
+        errors.append({"conversation_id": "", "error": f"ListConversations failed: {exc}"})
+        return {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "project_id": project_id,
+            "candidates": candidates,
+            "archived": archived,
+            "skipped": skipped,
+            "cards_stamped": cards_stamped,
+            "errors": errors,
+        }
+
+    convs_with_fields: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    archived_conv_cids: set[str] = set()
+    for conv in raw_convs:
+        if not isinstance(conv, dict):
+            continue
+        cid = _extract_conv_id(conv)
+        if not cid:
+            continue
+        fields = _extract_conv_fields(conv)
+        if fields["archived"]:
+            archived_conv_cids.add(cid)
+            continue
+        convs_with_fields.append((cid, conv, fields))
+
+    now_iso = _utc_now_iso()
+    for cid, conv, fields in convs_with_fields:
+        if cid in excluded:
+            continue
+        approved, reason = _classify_retired_bus_orphan(
+            conv,
+            fields,
+            cid=cid,
+            current_cid=eff_current_cid,
+            target_ws_norm=target_ws_norm,
+            project_id=project_id,
+            protected_levels=auto_pin_levels,
+            active_cards_by_cid=active_cards_by_cid,
+            retired_cards_by_cid=retired_cards_by_cid,
+            archived_conv_cids=archived_conv_cids,
+            ledger_cids=ledger_cids,
+        )
+        if not approved:
+            skipped.append({"conversation_id": cid, "reason": reason})
+            continue
+
+        card = retired_cards_by_cid.get(cid) or active_cards_by_cid.get(cid)
+        level = _infer_bus_level(fields, card)
+        rec = {
+            "conversation_id": cid,
+            "level": level.upper() if level else "",
+            "title": fields["title"][:120],
+            "run_state": fields["run_state"],
+            "reason": reason,
+        }
+        candidates.append(rec)
+        if dry_run:
+            continue
+
+        try:
+            ann: dict[str, Any] = {"pinned": False, "archived": True}
+            if fields["title"]:
+                ann["title"] = fields["title"]
+            if fields["tags"]:
+                ann["tags"] = list(fields["tags"])
+            call_cs("UpdateConversation", {"conversationId": cid, "annotations": ann})
+            archived.append(rec)
+            if card is not None:
+                stamped = _stamp_card_archived_on_disk(
+                    cid,
+                    dirs=dirs,
+                    org_bus=org_bus,
+                    shifts_dir=shifts_dir,
+                    repo_root=effective_repo,
+                    now_iso=now_iso,
+                )
+                for sp in stamped:
+                    if sp not in cards_stamped:
+                        cards_stamped.append(sp)
+        except Exception as exc:  # noqa: BLE001 - per-conversation isolation
+            errors.append({"conversation_id": cid, "error": str(exc)})
+
+    return {
+        "ok": not errors,
+        "dry_run": bool(dry_run),
+        "project_id": project_id,
+        "candidates": candidates,
+        "archived": archived,
+        "skipped": skipped,
+        "cards_stamped": cards_stamped,
+        "errors": errors,
+    }
+
+
 def tidy_bus_sidebar(
     *,
     repo_root: str = "",
@@ -514,6 +928,7 @@ def tidy_bus_sidebar(
     include_running_unpin: bool = False,
     reap_untitled: bool = True,
     min_untitled_age_seconds: float = 120.0,
+    reap_retired_orphans: bool = True,
     org_bus_mod: Any = None,
 ) -> dict[str, Any]:
     """Unpin non-L0 bus chats and archive completed bus chats strictly within this project."""
@@ -666,6 +1081,33 @@ def tidy_bus_sidebar(
             except Exception as exc:
                 errors.append({"conversation_id": cid, "error": str(exc)})
 
+    retired_orphans_archived: list[dict[str, Any]] = []
+    retired_orphans_candidates: list[dict[str, Any]] = []
+    retired_orphans_skipped: list[dict[str, str]] = []
+    if reap_retired_orphans and archive_done:
+        handled_cids = {r["conversation_id"] for r in archived} | {r["conversation_id"] for r in would_archive}
+        retired_res = reap_retired_bus_orphans(
+            repo_root=effective_repo,
+            shifts_dir=shifts_dir,
+            project_id=project_id,
+            dry_run=dry_run,
+            exclude_cids=handled_cids,
+            org_bus_mod=org_bus,
+        )
+        retired_orphans_archived = list(retired_res.get("archived") or [])
+        retired_orphans_candidates = list(retired_res.get("candidates") or [])
+        retired_orphans_skipped = list(retired_res.get("skipped") or [])
+        if dry_run:
+            would_archive.extend(retired_orphans_candidates)
+        else:
+            archived.extend(retired_orphans_archived)
+        for sp in retired_res.get("cards_stamped") or []:
+            if sp not in cards_stamped:
+                cards_stamped.append(sp)
+        for rerr in retired_res.get("errors") or []:
+            if isinstance(rerr, dict):
+                errors.append(rerr)
+
     untitled_reaped: list[dict[str, Any]] = []
     untitled_candidates: list[dict[str, Any]] = []
     untitled_skipped: list[dict[str, str]] = []
@@ -683,7 +1125,11 @@ def tidy_bus_sidebar(
             if isinstance(uerr, dict):
                 errors.append(uerr)
 
-    changed = bool(not dry_run and not errors and (unpinned or archived or cards_stamped or untitled_reaped))
+    changed = bool(
+        not dry_run
+        and not errors
+        and (unpinned or archived or cards_stamped or untitled_reaped or retired_orphans_archived)
+    )
     _emit_bus_decision_effect(
         organ_id="fractalpus.bus.tidy",
         action="tidy_bus_sidebar",
@@ -692,6 +1138,7 @@ def tidy_bus_sidebar(
         before=f"convs={len(convs_by_cid)},cards={len(cards_by_cid)},dry_run={bool(dry_run)}",
         after=(
             f"unpinned={len(unpinned)},archived={len(archived)},"
+            f"retired_orphans_archived={len(retired_orphans_archived)},"
             f"untitled_reaped={len(untitled_reaped)},"
             f"cards_stamped={len(cards_stamped)},errors={len(errors)}"
         ),
@@ -704,6 +1151,8 @@ def tidy_bus_sidebar(
             "archived_count": len(archived),
             "would_unpin_count": len(would_unpin),
             "would_archive_count": len(would_archive),
+            "retired_orphans_archived_count": len(retired_orphans_archived),
+            "retired_orphans_candidates_count": len(retired_orphans_candidates),
             "untitled_orphans_reaped_count": len(untitled_reaped),
             "untitled_orphans_candidates_count": len(untitled_candidates),
             "cards_stamped_count": len(cards_stamped),
@@ -719,10 +1168,14 @@ def tidy_bus_sidebar(
         "unpin_non_l0": bool(unpin_non_l0),
         "archive_done": bool(archive_done),
         "reap_untitled": bool(reap_untitled),
+        "reap_retired_orphans": bool(reap_retired_orphans),
         "unpinned": unpinned,
         "archived": archived,
         "would_unpin": would_unpin,
         "would_archive": would_archive,
+        "retired_orphans_archived": retired_orphans_archived,
+        "retired_orphans_candidates": retired_orphans_candidates,
+        "retired_orphans_skipped": retired_orphans_skipped,
         "untitled_orphans_reaped": untitled_reaped,
         "untitled_orphans_candidates": untitled_candidates,
         "untitled_orphans_skipped": untitled_skipped,
@@ -750,6 +1203,7 @@ def _cmd_tidy(args: Any) -> int:
         include_running_unpin=bool(getattr(args, "include_running_unpin", False)),
         archive_done=flag_archive,
         reap_untitled=not bool(getattr(args, "no_reap_untitled", False)),
+        reap_retired_orphans=not bool(getattr(args, "no_reap_retired_orphans", False)),
     )
     print(json.dumps(result, indent=2))
     repo_root_resolved = result.get("repo_root") or raw_repo_root
@@ -815,6 +1269,11 @@ def register_tidy_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
         "--no-reap-untitled",
         action="store_true",
         help="Skip reaping empty untitled timeout-zombie conversations",
+    )
+    p.add_argument(
+        "--no-reap-retired-orphans",
+        action="store_true",
+        help="Skip archiving retired or orphaned subordinate bus conversations",
     )
     p.add_argument("--repo-root", default="", help="Repository root for workspace-scoped tidy")
     p.add_argument("--shifts-dir", default="", help="Optional explicit shifts directory")

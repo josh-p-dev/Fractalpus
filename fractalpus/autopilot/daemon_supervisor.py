@@ -1228,6 +1228,23 @@ class AutopilotDaemonSupervisor:
                         "skipped": True,
                         "error": f"{type(exc).__name__}: {exc}",
                     }
+            try:
+                from fractalpus.bus.tidy import reap_retired_bus_orphans
+
+                retired_receipt = reap_retired_bus_orphans(
+                    repo_root=str(self.repo_dir),
+                    shifts_dir=str(self.shifts_dir),
+                    dry_run=dry_run,
+                )
+                if isinstance(result, dict):
+                    result["retired_orphan_sweep"] = retired_receipt
+            except Exception as exc:  # noqa: BLE001 - fail-open periodic sweep boundary
+                if isinstance(result, dict):
+                    result["retired_orphan_sweep"] = {
+                        "ok": False,
+                        "skipped": True,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
         return result
 
     def _run_stigmergic_reaper(self, *, dry_run: bool) -> dict[str, Any]:

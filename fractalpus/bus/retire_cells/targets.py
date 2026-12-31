@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+import pathlib
+from collections import deque
+from collections.abc import Callable, Sequence
 from typing import Any
 
 def parse_batch_cids(raw_values: Sequence[str] | None) -> list[str]:
@@ -221,3 +223,238 @@ def _extract_confirmed_retired_cids(requested_cid: str, res: Any) -> list[str]:
                     if c and c not in confirmed:
                         confirmed.append(c)
     return confirmed
+
+
+_CS_PARENT_KEYS = ("parentConversationId", "parent_conversation_id", "parentCid", "parent_cid")
+_CARD_PARENT_KEYS = ("parent_cid", "parent_conversation_id", "parent")
+_RUNNING_STATES = frozenset({"RUNNING", "RUN_STATE_RUNNING"})
+_DONE_CARD_STATUSES = frozenset({"done", "completed", "retired"})
+
+
+def _extract_cs_parent(conv: dict[str, Any]) -> str:
+    """Extract parent conversation ID from a CS conversation dict or its nested sections."""
+    containers: list[dict[str, Any]] = [conv]
+    for sec in ("metadata", "annotations", "state"):
+        sub = conv.get(sec)
+        if isinstance(sub, dict):
+            containers.append(sub)
+    for container in containers:
+        for key in _CS_PARENT_KEYS:
+            val = str(container.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _extract_cs_conversations(raw: Any) -> list[dict[str, Any]]:
+    """Normalize a ``ListConversations`` response into a list of conversation dicts."""
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if isinstance(raw, dict):
+        for key in ("conversations", "conversationSummaries", "items", "data"):
+            val = raw.get(key)
+            if isinstance(val, list):
+                return [item for item in val if isinstance(item, dict)]
+    return []
+
+
+def _infer_level(card: dict[str, Any], tags: list[str], title: str) -> str:
+    """Infer normalized lowercase org level (e.g. ``'l0'``) from card, tags, or title."""
+    raw_level = str(card.get("level") or "").strip().lower()
+    if raw_level:
+        return raw_level
+    for tag in tags:
+        t_low = tag.strip().lower()
+        if t_low.startswith("level:"):
+            lvl = t_low.split(":", 1)[1].strip()
+            if lvl:
+                return lvl
+        if t_low in {"l0", "l1", "l2", "l3"}:
+            return t_low
+    title_low = title.lstrip().lower()
+    for lvl in ("l0", "l1", "l2", "l3"):
+        if title_low.startswith(f"[{lvl}]"):
+            return lvl
+    return ""
+
+
+def _has_verified_done_sentinel(card: dict[str, Any], title: str) -> bool:
+    """Return True if a card or title indicates the conversation already finished."""
+    if card.get("done_json_verified") or card.get("done_verified"):
+        return True
+    if str(card.get("status") or "").strip().lower() in _DONE_CARD_STATUSES:
+        return True
+    return title.lstrip().startswith("[SHIFT-ENDED]")
+
+
+def discover_live_descendants_for_retire(
+    root_cid: str,
+    *,
+    shifts_dir: pathlib.Path | str | None = None,
+    base_cards_map: dict[str, Any] | None = None,
+    call_cs_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+    exclude_cids: Sequence[str] | set[str] | None = None,
+    cascade_active: bool = False,
+) -> list[dict[str, Any]]:
+    """Discover all transitive unarchived descendants of ``root_cid`` for retire cascade.
+
+    Performs a cycle-safe BFS across both active/legacy shift cards and live
+    ``ConversationService.ListConversations`` entries while honoring exclusions,
+    rebound/adopted card parents, L0 protection, and active RUNNING guards.
+    """
+    clean_root = str(root_cid or "").strip()
+    if not clean_root:
+        return []
+    excludes = {str(c).strip() for c in (exclude_cids or ()) if str(c).strip()}
+
+    from fractalpus.bus.retire_cells.cards import _merge_active_shift_cards_map
+
+    cards_map = _merge_active_shift_cards_map(shifts_dir, base_cards_map)
+    card_parent_by_cid: dict[str, str] = {}
+    card_children: dict[str, set[str]] = {}
+    for cid, card in cards_map.items():
+        if not isinstance(card, dict):
+            continue
+        c_key = str(cid or card.get("conversation_id") or card.get("cid") or "").strip()
+        if not c_key:
+            continue
+        p_val = ""
+        for key in _CARD_PARENT_KEYS:
+            candidate = str(card.get(key) or "").strip()
+            if candidate:
+                p_val = candidate
+                break
+        if p_val and p_val != c_key:
+            card_parent_by_cid[c_key] = p_val
+            card_children.setdefault(p_val, set()).add(c_key)
+
+    cs_conv_by_cid: dict[str, dict[str, Any]] = {}
+    cs_children: dict[str, set[str]] = {}
+    if callable(call_cs_fn):
+        try:
+            raw_cs = call_cs_fn("ListConversations", {"includeArchived": False})
+        except Exception:
+            raw_cs = None
+        for conv in _extract_cs_conversations(raw_cs):
+            c_id = str(
+                conv.get("conversationId")
+                or conv.get("conversation_id")
+                or conv.get("id")
+                or conv.get("cid")
+                or ""
+            ).strip()
+            if not c_id:
+                continue
+            cs_conv_by_cid[c_id] = conv
+            p_val = _extract_cs_parent(conv)
+            if p_val and p_val != c_id:
+                cs_children.setdefault(p_val, set()).add(c_id)
+
+    # Precompute the structural shift-card subtree so rebound-parent checks are order-independent.
+    card_subtree: set[str] = {clean_root}
+    card_queue: deque[str] = deque([clean_root])
+    while card_queue:
+        cur = card_queue.popleft()
+        for child in card_children.get(cur, ()):
+            if child not in card_subtree:
+                card_subtree.add(child)
+                card_queue.append(child)
+
+    visited: set[str] = {clean_root}
+    queue: deque[str] = deque([clean_root])
+    source_by_cid: dict[str, str] = {}
+    parent_by_cid: dict[str, str] = {}
+    order: list[str] = []
+
+    while queue:
+        p_cid = queue.popleft()
+        c_kids = card_children.get(p_cid, set())
+        cs_kids = cs_children.get(p_cid, set())
+        all_kids = sorted(c_kids | cs_kids)
+        for d_cid in all_kids:
+            if d_cid == clean_root:
+                continue
+            in_card = d_cid in c_kids
+            in_cs = d_cid in cs_kids
+
+            if d_cid in source_by_cid:
+                existing_src = source_by_cid[d_cid]
+                if (existing_src == "shift_card" and in_cs) or (existing_src == "conversation_service" and in_card):
+                    source_by_cid[d_cid] = "both"
+                continue
+            if d_cid in visited:
+                continue
+
+            # Do not adopt children whose active card points to a parent outside this subtree.
+            card_p = card_parent_by_cid.get(d_cid)
+            if card_p and card_p not in card_subtree and card_p not in visited:
+                continue
+
+            card = cards_map.get(d_cid) if isinstance(cards_map.get(d_cid), dict) else {}
+            conv = cs_conv_by_cid.get(d_cid) if isinstance(cs_conv_by_cid.get(d_cid), dict) else {}
+            ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+            meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+            state = conv.get("state") if isinstance(conv.get("state"), dict) else {}
+
+            title = str(ann.get("title") or conv.get("title") or card.get("title") or "").strip()
+            tags: list[str] = []
+            seen_tags: set[str] = set()
+            for raw_tags in (ann.get("tags"), conv.get("tags"), card.get("tags")):
+                if isinstance(raw_tags, list):
+                    for t in raw_tags:
+                        t_str = str(t or "").strip()
+                        if t_str and t_str not in seen_tags:
+                            seen_tags.add(t_str)
+                            tags.append(t_str)
+
+            level = _infer_level(card, tags, title)
+            if level == "l0":
+                continue
+
+            run_state = str(
+                conv.get("runState")
+                or conv.get("run_state")
+                or state.get("runState")
+                or state.get("run_state")
+                or meta.get("runState")
+                or meta.get("run_state")
+                or ""
+            ).strip().upper()
+            if not cascade_active and run_state in _RUNNING_STATES and not _has_verified_done_sentinel(card, title):
+                continue
+
+            visited.add(d_cid)
+            queue.append(d_cid)
+            source_by_cid[d_cid] = "both" if (in_card and in_cs) else ("shift_card" if in_card else "conversation_service")
+            parent_by_cid[d_cid] = p_cid
+            order.append(d_cid)
+
+    results: list[dict[str, Any]] = []
+    for d_cid in order:
+        if d_cid in excludes:
+            continue
+        card = cards_map.get(d_cid) if isinstance(cards_map.get(d_cid), dict) else {}
+        conv = cs_conv_by_cid.get(d_cid) if isinstance(cs_conv_by_cid.get(d_cid), dict) else {}
+        ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+        if bool(ann.get("archived")) or bool(conv.get("archived")):
+            continue
+        title = str(ann.get("title") or conv.get("title") or card.get("title") or "").strip()
+        tags = []
+        seen_tags = set()
+        for raw_tags in (ann.get("tags"), conv.get("tags"), card.get("tags")):
+            if isinstance(raw_tags, list):
+                for t in raw_tags:
+                    t_str = str(t or "").strip()
+                    if t_str and t_str not in seen_tags:
+                        seen_tags.add(t_str)
+                        tags.append(t_str)
+        level = _infer_level(card, tags, title)
+        results.append({
+            "conversation_id": d_cid,
+            "parent_cid": parent_by_cid[d_cid],
+            "source": source_by_cid[d_cid],
+            "title": title,
+            "tags": tags,
+            "level": level,
+        })
+    return results

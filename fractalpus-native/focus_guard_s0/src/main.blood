@@ -115,7 +115,7 @@ priv fn fail_safe_json(code: str) -> str {
         ok: false,
         backend: "native_blood_s0",
         decision: "block_expired_input",
-        reason_code: code,
+        reason_code: code.clone(),
         allow: false,
         reason_codes: reasons,
     })

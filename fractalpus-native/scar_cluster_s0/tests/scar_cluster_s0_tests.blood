@@ -1,0 +1,31 @@
+namespace scar_cluster_s0
+
+fn test_scar_cluster_s0_cli_entrypoint() needs { std.sys.Fs } {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Stdio.Capture } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}
+
+test "scar_cluster_s0_cli_entrypoint_version" {
+    provide { std.sys.Host } {
+        test_scar_cluster_s0_cli_entrypoint()
+    }
+}
+
+test "scar_cluster_s0_dispatch_cluster_and_noise" {
+    assert(is_prose_noise("# heading"))
+    assert(!is_prose_noise("TimeoutError: operation timed out"))
+    let items: Vec<ScarInput> = [
+        ScarInput { id: "s1", text: "# header note", file: "", error_signature: "" },
+        ScarInput { id: "s2", text: "Error line 10 at 0x1a2b: connection timeout", file: "", error_signature: "" },
+        ScarInput { id: "s3", text: "Error line 25 at 0x9f00: connection timeout", file: "", error_signature: "" },
+    ]
+    let resp = cluster_scars(items)
+    assert(resp.ok)
+    assert(resp.total_input == 3u64)
+    assert(resp.noise_filtered == 1u64)
+    assert(resp.cluster_count == 1u64)
+    assert(resp.clusters[0].count == 2u64)
+}

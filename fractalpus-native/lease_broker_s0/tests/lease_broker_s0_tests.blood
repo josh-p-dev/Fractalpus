@@ -1,0 +1,277 @@
+namespace lease_broker_s0
+
+test "disjoint exact grant and 250-agent scale" {
+    provide { std.sys.Host } {
+        let requested: Vec<LeaseInput> = Vec.with_capacity(250)
+        for i in 0..250 {
+            requested.push(LeaseInput {
+                holder_cid: "agent-$i"
+                globs: ["src/mod_$i/file_$i.py"]
+                lease_id: .Some("L$i")
+                priority: .Some(0i64)
+            })
+        }
+        let resp = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .None
+            requested_leases: .Some(requested)
+            case_insensitive: .Some(false)
+        })
+        assert(resp.ok)
+        assert(resp.backend == "blood_s0")
+        assert(resp.engine == "lease_broker_s0")
+        assert(resp.requested_count == 250)
+        assert(resp.granted_count == 250)
+        assert(resp.active_lease_count == 250)
+        assert(resp.conflict_count == 0)
+    }
+}
+
+test "exact and directory prefix conflicts and same-holder allowed" {
+    provide { std.sys.Host } {
+        let active: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "agent-1"
+                globs: ["src/core/app.py", "src/foo/"]
+                lease_id: .Some("L1")
+                priority: .Some(0i64)
+            }
+        ]
+        let requested: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "agent-2"
+                globs: ["./src\\core\\app.py"]
+                lease_id: .Some("L2")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "agent-3"
+                globs: ["src/foo/bar.py"]
+                lease_id: .Some("L3")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "agent-4"
+                globs: ["src/foo/sub/"]
+                lease_id: .Some("L4")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "agent-1"
+                globs: ["src/core/app.py", "src/foo/own.py"]
+                lease_id: .Some("L5")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "agent-5"
+                globs: ["src/foobar/ok.py"]
+                lease_id: .Some("L6")
+                priority: .None
+            }
+        ]
+        let resp = arbitrate_leases(ArbitrateRequest {
+            op: .Some("acquire_batch")
+            active_leases: .Some(active)
+            requested_leases: .Some(requested)
+            case_insensitive: .Some(false)
+        })
+        assert(!resp.ok)
+        assert(resp.requested_count == 5)
+        assert(resp.granted_count == 2)
+        assert(resp.active_lease_count == 3)
+        assert(resp.conflict_count == 3)
+        assert(resp.conflicts[0].conflict_kind == "exact")
+        assert(resp.conflicts[1].conflict_kind == "prefix")
+        assert(resp.conflicts[2].conflict_kind == "prefix")
+    }
+}
+
+test "reverse dir prefix request conflicts with active file" {
+    provide { std.sys.Host } {
+        let active: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "agent-1"
+                globs: ["src/pkg/mod.py"]
+                lease_id: .Some("L1")
+                priority: .None
+            }
+        ]
+        let requested: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "agent-2"
+                globs: ["src/pkg/"]
+                lease_id: .Some("L2")
+                priority: .None
+            }
+        ]
+        let resp = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .Some(active)
+            requested_leases: .Some(requested)
+            case_insensitive: .None
+        })
+        assert(!resp.ok)
+        assert(resp.granted_count == 0)
+        assert(resp.conflict_count == 1)
+        assert(resp.conflicts[0].conflict_kind == "prefix")
+        assert(resp.conflicts[0].witness_path == "src/pkg/mod.py")
+    }
+}
+
+test "wildcard overlap and disjoint globs" {
+    provide { std.sys.Host } {
+        let active: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "a"
+                globs: ["src/alpha/*.py"]
+                lease_id: .Some("L1")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "b"
+                globs: ["a/**/c.py"]
+                lease_id: .Some("L2")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "c"
+                globs: ["tests/test_?.py"]
+                lease_id: .Some("L3")
+                priority: .None
+            }
+        ]
+        let disjoint_req: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "d"
+                globs: ["src/beta/*.py"]
+                lease_id: .Some("L4")
+                priority: .None
+            }
+        ]
+        let r1 = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .Some(active.clone())
+            requested_leases: .Some(disjoint_req)
+            case_insensitive: .None
+        })
+        assert(r1.ok && r1.granted_count == 1 && r1.conflict_count == 0)
+
+        let overlap_req: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "e"
+                globs: ["src/alpha/test_*.py"]
+                lease_id: .Some("L5")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "f"
+                globs: ["a/b/c.py"]
+                lease_id: .Some("L6")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "g"
+                globs: ["tests/test_1.py"]
+                lease_id: .Some("L7")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "h"
+                globs: ["src/**"]
+                lease_id: .Some("L8")
+                priority: .None
+            }
+        ]
+        let r2 = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .Some(active)
+            requested_leases: .Some(overlap_req)
+            case_insensitive: .None
+        })
+        assert(!r2.ok && r2.granted_count == 0 && r2.conflict_count == 4)
+        assert(r2.conflicts[0].conflict_kind == "wildcard")
+        assert(r2.conflicts[1].conflict_kind == "wildcard")
+        assert(r2.conflicts[2].conflict_kind == "wildcard")
+        assert(r2.conflicts[3].conflict_kind == "wildcard")
+    }
+}
+
+test "case insensitive overlap and intra-batch conflict" {
+    provide { std.sys.Host } {
+        let requested: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "agent-1"
+                globs: ["SRC/Main.PY"]
+                lease_id: .Some("L1")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "agent-2"
+                globs: ["src/main.py"]
+                lease_id: .Some("L2")
+                priority: .None
+            }
+        ]
+        let r_cs = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .None
+            requested_leases: .Some(requested.clone())
+            case_insensitive: .Some(false)
+        })
+        assert(r_cs.ok && r_cs.granted_count == 2 && r_cs.conflict_count == 0)
+
+        let r_ci = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .None
+            requested_leases: .Some(requested)
+            case_insensitive: .Some(true)
+        })
+        assert(!r_ci.ok && r_ci.granted_count == 1 && r_ci.conflict_count == 1)
+    }
+}
+
+test "release removes only target holder leases" {
+    provide { std.sys.Host } {
+        let active: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "agent-1"
+                globs: ["src/a.py"]
+                lease_id: .Some("L1")
+                priority: .Some(1i64)
+            }
+            LeaseInput {
+                holder_cid: "agent-2"
+                globs: ["src/b.py"]
+                lease_id: .Some("L2")
+                priority: .Some(2i64)
+            }
+            LeaseInput {
+                holder_cid: "agent-1"
+                globs: ["src/c.py"]
+                lease_id: .Some("L3")
+                priority: .None
+            }
+        ]
+        let resp = release_leases(ReleaseRequest {
+            op: .Some("release")
+            active_leases: .Some(active)
+            holder_cid: "agent-1"
+        })
+        assert(resp.ok)
+        assert(resp.released_holder_cid == "agent-1")
+        assert(resp.released_count == 2)
+        assert(resp.active_lease_count == 1)
+        assert(resp.active_leases[0].holder_cid == "agent-2")
+        assert(resp.active_leases[0].lease_id == "L2")
+    }
+}
+
+test "cli version flag and invalid json fail closed" {
+    provide { std.sys.Host } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+
+        let rc_missing = run_cli_args(["--input", "does_not_exist_lease_broker_s0.json"])
+        assert(rc_missing == 1u8)
+    }
+}

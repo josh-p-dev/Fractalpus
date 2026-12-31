@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -83,7 +84,7 @@ def _load_sealed_receipts(
         except (OSError, ValueError) as exc:
             raise ValueError(f"invalid JSON receipt at {p}: {exc}") from exc
         if not isinstance(obj, Mapping):
-            raise ValueError(f"receipt must be a JSON object: {p}")
+            raise ValueError(f"receipt must be a JSON object: {p}")  # noqa: TRY004
         data = dict(obj)
         sealed = _is_receipt_sealed(data)
         rec_sha = str(data.get("head_sha") or "").strip() or None
@@ -107,30 +108,47 @@ def _load_sealed_receipts(
 
 def _eval_threshold(
     name: str,
-    measured: float | int | None,
+    measured: float | None,
     threshold: float,
     *,
     comparator: str,
 ) -> dict[str, Any]:
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(float(threshold))
+    ):
+        raise ValueError(f"invalid non-finite threshold for {name}: {threshold!r}")
+    thresh = float(threshold)
+    if comparator not in {">=", "<="}:
+        raise ValueError(f"unsupported comparator: {comparator}")
     if measured is None:
         return {
             "name": name,
             "measured": None,
-            "threshold": threshold,
+            "threshold": thresh,
             "comparator": comparator,
             "status": UNMEASURED,
         }
+    if (
+        isinstance(measured, bool)
+        or not isinstance(measured, (int, float))
+        or not math.isfinite(float(measured))
+    ):
+        return {
+            "name": name,
+            "measured": None,
+            "threshold": thresh,
+            "comparator": comparator,
+            "status": "FAIL",
+            "error": f"non-finite or non-numeric measured value: {measured!r}",
+        }
     val = float(measured)
-    if comparator == ">=":
-        passed = val >= threshold
-    elif comparator == "<=":
-        passed = val <= threshold
-    else:
-        raise ValueError(f"unsupported comparator: {comparator}")
+    passed = (val >= thresh) if comparator == ">=" else (val <= thresh)
     return {
         "name": name,
         "measured": val,
-        "threshold": threshold,
+        "threshold": thresh,
         "comparator": comparator,
         "status": "PASS" if passed else "FAIL",
     }
@@ -147,8 +165,9 @@ def evaluate_foom_thresholds(
     cfg = dict(DEFAULT_FOOM_THRESHOLDS)
     if thresholds:
         for k, v in thresholds.items():
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                cfg[str(k)] = float(v)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                raise ValueError(f"invalid threshold override for {k}: {v!r}")
+            cfg[str(k)] = float(v)
 
     cap = metrics.get("capability_ledger") if isinstance(metrics.get("capability_ledger"), Mapping) else {}
     wav = metrics.get("wave_scorecard") if isinstance(metrics.get("wave_scorecard"), Mapping) else {}

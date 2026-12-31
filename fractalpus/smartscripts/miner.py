@@ -141,7 +141,9 @@ def _sha256_text(text: str) -> str:
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically write JSON via temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    raw = (
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -205,7 +207,12 @@ def _compute_behavior_freedom(events_or_variants: Any) -> float:
     if _ext_compute_behavior_freedom is not None:
         try:
             val = _ext_compute_behavior_freedom(events_or_variants)
-            return float(max(0.0, min(1.0, val)))
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"behavior freedom must be finite, got {val!r}")
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise ValueError(f"behavior freedom must be finite, got {val!r}")
+            return float(max(0.0, min(1.0, fval)))
         except TypeError:
             pass
 
@@ -716,11 +723,22 @@ def mine_traces(
     tail_line_sha256 = prev_cursor.get("tail_line_sha256", "") if prev_cursor else ""
 
     if prev_cursor is not None:
-        prev_offset = int(prev_cursor.get("byte_offset", 0))
-        prev_inode = int(prev_cursor.get("inode", -1))
-        prev_head = str(prev_cursor.get("head_sha256", ""))
-        if (file_size >= prev_offset) and (inode == prev_inode or head_sha256 == prev_head):
-            byte_offset = prev_offset
+        raw_offset = prev_cursor.get("byte_offset", 0)
+        raw_inode = prev_cursor.get("inode", -1)
+        if (
+            type(raw_offset) is int
+            and raw_offset >= 0
+            and type(raw_inode) is int
+        ):
+            prev_offset = raw_offset
+            prev_inode = raw_inode
+            prev_head = str(prev_cursor.get("head_sha256", ""))
+            if (file_size >= prev_offset) and (inode == prev_inode or head_sha256 == prev_head):
+                byte_offset = prev_offset
+            else:
+                byte_offset = 0
+                tail_line_sha256 = ""
+                cursor_reset = True
         else:
             byte_offset = 0
             tail_line_sha256 = ""
@@ -888,7 +906,14 @@ def mine_traces(
             if "receipt_emitted" in jev_meta:
                 motif_record["jev_receipt_emitted"] = bool(jev_meta["receipt_emitted"])
             if jev_meta.get("latency_ms") is not None:
-                motif_record["jev_latency_ms"] = jev_meta["latency_ms"]
+                raw_lat = jev_meta["latency_ms"]
+                if (
+                    isinstance(raw_lat, (int, float))
+                    and not isinstance(raw_lat, bool)
+                    and math.isfinite(float(raw_lat))
+                    and float(raw_lat) >= 0.0
+                ):
+                    motif_record["jev_latency_ms"] = float(raw_lat)
         admitted_motifs.append(motif_record)
 
     motifs_store_path: str | None = None

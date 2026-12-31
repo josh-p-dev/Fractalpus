@@ -305,8 +305,8 @@ def _validate_unit_interval_float(value: Any, name: str) -> float:
             f"{name} must be a non-bool int or float in [0.0, 1.0], got {value!r}"
         )
     number = float(value)
-    if not (0.0 <= number <= 1.0):
-        raise ValueError(f"{name} must be in [0.0, 1.0], got {value!r}")
+    if not math.isfinite(number) or not (0.0 <= number <= 1.0):
+        raise ValueError(f"{name} must be finite and in [0.0, 1.0], got {value!r}")
     return number
 
 
@@ -375,7 +375,14 @@ def atomic_append_jsonl(path: Path | str, payload: dict[str, Any]) -> bool:
     global deferredWriteFailures
     target = Path(path)
     line_bytes = (
-        json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str) + "\n"
+        json.dumps(
+            payload,
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+            default=str,
+        )
+        + "\n"
     ).encode("utf-8")
 
     try:
@@ -1266,6 +1273,15 @@ class TrajectoryRecorder:
         argv_list = [str(a) for a in argv]
         if not argv_list:
             raise ValueError("run_shell requires a non-empty argv sequence")
+        timeout_val = _validate_finite_non_negative_float(timeout_s, "timeout_s")
+        if timeout_val <= 0.0:
+            raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
+        expected_exit_code_int = _validate_exact_int(
+            expected_exit_code, "expected_exit_code"
+        )
+        tokens_used_int = _validate_exact_int(
+            tokens_used, "tokens_used", min_value=0
+        )
         started_utc = _utc_now_iso()
         t0 = time.perf_counter()
         stdout = ""
@@ -1304,7 +1320,7 @@ class TrajectoryRecorder:
             exit_code = -1
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         ended_utc = _utc_now_iso()
-        succeeded = exit_code == expected_exit_code
+        succeeded = exit_code == expected_exit_code_int
         if output_parser is not None:
             try:
                 parsed = output_parser(stdout)
@@ -1314,7 +1330,7 @@ class TrajectoryRecorder:
                 parsed_outputs = {"parse_error": str(parse_exc)}
                 succeeded = False
 
-        params: dict[str, Any] = {"argv": argv_list, "timeout_s": float(timeout_s)}
+        params: dict[str, Any] = {"argv": argv_list, "timeout_s": timeout_val}
         if cwd is not None:
             params["cwd"] = str(cwd)
 
@@ -1325,7 +1341,7 @@ class TrajectoryRecorder:
             action=action or argv_list[0],
             params=params,
             exit_code=exit_code,
-            expected_exit_code=int(expected_exit_code),
+            expected_exit_code=expected_exit_code_int,
             started_at_utc=started_utc,
             ended_at_utc=ended_utc,
             latency_ms=latency_ms,
@@ -1333,7 +1349,7 @@ class TrajectoryRecorder:
             stderr=stderr,
             stdout_sha256=_sha256_text(stdout),
             outputs=parsed_outputs,
-            tokens_used=int(tokens_used),
+            tokens_used=tokens_used_int,
             succeeded=succeeded,
             attempt=1,
         )
@@ -1402,6 +1418,9 @@ class TrajectoryRecorder:
         latency_ms: float = 0.0,
         tokens_used: int = 0,
     ) -> RecordedStep:
+        exit_code_int = _validate_exact_int(exit_code, "exit_code")
+        latency_val = _validate_finite_non_negative_float(latency_ms, "latency_ms")
+        tokens_val = _validate_exact_int(tokens_used, "tokens_used", min_value=0)
         now = _utc_now_iso()
         out = copy.deepcopy(outputs) if outputs is not None else {}
         stdout = json.dumps(out, sort_keys=True, default=str) if out else ""
@@ -1411,17 +1430,17 @@ class TrajectoryRecorder:
             modality="ghost_hands",
             action=str(action),
             params=copy.deepcopy(params),
-            exit_code=int(exit_code),
+            exit_code=exit_code_int,
             expected_exit_code=0,
             started_at_utc=now,
             ended_at_utc=now,
-            latency_ms=float(latency_ms),
+            latency_ms=latency_val,
             stdout=stdout,
             stderr="",
             stdout_sha256=_sha256_text(stdout),
             outputs=out,
-            tokens_used=int(tokens_used),
-            succeeded=int(exit_code) == 0,
+            tokens_used=tokens_val,
+            succeeded=exit_code_int == 0,
             attempt=1,
         )
         self.steps.append(step)
@@ -1956,7 +1975,10 @@ class TrajectoryRecorder:
         if total_latency_ms is None:
             computed_latency_ms = round((time.perf_counter() - self._start_perf) * 1000.0, 3)
         else:
-            computed_latency_ms = round(max(0.0, float(total_latency_ms)), 3)
+            computed_latency_ms = round(
+                _validate_finite_non_negative_float(total_latency_ms, "total_latency_ms"),
+                3,
+            )
         total_tokens = sum(int(s.tokens_used) for s in self.steps)
 
         assertions = [s for s in self.steps if s.step_kind == "assertion"]
@@ -2051,7 +2073,7 @@ def _save_session_data(
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(redacted, fh, indent=2, sort_keys=True, default=str)
+            json.dump(redacted, fh, indent=2, sort_keys=True, allow_nan=False, default=str)
             fh.flush()
             try:
                 os.fsync(fh.fileno())

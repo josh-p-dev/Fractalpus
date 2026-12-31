@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from typing import Any
 
 from ._common import (
@@ -29,9 +30,24 @@ def _parse_positive_int(raw: Any) -> int | None:
     return None
 
 
+def _parse_json_dict_list(raw: str, *, label: str) -> list[dict[str, Any]]:
+    try:
+        parsed = json.loads(raw or "[]")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON for {label}: {exc}") from exc
+    if not isinstance(parsed, list):
+        raise TypeError(f"{label} must be a JSON list, got {type(parsed).__name__}")
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise TypeError(
+                f"{label}[{idx}] must be a dict, got {type(item).__name__}"
+            )
+    return parsed
+
+
 def format_pr_closes_lines(
     root_issue: int,
-    sub_issues: list[dict[str, Any]],
+    sub_issues: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
     *,
     include_closed: bool = False,
     keyword: str = "Closes",
@@ -41,6 +57,12 @@ def format_pr_closes_lines(
     """Format PR closing-keyword references for a root issue and its sub-issues."""
     if isinstance(root_issue, bool) or not isinstance(root_issue, int) or root_issue <= 0:
         raise ValueError(f"root_issue must be a positive integer, got {root_issue!r}")
+    if not isinstance(repo, str):
+        raise TypeError(f"repo must be a str, got {type(repo).__name__}")
+    if sub_issues is not None and not isinstance(sub_issues, (list, tuple)):
+        raise ValueError(
+            f"sub_issues must be a list, tuple, or None, got {type(sub_issues).__name__}"
+        )
     keyword_map = {kw.lower(): kw for kw in VALID_CLOSING_KEYWORDS}
     canonical_keyword = keyword_map.get(str(keyword or "").strip().lower())
     if canonical_keyword is None:
@@ -57,7 +79,7 @@ def format_pr_closes_lines(
     open_sub_issues: list[int] = []
     closed_sub_issues: list[int] = []
     seen: set[int] = {root_num}
-    for entry in sub_issues or []:
+    for entry in sub_issues or ():
         if not isinstance(entry, dict):
             continue
         num = _parse_positive_int(entry.get("number"))
@@ -150,6 +172,9 @@ def _fetch_audit_data(
     merged_limit: int = 100,
     use_cursor_pagination: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    if isinstance(merged_limit, bool) or not isinstance(merged_limit, int) or merged_limit <= 0:
+        raise ValueError(f"merged_limit must be a positive integer, got {merged_limit!r}")
+
     from .graphql_fetch import fetch_paginated_issues
     from .subissues import _enrich_native_parent_links
 
@@ -159,11 +184,12 @@ def _fetch_audit_data(
     _parse_paginated = _facade_attr("_parse_paginated_json_list", _parse_paginated_json_list)
 
     def _list_issues() -> list[dict[str, Any]]:
-        return json.loads(
+        return _parse_json_dict_list(
             _run_gh([
                 "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
                 "--json", "number,title,body,labels,state,createdAt,updatedAt,url",
-            ]) or "[]"
+            ]),
+            label="issues",
         )
 
     if use_cursor_pagination:
@@ -180,21 +206,23 @@ def _fetch_audit_data(
                 issues = _enrich_links(repo, issues)
         else:
             issues = _enrich_links(repo, issues)
-    open_prs = json.loads(
+    open_prs = _parse_json_dict_list(
         _run_gh([
             "pr", "list", "-R", repo, "--state", "open", "--limit", "100",
             "--json", "number,title,body,headRefName,url,closingIssuesReferences",
-        ]) or "[]"
+        ]),
+        label="open_prs",
     )
     if len(open_prs) >= 100:
         open_prs = _parse_paginated(
             _run_gh(["api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100"])
         )
-    merged_prs = json.loads(
+    merged_prs = _parse_json_dict_list(
         _run_gh([
             "pr", "list", "-R", repo, "--state", "merged", "--limit", str(merged_limit),
             "--json", "number,title,body,mergedAt,url,closingIssuesReferences",
-        ]) or "[]"
+        ]),
+        label="merged_prs",
     )
     return issues, open_prs, merged_prs
 
@@ -203,8 +231,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
     from .drift_analysis import analyze_board_drift
     from .drift_helpers import load_ops_shift_cards, render_board_audit_markdown
 
-    if args.stale_hours < 0:
-        raise ValueError(f"--stale-hours must be >= 0, got {args.stale_hours!r}")
+    stale_hours = args.stale_hours
+    if (
+        isinstance(stale_hours, bool)
+        or not isinstance(stale_hours, (int, float))
+        or not math.isfinite(stale_hours)
+        or stale_hours < 0
+    ):
+        raise ValueError(
+            f"--stale-hours must be a finite non-negative number, got {stale_hours!r}"
+        )
 
     _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
     _fetch_data = _facade_attr("_fetch_audit_data", _fetch_audit_data)

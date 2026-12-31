@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import os
 import pathlib
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -574,9 +576,32 @@ def cmd_status(args: argparse.Namespace) -> int:
     only_active = bool(getattr(args, "only_active", False))
     include_retired = False if only_active else bool(getattr(args, "include_retired", False) or getattr(args, "all", False))
     max_age_arg = getattr(args, "max_age_hours", 24.0)
-    max_age_hours: float | None = None if include_retired else (float(max_age_arg) if max_age_arg is not None else 24.0)
+    max_age_hours: float | None = None
+    if not include_retired:
+        if max_age_arg is None:
+            max_age_hours = 24.0
+        else:
+            try:
+                parsed_max_age = float(max_age_arg)
+            except (TypeError, ValueError):
+                print(
+                    f"ERROR: invalid --max-age-hours {max_age_arg!r}; must be a finite number >= 0",
+                    file=sys.stderr,
+                )
+                return 2
+            if not math.isfinite(parsed_max_age) or parsed_max_age < 0.0:
+                print(
+                    f"ERROR: invalid --max-age-hours {max_age_arg!r}; must be a finite number >= 0",
+                    file=sys.stderr,
+                )
+                return 2
+            max_age_hours = parsed_max_age
     if manifest_paths:
-        manifest = _load_and_merge_manifests(manifest_paths)
+        try:
+            manifest = _load_and_merge_manifests(manifest_paths)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"ERROR: failed to load manifest(s): {exc}", file=sys.stderr)
+            return 2
     else:
         manifest = {"conversations": []}
     repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
@@ -640,7 +665,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
     ).strip()
     try:
-        status_budget_s = max(0.2, float(os.environ.get("FRACTALPUS_STATUS_TIMEOUT_S", "1.5")))
+        raw_budget_s = float(os.environ.get("FRACTALPUS_STATUS_TIMEOUT_S", "1.5"))
+        status_budget_s = max(0.2, raw_budget_s) if (math.isfinite(raw_budget_s) and raw_budget_s > 0.0) else 1.5
     except (TypeError, ValueError):
         status_budget_s = 1.5
     status_deadline = time.monotonic() + status_budget_s
@@ -807,6 +833,7 @@ def _summarize_status_rows(
             unresolved_n += 1
         else:
             active_n += 1
+    safe_elapsed_ms = elapsed_ms if (math.isfinite(elapsed_ms) and elapsed_ms >= 0.0) else 0.0
     return {
         "total": len(rows),
         "active": active_n,
@@ -815,7 +842,7 @@ def _summarize_status_rows(
         "retired": retired_n,
         "unresolved": unresolved_n,
         "by_level": by_level,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": safe_elapsed_ms,
         "control_plane": {
             "budget_ledger": ob.get_budget_ledger_summary(),
             "circuit_breakers": ob.get_cs_circuit_summary(),

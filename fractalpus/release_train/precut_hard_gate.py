@@ -165,6 +165,26 @@ def _dedupe_preserve_order(items: Sequence[str]) -> list[str]:
     return out
 
 
+def _is_valid_native_s0_receipt(parsed: Mapping[str, Any]) -> bool:
+    """Strictly validate required fields, types, and logical consistency from native S0."""
+    ok_val = parsed.get("ok")
+    verdict = parsed.get("verdict")
+    corrupted_count = parsed.get("corrupted_count")
+    version_ok = parsed.get("version_ok")
+    if not (
+        isinstance(ok_val, bool)
+        and isinstance(version_ok, bool)
+        and isinstance(corrupted_count, int)
+        and not isinstance(corrupted_count, bool)
+        and corrupted_count >= 0
+        and verdict in ("pass", "block")
+    ):
+        return False
+    if ok_val != (verdict == "pass"):
+        return False
+    return not (ok_val and (not version_ok or corrupted_count != 0))
+
+
 def _elapsed_ms(start_ns: int) -> float:
     return round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
 
@@ -206,17 +226,23 @@ def verify_precut_invariants_s0(
                 )
                 if proc.returncode == 0:
                     parsed = json.loads((proc.stdout or "").strip())
-                    if isinstance(parsed, dict):
+                    if isinstance(parsed, dict) and _is_valid_native_s0_receipt(parsed):
                         parsed["used_native"] = True
                         parsed["fallback_reason"] = ""
                         return parsed
-                    fallback_reason = "native_non_object_json"
+                    fallback_reason = (
+                        "native_invalid_schema"
+                        if isinstance(parsed, dict)
+                        else "native_non_object_json"
+                    )
                 else:
                     fallback_reason = f"native_exit_{proc.returncode}"
             except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
                 fallback_reason = f"native_exec_error:{type(exc).__name__}"
 
-    version_ok = bool(expected_version) and expected_version == actual_version
+    exp_ver = expected_version.strip() if isinstance(expected_version, str) else ""
+    act_ver = actual_version.strip() if isinstance(actual_version, str) else ""
+    version_ok = bool(exp_ver) and exp_ver == act_ver
     corrupted_files: list[dict[str, str]] = []
     manifest_entries: list[tuple[str, str]] = []
     errors: list[str] = []
@@ -277,9 +303,11 @@ def scan_nul_canary(scan_roots: Sequence[str | Path]) -> dict[str, Any]:
 
     scanned_files: set[Path] = set()
     corrupted_by_path: dict[str, str] = {}
+    missing_roots: list[str] = []
 
     for root in resolved_roots:
         if not root.exists():
+            missing_roots.append(str(root))
             continue
 
         if root.is_file():
@@ -331,6 +359,7 @@ def scan_nul_canary(scan_roots: Sequence[str | Path]) -> dict[str, Any]:
 
     return {
         "scanned_roots": [str(r) for r in resolved_roots],
+        "missing_roots": missing_roots,
         "scanned_files": len(scanned_files),
         "corrupted_count": len(corrupted_files),
         "corrupted_files": corrupted_files,
@@ -487,7 +516,51 @@ def _run_nul_byte_canary_check(
                 roots.append(Path(plugin_dir).resolve())
 
         result = scan_nul_canary(roots)
-        corrupted_count = int(result.get("corrupted_count", 0))
+        missing_roots = list(result.get("missing_roots") or [])
+        if missing_roots:
+            return PrecutCheckResult(
+                name=name,
+                passed=False,
+                status="block",
+                elapsed_ms=_elapsed_ms(start_ns),
+                summary=f"NUL-byte canary blocked ({len(missing_roots)} missing scan root(s))",
+                details=result,
+                remediation=[
+                    f"Ensure scan root exists before running pre-cut gate: {root}"
+                    for root in missing_roots
+                ],
+            )
+        raw_corrupted_count = result.get("corrupted_count")
+        s0_receipt = result.get("s0_receipt")
+        if (
+            isinstance(raw_corrupted_count, bool)
+            or not isinstance(raw_corrupted_count, int)
+            or raw_corrupted_count < 0
+        ):
+            return PrecutCheckResult(
+                name=name,
+                passed=False,
+                status="block",
+                elapsed_ms=_elapsed_ms(start_ns),
+                summary="NUL-byte canary blocked (missing or invalid corrupted_count)",
+                details=result,
+                remediation=[
+                    f"Run `fractalpus doctor-repair-nul --root {repo_root}` after resolving the scan error.",
+                ],
+            )
+        if not isinstance(s0_receipt, Mapping) or s0_receipt.get("ok") is not True:
+            return PrecutCheckResult(
+                name=name,
+                passed=False,
+                status="block",
+                elapsed_ms=_elapsed_ms(start_ns),
+                summary="NUL-byte canary blocked (S0 receipt missing or failed)",
+                details=result,
+                remediation=[
+                    f"Run `fractalpus doctor-repair-nul --root {repo_root}` to inspect unreadable or corrupted files.",
+                ],
+            )
+        corrupted_count = raw_corrupted_count
         if corrupted_count == 0:
             return PrecutCheckResult(
                 name=name,
@@ -550,10 +623,11 @@ def _run_continuous_e2e_benchmark_check(
             repo_root=repo_root,
             require_live=require_live_benchmark,
         )
+        passed = report.passed is True
         return PrecutCheckResult(
             name=name,
-            passed=report.passed,
-            status="pass" if report.passed else "block",
+            passed=passed,
+            status="pass" if passed else "block",
             elapsed_ms=_elapsed_ms(start_ns),
             summary=report.summary,
             details=report.to_dict(),

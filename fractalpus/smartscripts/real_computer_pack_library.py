@@ -20,6 +20,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -423,10 +424,26 @@ def _collect_strings(value: Any, out: list[str]) -> None:
             _collect_strings(item, out)
 
 
+def _find_non_finite_paths(value: Any, path: str, out: list[str]) -> None:
+    if isinstance(value, bool):
+        return
+    if isinstance(value, float) and not math.isfinite(value):
+        out.append(f"{path}={value!r}")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _find_non_finite_paths(v, f"{path}.{k}", out)
+    elif isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            _find_non_finite_paths(item, f"{path}[{i}]", out)
+
+
 def validate_canon_law_1_step_purity(
     steps: Sequence[SmartScriptStep | dict[str, Any]],
 ) -> tuple[bool, list[str]]:
     """Validate that all steps obey Canon Law 1 (genuine OS hardware input, zero hollowing)."""
+    if not isinstance(steps, Sequence) or isinstance(steps, (str, bytes, bytearray)):
+        return False, [f"steps must be a sequence of steps, got {type(steps).__name__}"]
+
     violations: list[str] = []
 
     for idx, raw_step in enumerate(steps):
@@ -435,18 +452,43 @@ def validate_canon_law_1_step_purity(
             step_kind = str(raw_step.step_kind or "").strip().lower()
             modality = str(raw_step.modality or "").strip().lower()
             action = str(raw_step.action or "")
-            params: Any = raw_step.params if isinstance(raw_step.params, dict) else {}
+            if isinstance(raw_step.params, dict):
+                params: dict[str, Any] = raw_step.params
+            else:
+                violations.append(
+                    f"step[{step_index}]: params must be a dict, got {type(raw_step.params).__name__}"
+                )
+                params = {}
         elif isinstance(raw_step, dict):
-            step_index = int(raw_step.get("step_index", idx))
+            raw_idx = raw_step.get("step_index", idx)
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                violations.append(
+                    f"step[{idx}]: step_index must be an int, got {type(raw_idx).__name__}"
+                )
+                step_index = idx
+            else:
+                step_index = raw_idx
             step_kind = str(raw_step.get("step_kind", "")).strip().lower()
             modality = str(raw_step.get("modality", "")).strip().lower()
             action = str(raw_step.get("action", ""))
-            params = raw_step.get("params", {})
-            if not isinstance(params, dict):
+            raw_params = raw_step.get("params", {})
+            if isinstance(raw_params, dict):
+                params = raw_params
+            else:
+                violations.append(
+                    f"step[{step_index}]: params must be a dict, got {type(raw_params).__name__}"
+                )
                 params = {}
         else:
             violations.append(f"step[{idx}]: unsupported step type {type(raw_step).__name__}")
             continue
+
+        non_finite: list[str] = []
+        _find_non_finite_paths(params, f"step[{step_index}].params", non_finite)
+        if non_finite:
+            violations.append(
+                f"step[{step_index}]: non-finite numeric value(s): {', '.join(non_finite)}"
+            )
 
         surface = (
             str(raw_step.get("surface", "")).strip().lower()
@@ -521,9 +563,11 @@ def scrub_pack_payload(payload: Any) -> Any:
 
 def compute_pack_seal_sha256(payload: dict[str, Any]) -> str:
     """Compute deterministic SHA-256 hex digest over canonical scrubbed JSON excluding pack_seal_sha256."""
+    if not isinstance(payload, dict):
+        raise TypeError(f"payload must be a dict, got {type(payload).__name__}")
     filtered = {k: v for k, v in payload.items() if k != "pack_seal_sha256"}
     scrubbed = scrub_pack_payload(filtered)
-    canonical = json.dumps(scrubbed, sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(scrubbed, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return _sha256_hex(canonical)
 
 
@@ -544,7 +588,10 @@ def verify_sealed_pack_manifest(
     if not isinstance(manifest_sha, str) or not manifest_sha.strip():
         return False, "missing or empty manifest_sha256"
 
-    expected_seal = compute_pack_seal_sha256(manifest_payload)
+    try:
+        expected_seal = compute_pack_seal_sha256(manifest_payload)
+    except (TypeError, ValueError) as exc:
+        return False, f"invalid manifest payload for sealing: {exc}"
     if pack_seal != expected_seal:
         return False, "pack_seal_sha256 mismatch (tampered or unsealed payload)"
 
@@ -552,6 +599,9 @@ def verify_sealed_pack_manifest(
         manifest = SmartScriptManifest.from_dict(manifest_payload)
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         return False, f"invalid manifest schema: {exc}"
+
+    if not isinstance(manifest.skill_id, str) or not manifest.skill_id.strip():
+        return False, "missing or empty skill_id"
 
     if manifest.compute_sha256() != manifest.manifest_sha256:
         return False, "manifest_sha256 mismatch"
@@ -613,8 +663,12 @@ def build_real_computer_pack_manifest(
     version: int = 1,
 ) -> tuple[SmartScriptManifest, str]:
     """Build and SHA-256-seal a ``SmartScriptManifest`` and its generated Python script."""
+    if not isinstance(skill_id, str) or not skill_id.strip():
+        raise ValueError("skill_id must be a non-empty string")
     if skill_id not in REAL_COMPUTER_PACK_SPECS:
         raise ValueError(f"Unknown real-computer pack skill_id: {skill_id}")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ValueError(f"version must be a positive int, got {version!r}")
 
     spec = REAL_COMPUTER_PACK_SPECS[skill_id]
     scrubbed_steps = [
@@ -666,15 +720,28 @@ def materialize_real_computer_packs(
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Idempotently materialize SHA-256-sealed real-computer SmartScript packs into *store_dir*."""
+    if isinstance(store_dir, str):
+        if not store_dir.strip():
+            raise ValueError("store_dir must not be empty or whitespace")
+    elif not isinstance(store_dir, Path):
+        raise TypeError(f"store_dir must be a Path or str, got {type(store_dir).__name__}")
+    if not isinstance(overwrite, bool):
+        raise TypeError(f"overwrite must be a bool, got {type(overwrite).__name__}")
     base_store = Path(store_dir)
 
     if skill_ids is None:
         target_ids = list(REAL_COMPUTER_PACK_IDS)
     else:
+        if not isinstance(skill_ids, Sequence) or isinstance(skill_ids, (str, bytes, bytearray)):
+            raise TypeError(
+                f"skill_ids must be a sequence of strings, got {type(skill_ids).__name__}"
+            )
         target_ids = []
         seen: set[str] = set()
         for raw_id in skill_ids:
-            sid = str(raw_id).strip()
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise ValueError(f"skill_id must be a non-empty string, got {raw_id!r}")
+            sid = raw_id.strip()
             if sid not in REAL_COMPUTER_PACK_SPECS:
                 raise ValueError(f"Unknown real-computer pack skill_id: {sid}")
             if sid not in seen:

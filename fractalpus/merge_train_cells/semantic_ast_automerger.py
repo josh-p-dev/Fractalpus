@@ -70,7 +70,7 @@ def _emit_merge_decision_effect(
         "producer_id": ORGAN_ID,
         "claimed_state": "EFFECTIVE" if merged else "INVOKED",
         "provenance": "live_execution",
-        "crash_count": 0 if merged else 1,
+        "crash_count": 0,
         "behavioral_delta": {
             "changed": bool(merged),
             "before": f"conflicts={len(conflicts)}",
@@ -166,6 +166,14 @@ def semantic_ast_merge_python(
     emit_telemetry: bool = True,
 ) -> SemanticMergeResult:
     """Perform a deterministic, fail-closed 3-way semantic Python AST merge."""
+    type_errors = tuple(
+        f"invalid_input_type:{label}:{type(src).__name__}"
+        for label, src in (("base", base), ("ours", ours), ("theirs", theirs))
+        if not isinstance(src, str)
+    )
+    if type_errors:
+        return _fail_result(type_errors, file_path=file_path, ops_dir=ops_dir, emit_telemetry=emit_telemetry)
+
     parsed_base, err_b = _parse_module("base", base, file_path)
     parsed_ours, err_o = _parse_module("ours", ours, file_path)
     parsed_theirs, err_t = _parse_module("theirs", theirs, file_path)

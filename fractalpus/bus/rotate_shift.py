@@ -14,6 +14,18 @@ from fractalpus.bus.directory import (
 )
 
 TERMINAL_CHILD_STATUSES = frozenset({"archived", "retired", "closed"})
+_PROTECTED_NEW_CARD_KEYS = frozenset({"conversation_id", "rotated_from"})
+
+
+def _validate_cid(value: str, label: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{label} must be a non-empty string")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must be a non-empty string")
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise ValueError(f"{label} must not contain path-traversal characters")
+    return cleaned
 
 
 def _utc_now_iso() -> str:
@@ -133,7 +145,10 @@ def render_shift_handoff_markdown(snapshot: dict[str, Any]) -> str:
     )
 
 
-def _restore_backups(backups: dict[pathlib.Path, bytes | None]) -> None:
+def _restore_backups(
+    backups: dict[pathlib.Path, bytes | None],
+) -> list[tuple[pathlib.Path, Exception]]:
+    errors: list[tuple[pathlib.Path, Exception]] = []
     for path, previous in backups.items():
         try:
             if previous is None:
@@ -156,8 +171,9 @@ def _restore_backups(backups: dict[pathlib.Path, bytes | None]) -> None:
                     if os.path.exists(tmp_name):
                         os.unlink(tmp_name)
                     raise
-        except OSError:
-            continue
+        except Exception as exc:  # noqa: BLE001 - best-effort rollback must restore all remaining files
+            errors.append((path, exc))
+    return errors
 
 
 def rotate_shift(
@@ -177,10 +193,14 @@ def rotate_shift(
     and registers a forwarding alias in ``fractalpus/bus/directory.py``.
     On any exception, all modified and newly created files are rolled back.
     """
-    if not old_cid or not new_cid:
-        raise ValueError("old_cid and new_cid must be non-empty strings")
+    old_cid = _validate_cid(old_cid, "old_cid")
+    new_cid = _validate_cid(new_cid, "new_cid")
     if old_cid == new_cid:
         raise ValueError("old_cid and new_cid must differ")
+    if handoff_capsule is not None and not isinstance(handoff_capsule, dict):
+        raise TypeError("handoff_capsule must be a dict or None")
+    if new_card_overrides is not None and not isinstance(new_card_overrides, dict):
+        raise TypeError("new_card_overrides must be a dict or None")
 
     shifts_path = pathlib.Path(shifts_dir)
     found = _find_card_by_cid(shifts_path, old_cid)
@@ -190,6 +210,10 @@ def rotate_shift(
 
     out_dir = pathlib.Path(handoff_dir) if handoff_dir is not None else shifts_path
     new_card_path = shifts_path / f"{new_cid}.json"
+    if new_card_path.exists():
+        raise FileExistsError(
+            f"Shift card already exists for new_cid={new_cid!r}: {new_card_path}"
+        )
     handoff_json_path = out_dir / "SHIFT_HANDOFF.json"
     handoff_md_path = out_dir / "SHIFT_HANDOFF.md"
     alias_path = shifts_path / FORWARDING_ALIASES_FILENAME
@@ -248,7 +272,9 @@ def rotate_shift(
         if "goal_mode" in old_card:
             new_card["goal_mode"] = old_card["goal_mode"]
         if new_card_overrides:
-            new_card.update(new_card_overrides)
+            for key, val in new_card_overrides.items():
+                if key not in _PROTECTED_NEW_CARD_KEYS:
+                    new_card[key] = val
 
         _atomic_write_json(old_card_path, updated_old)
         _atomic_write_json(new_card_path, new_card)
@@ -261,8 +287,11 @@ def rotate_shift(
         _atomic_write_json(handoff_json_path, snapshot)
         _atomic_write_text(handoff_md_path, handoff_md)
         alias_result = register_forwarding_alias(shifts_path, old_cid, new_cid)
-    except BaseException:
-        _restore_backups(backups)
+    except BaseException as exc:
+        rollback_errors = _restore_backups(backups)
+        if rollback_errors and hasattr(exc, "add_note"):
+            details = "; ".join(f"{path}: {err}" for path, err in rollback_errors)
+            exc.add_note(f"rollback errors during rotate_shift: {details}")
         raise
 
     return {

@@ -32,6 +32,9 @@ from fractalpus.rsi.proof_receipt import (
     render_proof_receipt_markdown,
     verify_proof_receipt_digest,
 )
+from fractalpus.rsi.native_scar_cluster_bridge import (
+    cluster_scars as _cluster_scars_s0,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 EXIT_OK = 0
@@ -55,6 +58,15 @@ _MUTATING_COMMANDS = frozenset(
         "retire-audit",
     }
 )
+
+
+def cluster_scars_via_s0(
+    scars: Sequence[Mapping[str, Any] | str],
+    *,
+    force_python: bool = False,
+) -> dict[str, Any]:
+    """Cluster RSI scar entries through the Pure-Blood S0 bridge (with fallback)."""
+    return _cluster_scars_s0(scars, force_python=force_python)
 
 
 def _emit_rsi_decision_effect(

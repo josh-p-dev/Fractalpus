@@ -803,7 +803,26 @@ def _normalize_step_spec(item: Any, default_id: str) -> dict[str, Any]:
         pack_id = str(item.get("pack_id") or item.get("uses") or "").strip()
         if not pack_id:
             raise ComposerError(f"Step {default_id!r} missing 'pack_id' or 'uses'")
-        node_id = str(item.get("id") or item.get("node_id") or default_id).strip()
+        raw_node_id = item.get("id") if "id" in item else item.get("node_id")
+        if raw_node_id is not None:
+            if not isinstance(raw_node_id, str) or not raw_node_id.strip():
+                raise ComposerError(
+                    f"Step {default_id!r} has invalid/empty node id: {raw_node_id!r}"
+                )
+            node_id = raw_node_id.strip()
+        else:
+            node_id = str(default_id).strip()
+        if not node_id:
+            raise ComposerError(f"Step {default_id!r} resolved to an empty node id")
+        raw_deps = item.get("depends_on")
+        if raw_deps is not None:
+            if isinstance(raw_deps, (str, bytes)) or not isinstance(raw_deps, Sequence):
+                raise ComposerError(
+                    f"Step {node_id!r} field 'depends_on' must be a sequence of node ids"
+                )
+            depends_on = [str(d).strip() for d in raw_deps]
+        else:
+            depends_on = []
         return {
             "id": node_id,
             "pack_id": pack_id,
@@ -812,18 +831,53 @@ def _normalize_step_spec(item: Any, default_id: str) -> dict[str, Any]:
             "when": item.get("when"),
             "consumes": item.get("consumes"),
             "produces": item.get("produces"),
-            "depends_on": list(item.get("depends_on") or []),
+            "depends_on": depends_on,
         }
     raise ComposerError(f"Unsupported step specification: {type(item).__name__}")
 
 
+def _ensure_unique_node_ids(steps: Sequence[Mapping[str, Any]]) -> list[str]:
+    node_ids: list[str] = []
+    seen: set[str] = set()
+    for step in steps:
+        nid = str(step.get("id") or "").strip()
+        if not nid:
+            raise ComposerError("Composition step must have a non-empty node id")
+        if nid in seen:
+            raise ComposerError(f"Duplicate node id {nid!r} in composition graph")
+        seen.add(nid)
+        node_ids.append(nid)
+    return node_ids
+
+
 def _build_layers_from_edges(node_ids: list[str], edges: Sequence[dict[str, Any]]) -> list[list[str]]:
+    seen_ids: set[str] = set()
+    for nid in node_ids:
+        if not nid:
+            raise ComposerError("Composition node id must be non-empty")
+        if nid in seen_ids:
+            raise ComposerError(f"Duplicate node id {nid!r} in composition graph")
+        seen_ids.add(nid)
     deps: dict[str, set[str]] = {nid: set() for nid in node_ids}
     node_set = set(node_ids)
     for edge in edges:
-        src = str(edge.get("from_node") or "")
-        dst = str(edge.get("to_node") or "")
-        if src in node_set and dst in node_set and src != dst:
+        if not isinstance(edge, Mapping):
+            raise ComposerError(f"Edge specification must be a mapping, got {type(edge).__name__}")
+        src = str(edge.get("from_node") or "").strip()
+        dst = str(edge.get("to_node") or "").strip()
+        if src == dst and src:
+            raise CompositionCycleError(
+                f"Composition graph contains a self-loop cycle on node {src!r}"
+            )
+        if src and src != "__input__" and src not in node_set:
+            raise ComposerError(
+                f"Edge references unknown source/dependency node {src!r} (target={dst!r})"
+            )
+        if dst and dst not in node_set:
+            raise ComposerError(
+                f"Edge references unknown target node {dst!r} (source={src!r})"
+            )
+        if src in node_set and dst in node_set:
             deps[dst].add(src)
     sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter(deps)
     try:
@@ -987,6 +1041,7 @@ def _compile_spec(
         if not isinstance(raw_pipe, Sequence) or isinstance(raw_pipe, (str, bytes)) or not raw_pipe:
             raise ComposerError("'pipe' must be a non-empty list of steps or pack_ids")
         steps = [_normalize_step_spec(item, f"step_{idx}") for idx, item in enumerate(raw_pipe)]
+        _ensure_unique_node_ids(steps)
         edges: list[dict[str, Any]] = []
         layers = [[s["id"]] for s in steps]
         plan_id = str(spec.get("plan_id") or spec.get("id") or "pipe")
@@ -1009,6 +1064,7 @@ def _compile_spec(
             join_step = _normalize_step_spec(raw_fanout["join"], "join")
             steps.append(join_step)
             layers.append([join_step["id"]])
+        _ensure_unique_node_ids(steps)
         plan_id = str(spec.get("plan_id") or spec.get("id") or "fanout")
         return plan_id, "fanout_join", steps, [], layers
 
@@ -1016,9 +1072,20 @@ def _compile_spec(
     raw_nodes = spec.get("nodes") if "nodes" in spec else spec.get("steps")
     if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes)):
         steps = [_normalize_step_spec(item, f"node_{idx}") for idx, item in enumerate(raw_nodes)]
-        raw_edges = spec.get("edges") or []
-        edges = [dict(e) if isinstance(e, Mapping) else e.to_dict() for e in raw_edges]
-        node_ids = [s["id"] for s in steps]
+        node_ids = _ensure_unique_node_ids(steps)
+        raw_edges = spec.get("edges")
+        if raw_edges is None:
+            raw_edges = []
+        elif isinstance(raw_edges, (str, bytes)) or not isinstance(raw_edges, Sequence):
+            raise ComposerError("'edges' must be a sequence of edge mappings")
+        edges = []
+        for e in raw_edges:
+            if isinstance(e, Mapping):
+                edges.append(dict(e))
+            elif hasattr(e, "to_dict") and callable(e.to_dict):
+                edges.append(e.to_dict())
+            else:
+                raise ComposerError(f"Unsupported edge specification type: {type(e).__name__}")
         # Convert any depends_on references into ordering edges if no explicit edges cover them.
         if not edges:
             for s in steps:
@@ -1032,7 +1099,7 @@ def _compile_spec(
                             "schema_type": "Any",
                         }
                     )
-        # Always validate acyclicity even if layers were precomputed.
+        # Always validate acyclicity, self-loops, duplicate ids, and unknown deps.
         computed_layers = _build_layers_from_edges(node_ids, edges)
         raw_layers = spec.get("layers")
         if isinstance(raw_layers, list) and raw_layers:
@@ -1076,6 +1143,10 @@ def execute_composition(
     """
     t_start = time.perf_counter()
     resolved_repo = str(Path(repo_root).resolve())
+    if initial_inputs is not None and not isinstance(initial_inputs, Mapping):
+        raise ComposerError(
+            f"initial_inputs must be a mapping or None, got {type(initial_inputs).__name__}"
+        )
     init_inputs = dict(initial_inputs or {})
 
     plan_id, strategy, steps, edges, layers = _compile_spec(spec)

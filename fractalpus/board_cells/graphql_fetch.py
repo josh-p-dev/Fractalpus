@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections import deque
 import sys
-from typing import Any
 import warnings
+from collections import deque
+from typing import Any
 
 from ._common import _facade_attr, _split_repo_owner_name, graphql
 
@@ -22,6 +22,52 @@ def _resolve(name: str, default: Any = None) -> Any:
     return resolve_symbol(name)
 
 
+def _require_positive_int_arg(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _validate_graphql_response(resp: Any, context: str) -> dict[str, Any]:
+    if not isinstance(resp, dict):
+        raise TypeError(
+            f"GraphQL response for {context} must be a dict, got {type(resp).__name__}"
+        )
+    errors = resp.get("errors")
+    if errors:
+        raise RuntimeError(f"GraphQL errors for {context}: {errors!r}")
+    return resp
+
+
+def _extract_conn_nodes(conn: dict[str, Any], context: str) -> list[Any]:
+    raw_nodes = conn.get("nodes")
+    if raw_nodes is None:
+        return []
+    if not isinstance(raw_nodes, list):
+        raise TypeError(
+            f"GraphQL nodes for {context} must be a list, got {type(raw_nodes).__name__}"
+        )
+    return raw_nodes
+
+
+def _extract_page_info(conn: dict[str, Any], context: str) -> tuple[bool, str | None]:
+    raw_page_info = conn.get("pageInfo")
+    if raw_page_info is None:
+        return False, None
+    if not isinstance(raw_page_info, dict):
+        raise TypeError(
+            f"GraphQL pageInfo for {context} must be a dict, got {type(raw_page_info).__name__}"
+        )
+    has_next = bool(raw_page_info.get("hasNextPage"))
+    raw_cursor = raw_page_info.get("endCursor")
+    end_cursor = str(raw_cursor).strip() if isinstance(raw_cursor, str) else ""
+    if has_next and not end_cursor:
+        raise RuntimeError(
+            f"GraphQL pagination for {context} reported hasNextPage=True with missing/blank endCursor"
+        )
+    return has_next, (end_cursor or None)
+
+
 def fetch_issue_subissues(
     repo: str,
     issue_number: int,
@@ -36,8 +82,8 @@ def fetch_issue_subissues(
     with cycle and diamond-DAG guards. When ``recursive=False``, returns only
     direct sub-issues of ``issue_number`` (still fully paginated).
     """
-    if isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0:
-        raise ValueError(f"issue_number must be a positive integer, got {issue_number!r}")
+    _require_positive_int_arg(issue_number, "issue_number")
+    page_limit = _require_positive_int_arg(max_pages, "max_pages")
     owner, name = _facade_attr("_split_repo_owner_name", _split_repo_owner_name)(repo)
     run_gql = gql or _facade_attr("graphql", graphql)
     parse_pos = _resolve("_parse_positive_int")
@@ -64,24 +110,29 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
     visited: set[int] = {root_num}
     seen_subissues: set[int] = {root_num}
     queue: deque[int] = deque([root_num])
-    page_limit = max(0, int(max_pages))
+    truncated = False
 
     while queue:
         current_num = queue.popleft()
         is_root = current_num == root_num
         after: str | None = None
+        ctx = f"fetch_issue_subissues({repo}#{current_num})"
         for page_idx in range(page_limit):
-            resp = run_gql(
-                query,
-                {
-                    "owner": owner,
-                    "name": name,
-                    "number": int(current_num),
-                    "after": after,
-                },
+            resp = _validate_graphql_response(
+                run_gql(
+                    query,
+                    {
+                        "owner": owner,
+                        "name": name,
+                        "number": int(current_num),
+                        "after": after,
+                    },
+                ),
+                ctx,
             )
-            repo_node = ((resp or {}).get("data") or {}).get("repository") if isinstance(resp, dict) else None
-            issue_node = (repo_node or {}).get("issue") if isinstance(repo_node, dict) else None
+            data_node = resp.get("data")
+            repo_node = data_node.get("repository") if isinstance(data_node, dict) else None
+            issue_node = repo_node.get("issue") if isinstance(repo_node, dict) else None
             if not isinstance(issue_node, dict):
                 if is_root and page_idx == 0:
                     raise RuntimeError(f"Issue #{issue_number} not found in {repo}")
@@ -94,7 +145,7 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
             conn = issue_node.get("subIssues")
             if not isinstance(conn, dict):
                 break
-            for node in conn.get("nodes") or []:
+            for node in _extract_conn_nodes(conn, ctx):
                 if not isinstance(node, dict):
                     continue
                 num = parse_pos(node.get("number"))
@@ -112,21 +163,30 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
                 if recursive and state_str != "CLOSED" and num not in visited:
                     visited.add(num)
                     queue.append(num)
-            page_info = conn.get("pageInfo") or {}
-            if not isinstance(page_info, dict) or not page_info.get("hasNextPage"):
+            has_next, end_cursor = _extract_page_info(conn, ctx)
+            if not has_next:
                 break
-            end_cursor = page_info.get("endCursor")
-            if not end_cursor:
+            if page_idx + 1 >= page_limit:
+                truncated = True
+                msg = (
+                    f"{ctx} truncated at max_pages={page_limit} with hasNextPage=True "
+                    f"(fetched {len(sub_issues)} sub-issues, end_cursor={end_cursor!r})."
+                )
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                print(f"WARNING: {msg}", file=sys.stderr)
                 break
-            after = str(end_cursor)
+            after = end_cursor
 
-    return {
+    result: dict[str, Any] = {
         "repo": repo,
         "number": root_num,
         "state": root_state,
         "title": root_title,
         "sub_issues": sub_issues,
     }
+    if truncated:
+        result["truncated"] = True
+    return result
 
 
 def fetch_paginated_subissues(
@@ -138,6 +198,8 @@ def fetch_paginated_subissues(
     gql=None,
 ) -> list[dict[str, Any]]:
     """Walk repository.issue(number).subIssues via GraphQL cursor pagination."""
+    _require_positive_int_arg(issue_number, "issue_number")
+    page_limit = _require_positive_int_arg(max_pages, "max_pages")
     owner, name = _facade_attr("_split_repo_owner_name", _split_repo_owner_name)(repo)
     run_gql = gql or _facade_attr("graphql", graphql)
     parse_pos = _resolve("_parse_positive_int")
@@ -156,23 +218,28 @@ def fetch_paginated_subissues(
     results: list[dict[str, Any]] = []
     seen: set[int] = set()
     after: str | None = None
-    for _ in range(max(0, int(max_pages))):
-        resp = run_gql(
-            query,
-            {
-                "owner": owner,
-                "name": name,
-                "number": int(issue_number),
-                "first": int(page_size),
-                "after": after,
-            },
+    ctx = f"fetch_paginated_subissues({repo}#{issue_number})"
+    for page_idx in range(page_limit):
+        resp = _validate_graphql_response(
+            run_gql(
+                query,
+                {
+                    "owner": owner,
+                    "name": name,
+                    "number": int(issue_number),
+                    "first": int(page_size),
+                    "after": after,
+                },
+            ),
+            ctx,
         )
-        repo_node = ((resp or {}).get("data") or {}).get("repository") if isinstance(resp, dict) else None
-        issue_node = (repo_node or {}).get("issue") if isinstance(repo_node, dict) else None
-        conn = (issue_node or {}).get("subIssues") if isinstance(issue_node, dict) else None
+        data_node = resp.get("data")
+        repo_node = data_node.get("repository") if isinstance(data_node, dict) else None
+        issue_node = repo_node.get("issue") if isinstance(repo_node, dict) else None
+        conn = issue_node.get("subIssues") if isinstance(issue_node, dict) else None
         if not isinstance(conn, dict):
             break
-        for node in conn.get("nodes") or []:
+        for node in _extract_conn_nodes(conn, ctx):
             if not isinstance(node, dict):
                 continue
             num = parse_pos(node.get("number"))
@@ -183,13 +250,18 @@ def fetch_paginated_subissues(
                 "number": num,
                 "state": str(node.get("state") or "OPEN").strip().upper(),
             })
-        page_info = conn.get("pageInfo") or {}
-        if not page_info.get("hasNextPage"):
+        has_next, end_cursor = _extract_page_info(conn, ctx)
+        if not has_next:
             break
-        end_cursor = page_info.get("endCursor")
-        if not end_cursor:
+        if page_idx + 1 >= page_limit:
+            msg = (
+                f"{ctx} truncated at max_pages={page_limit} with hasNextPage=True "
+                f"(fetched {len(results)} sub-issues, end_cursor={end_cursor!r})."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            print(f"WARNING: {msg}", file=sys.stderr)
             break
-        after = str(end_cursor)
+        after = end_cursor
     return results
 
 
@@ -304,25 +376,30 @@ def fetch_paginated_issues(
     end_cursor: str | None = None
     pages_fetched = 0
     truncated = False
-    limit = max(0, int(max_pages))
+    limit = _require_positive_int_arg(max_pages, "max_pages")
     state_list = [str(s).strip().upper() for s in states]
+    ctx = f"fetch_paginated_issues({repo})"
     for _ in range(limit):
-        resp = run_gql(
-            query,
-            {
-                "owner": owner,
-                "name": name,
-                "first": int(page_size),
-                "after": after,
-                "states": state_list,
-            },
+        resp = _validate_graphql_response(
+            run_gql(
+                query,
+                {
+                    "owner": owner,
+                    "name": name,
+                    "first": int(page_size),
+                    "after": after,
+                    "states": state_list,
+                },
+            ),
+            ctx,
         )
         pages_fetched += 1
-        repo_node = ((resp or {}).get("data") or {}).get("repository") if isinstance(resp, dict) else None
-        conn = (repo_node or {}).get("issues") if isinstance(repo_node, dict) else None
+        data_node = resp.get("data")
+        repo_node = data_node.get("repository") if isinstance(data_node, dict) else None
+        conn = repo_node.get("issues") if isinstance(repo_node, dict) else None
         if not isinstance(conn, dict):
             break
-        for node in conn.get("nodes") or []:
+        for node in _extract_conn_nodes(conn, ctx):
             if not isinstance(node, dict):
                 continue
             results.append(
@@ -334,17 +411,13 @@ def fetch_paginated_issues(
                     gql=run_gql,
                 )
             )
-        page_info = conn.get("pageInfo") or {}
-        raw_cursor = page_info.get("endCursor")
-        end_cursor = str(raw_cursor) if raw_cursor else None
-        if not page_info.get("hasNextPage"):
-            break
-        if not end_cursor:
+        has_next, end_cursor = _extract_page_info(conn, ctx)
+        if not has_next:
             break
         if pages_fetched >= limit:
             truncated = True
             msg = (
-                f"fetch_paginated_issues({repo}) truncated at max_pages={limit} with hasNextPage=True "
+                f"{ctx} truncated at max_pages={limit} with hasNextPage=True "
                 f"(fetched {len(results)} issues, end_cursor={end_cursor!r})."
             )
             warnings.warn(msg, RuntimeWarning, stacklevel=2)

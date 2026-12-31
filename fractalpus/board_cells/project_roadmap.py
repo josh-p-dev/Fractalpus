@@ -13,14 +13,31 @@ from ._common import (
 )
 
 
+def _require_repo(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"Repository must be a non-empty string, got {type(value).__name__}.")  # noqa: TRY004
+    repo = value.strip()
+    if not repo:
+        raise ValueError("Repository cannot be empty.")
+    return repo
+
+
+def _require_positive_int(value: object, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}.")
+    return value
+
+
 def cmd_milestone(args: argparse.Namespace) -> int:
     _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
     _roadmap_sync = _facade_attr("roadmap_sync", roadmap_sync)
 
-    repo = _resolve_repo(args.repo)
+    repo = _require_repo(_resolve_repo(args.repo))
     action = args.milestone_action
     if action == "list":
         result = _roadmap_sync.list_milestones(repo, state=args.state)
+        if not isinstance(result, list) or not all(isinstance(ms, dict) for ms in result):
+            raise ValueError("list_milestones must return a list of dicts.")
         if args.json:
             print(json.dumps(result, indent=2))
         else:
@@ -48,15 +65,26 @@ def cmd_milestone(args: argparse.Namespace) -> int:
             description=description,
             due_on=args.due_on or None,
         )
+        if not isinstance(result, dict):
+            raise ValueError("create_milestone must return a dict.")
+        _require_positive_int(result.get("number"), label="Milestone number")
         if args.json:
             print(json.dumps(result, indent=2))
         else:
             print(f"Created milestone #{result.get('number')}: {result.get('title')}")
         return 0
     if action == "close":
+        has_title = bool(str(args.title or "").strip())
+        if args.number is None and not has_title:
+            raise ValueError("Milestone close requires either --number or a non-empty --title.")
+        number = (
+            _require_positive_int(args.number, label="Milestone number")
+            if args.number is not None
+            else None
+        )
         result = _roadmap_sync.close_milestone(
             repo,
-            number=args.number,
+            number=number,
             title=args.title,
         )
         if args.json:
@@ -65,17 +93,28 @@ def cmd_milestone(args: argparse.Namespace) -> int:
             print(f"Closed milestone #{result.get('number')}: {result.get('title')}")
         return 0
     if action == "assign":
+        issue_number = _require_positive_int(args.issue, label="Issue number")
+        has_title = bool(str(args.title or "").strip())
+        if args.number is None and not has_title:
+            raise ValueError("Milestone assign requires either --number or a non-empty --title.")
+        number = (
+            _require_positive_int(args.number, label="Milestone number")
+            if args.number is not None
+            else None
+        )
         result = _roadmap_sync.assign_milestone(
             repo,
-            issue_number=args.issue,
-            number=args.number,
+            issue_number=issue_number,
+            number=number,
             title=args.title,
         )
+        if not isinstance(result, dict):
+            raise ValueError("assign_milestone must return a dict.")
         if args.json:
             print(json.dumps(result, indent=2))
         else:
             ms = result.get("milestone") or {}
-            print(f"Assigned issue #{args.issue} to milestone #{ms.get('number')}: {ms.get('title')}")
+            print(f"Assigned issue #{issue_number} to milestone #{ms.get('number')}: {ms.get('title')}")
         return 0
     raise ValueError(f"Unknown milestone action: {action!r}")
 
@@ -84,13 +123,16 @@ def cmd_project_sync(args: argparse.Namespace) -> int:
     _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
     _roadmap_sync = _facade_attr("roadmap_sync", roadmap_sync)
 
-    repo = _resolve_repo(args.repo)
+    repo = _require_repo(_resolve_repo(args.repo))
+    project_number = _require_positive_int(args.project_number, label="Project number")
     result = _roadmap_sync.sync_project_v2(
         repo,
-        project_number=args.project_number,
+        project_number=project_number,
         owner=args.owner or None,
         dry_run=bool(args.dry_run),
     )
+    if not isinstance(result, dict):
+        raise ValueError("sync_project_v2 must return a dict.")  # noqa: TRY004
     if result.get("ok") is False:
         if args.json:
             print(json.dumps(result, indent=2))
@@ -118,17 +160,20 @@ def cmd_roadmap_export(args: argparse.Namespace) -> int:
     _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
     _roadmap_sync = _facade_attr("roadmap_sync", roadmap_sync)
 
-    repo = _resolve_repo(args.repo)
+    repo = _require_repo(_resolve_repo(args.repo))
     result = _roadmap_sync.export_roadmap(
         repo,
         out_path=args.out,
         check=bool(args.check),
     )
+    if not isinstance(result, dict):
+        raise ValueError("export_roadmap must return a dict.")  # noqa: TRY004
+    in_sync = result.get("in_sync") is True
     if args.json:
         print(json.dumps(result, indent=2))
     else:
         if args.check:
-            status = "IN SYNC" if result.get("in_sync") else f"DRIFT ({result.get('reason')})"
+            status = "IN SYNC" if in_sync else f"DRIFT ({result.get('reason')})"
             print(f"{status}: {result.get('out_path')}")
         else:
             print(
@@ -137,5 +182,5 @@ def cmd_roadmap_export(args: argparse.Namespace) -> int:
                 f"{result.get('bytes')} bytes)"
             )
     if args.check:
-        return 0 if result.get("in_sync") else 1
+        return 0 if in_sync else 1
     return 0

@@ -315,7 +315,7 @@ def detect_active_background_tasks(
             f.stem not in active_short_ids
         ):
             continue
-        age_s = ref_now - mtime
+        age_s = max(0.0, ref_now - mtime)
         if age_s <= active_window_s:
             recent_task_files.append(f.name)
             if best_age is None or age_s < best_age:

@@ -454,7 +454,19 @@ def evaluate_stall_idle(
             nonblocking=nonblocking,
         )
         return None
-    idle_for = float(now_ts) - float(last_progress_ts)
+    if not (_is_finite_num(now_ts) and _is_finite_num(last_progress_ts)):
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_idle",
+            consumer_id="supervisor.stall_idle_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_idle",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state},
+            after={"event": None, "reason": "non_finite_timestamp"},
+            nonblocking=nonblocking,
+        )
+        return None
+    idle_for = max(0.0, float(now_ts) - float(last_progress_ts))
     threshold = max(0.0, float(stall_seconds))
     if idle_for < threshold:
         _emit_supervisor_decision_effect(
@@ -544,7 +556,19 @@ def evaluate_stall_subtree(
             nonblocking=nonblocking,
         )
         return None
-    idle_age_s = float(now_ts) - float(last_subtree_progress_ts)
+    if not (_is_finite_num(now_ts) and _is_finite_num(last_subtree_progress_ts)):
+        _emit_supervisor_decision_effect(
+            module_name="stall",
+            action="evaluate_stall_subtree",
+            consumer_id="supervisor.stall_subtree_consumer",
+            activation_mechanism="fractalpus.supervisor.stall:evaluate_stall_subtree",
+            effective=False,
+            before={"slot": slot, "cid": cid, "conv_state": conv_state},
+            after={"event": None, "reason": "non_finite_timestamp"},
+            nonblocking=nonblocking,
+        )
+        return None
+    idle_age_s = max(0.0, float(now_ts) - float(last_subtree_progress_ts))
     threshold = max(0.0, float(stall_seconds))
     if idle_age_s < threshold:
         _emit_supervisor_decision_effect(
@@ -956,7 +980,10 @@ class ZeroPollStallDetector:
     def notify_progress(self, now_ts: float | None = None, *, detail: str = "") -> None:
         ts = time.time() if now_ts is None else float(now_ts)
         with self._lock:
-            self.last_progress_ts = ts
+            if _is_finite_num(ts) and (
+                not _is_finite_num(self.last_progress_ts) or ts >= self.last_progress_ts
+            ):
+                self.last_progress_ts = ts
             self.last_detail = str(detail)
         self._event.set()
 

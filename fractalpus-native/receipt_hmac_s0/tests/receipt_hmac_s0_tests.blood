@@ -76,3 +76,110 @@ test "broken link, bad hmac, and invalid json rejected" {
     assert(!r3.valid)
     assert(r3.error_code == "INVALID_JSON")
 }
+
+test "constant-time digest comparison and hmac key hashing" {
+    let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let b = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
+    assert(digests_equal(a, a))
+    assert(!digests_equal(a, b))
+    assert(!digests_equal(a, "0123"))
+    assert(!digests_equal("0123", a))
+    assert(!digests_equal("", ""))
+
+    let m1 = hmac_sha256_hex("stable-key", "payload")
+    let m2 = hmac_sha256_hex("stable-key", "payload")
+    assert(digests_equal(m1, m2))
+    assert(is_valid_sha256_hex(m1))
+
+    // Key longer than 64-byte SHA-256 block size is pre-hashed to SHA256(key)
+    let long_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-extra-bytes"
+    let long_mac = hmac_sha256_hex(long_key, "msg")
+    assert(is_valid_sha256_hex(long_mac))
+    assert(digests_equal(long_mac, hmac_sha256_hex(long_key, "msg")))
+    assert(!digests_equal(long_mac, hmac_sha256_hex(sha256_hex(long_key), "msg")))
+}
+
+test "tampered payload, missing hmac, invalid hmac hex, and seq mismatch" {
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let leaf0 = sha256_hex("leaf0")
+    let bad_hash = "2222222222222222222222222222222222222222222222222222222222222222"
+    let e0_opt = hash_node_hex(genesis, leaf0)
+    assert(e0_opt is .Some(_))
+    if (e0_opt is .Some(e0)) {
+        // HASH_MISMATCH
+        let tampered_entry = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${bad_hash}\"}"
+        let r_hash = verify_jsonl_chain(tampered_entry, "")
+        assert(r_hash.ok)
+        assert(!r_hash.valid)
+        assert(r_hash.error_code == "HASH_MISMATCH")
+
+        // SEQ_MISMATCH
+        let bad_seq = "{\"seq\":2,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\"}"
+        let r_seq = verify_jsonl_chain(bad_seq, "")
+        assert(r_seq.ok)
+        assert(!r_seq.valid)
+        assert(r_seq.error_code == "SEQ_MISMATCH")
+
+        // MISSING_HMAC
+        let no_mac = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\"}"
+        let r_missing = verify_jsonl_chain(no_mac, "secret")
+        assert(r_missing.ok)
+        assert(!r_missing.valid)
+        assert(r_missing.error_code == "MISSING_HMAC")
+
+        // INVALID_HMAC_HEX
+        let bad_hex_mac = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\",\"hmac_sha256\":\"not-hex\"}"
+        let r_hex = verify_jsonl_chain(bad_hex_mac, "secret")
+        assert(r_hex.ok)
+        assert(!r_hex.valid)
+        assert(r_hex.error_code == "INVALID_HMAC_HEX")
+
+        // HMAC_MISMATCH (wrong key)
+        let mac0 = hmac_sha256_hex("right-key", e0)
+        let signed = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\",\"hmac_sha256\":\"${mac0}\"}"
+        let r_ok = verify_jsonl_chain(signed, "right-key")
+        assert(r_ok.ok)
+        assert(r_ok.valid)
+        assert(r_ok.entry_count == 1u64)
+
+        let r_wrong = verify_jsonl_chain(signed, "wrong-key")
+        assert(r_wrong.ok)
+        assert(!r_wrong.valid)
+        assert(r_wrong.error_code == "HMAC_MISMATCH")
+    }
+}
+
+test "key-order invariance for keyed jsonl entry" {
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let key = "order-test-key"
+    let leaf0 = sha256_hex("leaf-order")
+    let e0_opt = hash_node_hex(genesis, leaf0)
+    assert(e0_opt is .Some(_))
+    if (e0_opt is .Some(e0)) {
+        let mac0 = hmac_sha256_hex(key, e0)
+        let reordered = "{\"hmac_sha256\":\"${mac0}\",\"entry_hash\":\"${e0}\",\"leaf_hash\":\"${leaf0}\",\"seq\":0,\"prev_entry_hash\":\"${genesis}\"}"
+        let resp = verify_jsonl_chain(reordered, key)
+        assert(resp.ok)
+        assert(resp.valid)
+        assert(resp.entry_count == 1u64)
+        assert(resp.last_entry_hash == e0)
+        assert(resp.failure_seq == -1i64)
+    }
+}
+
+test "whitespace-only, empty object, and trailing chars edge cases" {
+    let ws = verify_jsonl_chain("   \n\t\r\n  ", "")
+    assert(ws.ok)
+    assert(ws.valid)
+    assert(ws.entry_count == 0u64)
+
+    let empty_obj = verify_jsonl_chain("{}\n", "")
+    assert(empty_obj.ok)
+    assert(!empty_obj.valid)
+    assert(empty_obj.error_code == "MISSING_FIELD")
+
+    let trailing = verify_jsonl_chain("{\"seq\":0} trailing\n", "")
+    assert(trailing.ok)
+    assert(!trailing.valid)
+    assert(trailing.error_code == "INVALID_JSON")
+}

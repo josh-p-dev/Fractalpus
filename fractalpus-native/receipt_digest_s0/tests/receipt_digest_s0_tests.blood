@@ -62,3 +62,126 @@ test "broken link and invalid json rejected" {
     assert(!r2.valid)
     assert(r2.error_code == "INVALID_JSON")
 }
+
+test "canonical json digest and chain stability" {
+    let payload = "{\"a\":1,\"b\":\"stable\"}"
+    let d1 = sha256_hex(payload)
+    let d2 = sha256_hex(payload)
+    assert(d1 == d2)
+    assert(is_valid_sha256_hex(d1))
+
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let leaf0 = sha256_hex(payload)
+    let e0_opt = hash_node_hex(genesis, leaf0)
+    assert(e0_opt is .Some(_))
+    if (e0_opt is .Some(e0)) {
+        let line0 = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\"}"
+        let r1 = verify_jsonl_chain("${line0}\n")
+        let r2 = verify_jsonl_chain("${line0}\n")
+        assert(r1.ok && r1.valid)
+        assert(r2.ok && r2.valid)
+        assert(r1.entry_count == r2.entry_count)
+        assert(r1.entry_count == 1u64)
+        assert(r1.last_entry_hash == r2.last_entry_hash)
+        assert(r1.last_entry_hash == e0)
+        assert(r1.failure_seq == -1i64)
+    }
+}
+
+test "key order invariance in jsonl chain" {
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let leaf0 = sha256_hex("key-order-leaf")
+    let e0_opt = hash_node_hex(genesis, leaf0)
+    assert(e0_opt is .Some(_))
+    if (e0_opt is .Some(e0)) {
+        let canonical = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\"}"
+        let reordered = "{\"entry_hash\":\"${e0}\",\"leaf_hash\":\"${leaf0}\",\"prev_entry_hash\":\"${genesis}\",\"seq\":0}"
+        let rc = verify_jsonl_chain(canonical)
+        let rr = verify_jsonl_chain(reordered)
+        assert(rc.ok && rc.valid)
+        assert(rr.ok && rr.valid)
+        assert(rc.entry_count == rr.entry_count)
+        assert(rc.last_entry_hash == rr.last_entry_hash)
+        assert(rc.failure_seq == rr.failure_seq)
+        assert(rr.error_code == "")
+    }
+}
+
+test "tamper detection mismatch rejection" {
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let leaf0 = sha256_hex("tamper-leaf")
+    let wrong_hash = "2222222222222222222222222222222222222222222222222222222222222222"
+
+    // ENTRY_HASH_MISMATCH
+    let bad_entry = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${wrong_hash}\"}"
+    let r_mismatch = verify_jsonl_chain(bad_entry)
+    assert(r_mismatch.ok)
+    assert(!r_mismatch.valid)
+    assert(r_mismatch.error_code == "ENTRY_HASH_MISMATCH")
+    assert(r_mismatch.failure_seq == 0i64)
+
+    // NON_MONOTONIC_SEQ
+    let e0_opt = hash_node_hex(genesis, leaf0)
+    assert(e0_opt is .Some(_))
+    if (e0_opt is .Some(e0)) {
+        let bad_seq = "{\"seq\":2,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\"}"
+        let r_seq = verify_jsonl_chain(bad_seq)
+        assert(r_seq.ok)
+        assert(!r_seq.valid)
+        assert(r_seq.error_code == "NON_MONOTONIC_SEQ")
+        assert(r_seq.failure_seq == 0i64)
+
+        // INVALID_DIGEST
+        let bad_digest = "{\"seq\":0,\"prev_entry_hash\":\"not-a-digest\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\"}"
+        let r_dig = verify_jsonl_chain(bad_digest)
+        assert(r_dig.ok)
+        assert(!r_dig.valid)
+        assert(r_dig.error_code == "INVALID_DIGEST")
+        assert(r_dig.failure_seq == 0i64)
+
+        // BROKEN_CHAIN_LINK
+        let bad_prev = "3333333333333333333333333333333333333333333333333333333333333333"
+        let bad_link = "{\"seq\":0,\"prev_entry_hash\":\"${bad_prev}\",\"leaf_hash\":\"${leaf0}\",\"entry_hash\":\"${e0}\"}"
+        let r_link = verify_jsonl_chain(bad_link)
+        assert(r_link.ok)
+        assert(!r_link.valid)
+        assert(r_link.error_code == "BROKEN_CHAIN_LINK")
+        assert(r_link.failure_seq == 0i64)
+    }
+}
+
+test "empty malformed and digest helper edge cases" {
+    // Whitespace-only JSONL
+    let ws = verify_jsonl_chain("   \n\t\r\n  ")
+    assert(ws.ok)
+    assert(ws.valid)
+    assert(ws.entry_count == 0u64)
+    assert(ws.failure_seq == -1i64)
+
+    // Empty object -> MISSING_FIELD
+    let empty_obj = verify_jsonl_chain("{}")
+    assert(empty_obj.ok)
+    assert(!empty_obj.valid)
+    assert(empty_obj.error_code == "MISSING_FIELD")
+
+    // Trailing chars -> INVALID_JSON
+    let genesis = "0000000000000000000000000000000000000000000000000000000000000000"
+    let trailing = "{\"seq\":0,\"prev_entry_hash\":\"${genesis}\",\"leaf_hash\":\"${genesis}\",\"entry_hash\":\"${genesis}\"} junk"
+    let r_trail = verify_jsonl_chain(trailing)
+    assert(r_trail.ok)
+    assert(!r_trail.valid)
+    assert(r_trail.error_code == "INVALID_JSON")
+
+    // is_valid_sha256_hex edge cases
+    assert(is_valid_sha256_hex(genesis))
+    assert(!is_valid_sha256_hex("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+    assert(!is_valid_sha256_hex("0000"))
+    assert(!is_valid_sha256_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+
+    // digests_equal edge cases
+    let other = "1111111111111111111111111111111111111111111111111111111111111111"
+    assert(digests_equal(genesis, genesis))
+    assert(!digests_equal(genesis, other))
+    assert(!digests_equal(genesis, "0000"))
+    assert(!digests_equal("0000", "0000"))
+}

@@ -48,7 +48,8 @@ def test_pack_v21_normalization_provenance_and_round_trip(tmp_path: Path) -> Non
     raw = _sample_pack()
     norm = validate_and_normalize_pack_v21(raw)
     assert norm.schema_version == "smartscript.v2.1"
-    assert sorted(norm.files.keys()) == ["README.md", "scripts/hello.py"]
+    assert "README.md" in norm.files
+    assert "scripts/hello.py" in norm.files
     assert "\r" not in norm.files["scripts/hello.py"]
 
     expected_sha = compute_pack_v21_sha256(

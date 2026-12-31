@@ -8,6 +8,7 @@ airlock-safe JSONL store for future tournaments.
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from collections.abc import Sequence
@@ -96,11 +97,24 @@ def _sanitize_obj(obj: Any) -> Any:
     return obj
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    """Reject NaN/Infinity/-Infinity tokens during JSON decoding."""
+    raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
+
+
 def _to_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value) if value is not None else default
-    except (TypeError, ValueError):
+    if value is None:
         return default
+    if isinstance(value, bool):
+        raise TypeError(f"Boolean is not a valid integer metric: {value!r}")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float is not a valid integer metric: {value!r}")
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Malformed integer metric: {value!r}") from exc
 
 
 def _extract_files_changed(candidate: Any) -> list[str]:
@@ -384,7 +398,7 @@ def harvest_loser_lessons(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("a", encoding="utf-8", newline="\n") as handle:
             for rec in records:
-                handle.write(json.dumps(rec, ensure_ascii=True) + "\n")
+                handle.write(json.dumps(rec, ensure_ascii=True, allow_nan=False) + "\n")
 
     return records
 
@@ -392,8 +406,16 @@ def harvest_loser_lessons(
 def load_recent_lessons(
     path: Path | str = DEFAULT_LESSONS_PATH,
     limit: int = 20,
+    *,
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
-    """Load up to ``limit`` most recent valid JSONL dict records from ``path``."""
+    """Load up to ``limit`` most recent valid JSONL dict records from ``path``.
+
+    Non-finite JSON constants (``NaN``, ``Infinity``, ``-Infinity``) are always rejected.
+    When ``strict=True``, malformed JSON lines or non-dict records raise ``ValueError``.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError(f"limit must be an int (not bool): {limit!r}")
     if limit <= 0:
         return []
 
@@ -403,16 +425,23 @@ def load_recent_lessons(
 
     records: list[dict[str, Any]] = []
     with target.open("r", encoding="utf-8") as handle:
-        for line in handle:
+        for line_no, line in enumerate(handle, start=1):
             stripped = line.strip()
             if not stripped:
                 continue
             try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError:
+                parsed = json.loads(stripped, parse_constant=_reject_non_finite_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
+                if strict:
+                    raise ValueError(f"Malformed lesson JSONL at line {line_no}: {exc}") from exc
                 continue
-            if isinstance(parsed, dict):
-                records.append(parsed)
+            if not isinstance(parsed, dict):
+                if strict:
+                    raise ValueError(
+                        f"Lesson JSONL at line {line_no} must be an object, got {type(parsed).__name__}"
+                    )
+                continue
+            records.append(parsed)
 
     return records[-limit:]
 

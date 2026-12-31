@@ -858,10 +858,13 @@ def _topo_layers_from_nodes(nodes: Sequence[Mapping[str, Any]]) -> list[list[Map
                     next_frontier.append(child)
         frontier = sorted(next_frontier)
 
-    # Fallback if any nodes were not reached (e.g. cyclic draft being validated).
-    remaining = [by_id[nid] for nid in by_id if nid not in visited]
+    # Fail closed if any nodes were not reached (dependency cycle).
+    remaining = [nid for nid in by_id if nid not in visited]
     if remaining:
-        layers.append(remaining)
+        raise graphlib.CycleError(
+            f"Dependency cycle detected among nodes: {sorted(remaining)}",
+            sorted(remaining),
+        )
     return layers
 
 

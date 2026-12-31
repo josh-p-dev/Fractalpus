@@ -55,14 +55,18 @@ def _parse_iso_ts(value: Any) -> datetime | None:
 
 
 def _duration_seconds(started_at: Any, completed_at: Any, explicit_s: Any = None) -> float | None:
-    if isinstance(explicit_s, (int, float)) and not isinstance(explicit_s, bool) and explicit_s >= 0:
-        return float(explicit_s)
+    if explicit_s is not None:
+        if isinstance(explicit_s, (int, float)) and not isinstance(explicit_s, bool) and explicit_s >= 0:
+            return float(explicit_s)
+        return None
     start_dt = _parse_iso_ts(started_at)
     end_dt = _parse_iso_ts(completed_at)
     if start_dt is None or end_dt is None:
         return None
     delta = (end_dt - start_dt).total_seconds()
-    return max(0.0, delta)
+    if delta < 0:
+        return None
+    return delta
 
 
 def normalize_step_name(name: str) -> str:
@@ -73,6 +77,16 @@ def normalize_step_name(name: str) -> str:
 
 def _redact_text(text: str) -> str:
     return _SENSITIVE_PATH_RE.sub("<REDACTED_PATH>", str(text or ""))
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
 
 
 def _fingerprint(kind: str, *parts: str) -> str:
@@ -91,14 +105,40 @@ def analyze_workflow_run_jobs(
 ) -> dict[str, Any]:
     """Analyze GitHub Actions workflow jobs for step bottlenecks and cross-OS skew."""
     if isinstance(jobs_payload, dict):
-        raw_jobs = jobs_payload.get("jobs", [])
+        if "jobs" not in jobs_payload or not isinstance(jobs_payload.get("jobs"), list):
+            return {
+                "ok": False,
+                "classification": "malformed_payload",
+                "error": "jobs_payload dict must contain a 'jobs' list",
+                "jobs_analyzed": 0,
+                "finding_count": 0,
+                "findings": [],
+            }
+        raw_jobs = jobs_payload["jobs"]
     elif isinstance(jobs_payload, list):
         raw_jobs = jobs_payload
     else:
-        raw_jobs = []
+        return {
+            "ok": False,
+            "classification": "malformed_payload",
+            "error": f"jobs_payload must be dict or list, got {type(jobs_payload).__name__}",
+            "jobs_analyzed": 0,
+            "finding_count": 0,
+            "findings": [],
+        }
 
     jobs = [j for j in raw_jobs if isinstance(j, dict)]
+    if raw_jobs and not jobs:
+        return {
+            "ok": False,
+            "classification": "malformed_payload",
+            "error": "jobs_payload 'jobs' list contains no valid job dicts",
+            "jobs_analyzed": 0,
+            "finding_count": 0,
+            "findings": [],
+        }
     findings: list[dict[str, Any]] = []
+    invalid_timing_count = 0
     # Map normalized_step_name -> list of (duration_s, job_name, raw_step_name)
     step_samples: dict[str, list[tuple[float, str, str]]] = {}
 
@@ -115,6 +155,7 @@ def analyze_workflow_run_jobs(
                 step.get("duration_s"),
             )
             if dur_s is None:
+                invalid_timing_count += 1
                 continue
             norm_name = normalize_step_name(raw_step_name)
             step_durations.append((raw_step_name, norm_name, dur_s))
@@ -146,6 +187,8 @@ def analyze_workflow_run_jobs(
         )
         if job_dur_s is None and step_durations:
             job_dur_s = sum(d for _, _, d in step_durations)
+        if job_dur_s is None:
+            invalid_timing_count += 1
 
         # 2. Single step >= dominant_step_ratio of a job >= dominant_job_min_s
         if job_dur_s is not None and job_dur_s >= dominant_job_min_s and job_dur_s > 0:
@@ -216,12 +259,25 @@ def analyze_workflow_run_jobs(
             seen_fps.add(fp)
         deduped.append(item)
 
-    return {
+    if invalid_timing_count > 0 and not deduped:
+        return {
+            "ok": False,
+            "classification": "invalid_timing",
+            "error": f"missing or invalid timing data on {invalid_timing_count} job(s)/step(s)",
+            "jobs_analyzed": len(jobs),
+            "finding_count": 0,
+            "findings": [],
+        }
+
+    result: dict[str, Any] = {
         "ok": len(deduped) == 0,
         "jobs_analyzed": len(jobs),
         "finding_count": len(deduped),
         "findings": deduped,
     }
+    if invalid_timing_count > 0:
+        result["invalid_timing_count"] = invalid_timing_count
+    return result
 
 
 def record_metafriction_events(
@@ -272,7 +328,7 @@ def record_metafriction_events(
                 "kind": str(finding.get("kind") or ""),
                 "severity": str(finding.get("severity") or "p1"),
                 "summary": _redact_text(str(finding.get("summary") or "")),
-                "finding": finding,
+                "finding": _redact_value(finding),
             }
             fh.write(json.dumps(event, sort_keys=True) + "\n")
             written += 1
@@ -474,7 +530,7 @@ def scan_pr_ci_bottlenecks(
             top = findings[0].get("summary", "CI bottleneck detected")
             alert = f"[METAFRICTION_CI_BOTTLENECK] PR #{pr_number}: {len(findings)} finding(s) — {top}"
 
-        return {
+        result: dict[str, Any] = {
             "ok": analysis["ok"],
             "alert": alert,
             "repo": repo,
@@ -485,14 +541,20 @@ def scan_pr_ci_bottlenecks(
             "metafriction_log": record_receipt,
             "issue_receipt": issue_receipt,
         }
+        if "classification" in analysis:
+            result["classification"] = analysis["classification"]
+        if "error" in analysis:
+            result["error"] = analysis["error"]
+        return result
     except Exception as exc:
         return {
-            "ok": True,
+            "ok": False,
+            "classification": "scan_error",
             "alert": "",
             "repo": repo,
             "pr_number": pr_number,
             "jobs_analyzed": 0,
             "finding_count": 0,
             "findings": [],
-            "error": f"fail_open:{type(exc).__name__}",
+            "error": f"fail_closed:{type(exc).__name__}",
         }

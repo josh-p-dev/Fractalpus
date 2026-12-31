@@ -18,6 +18,11 @@ from .intake_guard import (
 )
 from .subissues import _get_issue_node, link_subissue
 
+try:
+    from fractalpus.feedback import discussion_sync
+except ImportError:
+    discussion_sync = None  # type: ignore[assignment]
+
 
 def is_container_issue(labels: Any) -> bool:
     """Return True if labels (iterable of str or GitHub label dicts) mark a container issue."""
@@ -138,12 +143,38 @@ def cmd_create(args: argparse.Namespace) -> int:
             child_number=num,
             replace_parent=False,
         )
-    print(json.dumps({
+    result: dict[str, Any] = {
         "repo": repo,
         "number": num,
         "url": info["url"],
         "epic": args.epic or None,
-    }))
+    }
+    if discussion_sync is not None:
+        try:
+            disc_nums = discussion_sync.extract_origin_discussion_numbers(body)
+            if disc_nums:
+                sync_results: list[dict[str, Any]] = []
+                intake_comment = discussion_sync.format_intake_comment(
+                    epic_number=args.epic or None,
+                    issue_numbers=[num],
+                )
+                for dnum in disc_nums:
+                    try:
+                        res = discussion_sync.post_discussion_comment(
+                            repo_root=pathlib.Path.cwd(),
+                            discussion_number=dnum,
+                            body=intake_comment,
+                            kind="intake",
+                            dedup_key=f"issue-{num}",
+                            repo_slug=repo,
+                        )
+                        sync_results.append(res)
+                    except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
+                        sync_results.append({"ok": False, "discussion_number": dnum, "error": str(exc)})
+                result["discussion_sync"] = sync_results
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
+            result["discussion_sync"] = [{"ok": False, "error": str(exc)}]
+    print(json.dumps(result))
     return 0
 
 
@@ -520,6 +551,43 @@ def cmd_close(args: argparse.Namespace) -> int:
         "closed": True,
         "removed": rem_lbs,
     }
+    if discussion_sync is not None:
+        try:
+            combined_text = "\n".join(
+                part for part in (str(info.get("body") or ""), str(args.comment or "")) if part
+            )
+            disc_nums = discussion_sync.extract_origin_discussion_numbers(combined_text)
+            if disc_nums:
+                pr_nums = [int(m) for m in re.findall(r"\bPR\s*#(\d+)\b", str(args.comment or ""), re.IGNORECASE)]
+                if not pr_nums:
+                    pr_nums = [int(m) for m in re.findall(r"/pull/(\d+)\b", str(args.comment or ""))]
+                shas = _CLOSE_SHA_MIXED_RE.findall(str(args.comment or ""))
+                tag_match = re.search(r"\b(v\d+\.\d+\.\d+)\b", str(args.comment or ""))
+                release_tag = tag_match.group(1) if tag_match else ""
+                closeout_comment = discussion_sync.format_closeout_comment(
+                    pr_numbers=tuple(dict.fromkeys(pr_nums)),
+                    merge_shas=tuple(dict.fromkeys(shas)),
+                    release_tag=release_tag,
+                    issue_number=args.issue,
+                    summary=str(args.comment or "").strip(),
+                )
+                sync_results: list[dict[str, Any]] = []
+                for dnum in disc_nums:
+                    try:
+                        res = discussion_sync.post_discussion_comment(
+                            repo_root=pathlib.Path.cwd(),
+                            discussion_number=dnum,
+                            body=closeout_comment,
+                            kind="closeout",
+                            dedup_key=f"close-{args.issue}",
+                            repo_slug=repo,
+                        )
+                        sync_results.append(res)
+                    except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
+                        sync_results.append({"ok": False, "discussion_number": dnum, "error": str(exc)})
+                result["discussion_sync"] = sync_results
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
+            result["discussion_sync"] = [{"ok": False, "error": str(exc)}]
     try:
         from .roadmap_track_layer import check_and_emit_runway_alert
 

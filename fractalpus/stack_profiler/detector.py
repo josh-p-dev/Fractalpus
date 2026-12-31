@@ -400,7 +400,7 @@ def _compute_hotspots(
     if not source_sizes:
         return []
     # Only read the largest source files by byte size to keep profiling <3s
-    candidates = sorted(source_sizes, key=lambda item: item[1], reverse=True)[: top_n * 2]
+    candidates = sorted(source_sizes, key=lambda item: (-item[1], item[0]))[: top_n * 2]
     scored: list[dict[str, Any]] = []
     for rel_path, size_bytes in candidates:
         full = repo_root / rel_path
@@ -418,7 +418,7 @@ def _compute_hotspots(
                     "risk_reason": "monolith_god_file" if loc >= 800 else "high_contention_surface",
                 }
             )
-    scored.sort(key=lambda item: item["loc"], reverse=True)
+    scored.sort(key=lambda item: (-item["loc"], item["path"]))
     return scored[:top_n]
 
 
@@ -484,7 +484,7 @@ def _has_recorded_stack_profile_commands(
                 delta = effect.get("behavioral_delta")
                 if isinstance(delta, dict) and delta.get("after") == selected_commands:
                     return True
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     return False
 

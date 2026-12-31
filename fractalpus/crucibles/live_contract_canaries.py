@@ -594,20 +594,48 @@ def _run_python_parity_batch(
     return parsed, None
 
 
+def _resolve_effective_timeout_s(timeout_s: float | None = None) -> float:
+    """Resolve effective per-check timeout with Windows/CPU-load awareness."""
+    if timeout_s is not None:
+        return max(0.5, float(timeout_s))
+
+    env_raw = os.environ.get("FRACTALPUS_CANARY_TIMEOUT_S", "").strip()
+    if env_raw:
+        try:
+            env_val = float(env_raw)
+        except ValueError:
+            env_val = 0.0
+        if env_val > 0.0:
+            return max(0.5, env_val)
+
+    base = 15.0 if os.name == "nt" else 10.0
+    try:
+        load1 = float(os.getloadavg()[0])
+    except (AttributeError, OSError):
+        return base
+    cpus = max(1, os.cpu_count() or 1)
+    if load1 > cpus:
+        return base * (load1 / cpus)
+    return base
+
+
 def run_live_contract_canaries(
     repo_root: Path | str | None = None,
     *,
-    timeout_s: float = 4.5,
+    timeout_s: float | None = None,
+    timeout_seconds: float | None = None,
     include_cli: bool = True,
 ) -> dict[str, Any]:
     """Run Tier 1 Live Contract Canaries concurrently in a single flat pool."""
     t0 = time.perf_counter()
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
-    fut_timeout = max(0.5, timeout_s + 0.5)
+    requested_timeout = timeout_s if timeout_s is not None else timeout_seconds
+    effective_timeout_s = _resolve_effective_timeout_s(requested_timeout)
+    fut_timeout = max(effective_timeout_s + 2.0, 2.0)
 
     parity_t0 = time.perf_counter()
     early_error, parity_subtasks, parity_errors, parity_receipt = _load_hooks_parity_context(
-        root, timeout_s
+        root, effective_timeout_s
     )
 
     native_subtasks = [s for s in parity_subtasks if not s[3]]
@@ -638,10 +666,15 @@ def run_live_contract_canaries(
     ]
     if not use_warm_py_batch:
         tasks.append(
-            ("invocation_num_1_debounce", lambda: _check_invocation_num_1_debounce(root, timeout_s))
+            (
+                "invocation_num_1_debounce",
+                lambda: _check_invocation_num_1_debounce(root, effective_timeout_s),
+            )
         )
     if include_cli:
-        tasks.append(("cli_contract_health", lambda: _check_cli_contract_health(root, timeout_s)))
+        tasks.append(
+            ("cli_contract_health", lambda: _check_cli_contract_health(root, effective_timeout_s))
+        )
 
     active_subtasks = native_subtasks if use_warm_py_batch else parity_subtasks
     total_workers = max(1, len(active_subtasks) + len(tasks) + (1 if use_warm_py_batch else 0))
@@ -654,7 +687,7 @@ def run_live_contract_canaries(
                 pool.submit(
                     _run_one_hook_parity_subtask,
                     root,
-                    timeout_s,
+                    effective_timeout_s,
                     lbl,
                     cmd,
                     pl,
@@ -668,7 +701,7 @@ def run_live_contract_canaries(
             pool.submit(
                 _run_python_parity_batch,
                 root,
-                timeout_s,
+                effective_timeout_s,
                 pre_inv_payload,
                 inv1_payload,
                 pre_tool_payload,
@@ -784,6 +817,7 @@ def run_live_contract_canaries(
     return {
         "ok": all(bool(c.get("ok")) for c in checks),
         "elapsed_ms": elapsed_ms,
+        "effective_timeout_s": effective_timeout_s,
         "checks": checks,
     }
 
@@ -792,7 +826,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Tier 1 Live Contract Canaries.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     parser.add_argument("--repo", default=None, help="Repository root path (default: cwd).")
-    parser.add_argument("--timeout", type=float, default=4.5, help="Per-check timeout in seconds.")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-check timeout in seconds (default: adaptive).",
+    )
     parser.add_argument("--no-cli", action="store_true", help="Skip CLI contract health check.")
     return parser
 

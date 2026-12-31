@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import subprocess
@@ -114,6 +115,24 @@ class OutboundShareConsentError(CompoundingError, PermissionError):
 
 
 _CONSENT_PHRASE_TEMPLATE = "I CONSENT TO SHARE SMARTSCRIPTS FROM {source_repo_name} TO {target_repo}"
+_FORBIDDEN_BYPASS_ENV_VARS: tuple[str, ...] = (
+    "FRACTALPUS_AUTO_APPROVE_SHARE",
+    "FRACTALPUS_SKIP_CONSENT",
+    "SMARTSCRIPT_SHARE_BYPASS",
+    "SMARTSCRIPT_AUTO_PUBLISH",
+)
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_SAFE_PACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _is_safe_pack_id(pack_id: str) -> bool:
+    if not pack_id or not pack_id.strip():
+        return False
+    if "\x00" in pack_id or "/" in pack_id or "\\" in pack_id:
+        return False
+    if any(part == ".." for part in re.split(r"[\\/]+", pack_id)):
+        return False
+    return _SAFE_PACK_ID_RE.match(pack_id) is not None
 
 
 def _fallback_require_verbatim_smartscript_share_consent(
@@ -132,6 +151,11 @@ def _fallback_require_verbatim_smartscript_share_consent(
         raise OutboundShareConsentError(
             "Outbound SmartScript sharing forbids bypass flags (--yes/--force/--auto-approve)."
         )
+    for env_name in _FORBIDDEN_BYPASS_ENV_VARS:
+        if os.environ.get(env_name, "").strip().lower() in _TRUTHY_ENV_VALUES:
+            raise OutboundShareConsentError(
+                f"Outbound SmartScript sharing forbids bypass env var: {env_name}"
+            )
     if not isinstance(consent_receipt, Mapping) or not consent_receipt:
         raise OutboundShareConsentError(
             "Outbound SmartScript sharing is default-OFF and requires a verbatim human consent receipt."
@@ -247,7 +271,51 @@ def canonical_json_bytes(payload: Any) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
+
+
+def _require_finite_float(
+    value: Any,
+    name: str,
+    *,
+    default: float = 0.0,
+    allow_negative: bool = False,
+) -> float:
+    """Validate a numeric value as a finite float; fail closed on NaN/Inf/bool."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise CompoundingError(f"Invalid boolean value for {name}: {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CompoundingError(f"Invalid numeric value for {name}: {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise CompoundingError(f"Non-finite numeric value for {name}: {value!r}")
+    if not allow_negative and parsed < 0.0:
+        return 0.0
+    return parsed
+
+
+def _require_non_negative_int(
+    value: Any,
+    name: str,
+    *,
+    default: int = 0,
+) -> int:
+    """Validate a numeric value as a non-negative integer; fail closed on NaN/Inf/bool."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise CompoundingError(f"Invalid boolean value for {name}: {value!r}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise CompoundingError(f"Non-finite numeric value for {name}: {value!r}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CompoundingError(f"Invalid integer value for {name}: {value!r}") from exc
+    return max(0, parsed)
 
 
 def compute_sha256_digest(payload: Any) -> str:
@@ -657,7 +725,9 @@ def verify_bundle_integrity(
 
     recorded_manifest_sha = str(data.get("manifest_sha256") or "")
     expected_manifest_sha = compute_sha256_digest(_bundle_without_manifest_sha(data))
-    if not recorded_manifest_sha or recorded_manifest_sha != expected_manifest_sha:
+    if not recorded_manifest_sha or not hmac.compare_digest(
+        recorded_manifest_sha, expected_manifest_sha
+    ):
         errors.append(
             f"manifest_sha256_mismatch:expected={expected_manifest_sha},got={recorded_manifest_sha}"
         )
@@ -666,6 +736,12 @@ def verify_bundle_integrity(
     if not isinstance(entries, list):
         errors.append("invalid_packs_list")
         entries = []
+    elif "pack_count" in data:
+        raw_count = data.get("pack_count")
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            errors.append(f"invalid_pack_count:{raw_count!r}")
+        elif raw_count != len(entries):
+            errors.append(f"pack_count_mismatch:recorded={raw_count},actual={len(entries)}")
 
     for idx, entry in enumerate(entries):
         if not isinstance(entry, Mapping):
@@ -676,9 +752,12 @@ def verify_bundle_integrity(
             errors.append(f"missing_pack_payload:{idx}")
             continue
         pack_id = str(entry.get("pack_id") or pack_obj.get("pack_id") or pack_obj.get("skill_id") or f"pack_{idx}")
+        if not _is_safe_pack_id(pack_id):
+            errors.append(f"unsafe_pack_id:{pack_id!r}")
+            continue
         recorded_sha = str(entry.get("sha256") or "")
         computed_sha = compute_sha256_digest(pack_obj)
-        if not recorded_sha or recorded_sha != computed_sha:
+        if not recorded_sha or not hmac.compare_digest(recorded_sha, computed_sha):
             errors.append(f"pack_sha256_mismatch:{pack_id}:expected={computed_sha},got={recorded_sha}")
             continue
         verified_pack_ids.append(pack_id)
@@ -720,11 +799,16 @@ def import_compounding_bundle(
     resolved_store = _resolve_store_dir(target_root, store_dir)
     resolved_store.mkdir(parents=True, exist_ok=True)
 
+    store_resolved = resolved_store.resolve()
     imported_pack_ids: list[str] = []
     for entry in data.get("packs", []):
         pack_obj = dict(entry["pack"])
         pack_id = _extract_pack_id(pack_obj, fallback=entry.get("pack_id"))
-        dest = resolved_store / f"{pack_id}.json"
+        if not _is_safe_pack_id(pack_id):
+            raise BundleIntegrityError(f"unsafe_pack_id:{pack_id!r}")
+        dest = (store_resolved / f"{pack_id}.json").resolve()
+        if not dest.is_relative_to(store_resolved):
+            raise BundleIntegrityError(f"dest_path_escapes_store:{pack_id!r}")
         _atomic_write_json(dest, pack_obj)
         imported_pack_ids.append(pack_id)
 
@@ -856,8 +940,10 @@ def execute_transferred_packs(
         t0 = time.perf_counter()
         outcome = runner(pack, target_root)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+            elapsed_ms = 0.0
         ok = bool(outcome.get("ok", True))
-        tokens = int(outcome.get("tokens_used", 0))
+        tokens = _require_non_negative_int(outcome.get("tokens_used", 0), "tokens_used")
         is_zero_dollar = ok and tokens == 0
         if is_zero_dollar:
             zero_dollar_hits += 1
@@ -893,35 +979,47 @@ def measure_compounding_delta(
     usd_per_1k_tokens: float = DEFAULT_USD_PER_1K_TOKENS,
 ) -> dict[str, Any]:
     """Compute compounding savings and speedup relative to ``baseline``."""
-    executed_count = int(execution_result.get("executed_count", 0))
-    zero_dollar_hits = int(execution_result.get("zero_dollar_hits", 0))
+    safe_usd_rate = _require_finite_float(usd_per_1k_tokens, "usd_per_1k_tokens", default=DEFAULT_USD_PER_1K_TOKENS)
+    executed_count = _require_non_negative_int(execution_result.get("executed_count", 0), "executed_count")
+    zero_dollar_hits = _require_non_negative_int(execution_result.get("zero_dollar_hits", 0), "zero_dollar_hits")
 
-    baseline_total = int(baseline.get("total_count", executed_count))
-    baseline_hits = int(baseline.get("zero_dollar_hits", 0))
+    baseline_total = _require_non_negative_int(baseline.get("total_count", executed_count), "total_count")
+    baseline_hits = _require_non_negative_int(baseline.get("zero_dollar_hits", 0), "baseline.zero_dollar_hits")
     ratio_before = (
-        float(baseline["zero_dollar_hit_ratio"])
+        _require_finite_float(baseline["zero_dollar_hit_ratio"], "zero_dollar_hit_ratio")
         if "zero_dollar_hit_ratio" in baseline
         else (baseline_hits / baseline_total if baseline_total > 0 else 0.0)
     )
     ratio_after = zero_dollar_hits / executed_count if executed_count > 0 else 0.0
 
-    baseline_wall_ms = float(
-        baseline.get("wall_ms", executed_count * DEFAULT_BASELINE_WALL_MS_PER_PACK)
+    baseline_wall_ms = _require_finite_float(
+        baseline.get("wall_ms", executed_count * DEFAULT_BASELINE_WALL_MS_PER_PACK),
+        "baseline.wall_ms",
     )
-    compounded_wall_ms = float(execution_result.get("total_wall_ms", 0.0))
-    wall_ms_saved = baseline_wall_ms - compounded_wall_ms
-    speedup_factor = (
-        baseline_wall_ms / compounded_wall_ms
-        if compounded_wall_ms > 0.0
-        else (float("inf") if baseline_wall_ms > 0.0 else 1.0)
+    compounded_wall_ms = _require_finite_float(
+        execution_result.get("total_wall_ms", 0.0),
+        "execution_result.total_wall_ms",
     )
+    wall_ms_saved = max(0.0, baseline_wall_ms - compounded_wall_ms)
+    if compounded_wall_ms > 0.0:
+        speedup_factor = baseline_wall_ms / compounded_wall_ms
+    elif baseline_wall_ms > 0.0:
+        speedup_factor = baseline_wall_ms
+    else:
+        speedup_factor = 1.0
+    if not math.isfinite(speedup_factor) or speedup_factor < 0.0:
+        speedup_factor = 1.0
 
-    baseline_tokens = int(
-        baseline.get("tokens", executed_count * DEFAULT_BASELINE_TOKENS_PER_PACK)
+    baseline_tokens = _require_non_negative_int(
+        baseline.get("tokens", executed_count * DEFAULT_BASELINE_TOKENS_PER_PACK),
+        "baseline.tokens",
     )
-    compounded_tokens = int(execution_result.get("total_tokens", 0))
-    tokens_saved = baseline_tokens - compounded_tokens
-    cost_usd_saved = (tokens_saved / 1000.0) * usd_per_1k_tokens
+    compounded_tokens = _require_non_negative_int(
+        execution_result.get("total_tokens", 0),
+        "execution_result.total_tokens",
+    )
+    tokens_saved = max(0, baseline_tokens - compounded_tokens)
+    cost_usd_saved = max(0.0, (tokens_saved / 1000.0) * safe_usd_rate)
 
     return {
         "zero_dollar_hit_ratio_before": round(ratio_before, 6),
@@ -930,7 +1028,7 @@ def measure_compounding_delta(
         "baseline_wall_ms": round(baseline_wall_ms, 4),
         "compounded_wall_ms": round(compounded_wall_ms, 4),
         "wall_ms_saved": round(wall_ms_saved, 4),
-        "speedup_factor": round(speedup_factor, 4) if speedup_factor != float("inf") else speedup_factor,
+        "speedup_factor": round(speedup_factor, 4),
         "baseline_tokens": baseline_tokens,
         "compounded_tokens": compounded_tokens,
         "tokens_saved": tokens_saved,

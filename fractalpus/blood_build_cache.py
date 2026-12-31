@@ -515,10 +515,12 @@ def _verify_cache_entry(
         return False, "missing manifest.json", None
     try:
         manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return False, f"corrupt manifest.json: {exc}", None
     if not isinstance(manifest_data, dict):
         return False, "manifest.json is not an object", None
+    if manifest_data.get("schema_version") != SCHEMA_VERSION:
+        return False, "manifest schema_version mismatch", manifest_data
     if manifest_data.get("target") != target_name:
         return False, "manifest target mismatch", manifest_data
     if manifest_data.get("input_hash") != expected_hash:
@@ -529,13 +531,15 @@ def _verify_cache_entry(
         actual_size = artifact_path.stat().st_size
     except OSError as exc:
         return False, f"unreadable artifact.bin: {exc}", manifest_data
-    if manifest_data.get("artifact_size_bytes") != actual_size:
+    expected_size = manifest_data.get("artifact_size_bytes")
+    if isinstance(expected_size, bool) or expected_size != actual_size:
         return False, "artifact size mismatch", manifest_data
     try:
         actual_sha = _sha256_file(artifact_path)
     except OSError as exc:
         return False, f"failed hashing artifact.bin: {exc}", manifest_data
-    if manifest_data.get("artifact_sha256") != actual_sha:
+    expected_sha = manifest_data.get("artifact_sha256")
+    if not isinstance(expected_sha, str) or expected_sha != actual_sha:
         return False, "artifact sha256 mismatch", manifest_data
     return True, "cache hit", manifest_data
 
@@ -659,15 +663,35 @@ def incremental_build(
     target_hashes: list[tuple[str, str]] = []
     hash_by_target: dict[str, str] = {}
     for info in selected:
-        t_hash, _ = compute_target_input_hash(
-            ws_root,
-            info,
-            all_targets,
-            profile=profile,
-            flags=flags_tuple,
-        )
+        try:
+            t_hash, _ = compute_target_input_hash(
+                ws_root,
+                info,
+                all_targets,
+                profile=profile,
+                flags=flags_tuple,
+            )
+        except OSError as exc:
+            errors.append(f"failed hashing inputs for {info.name}: {exc}")
+            continue
         hash_by_target[info.name] = t_hash
         target_hashes.append((info.name, t_hash))
+
+    if errors:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return BuildCacheReceipt(
+            schema_version=SCHEMA_VERSION,
+            workspace_root=str(ws_root),
+            cache_dir=str(resolved_cache_dir),
+            profile=profile,
+            cache_hit=False,
+            elapsed_ms=elapsed_ms,
+            input_hash="",
+            targets_skipped=[],
+            targets_rebuilt=[],
+            targets=[],
+            errors=errors,
+        )
 
     overall_hasher = hashlib.sha256()
     for t_name, t_hash in sorted(target_hashes):

@@ -65,18 +65,25 @@ def _cmd_interview(args: argparse.Namespace) -> int:
         _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
         return 1
 
-    fn = getattr(mod, "run_interview", None) or getattr(mod, "build_interview", None)
-    if not callable(fn):
+    inspect_fn = getattr(mod, "inspect_project_context", None)
+    generate_fn = getattr(mod, "generate_emergent_interview", None)
+    render_fn = getattr(mod, "render_ask_question_payload", None)
+    if not (callable(inspect_fn) and callable(generate_fn) and callable(render_fn)):
         msg = "Emergent interview module does not expose a runnable interview entrypoint."
         _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
         return 1
 
-    result = fn(repo_root)
-    payload = result.to_dict() if hasattr(result, "to_dict") else result
-    if isinstance(payload, dict):
-        _emit(payload, as_json=args.json, text=json.dumps(payload, indent=2))
-    else:
-        _emit({"result": payload}, as_json=args.json, text=str(payload))
+    ctx = inspect_fn(repo_root)
+    interview = generate_fn("fractalpus-feedback", ctx)
+    rounds = getattr(interview, "rounds", None) or []
+    ask_question_payload = render_fn(rounds[0]) if rounds else []
+    payload = {
+        "status": "ok",
+        "context": ctx.to_dict(),
+        "interview": interview.to_dict(),
+        "ask_question_payload": ask_question_payload,
+    }
+    _emit(payload, as_json=args.json, text=json.dumps(payload, indent=2))
     return 0
 
 
@@ -88,22 +95,57 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
         return 1
 
-    fn = getattr(mod, "create_draft", None) or getattr(mod, "draft_feedback", None)
-    if not callable(fn):
+    build_fn = getattr(mod, "build_feedback_draft", None)
+    save_fn = getattr(mod, "save_feedback_draft", None)
+    if not (callable(build_fn) and callable(save_fn)):
         msg = "Feedback collector module does not expose a draft entrypoint."
         _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
         return 1
 
-    result = fn(
-        repo_root=repo_root,
-        depth=args.depth,
-        tier=args.tier,
-        specs_level=args.specs_level,
-        custom_terms=args.custom_term or None,
-        focus=args.focus or None,
-        title=args.title,
-    )
-    payload = result.to_dict() if hasattr(result, "to_dict") else {"draft": str(result)}
+    focus_items = [str(item) for item in (args.focus or []) if str(item).strip()]
+    answers: dict[str, Any] = {"depth": args.depth}
+    if focus_items:
+        answers["focus_areas"] = ", ".join(focus_items)
+    focus_notes = {f"focus_{i}": note for i, note in enumerate(focus_items, 1)} if focus_items else None
+
+    try:
+        draft = build_fn(
+            repo_root,
+            answers=answers,
+            focus_notes=focus_notes,
+            system_specs_level=args.specs_level,
+            redaction_tier=args.tier,
+            custom_terms=args.custom_term or None,
+            depth=args.depth,
+            title=args.title,
+        )
+    except ValueError as exc:
+        _emit({"status": "error", "error": str(exc)}, as_json=args.json, text=f"Error: {exc}")
+        return 2
+
+    md_path, json_path = save_fn(repo_root, draft)
+    out_path: Path | None = None
+    if args.output:
+        raw_out = Path(args.output)
+        out_path = raw_out if raw_out.is_absolute() else (repo_root / raw_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.resolve() != Path(md_path).resolve():
+            out_path.write_text(str(draft.get("markdown", "")), encoding="utf-8")
+
+    payload = {
+        "status": "ok",
+        "draft_path": str(out_path or md_path),
+        "saved_path": str(md_path),
+        "receipt_path": str(json_path),
+        "output_path": str(out_path) if out_path else None,
+        "depth": args.depth,
+        "redaction_tier": args.tier,
+        "system_specs_level": args.specs_level,
+        "audit": draft.get("audit", {}),
+        "verification": draft.get("verification", {}),
+        "raw_metadata": draft.get("raw_metadata", {}),
+        "markdown": draft.get("markdown", ""),
+    }
     _emit(payload, as_json=args.json, text=json.dumps(payload, indent=2))
     return 0
 
@@ -118,7 +160,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     text = draft_path.read_text(encoding="utf-8")
     verification = verify_redacted(text, tier=args.tier, custom_terms=args.custom_term or None)
     passed = bool(getattr(verification, "passed", False))
-    findings = list(getattr(verification, "findings", None) or [])
+    raw_findings = list(getattr(verification, "findings", None) or [])
+    findings = [f.to_dict() if hasattr(f, "to_dict") else str(f) for f in raw_findings]
     payload = {
         "file": str(draft_path),
         "tier": args.tier,
@@ -138,8 +181,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     mod = _get_collector_module()
     drafts: list[str] = []
-    if mod is not None and callable(getattr(mod, "list_drafts", None)):
-        items = mod.list_drafts(repo_root)
+    list_fn = (
+        getattr(mod, "list_feedback_drafts", None) or getattr(mod, "list_drafts", None)
+        if mod is not None
+        else None
+    )
+    if callable(list_fn):
+        items = list_fn(repo_root)
         drafts = [str(item) for item in items]
     else:
         ops_dir = repo_root / ".ops" / "feedback"
@@ -202,8 +250,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_draft = sub.add_parser("draft", help="Generate a redacted feedback draft.")
     p_draft.add_argument("--repo-root", default=".", help="Repository root path.")
     p_draft.add_argument("--depth", default="standard", help="Draft depth.")
-    p_draft.add_argument("--tier", default="standard", help="Redaction tier.")
-    p_draft.add_argument("--specs-level", default="summary", help="Spec inclusion level.")
+    p_draft.add_argument("--tier", "--redaction", dest="tier", default="standard", help="Redaction tier.")
+    p_draft.add_argument(
+        "--specs-level", "--specs", dest="specs_level", default="none", help="Spec inclusion level."
+    )
+    p_draft.add_argument("--output", default=None, help="Optional output markdown file path.")
     p_draft.add_argument("--custom-term", action="append", help="Custom term to redact (repeatable).")
     p_draft.add_argument("--focus", action="append", help="Focus topic (repeatable).")
     p_draft.add_argument("--title", default=None, help="Explicit feedback title.")
@@ -212,7 +263,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_verify = sub.add_parser("verify", help="Verify a feedback draft passes redaction checks.")
     p_verify.add_argument("--file", required=True, help="Path to feedback draft markdown file.")
-    p_verify.add_argument("--tier", default="standard", help="Redaction tier.")
+    p_verify.add_argument("--tier", "--redaction", dest="tier", default="standard", help="Redaction tier.")
     p_verify.add_argument("--custom-term", action="append", help="Custom term to check (repeatable).")
     p_verify.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_verify.set_defaults(_handler=_cmd_verify)

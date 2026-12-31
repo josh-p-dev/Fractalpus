@@ -52,10 +52,11 @@ def _detect_native_binary_status(repo_root: Path) -> str:
     candidates = (
         repo_root / "native" / "target" / "release",
         repo_root / "fractalpus" / "_native",
+        repo_root / ".ops" / "native",
     )
     for directory in candidates:
         if directory.is_dir():
-            for ext in ("*.exe", "*.dll", "*.so", "*.dylib", "*.pyd"):
+            for ext in ("fractalpus-native*.exe", "*.exe", "*.dll", "*.so", "*.dylib", "*.pyd"):
                 if any(directory.glob(ext)):
                     return "available"
     return "python-fallback"
@@ -68,6 +69,32 @@ def _count_files(directory: Path, pattern: str = "*") -> int:
         return sum(1 for p in directory.glob(pattern) if p.is_file() and not _is_forbidden_path(p))
     except OSError:
         return 0
+
+
+def _count_smartscript_files(repo_root: Path) -> int:
+    root = Path(repo_root)
+    seen: set[Path] = set()
+    ops_ss = root / ".ops" / "smartscripts"
+    if ops_ss.is_dir():
+        try:
+            for p in ops_ss.rglob("*"):
+                if (
+                    p.is_file()
+                    and p.suffix.lower() in {".py", ".sh", ".json"}
+                    and not _is_forbidden_path(p)
+                ):
+                    seen.add(p.resolve())
+        except OSError:
+            pass
+    packs_dir = root / "smartscripts" / "packs"
+    if packs_dir.is_dir():
+        try:
+            for p in packs_dir.glob("*.json"):
+                if p.is_file() and not _is_forbidden_path(p):
+                    seen.add(p.resolve())
+        except OSError:
+            pass
+    return len(seen)
 
 
 def collect_runtime_metadata(repo_root: Path) -> dict[str, Any]:
@@ -89,9 +116,7 @@ def collect_runtime_metadata(repo_root: Path) -> dict[str, Any]:
         or "default"
     )
 
-    smartscripts_count = _count_files(root / ".ops" / "smartscripts", "*.py") + _count_files(
-        root / ".ops" / "smartscripts", "*.sh"
-    )
+    smartscripts_count = _count_smartscript_files(root)
     skills_dir = root / "skills"
     skills_count = (
         sum(1 for p in skills_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
@@ -205,28 +230,115 @@ def collect_system_specs(level: str = "none") -> dict[str, Any]:
     return info
 
 
+def _extract_scar_summary(item: Any) -> str | None:
+    if isinstance(item, str):
+        text = item.strip()
+        return text[:120] if text else None
+    if isinstance(item, dict):
+        for key in ("title", "name", "summary", "scar", "slug", "id", "message"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:120]
+    return None
+
+
+def _count_jsonl_lines(path: Path) -> int:
+    if not path.is_file() or _is_forbidden_path(path):
+        return 0
+    try:
+        with path.open(encoding="utf-8", errors="ignore") as fh:
+            return sum(1 for line in fh if line.strip())
+    except OSError:
+        return 0
+
+
+def _collect_scars_from_json(path: Path, summaries: list[str]) -> int:
+    if not path.is_file() or _is_forbidden_path(path):
+        return 0
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return 0
+
+    if isinstance(data, list):
+        for item in data:
+            if len(summaries) >= 10:
+                break
+            s = _extract_scar_summary(item)
+            if s:
+                summaries.append(s)
+        return len(data)
+
+    if isinstance(data, dict):
+        list_items: list[Any] | None = None
+        for key in ("scars", "items", "entries", "triaged", "records"):
+            val = data.get(key)
+            if isinstance(val, list):
+                list_items = val
+                break
+
+        explicit_count: int | None = None
+        for ckey in ("count", "total", "total_scars"):
+            cval = data.get(ckey)
+            if isinstance(cval, int) and not isinstance(cval, bool):
+                explicit_count = cval
+                break
+
+        if list_items is not None:
+            for item in list_items:
+                if len(summaries) >= 10:
+                    break
+                s = _extract_scar_summary(item)
+                if s:
+                    summaries.append(s)
+            if explicit_count is not None:
+                return max(len(list_items), explicit_count)
+            return len(list_items)
+
+        if explicit_count is not None:
+            return explicit_count
+
+        for k, v in data.items():
+            if len(summaries) >= 10:
+                break
+            s = _extract_scar_summary(v) or str(k)[:120]
+            if s:
+                summaries.append(s)
+        return len(data)
+
+    return 0
+
+
 def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str, Any]:
     """Safely inspect ``.ops/`` for non-secret friction and scar signals."""
-    ops_dir = Path(repo_root) / ".ops"
+    root = Path(repo_root)
+    ops_dir = root / ".ops"
     result: dict[str, Any] = {
         "depth": str(depth),
         "scar_count": 0,
         "scar_summaries": [],
         "friction_events_count": 0,
-        "smartscripts_count": 0,
+        "degraded_organs_count": 0,
+        "autopilot_events_count": 0,
+        "smartscripts_count": _count_smartscript_files(root),
+        "shifts_count": 0,
         "shift_handoffs_count": 0,
     }
     if not ops_dir.is_dir():
         return result
+
+    scar_count = 0
+    summaries: list[str] = []
 
     scars_dir = ops_dir / "scars"
     if scars_dir.is_dir():
         scar_files = sorted(
             p for p in scars_dir.iterdir() if p.is_file() and not _is_forbidden_path(p)
         )
-        result["scar_count"] = len(scar_files)
-        summaries: list[str] = []
-        for p in scar_files[:10]:
+        scar_count += len(scar_files)
+        for p in scar_files:
+            if len(summaries) >= 10:
+                break
             try:
                 first_line = p.read_text(encoding="utf-8", errors="ignore").splitlines()
                 summary = first_line[0].strip().lstrip("# ") if first_line else p.stem
@@ -234,23 +346,151 @@ def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str
                     summaries.append(summary[:120])
             except OSError:
                 summaries.append(p.stem)
-        result["scar_summaries"] = summaries
 
-    friction_file = ops_dir / "friction_events.jsonl"
-    if friction_file.is_file() and not _is_forbidden_path(friction_file):
+    for scars_json in (
+        ops_dir / "scars.json",
+        ops_dir / "scars_triaged_latest.json",
+        ops_dir / "rsi" / "scars_triaged_latest.json",
+        ops_dir / "rsi" / "astra_witness_scars.json",
+        ops_dir / "graveyard_scars_index.json",
+    ):
+        scar_count += _collect_scars_from_json(scars_json, summaries)
+
+    scars_jsonl = ops_dir / "scars.jsonl"
+    if scars_jsonl.is_file() and not _is_forbidden_path(scars_jsonl):
         try:
-            with friction_file.open(encoding="utf-8", errors="ignore") as fh:
-                result["friction_events_count"] = sum(1 for line in fh if line.strip())
+            with scars_jsonl.open(encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    scar_count += 1
+                    if len(summaries) < 10:
+                        try:
+                            obj = json.loads(stripped)
+                            s = _extract_scar_summary(obj)
+                        except (json.JSONDecodeError, ValueError):
+                            s = stripped[:120]
+                        if s:
+                            summaries.append(s)
         except OSError:
             pass
 
-    result["smartscripts_count"] = _count_files(ops_dir / "smartscripts", "*.py") + _count_files(
-        ops_dir / "smartscripts", "*.sh"
+    result["scar_count"] = scar_count
+    result["scar_summaries"] = summaries
+
+    friction_paths: set[Path] = set()
+    try:
+        for p in ops_dir.glob("friction*.jsonl"):
+            if p.is_file() and not _is_forbidden_path(p):
+                friction_paths.add(p.resolve())
+    except OSError:
+        pass
+    friction_lines = sum(_count_jsonl_lines(p) for p in sorted(friction_paths))
+
+    degraded_organs_count = _count_jsonl_lines(ops_dir / "degraded_organs.jsonl")
+
+    autopilot_paths: set[Path] = set()
+    try:
+        for p in ops_dir.glob("autopilot*.jsonl"):
+            if p.is_file() and not _is_forbidden_path(p):
+                autopilot_paths.add(p.resolve())
+    except OSError:
+        pass
+    autopilot_dir = ops_dir / "autopilot"
+    if autopilot_dir.is_dir():
+        try:
+            for p in autopilot_dir.glob("*.jsonl"):
+                if p.is_file() and not _is_forbidden_path(p):
+                    autopilot_paths.add(p.resolve())
+        except OSError:
+            pass
+    autopilot_events_count = sum(_count_jsonl_lines(p) for p in sorted(autopilot_paths))
+
+    result["degraded_organs_count"] = degraded_organs_count
+    result["autopilot_events_count"] = autopilot_events_count
+    result["friction_events_count"] = (
+        friction_lines + degraded_organs_count + autopilot_events_count
     )
-    result["shift_handoffs_count"] = _count_files(ops_dir / "handoffs", "*.md") + _count_files(
-        ops_dir / "handoffs", "*.json"
-    )
+
+    handoff_paths: set[Path] = set()
+    handoffs_dir = ops_dir / "handoffs"
+    if handoffs_dir.is_dir():
+        for pat in ("*.md", "*.json"):
+            try:
+                for p in handoffs_dir.glob(pat):
+                    if p.is_file() and not _is_forbidden_path(p):
+                        handoff_paths.add(p.resolve())
+            except OSError:
+                pass
+    try:
+        for p in ops_dir.glob("*HANDOFF*"):
+            if p.is_file() and not _is_forbidden_path(p):
+                handoff_paths.add(p.resolve())
+    except OSError:
+        pass
+    handoffs_count = len(handoff_paths)
+
+    shifts_paths: set[Path] = set()
+    shifts_dir = ops_dir / "shifts"
+    if shifts_dir.is_dir():
+        try:
+            for p in shifts_dir.rglob("*"):
+                if (
+                    p.is_file()
+                    and p.suffix.lower() in {".json", ".md"}
+                    and not _is_forbidden_path(p)
+                ):
+                    shifts_paths.add(p.resolve())
+        except OSError:
+            pass
+    shifts_count = len(shifts_paths)
+
+    result["shifts_count"] = shifts_count
+    result["shift_handoffs_count"] = handoffs_count + shifts_count
     return result
+
+
+def gather_feedback_evidence(
+    repo_root: Path,
+    *,
+    depth: str = "standard",
+    system_specs_level: str = "none",
+) -> dict[str, Any]:
+    """Gather runtime metadata, .ops/ signals, and consent-gated system specs."""
+    root = Path(repo_root)
+    return {
+        "runtime_metadata": collect_runtime_metadata(root),
+        "ops_signals": collect_ops_signals(root, depth=depth),
+        "system_specs": collect_system_specs(system_specs_level),
+    }
+
+
+def redact_and_verify_feedback(
+    text: str,
+    *,
+    tier: str = "standard",
+    custom_terms: list[str] | None = None,
+    repo_identifiers: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministically redact feedback text and verify zero leaks remain."""
+    redacted = redact_text(
+        text,
+        tier=tier,
+        custom_terms=custom_terms,
+        repo_identifiers=repo_identifiers,
+    )
+    verification = verify_redacted(
+        redacted.redacted_text,
+        tier=tier,
+        custom_terms=custom_terms,
+        repo_identifiers=repo_identifiers,
+    )
+    return {
+        "redacted_text": redacted.redacted_text,
+        "audit": redacted.audit.to_dict(),
+        "verification": verification.to_dict(),
+    }
 
 
 def build_feedback_draft(
@@ -262,15 +502,18 @@ def build_feedback_draft(
     redaction_tier: str = "standard",
     custom_terms: list[str] | None = None,
     repo_identifiers: list[str] | None = None,
+    depth: str = "standard",
+    title: str | None = None,
 ) -> dict[str, Any]:
     """Build a redacted Markdown feedback draft with audit and verification receipts."""
     root = Path(repo_root)
     runtime_meta = collect_runtime_metadata(root)
     system_specs = collect_system_specs(system_specs_level)
-    ops_signals = collect_ops_signals(root)
+    ops_signals = collect_ops_signals(root, depth=depth)
 
+    heading = f"# {title.strip()}" if title and title.strip() else "# Fractalpus Feedback Draft"
     lines: list[str] = [
-        "# Fractalpus Feedback Draft",
+        heading,
         "",
         "## Runtime Metadata",
     ]
@@ -302,7 +545,10 @@ def build_feedback_draft(
     lines.append(f"- **depth**: {ops_signals['depth']}")
     lines.append(f"- **scar_count**: {ops_signals['scar_count']}")
     lines.append(f"- **friction_events_count**: {ops_signals['friction_events_count']}")
+    lines.append(f"- **degraded_organs_count**: {ops_signals['degraded_organs_count']}")
+    lines.append(f"- **autopilot_events_count**: {ops_signals['autopilot_events_count']}")
     lines.append(f"- **smartscripts_count**: {ops_signals['smartscripts_count']}")
+    lines.append(f"- **shifts_count**: {ops_signals['shifts_count']}")
     lines.append(f"- **shift_handoffs_count**: {ops_signals['shift_handoffs_count']}")
     if ops_signals["scar_summaries"]:
         lines.append("- **scar_summaries**:")
@@ -318,6 +564,7 @@ def build_feedback_draft(
     )
     verification = verify_redacted(
         redacted.redacted_text,
+        tier=redaction_tier,
         custom_terms=custom_terms,
         repo_identifiers=repo_identifiers,
     )
@@ -409,7 +656,9 @@ __all__ = [
     "collect_ops_signals",
     "collect_runtime_metadata",
     "collect_system_specs",
+    "gather_feedback_evidence",
     "list_feedback_drafts",
     "load_feedback_draft",
+    "redact_and_verify_feedback",
     "save_feedback_draft",
 ]

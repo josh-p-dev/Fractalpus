@@ -1206,10 +1206,12 @@ def _tool_fractalpus_smartscript_run(args: dict[str, Any], repo_root: Path) -> d
         }
 
     runtime = SmartScriptRuntime(store_dir=store_path)
-    params = args.get("params") or {}
+    params = args.get("params")
+    if params is None:
+        params = {}
     if not isinstance(params, dict):
         raise MCPToolError("SmartScript 'params' must be a JSON object.")
-    receipt = runtime.run(str(skill_id), params=params)
+    receipt = runtime.run(str(skill_id), inputs=params)
     return {
         "mode": "execute",
         "skill_id": str(skill_id),

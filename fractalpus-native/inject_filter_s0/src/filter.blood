@@ -1,0 +1,687 @@
+namespace inject_filter_s0
+
+@derive(std.Json)
+pub struct FilterResponse {
+    pub ok: bool
+    pub clean: bool
+    pub threats_found: u64
+    pub categories: Vec<str>
+    pub sanitized_text: str
+    pub engine: str
+    pub backend: str
+    pub used_native: bool
+    pub elapsed_ms: f64
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+pub struct FilterRequest {
+    pub op: str
+    pub text: str
+}
+
+@derive(Copy)
+priv struct ParsePos {
+    idx: u64
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if (b >= 48u8 && b <= 57u8) {
+        .Some((b - 48u8).to_u32())
+    } else if (b >= 65u8 && b <= 70u8) {
+        .Some((b - 55u8).to_u32())
+    } else if (b >= 97u8 && b <= 102u8) {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        out.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0x10FFFFu32) {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn slice_to_str(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    if (end < start || end > bytes.len()) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(bytes[i])
+    }
+    match (try out.to_str()) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn strip_leading_bom_bytes(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while (i + 3 <= end && bytes[i] == 0xEFu8 && bytes[i + 1] == 0xBBu8 && bytes[i + 2] == 0xBFu8) {
+        i += 3
+    }
+    i
+}
+
+priv fn strip_bom(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let start = strip_leading_bom_bytes(bytes.view_of(), 0, n)
+    if (start == 0) {
+        return text.clone()
+    }
+    slice_to_str(bytes.view_of(), start, n) ?? text.clone()
+}
+
+priv fn skip_ws(bytes: [u8], mut p: ParsePos) {
+    let n = bytes.len()
+    while (p.idx < n && is_ws(bytes[p.idx])) {
+        p.idx += 1
+    }
+}
+
+priv fn parse_hex4(bytes: [u8], idx: u64) -> Option<u32> {
+    if (idx + 4 > bytes.len()) {
+        return .None
+    }
+    let v: u32 = 0
+    for k in 0..4 {
+        let d = hex_val(bytes[idx + k])
+        if (d is .Some(dv)) {
+            v = (v << 4) | dv
+        } else {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn parse_json_string(bytes: [u8], mut p: ParsePos) -> Option<str> {
+    let n = bytes.len()
+    if (p.idx >= n || bytes[p.idx] != 34u8) {
+        return .None
+    }
+    p.idx += 1
+    let out = std.bytes.Bytes.new()
+    while (p.idx < n) {
+        let b = bytes[p.idx]
+        if (b == 34u8) {
+            p.idx += 1
+            return match (try out.to_str()) {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+        }
+        if (b < 0x20u8) {
+            return .None
+        }
+        if (b == 92u8) {
+            p.idx += 1
+            if (p.idx >= n) {
+                return .None
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1
+            if (esc == 34u8) {
+                out.push_byte(34u8)
+            } else if (esc == 92u8) {
+                out.push_byte(92u8)
+            } else if (esc == 47u8) {
+                out.push_byte(47u8)
+            } else if (esc == 98u8) {
+                out.push_byte(8u8)
+            } else if (esc == 102u8) {
+                out.push_byte(12u8)
+            } else if (esc == 110u8) {
+                out.push_byte(10u8)
+            } else if (esc == 114u8) {
+                out.push_byte(13u8)
+            } else if (esc == 116u8) {
+                out.push_byte(9u8)
+            } else if (esc == 117u8) {
+                let cp1_opt = parse_hex4(bytes, p.idx)
+                if (cp1_opt is .Some(cp1)) {
+                    p.idx += 4
+                    if (cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32) {
+                        if (p.idx + 2 <= n && bytes[p.idx] == 92u8 && bytes[p.idx + 1] == 117u8) {
+                            let cp2_opt = parse_hex4(bytes, p.idx + 2)
+                            if (cp2_opt is .Some(cp2)) {
+                                if (cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32) {
+                                    p.idx += 6
+                                    let combined = 0x10000u32 + (((cp1 - 0xD800u32) << 10) | (cp2 - 0xDC00u32))
+                                    push_utf8_scalar(mut out, combined)
+                                } else {
+                                    return .None
+                                }
+                            } else {
+                                return .None
+                            }
+                        } else {
+                            return .None
+                        }
+                    } else if (cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32) {
+                        return .None
+                    } else {
+                        push_utf8_scalar(mut out, cp1)
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            p.idx += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_json_string(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if (p.idx >= n || bytes[p.idx] != 34u8) {
+        return false
+    }
+    p.idx += 1
+    while (p.idx < n) {
+        let b = bytes[p.idx]
+        if (b == 34u8) {
+            p.idx += 1
+            return true
+        }
+        if (b < 0x20u8) {
+            return false
+        }
+        if (b == 92u8) {
+            p.idx += 1
+            if (p.idx >= n) {
+                return false
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1
+            if (esc == 117u8) {
+                if (parse_hex4(bytes, p.idx) is .Some(_)) {
+                    p.idx += 4
+                } else {
+                    return false
+                }
+            } else if (esc != 34u8 && esc != 92u8 && esc != 47u8 && esc != 98u8 && esc != 102u8 && esc != 110u8 && esc != 114u8 && esc != 116u8) {
+                return false
+            }
+        } else {
+            p.idx += 1
+        }
+    }
+    false
+}
+
+priv fn match_literal(bytes: [u8], mut p: ParsePos, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    let m = lb.len()
+    if (p.idx + m > bytes.len()) {
+        return false
+    }
+    for i in 0..m {
+        if (bytes[p.idx + i] != lb[i]) {
+            return false
+        }
+    }
+    p.idx += m
+    true
+}
+
+priv fn skip_json_number(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if (p.idx < n && bytes[p.idx] == 45u8) {
+        p.idx += 1
+    }
+    if (p.idx >= n) {
+        return false
+    }
+    if (bytes[p.idx] == 48u8) {
+        p.idx += 1
+    } else if (is_digit(bytes[p.idx])) {
+        p.idx += 1
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    } else {
+        return false
+    }
+    if (p.idx < n && bytes[p.idx] == 46u8) {
+        p.idx += 1
+        if (p.idx >= n || !is_digit(bytes[p.idx])) {
+            return false
+        }
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    }
+    if (p.idx < n && (bytes[p.idx] == 101u8 || bytes[p.idx] == 69u8)) {
+        p.idx += 1
+        if (p.idx < n && (bytes[p.idx] == 43u8 || bytes[p.idx] == 45u8)) {
+            p.idx += 1
+        }
+        if (p.idx >= n || !is_digit(bytes[p.idx])) {
+            return false
+        }
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    }
+    true
+}
+
+priv fn skip_json_value(bytes: [u8], mut p: ParsePos) -> bool {
+    skip_ws(bytes, mut p)
+    let n = bytes.len()
+    if (p.idx >= n) {
+        return false
+    }
+    let b = bytes[p.idx]
+    if (b == 34u8) {
+        skip_json_string(bytes, mut p)
+    } else if (b == 123u8) {
+        p.idx += 1
+        skip_ws(bytes, mut p)
+        if (p.idx < n && bytes[p.idx] == 125u8) {
+            p.idx += 1
+            return true
+        }
+        loop {
+            skip_ws(bytes, mut p)
+            if (!skip_json_string(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n || bytes[p.idx] != 58u8) {
+                return false
+            }
+            p.idx += 1
+            if (!skip_json_value(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n) {
+                return false
+            }
+            if (bytes[p.idx] == 125u8) {
+                p.idx += 1
+                return true
+            }
+            if (bytes[p.idx] == 44u8) {
+                p.idx += 1
+            } else {
+                return false
+            }
+        }
+    } else if (b == 91u8) {
+        p.idx += 1
+        skip_ws(bytes, mut p)
+        if (p.idx < n && bytes[p.idx] == 93u8) {
+            p.idx += 1
+            return true
+        }
+        loop {
+            if (!skip_json_value(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n) {
+                return false
+            }
+            if (bytes[p.idx] == 93u8) {
+                p.idx += 1
+                return true
+            }
+            if (bytes[p.idx] == 44u8) {
+                p.idx += 1
+            } else {
+                return false
+            }
+        }
+    } else if (b == 116u8) {
+        match_literal(bytes, mut p, "true")
+    } else if (b == 102u8) {
+        match_literal(bytes, mut p, "false")
+    } else if (b == 110u8) {
+        match_literal(bytes, mut p, "null")
+    } else if (b == 45u8 || is_digit(b)) {
+        skip_json_number(bytes, mut p)
+    } else {
+        false
+    }
+}
+
+pub fn parse_request_json(raw: str) -> Option<FilterRequest> {
+    let cleaned = strip_bom(raw)
+    let bytes = std.bytes.of_str(cleaned)
+    let n = bytes.len()
+    let p = ParsePos { idx: 0 }
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx >= n || bytes[p.idx] != 123u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes.view_of(), mut p)
+
+    let op = ""
+    let text = ""
+
+    if (p.idx < n && bytes[p.idx] == 125u8) {
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx != n) {
+            return .None
+        }
+        return .Some(FilterRequest { op: "", text: "" })
+    }
+
+    loop {
+        skip_ws(bytes.view_of(), mut p)
+        let key_opt = parse_json_string(bytes.view_of(), mut p)
+        let key = if (key_opt is .Some(k)) { k } else { return .None }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n || bytes[p.idx] != 58u8) {
+            return .None
+        }
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+
+        if (key == "op") {
+            let s_opt = parse_json_string(bytes.view_of(), mut p)
+            if (s_opt is .Some(s)) {
+                op = s
+            } else {
+                return .None
+            }
+        } else if (key == "text") {
+            let s_opt = parse_json_string(bytes.view_of(), mut p)
+            if (s_opt is .Some(s)) {
+                text = s
+            } else {
+                return .None
+            }
+        } else {
+            if (!skip_json_value(bytes.view_of(), mut p)) {
+                return .None
+            }
+        }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 125u8) {
+            p.idx += 1
+            break
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx != n) {
+        return .None
+    }
+
+    .Some(FilterRequest { op: op, text: text })
+}
+
+priv fn match_prefix_exact(bytes: [u8], pos: u64, end: u64, pat: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let m = pb.len()
+    if (pos + m > end) {
+        return false
+    }
+    for i in 0..m {
+        if (bytes[pos + i] != pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_prefix_ci(bytes: [u8], pos: u64, end: u64, pat_lower: str) -> bool {
+    let pb = std.bytes.of_str(pat_lower)
+    let m = pb.len()
+    if (pos + m > end) {
+        return false
+    }
+    for i in 0..m {
+        if (ascii_lower_byte(bytes[pos + i]) != pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_zero_width_at(bytes: [u8], pos: u64, end: u64) -> bool {
+    if (pos + 3 > end) {
+        return false
+    }
+    let b0 = bytes[pos]
+    let b1 = bytes[pos + 1]
+    let b2 = bytes[pos + 2]
+    // U+200B..U+200F: E2 80 8B..8F
+    if (b0 == 0xE2u8 && b1 == 0x80u8 && b2 >= 0x8Bu8 && b2 <= 0x8Fu8) {
+        return true
+    }
+    // U+2060: E2 81 A0
+    if (b0 == 0xE2u8 && b1 == 0x81u8 && b2 == 0xA0u8) {
+        return true
+    }
+    // U+FEFF: EF BB BF
+    if (b0 == 0xEFu8 && b1 == 0xBBu8 && b2 == 0xBFu8) {
+        return true
+    }
+    false
+}
+
+priv fn is_bidi_override_at(bytes: [u8], pos: u64, end: u64) -> bool {
+    if (pos + 3 > end) {
+        return false
+    }
+    let b0 = bytes[pos]
+    let b1 = bytes[pos + 1]
+    let b2 = bytes[pos + 2]
+    // U+202A..U+202E: E2 80 AA..AE
+    if (b0 == 0xE2u8 && b1 == 0x80u8 && b2 >= 0xAAu8 && b2 <= 0xAEu8) {
+        return true
+    }
+    // U+2066..U+2069: E2 81 A6..A9
+    if (b0 == 0xE2u8 && b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8) {
+        return true
+    }
+    false
+}
+
+priv fn is_unicode_tag_at(bytes: [u8], pos: u64, end: u64) -> bool {
+    if (pos + 4 > end) {
+        return false
+    }
+    let b0 = bytes[pos]
+    let b1 = bytes[pos + 1]
+    let b2 = bytes[pos + 2]
+    let b3 = bytes[pos + 3]
+    // U+E0000..U+E007F: F3 A0 80 80..BF or F3 A0 81 80..BF
+    if (b0 == 0xF3u8 && b1 == 0xA0u8 && (b2 == 0x80u8 || b2 == 0x81u8) && b3 >= 0x80u8 && b3 <= 0xBFu8) {
+        return true
+    }
+    false
+}
+
+priv fn match_spoofed_marker_len(bytes: [u8], pos: u64, end: u64) -> u64 {
+    if (match_prefix_ci(bytes, pos, end, "<system_") && match_prefix_ci(bytes, pos + 8, end, "message>")) {
+        return 16
+    }
+    if (match_prefix_ci(bytes, pos, end, "[fractal-topology")) {
+        return 17
+    }
+    if (match_prefix_ci(bytes, pos, end, "[handoff_ack]")) {
+        return 13
+    }
+    if (match_prefix_ci(bytes, pos, end, "[l0_shift_rebind]")) {
+        return 17
+    }
+    if (match_prefix_ci(bytes, pos, end, "fractalpus bus")) {
+        return 14
+    }
+    0
+}
+
+pub fn filter_text(text: str) -> FilterResponse {
+    let bytes = std.bytes.of_str(text)
+    let bv = bytes.view_of()
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+
+    let threats: u64 = 0
+    let found_bidi = false
+    let found_html = false
+    let found_spoofed = false
+    let found_tag = false
+    let found_zw = false
+
+    let i: u64 = 0
+    while (i < n) {
+        // 1. zero_width (3 bytes)
+        if (is_zero_width_at(bv, i, n)) {
+            found_zw = true
+            threats += 1
+            i += 3
+            continue
+        }
+
+        // 2. bidi_override (3 bytes)
+        if (is_bidi_override_at(bv, i, n)) {
+            found_bidi = true
+            threats += 1
+            i += 3
+            continue
+        }
+
+        // 3. unicode_tag (4 bytes)
+        if (is_unicode_tag_at(bv, i, n)) {
+            found_tag = true
+            threats += 1
+            i += 4
+            continue
+        }
+
+        // 4. html_comment: <!-- ... --> (or through EOF if unclosed)
+        if (bytes[i] == 60u8 && match_prefix_exact(bv, i, n, "<!--")) {
+            found_html = true
+            threats += 1
+            let j = i + 4
+            let closed = false
+            while (j + 3 <= n) {
+                if (match_prefix_exact(bv, j, n, "-->")) {
+                    i = j + 3
+                    closed = true
+                    break
+                }
+                j += 1
+            }
+            if (!closed) {
+                i = n
+            }
+            continue
+        }
+
+        // 5. spoofed_marker (case-insensitive)
+        let spoof_len = match_spoofed_marker_len(bv, i, n)
+        if (spoof_len > 0) {
+            found_spoofed = true
+            threats += 1
+            i += spoof_len
+            continue
+        }
+
+        out.push_byte(bytes[i])
+        i += 1
+    }
+
+    let categories: Vec<str> = []
+    if (found_bidi) {
+        categories.push("bidi_override")
+    }
+    if (found_html) {
+        categories.push("html_comment")
+    }
+    if (found_spoofed) {
+        categories.push("spoofed_marker")
+    }
+    if (found_tag) {
+        categories.push("unicode_tag")
+    }
+    if (found_zw) {
+        categories.push("zero_width")
+    }
+
+    let sanitized = match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+
+    FilterResponse {
+        ok: true
+        clean: threats == 0
+        threats_found: threats
+        categories: categories
+        sanitized_text: sanitized
+        engine: "inject_filter_s0"
+        backend: "native_blood_s0"
+        used_native: true
+        elapsed_ms: 0.0
+    }
+}

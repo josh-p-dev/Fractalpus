@@ -109,7 +109,9 @@ _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
 
 # Path & privacy-rail patterns
 _WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?\r\n]+")
-_POSIX_USER_MOUNT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt|srv)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?")
+_POSIX_USER_MOUNT_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:/(?:Users|home|mnt|srv)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?|/root(?:/[^\s\"'<>|]*)?(?![A-Za-z0-9_.-]))"
+)
 _UNC_PATH_RE = re.compile(r"(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+")
 _PRIVACY_RAIL_RE = re.compile(
     r"(?:\.ops[\\/](?:captures|founder_horcrux|vault)|\.[a-z0-9_-]+-capture\.)",
@@ -180,7 +182,7 @@ def _build_secret_patterns() -> tuple[tuple[str, re.Pattern[str], str], ...]:
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = _build_secret_patterns()
 
 _INLINE_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:api_key|apikey|secret|secret_key|password|passwd|access_token|refresh_token|bearer_token|id_token|auth_token|private_key|client_secret|token)\s*[:=]\s*['\"]?([^\s'\",;}{]{4,})"
+    r"(?i)\b(?:api_key|apikey|secret|secret_key|password|passwd|access_token|refresh_token|bearer_token|id_token|auth_token|private_key|client_secret|token)\s*[:=]\s*['\"]?(?!\[REDACTED_SECRET\])([^\s'\",;}{]{4,})"
 )
 
 

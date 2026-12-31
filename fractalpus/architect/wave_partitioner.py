@@ -198,8 +198,20 @@ def _compile_disjoint_globs(
 
 def _verify_all_lanes_disjoint(
     named_globs: Sequence[tuple[str, Sequence[str]]],
+    named_files: Sequence[tuple[str, Sequence[str]]] | None = None,
 ) -> None:
-    """Fail-closed overlap check using helper verifier and pairwise glob check."""
+    """Fail-closed overlap check using helper verifier, pairwise glob check, and file check."""
+    if named_files is not None:
+        owner_by_file: dict[str, str] = {}
+        for owner, lane_files in named_files:
+            for rel in lane_files:
+                prev_owner = owner_by_file.get(rel)
+                if prev_owner is not None and prev_owner != owner:
+                    raise ValueError(
+                        f"Pairwise file overlap detected between {prev_owner!r} and {owner!r} on {rel!r}"
+                    )
+                owner_by_file[rel] = owner
+
     from fractalpus.specialization._helpers import _globs_overlap, _verify_disjoint_globs
 
     ok, reason = _verify_disjoint_globs(named_globs)
@@ -749,8 +761,11 @@ def partition_epic_wave(
             conv["parent_conversation_id"] = parent_cid_str
         conversations.append(conv)
 
-    # Fail-closed verification that all cross-lane globs are strictly disjoint.
-    _verify_all_lanes_disjoint(named_globs)
+    # Fail-closed verification that all cross-lane files and globs are strictly disjoint.
+    _verify_all_lanes_disjoint(
+        named_globs,
+        named_files=[(conv["slot"], conv["files"]) for conv in conversations],
+    )
 
     serial_est = float(scan_report.get("amdahl_serial_fraction_est") or 0.0)
     parallel_score = scan_report.get("swarm_parallelism_score", 100)

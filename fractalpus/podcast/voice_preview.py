@@ -17,6 +17,7 @@ __all__ = [
     "KOKORO_ONNX_ASSETS",
     "KOKORO_VOICE_CATALOG",
     "PREVIEW_DEFAULT_SECONDS",
+    "build_offline_voice_preview_metadata",
     "generate_voice_preview",
     "get_kokoro_voice_pack_status",
     "install_kokoro_voice_pack",
@@ -165,6 +166,61 @@ def _resolve_target_wav_path(out_path: Path | str | None, *, prefix: str) -> Pat
         return Path(out_path)
     tmp_dir = Path(tempfile.mkdtemp(prefix=prefix))
     return tmp_dir / "preview.wav"
+
+
+def build_offline_voice_preview_metadata(
+    voice: str,
+    *,
+    text: str | None = None,
+    duration_s: float = PREVIEW_DEFAULT_SECONDS,
+    cuda_available: bool = False,
+) -> dict[str, Any]:
+    """Return deterministic offline voice preview metadata without network or GPU."""
+    clamped_duration = _clamp_duration(duration_s)
+    sample_text = (
+        text.strip()
+        if isinstance(text, str) and text.strip()
+        else f"Hello, this is a short voice preview for {voice}."
+    )
+    catalog_match = next(
+        (dict(entry) for entry in KOKORO_VOICE_CATALOG if entry["id"] == voice),
+        None,
+    )
+    digest = hashlib.sha256(
+        f"{voice}|{clamped_duration:.3f}|{sample_text}".encode()
+    ).hexdigest()
+    has_cuda = bool(cuda_available)
+    if has_cuda:
+        compute_device = "cuda"
+        fallback_reason: str | None = None
+        fallback_message: str | None = None
+    else:
+        compute_device = "cpu"
+        fallback_reason = "cpu_fallback_no_gpu"
+        fallback_message = (
+            "CUDA GPU unavailable; using deterministic offline CPU preview metadata."
+        )
+
+    return {
+        "schema": "offline_voice_preview.v1",
+        "preview_id": digest[:12],
+        "voice": voice,
+        "voice_known": catalog_match is not None,
+        "catalog_entry": catalog_match,
+        "sample_text": sample_text,
+        "duration_seconds": clamped_duration,
+        "sample_rate_hz": _PREVIEW_SAMPLE_RATE,
+        "estimated_frames": max(1, round(clamped_duration * _PREVIEW_SAMPLE_RATE)),
+        "pitch_hz": round(_derive_pitch_hz(voice), 2),
+        "synthesis_mode": "offline_metadata",
+        "is_real_speech": False,
+        "requires_network": False,
+        "requires_gpu": False,
+        "cuda_available": has_cuda,
+        "compute_device": compute_device,
+        "fallback_reason": fallback_reason,
+        "fallback_message": fallback_message,
+    }
 
 
 def generate_voice_preview(

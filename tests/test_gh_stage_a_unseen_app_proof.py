@@ -26,6 +26,7 @@ from fractalpus.ghost_hands.closed_loop_agent import (
     encode_png_rgb,
 )
 from fractalpus.ghost_hands.mosaic_recorder import PrivacyRailError
+from fractalpus.ghost_hands.perception import extract_readonly_ax_elements
 from fractalpus.ghost_hands.seat_runtime import (
     CanonLawViolationError as SeatCanonLawViolationError,
 )
@@ -33,6 +34,7 @@ from fractalpus.ghost_hands.seat_runtime import NativeWindowsVirtualDesktopSeat
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 from scripts.run_ghost_hands_stage_a_proof import (
+    _normalize_win32_uia_tree,
     bgr_buffer_to_png_rgb,
     run_stage_a_proof,
 )
@@ -410,3 +412,23 @@ def test_stage_a_proof_zero_hollowing_patterns() -> None:
     assert imported_model_slug, (
         f"Expected {SCRIPT_PATH} to import MODEL_SLUG_JEV_1_16_0 from scripts.config_loader"
     )
+
+
+def test_normalize_win32_uia_tree_nodes_to_children() -> None:
+    nodes = [
+        {"role": "window", "name": "Sample Window", "bbox_px": (0, 0, 800, 600)},
+        {"role": "button", "name": "OK", "bbox_px": (10, 10, 80, 30)},
+    ]
+    raw_with_nodes = {"read_only": True, "nodes": nodes}
+    normalized = _normalize_win32_uia_tree(raw_with_nodes)
+    assert normalized["role"] == "desktop"
+    assert normalized["name"] == "Windows Desktop"
+    assert normalized["children"] == nodes
+
+    ax_elements = extract_readonly_ax_elements(normalized)
+    assert len(ax_elements) >= len(nodes)
+    assert all(bool(el.readonly) for el in ax_elements)
+
+    existing = {"role": "window", "name": "Existing", "children": [{"role": "button", "name": "Run"}]}
+    assert _normalize_win32_uia_tree(existing) is existing
+

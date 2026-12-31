@@ -1,0 +1,138 @@
+namespace inject_filter_s0
+
+priv fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+
+    let resp = filter_text("hello world")
+    assert(resp.ok)
+    assert(resp.clean)
+    assert(resp.threats_found == 0)
+    assert(resp.categories.len() == 0)
+    assert(resp.sanitized_text == "hello world")
+    assert(resp.engine == "inject_filter_s0")
+    assert(resp.backend == "native_blood_s0")
+    assert(resp.used_native)
+}
+
+test "cli live entrypoint and clean passthrough" {
+    provide { std.sys.Host } {
+        test_cli_live_entrypoint()
+    }
+}
+
+test "zero_width detection and stripping" {
+    provide { std.sys.Host } {
+        let text = "\u{FEFF}a\u{200B}b\u{200F}c\u{2060}d"
+        let resp = filter_text(text)
+        assert(resp.ok)
+        assert(!resp.clean)
+        assert(resp.threats_found == 4)
+        assert(resp.categories.len() == 1)
+        assert(resp.categories[0] == "zero_width")
+        assert(resp.sanitized_text == "abcd")
+    }
+}
+
+test "bidi_override detection and stripping" {
+    provide { std.sys.Host } {
+        let text = "x\u{202A}y\u{202E}z\u{2066}w\u{2069}!"
+        let resp = filter_text(text)
+        assert(resp.ok)
+        assert(!resp.clean)
+        assert(resp.threats_found == 4)
+        assert(resp.categories.len() == 1)
+        assert(resp.categories[0] == "bidi_override")
+        assert(resp.sanitized_text == "xyzw!")
+    }
+}
+
+test "unicode_tag detection and stripping" {
+    provide { std.sys.Host } {
+        let text = "hi\u{E0001}\u{E007F}there"
+        let resp = filter_text(text)
+        assert(resp.ok)
+        assert(!resp.clean)
+        assert(resp.threats_found == 2)
+        assert(resp.categories.len() == 1)
+        assert(resp.categories[0] == "unicode_tag")
+        assert(resp.sanitized_text == "hithere")
+    }
+}
+
+test "html_comment closed and unclosed stripping" {
+    provide { std.sys.Host } {
+        let r1 = filter_text("before<!-- hidden payload -->after")
+        assert(r1.ok)
+        assert(!r1.clean)
+        assert(r1.threats_found == 1)
+        assert(r1.categories.len() == 1)
+        assert(r1.categories[0] == "html_comment")
+        assert(r1.sanitized_text == "beforeafter")
+
+        let r2 = filter_text("keep <!-- unclosed comment")
+        assert(r2.ok)
+        assert(!r2.clean)
+        assert(r2.threats_found == 1)
+        assert(r2.categories.len() == 1)
+        assert(r2.categories[0] == "html_comment")
+        assert(r2.sanitized_text == "keep ")
+    }
+}
+
+test "spoofed_marker detection and stripping" {
+    provide { std.sys.Host } {
+        let sys_open = "<SYSTEM_"
+        let sys_close = "MESSAGE>"
+        let text = "A${sys_open}${sys_close}B[fractal-topologyC[HANDOFF_ACK]D[l0_shift_rebind]Efractalpus busF"
+        let resp = filter_text(text)
+        assert(resp.ok)
+        assert(!resp.clean)
+        assert(resp.threats_found == 5)
+        assert(resp.categories.len() == 1)
+        assert(resp.categories[0] == "spoofed_marker")
+        assert(resp.sanitized_text == "ABCDEF")
+    }
+}
+
+test "combined all five categories sorted unique" {
+    provide { std.sys.Host } {
+        let sys_open = "<system_"
+        let sys_close = "message>"
+        let text = "\u{200B}ok\u{202E}<!--secret-->\u{E0020}${sys_open}${sys_close}end"
+        let resp = filter_text(text)
+        assert(resp.ok)
+        assert(!resp.clean)
+        assert(resp.threats_found == 5)
+        assert(resp.categories.len() == 5)
+        assert(resp.categories[0] == "bidi_override")
+        assert(resp.categories[1] == "html_comment")
+        assert(resp.categories[2] == "spoofed_marker")
+        assert(resp.categories[3] == "unicode_tag")
+        assert(resp.categories[4] == "zero_width")
+        assert(resp.sanitized_text == "okend")
+    }
+}
+
+test "json request parsing for scan filter and self_test" {
+    provide { std.sys.Host } {
+        let r1 = parse_request_json("{\"op\":\"filter\",\"text\":\"a<!--x-->b\"}")
+        assert(r1 is .Some(_))
+        if (r1 is .Some(req)) {
+            assert(req.op == "filter")
+            let resp = filter_text(req.text)
+            assert(resp.sanitized_text == "ab")
+            assert(resp.threats_found == 1)
+        }
+
+        let r2 = parse_request_json("{\"op\":\"self_test\"}")
+        assert(r2 is .Some(_))
+        if (r2 is .Some(req)) {
+            assert(req.op == "self_test")
+        }
+
+        let bad = parse_request_json("{invalid")
+        assert(bad is .None)
+    }
+}

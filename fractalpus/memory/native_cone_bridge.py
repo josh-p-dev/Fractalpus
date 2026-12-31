@@ -19,6 +19,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.memory.cone_compactor import (
+    compact_cone_records,
+    compact_memory_cone,
+)
 from fractalpus.memory_cone_injector import (
     CONE_HEADER,
     is_unverified_trust_tier,
@@ -272,6 +276,7 @@ def assemble_memory_cone_python(
     now_ts: float,
     decay_rate: float = DEFAULT_DECAY_RATE,
     max_chars: int = DEFAULT_MAX_CHARS,
+    max_tokens: int | None = None,
     top_k: int = DEFAULT_TOP_K,
     btw_notes: Sequence[Mapping[str, Any]] | None = None,
     previous_digest: str | None = None,
@@ -282,7 +287,19 @@ def assemble_memory_cone_python(
     decay_val = float(decay_rate)
     k = max(0, int(top_k))
     budget = max(0, int(max_chars))
-    deduplicated_counts: dict[str, int] = {"scars": 0, "pheromones": 0, "btw_notes": 0}
+    compacted_records = compact_cone_records(
+        scars=scars,
+        pheromones=pheromones,
+        now_ts=now_val,
+        max_tokens=max_tokens,
+    )
+    scars = compacted_records.scars
+    pheromones = compacted_records.pheromones
+    deduplicated_counts: dict[str, int] = {
+        "scars": compacted_records.scars_deduped,
+        "pheromones": compacted_records.pheromones_deduped,
+        "btw_notes": 0,
+    }
 
     # 1. Score, filter, and deduplicate pheromones.
     pheromone_by_key: dict[tuple[str, str, str], tuple[tuple[float, str, str, str], dict[str, Any]]] = {}
@@ -446,6 +463,15 @@ def assemble_memory_cone_python(
             lines.append(f"[{ph['kind']}:{ph['scope']}] {ph['reason']}")
 
     raw_block = "\n".join(lines)
+    if max_tokens is not None:
+        compacted_block = compact_memory_cone(
+            block=raw_block,
+            now_utc=now_val,
+            max_tokens=max_tokens,
+            max_chars=budget,
+            header=CONE_HEADER,
+        )
+        raw_block = compacted_block.block
     block = _truncate_clean(raw_block, budget)
     digest = fnv1a_64_hex(block)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -468,6 +494,7 @@ def assemble_memory_cone_python(
         "ranked_pheromones": ranked_pheromones,
         "ranked_btw_notes": ranked_btw_notes,
         "provenance": provenance,
+        "compaction_receipt": compacted_records.receipt.to_dict(),
         "native_elapsed_ms": None,
         "wall_ms": elapsed_ms,
         "binary_sha256": None,
@@ -544,6 +571,7 @@ def assemble_memory_cone(
     now_ts: float,
     decay_rate: float = DEFAULT_DECAY_RATE,
     max_chars: int = DEFAULT_MAX_CHARS,
+    max_tokens: int | None = None,
     top_k: int = DEFAULT_TOP_K,
     btw_notes: Sequence[Mapping[str, Any]] | None = None,
     previous_digest: str | None = None,
@@ -609,6 +637,17 @@ def assemble_memory_cone(
                             result["ranked_btw_notes"],
                             {"scars": 0, "pheromones": 0, "btw_notes": 0},
                         )
+                    native_compacted = compact_memory_cone(
+                        block=str(result.get("block") or ""),
+                        now_utc=float(now_ts),
+                        max_tokens=max_tokens,
+                        max_chars=int(max_chars) if max_tokens is not None else None,
+                        header=CONE_HEADER,
+                    )
+                    if max_tokens is not None:
+                        result["block"] = native_compacted.block
+                        result["memory_cone_digest"] = fnv1a_64_hex(native_compacted.block)
+                    result["compaction_receipt"] = native_compacted.receipt.to_dict()
                     return _apply_digest_dedup(result, previous_digest)
 
     fb = assemble_memory_cone_python(
@@ -618,6 +657,7 @@ def assemble_memory_cone(
         now_ts=now_ts,
         decay_rate=decay_rate,
         max_chars=max_chars,
+        max_tokens=max_tokens,
         top_k=top_k,
         btw_notes=btw_notes,
         previous_digest=previous_digest,

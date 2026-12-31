@@ -1,6 +1,6 @@
 namespace disk_reap_s0
 
-priv fn test_cli_version() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn test_cli_version() needs { std.sys.Fs, std.sys.Stdio } {
     let args: Vec<str> = ["--version"]
     let code = run_cli_args(args.view_of())
     assert(code == 0u8)

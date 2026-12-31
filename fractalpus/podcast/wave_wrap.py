@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,8 @@ __all__ = [
     "build_wave_wrap_script",
     "collect_wave_receipts",
     "generate_wave_wrap_briefing",
+    "render_wave_wrap_json",
+    "render_wave_wrap_markdown",
 ]
 
 _PR_NUMBER_RE = re.compile(r"\(#(\d+)\)")
@@ -441,6 +444,119 @@ def _find_audio_artifact(manifest: dict[str, Any], out_dir: Path) -> Path | None
 def _safe_wave_slug(wave_id: str) -> str:
     cleaned = _SAFE_SLUG_RE.sub("-", wave_id.strip()).strip("-.")
     return cleaned or "wave-wrap"
+
+
+def _normalize_wave_wrap_payload(
+    snapshot_or_receipt: WaveReceiptSnapshot | Mapping[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    mode: str | None = None
+    if isinstance(snapshot_or_receipt, WaveReceiptSnapshot):
+        raw: dict[str, Any] = snapshot_or_receipt.to_dict()
+    elif isinstance(snapshot_or_receipt, Mapping):
+        if isinstance(snapshot_or_receipt.get("snapshot"), Mapping):
+            raw = dict(snapshot_or_receipt["snapshot"])
+            raw_mode = snapshot_or_receipt.get("mode")
+            mode = str(raw_mode) if raw_mode is not None else None
+        else:
+            raw = dict(snapshot_or_receipt)
+    else:
+        raise TypeError("snapshot_or_receipt must be a WaveReceiptSnapshot or Mapping")
+
+    normalized = {
+        "wave_id": str(raw.get("wave_id") or "wave-unknown"),
+        "merged_prs": list(raw.get("merged_prs") or []),
+        "closed_epics": [str(item) for item in (raw.get("closed_epics") or [])],
+        "wiring_deltas": (
+            dict(raw["wiring_deltas"])
+            if isinstance(raw.get("wiring_deltas"), Mapping)
+            else {}
+        ),
+        "cost_arbitrage_savings": (
+            dict(raw["cost_arbitrage_savings"])
+            if isinstance(raw.get("cost_arbitrage_savings"), Mapping)
+            else {}
+        ),
+        "open_blockers": [str(item) for item in (raw.get("open_blockers") or [])],
+        "generated_at": str(raw.get("generated_at") or ""),
+    }
+    return normalized, mode
+
+
+def render_wave_wrap_markdown(
+    snapshot_or_receipt: WaveReceiptSnapshot | Mapping[str, Any],
+) -> str:
+    """Render a deterministic Markdown summary for a wave receipt snapshot or receipt dict."""
+    data, mode = _normalize_wave_wrap_payload(snapshot_or_receipt)
+    lines: list[str] = [f"# Wave Wrap: {data['wave_id']}", ""]
+
+    meta_parts: list[str] = []
+    if data["generated_at"]:
+        meta_parts.append(f"Generated: `{data['generated_at']}`")
+    if mode:
+        meta_parts.append(f"Mode: `{mode}`")
+    if meta_parts:
+        lines.extend([" | ".join(meta_parts), ""])
+
+    lines.append("## Merged PRs")
+    if data["merged_prs"]:
+        for item in data["merged_prs"]:
+            if isinstance(item, Mapping):
+                pr_num = item.get("pr")
+                sha = str(item.get("sha") or "").strip()
+                title = str(item.get("title") or "").strip()
+                prefix = f"PR #{pr_num}" if pr_num is not None else (sha or "commit")
+                lines.append(f"- {prefix}: {title}" if title else f"- {prefix}")
+            else:
+                lines.append(f"- {item}")
+    else:
+        lines.append("- None recorded.")
+    lines.append("")
+
+    lines.append("## Closed Epics")
+    if data["closed_epics"]:
+        lines.extend(f"- {epic}" for epic in data["closed_epics"])
+    else:
+        lines.append("- None recorded.")
+    lines.append("")
+
+    lines.append("## Wiring Deltas")
+    if data["wiring_deltas"]:
+        lines.extend(
+            f"- `{key}`: {value}"
+            for key, value in sorted(data["wiring_deltas"].items())
+        )
+    else:
+        lines.append("- None recorded.")
+    lines.append("")
+
+    lines.append("## Cost Arbitrage Savings")
+    if data["cost_arbitrage_savings"]:
+        lines.extend(
+            f"- `{key}`: {value}"
+            for key, value in sorted(data["cost_arbitrage_savings"].items())
+        )
+    else:
+        lines.append("- None recorded.")
+    lines.append("")
+
+    lines.append("## Open Blockers")
+    if data["open_blockers"]:
+        lines.extend(f"- {blocker}" for blocker in data["open_blockers"])
+    else:
+        lines.append("- None recorded.")
+
+    return "\n".join(lines)
+
+
+def render_wave_wrap_json(
+    snapshot_or_receipt: WaveReceiptSnapshot | Mapping[str, Any],
+) -> str:
+    """Render a deterministic JSON summary for a wave receipt snapshot or receipt dict."""
+    data, mode = _normalize_wave_wrap_payload(snapshot_or_receipt)
+    payload: dict[str, Any] = dict(data)
+    if mode is not None:
+        payload["mode"] = mode
+    return json.dumps(payload, indent=2, sort_keys=True)
 
 
 def generate_wave_wrap_briefing(

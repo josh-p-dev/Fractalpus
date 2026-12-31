@@ -42,6 +42,17 @@ from .capability_playbook_generator import (
     render_capability_playbook,
     sync_capability_playbook,
 )
+from .greenfield_preflight import (
+    DEFAULT_API_KEY_PROVIDERS,
+    PREFLIGHT_SCHEMA_VERSION,
+    inspect_api_keys,
+    inspect_git_exclude,
+    inspect_git_state,
+    inspect_plugin_manifests,
+    inspect_polyglot_stacks,
+    render_greenfield_preflight_summary,
+    run_greenfield_preflight,
+)
 from .profile_activation import (
     PROFILE_CAPABILITY_BUNDLES,
     activate_profile_capabilities,
@@ -51,9 +62,11 @@ from .profile_activation import (
 )
 
 __all__ = [
+    "DEFAULT_API_KEY_PROVIDERS",
     "DEFAULT_SKIP_DIRS",
     "PENDING_MARKER_REL",
     "PLAYBOOK_REL_PATH",
+    "PREFLIGHT_SCHEMA_VERSION",
     "PROFILE_CAPABILITY_BUNDLES",
     "PolyglotStackDetection",
     "RepoFileIndex",
@@ -74,13 +87,20 @@ __all__ = [
     "get_registered_stack_adapters",
     "get_unasked_organs",
     "has_explicit_user_opt_out",
+    "inspect_api_keys",
+    "inspect_git_exclude",
+    "inspect_git_state",
+    "inspect_plugin_manifests",
+    "inspect_polyglot_stacks",
     "read_pending_consent_marker",
     "record_auto_upgrade_decision",
     "register_adapter_instance",
     "register_stack_adapter_cell",
     "render_boot_dashboard",
     "render_capability_playbook",
+    "render_greenfield_preflight_summary",
     "run_auto_consent_seam",
+    "run_greenfield_preflight",
     "run_interactive_consent_switchboard",
     "run_non_destructive_capability_migration",
     "sync_capability_playbook",

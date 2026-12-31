@@ -518,14 +518,72 @@ def _is_in_ssot_prefixes(rel_path: str, prefixes: tuple[str, ...]) -> bool:
     )
 
 
+_AUTOGEN_START_RE = re.compile(
+    r"<!--\s*FRACTALPUS:AUTOGEN(?::([A-Z0-9_]+))?:START\s*-->",
+    re.IGNORECASE,
+)
+_AUTOGEN_END_RE = re.compile(
+    r"<!--\s*FRACTALPUS:AUTOGEN(?::([A-Z0-9_]+))?:END\s*-->",
+    re.IGNORECASE,
+)
+_AUTOGEN_DOC_SUFFIXES = (".md", ".markdown", ".txt", ".rst")
+
+
+def _autogen_block_line_numbers(repo_root: Path, rel_path: str) -> set[int]:
+    """Return 1-indexed line numbers inside properly closed FRACTALPUS:AUTOGEN blocks.
+
+    Fail-closed: an unclosed START marker does not exempt any lines below it.
+    """
+    norm = rel_path.replace("\\", "/")
+    if not norm.lower().endswith(_AUTOGEN_DOC_SUFFIXES):
+        return set()
+    target = repo_root / norm
+    if not target.is_file():
+        return set()
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return set()
+
+    exempt: set[int] = set()
+    open_tag: str | None = None
+    pending: list[int] = []
+    for lineno, line in enumerate(lines, start=1):
+        start_match = _AUTOGEN_START_RE.search(line)
+        end_match = _AUTOGEN_END_RE.search(line)
+        if open_tag is None:
+            if start_match and not end_match:
+                open_tag = (start_match.group(1) or "").upper()
+                pending = [lineno]
+            elif start_match and end_match:
+                s_tag = (start_match.group(1) or "").upper()
+                e_tag = (end_match.group(1) or "").upper()
+                if s_tag == e_tag:
+                    exempt.add(lineno)
+        else:
+            pending.append(lineno)
+            if end_match and (end_match.group(1) or "").upper() == open_tag:
+                exempt.update(pending)
+                open_tag = None
+                pending = []
+            elif start_match and not end_match:
+                open_tag = (start_match.group(1) or "").upper()
+                pending = [lineno]
+    return exempt
+
+
 def _check_diff_ssot_shadows(
     rel_path: str,
     added_lines: dict[int, str],
+    *,
+    exempt_lines: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     norm = rel_path.replace("\\", "/")
 
     for lineno in sorted(added_lines):
+        if exempt_lines and lineno in exempt_lines:
+            continue
         text = added_lines[lineno]
         if not _is_in_ssot_prefixes(norm, _JEV_SSOT_PREFIXES) and _JEV_SHADOW_RE.search(text):
             findings.append(
@@ -1020,7 +1078,10 @@ def scan_diff(repo_root: Path, diff_base: str) -> dict[str, Any]:
     for rel_path, added_lines in sorted(added_by_file.items()):
         if not added_lines:
             continue
-        findings.extend(_check_diff_ssot_shadows(rel_path, added_lines))
+        exempt_lines = _autogen_block_line_numbers(repo_root, rel_path)
+        findings.extend(
+            _check_diff_ssot_shadows(rel_path, added_lines, exempt_lines=exempt_lines)
+        )
         hr_findings, hr_lines = _check_diff_hand_rolled_file_lists(repo_root, rel_path, added_lines)
         findings.extend(hr_findings)
         findings.extend(_check_diff_cement_rules(repo_root, rel_path, added_lines, hr_lines))

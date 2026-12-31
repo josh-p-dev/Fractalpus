@@ -52,10 +52,16 @@ _LOCK_POLL_INTERVAL_SEC = 0.02
 _REPLACE_MAX_RETRIES = 6
 _REPLACE_BASE_DELAY_SEC = 0.02
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
 _SEMVER_RE = re.compile(
     r"^v?(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
     r"(?:-(?P<prerelease>[0-9A-Za-z.-]+))?(?:\+(?P<build>[0-9A-Za-z.-]+))?$"
 )
+
+
+def _is_valid_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value))
 
 
 def _utc_now_iso() -> str:
@@ -213,16 +219,35 @@ def _check_entry_integrity(
             f"Entry index mismatch at line {idx}: expected {idx}, "
             f"got {entry.entry_index} (possible deletion, insertion, or reordering)"
         )
-    if entry.prev_hash != expected_prev:
+    if not isinstance(entry.prev_hash, str) or not entry.prev_hash:
+        return (
+            f"Missing or empty prev_hash at index {idx} ({entry.release_tag})"
+        )
+    if expected_prev != GENESIS_HASH and not _is_valid_sha256_hex(entry.prev_hash):
+        return (
+            f"Malformed prev_hash at index {idx} ({entry.release_tag}): "
+            f"expected 64-char lowercase hex SHA-256"
+        )
+    if not hmac.compare_digest(entry.prev_hash, expected_prev):
         return (
             f"Chain link broken at index {idx}: expected prev_hash="
             f"{expected_prev[:12]}..., got {entry.prev_hash[:12]}..."
+        )
+    if not _is_valid_sha256_hex(entry.entry_hash):
+        return (
+            f"Missing or malformed entry_hash at index {idx} ({entry.release_tag}): "
+            f"expected 64-char lowercase hex SHA-256"
         )
     recomputed_hash = entry.compute_entry_hash()
     if not hmac.compare_digest(entry.entry_hash, recomputed_hash):
         return (
             f"Hash mismatch at index {idx} ({entry.release_tag}): "
             f"expected {recomputed_hash[:12]}..., got {entry.entry_hash[:12]}..."
+        )
+    if entry.hmac_sha256 is not None and not _is_valid_sha256_hex(entry.hmac_sha256):
+        return (
+            f"Malformed HMAC signature at index {idx} ({entry.release_tag}): "
+            f"expected 64-char lowercase hex SHA-256"
         )
     if require_hmac and entry.hmac_sha256 is None:
         return f"Missing required HMAC signature at index {idx} ({entry.release_tag})"

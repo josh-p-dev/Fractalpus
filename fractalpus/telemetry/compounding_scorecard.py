@@ -10,8 +10,14 @@ from __future__ import annotations
 import json
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.telemetry.blood_conversion_audit import (
+    audit_blood_conversion,
+    summarize_blood_s0_conversion,
+)
 
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
@@ -884,5 +890,256 @@ def format_compounding_scorecard(report: dict[str, Any]) -> str:
             lines.append(f"- {label}: {detail} | {delta_text} [{level}]")
         else:
             lines.append(f"- {label}: {detail} | delta: unmeasured (no baseline) [{level}]")
+
+    return "\n".join(lines)
+
+
+def _parse_iso_timestamp(raw: Any) -> float | None:
+    """Parse an ISO 8601 timestamp string or epoch float into UTC seconds."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _collect_velocity_metrics(
+    ops_dir: Path,
+    releases: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """Compute release-over-release velocity from bounded ``.ops/`` receipts.
+
+    Pure, zero-subprocess. Returns ``(velocity_dict, missing_fields)`` with
+    explicit ``None`` rates whenever counts or positive window duration are absent.
+    """
+    records: list[dict[str, Any]] = []
+    for subdir in ("releases", "velocity", "prs", "scars", "rsi"):
+        records.extend(_load_records_from_dir(ops_dir, subdir))
+
+    prs_merged: int | None = None
+    scars_cured: int | None = None
+    window_hours: float | None = None
+    timestamps: list[float] = []
+
+    for rec in records:
+        pr_val = _extract_float(rec, ("prs_merged", "merged_prs", "pr_count"))
+        if pr_val is not None and pr_val >= 0:
+            prs_merged = int(pr_val) if prs_merged is None else prs_merged + int(pr_val)
+
+        scar_val = _extract_float(rec, ("scars_cured", "cured_scars", "scar_cures"))
+        if scar_val is not None and scar_val >= 0:
+            scars_cured = int(scar_val) if scars_cured is None else scars_cured + int(scar_val)
+
+        win_val = _extract_float(rec, ("window_hours", "elapsed_hours", "duration_hours"))
+        if win_val is not None and win_val > 0 and window_hours is None:
+            window_hours = float(win_val)
+        elif win_val is not None and win_val <= 0 and window_hours is None:
+            window_hours = 0.0
+
+        for ts_key in ("timestamp", "completed_utc", "created_utc", "released_at", "ts"):
+            parsed = _parse_iso_timestamp(rec.get(ts_key))
+            if parsed is not None:
+                timestamps.append(parsed)
+                break
+
+    if window_hours is None and len(timestamps) >= 2:
+        span_seconds = max(timestamps) - min(timestamps)
+        if span_seconds > 0:
+            window_hours = round(span_seconds / 3600.0, 4)
+
+    missing_fields: list[str] = []
+    if not releases.get("latest"):
+        missing_fields.append("releases.latest")
+    if not releases.get("previous"):
+        missing_fields.append("releases.previous")
+    if window_hours is None or window_hours <= 0:
+        missing_fields.append("velocity.window_hours")
+    if prs_merged is None:
+        missing_fields.append("velocity.prs_merged")
+    if scars_cured is None:
+        missing_fields.append("velocity.scars_cured")
+
+    positive_window = window_hours is not None and window_hours > 0
+    prs_per_hour = (
+        round(prs_merged / window_hours, 4)
+        if positive_window and prs_merged is not None
+        else None
+    )
+    scar_cure_velocity_per_hour = (
+        round(scars_cured / window_hours, 4)
+        if positive_window and scars_cured is not None
+        else None
+    )
+
+    if positive_window and prs_merged is not None and scars_cured is not None:
+        data_status = "complete"
+    elif (
+        prs_merged is not None
+        or scars_cured is not None
+        or window_hours is not None
+        or bool(records)
+    ):
+        data_status = "partial"
+    else:
+        data_status = "missing"
+
+    return (
+        {
+            "prs_per_hour": prs_per_hour,
+            "scar_cure_velocity_per_hour": scar_cure_velocity_per_hour,
+            "prs_merged": prs_merged,
+            "scars_cured": scars_cured,
+            "window_hours": round(window_hours, 4) if window_hours is not None else None,
+            "data_status": data_status,
+        },
+        missing_fields,
+    )
+
+
+def build_compounding_blood_digest(
+    repo_root: str | Path | None = None,
+    *,
+    ledger_path: str | Path | None = None,
+    scorecard: dict[str, Any] | None = None,
+    blood_audit: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a unified, JSON-serializable compounding velocity & Blood S0 digest."""
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    ops_dir = root / ".ops"
+
+    eff_scorecard = scorecard if scorecard is not None else collect_compounding_scorecard(root)
+    eff_blood_audit = (
+        blood_audit
+        if blood_audit is not None
+        else audit_blood_conversion(root, ledger_path=ledger_path)
+    )
+
+    releases_raw = eff_scorecard.get("releases")
+    releases = (
+        dict(releases_raw)
+        if isinstance(releases_raw, dict)
+        else {"count": 0, "latest": None, "previous": None}
+    )
+
+    velocity, missing_fields = _collect_velocity_metrics(ops_dir, releases)
+    blood_s0 = summarize_blood_s0_conversion(eff_blood_audit)
+
+    if blood_s0["total_crates"] == 0:
+        missing_fields.append("blood_s0.crates")
+    if not blood_s0["ledger_present"] or blood_s0["terminal_event_count"] == 0:
+        missing_fields.append("blood_s0.ledger")
+
+    evidence_summary = eff_scorecard.get("evidence_summary") or {}
+    evidence_counts = evidence_summary.get("counts") or {}
+    live_count = int(evidence_counts.get("live_verified", 0) or 0)
+    unit_count = int(evidence_counts.get("unit_verified", 0) or 0)
+    unmeasured_count = int(evidence_counts.get("unmeasured", 0) or 0)
+
+    if velocity["data_status"] == "complete" and blood_s0["data_status"] == "complete":
+        data_status = "complete"
+    elif (
+        velocity["data_status"] == "missing"
+        and blood_s0["data_status"] == "missing"
+        and live_count == 0
+    ):
+        data_status = "missing"
+    else:
+        data_status = "partial"
+
+    return {
+        "schema_version": "1.0",
+        "data_status": data_status,
+        "releases": releases,
+        "velocity": velocity,
+        "blood_s0": blood_s0,
+        "scorecard": {
+            "counts": {
+                "live_verified": live_count,
+                "unit_verified": unit_count,
+                "unmeasured": unmeasured_count,
+            },
+            "live_verified_count": live_count,
+            "unit_verified_count": unit_count,
+            "unmeasured_count": unmeasured_count,
+        },
+        "missing_fields": sorted(set(missing_fields)),
+    }
+
+
+def _fmt_opt(value: Any, suffix: str = "") -> str:
+    if value is None:
+        return "unmeasured (missing)"
+    return f"{value}{suffix}"
+
+
+def format_compounding_blood_digest_markdown(digest: dict[str, Any]) -> str:
+    """Render a compounding velocity & Blood S0 digest as clean Markdown."""
+    schema_version = _sanitize_text(str(digest.get("schema_version", "1.0")))
+    data_status = _sanitize_text(str(digest.get("data_status", "missing")))
+    releases = digest.get("releases") or {}
+    velocity = digest.get("velocity") or {}
+    blood_s0 = digest.get("blood_s0") or {}
+    scorecard = digest.get("scorecard") or {}
+    counts = scorecard.get("counts") or {}
+    missing = digest.get("missing_fields") or []
+
+    latest = _sanitize_text(str(releases.get("latest") or "none"))
+    previous = _sanitize_text(str(releases.get("previous") or "none"))
+    rel_count = releases.get("count", 0)
+
+    lines = [
+        "## Compounding Velocity & Blood S0 Digest",
+        f"- **Schema:** `{schema_version}` | **Data Status:** `{data_status}`",
+        f"- **Releases:** {rel_count} (latest: `{latest}`, previous: `{previous}`)",
+        "",
+        "### Compounding Velocity",
+        f"- Status: `{_sanitize_text(str(velocity.get('data_status', 'missing')))}`",
+        f"- Window hours: {_fmt_opt(velocity.get('window_hours'))}",
+        f"- PRs merged: {_fmt_opt(velocity.get('prs_merged'))}",
+        f"- PRs / hour: {_fmt_opt(velocity.get('prs_per_hour'))}",
+        f"- Scars cured: {_fmt_opt(velocity.get('scars_cured'))}",
+        f"- Scar-cure velocity / hour: {_fmt_opt(velocity.get('scar_cure_velocity_per_hour'))}",
+        "",
+        "### Blood S0 Conversion",
+        f"- Status: `{_sanitize_text(str(blood_s0.get('data_status', 'missing')))}`",
+        (
+            f"- Crates: {blood_s0.get('compiled_crates', 0)}/{blood_s0.get('total_crates', 0)} compiled "
+            f"(coverage: {blood_s0.get('compilation_coverage_ratio', 0.0)})"
+        ),
+        (
+            f"- Active native crates: {blood_s0.get('active_native_crates', 0)} | "
+            f"Degraded: {blood_s0.get('degraded_crates', 0)}"
+        ),
+        f"- Active native hit rate: {_fmt_opt(blood_s0.get('active_native_hit_rate'))}",
+        (
+            f"- Ledger present: {blood_s0.get('ledger_present', False)} | "
+            f"Terminal events: {blood_s0.get('terminal_event_count', 0)} | "
+            f"Gate passed: {blood_s0.get('gate_passed', False)}"
+        ),
+        "",
+        "### Scorecard Evidence",
+        (
+            f"- live_verified: {counts.get('live_verified', 0)} | "
+            f"unit_verified: {counts.get('unit_verified', 0)} | "
+            f"unmeasured: {counts.get('unmeasured', 0)}"
+        ),
+    ]
+
+    if missing:
+        sanitized_missing = ", ".join(f"`{_sanitize_text(str(item))}`" for item in sorted(set(missing)))
+        lines.extend(["", f"**Missing fields:** {sanitized_missing}"])
 
     return "\n".join(lines)

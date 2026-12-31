@@ -191,3 +191,35 @@ def test_reap_stale_scratch_dirs_wires_s0_bridge(tmp_path: Path) -> None:
     assert result["s0_backend"] in {"python_fallback", "native_blood_s0"}
     assert isinstance(result["s0_used_native"], bool)
     assert stale_dir.exists()
+
+
+def test_heartbeat_supervisor_reap_stale_scratch_dirs_live_entrypoint(tmp_path: Path) -> None:
+    """Invoke live heartbeat_supervisor entrypoint to satisfy ORGAN_WIRING_GATE Rule 3."""
+    from fractalpus.autopilot import heartbeat_supervisor
+
+    now = 1_700_000_000.0
+    stale_dir = tmp_path / "pytest-live-stale"
+    stale_dir.mkdir()
+    stale_file = stale_dir / "payload.bin"
+    stale_file.write_bytes(b"z" * 16)
+    os.utime(stale_file, (now - 8 * 3600, now - 8 * 3600))
+    os.utime(stale_dir, (now - 8 * 3600, now - 8 * 3600))
+
+    fresh_dir = tmp_path / "pytest-live-fresh"
+    fresh_dir.mkdir()
+    os.utime(fresh_dir, (now - 60, now - 60))
+
+    protected_dir = tmp_path / "pytest-live-protected"
+    protected_dir.mkdir()
+    (protected_dir / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+    os.utime(protected_dir, (now - 8 * 3600, now - 8 * 3600))
+
+    result = heartbeat_supervisor.reap_stale_scratch_dirs(
+        scan_roots=[tmp_path],
+        now_ts=now,
+    )
+    assert result["ok"] is True
+    assert result["reaped"] == 1
+    assert not stale_dir.exists()
+    assert fresh_dir.exists()
+    assert protected_dir.exists()

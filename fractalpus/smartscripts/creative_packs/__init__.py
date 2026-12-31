@@ -7,6 +7,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.creative_packs.universal_pack_harness import (
+    discover_universal_packs,
+    run_universal_pack,
+)
+
 from ..pack_loader import PACK_MANIFEST_SUFFIX, get_packs_dir
 from ..port_graph import infer_ports_for_pack
 
@@ -94,6 +99,11 @@ def _load_domain_module(domain: str) -> Any:
 
 def resolve_entrypoint(entrypoint: str) -> Callable[..., dict[str, Any]]:
     """Resolve a module:runner reference within the creative pack domains."""
+    if (
+        entrypoint
+        == "fractalpus.creative_packs.universal_pack_harness:run_universal_pack"
+    ):
+        return run_universal_pack
     module, _, name = entrypoint.partition(":")
     domain_prefix = f"{__name__}."
     domain = module[len(domain_prefix) :] if module.startswith(domain_prefix) else ""
@@ -107,8 +117,18 @@ def resolve_entrypoint(entrypoint: str) -> Callable[..., dict[str, Any]]:
 
 def run_creative_pack(pack_id: str, **kwargs: Any) -> dict[str, Any]:
     """Execute a single pack and return its native result envelope."""
-    manifest = discover_creative_packs()[pack_id]
-    return resolve_entrypoint(manifest["entrypoint"])(**kwargs)
+    packs = discover_creative_packs()
+    if pack_id in packs:
+        manifest = packs[pack_id]
+        return resolve_entrypoint(manifest["entrypoint"])(**kwargs)
+    universal_ids = {
+        entry.get("pack_id")
+        for entry in discover_universal_packs()
+        if isinstance(entry, dict)
+    }
+    if pack_id in universal_ids:
+        return run_universal_pack(pack_id, **kwargs)
+    raise KeyError(pack_id)
 
 
 def run_composed_chain(

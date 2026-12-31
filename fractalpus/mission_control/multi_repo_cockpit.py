@@ -9,6 +9,7 @@ workspace caps.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from collections.abc import Mapping, Sequence
@@ -140,6 +141,8 @@ def discover_cockpit_workspaces(
 
     enrolled = list_enrolled_repos(state_path=hub_state_path, hub_dir=hub_dir)
     for entry in enrolled:
+        if not isinstance(entry, Mapping):
+            continue
         raw_dir = str(entry.get("repo_dir") or "").strip()
         if not raw_dir:
             continue
@@ -361,7 +364,7 @@ def _collect_active_waves_count(
         if active_wave_files > 0:
             return active_wave_files
 
-    active_running = int(active_waves_summary.get("active_running") or 0)
+    active_running = _safe_nonneg_int(active_waves_summary.get("active_running")) or 0
     if active_running > 0:
         return active_running
     hierarchy = swarm.get("hierarchy") or {}
@@ -369,7 +372,7 @@ def _collect_active_waves_count(
         1
         for lvl in ("L0", "L1", "L2")
         for node in (hierarchy.get(lvl) or [])
-        if str(node.get("status") or "").strip().lower() in _ACTIVE_STATUSES
+        if isinstance(node, Mapping) and str(node.get("status") or "").strip().lower() in _ACTIVE_STATUSES
     )
 
 
@@ -502,7 +505,12 @@ def _collect_workspace_status(
 
     status = "degraded" if alerts else "healthy"
     raw_tick_count = autopilot_health.get("tick_count")
-    tick_count = int(raw_tick_count) if isinstance(raw_tick_count, int) and raw_tick_count > 0 else int(hub_meta.get("tick_count") or 0)
+    hub_tick_count = _safe_nonneg_int(hub_meta.get("tick_count")) or 0
+    tick_count = (
+        raw_tick_count
+        if isinstance(raw_tick_count, int) and not isinstance(raw_tick_count, bool) and raw_tick_count > 0
+        else hub_tick_count
+    )
     last_tick_utc = str(autopilot_health.get("last_tick_utc") or hub_meta.get("last_tick_utc") or "").strip()
     last_tick_age_s = _compute_age_seconds(last_tick_utc)
 
@@ -551,21 +559,25 @@ def collect_multi_repo_cockpit(
     latencies = [
         float(r["tick_latency_ms"])
         for r in repos
-        if isinstance(r.get("tick_latency_ms"), (int, float)) and not isinstance(r.get("tick_latency_ms"), bool)
+        if isinstance(r.get("tick_latency_ms"), (int, float))
+        and not isinstance(r.get("tick_latency_ms"), bool)
+        and math.isfinite(float(r["tick_latency_ms"]))
     ]
     ages = [
         float(r["last_tick_age_s"])
         for r in repos
-        if isinstance(r.get("last_tick_age_s"), (int, float)) and not isinstance(r.get("last_tick_age_s"), bool)
+        if isinstance(r.get("last_tick_age_s"), (int, float))
+        and not isinstance(r.get("last_tick_age_s"), bool)
+        and math.isfinite(float(r["last_tick_age_s"]))
     ]
     totals = {
         "enrolled_repos": len(repos),
         "healthy_repos": healthy_repos,
         "degraded_repos": degraded_repos,
-        "active_waves": sum(int(r.get("active_waves") or 0) for r in repos),
-        "active_shifts": sum(int(r.get("active_shifts") or 0) for r in repos),
-        "open_prs": sum(int(r.get("open_prs") or 0) for r in repos),
-        "queued_prs": sum(int(r.get("queued_prs") or 0) for r in repos),
+        "active_waves": sum(_safe_nonneg_int(r.get("active_waves")) or 0 for r in repos),
+        "active_shifts": sum(_safe_nonneg_int(r.get("active_shifts")) or 0 for r in repos),
+        "open_prs": sum(_safe_nonneg_int(r.get("open_prs")) or 0 for r in repos),
+        "queued_prs": sum(_safe_nonneg_int(r.get("queued_prs")) or 0 for r in repos),
         "degraded_organ_alerts": sum(len(r.get("degraded_organ_alerts") or []) for r in repos),
         "max_tick_latency_ms": max(latencies) if latencies else None,
         "max_tick_age_s": max(ages) if ages else None,

@@ -1,0 +1,25 @@
+namespace yield_gate_s0
+
+@test
+fn test_version_entrypoint() -> void {
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(["--version"])
+        assert(code == 0u8)
+    }
+}
+
+@test
+fn test_health_entrypoint() -> void {
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(["--health"])
+        assert(code == 0u8)
+    }
+}
+
+@test
+fn test_cli_live_entrypoint_fn() -> void {
+    provide { std.sys.Stdio.Capture } {
+        let code = test_cli_live_entrypoint()
+        assert(code == 0u8)
+    }
+}

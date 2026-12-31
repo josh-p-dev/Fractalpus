@@ -1,0 +1,6 @@
+Package {
+    name: "plan_seal_s0"
+    version: "0.1.0"
+    entry: "plan_seal_s0.main"
+    caps: [.Env, .Stdio]
+}

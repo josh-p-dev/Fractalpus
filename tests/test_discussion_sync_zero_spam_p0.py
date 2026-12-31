@@ -262,3 +262,8 @@ def test_close_discussion_already_closed_and_non_owner(tmp_path: Path) -> None:
     assert rejected["ok"] is False
     assert rejected["skipped"] is True
     assert rejected["reason"] == "non_owner_rejected"
+
+
+def test_close_discussion_mutation_uses_valid_enum_name() -> None:
+    assert "DiscussionCloseReason!" in ds._CLOSE_DISCUSSION_MUTATION
+    assert "DiscussionClosedReason" not in ds._CLOSE_DISCUSSION_MUTATION

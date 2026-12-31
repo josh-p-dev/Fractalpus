@@ -101,7 +101,7 @@ mutation($commentId: ID!) {
 """.strip()
 
 _CLOSE_DISCUSSION_MUTATION = """
-mutation($discussionId: ID!, $reason: DiscussionClosedReason!) {
+mutation($discussionId: ID!, $reason: DiscussionCloseReason!) {
   closeDiscussion(input: {discussionId: $discussionId, reason: $reason}) {
     discussion {
       id

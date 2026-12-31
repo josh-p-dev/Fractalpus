@@ -1,0 +1,37 @@
+namespace bus_envelope_lint_s0
+
+test "bus_envelope_lint_s0_cli_entrypoint_version" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}
+
+test "bus_envelope_lint_s0_dispatch_envelope_and_card" {
+    let env_resp = lint_envelope(EnvelopePayload {
+        id: "msg-entry-1"
+        sender: "l2-lead"
+        recipient: "l3-worker"
+        kind: "directive"
+        priority: "normal"
+        timestamp: "2026-12-31T02:00:00Z"
+        body: "dispatch check"
+        raw_line_bytes: 96
+    })
+    assert(env_resp.ok)
+    assert(env_resp.valid)
+    assert(env_resp.errors.len() == 0)
+
+    let card_resp = lint_card(CardPayload {
+        slot: "pb5-1"
+        cid: "cid-entry-1"
+        level: "L3"
+        role: "blood_worker"
+        updated_utc: "2026-12-31T02:00:00Z"
+        status: "active"
+    })
+    assert(card_resp.ok)
+    assert(card_resp.valid)
+    assert(card_resp.errors.len() == 0)
+}

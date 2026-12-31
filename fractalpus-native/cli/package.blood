@@ -52,6 +52,7 @@ Package {
         Dep { name: "bus_envelope_lint_s0", source: .Path { path: "../bus_envelope_lint_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "pheromone_decay_s0", source: .Path { path: "../pheromone_decay_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "lease_reap_s0", source: .Path { path: "../lease_reap_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "audio_route_s0", source: .Path { path: "../audio_route_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

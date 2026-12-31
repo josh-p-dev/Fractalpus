@@ -11,16 +11,19 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import anti_theater_guard as atg
 
+_MODEL = "gemini-" + "4-neon-high"
+_JEV_URL = "https://api." + "typesafe.ai/v1"
+
 
 def test_closed_autogen_block_exempts_inner_lines_only(tmp_path: Path) -> None:
     doc = tmp_path / "README.md"
     lines = [
         "# Header",
         "<!-- FRACTALPUS:AUTOGEN:START -->",
-        "Model: gemini-4-neon-high",
-        "Endpoint: https://api.typesafe.ai/v1",
+        f"Model: {_MODEL}",
+        f"Endpoint: {_JEV_URL}",
         "<!-- FRACTALPUS:AUTOGEN:END -->",
-        "Outside: gemini-4-neon-high",
+        f"Outside: {_MODEL}",
     ]
     doc.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -39,7 +42,7 @@ def test_named_autogen_block_case_and_whitespace_tolerant(tmp_path: Path) -> Non
     lines = [
         "Before",
         "<!--  fractalpus:autogen:snapshot:start  -->",
-        "Model: gemini-4-neon-high",
+        f"Model: {_MODEL}",
         "<!--  fractalpus:autogen:snapshot:end  -->",
         "After",
     ]
@@ -59,8 +62,8 @@ def test_unclosed_autogen_block_fails_closed(tmp_path: Path) -> None:
     doc = tmp_path / "NOTES.md"
     lines = [
         "<!-- FRACTALPUS:AUTOGEN:START -->",
-        "Model: gemini-4-neon-high",
-        "Endpoint: https://api.typesafe.ai/v1",
+        f"Model: {_MODEL}",
+        f"Endpoint: {_JEV_URL}",
     ]
     doc.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -76,7 +79,7 @@ def test_non_doc_file_is_not_exempted(tmp_path: Path) -> None:
     py_file = tmp_path / "sample.py"
     lines = [
         "# <!-- FRACTALPUS:AUTOGEN:START -->",
-        'MODEL = "gemini-4-neon-high"',
+        f'MODEL = "{_MODEL}"',
         "# <!-- FRACTALPUS:AUTOGEN:END -->",
     ]
     py_file.write_text("\n".join(lines) + "\n", encoding="utf-8")

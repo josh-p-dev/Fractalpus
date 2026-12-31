@@ -99,7 +99,7 @@ _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
 _WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?\r\n]+")
 _POSIX_USER_MOUNT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?")
 _UNC_PATH_RE = re.compile(r"(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+")
-_PRIVACY_RAIL_RE = re.compile(r"(?:\.ops[\\/]captures|\.(?:gh|cul)-capture\.)", re.IGNORECASE)
+_PRIVACY_RAIL_RE = re.compile(r"(?:\.ops[\\/]captures|\.gh-capture\.)", re.IGNORECASE)
 
 # PII patterns
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")

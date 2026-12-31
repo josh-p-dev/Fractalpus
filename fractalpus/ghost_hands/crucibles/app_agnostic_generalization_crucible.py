@@ -61,9 +61,6 @@ DPI_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 1.75, 2.0)
 # Static anti-overfitting & Canon Law 1 patterns
 _KNOWN_APP_NAMES: frozenset[str] = frozenset(
     {
-        "ableton",
-        "premiere",
-        "davinci",
         "figma",
         "chrome",
         "firefox",

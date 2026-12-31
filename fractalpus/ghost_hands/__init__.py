@@ -119,7 +119,7 @@ from fractalpus.ghost_hands.jev_vision_pyramid import (
 )
 from fractalpus.ghost_hands.modality_router import (
     GhostHandsModalityRouter,
-    CulRouteResult,
+    GhostHandsRouteResult,
     GhostHandsRouteStats,
     GhostHandsTier,
     make_modality_router_adapters,
@@ -274,7 +274,7 @@ __all__ = [
     # modality_router
     "GhostHandsTier",
     "GhostHandsRouteStats",
-    "CulRouteResult",
+    "GhostHandsRouteResult",
     "GhostHandsModalityRouter",
     "make_modality_router_adapters",
     # tier_policy

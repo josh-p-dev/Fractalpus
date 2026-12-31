@@ -11,7 +11,10 @@ private Chrome-profile seat leases across concurrent agents by combining:
 
 from __future__ import annotations
 
+import ctypes
+import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -80,6 +83,34 @@ def _parse_hdesk_index(raw_uri: str) -> int | None:
     return int(match.group(1))
 
 
+def _default_pid_alive(pid: int) -> bool:
+    """Pure-stdlib cross-OS PID liveness probe with zero leaked handles or console popups."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        process_query_limited_info = 0x1000
+        still_active = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(process_query_limited_info, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return bool(ok) and exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _is_forbidden_chrome_profile(raw_path: str) -> bool:
     """Return True if ``raw_path`` targets a user default Chrome profile or unsafe traversal."""
     norm = _normalize_slash_path(raw_path)
@@ -119,6 +150,9 @@ class SeatLease:
     headroom_lease_id: str | None
     workspace: str
     acquired_at: float
+    owner_pid: int | None = None
+    expires_at: float | None = None
+    wait_age_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +165,9 @@ class SeatLease:
             "headroom_lease_id": self.headroom_lease_id,
             "workspace": self.workspace,
             "acquired_at": self.acquired_at,
+            "owner_pid": self.owner_pid,
+            "expires_at": self.expires_at,
+            "wait_age_seconds": self.wait_age_seconds,
         }
 
 
@@ -210,6 +247,8 @@ class SeatPoolScheduler:
         workspace: str = "desktop_pool",
         use_native_broker: bool = True,
         clock: Callable[[], float] = time.time,
+        pid_alive_fn: Callable[[int], bool] | None = None,
+        default_lease_ttl_seconds: float | None = None,
     ) -> None:
         self._headroom_broker = (
             headroom_broker
@@ -221,9 +260,141 @@ class SeatPoolScheduler:
         self.workspace = str(workspace or "desktop_pool")
         self._use_native_broker = bool(use_native_broker)
         self._clock = clock
+        self._pid_alive_fn = pid_alive_fn if pid_alive_fn is not None else _default_pid_alive
+        self._default_lease_ttl_seconds = (
+            float(default_lease_ttl_seconds)
+            if default_lease_ttl_seconds is not None and default_lease_ttl_seconds > 0.0
+            else None
+        )
         self._lock = threading.RLock()
         self._seats: dict[str, SeatLease] = {}
         self._active_broker_leases: list[dict[str, Any]] = []
+        self._wait_queue: dict[str, tuple[float, int]] = {}
+        self._wait_seq = 0
+        self._reclaimed_dead_pid_count = 0
+        self._reclaimed_expired_count = 0
+        self._total_fairness_wait_seconds = 0.0
+        self._max_fairness_wait_seconds = 0.0
+        self._admitted_with_wait_count = 0
+
+    def register_waiter(self, agent_id: str, *, wait_age_seconds: float = 0.0) -> float:
+        """Register an agent in the FIFO/aging wait queue and return its effective wait age."""
+        clean_agent = agent_id.strip()
+        if not clean_agent:
+            return 0.0
+        now = float(self._clock())
+        explicit_age = max(0.0, float(wait_age_seconds or 0.0))
+        with self._lock:
+            existing = self._wait_queue.get(clean_agent)
+            if existing is None:
+                self._wait_seq += 1
+                enqueued_at = now - explicit_age
+                self._wait_queue[clean_agent] = (enqueued_at, self._wait_seq)
+                return explicit_age
+            enqueued_at, seq = existing
+            adjusted_enqueued_at = min(enqueued_at, now - explicit_age)
+            self._wait_queue[clean_agent] = (adjusted_enqueued_at, seq)
+            return max(0.0, now - adjusted_enqueued_at)
+
+    def next_fair_waiter(self) -> str | None:
+        """Return the highest-priority waiting agent using FIFO/wait-age fairness."""
+        now = float(self._clock())
+        with self._lock:
+            if not self._wait_queue:
+                return None
+            # Highest effective wait age first; tie-break deterministically by FIFO sequence.
+            ranked = sorted(
+                self._wait_queue.items(),
+                key=lambda item: (-(now - item[1][0]), item[1][1]),
+            )
+            return ranked[0][0]
+
+    def fairness_metrics(self) -> dict[str, Any]:
+        """Return fairness aging and stale-lease reclamation counters."""
+        now = float(self._clock())
+        with self._lock:
+            waiting_ages = [max(0.0, now - enq) for enq, _ in self._wait_queue.values()]
+            avg_wait = (
+                self._total_fairness_wait_seconds / self._admitted_with_wait_count
+                if self._admitted_with_wait_count > 0
+                else 0.0
+            )
+            return {
+                "waiting_agent_count": len(self._wait_queue),
+                "max_current_wait_age_seconds": max(waiting_ages) if waiting_ages else 0.0,
+                "next_fair_waiter": self.next_fair_waiter(),
+                "admitted_with_wait_count": self._admitted_with_wait_count,
+                "avg_admitted_wait_seconds": avg_wait,
+                "max_admitted_wait_seconds": self._max_fairness_wait_seconds,
+                "reclaimed_dead_pid_count": self._reclaimed_dead_pid_count,
+                "reclaimed_expired_count": self._reclaimed_expired_count,
+                "total_reclaimed_leases": (
+                    self._reclaimed_dead_pid_count + self._reclaimed_expired_count
+                ),
+            }
+
+    def reclaim_stale_leases(self, *, now: float | None = None) -> dict[str, Any]:
+        """Automatically reclaim leases whose owner PID exited or whose TTL expired."""
+        current_now = float(self._clock()) if now is None else float(now)
+        with self._lock:
+            stale: list[tuple[SeatLease, str]] = []
+            for lease in self._seats.values():
+                if lease.owner_pid is not None and not self._pid_alive_fn(lease.owner_pid):
+                    stale.append((lease, "dead_pid"))
+                elif lease.expires_at is not None and current_now >= lease.expires_at:
+                    stale.append((lease, "expired_lease"))
+
+            if not stale:
+                return {
+                    "ok": True,
+                    "reclaimed_count": 0,
+                    "reclaimed_dead_pid_count": 0,
+                    "reclaimed_expired_count": 0,
+                    "reclaimed_seat_ids": [],
+                    "reasons": {},
+                    "active_seat_count": len(self._seats),
+                }
+
+            reclaimed_ids: list[str] = []
+            reasons: dict[str, str] = {}
+            dead_count = 0
+            expired_count = 0
+
+            for lease, reason in stale:
+                rel = release_leases(
+                    active_leases=self._active_broker_leases,
+                    holder_cid=lease.seat_id,
+                    use_native=self._use_native_broker,
+                )
+                if rel.get("ok") and isinstance(rel.get("active_leases"), list):
+                    self._active_broker_leases = list(rel["active_leases"])
+                else:
+                    self._active_broker_leases = [
+                        entry
+                        for entry in self._active_broker_leases
+                        if entry.get("holder_cid") != lease.seat_id
+                    ]
+                if lease.headroom_lease_id is not None:
+                    self._headroom_broker.release_lease(lease.headroom_lease_id)
+                self._seats.pop(lease.seat_id, None)
+                reclaimed_ids.append(lease.seat_id)
+                reasons[lease.seat_id] = reason
+                if reason == "dead_pid":
+                    dead_count += 1
+                    self._reclaimed_dead_pid_count += 1
+                else:
+                    expired_count += 1
+                    self._reclaimed_expired_count += 1
+
+            return {
+                "ok": True,
+                "reclaimed_count": len(reclaimed_ids),
+                "reclaimed_dead_pid_count": dead_count,
+                "reclaimed_expired_count": expired_count,
+                "reclaimed_seat_ids": reclaimed_ids,
+                "reasons": reasons,
+                "active_seat_count": len(self._seats),
+            }
 
     def _allocate_desktop_index_locked(self) -> int:
         used = {lease.desktop_index for lease in self._seats.values()}
@@ -246,6 +417,8 @@ class SeatPoolScheduler:
         requested_chrome_profile: str | None = None,
         provider: str | None = None,
         wait_age_seconds: float = 0.0,
+        owner_pid: int | None = None,
+        lease_ttl_seconds: float | None = None,
     ) -> SeatAcquireResult:
         """Acquire a disjoint HDESK (>= 2) + isolated Chrome-profile seat lease."""
         if not isinstance(agent_id, str) or not agent_id.strip():
@@ -324,11 +497,15 @@ class SeatPoolScheduler:
                     retry_after_seconds=0.0,
                 )
 
-        # 2. Live OS headroom + shared 429 Retry-After admission check
+        # 2. Reclaim dead-PID / expired leases before admission & arbitration
+        self.reclaim_stale_leases()
+        effective_wait_age = self.register_waiter(clean_agent, wait_age_seconds=wait_age_seconds)
+
+        # 3. Live OS headroom + shared 429 Retry-After admission check
         decision = self._headroom_broker.request_admission(
             workspace=self.workspace,
             provider=provider,
-            wait_age_seconds=wait_age_seconds,
+            wait_age_seconds=effective_wait_age,
             acquire_lease=True,
         )
         if not decision.admitted:
@@ -341,7 +518,7 @@ class SeatPoolScheduler:
                 headroom_decision=decision,
             )
 
-        # 3. Disjoint HDESK + Chrome-profile lease arbitration via lease_broker_bridge
+        # 4. Disjoint HDESK + Chrome-profile lease arbitration via lease_broker_bridge
         with self._lock:
             seat_id = f"seat-{uuid.uuid4().hex[:12]}"
             if requested_desktop_index is not None:
@@ -402,6 +579,13 @@ class SeatPoolScheduler:
                     lease_backend=backend,
                 )
 
+            acquired_at = float(self._clock())
+            effective_ttl = (
+                float(lease_ttl_seconds)
+                if lease_ttl_seconds is not None and lease_ttl_seconds > 0.0
+                else self._default_lease_ttl_seconds
+            )
+            expires_at = acquired_at + effective_ttl if effective_ttl is not None else None
             lease = SeatLease(
                 seat_id=seat_id,
                 agent_id=clean_agent,
@@ -411,12 +595,19 @@ class SeatPoolScheduler:
                 lease_globs=lease_globs,
                 headroom_lease_id=decision.lease_id,
                 workspace=self.workspace,
-                acquired_at=float(self._clock()),
+                acquired_at=acquired_at,
+                owner_pid=owner_pid,
+                expires_at=expires_at,
+                wait_age_seconds=effective_wait_age,
             )
             self._seats[seat_id] = lease
             self._active_broker_leases.append(
                 {"holder_cid": seat_id, "globs": list(lease_globs)}
             )
+            self._wait_queue.pop(clean_agent, None)
+            self._admitted_with_wait_count += 1
+            self._total_fairness_wait_seconds += effective_wait_age
+            self._max_fairness_wait_seconds = max(self._max_fairness_wait_seconds, effective_wait_age)
             return SeatAcquireResult(
                 ok=True,
                 admitted=True,

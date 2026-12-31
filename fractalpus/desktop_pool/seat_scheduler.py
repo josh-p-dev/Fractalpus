@@ -795,6 +795,24 @@ class SeatPoolScheduler:
                 "lease_backend": last_backend,
             }
 
+    def teardown_all(self) -> dict[str, Any]:
+        """Leak-free teardown of all active seat leases and queued waiters."""
+        with self._lock:
+            seat_ids = list(self._seats.keys())
+            self._wait_queue.clear()
+        released_ids: list[str] = []
+        for seat_id in seat_ids:
+            res = self.release_seat(seat_id)
+            released_ids.extend(res.get("released_seat_ids", ()))
+        with self._lock:
+            active_count = len(self._seats)
+        return {
+            "ok": active_count == 0,
+            "released_count": len(released_ids),
+            "released_seat_ids": released_ids,
+            "active_seat_count": active_count,
+        }
+
     def score_seat_admission(
         self,
         *,

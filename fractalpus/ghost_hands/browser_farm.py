@@ -8,14 +8,17 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from fractalpus.ghost_hands.readiness_probe import probe_cpu_load
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -109,6 +112,65 @@ def _utc_now_iso() -> str:
 def _sanitize_slug(value: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", value.strip()).strip("_")
     return cleaned or "agent"
+
+
+def _is_valid_numeric_pid(pid: Any) -> bool:
+    return not isinstance(pid, bool) and isinstance(pid, int) and pid > 0
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Pure-stdlib exact numeric PID liveness check (no broad process scans)."""
+    if not _is_valid_numeric_pid(pid):
+        return False
+    if sys.platform == "win32":
+        process_query_limited_info = 0x1000
+        still_active = 259
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(process_query_limited_info, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok) and exit_code.value == still_active
+            finally:
+                kernel32.CloseHandle(handle)
+        except (OSError, AttributeError):
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _terminate_numeric_pid(pid: int) -> bool:
+    """Terminate a single exact numeric PID safely (never broad process kills)."""
+    if not _is_valid_numeric_pid(pid):
+        return False
+    if sys.platform == "win32":
+        process_terminate = 0x0001
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(process_terminate, False, pid)
+            if not handle:
+                return False
+            try:
+                return bool(kernel32.TerminateProcess(handle, 1))
+            finally:
+                kernel32.CloseHandle(handle)
+        except (OSError, AttributeError):
+            return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
 
 
 @dataclass
@@ -482,12 +544,75 @@ class BrowserFarm:
 
         self.repo_root: Path = resolved_repo_root
         self.profiles_root: Path = target_root
+        self._lock = threading.RLock()
         self.violation_audit_log: list[dict[str, Any]] = []
         self._leases: dict[str, BrowserProfileLease] = {}
         self._processes: dict[str, subprocess.Popen[Any]] = {}
         self._tab_groups: dict[str, list[TabGroupSpec]] = {}
         self._total_provisioned: int = 0
         self._total_released: int = 0
+        self._total_reaped: int = 0
+        self._rate_limit_until: float = 0.0
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: object,
+    ) -> None:
+        self.teardown_all(cleanup_dir=True)
+
+    def record_rate_limit(self, retry_after_seconds: float, *, now: float | None = None) -> float:
+        """Record a dynamic HTTP 429 Retry-After backoff window."""
+        if isinstance(retry_after_seconds, bool):
+            raise BrowserFarmError("retry_after_seconds must be a finite non-negative number")
+        secs = float(retry_after_seconds)
+        if not math.isfinite(secs) or secs < 0.0:
+            raise BrowserFarmError("retry_after_seconds must be a finite non-negative number")
+        current = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._rate_limit_until = max(self._rate_limit_until, current + secs)
+            return self._rate_limit_until
+
+    def check_admission(
+        self,
+        *,
+        per_browser_ram_mb: float = 256.0,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Dynamic RAM/CPU/429 admission check with zero invented seat caps."""
+        current = time.monotonic() if now is None else float(now)
+        headroom = probe_browser_headroom(per_browser_ram_mb=per_browser_ram_mb)
+        with self._lock:
+            active_count = sum(1 for lease in self._leases.values() if lease.active)
+            retry_after = max(0.0, self._rate_limit_until - current)
+
+        if retry_after > 0.0:
+            return {
+                "admitted": False,
+                "reason": "rate_limited_retry_after",
+                "retry_after_seconds": round(retry_after, 3),
+                "active_count": active_count,
+                "headroom": headroom.to_dict(),
+            }
+        if active_count >= headroom.recommended_concurrency:
+            return {
+                "admitted": False,
+                "reason": "headroom_pressure",
+                "retry_after_seconds": 0.0,
+                "active_count": active_count,
+                "headroom": headroom.to_dict(),
+            }
+        return {
+            "admitted": True,
+            "reason": "within_live_headroom",
+            "retry_after_seconds": 0.0,
+            "active_count": active_count,
+            "headroom": headroom.to_dict(),
+        }
 
     def _record_violation(
         self,
@@ -558,9 +683,10 @@ class BrowserFarm:
             encoding="utf-8",
         )
 
-        self._leases[lease_id] = lease
-        self._tab_groups[lease_id] = []
-        self._total_provisioned += 1
+        with self._lock:
+            self._leases[lease_id] = lease
+            self._tab_groups[lease_id] = []
+            self._total_provisioned += 1
         return lease
 
     def launch_browser(
@@ -641,9 +767,10 @@ class BrowserFarm:
         except OSError as exc:
             raise BrowserFarmError(f"Failed to launch browser binary '{resolved_binary}': {exc}") from exc
 
-        lease.pid = int(proc.pid)
-        lease.chrome_binary = resolved_binary
-        self._processes[lease_id] = proc
+        with self._lock:
+            lease.pid = int(proc.pid)
+            lease.chrome_binary = resolved_binary
+            self._processes[lease_id] = proc
         return {
             "ok": True,
             "dry_run": False,
@@ -796,15 +923,17 @@ class BrowserFarm:
         cleanup_dir: bool = True,
     ) -> dict[str, Any]:
         """Terminate owned browser process and clean up isolated profile directory."""
-        lease = self._leases.get(lease_id)
-        if lease is None:
-            raise BrowserFarmError(f"Unknown browser profile lease: {lease_id}")
+        with self._lock:
+            lease = self._leases.get(lease_id)
+            if lease is None:
+                raise BrowserFarmError(f"Unknown browser profile lease: {lease_id}")
+            proc = self._processes.pop(lease_id, None)
+            tracked_pid = lease.pid
+            was_active = lease.active
 
         terminated_pid: int | None = None
         cleaned_dir = False
-        was_active = lease.active
         try:
-            proc = self._processes.pop(lease_id, None)
             if proc is not None:
                 terminated_pid = int(proc.pid)
                 if proc.poll() is None:
@@ -817,6 +946,10 @@ class BrowserFarm:
                             proc.wait(timeout=2.0)
                         except (OSError, subprocess.SubprocessError):
                             pass
+            elif _is_valid_numeric_pid(tracked_pid):
+                terminated_pid = int(tracked_pid)
+                if _is_pid_alive(terminated_pid):
+                    _terminate_numeric_pid(terminated_pid)
 
             if cleanup_dir:
                 profile_path = Path(lease.user_data_dir)
@@ -824,10 +957,12 @@ class BrowserFarm:
                     shutil.rmtree(profile_path, ignore_errors=True)
                     cleaned_dir = not profile_path.exists()
         finally:
-            lease.active = False
-            lease.pid = None
-            if was_active:
-                self._total_released += 1
+            with self._lock:
+                lease.active = False
+                lease.pid = None
+                self._tab_groups.pop(lease_id, None)
+                if was_active:
+                    self._total_released += 1
 
         return {
             "ok": True,
@@ -838,18 +973,118 @@ class BrowserFarm:
             "cleaned_dir": cleaned_dir,
         }
 
+    def reap_orphans(
+        self,
+        *,
+        cleanup_dirs: bool = True,
+        pid_alive_fn: Callable[[int], bool] | None = None,
+        include_disk_orphans: bool = True,
+    ) -> dict[str, Any]:
+        """Reap dead-PID tracked leases and orphaned profile directories on disk."""
+        alive_check = pid_alive_fn if pid_alive_fn is not None else _is_pid_alive
+        reaped_lease_ids: list[str] = []
+        reaped_disk_dirs: list[str] = []
+        skipped_live_disk_dirs: list[str] = []
+
+        with self._lock:
+            active_items = [
+                (lease_id, lease, self._processes.get(lease_id))
+                for lease_id, lease in self._leases.items()
+                if lease.active
+            ]
+            active_dir_names = {
+                Path(lease.user_data_dir).name
+                for lease in self._leases.values()
+                if lease.active
+            }
+
+        for lease_id, lease, proc in active_items:
+            is_dead = False
+            if proc is not None:
+                if proc.poll() is not None:
+                    is_dead = True
+            elif _is_valid_numeric_pid(lease.pid) and not alive_check(int(lease.pid)):
+                is_dead = True
+            if is_dead:
+                self.release_profile(lease_id, cleanup_dir=cleanup_dirs)
+                reaped_lease_ids.append(lease_id)
+
+        if include_disk_orphans and self.profiles_root.is_dir():
+            for child in list(self.profiles_root.iterdir()):
+                if not child.is_dir() or not child.name.startswith("lease_"):
+                    continue
+                if child.name in active_dir_names:
+                    continue
+                marker = child / "ghost_hands_lease.json"
+                orphan_pid: int | None = None
+                if marker.is_file():
+                    try:
+                        data = json.loads(marker.read_text(encoding="utf-8"))
+                        raw_pid = data.get("pid") if isinstance(data, dict) else None
+                        if _is_valid_numeric_pid(raw_pid):
+                            orphan_pid = int(raw_pid)
+                    except (OSError, ValueError):
+                        orphan_pid = None
+                if orphan_pid is not None and alive_check(orphan_pid):
+                    skipped_live_disk_dirs.append(child.name)
+                    continue
+                if cleanup_dirs:
+                    shutil.rmtree(child, ignore_errors=True)
+                    if not child.exists():
+                        reaped_disk_dirs.append(child.name)
+                else:
+                    reaped_disk_dirs.append(child.name)
+
+        total_reaped = len(reaped_lease_ids) + len(reaped_disk_dirs)
+        with self._lock:
+            self._total_reaped += total_reaped
+        return {
+            "ok": True,
+            "reaped_lease_ids": reaped_lease_ids,
+            "reaped_disk_dirs": reaped_disk_dirs,
+            "skipped_live_disk_dirs": skipped_live_disk_dirs,
+            "reaped_count": total_reaped,
+        }
+
+    def teardown_all(self, *, cleanup_dir: bool = True) -> dict[str, Any]:
+        """Leak-free teardown of all active browser leases and owned processes."""
+        with self._lock:
+            active_ids = [
+                lease_id for lease_id, lease in self._leases.items() if lease.active
+            ]
+        released_ids: list[str] = []
+        errors: list[str] = []
+        for lease_id in active_ids:
+            try:
+                self.release_profile(lease_id, cleanup_dir=cleanup_dir)
+                released_ids.append(lease_id)
+            except BrowserFarmError as exc:
+                errors.append(f"{lease_id}: {exc}")
+        return {
+            "ok": len(errors) == 0,
+            "released_count": len(released_ids),
+            "released_lease_ids": released_ids,
+            "errors": errors,
+        }
+
     def status(self) -> dict[str, Any]:
         """Return active leases, lifecycle totals, live headroom, and violation count."""
-        active_leases = [lease.to_dict() for lease in self._leases.values() if lease.active]
+        with self._lock:
+            active_leases = [lease.to_dict() for lease in self._leases.values() if lease.active]
+            total_provisioned = self._total_provisioned
+            total_released = self._total_released
+            total_reaped = self._total_reaped
+            violation_count = len(self.violation_audit_log)
         return {
             "ok": True,
             "profiles_root": str(self.profiles_root),
             "active_leases": active_leases,
             "active_count": len(active_leases),
-            "total_provisioned": self._total_provisioned,
-            "total_released": self._total_released,
+            "total_provisioned": total_provisioned,
+            "total_released": total_released,
+            "total_reaped": total_reaped,
             "headroom": probe_browser_headroom().to_dict(),
-            "violation_count": len(self.violation_audit_log),
+            "violation_count": violation_count,
         }
 
 

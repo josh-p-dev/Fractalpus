@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=standalone WAL dedup CLI/bridge pending Phase 2 runtime seam cutover expiry=2027-06-30
 """Bridge to the native Blood S0 ``wal_dedup_s0`` WAL deduplicator & digest verifier.
 
 Pure Python 3.10+ stdlib with deterministic pure-Python parity fallback.

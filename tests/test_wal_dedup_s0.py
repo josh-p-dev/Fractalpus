@@ -118,3 +118,25 @@ def test_cli_live_entrypoint(tmp_path: Path, capsys) -> None:
     assert main(["--input", str(wal_file), "--no-native"]) == 0
     out_in = json.loads(capsys.readouterr().out)
     assert out_in["unique_count"] == 1
+
+
+def test_smartscripts_cli_wal_dedup_live(tmp_path: Path, capsys) -> None:
+    from fractalpus.smartscripts.__main__ import main as ss_main
+
+    d1 = compute_wal_digest("s1", "payload")
+    wal_file = tmp_path / "ss_wal.jsonl"
+    wal_file.write_text(
+        json.dumps({"event_id": "s1", "payload": "payload", "digest": d1})
+        + "\n"
+        + json.dumps({"event_id": "s1", "payload": "payload", "digest": d1})
+        + "\n",
+        encoding="utf-8",
+    )
+    rc = ss_main(["wal-dedup", "--input", str(wal_file), "--no-native", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["valid"] is True
+    assert out["unique_count"] == 1
+    assert out["duplicates_removed"] == 1
+

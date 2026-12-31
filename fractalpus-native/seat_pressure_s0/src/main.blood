@@ -156,7 +156,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
             let raw_opt = read_stdin_text()?
             if (raw_opt is .Some(raw_json)) {
                 let req = std.json.decode<PressureRequest>(raw_json) catch {
-                    std.Malformed { .. } => return write_err("invalid JSON request")?
+                    std.json.Bad { .. } => return write_err("invalid JSON request")?
                 }
                 let resp = evaluate_pressure(req)
                 let out = std.json.encode(resp)
@@ -190,6 +190,8 @@ pub fn main() -> u8 {
 pub fn test_cli_live_entrypoint() {
     let args = Vec<str>.new()
     args.push("self-test")
-    let rc = run_cli_args(args.view_of())
-    assert(rc == 0u8)
+    provide { std.sys.Stdio.Capture } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
 }

@@ -1,0 +1,277 @@
+namespace hwnd_bounds_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct HwndBoundsInput {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+    pub client_offset_x: i64
+    pub client_offset_y: i64
+    pub client_width: i64
+    pub client_height: i64
+    pub dpi: i64
+    pub monitor_left: i64
+    pub monitor_top: i64
+    pub monitor_right: i64
+    pub monitor_bottom: i64
+}
+
+@derive(std.Json)
+priv struct HwndBoundsResult {
+    pub ok: bool
+    pub backend: str
+    pub dpi: i64
+    pub dpi_scale_pct: i64
+    pub physical_left: i64
+    pub physical_top: i64
+    pub physical_right: i64
+    pub physical_bottom: i64
+    pub physical_width: i64
+    pub physical_height: i64
+    pub logical_left: i64
+    pub logical_top: i64
+    pub logical_right: i64
+    pub logical_bottom: i64
+    pub logical_width: i64
+    pub logical_height: i64
+    pub client_left: i64
+    pub client_top: i64
+    pub client_right: i64
+    pub client_bottom: i64
+    pub visible_left: i64
+    pub visible_top: i64
+    pub visible_right: i64
+    pub visible_bottom: i64
+    pub visible_width: i64
+    pub visible_height: i64
+    pub is_degenerate: bool
+    pub is_minimized: bool
+    pub is_offscreen: bool
+    pub is_inverted: bool
+    pub flags: Vec<str>
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn canonicalize_bounds(inp: HwndBoundsInput) -> HwndBoundsResult {
+    let flags: Vec<str> = Vec.new()
+    let eff_dpi = if inp.dpi > 0i64 { inp.dpi } else { 96i64 }
+    let dpi_scale_pct = (eff_dpi * 100i64 + 48i64) / 96i64
+
+    let is_minimized = inp.left <= -32000i64 && inp.top <= -32000i64
+    let is_inverted = inp.right < inp.left || inp.bottom < inp.top
+    let raw_w = inp.right - inp.left
+    let raw_h = inp.bottom - inp.top
+    let is_degenerate = raw_w <= 0i64 || raw_h <= 0i64
+
+    if is_minimized {
+        flags.push("MINIMIZED")
+    }
+    if is_inverted {
+        flags.push("INVERTED")
+    }
+    if is_degenerate {
+        flags.push("DEGENERATE")
+    }
+
+    let phys_w = if raw_w > 0i64 { raw_w } else { 0i64 }
+    let phys_h = if raw_h > 0i64 { raw_h } else { 0i64 }
+
+    let log_left = (inp.left * 96i64) / eff_dpi
+    let log_top = (inp.top * 96i64) / eff_dpi
+    let log_right = (inp.right * 96i64) / eff_dpi
+    let log_bottom = (inp.bottom * 96i64) / eff_dpi
+    let log_w = if log_right > log_left { log_right - log_left } else { 0i64 }
+    let log_h = if log_bottom > log_top { log_bottom - log_top } else { 0i64 }
+
+    let c_left = inp.left + inp.client_offset_x
+    let c_top = inp.top + inp.client_offset_y
+    let c_w = if inp.client_width > 0i64 { inp.client_width } else { phys_w }
+    let c_h = if inp.client_height > 0i64 { inp.client_height } else { phys_h }
+    let c_right = c_left + c_w
+    let c_bottom = c_top + c_h
+
+    let has_monitor = inp.monitor_right > inp.monitor_left && inp.monitor_bottom > inp.monitor_top
+    let vis_left = inp.left
+    let vis_top = inp.top
+    let vis_right = inp.right
+    let vis_bottom = inp.bottom
+    let is_offscreen = false
+
+    if is_minimized || is_degenerate {
+        vis_left = 0i64
+        vis_top = 0i64
+        vis_right = 0i64
+        vis_bottom = 0i64
+        is_offscreen = true
+    } else if has_monitor {
+        vis_left = max_i64(inp.left, inp.monitor_left)
+        vis_top = max_i64(inp.top, inp.monitor_top)
+        vis_right = min_i64(inp.right, inp.monitor_right)
+        vis_bottom = min_i64(inp.bottom, inp.monitor_bottom)
+        if vis_right <= vis_left || vis_bottom <= vis_top {
+            vis_left = 0i64
+            vis_top = 0i64
+            vis_right = 0i64
+            vis_bottom = 0i64
+            is_offscreen = true
+        } else if vis_left != inp.left || vis_top != inp.top || vis_right != inp.right || vis_bottom != inp.bottom {
+            flags.push("CLAMPED")
+        }
+    }
+
+    if is_offscreen {
+        flags.push("OFFSCREEN")
+    }
+    if flags.is_empty() {
+        flags.push("OK")
+    }
+
+    let vis_w = if vis_right > vis_left { vis_right - vis_left } else { 0i64 }
+    let vis_h = if vis_bottom > vis_top { vis_bottom - vis_top } else { 0i64 }
+
+    HwndBoundsResult {
+        ok: true,
+        backend: "native_blood_s0",
+        dpi: eff_dpi,
+        dpi_scale_pct: dpi_scale_pct,
+        physical_left: inp.left,
+        physical_top: inp.top,
+        physical_right: inp.right,
+        physical_bottom: inp.bottom,
+        physical_width: phys_w,
+        physical_height: phys_h,
+        logical_left: log_left,
+        logical_top: log_top,
+        logical_right: log_right,
+        logical_bottom: log_bottom,
+        logical_width: log_w,
+        logical_height: log_h,
+        client_left: c_left,
+        client_top: c_top,
+        client_right: c_right,
+        client_bottom: c_bottom,
+        visible_left: vis_left,
+        visible_top: vis_top,
+        visible_right: vis_right,
+        visible_bottom: vis_bottom,
+        visible_width: vis_w,
+        visible_height: vis_h,
+        is_degenerate: is_degenerate,
+        is_minimized: is_minimized,
+        is_offscreen: is_offscreen,
+        is_inverted: is_inverted,
+        flags: flags,
+    }
+}
+
+priv fn fail_safe_error_json(code: str) -> str {
+    std.json.encode(ErrorResponse {
+        ok: false,
+        error: code,
+    })
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: hwnd_bounds_s0 <--version|health|--health|eval|canonicalize>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("hwnd_bounds_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "hwnd_bounds_s0",
+            version: "0.1.0",
+            capabilities: ["hwnd_bounds_canonicalize"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "eval" || cmd == "canonicalize" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_error_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<HwndBoundsInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_error_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(canonicalize_bounds(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_error_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        let out = fail_safe_error_json("unknown_command")
+        std.sys.Stdio.write_out("$out\n")?
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn test_cli_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    args.push("--version")
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

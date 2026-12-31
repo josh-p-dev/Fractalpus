@@ -10,6 +10,11 @@ from fractalpus.world_fabric.dirty_tile_index import (
     GroundingBox,
     InvalidationResult,
 )
+from fractalpus.world_fabric.native_hwnd_bounds_bridge import (
+    canonicalize_hwnd_bounds,
+    canonicalize_hwnd_bounds_stdlib,
+    find_hwnd_bounds_binary,
+)
 
 __all__ = [
     "VALID_SOURCES",
@@ -18,4 +23,7 @@ __all__ = [
     "FrameDiffResult",
     "GroundingBox",
     "InvalidationResult",
+    "canonicalize_hwnd_bounds",
+    "canonicalize_hwnd_bounds_stdlib",
+    "find_hwnd_bounds_binary",
 ]

@@ -25,6 +25,63 @@ from typing import Any
 
 from .depot_verifier import canonical_manifest_bytes, compute_sha256
 
+try:
+    from fractalpus.security.smartscript_share_consent import (
+        require_verbatim_smartscript_share_consent,
+    )
+except ImportError:
+    def require_verbatim_smartscript_share_consent(
+        consent_receipt: Mapping[str, Any] | None,
+        *,
+        source_repo_name: str,
+        target_repo: str,
+        pack_sha256: str,
+    ) -> dict[str, Any]:
+        """Fail-closed fallback verifier for verbatim SmartScript share consent."""
+        if not isinstance(consent_receipt, Mapping) or isinstance(consent_receipt, bool):
+            raise PermissionError(
+                "SmartScript outbound sync requires a verbatim human consent receipt."
+            )
+        for bypass_key in ("yes", "force", "auto_approve", "federation_opt_in"):
+            if consent_receipt.get(bypass_key) is True and "typed_phrase" not in consent_receipt:
+                raise PermissionError(
+                    f"Silent bypass flag '{bypass_key}' is forbidden for outbound SmartScript sync."
+                )
+        expected_source = str(source_repo_name or "").strip()
+        expected_target = str(target_repo or "").strip()
+        expected_sha = str(pack_sha256 or "").strip().lower()
+        if not expected_source or not expected_target:
+            raise PermissionError(
+                "source_repo_name and target_repo must be non-empty for SmartScript sync."
+            )
+        if not _HEX64_RE.fullmatch(expected_sha):
+            raise PermissionError(
+                "pack_sha256 must be a 64-char lowercase SHA-256 hex digest."
+            )
+        if str(consent_receipt.get("source_repo_name") or "").strip() != expected_source:
+            raise PermissionError("Consent receipt source_repo_name mismatch.")
+        if str(consent_receipt.get("target_repo") or "").strip() != expected_target:
+            raise PermissionError("Consent receipt target_repo mismatch.")
+        if str(consent_receipt.get("pack_sha256") or "").strip().lower() != expected_sha:
+            raise PermissionError("Consent receipt pack_sha256 mismatch.")
+        if consent_receipt.get("preview_shown") is not True:
+            raise PermissionError("Consent receipt must confirm preview_shown == True.")
+        if consent_receipt.get("bucket_a_redacted") is not True:
+            raise PermissionError("Consent receipt must confirm bucket_a_redacted == True.")
+        expected_phrase = (
+            f"I CONSENT TO SHARE SMARTSCRIPTS FROM {expected_source} TO {expected_target}"
+        )
+        typed_phrase = str(
+            consent_receipt.get("typed_phrase")
+            or consent_receipt.get("phrase")
+            or ""
+        ).strip()
+        if not hmac.compare_digest(typed_phrase, expected_phrase):
+            raise PermissionError(
+                "Consent receipt typed_phrase does not match required verbatim phrase."
+            )
+        return dict(consent_receipt)
+
 SCHEMA_VERSION_V21 = "smartscript.v2.1"
 ACCEPTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"smartscript.v2.1", "v2.1"})
 DEFAULT_TARGET_SUBDIR = ".ops/smartscripts/depot_v21"
@@ -616,9 +673,14 @@ def sync_packs_v21(
     hub_state_path: Path | str | None = None,
     target_subdir: str = DEFAULT_TARGET_SUBDIR,
     fail_fast: bool = False,
+    consent_receipt: Mapping[str, Any] | None = None,
+    source_repo_name: str | None = None,
+    target_repo: str | None = None,
 ) -> MultiRepoSyncReport:
     """Deterministically delta-sync validated ``smartscript.v2.1`` packs across enrolled repos.
 
+    - Requires verbatim human consent receipt bound to source_repo_name, target_repo,
+      and each pack's canonical SHA-256 (fail-closed).
     - Validates, normalizes, scrubs secrets/host-paths, and verifies canonical SHA-256.
     - Deterministically skips unchanged SHA-matched installed packs (``skipped_unchanged``).
     - Fails closed on any tamper or validation/secret error (raises when ``fail_fast=True``,
@@ -653,6 +715,23 @@ def sync_packs_v21(
                     )
                 )
             continue
+
+        # P0 outbound lock: every outbound pack sync requires verbatim human consent.
+        expected_source = str(
+            source_repo_name
+            or normalized.metadata.get("source_repo_name")
+            or ""
+        ).strip()
+        expected_target = str(
+            target_repo
+            or (enrolled_repos[0].name if len(enrolled_repos) == 1 else "")
+        ).strip()
+        require_verbatim_smartscript_share_consent(
+            consent_receipt,
+            source_repo_name=expected_source,
+            target_repo=expected_target,
+            pack_sha256=normalized.sha256,
+        )
 
         safe_dir = _safe_pack_dir_name(normalized.pack_id)
         for repo_path in enrolled_repos:

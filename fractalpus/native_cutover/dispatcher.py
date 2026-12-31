@@ -616,9 +616,13 @@ class NativeHotPathDispatcher:
         probe_acquired: bool = False,
     ) -> DispatchResult:
         if trip_breaker:
-            self.breaker.trip_open(domain, reason)
+            self.breaker.trip_open(
+                domain, reason, artifact_fingerprint=binary_sha256
+            )
         elif record_cb_failure or probe_acquired:
-            self.breaker.record_failure(domain, reason)
+            self.breaker.record_failure(
+                domain, reason, artifact_fingerprint=binary_sha256
+            )
 
         value = fallback_fn()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -714,27 +718,49 @@ class NativeHotPathDispatcher:
 
         try:
             breaker_allowed = self.breaker.allow_native(domain)
+            pre_resolved: tuple[Path | None, BinaryVerificationResult, str] | None = None
             if not breaker_allowed:
                 breaker_state = self.breaker.get_state(domain)
-                cb_reason = (
-                    "circuit_breaker_lock_contention"
-                    if breaker_state.state == CircuitState.CLOSED
-                    else f"circuit_breaker_{breaker_state.state.value.lower()}"
-                )
-                res = self._run_fallback(
-                    domain=domain,
-                    reason=cb_reason,
-                    fallback_fn=fallback_fn,
-                    t0=t0,
-                    python_baseline_ms=python_baseline_ms,
-                )
-                probe_completed = True
-                return res
-            probe_acquired = self.breaker.get_state(domain).state == CircuitState.HALF_OPEN
+                if breaker_state.state == CircuitState.OPEN:
+                    probe_exe, probe_vr, probe_source = self.resolve_verified_unified_binary(
+                        version=version
+                    )
+                    probe_fp = (probe_vr.actual_sha256 or "").strip().lower()
+                    if (
+                        probe_exe is not None
+                        and probe_vr.verified
+                        and not probe_vr.tampered
+                        and probe_fp
+                        and self.breaker.allow_native(domain, artifact_fingerprint=probe_fp)
+                    ):
+                        breaker_allowed = True
+                        probe_acquired = True
+                        pre_resolved = (probe_exe, probe_vr, probe_source)
+                if not breaker_allowed:
+                    breaker_state = self.breaker.get_state(domain)
+                    cb_reason = (
+                        "circuit_breaker_lock_contention"
+                        if breaker_state.state == CircuitState.CLOSED
+                        else f"circuit_breaker_{breaker_state.state.value.lower()}"
+                    )
+                    res = self._run_fallback(
+                        domain=domain,
+                        reason=cb_reason,
+                        fallback_fn=fallback_fn,
+                        t0=t0,
+                        python_baseline_ms=python_baseline_ms,
+                    )
+                    probe_completed = True
+                    return res
+            else:
+                probe_acquired = self.breaker.get_state(domain).state == CircuitState.HALF_OPEN
 
             # Gate 3: SHA-256-verified unified "native" binary (install_root -> staged -> PATH),
             # falling back to legacy M3 target if unified is absent.
-            exe, vr, _source = self.resolve_verified_unified_binary(version=version)
+            if pre_resolved is not None:
+                exe, vr, _source = pre_resolved
+            else:
+                exe, vr, _source = self.resolve_verified_unified_binary(version=version)
             resolved_target = UNIFIED_BINARY_TARGET
             unified_gate = evaluate_native_dispatch_gate(
                 verified=vr.verified,

@@ -36,11 +36,11 @@ from fractalpus.native_cutover.manifest import (
     BinaryVerificationResult,
     NativeReleaseManifest,
     asset_name_for,
+    atomic_cocommit_slot_manifests,
     build_release_manifest,
     check_host_abi_preflight,
     installed_binary_name,
     parse_sha256sums,
-    refresh_dual_sha256sums,
     resolve_host_platform,
     sha256_file,
     verify_binary_sha256,
@@ -631,14 +631,8 @@ def mirror_installed_native_binary(
                     primary_ok = False
                 continue
 
-            sums_receipt = refresh_dual_sha256sums(
-                slot,
-                target=target,
-                platform_name=platform_name,
-                sha256=actual_sha,
-                include_prefixed_file=True,
-            )
             companion_mirrored = False
+            extra_sums_entries: dict[str, str] = {}
             if companion_src is not None and companion_names is not None and companion_sha is not None:
                 companion_asset_name, companion_installed_name = companion_names
                 companion_dest = slot / companion_installed_name
@@ -654,19 +648,19 @@ def mirror_installed_native_binary(
                     )
                     companion_copy_ok = bool(companion_copy_res.get("ok"))
                 if companion_copy_ok:
-                    _append_dual_sha256sums_entries(
-                        slot / SHA256SUMS_FILENAME,
-                        installed_name=companion_installed_name,
-                        asset_name=companion_asset_name,
-                        sha256=companion_sha,
-                    )
-                    _append_dual_sha256sums_entries(
-                        slot / MAIN_RELEASE_SHA256SUMS_FILENAME,
-                        installed_name=companion_installed_name,
-                        asset_name=companion_asset_name,
-                        sha256=companion_sha,
-                    )
+                    extra_sums_entries[companion_installed_name] = companion_sha
+                    extra_sums_entries[companion_asset_name] = companion_sha
                     companion_mirrored = True
+            sums_receipt = atomic_cocommit_slot_manifests(
+                slot,
+                target=target,
+                platform_name=platform_name,
+                sha256=actual_sha,
+                include_prefixed_sums=True,
+                include_main_sums=True,
+                extra_entries=extra_sums_entries or None,
+                binary_path=dest_path,
+            )
             slot_results.append(
                 {
                     "slot": str(slot),
@@ -674,6 +668,8 @@ def mirror_installed_native_binary(
                     "method": copy_res.get("method"),
                     "path": str(dest_path),
                     "sha256sums": sums_receipt,
+                    "generation_id": sums_receipt.get("generation_id", ""),
+                    "manifest_path": sums_receipt.get("manifest_path", ""),
                     "companion_mirrored": companion_mirrored,
                 }
             )

@@ -372,6 +372,7 @@ class TargetBreakerState:
     last_success_epoch: float | None = None
     immediate_open: bool = False
     probe_in_flight: bool = False
+    tripped_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -384,6 +385,7 @@ class TargetBreakerState:
             "last_success_epoch": self.last_success_epoch,
             "immediate_open": self.immediate_open,
             "probe_in_flight": self.probe_in_flight,
+            "tripped_fingerprint": self.tripped_fingerprint,
         }
 
     @classmethod
@@ -426,6 +428,9 @@ class TargetBreakerState:
         probe_in_flight = _coerce_bool(
             data.get("probe_in_flight", False), "probe_in_flight"
         )
+        raw_tripped_fp = data.get("tripped_fingerprint", "")
+        if not isinstance(raw_tripped_fp, str):
+            raise ValueError("tripped_fingerprint must be a string")
 
         return cls(
             target=raw_target,
@@ -437,6 +442,7 @@ class TargetBreakerState:
             last_success_epoch=last_success_epoch,
             immediate_open=immediate_open,
             probe_in_flight=probe_in_flight,
+            tripped_fingerprint=raw_tripped_fp,
         )
 
 
@@ -554,6 +560,7 @@ class NativeCircuitBreaker:
         *,
         immediate_open: bool = False,
         error_category: str = "execution",
+        artifact_fingerprint: str = "",
     ) -> tuple[TargetBreakerState, dict[str, Any]]:
         targets, _ = self._load_targets()
         now = self._now()
@@ -561,6 +568,7 @@ class NativeCircuitBreaker:
         previous_state = state.state
         prev_failures = state.failure_count
         normalized_category = str(error_category or "execution").strip().lower() or "execution"
+        norm_fp = str(artifact_fingerprint or "").strip().lower()
 
         s0_res = evaluate_breaker_transition_s0(
             action="record_failure",
@@ -579,6 +587,8 @@ class NativeCircuitBreaker:
             self.last_engine = engine
             self.last_receipt_sha256 = receipt_sha256
             new_state = TargetBreakerState.from_dict(s0_res["state"])
+            if new_state.state == CircuitState.OPEN:
+                new_state.tripped_fingerprint = norm_fp or state.tripped_fingerprint
             fatal = bool(s0_res.get("fatal", True))
             ignored_reason = str(s0_res.get("ignored_reason") or "")
             changed = bool(s0_res.get("changed", False))
@@ -722,6 +732,8 @@ class NativeCircuitBreaker:
             state.opened_at_epoch = now
             state.immediate_open = bool(immediate_open)
             state.probe_in_flight = False
+            if norm_fp:
+                state.tripped_fingerprint = norm_fp
 
         targets[target] = state
         self._persist(targets)
@@ -750,7 +762,8 @@ class NativeCircuitBreaker:
         }
         return state, emit_kwargs
 
-    def allow_native(self, target: str) -> bool:
+    def allow_native(self, target: str, *, artifact_fingerprint: str = "") -> bool:
+        norm_fp = str(artifact_fingerprint or "").strip().lower()
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
             _emit_circuit_breaker_decision_effect(
@@ -785,15 +798,52 @@ class NativeCircuitBreaker:
                     state if state is not None else TargetBreakerState(target=target)
                 )
                 now = self._now()
-                s0_res = evaluate_breaker_transition_s0(
-                    action="allow_native",
-                    target=target,
-                    now_epoch=now,
-                    failure_threshold=self.failure_threshold,
-                    cooldown_seconds=self.cooldown_seconds,
-                    state=current_state,
-                )
-                if s0_res is not None:
+                if (
+                    state is not None
+                    and state.state == CircuitState.OPEN
+                    and not state.probe_in_flight
+                    and norm_fp
+                    and norm_fp != (state.tripped_fingerprint or "").strip().lower()
+                ):
+                    state.state = CircuitState.HALF_OPEN
+                    state.probe_in_flight = True
+                    targets[target] = state
+                    self._persist(targets)
+                    self.last_engine = "python_fallback"
+                    self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
+                        "allow_native", target, state, now
+                    )
+                    pending_emit = {
+                        "action": "open_to_half_open_fingerprint_changed",
+                        "before": "OPEN",
+                        "after": "HALF_OPEN:probe_in_flight=True",
+                        "receipt_id": f"cb_half_open_fp:{target}:{int(now)}",
+                        "effective": True,
+                        "ops_dir": self.state_path.parent,
+                        "detail": {
+                            "subject": target,
+                            "previous_state": "OPEN",
+                            "new_state": "HALF_OPEN",
+                            "probe_in_flight": True,
+                            "artifact_fingerprint": norm_fp,
+                            "tripped_fingerprint": state.tripped_fingerprint,
+                            "engine": "python_fallback",
+                        },
+                    }
+                    allowed = True
+                    s0_res = None
+                else:
+                    s0_res = evaluate_breaker_transition_s0(
+                        action="allow_native",
+                        target=target,
+                        now_epoch=now,
+                        failure_threshold=self.failure_threshold,
+                        cooldown_seconds=self.cooldown_seconds,
+                        state=current_state,
+                    )
+                if allowed:
+                    pass
+                elif s0_res is not None:
                     engine = str(s0_res.get("engine") or "blood_s0")
                     receipt_sha256 = str(s0_res.get("receipt_sha256") or "")
                     self.last_engine = engine
@@ -936,6 +986,7 @@ class NativeCircuitBreaker:
             )
             if s0_res is not None:
                 state = TargetBreakerState.from_dict(s0_res["state"])
+                state.tripped_fingerprint = ""
                 self.last_engine = str(s0_res.get("engine") or "blood_s0")
                 self.last_receipt_sha256 = str(s0_res.get("receipt_sha256") or "")
             else:
@@ -944,6 +995,7 @@ class NativeCircuitBreaker:
                 state.opened_at_epoch = None
                 state.immediate_open = False
                 state.probe_in_flight = False
+                state.tripped_fingerprint = ""
                 state.last_success_epoch = now
                 self.last_engine = "python_fallback"
                 self.last_receipt_sha256 = _compute_breaker_receipt_sha256(
@@ -980,6 +1032,7 @@ class NativeCircuitBreaker:
         *,
         immediate_open: bool = False,
         error_category: str = "execution",
+        artifact_fingerprint: str = "",
     ) -> TargetBreakerState:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
@@ -1006,6 +1059,7 @@ class NativeCircuitBreaker:
                 reason,
                 immediate_open=immediate_open,
                 error_category=error_category,
+                artifact_fingerprint=artifact_fingerprint,
             )
         finally:
             _release_breaker_lock(lock_path)
@@ -1013,7 +1067,13 @@ class NativeCircuitBreaker:
             _emit_circuit_breaker_decision_effect(**pending_emit)
         return state
 
-    def trip_open(self, target: str, reason: str) -> TargetBreakerState:
+    def trip_open(
+        self,
+        target: str,
+        reason: str,
+        *,
+        artifact_fingerprint: str = "",
+    ) -> TargetBreakerState:
         lock_path = _acquire_breaker_lock(self.state_path)
         if lock_path is None:
             _emit_circuit_breaker_decision_effect(
@@ -1034,7 +1094,10 @@ class NativeCircuitBreaker:
         pending_emit: dict[str, Any] | None = None
         try:
             state, pending_emit = self._record_failure_unlocked(
-                target, reason, immediate_open=True
+                target,
+                reason,
+                immediate_open=True,
+                artifact_fingerprint=artifact_fingerprint,
             )
         finally:
             _release_breaker_lock(lock_path)

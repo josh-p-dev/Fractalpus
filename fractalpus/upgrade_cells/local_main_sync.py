@@ -705,6 +705,26 @@ def sync_windows_native_sha256sums(
             updated_lines.append(f"{digest}  {name}")
             seen_names.add(name.lower())
     _atomic_write_bytes(sums_path, ("\n".join(updated_lines) + "\n").encode("utf-8"))
+    try:
+        from fractalpus.native_cutover.manifest import (
+            UNIFIED_BINARY_TARGET,
+            atomic_cocommit_slot_manifests,
+            resolve_host_platform,
+        )
+
+        platform_name = "windows-x86_64" if is_windows_bin else resolve_host_platform()
+        atomic_cocommit_slot_manifests(
+            sums_path.parent,
+            target=UNIFIED_BINARY_TARGET,
+            platform_name=platform_name,
+            sha256=digest,
+            include_prefixed_sums=True,
+            include_main_sums=True,
+            binary_path=sums_path.parent / binary_name,
+        )
+    except (OSError, ValueError, RuntimeError):
+        # Keep backward-compatible SHA256SUMS.txt update even if manifest co-commit fails.
+        pass
     return True
 
 

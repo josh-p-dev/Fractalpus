@@ -228,13 +228,16 @@ def record_native_portal_receipt(
     base_ms = round(max(0.0, float(python_baseline_ms)), 3)
     saved = round(max(0.0, base_ms - lat), 3) if used_native else 0.0
     sha = str(binary_sha256 or "")
+    execution_mode = "native_executed" if used_native else "python_fallback"
 
     invoked_meta = {
         "domain": norm, "target": str(domain), "crate": norm, "used_native": bool(used_native),
+        "execution_mode": execution_mode,
         "latency_ms": 0.0, "python_baseline_ms": base_ms, "saved_ms": 0.0, "binary_sha256": sha,
     }
     final_meta: dict[str, Any] = {
         "domain": norm, "target": str(domain), "crate": norm, "used_native": bool(used_native),
+        "execution_mode": execution_mode,
         "latency_ms": lat, "python_baseline_ms": base_ms, "saved_ms": saved, "binary_sha256": sha,
     }
     if used_native:
@@ -247,6 +250,7 @@ def record_native_portal_receipt(
             "schema_version": "1.0", "event_id": eid, "execution_id": exec_id,
             "parent_event_id": parent, "capability_id": cap_id, "kind": "native_blood",
             "state": st, "stage": st, "used_native": bool(used_native),
+            "execution_mode": execution_mode,
             "provenance": "live_execution", "timestamp": ts, "timestamp_utc": ts,
             "detail": dict(meta), "details": dict(meta), "metadata": dict(meta),
         }
@@ -268,6 +272,7 @@ def record_native_portal_receipt(
 
     return {
         "execution_id": exec_id, "capability_id": cap_id, "used_native": bool(used_native),
+        "execution_mode": execution_mode,
         "ledger_path": str(path), "saved_ms": saved, "latency_ms": lat, "events": [evt1, evt2],
     }
 

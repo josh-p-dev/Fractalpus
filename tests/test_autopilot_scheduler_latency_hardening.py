@@ -69,7 +69,13 @@ class TestAdaptiveSchedulerRuntimeHardening:
 
     @pytest.mark.parametrize("bad_rss", [math.nan, math.inf, -math.inf, -10.0])
     def test_sample_resources_sanitizes_invalid_rss(self, bad_rss: float) -> None:
-        scheduler = AdaptiveScheduler(rss_sampler=lambda: bad_rss)
+        wall_values = iter([10.0, 11.0])
+        cpu_values = iter([1.0, 1.0])
+        scheduler = AdaptiveScheduler(
+            wall_clock=lambda: next(wall_values),
+            cpu_clock=lambda: next(cpu_values),
+            rss_sampler=lambda: bad_rss,
+        )
         snap = scheduler.sample_resources()
         assert snap["rss_mb"] is None
         assert math.isfinite(snap["throttle_factor"])

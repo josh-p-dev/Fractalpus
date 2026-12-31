@@ -1702,15 +1702,22 @@ def sync_worktree_ledgers(
             exported_bytes += len(_canonical_json_bytes(classification.conflict_record))
 
     quarantine_count = counts.get(MeldOutcome.QUARANTINE_CONFLICT.value, 0)
-    rejected_or_held = (
-        counts.get(MeldOutcome.REJECT_REGRESSION.value, 0)
-        + counts.get(MeldOutcome.HOLD_NEEDS_EVIDENCE.value, 0)
+    from fractalpus.federation_meld.native_meld_sync_bridge import evaluate_meld_sync
+
+    verdict = evaluate_meld_sync(
+        {
+            "fast_accept": counts.get(MeldOutcome.FAST_ACCEPT.value, 0),
+            "semantic_merge": counts.get(MeldOutcome.SEMANTIC_MERGE.value, 0),
+            "quarantine_conflict": quarantine_count,
+            "reject_regression": counts.get(MeldOutcome.REJECT_REGRESSION.value, 0),
+            "hold_needs_evidence": counts.get(MeldOutcome.HOLD_NEEDS_EVIDENCE.value, 0),
+            "expected_revision": 0,
+            "current_revision": 0,
+            "consent_allowed": consent.allowed,
+        }
     )
-    if quarantine_count > 0:
-        status = "quarantined"
-    elif rejected_or_held > 0:
-        status = "partial"
-    else:
+    status = str(verdict.get("status", "ok"))
+    if status not in {"ok", "partial", "quarantined", "blocked"}:
         status = "ok"
 
     contract, effect = build_meld_decision_pair(

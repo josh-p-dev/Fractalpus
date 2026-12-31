@@ -80,6 +80,7 @@ Workspace {
     "uia_cache_s0",
     "tile_coherence_s0",
     "plan_seal_s0",
+    "meld_sync_s0",
   ],
   toolchain: "0.0.23",
 }

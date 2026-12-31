@@ -314,14 +314,21 @@ def _compute_colmad_weight(
     the neutral prior according to ``prior_strength`` so small sample sizes
     cannot dominate calibrated veterans.
     """
+    brier_val = _validate_finite_float(brier, field_name="brier")
+    ece_val = _validate_finite_float(ece, field_name="ece")
+    f1_val = _validate_finite_float(f1, field_name="f1")
+    prior_s = _validate_finite_float(prior_strength, field_name="prior_strength")
+    if prior_s < 0.0:
+        raise ValueError(f"prior_strength must be >= 0.0, got {prior_strength!r}.")
+    prior_w = _validate_probability(prior_weight, field_name="prior_weight")
     if sample_count <= 0:
-        return round(prior_weight, 6)
-    brier_skill = max(0.0, min(1.0, 1.0 - brier))
-    cal_skill = max(0.0, min(1.0, 1.0 - ece))
-    discrim = f1 if has_positive_activity else prior_weight
+        return round(prior_w, 6)
+    brier_skill = max(0.0, min(1.0, 1.0 - brier_val))
+    cal_skill = max(0.0, min(1.0, 1.0 - ece_val))
+    discrim = f1_val if has_positive_activity else prior_w
     empirical = 0.40 * brier_skill + 0.30 * cal_skill + 0.30 * discrim
-    shrunk = (sample_count * empirical + prior_strength * prior_weight) / (
-        sample_count + prior_strength
+    shrunk = (sample_count * empirical + prior_s * prior_w) / (
+        sample_count + prior_s
     )
     bounded = max(_MIN_COLMAD_WEIGHT, min(1.0, shrunk))
     return round(bounded, 6)
@@ -343,8 +350,9 @@ def evaluate_persona(
         raise ValueError("persona must be a non-empty string.")
     persona_key = persona.strip()
     thresh = _validate_probability(threshold, field_name="threshold")
-    if isinstance(prior_strength, bool) or not isinstance(prior_strength, (int, float)) or prior_strength < 0.0:
-        raise ValueError("prior_strength must be a non-negative number.")
+    prior_s = _validate_finite_float(prior_strength, field_name="prior_strength")
+    if prior_s < 0.0:
+        raise ValueError("prior_strength must be a non-negative finite number.")
 
     subset = [o for o in outcomes if o.persona == persona_key]
     n = len(subset)
@@ -877,6 +885,10 @@ def assess_epistemic_uncertainty(
     else:
         blade_two_risk = 0.0
 
+    brier_val = _validate_finite_float(brier_val, field_name="brier_score")
+    ece_val = _validate_finite_float(ece_val, field_name="ece_10bin")
+    blade_one_risk = _validate_finite_float(blade_one_risk, field_name="blade_one_risk")
+    blade_two_risk = _validate_finite_float(blade_two_risk, field_name="blade_two_risk")
     blade_risk = max(blade_one_risk, blade_two_risk)
     if sample_count > 0:
         raw_cal_risk = min(

@@ -12,9 +12,148 @@ test "test_motif_hash_s0_health_entrypoint" {
     assert(code == 0u8)
 }
 
+test "test_motif_hash_s0_health_aliases_and_empty_args" {
+    let c0 = provide { std.sys.Stdio.Capture } {
+        run_cli_args([])
+    }
+    let c1 = provide { std.sys.Stdio.Capture } {
+        run_cli_args(["health"])
+    }
+    let c2 = provide { std.sys.Stdio.Capture } {
+        run_cli_args(["--version"])
+    }
+    assert(c0 == 0u8)
+    assert(c1 == 0u8)
+    assert(c2 == 0u8)
+}
+
 test "test_motif_hash_s0_fingerprint_entrypoint" {
     let code = provide { std.sys.Stdio.Capture } {
         test_cli_live_entrypoint_dispatch()
     }
     assert(code == 0u8)
+}
+
+test "test_motif_hash_s0_determinism_repeated_calls" {
+    let seq = "run|pytest|-q tests/test_alpha.py"
+    let h1 = fnv1a_64(seq)
+    let h2 = fnv1a_64(seq)
+    let h3 = fnv1a_64(seq)
+    assert(h1 == h2)
+    assert(h2 == h3)
+    assert(u64_to_hex16(h1) == u64_to_hex16(h3))
+}
+
+test "test_motif_hash_s0_fnv1a_known_vectors" {
+    assert(fnv1a_64("") == 14695981039346656037u64)
+    assert(u64_to_hex16(fnv1a_64("")) == "cbf29ce484222325")
+    assert(u64_to_hex16(fnv1a_64("a")) == "af63dc4c8601ec8c")
+    assert(u64_to_hex16(fnv1a_64("foobar")) == "85944171f73967e8")
+}
+
+test "test_motif_hash_s0_canonicalization_and_whitespace" {
+    let s1 = canonicalize_steps([
+        StepInput { action: "  Read  ", tool: "FS", params: "  a=1   b=2\t\nc=3  " },
+        StepInput { action: "RUN", tool: "Ruff", params: "check   src" },
+    ])
+    let s2 = canonicalize_steps([
+        StepInput { action: "read", tool: "fs", params: "a=1 b=2 c=3" },
+        StepInput { action: "run", tool: "ruff", params: "check src" },
+    ])
+    assert(s1 == s2)
+    assert(s1 == "read|fs|a=1 b=2 c=3;run|ruff|check src")
+    assert(u64_to_hex16(fnv1a_64(s1)) == u64_to_hex16(fnv1a_64(s2)))
+}
+
+test "test_motif_hash_s0_redaction_uuids_timestamps_paths_long_nums" {
+    let r1 = redact_params("at=2026-01-02T03:04:05.123Z id=550e8400-e29b-41d4-a716-446655440000 win=C:\\tmp\\a.txt posix=/var/log/x.log big=123456 small=12345")
+    let r2 = redact_params("at=2026-12-31t23:59:59+05:30 id=11111111-2222-3333-4444-555555555555 win=D:/work/b.txt posix=/opt/app/y.log big=987654321 small=12345")
+    assert(r1 == r2)
+    assert(r1 == "at=<ts> id=<uuid> win=<path> posix=<path> big=<num> small=12345")
+}
+
+test "test_motif_hash_s0_collision_resistance_distinct_fields_and_order" {
+    let base = canonicalize_steps([
+        StepInput { action: "read", tool: "fs", params: "a" },
+        StepInput { action: "write", tool: "fs", params: "b" },
+    ])
+    let diff_action = canonicalize_steps([
+        StepInput { action: "edit", tool: "fs", params: "a" },
+        StepInput { action: "write", tool: "fs", params: "b" },
+    ])
+    let diff_tool = canonicalize_steps([
+        StepInput { action: "read", tool: "git", params: "a" },
+        StepInput { action: "write", tool: "fs", params: "b" },
+    ])
+    let diff_params = canonicalize_steps([
+        StepInput { action: "read", tool: "fs", params: "z" },
+        StepInput { action: "write", tool: "fs", params: "b" },
+    ])
+    let swapped_order = canonicalize_steps([
+        StepInput { action: "write", tool: "fs", params: "b" },
+        StepInput { action: "read", tool: "fs", params: "a" },
+    ])
+    let h_base = fnv1a_64(base)
+    assert(h_base != fnv1a_64(diff_action))
+    assert(h_base != fnv1a_64(diff_tool))
+    assert(h_base != fnv1a_64(diff_params))
+    assert(h_base != fnv1a_64(swapped_order))
+}
+
+test "test_motif_hash_s0_empty_unicode_special_and_multistep" {
+    let empty_batch = evaluate_batch(MotifBatchInput { motifs: [] })
+    assert(empty_batch.ok)
+    assert(empty_batch.evaluated == 0u64)
+    assert(empty_batch.unique_count == 0u64)
+
+    let empty_steps = canonicalize_steps([])
+    assert(empty_steps == "")
+    assert(u64_to_hex16(fnv1a_64(empty_steps)) == "cbf29ce484222325")
+
+    let unicode_seq = canonicalize_steps([
+        StepInput { action: "say", tool: "ui", params: "hello 世界 café 🚀" },
+        StepInput { action: "check", tool: "cli", params: "k=v&x=[1,2]{3}" },
+    ])
+    assert(fnv1a_64(unicode_seq) == fnv1a_64(unicode_seq))
+    assert(u64_to_hex16(fnv1a_64(unicode_seq)) != u64_to_hex16(fnv1a_64("")))
+}
+
+test "test_motif_hash_s0_batch_grouping_multiple_groups" {
+    let receipt = evaluate_batch(MotifBatchInput {
+        motifs: [
+            MotifInput {
+                id: "m1",
+                steps: [StepInput { action: "Run", tool: "pytest", params: "n=123456" }],
+            },
+            MotifInput {
+                id: "m2",
+                steps: [StepInput { action: "run", tool: "pytest", params: "n=654321" }],
+            },
+            MotifInput {
+                id: "m3",
+                steps: [StepInput { action: "lint", tool: "ruff", params: "" }],
+            },
+        ],
+    })
+    assert(receipt.ok)
+    assert(receipt.evaluated == 3u64)
+    assert(receipt.unique_count == 2u64)
+    assert(receipt.groups[0u64].count == 2u64)
+    assert(receipt.groups[1u64].count == 1u64)
+}
+
+test "test_motif_hash_s0_malformed_json_and_unknown_command_fail_closed" {
+    let bad = evaluate_batch_json("{not valid json")
+    assert(!bad.ok)
+    assert(bad.error == "malformed_json")
+
+    let unknown_code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(["does-not-exist"])
+    }
+    assert(unknown_code == 2u8)
+
+    let bad_eval_code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(["eval", "{broken"])
+    }
+    assert(bad_eval_code == 2u8)
 }

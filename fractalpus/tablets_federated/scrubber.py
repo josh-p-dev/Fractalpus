@@ -570,6 +570,10 @@ def _scrub_recursive(obj: Any, compiled_custom: list[re.Pattern[str]]) -> Any:
         return [_scrub_recursive(item, compiled_custom) for item in obj]
     if isinstance(obj, tuple):
         return tuple(_scrub_recursive(item, compiled_custom) for item in obj)
+    if isinstance(obj, set):
+        return {_scrub_recursive(item, compiled_custom) for item in obj}
+    if isinstance(obj, frozenset):
+        return frozenset(_scrub_recursive(item, compiled_custom) for item in obj)
     return obj
 
 

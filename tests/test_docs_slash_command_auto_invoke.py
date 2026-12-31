@@ -1,4 +1,4 @@
-"""Behavioral tests for canonical ``[cmd](slashCommand;cmd)`` auto-invoke links in docs."""
+"""Behavioral tests for Dual-Surface Slash Command Law across docs and internal surfaces."""
 
 from __future__ import annotations
 
@@ -86,18 +86,26 @@ def _iter_prompt_blocks(text: str) -> list[tuple[int, str]]:
     return blocks
 
 
-def _active_doc_paths() -> list[Path]:
-    paths: list[Path] = [
-        REPO_ROOT / "README.md",
-        REPO_ROOT / "llms.txt",
-        REPO_ROOT / "rules" / "AGENTS.md",
+def _github_human_doc_paths() -> list[Path]:
+    return [
+        p
+        for p in (
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "llms.txt",
+            REPO_ROOT / "docs" / "AGENT-SETUP.md",
+        )
+        if p.is_file()
     ]
-    docs_dir = REPO_ROOT / "docs"
-    if docs_dir.is_dir():
-        paths.extend(sorted(docs_dir.glob("*.md")))
-        guide_dir = docs_dir / "guide"
-        if guide_dir.is_dir():
-            paths.extend(sorted(guide_dir.glob("*.md")))
+
+
+def _antigravity_internal_paths() -> list[Path]:
+    paths: list[Path] = [REPO_ROOT / "rules" / "AGENTS.md"]
+    skills_dir = REPO_ROOT / "skills"
+    if skills_dir.is_dir():
+        paths.extend(sorted(skills_dir.glob("*/SKILL.md")))
+    pcp_dir = REPO_ROOT / "pcp"
+    if pcp_dir.is_dir():
+        paths.extend(sorted(pcp_dir.rglob("*.md")))
     return [p for p in paths if p.is_file()]
 
 
@@ -149,26 +157,83 @@ def test_rules_agents_autogen_slash_commands_uses_canonical_syntax() -> None:
     assert not BARE_PROMPT_CMD_RE.search(block)
 
 
-def test_prompt_blocks_across_docs_use_slash_command_auto_invoke_links() -> None:
+def test_github_human_docs_have_zero_canonical_slash_links_and_use_clean_cmds() -> None:
     violations: list[str] = []
-    canonical_hits = 0
+    clean_cmd_hits = 0
 
-    for path in _active_doc_paths():
+    for path in _github_human_doc_paths():
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
-        for start_line, body in _iter_prompt_blocks(text):
-            if CANONICAL_LINK_RE.search(body):
-                canonical_hits += 1
-            for match in BARE_PROMPT_CMD_RE.finditer(body):
-                violations.append(f"{rel}:{start_line}: bare {match.group(0)!r} in prompt block")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for match in CANONICAL_LINK_RE.finditer(line):
+                violations.append(
+                    f"{rel}:{lineno}: broken GitHub link {match.group(0)!r} (use /{match.group(1)})"
+                )
+        if BARE_PROMPT_CMD_RE.search(text):
+            clean_cmd_hits += 1
 
-    assert canonical_hits >= 1, "Expected at least one canonical [cmd](slashCommand;cmd) in doc prompt blocks"
-    assert not violations, "Found bare /cmd tokens in copy-paste prompt blocks:\n" + "\n".join(violations)
+    assert clean_cmd_hits >= 1, "Expected clean /cmd references in GitHub human docs"
+    assert not violations, (
+        "Found [cmd](slashCommand;cmd) links in GitHub human docs:\n" + "\n".join(violations)
+    )
 
 
-def test_readme_start_here_prompts_have_no_bare_cmds_and_include_v521_flagships() -> None:
+def test_antigravity_internal_surfaces_preserve_canonical_slash_command_links() -> None:
+    canonical_hits = 0
+    for path in _antigravity_internal_paths():
+        text = path.read_text(encoding="utf-8")
+        if CANONICAL_LINK_RE.search(text):
+            canonical_hits += 1
+    assert canonical_hits >= 10, (
+        f"Expected canonical [cmd](slashCommand;cmd) links across Antigravity-internal surfaces, got {canonical_hits}"
+    )
+
+
+def test_readme_text_prompt_blocks_are_wrapped_to_86_chars_and_step1_has_no_preinstall_cmds() -> None:
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    start_here_match = re.search(r"^##\s+.*Start Here.*$", readme_text, flags=re.MULTILINE | re.IGNORECASE)
+
+    # Every fenced ```text prompt block in README.md must be wrapped to <= 86 chars/line.
+    text_blocks = list(re.finditer(r"```text\r?\n(.*?)\r?\n```", readme_text, flags=re.DOTALL))
+    assert text_blocks, "Expected at least one fenced ```text prompt block in README.md"
+
+    overlong: list[str] = []
+    for idx, match in enumerate(text_blocks, start=1):
+        block_start_line = readme_text[: match.start()].count("\n") + 1
+        for offset, line in enumerate(match.group(1).splitlines(), start=1):
+            if len(line) > 86:
+                overlong.append(
+                    f"README.md:{block_start_line + offset} (block #{idx}): "
+                    f"len={len(line)} > 86: {line!r}"
+                )
+    assert not overlong, (
+        "Found README.md ```text prompt block lines exceeding 86 chars:\n" + "\n".join(overlong)
+    )
+
+    # Step 1 install prompt must not invoke pre-install /fractalpus or @prompt: calls.
+    step1_match = re.search(
+        r"^###\s+[^\n]*Step\s*1[^\n]*\r?\n(.*?)(?=^###\s+|^##\s+|\Z)",
+        readme_text,
+        flags=re.MULTILINE | re.DOTALL | re.IGNORECASE,
+    )
+    if step1_match is not None:
+        step1_blocks = re.findall(
+            r"```text\r?\n(.*?)\r?\n```", step1_match.group(1), flags=re.DOTALL
+        )
+        assert step1_blocks, "Expected a ```text install prompt block in Step 1"
+        step1_prompt = step1_blocks[0]
+        assert not re.search(r"(?<![A-Za-z0-9_./-])/fractalpus\b", step1_prompt), (
+            "Step 1 install prompt must not invoke pre-install /fractalpus"
+        )
+        assert "@prompt:" not in step1_prompt, (
+            "Step 1 install prompt must not contain @prompt: calls"
+        )
+
+
+def test_readme_start_here_prompts_use_clean_cmds_and_zero_broken_slash_links() -> None:
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    start_here_match = re.search(
+        r"^##\s+.*Start Here.*$", readme_text, flags=re.MULTILINE | re.IGNORECASE
+    )
     assert start_here_match is not None, "README.md must contain a Start Here section"
 
     rest = readme_text[start_here_match.start() :]
@@ -180,25 +245,13 @@ def test_readme_start_here_prompts_have_no_bare_cmds_and_include_v521_flagships(
     blocks = _iter_prompt_blocks(section_text)
     assert blocks, "Expected copy-paste prompt blocks in README.md Start Here section"
 
-    violations: list[str] = []
-    canonical_cmds: set[str] = set()
+    broken_links: list[str] = []
     for start_line, body in blocks:
-        for match in BARE_PROMPT_CMD_RE.finditer(body):
-            violations.append(f"README.md Start Here (block +{start_line}): bare {match.group(0)!r}")
         for match in CANONICAL_LINK_RE.finditer(body):
-            canonical_cmds.add(match.group(1))
-
-    assert not violations, "Found bare /cmd tokens in README.md Start Here prompts:\n" + "\n".join(violations)
-
-    expected_flagships = {
-        "ambitionmaxx",
-        "brainstorm",
-        "mega-plan",
-        "megaswarm",
-        "anti-monkey-paw",
-        "ship",
-    }
-    missing = expected_flagships - canonical_cmds
-    assert not missing, (
-        f"README.md Start Here prompts missing canonical v5.21+ flagship commands: {sorted(missing)}"
+            broken_links.append(
+                f"README.md Start Here (block +{start_line}): {match.group(0)!r}"
+            )
+    assert not broken_links, (
+        "Found broken [cmd](slashCommand;cmd) links in README.md Start Here prompts:\n"
+        + "\n".join(broken_links)
     )

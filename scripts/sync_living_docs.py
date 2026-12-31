@@ -10,9 +10,10 @@ from __future__ import annotations
 import argparse
 import importlib.util as _importlib_util
 import json
-from pathlib import Path
 import sys
-from typing import Any, Callable
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 # Ensure fractalpus.docs_sync is importable whether invoked as scripts.sync_living_docs,
 # sync_living_docs (scripts/ on sys.path), or python -B scripts/sync_living_docs.py from any cwd.
@@ -25,9 +26,12 @@ if (_repo_root_path / "fractalpus" / "docs_sync").is_dir():
         sys.path.insert(0, _repo_root_str)
     _existing_pkg = sys.modules.get("fractalpus")
     _local_pkg_dir = str(_repo_root_path / "fractalpus")
-    if _existing_pkg is not None and hasattr(_existing_pkg, "__path__"):
-        if _local_pkg_dir not in _existing_pkg.__path__:
-            _existing_pkg.__path__.insert(0, _local_pkg_dir)
+    if (
+        _existing_pkg is not None
+        and hasattr(_existing_pkg, "__path__")
+        and _local_pkg_dir not in _existing_pkg.__path__
+    ):
+        _existing_pkg.__path__.insert(0, _local_pkg_dir)
 
 try:
     import fractalpus.docs_sync.s0_facts as _s0_facts
@@ -54,8 +58,9 @@ except ModuleNotFoundError:
                 _existing_pkg.__path__.insert(0, _local_pkg_dir)
     import fractalpus.docs_sync.s0_facts as _s0_facts
 
-from fractalpus.docs_sync.pipeline import run_living_docs_pipeline  # noqa: E402
-from fractalpus.docs_sync.s0_facts import (  # noqa: E402
+from fractalpus.docs_sync.pipeline import run_living_docs_pipeline
+from fractalpus.docs_sync.s0_facts import (
+    _GENERATORS,
     DEFAULT_CLI_COUNT,
     DEFAULT_LEVEL_COUNT,
     DEFAULT_REPO_SLUG,
@@ -64,7 +69,6 @@ from fractalpus.docs_sync.s0_facts import (  # noqa: E402
     DEFAULT_SKILL_COUNT,
     MANIFEST_REL_PATH,
     REMEDIATION_COMMAND,
-    _GENERATORS,
     _apply_doc_rewrites,
     _atomic_write_lf,
     _check_anti_theater_invariants,
@@ -81,7 +85,7 @@ from fractalpus.docs_sync.s0_facts import (  # noqa: E402
     _normalize_version,
     _read_config_defaults,
     _render_config_defaults,
-    check_s0_doc_content as _check_doc_content,
+    _render_slash_commands,
     collect_canonical_facts,
     discover_blood_crates,
     discover_primary_cli_domains,
@@ -89,6 +93,44 @@ from fractalpus.docs_sync.s0_facts import (  # noqa: E402
     load_manifest,
     load_truth_invariant_patterns,
 )
+from fractalpus.docs_sync.s0_facts import check_s0_doc_content as _check_doc_content
+
+VALID_SLASH_COMMAND_SURFACES: frozenset[str] = frozenset(
+    {"github_doc", "antigravity_internal"}
+)
+
+
+def render_slash_commands_for_surface(
+    facts: dict[str, Any],
+    *,
+    surface: str = "antigravity_internal",
+) -> str:
+    """Render user-invocable slash commands for a target documentation surface.
+
+    - ``"github_doc"``: clean ``/cmd`` tokens for human-facing GitHub docs
+      (``README.md``, ``llms.txt``, ``docs/**/*.md``).
+    - ``"antigravity_internal"``: canonical ``[cmd](slashCommand;cmd)`` links
+      for Antigravity-internal surfaces (``rules/AGENTS.md``, skills, PCP).
+    """
+    if surface not in VALID_SLASH_COMMAND_SURFACES:
+        raise ValueError(
+            f"Unsupported slash command surface {surface!r}; "
+            f"expected one of {sorted(VALID_SLASH_COMMAND_SURFACES)}"
+        )
+    if surface == "antigravity_internal":
+        return _render_slash_commands(facts)
+
+    raw_skills = (
+        facts.get("user_invocable_skills")
+        if "user_invocable_skills" in facts
+        else facts.get("skills")
+    )
+    skills = sorted(
+        {str(s).strip() for s in (raw_skills or []) if isinstance(s, str) and s.strip()}
+    )
+    if not skills:
+        return "_No user-invocable `skills/*/SKILL.md` commands discovered._"
+    return " · ".join(f"/{skill}" for skill in skills)
 
 
 def sync_living_docs(
@@ -181,12 +223,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def _format_text_report(result: dict[str, Any]) -> str:
     lines = [
-        f"living-docs sync: status={result['status']} mode={result['mode']} "
-        f"engine={result.get('engine', 'unknown')} "
-        f"version=v{result['expected_version']} docs={len(result['docs_checked'])} "
-        f"updated={len(result['updated_files'])} matches={len(result['matches'])} "
-        f"mismatches={len(result['mismatches'])} "
-        f"jev={result.get('jev_status', 'n/a')} s2={result.get('s2_status', 'n/a')}"
+        (
+            f"living-docs sync: status={result['status']} mode={result['mode']} "
+            f"engine={result.get('engine', 'unknown')} "
+            f"version=v{result['expected_version']} docs={len(result['docs_checked'])} "
+            f"updated={len(result['updated_files'])} matches={len(result['matches'])} "
+            f"mismatches={len(result['mismatches'])} "
+            f"jev={result.get('jev_status', 'n/a')} s2={result.get('s2_status', 'n/a')}"
+        )
     ]
     for path in result["updated_files"]:
         lines.append(f"  UPDATED: {path}")

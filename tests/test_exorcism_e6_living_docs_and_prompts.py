@@ -45,6 +45,8 @@ def test_readme_clarity_and_release_metadata() -> None:
         r"releases/download/v\d+\.\d+\.\d+/fractalpus-\d+\.\d+\.\d+-py3-none-any\.whl",
         text,
     )
+    # Dual-Surface Slash Command Law: README.md must have zero broken GitHub slashCommand links
+    assert "](slashCommand;" not in text
 
 
 # ---------------------------------------------------------------------------

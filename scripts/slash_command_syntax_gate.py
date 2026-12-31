@@ -86,16 +86,33 @@ BARE_SLASH_RE = _compile_bare_slash_re(KNOWN_COMMANDS)
 
 # Mask patterns that are never invocable bare slash commands.
 URL_RE = re.compile(r"https?://\S+|ftp://\S+|file://\S+|mailto:\S+")
-CANONICAL_LINK_RE = re.compile(r"\[[^\]]*\]\(slashCommand;[^)]+\)")
+CANONICAL_LINK_RE = re.compile(r"\[([^\]]*)\]\(slashCommand;([^)]+)\)")
 ALLOW_RE = re.compile(r"(?:#|<!--)\s*slash-command-gate:\s*allow")
 YAML_FRONTMATTER_NAME_RE = re.compile(r"^\s*name\s*:")
 FENCE_OPEN_RE = re.compile(r"^```([A-Za-z0-9_-]*)\s*$")
 PROMPT_FENCE_LANGS: frozenset[str] = frozenset({"", "text", "txt", "prompt", "markdown", "md"})
+VALID_SURFACES: frozenset[str] = frozenset({"auto", "github_doc", "antigravity_internal"})
 
 SCAN_SUFFIXES: frozenset[str] = frozenset({".md", ".py", ".txt", ".json", ".yaml", ".yml"})
 SKIP_DIRS: frozenset[str] = frozenset(
     {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"}
 )
+
+
+def classify_surface(rel_posix: str) -> str:
+    """Classify a repo-relative POSIX path under the Dual-Surface Slash Command Law.
+
+    Returns ``"github_doc"`` for human-facing GitHub docs (``README.md``,
+    ``llms.txt``, and ``docs/**/*.md``) and ``"antigravity_internal"`` for all
+    other surfaces (``skills/*/SKILL.md``, ``rules/AGENTS.md``, ``pcp/**/*.md``,
+    ``fractalpus/bus/**/*.py``, etc.).
+    """
+    normalized = rel_posix.replace("\\", "/").lstrip("./")
+    if normalized in {"README.md", "llms.txt"}:
+        return "github_doc"
+    if normalized.startswith("docs/") and normalized.endswith(".md"):
+        return "github_doc"
+    return "antigravity_internal"
 
 
 def _mask_safe_spans(line: str) -> str:
@@ -157,8 +174,13 @@ def scan_file(
     path: Path,
     root: Path | None = None,
     commands: frozenset[str] | None = None,
+    surface: str = "auto",
 ) -> list[dict[str, Any]]:
-    """Scan a single file and return a list of violation dicts."""
+    """Scan a single file under the Dual-Surface Slash Command Law."""
+    if surface not in VALID_SURFACES:
+        raise ValueError(
+            f"Unsupported surface {surface!r}; expected one of {sorted(VALID_SURFACES)}"
+        )
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -173,6 +195,7 @@ def scan_file(
         pattern = BARE_SLASH_RE
 
     rel_path = _display_path(path, base_root)
+    effective_surface = classify_surface(rel_path) if surface == "auto" else surface
     lines = source.splitlines()
     violations: list[dict[str, Any]] = []
 
@@ -196,8 +219,28 @@ def scan_file(
         if ALLOW_RE.search(line):
             continue
 
-        masked = _mask_safe_spans(line)
         in_prompt_block = lineno in prompt_lines
+        if effective_surface == "github_doc":
+            for match in CANONICAL_LINK_RE.finditer(line):
+                cmd = match.group(2).strip().lstrip("/")
+                violations.append(
+                    {
+                        "file": rel_path,
+                        "line": lineno,
+                        "column": match.start() + 1,
+                        "surface": "github_doc",
+                        "command": match.group(0),
+                        "suggested": f"/{cmd}",
+                        "in_prompt_block": in_prompt_block,
+                        "message": (
+                            f"'{match.group(0)}' renders as a broken 404 link on GitHub; "
+                            f"use clean '/{cmd}' on github_doc surfaces"
+                        ),
+                    }
+                )
+            continue
+
+        masked = _mask_safe_spans(line)
         for match in pattern.finditer(masked):
             cmd = match.group("cmd")
             violations.append(
@@ -205,6 +248,7 @@ def scan_file(
                     "file": rel_path,
                     "line": lineno,
                     "column": match.start() + 1,
+                    "surface": "antigravity_internal",
                     "command": f"/{cmd}",
                     "suggested": f"[{cmd}](slashCommand;{cmd})",
                     "in_prompt_block": in_prompt_block,
@@ -221,6 +265,22 @@ def scan_file(
 def _collect_default_files(root: Path) -> list[Path]:
     """Collect default repo scan targets when --paths is omitted."""
     files: list[Path] = []
+
+    # GitHub human docs (README.md, llms.txt, and top-level docs/*.md)
+    for rel in ("README.md", "llms.txt"):
+        candidate = root / rel
+        if candidate.is_file():
+            files.append(candidate)
+
+    docs_dir = root / "docs"
+    if docs_dir.is_dir():
+        files.extend(sorted(p for p in docs_dir.glob("*.md") if p.is_file()))
+
+    # Antigravity-internal surfaces
+    rules_agents = root / "rules" / "AGENTS.md"
+    if rules_agents.is_file():
+        files.append(rules_agents)
+
     skills_dir = root / "skills"
     if skills_dir.is_dir():
         files.extend(sorted(p for p in skills_dir.glob("*/SKILL.md") if p.is_file()))
@@ -238,10 +298,6 @@ def _collect_default_files(root: Path) -> list[Path]:
                 if p.is_file() and not any(part in SKIP_DIRS for part in p.parts)
             )
         )
-
-    agents_md = root / "AGENTS.md"
-    if agents_md.is_file():
-        files.append(agents_md)
 
     return files
 
@@ -313,6 +369,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only report violations inside Markdown fenced copy-paste prompt blocks.",
     )
     parser.add_argument(
+        "--surface",
+        choices=("auto", "github_doc", "antigravity_internal"),
+        default="auto",
+        help="Surface enforcement mode (default: auto-classify by repo-relative path).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -336,7 +398,9 @@ def main(argv: list[str] | None = None) -> int:
     commands = _load_commands(root)
     violations: list[dict[str, Any]] = []
     for path in files:
-        violations.extend(scan_file(path, root=root, commands=commands))
+        violations.extend(
+            scan_file(path, root=root, commands=commands, surface=args.surface)
+        )
 
     if args.prompt_blocks_only:
         violations = [v for v in violations if v.get("in_prompt_block")]

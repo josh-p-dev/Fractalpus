@@ -56,9 +56,11 @@ def _load_state(state_path: str | Path | None) -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise FleetManifestError(f"Malformed fleet state file '{path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise FleetManifestError(f"Malformed fleet state file '{path}': expected JSON object")
+    return data
 
 
 def _write_state_atomic(state_path: str | Path | None, payload: dict[str, Any]) -> str | None:

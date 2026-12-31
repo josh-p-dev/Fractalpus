@@ -86,7 +86,7 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _WINDOWS_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?]+")
 _POSIX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.\-/])(?:/Users|/home|/root|/srv)/[^\s\"'<>|*?]+")
 _OPS_VAULT_RE = re.compile(
-    r"(?:\.ops[\\/](?:founder_horcrux|vault|captures)|\.(?:gh|cul)-capture\.)",
+    r"(?:\.ops[\\/](?:founder_horcrux|vault|captures)|\.[a-z0-9_-]+-capture\.)",
     re.IGNORECASE,
 )
 _PRIVATE_NAMESPACE_RE = re.compile(r"\bPrivateEngine[A-Za-z0-9_]*\b")

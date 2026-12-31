@@ -112,7 +112,7 @@ _WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|*?\r\
 _POSIX_USER_MOUNT_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])/(?:Users|home|mnt|srv)/[A-Za-z0-9._-]+(?:/[^\s\"'<>|]*)?")
 _UNC_PATH_RE = re.compile(r"(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+")
 _PRIVACY_RAIL_RE = re.compile(
-    r"(?:\.ops[\\/](?:captures|founder_horcrux|vault)|\.(?:gh|cul)-capture\.)",
+    r"(?:\.ops[\\/](?:captures|founder_horcrux|vault)|\.[a-z0-9_-]+-capture\.)",
     re.IGNORECASE,
 )
 _PRIVATE_NAMESPACE_RE = re.compile(r"\bPrivateEngine[A-Za-z0-9_]*\b")

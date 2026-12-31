@@ -58,7 +58,7 @@ _HEX64_CHARS = frozenset("0123456789abcdef")
 
 # Hard-rejected desktop/browser capture patterns & binary signatures
 _CAPTURE_PATH_RE = re.compile(
-    r"(?:\.ops[\\/](?:captures|founder_horcrux|vault)|\.(?:gh|cul)-capture\.(?:png|mp4|jpg|jpeg|webp|webm)|\.(?:gh|cul)-capture\.)",
+    r"(?:\.ops[\\/](?:captures|founder_horcrux|vault)|\.[a-z0-9_-]+-capture\.(?:png|mp4|jpg|jpeg|webp|webm)|\.[a-z0-9_-]+-capture\.)",
     re.IGNORECASE,
 )
 _PRIVATE_NAMESPACE_RE = re.compile(r"\bPrivateEngine[A-Za-z0-9_]*\b")

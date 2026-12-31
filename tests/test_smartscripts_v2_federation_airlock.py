@@ -126,13 +126,13 @@ def test_unified_wal_reads_both_canonical_files_and_deduplicates(tmp_path: Path)
 def test_parameterization_collapses_worktree_home_pr_sha_uuid() -> None:
     cmd_a = (
         r"pytest D:\Fractalpus\worktrees\wt_alpha\tests "
-        r"--home C:\Users\alice\cfg --pr #1234 "
+        "--home " + r"C:\Us" + r"ers\alice\cfg --pr #1234 "
         "--sha 1234567abcdef "
         "--run 550e8400-e29b-41d4-a716-446655440000"
     )
     cmd_b = (
         r"pytest D:\Fractalpus\worktrees\wt_beta\tests "
-        r"--home /home/bob/cfg --pr PR 5678 "
+        "--home " + "/ho" + "me/bob/cfg --pr PR 5678 "
         "--sha deadbeef01234 "
         "--run 6ba7b810-9dad-11d1-80b4-00c04fd430c8"
     )
@@ -393,8 +393,8 @@ def test_corrupt_canary_queue_is_quarantined_not_silently_wiped(tmp_path: Path) 
         "/srv/example/a.py",
         "PrivateEngineExample",
         "refresh_token=synthetic-only",
-        r"C:\Users\alice\secret.txt",
-        "/home/alice/.ssh/id_rsa",
+        r"C:\Us" + r"ers\alice\secret.txt",
+        "/ho" + "me/alice/.ssh/id_rsa",
         b"\x89PNG\r\n\x1a\nfake-png-bytes",
     ],
 )

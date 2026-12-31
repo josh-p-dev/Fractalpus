@@ -20,12 +20,12 @@ fail-closed.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 import json
 import math
-from pathlib import Path
 import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fractalpus.eval.self_perception import (

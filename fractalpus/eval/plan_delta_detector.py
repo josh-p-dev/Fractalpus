@@ -13,13 +13,13 @@ post-warning executed plan/action, then classifies each episode into one of the
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 HEEDED_AND_PREVENTED: str = "HEEDED_AND_PREVENTED"
@@ -51,7 +51,7 @@ def _utc_now_iso() -> str:
 
 def _validate_finite_unit_float(value: Any, *, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite float in [0.0, 1.0]")
+        raise TypeError(f"{name} must be a finite float in [0.0, 1.0]")
     f = float(value)
     if not math.isfinite(f) or f < 0.0 or f > 1.0:
         raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")

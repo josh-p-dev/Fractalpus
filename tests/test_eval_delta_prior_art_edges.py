@@ -122,7 +122,7 @@ class TestPlanDeltaDetectorFailClosed:
 
     @pytest.mark.parametrize("bad_value", _INVALID_UNIT_FLOATS)
     def test_detect_plan_delta_rejects_invalid_predicted_risk(self, bad_value: Any) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, TypeError)):
             detect_plan_delta(
                 pre_plan={"a": 1},
                 post_plan={"a": 2},
@@ -133,7 +133,7 @@ class TestPlanDeltaDetectorFailClosed:
 
     @pytest.mark.parametrize("bad_value", _INVALID_UNIT_FLOATS)
     def test_detect_plan_delta_rejects_invalid_delta_threshold(self, bad_value: Any) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, TypeError)):
             detect_plan_delta(
                 pre_plan={"a": 1},
                 post_plan={"a": 2},
@@ -144,13 +144,13 @@ class TestPlanDeltaDetectorFailClosed:
 
     @pytest.mark.parametrize("bad_value", _INVALID_UNIT_FLOATS)
     def test_tracker_init_rejects_invalid_delta_threshold(self, bad_value: Any) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, TypeError)):
             PlanDeltaTracker(delta_threshold=bad_value)
 
     @pytest.mark.parametrize("bad_value", _INVALID_UNIT_FLOATS)
     def test_tracker_emit_warning_rejects_invalid_predicted_risk(self, bad_value: Any) -> None:
         tracker = PlanDeltaTracker()
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, TypeError)):
             tracker.emit_warning(
                 warning_id="w-bad-emit",
                 pre_plan={"a": 1},

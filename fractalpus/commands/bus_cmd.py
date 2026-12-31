@@ -371,6 +371,14 @@ def _bus_transport_status() -> dict[str, object]:
 def cmd_bus(args: argparse.Namespace) -> int:
     bus_args = list(getattr(args, "bus_args", []) or [])
     if bus_args and bus_args[0] == "transport-status":
+        rest = bus_args[1:]
+        if any(tok in ("-h", "--help") for tok in rest):
+            print("usage: fractalpus bus transport-status [--json]")
+            return 0
+        unknown = [tok for tok in rest if tok != "--json"]
+        if unknown:
+            print(f"error: unrecognized arguments: {' '.join(unknown)}", file=sys.stderr)
+            return 2
         print(json.dumps(_bus_transport_status(), indent=2))
         return 0
     return _dispatch_bus(bus_args)

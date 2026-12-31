@@ -264,6 +264,17 @@ _PRIV_ESCALATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("priv_runas", re.compile(r"\brunas\b", re.IGNORECASE)),
 )
 
+# Canon Law 1: reject hollowing shortcuts so only genuine OS hardware-write motifs crystallize.
+_CANON_LAW_1_HOLLOWING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("canon_law_1_blender_background", re.compile(r"\bblender(?:\.exe)?\b[^\n]*(?:--background|\s-b\b)", re.IGNORECASE)),
+    ("canon_law_1_bpy_bypass", re.compile(r"\bbpy\b", re.IGNORECASE)),
+    ("canon_law_1_fluidsynth", re.compile(r"\bfluidsynth(?:\.exe)?\b", re.IGNORECASE)),
+    ("canon_law_1_reaper_renderproject", re.compile(r"\breaper(?:\.exe)?\b[^\n]*-renderproject\b", re.IGNORECASE)),
+    ("canon_law_1_cdp_runtime_evaluate", re.compile(r"\bruntime\.evaluate\b", re.IGNORECASE)),
+    ("canon_law_1_wm_settext", re.compile(r"\bwm_settext\b", re.IGNORECASE)),
+    ("canon_law_1_private_osc_rpc", re.compile(r"\b(?:osc_send|send_osc|osc_bypass|reaper_osc|rpc_bypass|jsonrpc_bypass|private_osc|private_rpc)\b", re.IGNORECASE)),
+)
+
 _FS_READ_RE = re.compile(
     r"\b(?:cat|type|get-content|head|tail|ls|dir|find|rg|grep|pytest|ruff|mypy|py_compile|cargo|go|npm|pnpm|node|tsc|blood)\b",
     re.IGNORECASE,
@@ -684,6 +695,12 @@ def classify_bucket_a_effects(
         if pattern.search(joined):
             _add_unique(needs, "priv:escalate")
             _add_unique(fails, "privilege_escalation")
+            _add_unique(reasons, tag)
+
+    for tag, pattern in _CANON_LAW_1_HOLLOWING_PATTERNS:
+        if pattern.search(joined):
+            _add_unique(needs, "hollowing:bypass")
+            _add_unique(fails, "canon_law_1_violation")
             _add_unique(reasons, tag)
 
     # Ensure deterministic non-empty defaults for benign motifs

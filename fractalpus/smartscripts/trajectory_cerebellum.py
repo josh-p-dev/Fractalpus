@@ -17,6 +17,7 @@ Honesty Ladder:
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,47 @@ _EXPORTS = _trajectory_cells.collect_all_exports()
 globals().update(_EXPORTS)
 
 _CerebellumError = _EXPORTS["CerebellumError"]
+
+# Canon Law 1: reject hollowing shortcuts so only genuine OS hardware-write motifs crystallize.
+_CANON_LAW_1_HOLLOWING_RE: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("blender_background", re.compile(r"\bblender(?:\.exe)?\b[^\n]*(?:--background|\s-b\b)", re.IGNORECASE)),
+    ("bpy_bypass", re.compile(r"\bbpy\b", re.IGNORECASE)),
+    ("fluidsynth", re.compile(r"\bfluidsynth(?:\.exe)?\b", re.IGNORECASE)),
+    ("reaper_renderproject", re.compile(r"\breaper(?:\.exe)?\b[^\n]*-renderproject\b", re.IGNORECASE)),
+    ("cdp_runtime_evaluate", re.compile(r"\bruntime\.evaluate\b", re.IGNORECASE)),
+    ("wm_settext", re.compile(r"\bwm_settext\b", re.IGNORECASE)),
+    ("private_osc_rpc_bypass", re.compile(r"\b(?:osc_send|send_osc|osc_bypass|reaper_osc|rpc_bypass|jsonrpc_bypass|private_osc|private_rpc)\b", re.IGNORECASE)),
+)
+
+
+def detect_canon_law_1_hollowing(text: str) -> list[str]:
+    """Return Canon Law 1 hollowing shortcut labels found in *text*."""
+    blob = str(text or "")
+    return [label for label, pat in _CANON_LAW_1_HOLLOWING_RE if pat.search(blob)]
+
+
+def _trajectory_has_hollowing(traj: LiveTrajectory | Mapping[str, Any]) -> list[str]:
+    steps = traj.steps if hasattr(traj, "steps") else (traj.get("steps") if isinstance(traj, Mapping) else ())
+    blob_parts: list[str] = []
+    for step in steps or ():
+        if isinstance(step, Mapping):
+            for key in ("action", "command", "cmd", "tool_name", "signature"):
+                val = step.get(key)
+                if val:
+                    blob_parts.append(str(val))
+            argv = step.get("argv")
+            if isinstance(argv, (list, tuple)):
+                blob_parts.append(" ".join(str(a) for a in argv))
+            params = step.get("params")
+            if isinstance(params, Mapping):
+                p_argv = params.get("argv")
+                if isinstance(p_argv, (list, tuple)):
+                    blob_parts.append(" ".join(str(a) for a in p_argv))
+                elif params.get("command"):
+                    blob_parts.append(str(params["command"]))
+        elif step is not None:
+            blob_parts.append(str(step))
+    return detect_canon_law_1_hollowing("\n".join(blob_parts))
 
 
 def require_finite_number(
@@ -168,8 +210,10 @@ def crystallize_cerebellum_workflows(
     checked_min_occurrences = require_positive_int(min_occurrences, "min_occurrences", minimum=1)
     checked_min_steps = require_positive_int(min_steps, "min_steps", minimum=1)
     checked_timeout_sec = require_finite_number(timeout_sec, "timeout_sec", minimum=1e-9)
+    # Canon Law 1: filter out any trajectory containing hollowing shortcuts before crystallization.
+    filtered_trajectories = [t for t in trajectories if not _trajectory_has_hollowing(t)]
     return crystallize_live_trajectories(
-        trajectories,
+        filtered_trajectories,
         store_dir=store_dir,
         repo_root=repo_root,
         ledger_path=ledger_path,
@@ -332,6 +376,7 @@ _CRYSTALLIZATION_EXPORTS: tuple[str, ...] = (
     "compute_trajectory_sha256",
     "crystallize_cerebellum_workflows",
     "crystallize_live_trajectories",
+    "detect_canon_law_1_hollowing",
     "normalize_trajectory_steps",
     "require_finite_number",
     "require_positive_int",

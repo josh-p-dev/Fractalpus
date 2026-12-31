@@ -122,6 +122,8 @@ def _parse_rect(raw: Any) -> tuple[dict[str, float] | None, str | None]:
             return None, "non_finite_numeric_field"
         if fval < 0.0:
             return None, "negative_coord"
+        if fval == 0.0:
+            fval = 0.0
         values[key] = fval
     if values["x2"] <= values["x1"] or values["y2"] <= values["y1"]:
         return None, "invalid_bounds"

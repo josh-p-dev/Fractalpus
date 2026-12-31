@@ -75,7 +75,7 @@ priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
         shift -= 4
     }
     out.to_str() catch {
-        std.Malformed { .. } => ""
+        std.Malformed { .. } => "0000000000000000"
     }
 }
 

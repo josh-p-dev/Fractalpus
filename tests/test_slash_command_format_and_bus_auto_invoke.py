@@ -193,6 +193,7 @@ def test_l0_startup_receipt_goal_at_char_zero_native_legacy_and_negative(
     tmp_path: Path,
 ) -> None:
     from fractalpus.bus.launch_cells.telemetry import _emit_l0_startup_receipt
+    from scripts.config_loader import MODEL_SLUG_GEMINI_4_NEON_XHIGH
 
     def _atomic_write_json(path: Path, data: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -209,8 +210,8 @@ def test_l0_startup_receipt_goal_at_char_zero_native_legacy_and_negative(
         ops_dir=ops_dir,
         conversation_id="cid-native",
         slot="l0",
-        model="gemini-4-neon-xhigh",
-        requested_model="gemini-4-neon-xhigh",
+        model=MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+        requested_model=MODEL_SLUG_GEMINI_4_NEON_XHIGH,
         parent_conversation_id="",
         retired_old_cid="",
         dispatched_prompt="[goal](slashCommand;goal) Ship canonical format\n\nBody.",
@@ -228,8 +229,8 @@ def test_l0_startup_receipt_goal_at_char_zero_native_legacy_and_negative(
         ops_dir=ops_dir,
         conversation_id="cid-legacy",
         slot="l0",
-        model="gemini-4-neon-xhigh",
-        requested_model="gemini-4-neon-xhigh",
+        model=MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+        requested_model=MODEL_SLUG_GEMINI_4_NEON_XHIGH,
         parent_conversation_id="",
         retired_old_cid="",
         dispatched_prompt="/goal Legacy directive\n\nBody.",
@@ -247,8 +248,8 @@ def test_l0_startup_receipt_goal_at_char_zero_native_legacy_and_negative(
         ops_dir=ops_dir,
         conversation_id="cid-none",
         slot="l0",
-        model="gemini-4-neon-xhigh",
-        requested_model="gemini-4-neon-xhigh",
+        model=MODEL_SLUG_GEMINI_4_NEON_XHIGH,
+        requested_model=MODEL_SLUG_GEMINI_4_NEON_XHIGH,
         parent_conversation_id="",
         retired_old_cid="",
         dispatched_prompt="# Plain Shift Brief\nNo goal here.",

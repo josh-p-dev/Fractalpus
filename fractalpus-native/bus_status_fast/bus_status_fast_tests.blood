@@ -41,3 +41,27 @@ test "cli_health_exit_zero" {
         assert(test_cli_health_helper() == 0u8)
     }
 }
+
+test "directory_excludes_staleness_sidecars_and_keeps_valid_shifts" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let shifts = "/mem_shifts_staleness"
+            std.sys.Fs.make_dir_all(shifts)?
+            std.sys.write_text(std.path.join(shifts, "shift_a.json"), "{\"name\":\"a\"}")?
+            std.sys.write_text(std.path.join(shifts, "shift_b.json"), "{\"name\":\"b\"}")?
+            std.sys.write_text(std.path.join(shifts, "shift_a.staleness.json"), "{\"stale\":true}")?
+            std.sys.write_text(std.path.join(shifts, "shift_a.staleness"), "stale")?
+            std.sys.write_text(std.path.join(shifts, "shift_c.staleness.meta.json"), "{\"stale\":true}")?
+            std.sys.write_text(std.path.join(shifts, "DONE.json"), "{\"done\":true}")?
+            std.sys.write_text(std.path.join(shifts, ".hidden.json"), "{}")?
+
+            let r = list_shift_json_entries(shifts)
+            assert(r.ok)
+            assert(r.exists)
+            assert(r.count == 2u64)
+            assert(r.entries.len() == 2u64)
+            assert(r.entries[0] == "shift_a.json")
+            assert(r.entries[1] == "shift_b.json")
+        }
+    }
+}

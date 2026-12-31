@@ -6,11 +6,11 @@ Zero hardcoded usernames or machine-local paths.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import hmac
 import os
-from pathlib import Path
 import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from fractalpus.native_cutover.circuit_breaker import (
@@ -38,13 +38,16 @@ from fractalpus.native_cutover.ledger import (
     summarize_native_ledger,
 )
 from fractalpus.native_cutover.manifest import (
-    BinaryVerificationResult,
+    MAIN_RELEASE_SHA256SUMS_FILENAME,
     MANIFEST_FILENAME,
     NATIVE_TARGETS,
     SCHEMA_VERSION,
     SHA256SUMS_FILENAME,
     UNIFIED_BINARY_TARGET,
+    UNIFIED_MANIFEST_FILENAME,
+    BinaryVerificationResult,
     check_host_abi_preflight,
+    is_unified_native_binary,
     resolve_host_platform,
     sha256_file,
     validate_oracle_target_report,
@@ -844,19 +847,41 @@ class NativeCutoverManager:
                     return result
 
                 sibling_sums = candidate.parent / SHA256SUMS_FILENAME
-                sibling_manifest = candidate.parent / MANIFEST_FILENAME
+                sibling_main_sums = candidate.parent / MAIN_RELEASE_SHA256SUMS_FILENAME
+                sibling_unified_manifest = candidate.parent / UNIFIED_MANIFEST_FILENAME
+                sibling_legacy_manifest = candidate.parent / MANIFEST_FILENAME
+                prefer_unified = (
+                    resolved_bin_key == UNIFIED_BINARY_TARGET
+                    or is_unified_native_binary(candidate)
+                )
+                if prefer_unified and sibling_unified_manifest.is_file():
+                    sibling_manifest: Path | None = sibling_unified_manifest
+                elif sibling_legacy_manifest.is_file():
+                    sibling_manifest = sibling_legacy_manifest
+                elif sibling_unified_manifest.is_file():
+                    sibling_manifest = sibling_unified_manifest
+                else:
+                    sibling_manifest = None
                 exp_hash: str | None = None
                 if expected_binary_hashes:
                     if target in expected_binary_hashes:
                         exp_hash = str(expected_binary_hashes[target]).strip().lower()
                     elif resolved_bin_key in expected_binary_hashes:
                         exp_hash = str(expected_binary_hashes[resolved_bin_key]).strip().lower()
-                if sibling_sums.is_file() or sibling_manifest.is_file() or exp_hash is not None:
+                if (
+                    sibling_sums.is_file()
+                    or sibling_main_sums.is_file()
+                    or sibling_manifest is not None
+                    or exp_hash is not None
+                ):
                     vr = verify_binary_sha256(
                         candidate,
                         expected_sha256=exp_hash,
                         sha256sums_path=sibling_sums if sibling_sums.is_file() else None,
-                        manifest_path=sibling_manifest if sibling_manifest.is_file() else None,
+                        fallback_sha256sums_path=(
+                            sibling_main_sums if sibling_main_sums.is_file() else None
+                        ),
+                        manifest_path=sibling_manifest,
                         target=resolved_bin_key,
                     )
                     checks["binary_verification"] = vr.to_dict()

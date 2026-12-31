@@ -79,6 +79,10 @@ priv fn sort_strings_inplace(mut items: Vec<str>) {
     }
 }
 
+priv fn is_staleness_sidecar(name: str) -> bool {
+    name.ends_with(".staleness") || name.ends_with(".staleness.json") || name.contains(".staleness.")
+}
+
 pub fn list_shift_json_entries(shifts_dir: str) -> DirectoryReceipt needs { std.sys.Fs } {
     let exists = try {
         std.sys.Fs.exists(shifts_dir)?
@@ -103,7 +107,7 @@ pub fn list_shift_json_entries(shifts_dir: str) -> DirectoryReceipt needs { std.
     let filtered: Vec<str> = []
     for entry in raw_entries {
         let name = entry.name
-        if name.ends_with(".json") && name != "DONE.json" && !name.starts_with(".") {
+        if name.ends_with(".json") && name != "DONE.json" && !name.starts_with(".") && !is_staleness_sidecar(name) {
             filtered.push(name.clone())
         }
     }

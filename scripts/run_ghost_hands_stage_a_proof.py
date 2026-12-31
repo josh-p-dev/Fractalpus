@@ -831,6 +831,30 @@ def _get_foreground_hwnd() -> int | None:
         return None
 
 
+def _get_window_pid(hwnd: int | None) -> int | None:
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        pid = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(pid.value) if pid.value else None
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _normalize_win32_uia_tree(raw_uia: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw_uia, dict):
+        return {"role": "desktop", "name": "Windows Desktop", "children": []}
+    if "children" in raw_uia and raw_uia.get("children") is not None:
+        return raw_uia
+    nodes = raw_uia.get("nodes", [])
+    return {
+        "role": "desktop",
+        "name": "Windows Desktop",
+        "children": list(nodes) if isinstance(nodes, (list, tuple)) else [],
+    }
+
+
 def _render_frame_rgb(
     width: int,
     height: int,
@@ -1884,10 +1908,10 @@ def _run_popup_and_wall_proof(
 def _capture_win32_hdesk_surface_readonly(
     output_dir: Path,
     manifest: list[dict[str, Any]],
-) -> str | None:
+) -> tuple[str | None, int | None]:
     """Capture one real Windows desktop app surface via read-only HDESK PrintWindow."""
     if sys.platform != "win32":
-        return None
+        return None, None
     exe_path: str | None = None
     slug = "win32_surface"
     for cand_slug, exe_name, fallbacks in _WIN32_SURFACE_CANDIDATES:
@@ -1902,7 +1926,7 @@ def _capture_win32_hdesk_surface_readonly(
             slug = cand_slug
             break
     if not exe_path:
-        return None
+        return None, None
 
     t0 = time.perf_counter()
     with _Win32ReadOnlyDesktopCapture() as hdesk:
@@ -1938,7 +1962,7 @@ def _capture_win32_hdesk_surface_readonly(
 
             png_bytes = hdesk.run_on_desktop_thread(_wait_and_capture)
             if not png_bytes:
-                return None
+                return None, target_pid
             out_path = output_dir / f"win32_surface_{slug}.png"
             out_path.write_bytes(png_bytes)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -1955,7 +1979,7 @@ def _capture_win32_hdesk_surface_readonly(
                     "pixel_delta_ratio": 0.0,
                 }
             )
-            return str(out_path)
+            return str(out_path), target_pid
         finally:
             hdesk.terminate_handle(*proc_handles)
 
@@ -1983,16 +2007,24 @@ def _run_native_windows_surface_check(
     real_uia_element_count = 0
     uia_all_readonly = True
     hdesk_capture_png: str | None = None
+    surface_fg_before = fg_before
+    spawned_pid: int | None = None
     if mode == "live" and sys.platform == "win32":
         raw_uia = read_win32_uia_tree_readonly()
-        ax_elements = extract_readonly_ax_elements(raw_uia)
+        ax_elements = extract_readonly_ax_elements(_normalize_win32_uia_tree(raw_uia))
         real_uia_element_count = len(ax_elements)
         uia_all_readonly = all(bool(el.readonly) for el in ax_elements)
-        hdesk_capture_png = _capture_win32_hdesk_surface_readonly(output_dir, manifest)
+        surface_fg_before = _get_foreground_hwnd()
+        hdesk_capture_png, spawned_pid = _capture_win32_hdesk_surface_readonly(
+            output_dir, manifest
+        )
 
     fg_after = _get_foreground_hwnd()
     focus_stolen = (
-        fg_before is not None and fg_after is not None and fg_before != fg_after
+        surface_fg_before is not None
+        and fg_after is not None
+        and fg_after != surface_fg_before
+        and (spawned_pid is None or _get_window_pid(fg_after) == spawned_pid)
     )
 
     return {

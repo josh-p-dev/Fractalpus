@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.prompts.auto_invoke import normalize_prompt_auto_invoke
+from fractalpus.prompts.native_scan_bridge import extract_prompt_anchors
 from fractalpus.prompts.presets import BUILTIN_PRESETS, PromptPreset
 
 _VALID_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -399,17 +400,25 @@ class PromptVault:
         resolved_by_key: dict[str, PromptEntry] = {}
         missing: dict[str, tuple[str, ...]] = {}
 
-        def _replace(match: re.Match[str]) -> str:
-            ref_name = match.group(1)
-            entry = merged.get(ref_name.casefold())
-            if entry is None:
-                if ref_name not in missing:
-                    missing[ref_name] = tuple(self.suggest(ref_name))
-                return match.group(0)
-            resolved_by_key.setdefault(entry.name.casefold(), entry)
-            return entry.content
+        if "@prompt:" in text:
+            allowed_refs = {name.casefold() for name in extract_prompt_anchors(text)}
 
-        expanded_text = _PROMPT_REF_RE.sub(_replace, text)
+            def _replace(match: re.Match[str]) -> str:
+                ref_name = match.group(1)
+                if ref_name.casefold() not in allowed_refs:
+                    return match.group(0)
+                entry = merged.get(ref_name.casefold())
+                if entry is None:
+                    if ref_name not in missing:
+                        missing[ref_name] = tuple(self.suggest(ref_name))
+                    return match.group(0)
+                resolved_by_key.setdefault(entry.name.casefold(), entry)
+                return entry.content
+
+            expanded_text = _PROMPT_REF_RE.sub(_replace, text)
+        else:
+            expanded_text = text
+
         resolved_entries = tuple(resolved_by_key.values())
         total_tokens = sum(entry.tokens for entry in resolved_entries)
 

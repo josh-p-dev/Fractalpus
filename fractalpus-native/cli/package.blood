@@ -49,6 +49,7 @@ Package {
         Dep { name: "budget_ledger_s0", source: .Path { path: "../budget_ledger_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "seat_fabric_s0", source: .Path { path: "../seat_fabric_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "git_lock_probe_s0", source: .Path { path: "../git_lock_probe_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "bus_envelope_lint_s0", source: .Path { path: "../bus_envelope_lint_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

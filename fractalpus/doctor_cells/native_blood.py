@@ -6,12 +6,13 @@ Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any
 
 from ._common import (
@@ -56,16 +57,59 @@ def _norm_semver(raw: str | None) -> str:
     return str(raw or "").strip().lstrip("vV")
 
 
+def _candidate_native_target_names(binary_path: Path) -> tuple[str, set[str]]:
+    """Return ``(exact_name_lower, platform_alias_names_lower)`` for a native binary."""
+    exact = binary_path.name.lower()
+    aliases: set[str] = set()
+    stem = binary_path.stem.lower()
+    if stem in {"fractalpus-native", "fractalpus-nativew"}:
+        ext = binary_path.suffix.lower()
+        os_name = sys.platform.lower()
+        if os_name.startswith("win"):
+            os_tag = "windows"
+            if not ext:
+                ext = ".exe"
+        elif os_name == "darwin":
+            os_tag = "macos"
+        else:
+            os_tag = "linux"
+        mach = platform.machine().strip().lower()
+        arch_tag = "arm64" if mach in {"arm64", "aarch64"} else "x86_64"
+        aliases.add(f"{stem}-{os_tag}-{arch_tag}{ext}")
+    return exact, aliases
+
+
 def _lookup_native_sums_entry(binary_path: Path) -> tuple[str | None, str | None, str | None]:
     """Resolve expected SHA-256 for ``binary_path`` (preferring prefixed sums, falling back to ``SHA256SUMS.txt``).
 
+    Matches exact basename (including after stripping ``./`` or directory prefixes),
+    and falls back to the host platform target filename (e.g., ``fractalpus-native-windows-x86_64.exe``).
+    If the binary's parent has no sums manifest and ``binary_path`` is a symlink,
+    also inspects ``binary_path.resolve().parent``.
+
     Returns ``(expected_sha256, source_filename, error)``.
     """
-    parent = binary_path.parent
-    target_names = {binary_path.name.lower()}
-    found: dict[str, tuple[str, str]] = {}
+    search_dirs: list[Path] = [binary_path.parent]
+    try:
+        resolved_parent = binary_path.resolve().parent
+        if resolved_parent != binary_path.parent:
+            search_dirs.append(resolved_parent)
+    except OSError:
+        pass
+
+    exact_name, alias_names = _candidate_native_target_names(binary_path)
+    sums_dir: Path | None = None
+    for cand_dir in search_dirs:
+        if any((cand_dir / fname).is_file() for fname in _NATIVE_SUMS_FILENAMES):
+            sums_dir = cand_dir
+            break
+    if sums_dir is None:
+        return None, None, None
+
+    found_exact: dict[str, tuple[str, str]] = {}
+    found_alias: dict[str, tuple[str, str]] = {}
     for fname in _NATIVE_SUMS_FILENAMES:
-        sums_path = parent / fname
+        sums_path = sums_dir / fname
         if not sums_path.is_file():
             continue
         try:
@@ -80,11 +124,18 @@ def _lookup_native_sums_entry(binary_path: Path) -> tuple[str | None, str | None
             if not m:
                 return None, fname, f"malformed_checksum_line:{fname}"
             digest = m.group(1).lower()
-            entry_name = m.group(2).strip().removeprefix("./")
-            if entry_name.lower() in target_names:
-                if fname in found and found[fname][0] != digest:
+            entry_raw = m.group(2).strip().removeprefix("./")
+            entry_base = entry_raw.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if entry_base == exact_name:
+                if fname in found_exact and found_exact[fname][0] != digest:
                     return None, fname, f"duplicate_checksum_conflict:{fname}"
-                found[fname] = (digest, fname)
+                found_exact[fname] = (digest, fname)
+            elif entry_base in alias_names:
+                if fname in found_alias and found_alias[fname][0] != digest:
+                    return None, fname, f"duplicate_checksum_conflict:{fname}"
+                found_alias[fname] = (digest, fname)
+
+    found = found_exact if found_exact else found_alias
     if len(found) == 2:
         d0 = found[_NATIVE_SUMS_FILENAMES[0]][0]
         d1 = found[_NATIVE_SUMS_FILENAMES[1]][0]
@@ -235,21 +286,40 @@ def _probe_python_fractalpus_versions() -> list[dict[str, Any]]:
 
 def _find_native_binary(repo_root: Path) -> Path | None:
     bin_name = "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
+    raw_candidates: list[Path] = []
     which_hit = shutil.which(bin_name) or shutil.which("fractalpus-native")
-    if which_hit and Path(which_hit).is_file():
-        return Path(which_hit)
-    candidates = [repo_root / ".ops" / "native" / bin_name]
+    if which_hit:
+        raw_candidates.append(Path(which_hit))
+    raw_candidates.append(repo_root / ".ops" / "native" / bin_name)
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app:
-            candidates.append(Path(local_app) / "Programs" / "Fractalpus" / "bin" / bin_name)
-            candidates.append(Path(local_app) / "fractalpus" / "bin" / bin_name)
+            raw_candidates.append(Path(local_app) / "Programs" / "Fractalpus" / "bin" / bin_name)
+            raw_candidates.append(Path(local_app) / "fractalpus" / "bin" / bin_name)
     else:
-        candidates.append(Path.home() / ".local" / "bin" / bin_name)
-    for cand in candidates:
-        if cand.is_file():
+        raw_candidates.append(Path.home() / ".local" / "bin" / bin_name)
+
+    existing: list[Path] = []
+    seen: set[str] = set()
+    for cand in raw_candidates:
+        if not cand.is_file():
+            continue
+        try:
+            key = os.path.normcase(os.path.abspath(str(cand)))
+        except OSError:
+            key = os.path.normcase(str(cand))
+        if key not in seen:
+            seen.add(key)
+            existing.append(cand)
+
+    if not existing:
+        return None
+
+    for cand in existing:
+        exp_sha, _sums_file, sums_err = _lookup_native_sums_entry(cand)
+        if exp_sha is not None or sums_err is not None:
             return cand
-    return None
+    return existing[0]
 
 
 def audit_split_brain_parity(

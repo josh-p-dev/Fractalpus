@@ -36,11 +36,15 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "ASTRA_MAX_PASSES_PER_AUDIT",
+    "BLADE_1_HOLLOW_COMPLIANCE",
+    "BLADE_2_SECOND_ORDER_CONSEQUENCES",
     "SEVEN_NOUL_PACK",
+    "DualBladeVerdict",
     "EvidenceDossier",
     "FrontierInquisitionResult",
     "JevSevenNoulReceipt",
     "SemanticSuspect",
+    "build_dual_blade_verdicts",
     "classify_seven_noul_verdict",
     "extract_evidence_dossiers",
     "inquire_repo",
@@ -51,6 +55,48 @@ __all__ = [
 ]
 
 ASTRA_MAX_PASSES_PER_AUDIT: int = 1
+BLADE_1_HOLLOW_COMPLIANCE: str = "blade_1_hollow_compliance"
+BLADE_2_SECOND_ORDER_CONSEQUENCES: str = "blade_2_second_order_consequences"
+
+_BLADE_1_SIGNAL_PREFIXES: tuple[str, ...] = (
+    "shadow_default:",
+    "shadow_kwarg:",
+    "noop_stub:",
+    "passthrough_return:",
+    "static_html_mockup_cue",
+    "config_shadow_default",
+)
+_BLADE_2_SIGNAL_PREFIXES: tuple[str, ...] = (
+    "opt_in_gate:",
+    "opt_in_kwarg:",
+    "timid_ceiling:",
+    "timid_kwarg:",
+    "small_slice_truncation:",
+    "config_opt_in_gate",
+    "config_numeric_ceiling",
+)
+_BLADE_1_DIMENSION_KEYWORDS: tuple[str, ...] = (
+    "proxy",
+    "simulation",
+    "shadow",
+    "passive",
+    "mock",
+    "theater",
+    "stub",
+    "hollow",
+)
+_BLADE_2_DIMENSION_KEYWORDS: tuple[str, ...] = (
+    "ceiling",
+    "opt_in",
+    "fallback",
+    "coupling",
+    "regression",
+    "blast",
+    "side_effect",
+    "truncat",
+    "second_order",
+)
+_SEVERITY_RANK: dict[str, int] = {"none": 0, "P2": 1, "P1": 2, "P0": 3}
 
 _SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -243,6 +289,21 @@ class JevSevenNoulReceipt:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class DualBladeVerdict:
+    """Deterministic Dual-Blade Anti-Monkey-Paw audit verdict with exact citations."""
+
+    blade: str
+    verdict: str
+    severity: str
+    summary: str
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    honesty_ladder_tier: str = "unverified"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass
 class FrontierInquisitionResult:
     """Complete 4-System Frontier Sandbag Inquisition report."""
@@ -259,10 +320,182 @@ class FrontierInquisitionResult:
     decision_counts: dict[str, int] = field(
         default_factory=lambda: {"act": 0, "escalate": 0, "hold": 0}
     )
+    dual_blade_verdicts: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _extract_symbol_name(signal: str) -> str:
+    """Extract a clean symbol identifier from a structural dossier signal."""
+    if ":" not in signal:
+        return signal
+    _, rhs = signal.split(":", 1)
+    if "=" in rhs:
+        rhs = rhs.split("=", 1)[0]
+    return rhs.strip() or signal
+
+
+def _max_severity(current: str, candidate: str) -> str:
+    """Return the higher severity between two P0/P1/P2/none labels."""
+    norm = candidate if candidate in _SEVERITY_RANK else "P2"
+    return norm if _SEVERITY_RANK[norm] > _SEVERITY_RANK.get(current, 0) else current
+
+
+def _resolve_honesty_ladder_tier(
+    *,
+    full_semantic_pass: bool,
+    live_verified: bool,
+    scanned_files: int,
+) -> str:
+    """Determine Honesty-Ladder tier without auto-promoting unverified claims."""
+    if full_semantic_pass and live_verified:
+        return "live_verified"
+    if scanned_files > 0:
+        return "unit_verified"
+    return "unverified"
+
+
+def build_dual_blade_verdicts(
+    *,
+    dossiers: Sequence[EvidenceDossier | Mapping[str, Any]],
+    suspects: Sequence[SemanticSuspect | Mapping[str, Any]],
+    scanned_files: int = 0,
+    full_semantic_pass: bool = False,
+    live_verified: bool = False,
+) -> list[dict[str, Any]]:
+    """Build deterministic Dual-Blade Anti-Monkey-Paw verdicts with exact citations."""
+    tier = _resolve_honesty_ladder_tier(
+        full_semantic_pass=full_semantic_pass,
+        live_verified=live_verified,
+        scanned_files=scanned_files,
+    )
+
+    blade_citations: dict[str, list[dict[str, Any]]] = {
+        BLADE_1_HOLLOW_COMPLIANCE: [],
+        BLADE_2_SECOND_ORDER_CONSEQUENCES: [],
+    }
+    seen_citations: dict[str, set[tuple[str, str, int, int]]] = {
+        BLADE_1_HOLLOW_COMPLIANCE: set(),
+        BLADE_2_SECOND_ORDER_CONSEQUENCES: set(),
+    }
+    blade_severity: dict[str, str] = {
+        BLADE_1_HOLLOW_COMPLIANCE: "none",
+        BLADE_2_SECOND_ORDER_CONSEQUENCES: "none",
+    }
+
+    def _add_citation(
+        blade: str,
+        *,
+        file: str,
+        symbol: str,
+        line_start: int,
+        line_end: int,
+        severity: str,
+    ) -> None:
+        start = max(1, int(line_start or 1))
+        end = max(start, int(line_end or start))
+        key = (file, symbol, start, end)
+        if key not in seen_citations[blade]:
+            seen_citations[blade].add(key)
+            blade_citations[blade].append(
+                {
+                    "file": file,
+                    "symbol": symbol,
+                    "line_start": start,
+                    "line_end": end,
+                }
+            )
+        blade_severity[blade] = _max_severity(blade_severity[blade], severity)
+
+    for raw_d in dossiers:
+        d_map = raw_d.to_dict() if isinstance(raw_d, EvidenceDossier) else dict(raw_d)
+        d_file = str(d_map.get("file", ""))
+        d_line = int(d_map.get("line", 1) or 1)
+        d_end = int(d_map.get("end_line", d_line) or d_line)
+        signals = d_map.get("signals") or ()
+        for sig in signals:
+            sig_str = str(sig)
+            symbol = _extract_symbol_name(sig_str)
+            if sig_str.startswith(_BLADE_1_SIGNAL_PREFIXES):
+                sev = "P1" if sig_str.startswith(("shadow_", "noop_stub:")) else "P2"
+                _add_citation(
+                    BLADE_1_HOLLOW_COMPLIANCE,
+                    file=d_file,
+                    symbol=symbol,
+                    line_start=d_line,
+                    line_end=d_end,
+                    severity=sev,
+                )
+            elif sig_str.startswith(_BLADE_2_SIGNAL_PREFIXES):
+                sev = "P1" if sig_str.startswith(("timid_", "opt_in_")) else "P2"
+                _add_citation(
+                    BLADE_2_SECOND_ORDER_CONSEQUENCES,
+                    file=d_file,
+                    symbol=symbol,
+                    line_start=d_line,
+                    line_end=d_end,
+                    severity=sev,
+                )
+
+    for raw_s in suspects:
+        s_map = raw_s.to_dict() if isinstance(raw_s, SemanticSuspect) else dict(raw_s)
+        dim = str(s_map.get("dimension", "")).lower()
+        s_file = str(s_map.get("file", ""))
+        s_line = int(s_map.get("line", 1) or 1)
+        s_sev = str(s_map.get("severity", "P1"))
+        symbol = str(s_map.get("dimension", "semantic_suspect"))
+        if any(kw in dim for kw in _BLADE_1_DIMENSION_KEYWORDS):
+            _add_citation(
+                BLADE_1_HOLLOW_COMPLIANCE,
+                file=s_file,
+                symbol=symbol,
+                line_start=s_line,
+                line_end=s_line,
+                severity=s_sev,
+            )
+        if any(kw in dim for kw in _BLADE_2_DIMENSION_KEYWORDS):
+            _add_citation(
+                BLADE_2_SECOND_ORDER_CONSEQUENCES,
+                file=s_file,
+                symbol=symbol,
+                line_start=s_line,
+                line_end=s_line,
+                severity=s_sev,
+            )
+
+    verdicts: list[dict[str, Any]] = []
+    for blade, label in (
+        (BLADE_1_HOLLOW_COMPLIANCE, "Hollow Compliance"),
+        (BLADE_2_SECOND_ORDER_CONSEQUENCES, "Second-Order Consequences"),
+    ):
+        citations = blade_citations[blade]
+        sev = blade_severity[blade]
+        if not citations:
+            verdict = "pass" if scanned_files > 0 else "indeterminate"
+            summary = (
+                f"{label}: no findings detected across {scanned_files} scanned file(s)."
+                if scanned_files > 0
+                else f"{label}: unverified (0 files scanned)."
+            )
+        elif sev in {"P0", "P1"}:
+            verdict = "fail"
+            summary = f"{label}: {len(citations)} citation(s) detected (highest severity {sev})."
+        else:
+            verdict = "warn"
+            summary = f"{label}: {len(citations)} advisory citation(s) detected (highest severity {sev})."
+        verdicts.append(
+            DualBladeVerdict(
+                blade=blade,
+                verdict=verdict,
+                severity=sev,
+                summary=summary,
+                citations=citations,
+                honesty_ladder_tier=tier,
+            ).to_dict()
+        )
+    return verdicts
 
 
 def _resolve_jev_model(repo_root: Path | None = None) -> str:
@@ -1135,6 +1368,14 @@ def run_frontier_inquisition(
             "structural dossiers (degraded, not a full semantic pass)."
         )
 
+    dual_blade_verdicts = build_dual_blade_verdicts(
+        dossiers=dossiers,
+        suspects=s2_suspects,
+        scanned_files=scanned_files,
+        full_semantic_pass=full_semantic_pass,
+        live_verified=s1_live or s2_live or astra_live,
+    )
+
     return FrontierInquisitionResult(
         intelligence_tier=intelligence_tier,
         degraded=degraded,
@@ -1146,6 +1387,7 @@ def run_frontier_inquisition(
         astra_escalation=astra_escalation,
         openrouter_receipt=openrouter_receipt,
         decision_counts=decision_counts,
+        dual_blade_verdicts=dual_blade_verdicts,
         notes=notes,
     )
 

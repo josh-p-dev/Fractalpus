@@ -91,8 +91,12 @@ from fractalpus.auditor_cells.cap_eradication_gate import (  # noqa: E402
     scan_cap_eradication as scan_cap_eradication,
 )
 from fractalpus.quality.frontier_sandbag_inquisitor import (  # noqa: E402
+    BLADE_1_HOLLOW_COMPLIANCE as BLADE_1_HOLLOW_COMPLIANCE,
+    BLADE_2_SECOND_ORDER_CONSEQUENCES as BLADE_2_SECOND_ORDER_CONSEQUENCES,
     SEVEN_NOUL_PACK as SEVEN_NOUL_PACK,
+    DualBladeVerdict as DualBladeVerdict,
     FrontierInquisitionResult as FrontierInquisitionResult,
+    build_dual_blade_verdicts as build_dual_blade_verdicts,
     inquire_repo as inquire_repo,
     run_frontier_inquisition,
 )
@@ -169,6 +173,13 @@ def audit_repo(
     if pcp_only or not frontier:
         result["intelligence_tier"] = "offline_structural_fallback_degraded"
         result["frontier_inquisition"] = None
+        result["dual_blade_verdicts"] = build_dual_blade_verdicts(
+            dossiers=(),
+            suspects=(),
+            scanned_files=0,
+            full_semantic_pass=False,
+            live_verified=False,
+        )
         if ledger_path is not None:
             emit_anti_sandbag_telemetry(
                 result,
@@ -196,6 +207,7 @@ def audit_repo(
         raise ValueError("frontier inquisition missing valid intelligence_tier")
     result["frontier_inquisition"] = inquisition
     result["intelligence_tier"] = tier
+    result["dual_blade_verdicts"] = inquisition.get("dual_blade_verdicts", [])
     if ledger_path is not None:
         emit_anti_sandbag_telemetry(
             result,

@@ -15,6 +15,7 @@ with zero static/invented seat, tab, or worker caps.
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
 import os
 import time
@@ -190,31 +191,39 @@ class GhostHandsOrchestrator:
             "mosaic_status": mosaic_recorder.dispatch_mosaic_recorder("status"),
         }
 
-    def run_multi_agent_task(
+    def get_seat_pause_state(self, seat_id: str) -> safety_walls.SeatPauseState | None:
+        """Return the isolated Tier B / lifecycle state for ``seat_id``."""
+        return self.safety_gate.get_seat_state(seat_id)
+
+    def resume_seat(self, seat_id: str) -> safety_walls.SeatPauseState:
+        """Resume a single paused seat without affecting sibling seats."""
+        return self.safety_gate.resume_seat(seat_id)
+
+    def abort_seat(self, seat_id: str, *, reason: str = "aborted") -> safety_walls.SeatPauseState:
+        """Abort a single seat without affecting sibling seats."""
+        return self.safety_gate.abort_seat(seat_id, reason=reason)
+
+    def _run_seat_tasks(
         self,
-        tasks: Sequence[Mapping[str, Any]],
+        seat_id: str,
+        indexed_tasks: Sequence[tuple[int, Mapping[str, Any]]],
         *,
         observer_factory: Callable[[str], Callable[[], closed_loop_agent.ObservationFrame]] | None = None,
         actuator_factory: Callable[[str], Callable[[closed_loop_agent.InputActionSpec, dict[str, Any]], dict[str, Any]]] | None = None,
-        output_path: str | Path | None = None,
-    ) -> OrchestratorRunReport:
-        """Execute a sequence/batch of agent actions gated by safety walls and live headroom."""
-        t0 = time.perf_counter()
-        run_id = f"gh-run-{uuid.uuid4().hex[:12]}"
-        budget = compute_headroom_budget(
-            ram_per_agent_mb=self.config.ram_per_agent_mb,
-            free_ram_reserve_mb=self.config.free_ram_reserve_mb,
-        )
-        results: list[dict[str, Any]] = []
+    ) -> tuple[list[tuple[int, dict[str, Any]]], list[mosaic_recorder.SeatFrameInput], int, int, int]:
+        """Execute one seat's tasks in order with strict per-seat Tier B pause isolation."""
+        seat_results: list[tuple[int, dict[str, Any]]] = []
+        seat_frames: list[mosaic_recorder.SeatFrameInput] = []
         succeeded = 0
         paused = 0
         failed = 0
-        mosaic_receipt_dict: dict[str, Any] | None = None
-        seat_frames: list[mosaic_recorder.SeatFrameInput] = []
+        seat_halted = False
+        halt_reason = ""
+        halt_rule_id = ""
+        halt_wall_id = ""
+        halt_tier = ""
 
-        for idx, raw_task in enumerate(tasks):
-            if not isinstance(raw_task, Mapping):
-                raise TypeError(f"tasks[{idx}] must be a mapping, got {type(raw_task).__name__}")
+        for idx, raw_task in indexed_tasks:
             agent_id = str(raw_task.get("agent_id") or f"agent-{idx}")
             intent = str(raw_task.get("intent") or "").strip()
             action_type = str(raw_task.get("action_type") or "click").strip().lower()
@@ -222,41 +231,55 @@ class GhostHandsOrchestrator:
             surface = str(raw_task.get("surface") or "desktop").strip().lower()
             context = raw_task.get("context")
 
+            if seat_halted:
+                paused += 1
+                seat_results.append(
+                    (
+                        idx,
+                        {
+                            "seat_id": seat_id,
+                            "agent_id": agent_id,
+                            "intent": intent,
+                            "success": False,
+                            "paused": True,
+                            "hard_wall_id": halt_wall_id,
+                            "tier": halt_tier,
+                            "rule_id": halt_rule_id or "SEAT_PAUSED",
+                            "reason": halt_reason or f"Seat '{seat_id}' paused on earlier action.",
+                        },
+                    )
+                )
+                continue
+
             decision = self.safety_gate.evaluate(
                 intent or action_type,
                 target,
                 surface=surface,
                 context=context,
+                seat_id=seat_id,
             )
-            if not decision.allowed:
+            if not decision.allowed or decision.kill_switch_engaged:
                 paused += 1
-                results.append(
-                    {
-                        "agent_id": agent_id,
-                        "intent": intent,
-                        "success": False,
-                        "paused": True,
-                        "hard_wall_id": decision.hard_wall_id,
-                        "tier": decision.tier,
-                        "rule_id": decision.rule_id,
-                        "reason": decision.reason,
-                    }
-                )
-                continue
-
-            if decision.kill_switch_engaged:
-                paused += 1
-                results.append(
-                    {
-                        "agent_id": agent_id,
-                        "intent": intent,
-                        "success": False,
-                        "paused": True,
-                        "hard_wall_id": "",
-                        "tier": decision.tier,
-                        "rule_id": decision.rule_id,
-                        "reason": decision.reason,
-                    }
+                seat_halted = True
+                halt_wall_id = decision.hard_wall_id
+                halt_tier = decision.tier
+                halt_rule_id = decision.rule_id
+                halt_reason = decision.reason
+                seat_results.append(
+                    (
+                        idx,
+                        {
+                            "seat_id": seat_id,
+                            "agent_id": agent_id,
+                            "intent": intent,
+                            "success": False,
+                            "paused": True,
+                            "hard_wall_id": decision.hard_wall_id,
+                            "tier": decision.tier,
+                            "rule_id": decision.rule_id,
+                            "reason": decision.reason,
+                        },
+                    )
                 )
                 continue
 
@@ -298,22 +321,109 @@ class GhostHandsOrchestrator:
             if frame_png:
                 seat_frames.append(
                     mosaic_recorder.SeatFrameInput(
-                        seat_id=agent_id,
+                        seat_id=seat_id,
                         label=spec.intent[:24],
                         png_bytes=frame_png,
                         gear=f"G{step_res.gear}" if step_res.gear is not None else "G?",
                     )
                 )
             entry = step_res.to_dict()
+            entry["seat_id"] = seat_id
             entry["agent_id"] = agent_id
             entry["intent"] = spec.intent
-            results.append(entry)
+            seat_results.append((idx, entry))
             if step_res.paused:
                 paused += 1
+                seat_halted = True
+                halt_tier = safety_walls.ActionTier.TIER_B_HUMAN_CONFIRM.value
+                halt_rule_id = "SEAT_PAUSED"
+                halt_reason = str(entry.get("reason") or f"Seat '{seat_id}' paused.")
+                self.safety_gate.pause_seat(
+                    seat_id,
+                    reason=halt_reason,
+                    tier=halt_tier,
+                    rule_id=halt_rule_id,
+                )
             elif step_res.success:
                 succeeded += 1
             else:
                 failed += 1
+
+        return seat_results, seat_frames, succeeded, paused, failed
+
+    def run_multi_agent_task(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        *,
+        observer_factory: Callable[[str], Callable[[], closed_loop_agent.ObservationFrame]] | None = None,
+        actuator_factory: Callable[[str], Callable[[closed_loop_agent.InputActionSpec, dict[str, Any]], dict[str, Any]]] | None = None,
+        output_path: str | Path | None = None,
+    ) -> OrchestratorRunReport:
+        """Execute a batch of agent actions concurrently across isolated seats.
+
+        Tasks sharing a ``seat_id`` execute sequentially so a Tier B safety-wall pause
+        halts only that seat while sibling seats continue unobstructed in parallel.
+        """
+        t0 = time.perf_counter()
+        run_id = f"gh-run-{uuid.uuid4().hex[:12]}"
+        budget = compute_headroom_budget(
+            ram_per_agent_mb=self.config.ram_per_agent_mb,
+            free_ram_reserve_mb=self.config.free_ram_reserve_mb,
+        )
+        seat_groups: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
+        for idx, raw_task in enumerate(tasks):
+            if not isinstance(raw_task, Mapping):
+                raise TypeError(f"tasks[{idx}] must be a mapping, got {type(raw_task).__name__}")
+            agent_id = str(raw_task.get("agent_id") or f"agent-{idx}")
+            seat_id = str(raw_task.get("seat_id") or agent_id)
+            seat_groups.setdefault(seat_id, []).append((idx, raw_task))
+
+        results_by_idx: dict[int, dict[str, Any]] = {}
+        seat_frames: list[mosaic_recorder.SeatFrameInput] = []
+        succeeded = 0
+        paused = 0
+        failed = 0
+        mosaic_receipt_dict: dict[str, Any] | None = None
+
+        if len(seat_groups) <= 1:
+            for seat_id, group in seat_groups.items():
+                s_res, s_frames, s_ok, s_pause, s_fail = self._run_seat_tasks(
+                    seat_id,
+                    group,
+                    observer_factory=observer_factory,
+                    actuator_factory=actuator_factory,
+                )
+                for idx, entry in s_res:
+                    results_by_idx[idx] = entry
+                seat_frames.extend(s_frames)
+                succeeded += s_ok
+                paused += s_pause
+                failed += s_fail
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(seat_groups),
+                thread_name_prefix="gh-seat",
+            ) as executor:
+                futures = [
+                    executor.submit(
+                        self._run_seat_tasks,
+                        seat_id,
+                        group,
+                        observer_factory=observer_factory,
+                        actuator_factory=actuator_factory,
+                    )
+                    for seat_id, group in seat_groups.items()
+                ]
+                for fut in concurrent.futures.as_completed(futures):
+                    s_res, s_frames, s_ok, s_pause, s_fail = fut.result()
+                    for idx, entry in s_res:
+                        results_by_idx[idx] = entry
+                    seat_frames.extend(s_frames)
+                    succeeded += s_ok
+                    paused += s_pause
+                    failed += s_fail
+
+        results = [results_by_idx[idx] for idx in range(len(tasks))]
 
         if self.config.enable_mosaic_recording and output_path is not None:
             safe_out = safety_walls.validate_private_capture_path(

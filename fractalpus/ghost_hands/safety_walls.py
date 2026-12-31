@@ -24,6 +24,7 @@ import os
 import re
 import stat
 import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -850,6 +851,24 @@ class ActionTier(str, Enum):
 
 
 @dataclass(frozen=True)
+class SeatPauseState:
+    """Per-seat isolation state for Tier B safety-wall pauses, resumes, and aborts."""
+
+    seat_id: str
+    status: str  # "running" | "paused" | "resumed" | "aborted"
+    hard_wall_id: str = ""
+    tier: str = ""
+    rule_id: str = ""
+    reason: str = ""
+    decision: dict[str, Any] | None = None
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class PolicyDecision:
     """Immutable decision produced by :class:`TierPolicy` / :class:`SafetyWallGate`."""
 
@@ -977,6 +996,8 @@ class TierPolicy:
             "tier_b_paused": 0,
             "blocked": 0,
         }
+        self._seat_states: dict[str, SeatPauseState] = {}
+        self._seat_counts: dict[str, dict[str, int]] = {}
 
         self._extra_local_exact: set[str] = set()
         self._extra_local_suffixes: set[str] = set()
@@ -1020,14 +1041,118 @@ class TierPolicy:
         with self._lock:
             return dict(self._counts)
 
-    def _record(self, decision: PolicyDecision) -> PolicyDecision:
+    def get_seat_counts(self, seat_id: str) -> dict[str, int]:
+        """Return a thread-safe shallow copy of decision counters for one seat."""
         with self._lock:
-            if decision.kill_switch_engaged or decision.tier == ActionTier.BLOCKED.value:
-                self._counts["blocked"] += 1
-            elif decision.tier == ActionTier.TIER_A_AUTONOMOUS.value:
-                self._counts["tier_a_allowed"] += 1
-            else:
-                self._counts["tier_b_paused"] += 1
+            return dict(
+                self._seat_counts.get(
+                    str(seat_id),
+                    {"tier_a_allowed": 0, "tier_b_paused": 0, "blocked": 0},
+                )
+            )
+
+    def get_seat_state(self, seat_id: str) -> SeatPauseState | None:
+        """Return the isolated pause/lifecycle state for ``seat_id``, if any."""
+        with self._lock:
+            return self._seat_states.get(str(seat_id))
+
+    def list_seat_states(self) -> dict[str, SeatPauseState]:
+        """Return a thread-safe shallow copy of all tracked seat states."""
+        with self._lock:
+            return dict(self._seat_states)
+
+    def pause_seat(
+        self,
+        seat_id: str,
+        *,
+        reason: str = "",
+        hard_wall_id: str = "",
+        tier: str = ActionTier.TIER_B_HUMAN_CONFIRM.value,
+        rule_id: str = "MANUAL_SEAT_PAUSE",
+        decision: dict[str, Any] | None = None,
+    ) -> SeatPauseState:
+        """Pause a single seat without affecting any sibling seat."""
+        sid = str(seat_id)
+        state = SeatPauseState(
+            seat_id=sid,
+            status="paused",
+            hard_wall_id=hard_wall_id,
+            tier=tier,
+            rule_id=rule_id,
+            reason=reason,
+            decision=dict(decision) if isinstance(decision, Mapping) else None,
+            updated_at=time.time(),
+        )
+        with self._lock:
+            self._seat_states[sid] = state
+        return state
+
+    def resume_seat(self, seat_id: str) -> SeatPauseState:
+        """Resume a single paused seat without affecting any sibling seat."""
+        sid = str(seat_id)
+        state = SeatPauseState(
+            seat_id=sid,
+            status="resumed",
+            updated_at=time.time(),
+        )
+        with self._lock:
+            self._seat_states[sid] = state
+        return state
+
+    def abort_seat(self, seat_id: str, *, reason: str = "aborted") -> SeatPauseState:
+        """Abort a single seat without affecting any sibling seat."""
+        sid = str(seat_id)
+        state = SeatPauseState(
+            seat_id=sid,
+            status="aborted",
+            tier=ActionTier.BLOCKED.value,
+            rule_id="SEAT_ABORTED",
+            reason=reason,
+            updated_at=time.time(),
+        )
+        with self._lock:
+            self._seat_states[sid] = state
+        return state
+
+    def clear_seat_state(self, seat_id: str) -> None:
+        """Remove tracked state and counters for a single seat."""
+        sid = str(seat_id)
+        with self._lock:
+            self._seat_states.pop(sid, None)
+            self._seat_counts.pop(sid, None)
+
+    def _record(
+        self,
+        decision: PolicyDecision,
+        *,
+        seat_id: str | None = None,
+    ) -> PolicyDecision:
+        if decision.kill_switch_engaged or decision.tier == ActionTier.BLOCKED.value:
+            bucket = "blocked"
+        elif decision.tier == ActionTier.TIER_A_AUTONOMOUS.value:
+            bucket = "tier_a_allowed"
+        else:
+            bucket = "tier_b_paused"
+        with self._lock:
+            self._counts[bucket] += 1
+            if seat_id is not None:
+                sid = str(seat_id)
+                sc = self._seat_counts.setdefault(
+                    sid,
+                    {"tier_a_allowed": 0, "tier_b_paused": 0, "blocked": 0},
+                )
+                sc[bucket] += 1
+                if (not decision.allowed or decision.kill_switch_engaged) and decision.rule_id != "SEAT_ABORTED":
+                    self._seat_states[sid] = SeatPauseState(
+                        seat_id=sid,
+                        status="paused",
+                        hard_wall_id=decision.hard_wall_id,
+                        tier=decision.tier,
+                        rule_id=decision.rule_id,
+                        reason=decision.reason,
+                        decision=decision.to_dict(),
+                        updated_at=time.time(),
+                    )
         return decision
 
     def _is_strict_local_host(self, hostname: str) -> bool:
@@ -1068,8 +1193,69 @@ class TierPolicy:
         surface: str = "browser",
         context: Mapping[str, Any] | None = None,
         arm_foreground_copilot: bool | None = None,
+        seat_id: str | None = None,
     ) -> PolicyDecision:
         """Evaluate an action against the 5 Immutable Hard Walls and Tier A/B rules."""
+        if seat_id is not None:
+            seat_state = self.get_seat_state(seat_id)
+            if seat_state is not None and seat_state.status == "aborted":
+                return self._record(
+                    PolicyDecision(
+                        tier=ActionTier.BLOCKED.value,
+                        allowed=False,
+                        requires_human_handoff=True,
+                        reason=f"Seat '{seat_id}' is aborted ({seat_state.reason or 'aborted'}).",
+                        rule_id="SEAT_ABORTED",
+                        action="" if action is None else str(action),
+                        target="" if target is None else str(target),
+                        surface="browser" if surface is None else str(surface).strip().lower(),
+                        denial_reason="seat_aborted",
+                    ),
+                    seat_id=seat_id,
+                )
+        decision = self._evaluate_core(
+            action,
+            target,
+            surface=surface,
+            context=context,
+            arm_foreground_copilot=arm_foreground_copilot,
+        )
+        if seat_id is not None:
+            sid = str(seat_id)
+            if decision.kill_switch_engaged or decision.tier == ActionTier.BLOCKED.value:
+                bucket = "blocked"
+            elif decision.tier == ActionTier.TIER_A_AUTONOMOUS.value:
+                bucket = "tier_a_allowed"
+            else:
+                bucket = "tier_b_paused"
+            with self._lock:
+                sc = self._seat_counts.setdefault(
+                    sid,
+                    {"tier_a_allowed": 0, "tier_b_paused": 0, "blocked": 0},
+                )
+                sc[bucket] += 1
+                if not decision.allowed or decision.kill_switch_engaged:
+                    self._seat_states[sid] = SeatPauseState(
+                        seat_id=sid,
+                        status="paused",
+                        hard_wall_id=decision.hard_wall_id,
+                        tier=decision.tier,
+                        rule_id=decision.rule_id,
+                        reason=decision.reason,
+                        decision=decision.to_dict(),
+                        updated_at=time.time(),
+                    )
+        return decision
+
+    def _evaluate_core(
+        self,
+        action: str,
+        target: str = "",
+        *,
+        surface: str = "browser",
+        context: Mapping[str, Any] | None = None,
+        arm_foreground_copilot: bool | None = None,
+    ) -> PolicyDecision:
         if context is not None and not isinstance(context, Mapping):
             return self._record(
                 PolicyDecision(
@@ -1429,6 +1615,7 @@ class SafetyWallGate:
         surface: str = "browser",
         context: Mapping[str, Any] | None = None,
         arm_foreground_copilot: bool | None = None,
+        seat_id: str | None = None,
     ) -> PolicyDecision:
         return self.policy.evaluate(
             action,
@@ -1436,7 +1623,45 @@ class SafetyWallGate:
             surface=surface,
             context=context,
             arm_foreground_copilot=arm_foreground_copilot,
+            seat_id=seat_id,
         )
+
+    def get_seat_state(self, seat_id: str) -> SeatPauseState | None:
+        return self.policy.get_seat_state(seat_id)
+
+    def list_seat_states(self) -> dict[str, SeatPauseState]:
+        return self.policy.list_seat_states()
+
+    def get_seat_counts(self, seat_id: str) -> dict[str, int]:
+        return self.policy.get_seat_counts(seat_id)
+
+    def pause_seat(
+        self,
+        seat_id: str,
+        *,
+        reason: str = "",
+        hard_wall_id: str = "",
+        tier: str = ActionTier.TIER_B_HUMAN_CONFIRM.value,
+        rule_id: str = "MANUAL_SEAT_PAUSE",
+        decision: dict[str, Any] | None = None,
+    ) -> SeatPauseState:
+        return self.policy.pause_seat(
+            seat_id,
+            reason=reason,
+            hard_wall_id=hard_wall_id,
+            tier=tier,
+            rule_id=rule_id,
+            decision=decision,
+        )
+
+    def resume_seat(self, seat_id: str) -> SeatPauseState:
+        return self.policy.resume_seat(seat_id)
+
+    def abort_seat(self, seat_id: str, *, reason: str = "aborted") -> SeatPauseState:
+        return self.policy.abort_seat(seat_id, reason=reason)
+
+    def clear_seat_state(self, seat_id: str) -> None:
+        self.policy.clear_seat_state(seat_id)
 
     def enforce(
         self,
@@ -1464,11 +1689,18 @@ class SafetyWallGate:
         return validate_private_capture_path(path, repo_root=repo_root or self.policy.repo_root)
 
     def summary(self) -> dict[str, Any]:
+        seat_states = self.policy.list_seat_states()
         return {
             "immutable_hard_walls": list(FIVE_IMMUTABLE_HARD_WALLS),
             "input_purity_exit_code": INPUT_PURITY_EXIT_CODE,
             "kill_switch_engaged": self.policy.is_kill_switch_engaged(),
             "counts": self.policy.get_counts(),
+            "paused_seats": sorted(
+                sid for sid, st in seat_states.items() if st.status == "paused"
+            ),
+            "aborted_seats": sorted(
+                sid for sid, st in seat_states.items() if st.status == "aborted"
+            ),
         }
 
 

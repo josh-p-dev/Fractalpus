@@ -512,10 +512,81 @@ priv fn is_wildcard_glob(p: str) -> bool {
     p.contains("*") || p.contains("?") || p.contains("[") || p.contains("{")
 }
 
-priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>, str) fails { BusError } {
+priv fn apply_dry_role_layer(
+    brief_text: str,
+    level: str,
+    role: str,
+    repo_root: str,
+) -> str needs { std.sys.Fs } {
+    let norm_lvl_raw = to_ascii_lower(level.trim())
+    let norm_lvl = if norm_lvl_raw.is_empty() { "l2" } else { norm_lvl_raw }
+    let norm_role_raw = to_ascii_lower(role.trim())
+    let norm_role = if norm_role_raw.is_empty() { "worker" } else { norm_role_raw }
+    let root = if repo_root.trim().is_empty() { "." } else { repo_root.trim() }
+
+    let lvl_path = std.path.join(std.path.join(std.path.join(root, "pcp"), "levels"), "${norm_lvl}.md")
+    let lvl_part = match read_text_opt(lvl_path) {
+        .Some(txt) => {
+            let t = txt.trim()
+            if !t.is_empty() {
+                t.clone()
+            } else {
+                let u = to_ascii_upper(norm_lvl)
+                "## Level Contract: $u\nOperate strictly within $u scope, routing, and reporting rules."
+            }
+        },
+        .None => {
+            let u = to_ascii_upper(norm_lvl)
+            "## Level Contract: $u\nOperate strictly within $u scope, routing, and reporting rules."
+        },
+    }
+
+    let role_path = std.path.join(std.path.join(std.path.join(root, "pcp"), "roles"), "${norm_role}.md")
+    let role_part = match read_text_opt(role_path) {
+        .Some(txt) => {
+            let t = txt.trim()
+            if !t.is_empty() {
+                t.clone()
+            } else {
+                "## Role Contract: $norm_role\nExecute this shift in the `$norm_role` role with evidence-first precision."
+            }
+        },
+        .None => "## Role Contract: $norm_role\nExecute this shift in the `$norm_role` role with evidence-first precision.",
+    }
+
+    let header = "${lvl_part}\n\n${role_part}"
+    let body = brief_text.trim()
+    if body.is_empty() {
+        return "${header}\n"
+    }
+    let first_nl = (try body.find("\n")).ok()
+    match first_nl {
+        .Some(nl_idx) => {
+            let first_line_raw: view str = body[0u64..nl_idx]
+            let first_line = first_line_raw.trim()
+            if first_line.starts_with("/swarm") || first_line.starts_with("/goal") {
+                let rest_raw: view str = body[(nl_idx + 1u64)..body.len()]
+                let rest = rest_raw.trim()
+                if rest.is_empty() {
+                    return "${first_line}\n\n${header}\n"
+                }
+                return "${first_line}\n\n${header}\n\n${rest}\n"
+            }
+        },
+        .None => {
+            if body.starts_with("/swarm") || body.starts_with("/goal") {
+                return "${body}\n\n${header}\n"
+            }
+        },
+    }
+    "${header}\n\n${brief_text}"
+}
+
+priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>, str, bool) fails { BusError } {
     let spec = default_lane_spec()
     let sniper_files: Vec<str> = []
     let manifest_path: str = ""
+    let auto_role_layer = false
     let i = start_idx
     let n = args.len()
     while i < n {
@@ -583,6 +654,9 @@ priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>,
         } else if a == "--allow-l0-model" {
             spec.allow_l0 = true
             i += 1u64
+        } else if a == "--auto-role-layer" {
+            auto_role_layer = true
+            i += 1u64
         } else if a == "--worktree-pool" {
             spec.use_worktree_pool = true
             i += 1u64
@@ -603,12 +677,12 @@ priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>,
             fail BusError.InvalidInput { detail: "unknown or unsupported flag in launch: $a" }
         }
     }
-    (spec, sniper_files, manifest_path)
+    (spec, sniper_files, manifest_path, auto_role_layer)
 }
 
 pub fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let parsed_flags = try parse_lane_flags(args, 1u64)
-    let (base, _, manifest_path) = match parsed_flags {
+    let (base, _, manifest_path, auto_role_layer) = match parsed_flags {
         .Ok(v) => v,
         .Err(e) => {
             write_json_err(e)
@@ -636,6 +710,12 @@ pub fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
                     if l.registry_json.trim().is_empty() {
                         l.registry_json = base.registry_json.trim()
                     }
+                }
+            }
+            if auto_role_layer {
+                for l in mut lanes {
+                    let raw_b = resolve_effective_brief(l)?
+                    l.brief_text = apply_dry_role_layer(raw_b, l.level, l.role, l.repo_root)
                 }
             }
             validate_disjoint_manifest_globs(lanes)?
@@ -667,7 +747,7 @@ pub fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
 
 pub fn verb_launch_one(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let parsed_flags = try parse_lane_flags(args, 1u64)
-    let (spec, _, _) = match parsed_flags {
+    let (spec, _, _, auto_role_layer) = match parsed_flags {
         .Ok(v) => v,
         .Err(e) => {
             write_json_err(e)
@@ -678,6 +758,10 @@ pub fn verb_launch_one(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env,
     spec.ops_dir = eff_ops.clone()
     let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live, DiskSpace.Default } {
         try {
+            if auto_role_layer {
+                let raw_b = resolve_effective_brief(spec)?
+                spec.brief_text = apply_dry_role_layer(raw_b, spec.level, spec.role, spec.repo_root)
+            }
             let cfg = get_rpc_cfg(eff_ops)?
             let launched = launch_single_lane(cfg, spec)?
             let out = new_secure_obj()?
@@ -700,7 +784,7 @@ pub fn verb_launch_one(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env,
 
 pub fn verb_launch_sniper(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let parsed_flags = try parse_lane_flags(args, 1u64)
-    let (spec, sniper_files, _) = match parsed_flags {
+    let (spec, sniper_files, _, auto_role_layer) = match parsed_flags {
         .Ok(v) => v,
         .Err(e) => {
             write_json_err(e)
@@ -761,6 +845,10 @@ pub fn verb_launch_sniper(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.E
     let res: Result<bus_comms.envelope.JsonVal, BusError> = provide { bus_comms.connect_rpc.ConnectRpcTransport.Live, DiskSpace.Default } {
         try {
             check_sniper_limit(file_count, max_files)?
+            if auto_role_layer {
+                let raw_b = resolve_effective_brief(spec)?
+                spec.brief_text = apply_dry_role_layer(raw_b, spec.level, spec.role, spec.repo_root)
+            }
             let cfg = get_rpc_cfg(eff_ops)?
             let launched = launch_single_lane(cfg, spec)?
             let out = new_secure_obj()?

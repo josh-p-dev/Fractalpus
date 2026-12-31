@@ -18,18 +18,18 @@ performs deterministic transitive auto-retraction when a root claim is refuted:
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import tempfile
-from typing import Any
 import uuid
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.consolidation.supersession_graph import (
     BeliefSupersessionGraph,
@@ -54,6 +54,14 @@ class PoisonedBeliefError(RuntimeError):
 
 def _utc_now_iso() -> str:
     return format_utc_iso(datetime.now(timezone.utc))
+
+
+def _require_non_negative_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be a non-negative integer, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{field_name} must be >= 0, got {value}")
+    return value
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -199,18 +207,38 @@ class RetractionBlastReceiptV1:
         raw_retracted = data.get("retracted_claim_ids", ())
         if isinstance(raw_retracted, (str, bytes)) or not isinstance(raw_retracted, Sequence):
             raise ValueError("retracted_claim_ids must be a sequence of strings")
+        retracted_claim_ids = tuple(str(cid) for cid in raw_retracted)
+        retracted_count = _require_non_negative_int(data.get("retracted_count"), "retracted_count")
+        untouched_active_count = _require_non_negative_int(
+            data.get("untouched_active_count"), "untouched_active_count"
+        )
+        supersession_edges_recorded = _require_non_negative_int(
+            data.get("supersession_edges_recorded"), "supersession_edges_recorded"
+        )
+        cycles_encountered = _require_non_negative_int(
+            data.get("cycles_encountered"), "cycles_encountered"
+        )
+        if len(retracted_claim_ids) != retracted_count:
+            raise ValueError(
+                f"retracted_count ({retracted_count}) does not match "
+                f"len(retracted_claim_ids) ({len(retracted_claim_ids)})"
+            )
+        expiry_utc = _require_non_empty_str(data.get("expiry_utc"), "expiry_utc")
+        parse_iso8601_utc(expiry_utc, field_name="expiry_utc")
+        issued_at_utc = _require_non_empty_str(data.get("issued_at_utc"), "issued_at_utc")
+        parse_iso8601_utc(issued_at_utc, field_name="issued_at_utc")
         return cls(
             receipt_id=_require_non_empty_str(data.get("receipt_id"), "receipt_id"),
             root_claim_id=_require_non_empty_str(data.get("root_claim_id"), "root_claim_id"),
             refutation_evidence_digest=str(data.get("refutation_evidence_digest") or "").strip(),
             reason=_require_non_empty_str(data.get("reason"), "reason"),
-            expiry_utc=_require_non_empty_str(data.get("expiry_utc"), "expiry_utc"),
-            retracted_claim_ids=tuple(str(cid) for cid in raw_retracted),
-            retracted_count=int(data["retracted_count"]),
-            untouched_active_count=int(data["untouched_active_count"]),
-            supersession_edges_recorded=int(data["supersession_edges_recorded"]),
-            cycles_encountered=int(data["cycles_encountered"]),
-            issued_at_utc=_require_non_empty_str(data.get("issued_at_utc"), "issued_at_utc"),
+            expiry_utc=expiry_utc,
+            retracted_claim_ids=retracted_claim_ids,
+            retracted_count=retracted_count,
+            untouched_active_count=untouched_active_count,
+            supersession_edges_recorded=supersession_edges_recorded,
+            cycles_encountered=cycles_encountered,
+            issued_at_utc=issued_at_utc,
             signature_hmac_sha256=str(data.get("signature_hmac_sha256") or ""),
             schema_version=str(data.get("schema_version") or SCHEMA_VERSION_RECEIPT),
         )
@@ -520,6 +548,24 @@ class TransitiveAutoRetractionEngine:
         return node
 
     def verify_receipt(self, receipt: RetractionBlastReceiptV1) -> bool:
+        if not isinstance(receipt, RetractionBlastReceiptV1):
+            return False
+        try:
+            _require_non_empty_str(receipt.receipt_id, "receipt_id")
+            _require_non_empty_str(receipt.root_claim_id, "root_claim_id")
+            _require_non_empty_str(receipt.reason, "reason")
+            retracted_count = _require_non_negative_int(receipt.retracted_count, "retracted_count")
+            _require_non_negative_int(receipt.untouched_active_count, "untouched_active_count")
+            _require_non_negative_int(
+                receipt.supersession_edges_recorded, "supersession_edges_recorded"
+            )
+            _require_non_negative_int(receipt.cycles_encountered, "cycles_encountered")
+            if len(receipt.retracted_claim_ids) != retracted_count:
+                return False
+            parse_iso8601_utc(receipt.expiry_utc, field_name="expiry_utc")
+            parse_iso8601_utc(receipt.issued_at_utc, field_name="issued_at_utc")
+        except (TypeError, ValueError):
+            return False
         return receipt.verify_signature(self._hmac_key)
 
     def status(self) -> dict[str, Any]:
@@ -582,11 +628,11 @@ class TransitiveAutoRetractionEngine:
 
 
 __all__ = [
+    "DEFAULT_HMAC_KEY",
+    "SCHEMA_VERSION_RECEIPT",
     "BeliefDependencyGraph",
     "BeliefNode",
-    "DEFAULT_HMAC_KEY",
     "PoisonedBeliefError",
     "RetractionBlastReceiptV1",
-    "SCHEMA_VERSION_RECEIPT",
     "TransitiveAutoRetractionEngine",
 ]

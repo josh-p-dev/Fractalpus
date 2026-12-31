@@ -21,82 +21,76 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-DEFAULT_COMMANDS: frozenset[str] = frozenset(
+BUILTIN_ANTIGRAVITY_COMMANDS: frozenset[str] = frozenset(
     {
-        "astra-sniper",
-        "blood",
         "boost",
-        "borax-party",
         "browser",
-        "chief-of-staff",
         "compact",
-        "exorcise",
-        "fractalpus",
-        "fractalpus-feedback",
-        "gh-board",
-        "gh-portal",
-        "ghost-hands",
         "goal",
         "grill-me",
-        "guide",
-        "humanizer",
-        "init-org",
-        "jev",
-        "l0",
-        "l1",
-        "l2",
-        "l3",
         "learn",
-        "ops-delegate",
-        "pcp",
-        "peer-reviewer",
         "plan",
-        "podcast",
-        "pp",
-        "recover-intent",
-        "research-plan",
-        "rsi-loop",
         "schedule",
-        "setup-keys",
-        "shatter",
-        "shift-handoff",
-        "smartscripts",
-        "status",
-        "submit-feedback",
         "swarm",
         "teamwork",
-        "upgrade",
     }
 )
 
 
-def _load_commands() -> frozenset[str]:
-    """Optionally extend default command list from fractalpus.slash_command_format."""
+def discover_skill_commands(root: Path | None = None) -> frozenset[str]:
+    """Dynamically discover slash commands from ``skills/*/SKILL.md`` and ``fractalpus.slash_command_format``."""
+    discovered: set[str] = set()
+    roots = [REPO_ROOT]
+    if root is not None and root.resolve() != REPO_ROOT.resolve():
+        roots.append(root.resolve())
+
+    for base in roots:
+        skills_dir = base / "skills"
+        if skills_dir.is_dir():
+            for skill_md in skills_dir.glob("*/SKILL.md"):
+                if skill_md.is_file():
+                    discovered.add(skill_md.parent.name)
+
     try:
         from fractalpus import slash_command_format  # type: ignore[attr-defined]
     except ImportError:
-        return DEFAULT_COMMANDS
+        slash_command_format = None
 
-    for attr in ("SLASH_COMMANDS", "KNOWN_SLASH_COMMANDS", "CANONICAL_COMMANDS"):
-        candidate = getattr(slash_command_format, attr, None)
-        if isinstance(candidate, (set, frozenset, list, tuple)):
-            return DEFAULT_COMMANDS | frozenset(str(c).lstrip("/") for c in candidate if c)
-    return DEFAULT_COMMANDS
+    if slash_command_format is not None:
+        for attr in ("SLASH_COMMANDS", "KNOWN_SLASH_COMMANDS", "CANONICAL_COMMANDS"):
+            candidate = getattr(slash_command_format, attr, None)
+            if isinstance(candidate, (set, frozenset, list, tuple)):
+                discovered.update(str(c).lstrip("/") for c in candidate if c)
+
+    return frozenset(discovered)
 
 
-KNOWN_COMMANDS: frozenset[str] = _load_commands()
+def _load_commands(root: Path | None = None) -> frozenset[str]:
+    """Combine built-in Antigravity commands with dynamically discovered skills."""
+    return BUILTIN_ANTIGRAVITY_COMMANDS | discover_skill_commands(root)
 
-# Build regex matching bare /command outside paths, URLs, and filenames.
-_SORTED_CMDS = "|".join(re.escape(c) for c in sorted(KNOWN_COMMANDS, key=len, reverse=True))
-BARE_SLASH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.\-/\\])/(?P<cmd>{_SORTED_CMDS})(?![A-Za-z0-9_\-/])(?!\.[A-Za-z0-9])"
-)
+
+DEFAULT_COMMANDS: frozenset[str] = _load_commands()
+KNOWN_COMMANDS: frozenset[str] = DEFAULT_COMMANDS
+
+
+def _compile_bare_slash_re(commands: frozenset[str]) -> re.Pattern[str]:
+    sorted_cmds = "|".join(re.escape(c) for c in sorted(commands, key=len, reverse=True))
+    return re.compile(
+        rf"(?<![A-Za-z0-9_.\-/\\])/(?P<cmd>{sorted_cmds})(?![A-Za-z0-9_\-/])(?!\.[A-Za-z0-9])"
+    )
+
+
+# Build regex matching bare /command (including backticked `/command`) outside paths, URLs, and filenames.
+BARE_SLASH_RE = _compile_bare_slash_re(KNOWN_COMMANDS)
 
 # Mask patterns that are never invocable bare slash commands.
 URL_RE = re.compile(r"https?://\S+|ftp://\S+|file://\S+|mailto:\S+")
 CANONICAL_LINK_RE = re.compile(r"\[[^\]]*\]\(slashCommand;[^)]+\)")
 ALLOW_RE = re.compile(r"(?:#|<!--)\s*slash-command-gate:\s*allow")
 YAML_FRONTMATTER_NAME_RE = re.compile(r"^\s*name\s*:")
+FENCE_OPEN_RE = re.compile(r"^```([A-Za-z0-9_-]*)\s*$")
+PROMPT_FENCE_LANGS: frozenset[str] = frozenset({"", "text", "txt", "prompt", "markdown", "md"})
 
 SCAN_SUFFIXES: frozenset[str] = frozenset({".md", ".py", ".txt", ".json", ".yaml", ".yml"})
 SKIP_DIRS: frozenset[str] = frozenset(
@@ -125,7 +119,45 @@ def _is_excluded(rel_posix: str, excludes: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel_posix, pattern) for pattern in excludes)
 
 
-def scan_file(path: Path, root: Path | None = None) -> list[dict[str, Any]]:
+def _prompt_block_line_numbers(lines: list[str]) -> set[int]:
+    """Return 1-indexed line numbers inside Markdown copy-paste prompt fenced blocks."""
+    prompt_lines: set[int] = set()
+    in_fence = False
+    fence_lang = ""
+    buf_lines: list[tuple[int, str]] = []
+
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not in_fence:
+            m = FENCE_OPEN_RE.match(stripped)
+            if m:
+                in_fence = True
+                fence_lang = m.group(1).lower()
+                buf_lines = []
+        else:
+            if stripped == "```":
+                if fence_lang in PROMPT_FENCE_LANGS:
+                    body = "\n".join(text for _, text in buf_lines)
+                    is_diagram = (
+                        "└──" in body
+                        or "├──" in body
+                        or ("L0 (" in body and "-> L1 (" in body and "-> L2 (" in body)
+                    )
+                    if not is_diagram:
+                        prompt_lines.update(num for num, _ in buf_lines)
+                in_fence = False
+                fence_lang = ""
+                buf_lines = []
+            else:
+                buf_lines.append((lineno, line))
+    return prompt_lines
+
+
+def scan_file(
+    path: Path,
+    root: Path | None = None,
+    commands: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
     """Scan a single file and return a list of violation dicts."""
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
@@ -133,11 +165,19 @@ def scan_file(path: Path, root: Path | None = None) -> list[dict[str, Any]]:
         return []
 
     base_root = root if root is not None else REPO_ROOT
+    if commands is not None:
+        pattern = _compile_bare_slash_re(commands)
+    elif base_root.resolve() != REPO_ROOT.resolve():
+        pattern = _compile_bare_slash_re(_load_commands(base_root))
+    else:
+        pattern = BARE_SLASH_RE
+
     rel_path = _display_path(path, base_root)
     lines = source.splitlines()
     violations: list[dict[str, Any]] = []
 
     is_markdown = path.suffix.lower() == ".md"
+    prompt_lines = _prompt_block_line_numbers(lines) if is_markdown else set()
     in_frontmatter = False
 
     for lineno, line in enumerate(lines, start=1):
@@ -157,7 +197,8 @@ def scan_file(path: Path, root: Path | None = None) -> list[dict[str, Any]]:
             continue
 
         masked = _mask_safe_spans(line)
-        for match in BARE_SLASH_RE.finditer(masked):
+        in_prompt_block = lineno in prompt_lines
+        for match in pattern.finditer(masked):
             cmd = match.group("cmd")
             violations.append(
                 {
@@ -166,6 +207,7 @@ def scan_file(path: Path, root: Path | None = None) -> list[dict[str, Any]]:
                     "column": match.start() + 1,
                     "command": f"/{cmd}",
                     "suggested": f"[{cmd}](slashCommand;{cmd})",
+                    "in_prompt_block": in_prompt_block,
                     "message": (
                         f"bare '/{cmd}' should use canonical syntax "
                         f"'[{cmd}](slashCommand;{cmd})'"
@@ -266,6 +308,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Glob pattern (repeatable) matched against repo-relative POSIX paths to exclude.",
     )
     parser.add_argument(
+        "--prompt-blocks-only",
+        action="store_true",
+        help="Only report violations inside Markdown fenced copy-paste prompt blocks.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -286,9 +333,13 @@ def main(argv: list[str] | None = None) -> int:
         raw_files = _collect_default_files(root)
 
     files = _dedupe_and_filter(raw_files, root, excludes)
+    commands = _load_commands(root)
     violations: list[dict[str, Any]] = []
     for path in files:
-        violations.extend(scan_file(path, root=root))
+        violations.extend(scan_file(path, root=root, commands=commands))
+
+    if args.prompt_blocks_only:
+        violations = [v for v in violations if v.get("in_prompt_block")]
 
     receipt: dict[str, Any] = {
         "ok": len(violations) == 0,

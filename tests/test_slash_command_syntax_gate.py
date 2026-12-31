@@ -118,6 +118,85 @@ def test_exclude_glob_filters_targets(tmp_path: Path) -> None:
     assert payload["files_scanned"] == 1
 
 
+def test_dynamic_discovery_catches_flagship_and_synthetic_skills(tmp_path: Path) -> None:
+    synthetic_skill = tmp_path / "skills" / "quantum-leap" / "SKILL.md"
+    synthetic_skill.parent.mkdir(parents=True)
+    synthetic_skill.write_text(
+        "---\nname: quantum-leap\ndescription: Synthetic skill\n---\n"
+        "Use [quantum-leap](slashCommand;quantum-leap).\n",
+        encoding="utf-8",
+    )
+
+    doc = tmp_path / "PROMPT.md"
+    doc.write_text(
+        "Run /ambitionmaxx then /anti-monkey-paw, /brainstorm, /mega-plan, "
+        "/megaswarm, /ship, and /quantum-leap.\n",
+        encoding="utf-8",
+    )
+
+    proc = _run_gate("--root", str(tmp_path), "--paths", "PROMPT.md", "--json")
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    found_cmds = {v["command"] for v in payload["violations"]}
+    for expected in (
+        "/ambitionmaxx",
+        "/anti-monkey-paw",
+        "/brainstorm",
+        "/mega-plan",
+        "/megaswarm",
+        "/ship",
+        "/quantum-leap",
+    ):
+        assert expected in found_cmds, f"Expected dynamic discovery to catch {expected}, got {found_cmds}"
+
+
+def test_prompt_blocks_catch_bare_and_backticked_commands(tmp_path: Path) -> None:
+    doc = tmp_path / "GUIDE.md"
+    doc.write_text(
+        "Outside prose /ambitionmaxx reference.\n\n"
+        "```text\n"
+        "Run /brainstorm and `/mega-plan` before `/ship`.\n"
+        "```\n\n"
+        "```text\n"
+        "L0 (coordinator)\n"
+        "└── -> L1 (domain) -> L2 (feature) /megaswarm\n"
+        "```\n",
+        encoding="utf-8",
+    )
+
+    proc_all = _run_gate("--root", str(tmp_path), "--paths", "GUIDE.md", "--json")
+    assert proc_all.returncode == 1
+    payload_all = json.loads(proc_all.stdout)
+    by_cmd = {v["command"]: v for v in payload_all["violations"]}
+    assert by_cmd["/ambitionmaxx"]["in_prompt_block"] is False
+    assert by_cmd["/brainstorm"]["in_prompt_block"] is True
+    assert by_cmd["/mega-plan"]["in_prompt_block"] is True
+    assert by_cmd["/ship"]["in_prompt_block"] is True
+    assert by_cmd["/megaswarm"]["in_prompt_block"] is False
+
+    proc_prompts = _run_gate(
+        "--root", str(tmp_path), "--paths", "GUIDE.md", "--prompt-blocks-only", "--json"
+    )
+    assert proc_prompts.returncode == 1
+    payload_prompts = json.loads(proc_prompts.stdout)
+    prompt_cmds = {v["command"] for v in payload_prompts["violations"]}
+    assert prompt_cmds == {"/brainstorm", "/mega-plan", "/ship"}
+    assert all(v["in_prompt_block"] is True for v in payload_prompts["violations"])
+
+
+def test_readme_prompt_blocks_pass_gate_clean() -> None:
+    proc = _run_gate(
+        "--root", str(REPO_ROOT), "--paths", "README.md", "--prompt-blocks-only", "--json"
+    )
+    payload = json.loads(proc.stdout)
+    assert proc.returncode == 0, (
+        f"README.md copy-paste prompt blocks failed slash-command syntax gate:\n{proc.stdout}"
+    )
+    assert payload["ok"] is True
+    assert payload["violations"] == []
+
+
 def test_sc3_owned_repo_targets_pass_clean() -> None:
     proc = _run_gate(
         "--root",

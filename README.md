@@ -43,39 +43,58 @@
 **Existing Project (Brownfield — Full Vision to Shipped Reality):**
 
 ```text
+[fractalpus](slashCommand;fractalpus) [ambitionmaxx](slashCommand;ambitionmaxx) @prompt:AmbitionMaxx
+
 Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) in this repository (install the latest release wheel, run `fractalpus install --mode copy`, walk me through `fractalpus init` so I can pick my autonomy profile and feature toggles, and confirm `fractalpus doctor` passes).
 
 Once Fractalpus is live, do NOT jump straight into coding:
-1. Recover my real intent — inspect git history, docs, open issues, and prompt history ([recover-intent](slashCommand;recover-intent)), and fan out parallel read-only scouts to map what actually works end-to-end today vs. what is half-built, broken, or dead cruft.
-2. Interview me ([grill-me](slashCommand;grill-me)) — walk me through gaps, trade-offs, architecture, taste, and definition of "done" one question at a time until we are 100% aligned.
-3. Plan the roadmap — turn our aligned vision into an ordered GitHub Epic + strictly disjoint Sub-Issue roadmap where every milestone has real end-to-end verification (no mocks, no stubs, no theater).
-4. Build it to completion — execute in parallel across isolated worktrees (branch -> PR -> green CI -> merge -> fast-forward main), rotating shifts cleanly before context decays, until verified live. Pause only for logins, MFA, CAPTCHAs, payments, or major pivots.
+1. Phase 1 — Recover Intent & Repo Truth: Run [recover-intent](slashCommand;recover-intent) (plus optional [exorcise](slashCommand;exorcise) to purge legacy cruft, mock-tautologies, and artificial caps) and fan out parallel read-only scouts to map what actually works end-to-end today vs. what is half-built or broken.
+2. Phase 2 — Frontier Brainstorm & Frozen Plan: Run [brainstorm](slashCommand;brainstorm) for Box A+Z frontier unlocks, then [mega-plan](slashCommand;mega-plan) (emergent adaptive repo interview + parallel read-only scouts + cross-family `@skeptic` falsification + frozen strictly disjoint GitHub Epic & Sub-Issues with real end-to-end verification).
+3. Phase 3 — Parallel Swarm Execution: Run [megaswarm](slashCommand;megaswarm) (Blood S0 conflict-cone 0%-overlap proof + `#unlimited` disjoint parallel worktrees + stream-merge of green PRs), rotating shifts cleanly before context decays.
+4. Phase 4 — Hostile Audit & Ship: Run [anti-monkey-paw](slashCommand;anti-monkey-paw) (Two-Blade Code Monkey's Paw hostile audit) and [ship](slashCommand;ship) until verified live. Pause only for logins, MFA, CAPTCHAs, payments, or major pivots.
+```
+
+**New Project (Greenfield — Idea to Frontier Product):**
+
+```text
+[fractalpus](slashCommand;fractalpus) [ambitionmaxx](slashCommand;ambitionmaxx) @prompt:AmbitionMaxx
+
+Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) in this repository (`fractalpus install --mode copy`, walk me through `fractalpus init`, and verify `fractalpus doctor` passes).
+
+1. Run [brainstorm](slashCommand;brainstorm) to explore Box A+Z frontier unlocks for my idea.
+2. Run [mega-plan](slashCommand;mega-plan) to lock my exact vision, architecture, and definition of "done" into a frozen strictly disjoint GitHub Epic & Sub-Issue roadmap.
+3. Run [megaswarm](slashCommand;megaswarm) to build and verify every slice end-to-end in `#unlimited` parallel worktrees (branch -> PR -> green CI -> stream-merge).
+4. Run [anti-monkey-paw](slashCommand;anti-monkey-paw) for a hostile Two-Blade audit and [ship](slashCommand;ship) the finished product.
 ```
 
 **Optional Addendum — Tokenmaxxer / Ultra-Aggro Gearing:**
 
 ```text
-Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel fan-out, autopilot ON, auto-upgrade ON, release train ON, Ghost Hands ON) and place worktrees on a high-free-space drive if needed. Never invent artificial worker/tab/concurrency caps — govern fan-out strictly by disjoint file ownership and real system backpressure.
+Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel fan-out, autopilot ON, auto-upgrade ON, release train ON, Ghost Hands ON) and place worktrees on a high-free-space drive if needed. Anchor our ethos across compactions and shift handoffs with [pcp](slashCommand;pcp) @prompt:AmbitionMaxx. Never invent artificial worker, tab, or concurrency caps — govern fan-out strictly by disjoint file ownership and real system backpressure.
 ```
 
 **Optional Addendum — De-Sandbagging & Hyper-Aggressive Repo Exorcism:**
 
 ```text
-Run an aggressive [exorcise](slashCommand;exorcise) audit during Phase 1 before planning new work: push a safe git archive tag, then hunt down and purge legacy overly cautious caps, mock-tautologies, half-wired stubs, and obsolete rules/dogma left behind by prior AI runs so we build only what serves my real vision.
-```
-
-**New Project (Greenfield):**
-
-```text
-Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) in this repository (`fractalpus install --mode copy`, walk me through `fractalpus init`, and verify `fractalpus doctor` passes).
-Interview me with [grill-me](slashCommand;grill-me) to lock my exact vision, architecture, and definition of "done" before writing code.
-Turn our plan into a strictly disjoint GitHub Epic + Sub-Issue roadmap and build and verify it end-to-end in parallel worktrees (branch -> PR -> green CI -> merge).
+Run an aggressive [exorcise](slashCommand;exorcise) audit during Phase 1 before planning new work: push a safe git archive tag, then hunt down and purge legacy overly cautious caps, mock-tautologies, half-wired stubs, and obsolete rules/dogma left behind by prior AI runs. Follow up with [anti-monkey-paw](slashCommand;anti-monkey-paw) and [ambitionmaxx](slashCommand;ambitionmaxx) so we build only what serves my real frontier vision.
 ```
 
 **Daily Launch — One Command:**
 
 ```text
 [fractalpus](slashCommand;fractalpus) <what you want to build, fix, or ship>
+```
+
+**Quick 1-Liner Recipes:**
+
+```text
+[brainstorm](slashCommand;brainstorm) <explore Box A+Z frontier ideas before planning>
+[mega-plan](slashCommand;mega-plan) <interview + scouts + @skeptic + frozen disjoint GitHub Epic>
+[megaswarm](slashCommand;megaswarm) <0%-overlap Blood S0 proof + #unlimited parallel worktrees + stream-merge>
+[ship](slashCommand;ship) <verify live, release, and fast-forward main>
+[guide](slashCommand;guide) <self-aware feature compass for your live repo>
+[pp](slashCommand;pp) <browse, inject, or save reusable Prompt Vault entries>
+[pcp](slashCommand;pcp) @prompt:AmbitionMaxx <anchor ethos & role framing across compactions and shift handoffs>
 ```
 
 *Run [fractalpus](slashCommand;fractalpus) from any normal Antigravity chat to bootstrap a dedicated pinned project lead (`[L0]`) — it checks setup, recovers intent or interviews you if needed, and fans out parallel work.*
@@ -133,22 +152,36 @@ L0 Project Lead (strategy & ground-truth)
 
 ## Slash Commands
 
-Every `/` command adapts to your live project context and saves durable preferences via `fractalpus skill-config`. Featured highlights: **`/podcast`** turns your repo, git history, or swarm into a multi-host podcast or voice memo via modular SmartScripts and pluggable Local/Cloud TTS (Kokoro, OS native, Gemini, OpenAI, ElevenLabs), and **`/fractalpus-feedback` + `/submit-feedback`** make sharing downstream feedback effortless and privacy-safe.
+Every command adapts to your live project context and saves durable preferences via `fractalpus skill-config`. Featured highlights:
+
+- **Prompt Vault (`@prompt:AmbitionMaxx`, [pp](slashCommand;pp), [pcp](slashCommand;pcp)):** Inject curated frontier prompts or pin durable ethos/role context across compactions and shift handoffs.
+- **Self-Aware Feature Compass ([guide](slashCommand;guide)):** Inspects your live repository and recommends the exact Fractalpus skill, workflow, or organ for what you are trying to do next.
+- **Podcast Studio ([podcast](slashCommand;podcast)):** Turns your repo, git history, or swarm run into a multi-host podcast or voice memo via modular SmartScripts and pluggable Local/Cloud TTS (Kokoro, OS native, Gemini, OpenAI, ElevenLabs).
+- **Privacy-Safe Feedback ([fractalpus-feedback](slashCommand;fractalpus-feedback) + [submit-feedback](slashCommand;submit-feedback)):** Makes sharing redacted downstream feedback effortless and 100% opt-in.
 
 | Command | What It Does |
 | :--- | :--- |
-| `/fractalpus` | Start a dedicated pinned `[L0]` project lead from any normal chat (handles setup, intent recovery, alignment, and parallel fan-out) |
-| `/fractalpus-feedback` | Run an emergent adaptive feedback interview, collect optional OS/system specs, and write a redacted local draft + Redaction Audit preview under `.ops/feedback/` (zero external sends) |
-| `/submit-feedback` | Review a local `.ops/feedback/` draft and, only after you type the exact verbatim consent phrase, post it publicly to `josh-p-dev/Fractalpus` GitHub Discussions (with automatic Issue fallback) |
-| `/ghost-hands` | Control desktop apps or parallel browsers with Hybrid Read / Hardware Write Ghost Hands (auto-pauses for logins, MFA, CAPTCHAs, payments, or destructive actions) |
-| `/podcast` | Turn your repo, git history, swarm run, or topic into a multi-host podcast or voice memo via modular SmartScripts + Local/Cloud TTS |
-| `/init-org` | Set up Fractalpus in a repository with an autonomy profile and feature toggles |
-| `/status` | One-tap plain-English health, active work, open PRs, blockers, and disk/worktree summary |
-| `/upgrade` | Check your installed version, upgrade cleanly, and verify `fractalpus doctor` passes |
-| `/setup-keys` | Configure optional OpenRouter and Jev API keys securely without echoing secrets |
-| `/recover-intent` | Recover original project goals from repo history and map real gaps against live code |
-| `/exorcise` | Audit a repository to separate real safety invariants from outdated cruft and dead rules |
-| `/smartscripts` | Create, inspect, and run SHA-256-sealed reusable deterministic + AI SmartScripts v2 workflows |
+| [fractalpus](slashCommand;fractalpus) | Start a dedicated pinned `[L0]` project lead from any normal chat (handles setup, intent recovery, alignment, and parallel fan-out) |
+| [ambitionmaxx](slashCommand;ambitionmaxx) | Engage maximum-ambition frontier engineering ethos and de-sandbagged execution standards |
+| [brainstorm](slashCommand;brainstorm) | Explore Box A+Z frontier unlocks, high-leverage ideas, and architectural trade-offs before locking a plan |
+| [mega-plan](slashCommand;mega-plan) | Run an emergent adaptive repo interview + parallel read-only scouts + cross-family `@skeptic` falsification + frozen strictly disjoint GitHub Epic & Sub-Issues |
+| [megaswarm](slashCommand;megaswarm) | Execute a frozen plan with Blood S0 conflict-cone 0%-overlap proof, `#unlimited` disjoint parallel worktrees, and stream-merge of green PRs |
+| [anti-monkey-paw](slashCommand;anti-monkey-paw) | Run a Two-Blade Code Monkey's Paw hostile audit to catch shortcuts, mock-tautologies, and subtle regressions before shipping |
+| [ship](slashCommand;ship) | Run end-to-end verification, land green PRs, release cleanly, and fast-forward `main` |
+| [guide](slashCommand;guide) | Self-aware feature compass that inspects your live repo and surfaces the right Fractalpus command or workflow |
+| [pp](slashCommand;pp) | Browse, inject, or save reusable Prompt Vault entries (e.g. `@prompt:AmbitionMaxx`) |
+| [pcp](slashCommand;pcp) | Pin and re-anchor Persistent Context Prompts (`@prompt:AmbitionMaxx`, role frames, ethos) across compactions and shift handoffs |
+| [recover-intent](slashCommand;recover-intent) | Recover original project goals from repo history and map real gaps against live code |
+| [exorcise](slashCommand;exorcise) | Audit a repository to separate real safety invariants from outdated cruft, artificial caps, and dead rules |
+| [ghost-hands](slashCommand;ghost-hands) | Control desktop apps or parallel browsers with Hybrid Read / Hardware Write Ghost Hands (auto-pauses for logins, MFA, CAPTCHAs, payments, or destructive actions) |
+| [podcast](slashCommand;podcast) | Turn your repo, git history, swarm run, or topic into a multi-host podcast or voice memo via modular SmartScripts + Local/Cloud TTS |
+| [smartscripts](slashCommand;smartscripts) | Create, inspect, and run SHA-256-sealed reusable deterministic + AI SmartScripts v2 workflows |
+| [init-org](slashCommand;init-org) | Set up Fractalpus in a repository with an autonomy profile and feature toggles |
+| [status](slashCommand;status) | One-tap plain-English health, active work, open PRs, blockers, and disk/worktree summary |
+| [upgrade](slashCommand;upgrade) | Check your installed version, upgrade cleanly, and verify `fractalpus doctor` passes |
+| [setup-keys](slashCommand;setup-keys) | Configure optional OpenRouter and Jev API keys securely without echoing secrets |
+| [fractalpus-feedback](slashCommand;fractalpus-feedback) | Run an emergent adaptive feedback interview, collect optional OS/system specs, and write a redacted local draft + Redaction Audit preview under `.ops/feedback/` (zero external sends) |
+| [submit-feedback](slashCommand;submit-feedback) | Review a local `.ops/feedback/` draft and, only after you type the exact verbatim consent phrase, post it publicly to `josh-p-dev/Fractalpus` GitHub Discussions (with automatic Issue fallback) |
 
 ---
 

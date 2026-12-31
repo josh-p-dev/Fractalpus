@@ -99,6 +99,142 @@ test "duplicate node id is rejected" {
     }
 }
 
+test "empty dag succeeds with empty order and waves" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-empty"
+            nodes: []
+        }
+        let resp = resolve_dag_topo(req)
+        assert(resp.ok)
+        assert(resp.topo_order.len() == 0)
+        assert(resp.waves.len() == 0)
+        assert(resp.node_dep_hashes.len() == 0)
+        assert(resp.plan_dep_hash.len() == 16)
+    }
+}
+
+test "single node dag succeeds with one wave" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-single"
+            nodes: [
+                make_node("only", "noop", [], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        assert(resp.ok)
+        assert(resp.topo_order.len() == 1)
+        assert(resp.topo_order[0] == "only")
+        assert(resp.waves.len() == 1)
+        assert(resp.waves[0].len() == 1)
+        assert(resp.waves[0][0] == "only")
+        assert(resp.node_dep_hashes.len() == 1)
+        assert(resp.node_dep_hashes[0].dep_hash.len() == 16)
+        assert(resp.plan_dep_hash.len() == 16)
+    }
+}
+
+test "self-loop is rejected as CYCLE_DETECTED" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-self-loop"
+            nodes: [
+                make_node("a", "noop", ["a"], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        assert(!resp.ok)
+        assert(resp.error_code == "CYCLE_DETECTED")
+    }
+}
+
+test "3-node cycle is rejected as CYCLE_DETECTED" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-3-cycle"
+            nodes: [
+                make_node("a", "noop", ["c"], "{}")
+                make_node("b", "noop", ["a"], "{}")
+                make_node("c", "noop", ["b"], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        assert(!resp.ok)
+        assert(resp.error_code == "CYCLE_DETECTED")
+    }
+}
+
+test "disconnected components produce parallel waves" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-disconnected"
+            nodes: [
+                make_node("a", "noop", [], "{}")
+                make_node("b", "noop", ["a"], "{}")
+                make_node("c", "noop", [], "{}")
+                make_node("d", "noop", ["c"], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        assert(resp.ok)
+        assert(resp.topo_order.len() == 4)
+        assert(resp.waves.len() == 2)
+        assert(resp.waves[0].len() == 2)
+        assert(resp.waves[0][0] == "a")
+        assert(resp.waves[0][1] == "c")
+        assert(resp.waves[1].len() == 2)
+        assert(resp.waves[1][0] == "b")
+        assert(resp.waves[1][1] == "d")
+    }
+}
+
+test "duplicate dependency edges do not inflate indegree" {
+    provide { std.sys.Host } {
+        let req = DagTopoRequest {
+            plan_id: "plan-dup-edge"
+            nodes: [
+                make_node("a", "noop", [], "{}")
+                make_node("b", "noop", ["a", "a"], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        assert(resp.ok)
+        assert(resp.topo_order.len() == 2)
+        assert(resp.topo_order[0] == "a")
+        assert(resp.topo_order[1] == "b")
+        assert(resp.waves.len() == 2)
+        assert(resp.waves[0].len() == 1)
+        assert(resp.waves[0][0] == "a")
+        assert(resp.waves[1].len() == 1)
+        assert(resp.waves[1][0] == "b")
+    }
+}
+
+test "empty and whitespace dependency ids are rejected" {
+    provide { std.sys.Host } {
+        let req_empty = DagTopoRequest {
+            plan_id: "plan-empty-dep"
+            nodes: [
+                make_node("a", "noop", [""], "{}")
+            ]
+        }
+        let resp_empty = resolve_dag_topo(req_empty)
+        assert(!resp_empty.ok)
+        assert(resp_empty.error_code == "EMPTY_DEPENDENCY_ID")
+
+        let req_ws = DagTopoRequest {
+            plan_id: "plan-ws-dep"
+            nodes: [
+                make_node("a", "noop", ["   "], "{}")
+            ]
+        }
+        let resp_ws = resolve_dag_topo(req_ws)
+        assert(!resp_ws.ok)
+        assert(resp_ws.error_code == "EMPTY_DEPENDENCY_ID")
+    }
+}
+
 test "motif crystallization scores sorts and truncates top-k" {
     provide { std.sys.Host } {
         let req = CrystallizeRequest {

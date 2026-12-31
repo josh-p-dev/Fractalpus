@@ -10,6 +10,7 @@ import sys
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.bus.launch_cells.context_binding import compact_capability_hints_header
 from fractalpus.bus.launch_cells.worktree_and_gh import (
     validate_sniper_files_for_root,
 )
@@ -46,9 +47,9 @@ def prepare_launch_one_context(
             args.title = lf._default_l0_title(getattr(args, "goal", None))
     else:
         if not raw_slot_in:
-            raise ValueError("--slot is required for launch-one (unless --level L0).")
+            raise ValueError("Missing --slot: pass --slot <name> (or --level L0 to default to 'l0').")
         if not raw_title_in:
-            raise ValueError("--title is required for launch-one (unless --level L0).")
+            raise ValueError("Missing --title: pass --title \"<summary>\" (or --level L0 to default from --goal).")
 
     pool_disabled = lf._is_worktree_pool_disabled(args)
     lane_pool_plan = lf._resolve_lane_worktree_pool(
@@ -131,7 +132,7 @@ def prepare_launch_one_context(
                 parent_cid=cli_parent_cid or ob._resolve_env_parent_cid(),
             )
         else:
-            raise ValueError("Either --brief-file or --handoff-from-cid is required for launch-one.")
+            raise ValueError("Missing brief input: pass --brief-file <path> or --handoff-from-cid <cid> (or --level L0 to auto-bootstrap).")
     else:
         brief_text = pathlib.Path(brief_file_str).read_text(encoding="utf-8") if brief_file_str else ""
 
@@ -218,20 +219,21 @@ def prepare_launch_one_context(
     retire_old_cid = str(getattr(args, "retire_old_cid", "") or "").strip()
     if retire_old_cid and norm_bus_lvl != "l0":
         print(
-            json.dumps({"error": "--retire-old-cid is strictly restricted to L0 shift rotations (--level L0)."}),
+            json.dumps({"error": "Invalid --retire-old-cid: only allowed for L0 shift rotations; pass --level L0 or omit --retire-old-cid."}),
             file=sys.stderr,
             flush=True,
         )
         return {"exit_code": 2}
     if args.allow_l0_model and norm_bus_lvl != "l0":
-        raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
+        raise ValueError("Invalid --allow-l0-model: only allowed for L0 shift rotations; pass --level L0 or omit --allow-l0-model.")
     raw_goal_arg = getattr(args, "goal", None)
     if raw_goal_arg is not None and raw_goal_arg is not False and norm_bus_lvl != "l0":
-        raise ValueError("--goal is strictly restricted to L0 conversations (--level L0).")
+        raise ValueError("Invalid --goal: only allowed for L0 conversations; pass --level L0 or omit --goal.")
 
     if bool(getattr(args, "auto_role_layer", False)):
         brief_text = ob.build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
     cap_header = ob._format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
+    cap_header = compact_capability_hints_header(cap_header)
     if cap_header:
         brief_text = lf.prepend_preserving_leading_slash_command(cap_header, brief_text)
     is_coord_one = lf._is_coordinator_lane(norm_bus_lvl, pcp_role)
@@ -286,6 +288,8 @@ def prepare_launch_one_context(
     raw_issue = str(args.issue or "").strip()
     if standalone_issue and not raw_issue:
         raw_issue = standalone_issue
+    if is_sniper and raw_issue and not raw_epic and not parent_issue_val and not standalone_issue:
+        standalone_issue = raw_issue
     epic_val = raw_epic or parent_issue_val or standalone_issue
     is_l3 = norm_bus_lvl == "l3"
     is_no_gh = bool(getattr(args, "no_gh_issue", False) or ((not is_l3) and parent_issue_val and not raw_issue))

@@ -13,6 +13,79 @@ from typing import Any
 from fractalpus.bus.launch_cells import launch_facade as _lf
 from fractalpus.slash_command_format import parse_leading_slash_command
 
+_EPHEMERAL_SMARTSCRIPT_NAMES = frozenset({
+    "active_do.pin",
+    "canary_queue",
+    "composable_registry",
+    "crystallizer_cursor",
+    "pending_pre_invocation_notices",
+    "registry",
+})
+_EPHEMERAL_SMARTSCRIPT_SUBSTRINGS = (
+    "-worktrees-",
+    "-wt-",
+    "-d-wt_",
+    "fractalpus-worktrees",
+)
+_EPHEMERAL_SMARTSCRIPT_SUFFIXES = (".pin", ".smartscript", ".portal")
+_EPHEMERAL_HEX_SUFFIX_RE = re.compile(r"-[0-9a-f]{8,}$")
+
+
+def is_ephemeral_smartscript_name(name: str) -> bool:
+    """Return True for ephemeral, hashed, worktree-scoped, or internal-state SmartScript names."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return True
+    if low in _EPHEMERAL_SMARTSCRIPT_NAMES:
+        return True
+    if low.endswith(_EPHEMERAL_SMARTSCRIPT_SUFFIXES):
+        return True
+    if any(slug in low for slug in _EPHEMERAL_SMARTSCRIPT_SUBSTRINGS):
+        return True
+    return bool(_EPHEMERAL_HEX_SUFFIX_RE.search(low))
+
+
+def compact_capability_hints_header(header: str, *, max_smartscripts: int = 12) -> str:
+    """Filter ephemeral/hashed SmartScripts from capability hints header lines."""
+    if not header:
+        return header
+    out_lines: list[str] = []
+    for line in header.splitlines():
+        stripped = line.strip()
+        is_sm_line = (
+            stripped.startswith(("- SmartScripts active", "SmartScripts active"))
+            or "SmartScripts active (" in stripped
+        )
+        if is_sm_line and ":" in line:
+            _, after_colon = line.split(":", 1)
+            clean_names: list[str] = []
+            seen: set[str] = set()
+            for raw_item in after_colon.split(","):
+                item = raw_item.strip()
+                if not item or is_ephemeral_smartscript_name(item):
+                    continue
+                key = item.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                clean_names.append(item)
+            if not clean_names or max_smartscripts <= 0:
+                continue
+            total = len(clean_names)
+            if total <= max_smartscripts:
+                out_lines.append(
+                    f"- SmartScripts active ({total} core): {', '.join(clean_names)}"
+                )
+            else:
+                shown = clean_names[:max_smartscripts]
+                more = total - max_smartscripts
+                out_lines.append(
+                    f"- SmartScripts active ({total} core): {', '.join(shown)} (+{more} more)"
+                )
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
+
 
 def _build_smartscripts_cheat_card(
     resolved_cwd: pathlib.Path | None,
@@ -58,7 +131,7 @@ def _build_smartscripts_cheat_card(
             skill_id = str(
                 entry.get("skill_id") or entry.get("id") or entry.get("name") or ""
             ).strip()
-            if not skill_id or skill_id in seen_ids:
+            if not skill_id or skill_id in seen_ids or is_ephemeral_smartscript_name(skill_id):
                 continue
 
             health_val = entry.get("health_state")
@@ -426,6 +499,16 @@ def _bind_pre_dispatch_context(
                 meta["smartscripts_cheat_card_skills"] = sm_skill_ids
 
     bound_prompt = prompt_text
+    if sections:
+        deduped_sections: list[str] = []
+        seen_blocks: set[str] = set()
+        for sec in sections:
+            norm_sec = sec.strip()
+            if not norm_sec or norm_sec in seen_blocks:
+                continue
+            seen_blocks.add(norm_sec)
+            deduped_sections.append(norm_sec)
+        sections = deduped_sections
     if sections:
         raw_sections_text = "\n\n".join(sections)
         membrane_input = raw_sections_text

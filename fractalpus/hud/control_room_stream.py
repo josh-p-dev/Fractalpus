@@ -178,32 +178,41 @@ def _resolve_ops_dirs(
     return deduped
 
 
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def _read_json_file(path: Path) -> tuple[Any | None, str | None]:
     try:
         raw = path.read_text(encoding="utf-8")
-        return json.loads(raw), None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return json.loads(raw, parse_constant=_reject_non_finite_constant), None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return None, f"{type(exc).__name__}: {exc}"
 
 
 def _read_jsonl_file(path: Path) -> tuple[list[dict[str, Any]], str | None]:
     rows: list[dict[str, Any]] = []
+    errors: list[str] = []
     try:
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         return rows, f"{type(exc).__name__}: {exc}"
 
-    for line in raw.splitlines():
+    for line_no, line in enumerate(raw.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
         try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError:
+            parsed = json.loads(stripped, parse_constant=_reject_non_finite_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
+            errors.append(f"line {line_no}: {type(exc).__name__}: {exc}")
             continue
         if isinstance(parsed, dict):
             rows.append(parsed)
-    return rows, None
+        else:
+            errors.append(f"line {line_no}: expected JSON object, got {type(parsed).__name__}")
+    err_summary = "; ".join(errors) if errors else None
+    return rows, err_summary
 
 
 def _is_valid_shift_card(path: Path, data: Any) -> bool:
@@ -739,10 +748,10 @@ def collect_control_room_snapshot(
             rows, err = _read_jsonl_file(alert_path)
             if err is not None:
                 sources["alerts"]["errors"].append(f"{alert_path.name}: {err}")
-                continue
-            for row in rows:
-                alerts.append(_normalize_alert(row, source=str(alert_path)))
-            sources["alerts"]["status"] = "available"
+            if rows or err is None:
+                for row in rows:
+                    alerts.append(_normalize_alert(row, source=str(alert_path)))
+                sources["alerts"]["status"] = "available"
 
         inbox_dir = ops_dir / "bus_inbox"
         if inbox_dir.is_dir():
@@ -767,10 +776,10 @@ def collect_control_room_snapshot(
                     rows, err = _read_jsonl_file(msg_path)
                     if err is not None:
                         sources["alerts"]["errors"].append(f"{msg_path.name}: {err}")
-                        continue
-                    for row in rows:
-                        alerts.append(_normalize_alert(row, source=str(msg_path)))
-                    sources["alerts"]["status"] = "available"
+                    if rows or err is None:
+                        for row in rows:
+                            alerts.append(_normalize_alert(row, source=str(msg_path)))
+                        sources["alerts"]["status"] = "available"
     sources["alerts"]["count"] = len(alerts)
 
     # Filter archived cards unless include_archived=True or needed for active parent hierarchy.
@@ -958,6 +967,8 @@ def _iter_tree_agents(nodes: Sequence[dict[str, Any]], depth: int = 0) -> Iterat
 
 
 def _events_from_snapshot(snapshot: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    if not isinstance(snapshot, dict):
+        raise TypeError(f"snapshot must be a dict, got {type(snapshot).__name__}")
     schema_version = snapshot.get("schema_version", SCHEMA_VERSION)
     timestamp_utc = snapshot.get("timestamp_utc") or _utc_now_iso()
 
@@ -1041,7 +1052,7 @@ def stream_control_room_events(
 def format_control_room_jsonl(snapshot: dict[str, Any]) -> str:
     """Serialize a Control Room snapshot into newline-delimited JSON events."""
     return "\n".join(
-        json.dumps(event, separators=(",", ":"), ensure_ascii=False)
+        json.dumps(event, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         for event in _events_from_snapshot(snapshot)
     )
 

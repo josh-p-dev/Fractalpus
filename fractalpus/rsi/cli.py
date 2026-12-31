@@ -294,6 +294,7 @@ def _handle_status(args: argparse.Namespace) -> int:
         "lineage": _count_jsonl_lines(rsi_dir / "lineage.jsonl"),
         "snapshots": _count_jsonl_lines(rsi_dir / "wave_snapshots.jsonl"),
         "retire_queue": _count_jsonl_lines(rsi_dir / "retire_queue.jsonl"),
+        "causal_chains": _count_jsonl_lines(rsi_dir / "causal_chains.jsonl"),
     }
     payload = {
         "ok": True,
@@ -2225,6 +2226,158 @@ def _handle_proof(args: argparse.Namespace) -> int:
     return EXIT_OK if ok else EXIT_FAILURE
 
 
+def _handle_record_chain(args: argparse.Namespace) -> int:
+    from .causal_chain_collector import record_real_causal_chain_receipt
+
+    ops_dir = _resolve_ops_dir(args.repo_root, args.ops_dir)
+    raw_payload: dict[str, Any]
+    if args.receipt_file:
+        receipt_path = Path(args.receipt_file)
+        if not receipt_path.is_file():
+            payload = {
+                "ok": False,
+                "command": "record-chain",
+                "error": "invalid_args",
+                "reason": f"receipt file not found: {receipt_path}",
+            }
+            _emit_output(
+                payload,
+                as_json=args.json,
+                text=payload["reason"],
+                stream=sys.stderr if not args.json else sys.stdout,
+            )
+            return EXIT_BAD_ARGS
+        try:
+            loaded = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            payload = {
+                "ok": False,
+                "command": "record-chain",
+                "error": "invalid_receipt_json",
+                "reason": str(exc),
+            }
+            _emit_output(
+                payload,
+                as_json=args.json,
+                text=payload["reason"],
+                stream=sys.stderr if not args.json else sys.stdout,
+            )
+            return EXIT_BAD_ARGS
+        if not isinstance(loaded, dict):
+            payload = {
+                "ok": False,
+                "command": "record-chain",
+                "error": "invalid_receipt_json",
+                "reason": "receipt JSON must be an object",
+            }
+            _emit_output(
+                payload,
+                as_json=args.json,
+                text=payload["reason"],
+                stream=sys.stderr if not args.json else sys.stdout,
+            )
+            return EXIT_BAD_ARGS
+        raw_payload = loaded
+    elif args.receipt_json:
+        try:
+            loaded = json.loads(args.receipt_json)
+        except json.JSONDecodeError as exc:
+            payload = {
+                "ok": False,
+                "command": "record-chain",
+                "error": "invalid_receipt_json",
+                "reason": str(exc),
+            }
+            _emit_output(
+                payload,
+                as_json=args.json,
+                text=payload["reason"],
+                stream=sys.stderr if not args.json else sys.stdout,
+            )
+            return EXIT_BAD_ARGS
+        if not isinstance(loaded, dict):
+            payload = {
+                "ok": False,
+                "command": "record-chain",
+                "error": "invalid_receipt_json",
+                "reason": "receipt JSON must be an object",
+            }
+            _emit_output(
+                payload,
+                as_json=args.json,
+                text=payload["reason"],
+                stream=sys.stderr if not args.json else sys.stdout,
+            )
+            return EXIT_BAD_ARGS
+        raw_payload = loaded
+    else:
+        payload = {
+            "ok": False,
+            "command": "record-chain",
+            "error": "invalid_args",
+            "reason": "one of --receipt-file or --receipt-json is required",
+        }
+        _emit_output(
+            payload,
+            as_json=args.json,
+            text=payload["reason"],
+            stream=sys.stderr if not args.json else sys.stdout,
+        )
+        return EXIT_BAD_ARGS
+
+    try:
+        recorded = record_real_causal_chain_receipt(
+            Path(args.repo_root),
+            evidence_id=raw_payload.get("evidence_id", ""),
+            normalized_root_cause=raw_payload.get("normalized_root_cause", ""),
+            pre_fix_baseline=raw_payload.get("pre_fix_baseline"),  # type: ignore[arg-type]
+            disjoint_fix_pr=raw_payload.get("disjoint_fix_pr"),  # type: ignore[arg-type]
+            ci_green=raw_payload.get("ci_green"),  # type: ignore[arg-type]
+            post_fix_replay=raw_payload.get("post_fix_replay"),  # type: ignore[arg-type]
+            independent_regression_check=raw_payload.get("independent_regression_check"),  # type: ignore[arg-type]
+            ops_dir=ops_dir,
+            status=str(raw_payload.get("status") or "resolved"),
+            source=str(raw_payload.get("source") or "live_incident"),
+            recorded_utc=raw_payload.get("recorded_utc"),
+            valid_to=raw_payload.get("valid_to"),
+            extra=raw_payload.get("extra"),
+            synthetic=bool(raw_payload.get("synthetic", False)),
+            injected=bool(raw_payload.get("injected", False)),
+            resurrected_from_expired=bool(raw_payload.get("resurrected_from_expired", False)),
+            rejected_only=bool(raw_payload.get("rejected_only", False)),
+            graveyard_only=bool(raw_payload.get("graveyard_only", False)),
+            superseded_by=raw_payload.get("superseded_by"),
+        )
+    except ValueError as exc:
+        payload = {
+            "ok": False,
+            "command": "record-chain",
+            "error": "receipt_rejected",
+            "reason": str(exc),
+        }
+        _emit_output(
+            payload,
+            as_json=args.json,
+            text=f"record-chain rejected: {exc}",
+            stream=sys.stderr if not args.json else sys.stdout,
+        )
+        return EXIT_FAILURE
+
+    payload = {
+        "ok": True,
+        "command": "record-chain",
+        "evidence_id": recorded["evidence_id"],
+        "normalized_root_cause": recorded["normalized_root_cause"],
+        "record": recorded,
+    }
+    _emit_output(
+        payload,
+        as_json=args.json,
+        text=f"record-chain ok | evidence_id={recorded['evidence_id']}",
+    )
+    return EXIT_OK
+
+
 def _handle_organs(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root)
     if args.ops_dir is not None:
@@ -2390,6 +2543,17 @@ def _build_parser() -> _RsiArgumentParser:
     p_proof.add_argument("--heartbeat-interval", type=float, default=30.0)
     p_proof.add_argument("--json", action="store_true")
     p_proof.set_defaults(handler=_handle_proof)
+
+    p_record_chain = sub.add_parser(
+        "record-chain",
+        help="Validate and append a real 5-rung scar causal-chain receipt to .ops/rsi/causal_chains.jsonl.",
+    )
+    p_record_chain.add_argument("--repo-root", default=".")
+    p_record_chain.add_argument("--ops-dir", default=None)
+    p_record_chain.add_argument("--receipt-file", default=None)
+    p_record_chain.add_argument("--receipt-json", default=None)
+    p_record_chain.add_argument("--json", action="store_true")
+    p_record_chain.set_defaults(handler=_handle_record_chain)
 
     return parser
 

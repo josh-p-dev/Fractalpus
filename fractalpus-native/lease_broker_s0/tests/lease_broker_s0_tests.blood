@@ -279,3 +279,250 @@ test "cli version flag and invalid json fail closed" {
         test_cli_live_entrypoint()
     }
 }
+
+test "exclusive lease contention across file dir and glob with priority" {
+    provide { std.sys.Host } {
+        let requested: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "agent-alpha"
+                globs: ["src/shared/core.py"]
+                lease_id: .Some("L-alpha")
+                priority: .Some(10i64)
+            }
+            LeaseInput {
+                holder_cid: "agent-beta"
+                globs: ["src/shared/core.py"]
+                lease_id: .Some("L-beta")
+                priority: .Some(5i64)
+            }
+            LeaseInput {
+                holder_cid: "agent-gamma"
+                globs: ["src/shared/"]
+                lease_id: .Some("L-gamma")
+                priority: .Some(1i64)
+            }
+            LeaseInput {
+                holder_cid: "agent-delta"
+                globs: ["src/shared/*.py"]
+                lease_id: .Some("L-delta")
+                priority: .Some(20i64)
+            }
+        ]
+        let resp = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .None
+            requested_leases: .Some(requested)
+            case_insensitive: .Some(false)
+        })
+        assert(!resp.ok)
+        assert(resp.requested_count == 4)
+        assert(resp.granted_count == 1)
+        assert(resp.active_lease_count == 1)
+        assert(resp.conflict_count == 3)
+        assert(resp.granted[0].holder_cid == "agent-alpha")
+        assert(resp.granted[0].lease_id == "L-alpha")
+
+        assert(resp.conflicts[0].requester_cid == "agent-beta")
+        assert(resp.conflicts[0].conflicting_holder_cid == "agent-alpha")
+        assert(resp.conflicts[0].conflict_kind == "exact")
+        assert(resp.conflicts[0].witness_path == "src/shared/core.py")
+
+        assert(resp.conflicts[1].requester_cid == "agent-gamma")
+        assert(resp.conflicts[1].conflicting_holder_cid == "agent-alpha")
+        assert(resp.conflicts[1].conflict_kind == "prefix")
+        assert(resp.conflicts[1].witness_path == "src/shared/core.py")
+
+        assert(resp.conflicts[2].requester_cid == "agent-delta")
+        assert(resp.conflicts[2].conflicting_holder_cid == "agent-alpha")
+        assert(resp.conflicts[2].conflict_kind == "wildcard")
+        assert(resp.conflicts[2].witness_path == "src/shared/core.py")
+    }
+}
+
+test "release reclamation allows blocked contenders and unknown holder is noop" {
+    provide { std.sys.Host } {
+        let active: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "holder-a"
+                globs: ["src/exact.py", "src/dir/", "src/wild/*.py"]
+                lease_id: .Some("LA")
+                priority: .Some(1i64)
+            }
+            LeaseInput {
+                holder_cid: "holder-b"
+                globs: ["src/keep.py"]
+                lease_id: .Some("LB")
+                priority: .Some(2i64)
+            }
+        ]
+
+        // Unknown holder release leaves all active leases intact.
+        let r_unknown = release_leases(ReleaseRequest {
+            op: .Some("release")
+            active_leases: .Some(active.clone())
+            holder_cid: "holder-missing"
+        })
+        assert(r_unknown.ok)
+        assert(r_unknown.released_count == 0)
+        assert(r_unknown.active_lease_count == 2)
+
+        // Release holder-a and convert remaining LeaseRecords back to LeaseInput.
+        let r_rel = release_leases(ReleaseRequest {
+            op: .Some("release")
+            active_leases: .Some(active)
+            holder_cid: "holder-a"
+        })
+        assert(r_rel.ok)
+        assert(r_rel.released_holder_cid == "holder-a")
+        assert(r_rel.released_count == 1)
+        assert(r_rel.active_lease_count == 1)
+        assert(r_rel.active_leases[0].holder_cid == "holder-b")
+
+        let remaining_inputs: Vec<LeaseInput> = []
+        for rec in r_rel.active_leases {
+            remaining_inputs.push(LeaseInput {
+                holder_cid: rec.holder_cid
+                globs: rec.globs
+                lease_id: .Some(rec.lease_id)
+                priority: .Some(rec.priority)
+            })
+        }
+
+        // Previously blocked contender can now acquire reclaimed exact/prefix/wildcard globs.
+        let reclaim_req: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "holder-c"
+                globs: ["src/exact.py", "src/dir/sub.py", "src/wild/mod.py"]
+                lease_id: .Some("LC")
+                priority: .Some(0i64)
+            }
+        ]
+        let r_reclaim = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .Some(remaining_inputs)
+            requested_leases: .Some(reclaim_req)
+            case_insensitive: .Some(false)
+        })
+        assert(r_reclaim.ok)
+        assert(r_reclaim.granted_count == 1)
+        assert(r_reclaim.conflict_count == 0)
+        assert(r_reclaim.active_lease_count == 2)
+    }
+}
+
+test "edge cases empty globs nested globstar vs star and mixed reentrant" {
+    provide { std.sys.Host } {
+        // Empty request list succeeds with zero counts.
+        let r_empty = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .None
+            requested_leases: .Some([])
+            case_insensitive: .Some(false)
+        })
+        assert(r_empty.ok)
+        assert(r_empty.requested_count == 0)
+        assert(r_empty.granted_count == 0)
+        assert(r_empty.active_lease_count == 0)
+        assert(r_empty.conflict_count == 0)
+
+        // Empty/whitespace-only globs do not conflict with each other.
+        let empty_glob_reqs: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "a"
+                globs: ["", "   "]
+                lease_id: .Some("E1")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "b"
+                globs: ["", "./"]
+                lease_id: .Some("E2")
+                priority: .None
+            }
+        ]
+        let r_eg = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .None
+            requested_leases: .Some(empty_glob_reqs)
+            case_insensitive: .Some(false)
+        })
+        assert(r_eg.ok && r_eg.granted_count == 2 && r_eg.conflict_count == 0)
+
+        // Nested ** overlaps deeper paths while single-segment * stays disjoint on depth.
+        let active_wild: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "owner-star"
+                globs: ["pkg/*/mod.py"]
+                lease_id: .Some("W1")
+                priority: .None
+            }
+        ]
+        let req_deep: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "disjoint-deep"
+                globs: ["pkg/a/b/mod.py"]
+                lease_id: .Some("W2")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "overlap-globstar"
+                globs: ["pkg/**/mod.py"]
+                lease_id: .Some("W3")
+                priority: .None
+            }
+        ]
+        let r_wild = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .Some(active_wild)
+            requested_leases: .Some(req_deep)
+            case_insensitive: .Some(false)
+        })
+        assert(!r_wild.ok)
+        assert(r_wild.granted_count == 1)
+        assert(r_wild.granted[0].holder_cid == "disjoint-deep")
+        assert(r_wild.conflict_count == 2)
+        assert(r_wild.conflicts[0].requester_cid == "overlap-globstar")
+        assert(r_wild.conflicts[0].conflicting_holder_cid == "disjoint-deep")
+        assert(r_wild.conflicts[0].conflict_kind == "wildcard")
+        assert(r_wild.conflicts[1].requester_cid == "overlap-globstar")
+        assert(r_wild.conflicts[1].conflicting_holder_cid == "owner-star")
+        assert(r_wild.conflicts[1].conflict_kind == "wildcard")
+
+        // Mixed same-holder re-entrant grant alongside cross-holder conflict.
+        let active_mix: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "owner-1"
+                globs: ["src/mix/a.py"]
+                lease_id: .Some("M1")
+                priority: .None
+            }
+        ]
+        let req_mix: Vec<LeaseInput> = [
+            LeaseInput {
+                holder_cid: "owner-1"
+                globs: ["src/mix/a.py", "src/mix/b.py"]
+                lease_id: .Some("M2")
+                priority: .None
+            }
+            LeaseInput {
+                holder_cid: "owner-2"
+                globs: ["src/mix/b.py"]
+                lease_id: .Some("M3")
+                priority: .None
+            }
+        ]
+        let r_mix = arbitrate_leases(ArbitrateRequest {
+            op: .Some("arbitrate")
+            active_leases: .Some(active_mix)
+            requested_leases: .Some(req_mix)
+            case_insensitive: .Some(false)
+        })
+        assert(!r_mix.ok)
+        assert(r_mix.granted_count == 1)
+        assert(r_mix.granted[0].holder_cid == "owner-1")
+        assert(r_mix.conflict_count == 1)
+        assert(r_mix.conflicts[0].requester_cid == "owner-2")
+        assert(r_mix.conflicts[0].conflicting_holder_cid == "owner-1")
+        assert(r_mix.conflicts[0].conflict_kind == "exact")
+    }
+}

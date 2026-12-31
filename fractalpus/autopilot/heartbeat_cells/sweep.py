@@ -26,6 +26,10 @@ from .card_state import (
     _parse_ts_epoch,
 )
 from .disk_hygiene_cell import DEFAULT_SWEEP_INTERVAL_SEC, reap_stale_scratch_dirs
+from .feedback_intake_cell import (
+    DEFAULT_FEEDBACK_INTAKE_INTERVAL_SEC,
+    run_feedback_intake_tick,
+)
 from .governor import _jev_check_ambiguity, compute_repo_activity_fingerprint
 
 
@@ -59,6 +63,34 @@ class _SweepMixin:
             return reap_fn(
                 repo_root=self.repo_root,
                 active_worktrees=active_worktrees,
+                dry_run=bool(self.dry_run),
+                now_ts=now,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-safe isolation for heartbeat tick
+            return {
+                "ok": False,
+                "dry_run": bool(self.dry_run),
+                "error": str(exc),
+            }
+
+    def _maybe_run_feedback_intake(self, now: float) -> dict[str, Any]:
+        """Run the autonomic feedback-intake cell on cadence with fail-safe isolation."""
+        interval = float(
+            getattr(self, "feedback_intake_interval_sec", DEFAULT_FEEDBACK_INTAKE_INTERVAL_SEC)
+        )
+        last_run = getattr(self, "_last_feedback_intake_ts", None)
+        if last_run is not None and (now - float(last_run)) < interval:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "cadence",
+                "interval_sec": interval,
+            }
+        tick_fn = _f("run_feedback_intake_tick", run_feedback_intake_tick)
+        self._last_feedback_intake_ts = now
+        try:
+            return tick_fn(
+                repo_root=self.repo_root,
                 dry_run=bool(self.dry_run),
                 now_ts=now,
             )
@@ -308,6 +340,7 @@ class _SweepMixin:
         if len(cards) == 0:
             gov = self.governor.evaluate()
             disk_hygiene = self._maybe_run_disk_hygiene(now, all_cards_by_cid)
+            feedback_intake = self._maybe_run_feedback_intake(now)
             if self._last_idle_fingerprint is not None and fp == self._last_idle_fingerprint:
                 self._idle_streak += 1
                 next_sleep = min(
@@ -330,6 +363,7 @@ class _SweepMixin:
                     "stuck_swarm_events": [],
                     "governor": gov,
                     "disk_hygiene": disk_hygiene,
+                    "feedback_intake": feedback_intake,
                     "dry_run": self.dry_run,
                 }
             self._last_idle_fingerprint = fp
@@ -350,6 +384,7 @@ class _SweepMixin:
                 "stuck_swarm_events": [],
                 "governor": gov,
                 "disk_hygiene": disk_hygiene,
+                "feedback_intake": feedback_intake,
                 "dry_run": self.dry_run,
             }
 
@@ -595,6 +630,7 @@ class _SweepMixin:
 
         actions.extend(self._check_red_zone_shift_rotations(all_cards_by_cid, state, now))
         disk_hygiene = self._maybe_run_disk_hygiene(now, all_cards_by_cid)
+        feedback_intake = self._maybe_run_feedback_intake(now)
 
         if not self.dry_run:
             state["updated_at"] = utc_iso(now)
@@ -615,5 +651,6 @@ class _SweepMixin:
             "actions": actions,
             "governor": gov,
             "disk_hygiene": disk_hygiene,
+            "feedback_intake": feedback_intake,
             "dry_run": self.dry_run,
         }

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -211,7 +212,10 @@ def verify_receipt_signature(
     actual = str(data.get("receipt_sha256") or "").strip().lower()
     if not _HEX64_RE.match(actual):
         return False
-    expected = _canonical_receipt_digest(data).lower()
+    try:
+        expected = _canonical_receipt_digest(data).lower()
+    except (TypeError, ValueError):
+        return False
     return hmac.compare_digest(expected, actual)
 
 
@@ -320,6 +324,13 @@ def validate_deliverable_qa_receipt(
                         break
 
     if max_age_seconds is not None:
+        if (
+            isinstance(max_age_seconds, bool)
+            or not isinstance(max_age_seconds, (int, float))
+            or not math.isfinite(max_age_seconds)
+            or max_age_seconds < 0
+        ):
+            errors.append("INVALID_QA_RECEIPT_MAX_AGE")
         raw_ts = data.get("timestamp_utc")
         if not isinstance(raw_ts, str) or not raw_ts.strip():
             errors.append("INVALID_QA_RECEIPT_TIMESTAMP")
@@ -335,7 +346,11 @@ def validate_deliverable_qa_receipt(
                 if parsed_ts.tzinfo is None:
                     parsed_ts = parsed_ts.replace(tzinfo=timezone.utc)
                 age_seconds = (datetime.now(timezone.utc) - parsed_ts).total_seconds()
-                if age_seconds > max_age_seconds or age_seconds < -300:
+                if (
+                    not math.isfinite(max_age_seconds)
+                    or age_seconds > max_age_seconds
+                    or age_seconds < -300
+                ):
                     errors.append("STALE_QA_RECEIPT")
 
     if expected_content_sha256 is not None:
@@ -645,17 +660,19 @@ def _parse_jev_noul(entry: Any) -> tuple[bool | None, float | None]:
         return entry, (1.0 if entry else 0.0)
     if isinstance(entry, (int, float)):
         prob = float(entry)
+        if not math.isfinite(prob):
+            return None, None
         return (prob >= 0.5), prob
     if isinstance(entry, Mapping):
         prob_raw = entry.get(
             "noul",
             entry.get("prob", entry.get("probability", entry.get("p_true"))),
         )
-        prob = (
-            float(prob_raw)
-            if isinstance(prob_raw, (int, float)) and not isinstance(prob_raw, bool)
-            else None
-        )
+        prob: float | None = None
+        if isinstance(prob_raw, (int, float)) and not isinstance(prob_raw, bool):
+            cand = float(prob_raw)
+            if math.isfinite(cand):
+                prob = cand
         val = entry.get("value", entry.get("answer", entry.get("result")))
         if isinstance(val, bool):
             return val, prob
@@ -1031,7 +1048,12 @@ def _has_real_dom_or_window_proof(record: Mapping[str, Any]) -> bool:
     if record.get("dom_snapshot_sha256") or record.get("dom_receipt"):
         return True
     dom_nodes = record.get("dom_nodes_verified")
-    if isinstance(dom_nodes, (int, float)) and dom_nodes > 0:
+    if (
+        not isinstance(dom_nodes, bool)
+        and isinstance(dom_nodes, (int, float))
+        and math.isfinite(dom_nodes)
+        and dom_nodes > 0
+    ):
         return True
     return bool(
         record.get("window_title")
@@ -1101,8 +1123,24 @@ def _check_real_actuation(
 
         explicit_live = rec.get("live_ghost_hands_invoked") is True
         backend = str(rec.get("backend_used") or "").strip().lower()
-        executed = int(rec.get("executed_count") or 0)
-        paused_b = int(rec.get("paused_tier_b_count") or 0)
+        raw_executed = rec.get("executed_count")
+        raw_paused_b = rec.get("paused_tier_b_count")
+        executed = (
+            int(raw_executed)
+            if not isinstance(raw_executed, bool)
+            and isinstance(raw_executed, (int, float))
+            and math.isfinite(raw_executed)
+            and raw_executed > 0
+            else 0
+        )
+        paused_b = (
+            int(raw_paused_b)
+            if not isinstance(raw_paused_b, bool)
+            and isinstance(raw_paused_b, (int, float))
+            and math.isfinite(raw_paused_b)
+            and raw_paused_b > 0
+            else 0
+        )
         valid_jsonl_live = (
             rec.get("abstained") is False
             and bool(backend)
@@ -1366,25 +1404,39 @@ def verify_deliverable_qa(
         all_errors.extend(audio_errors)
 
     # Check 5: Optional caller-supplied real behavioral check results (fail-closed)
-    if behavioral_checks:
-        failed_behavioral: list[str] = []
-        normalized_behavioral: dict[str, dict[str, Any]] = {}
-        for check_name, check_payload in behavioral_checks.items():
-            entry = dict(check_payload)
-            entry_ok = entry.get("ok") is True
-            entry["ok"] = entry_ok
-            normalized_behavioral[str(check_name)] = entry
-            if not entry_ok:
-                failed_behavioral.append(str(check_name))
-        checks["behavioral_checks"] = {
-            "ok": not failed_behavioral,
-            "total": len(normalized_behavioral),
-            "passed": len(normalized_behavioral) - len(failed_behavioral),
-            "failed": failed_behavioral,
-            "results": normalized_behavioral,
-        }
-        if failed_behavioral:
+    if behavioral_checks is not None:
+        if not isinstance(behavioral_checks, Mapping):
+            checks["behavioral_checks"] = {
+                "ok": False,
+                "total": 0,
+                "passed": 0,
+                "failed": ["<invalid_behavioral_checks>"],
+                "results": {},
+            }
             all_errors.append("BEHAVIORAL_CHECK_FAILED")
+        elif behavioral_checks:
+            failed_behavioral: list[str] = []
+            normalized_behavioral: dict[str, dict[str, Any]] = {}
+            for check_name, check_payload in behavioral_checks.items():
+                if not isinstance(check_payload, Mapping):
+                    entry: dict[str, Any] = {"ok": False, "error": "invalid_payload"}
+                    entry_ok = False
+                else:
+                    entry = dict(check_payload)
+                    entry_ok = entry.get("ok") is True
+                    entry["ok"] = entry_ok
+                normalized_behavioral[str(check_name)] = entry
+                if not entry_ok:
+                    failed_behavioral.append(str(check_name))
+            checks["behavioral_checks"] = {
+                "ok": not failed_behavioral,
+                "total": len(normalized_behavioral),
+                "passed": len(normalized_behavioral) - len(failed_behavioral),
+                "failed": failed_behavioral,
+                "results": normalized_behavioral,
+            }
+            if failed_behavioral:
+                all_errors.append("BEHAVIORAL_CHECK_FAILED")
 
     deduped_errors = list(dict.fromkeys(all_errors))
     ok = len(deduped_errors) == 0

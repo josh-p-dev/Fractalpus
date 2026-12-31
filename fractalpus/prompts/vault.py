@@ -5,10 +5,11 @@ from __future__ import annotations
 import difflib
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.prompts.auto_invoke import normalize_prompt_auto_invoke
 from fractalpus.prompts.presets import BUILTIN_PRESETS, PromptPreset
 
 _VALID_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -107,6 +108,8 @@ class PromptEntry:
     path: str | None = None
     tags: tuple[str, ...] = ()
     tokens: int = 0
+    auto_invoke_normalized_count: int = 0
+    auto_invoke_commands: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -117,6 +120,8 @@ class PromptEntry:
             "path": self.path,
             "tags": list(self.tags),
             "tokens": self.tokens,
+            "auto_invoke_normalized_count": self.auto_invoke_normalized_count,
+            "auto_invoke_commands": list(self.auto_invoke_commands),
         }
 
 
@@ -150,6 +155,8 @@ class ImportReport:
     skipped: list[str]
     total_tokens: int
     scope: str
+    auto_invoke_normalized_count: int = 0
+    auto_invoke_commands: list[str] = field(default_factory=list)
 
 
 class PromptVault:
@@ -161,6 +168,7 @@ class PromptVault:
         global_dir: str | Path | None = None,
     ) -> None:
         base_repo = Path(repo_root) if repo_root is not None else Path.cwd()
+        self.repo_root: Path = base_repo
         self.repo_dir: Path = base_repo / ".ops" / "prompts"
 
         if global_dir is not None:
@@ -242,6 +250,7 @@ class PromptVault:
         *,
         scope: str = "repo",
         summary: str = "",
+        normalize_auto_invoke: bool = True,
     ) -> PromptEntry:
         """Save a prompt as <name>.md in UTF-8 with LF line endings."""
         cleaned = _validate_prompt_name(name)
@@ -249,6 +258,16 @@ class PromptVault:
         target_dir.mkdir(parents=True, exist_ok=True)
 
         normalized_content = content.replace("\r\n", "\n").replace("\r", "\n")
+        auto_count = 0
+        auto_commands: tuple[str, ...] = ()
+        if normalize_auto_invoke:
+            auto_result = normalize_prompt_auto_invoke(
+                normalized_content, repo_root=self.repo_root
+            )
+            normalized_content = auto_result.text
+            auto_count = auto_result.count
+            auto_commands = auto_result.converted_commands
+
         if summary and not normalized_content.startswith("---\n"):
             file_text = f"---\nsummary: {summary}\n---\n{normalized_content}"
         else:
@@ -267,6 +286,8 @@ class PromptVault:
             path=str(target_path),
             tags=tags,
             tokens=estimate_tokens(body),
+            auto_invoke_normalized_count=auto_count,
+            auto_invoke_commands=auto_commands,
         )
 
     def delete(self, name: str, *, scope: str = "repo") -> bool:
@@ -294,6 +315,7 @@ class PromptVault:
         *,
         scope: str = "repo",
         overwrite: bool = False,
+        normalize_auto_invoke: bool = True,
     ) -> ImportReport:
         """Import .md and .txt files from a folder into the specified scope."""
         source_dir = Path(folder)
@@ -306,6 +328,9 @@ class PromptVault:
         imported: list[str] = []
         skipped: list[str] = []
         total_tokens = 0
+        auto_count = 0
+        auto_commands: list[str] = []
+        auto_commands_seen: set[str] = set()
 
         files = sorted(
             (
@@ -329,16 +354,28 @@ class PromptVault:
                 continue
 
             raw = src.read_text(encoding="utf-8")
-            entry = self.save(name, raw, scope=scope)
+            entry = self.save(
+                name,
+                raw,
+                scope=scope,
+                normalize_auto_invoke=normalize_auto_invoke,
+            )
             existing[key] = entry
             imported.append(entry.name)
             total_tokens += entry.tokens
+            auto_count += entry.auto_invoke_normalized_count
+            for cmd in entry.auto_invoke_commands:
+                if cmd not in auto_commands_seen:
+                    auto_commands_seen.add(cmd)
+                    auto_commands.append(cmd)
 
         return ImportReport(
             imported=imported,
             skipped=skipped,
             total_tokens=total_tokens,
             scope=scope,
+            auto_invoke_normalized_count=auto_count,
+            auto_invoke_commands=auto_commands,
         )
 
     def suggest(self, name: str, limit: int = 3) -> list[str]:

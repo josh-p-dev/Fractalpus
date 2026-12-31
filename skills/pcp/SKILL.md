@@ -43,6 +43,21 @@ From the drawer you can choose:
 ### D. Zero Manual Hook-Juggling
 Once armed via [pcp](slashCommand;pcp), you do **not** need to touch hooks or re-paste prompts after context compaction: `hooks/pcp_recovery_hook.py` deterministically auto-injects the active anchor immediately after [compact](slashCommand;compact) or shift rollover.
 
+### E. Antigravity-Native Prompt Craft & Prompt Vault Save Idioms
+When authoring anchors or reusable `@prompt:<Name>` entries to arm with [pcp](slashCommand;pcp):
+- **Auto-Invoke Slash Links (Mandatory):** Use `[cmd](slashCommand;cmd)` everywhere an anchor or saved prompt intends to invoke a slash command (never prefix the target with a leading slash). **Never** write dead backticked `` `/<cmd>` `` or bare `/<cmd>` inside saved prompts or anchors.
+- **Modular Composition:** Compose anchors with `@prompt:<Name>` references instead of duplicating boilerplate.
+- **Dense, Sharp, Executable:** Ban bloated corporate stage-by-stage filler; require crisp triggers, Box A+Z ambition, and objective live-verification bars (exact command receipts and exit codes).
+- **Clean CLI Save Idioms (Zero Inline `python -c` Hacks):**
+  ```bash
+  fractalpus prompt save "<Name>" --file "<temp.md>" [--raw]
+  fractalpus prompt save "<Name>" --stdin [--raw]
+  fractalpus prompt save "<Name>" --file - [--raw]
+  fractalpus prompt save "<Name>" --text "<text>" [--raw]
+  fractalpus prompt save "<Name>" "<text>" [--raw]
+  ```
+  Use `--raw` only when opting out of automatic slash-command link normalization.
+
 ---
 
 ## 2. Developer / Internal: Dynamic DRY PCP Engine (`pcp/levels/*.md` × `pcp/roles/*.md`)

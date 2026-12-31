@@ -40,10 +40,12 @@ __all__ = [
     "load_verified_declarative_pack",
     "resolve_seal_s0_binary",
     "seal_pack_manifest",
+    "validate_pack_manifest",
     "verify_pack_manifest",
 ]
 
 PACK_MANIFEST_SUFFIX = ".smartscript.json"
+SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"smartscript.v2", "smartscript.v2.1"})
 _HEX_LOWER = frozenset("0123456789abcdef")
 _SEAL_S0_ENV_VAR = "FRACTALPUS_SMARTSCRIPT_SEAL_S0_BIN"
 
@@ -348,6 +350,74 @@ def _is_strict_v2_manifest(manifest: Mapping[str, Any]) -> bool:
     )
 
 
+def validate_pack_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed pure-stdlib validation of SmartScript pack schema/version/fields."""
+    if not isinstance(manifest, Mapping):
+        return {
+            "ok": False,
+            "error_code": "INVALID_SCHEMA",
+            "error": "pack manifest must be a mapping",
+            "schema_version": "",
+        }
+    raw_version = manifest.get("schema_version")
+    if raw_version is None:
+        return {"ok": True, "error_code": "", "error": "", "schema_version": ""}
+    if not isinstance(raw_version, str) or not raw_version.strip():
+        return {
+            "ok": False,
+            "error_code": "UNSUPPORTED_SCHEMA_VERSION",
+            "error": "schema_version must be a non-empty string",
+            "schema_version": "",
+        }
+    version = raw_version.strip()
+    if version not in SUPPORTED_SCHEMA_VERSIONS:
+        supported = ", ".join(sorted(SUPPORTED_SCHEMA_VERSIONS))
+        return {
+            "ok": False,
+            "error_code": "UNSUPPORTED_SCHEMA_VERSION",
+            "error": f"unsupported schema_version {version!r}; supported: {supported}",
+            "schema_version": version,
+        }
+    if version == "smartscript.v2.1":
+        if not _extract_pack_id(manifest):
+            return {
+                "ok": False,
+                "error_code": "MISSING_REQUIRED_FIELD",
+                "error": "smartscript.v2.1 manifest requires a non-empty id, skill_id, or pack_id",
+                "schema_version": version,
+            }
+        steps = manifest.get("steps")
+        nodes = manifest.get("nodes")
+        entries = steps if isinstance(steps, (list, tuple)) else nodes
+        if not isinstance(entries, (list, tuple)) or len(entries) == 0:
+            return {
+                "ok": False,
+                "error_code": "MISSING_REQUIRED_FIELD",
+                "error": "smartscript.v2.1 manifest requires a non-empty steps or nodes list",
+                "schema_version": version,
+            }
+        for idx, item in enumerate(entries):
+            if not isinstance(item, Mapping):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_SCHEMA",
+                    "error": f"step/node at index {idx} must be an object",
+                    "schema_version": version,
+                }
+            has_label = any(
+                isinstance(item.get(k), str) and str(item.get(k)).strip()
+                for k in ("action", "id", "name", "step_kind", "kind")
+            )
+            if not has_label:
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_SCHEMA",
+                    "error": f"step/node at index {idx} requires a non-empty action/id/name/kind",
+                    "schema_version": version,
+                }
+    return {"ok": True, "error_code": "", "error": "", "schema_version": version}
+
+
 def _is_seal_s0_binary(native_bin: Path | str | None) -> bool:
     if native_bin is None:
         return False
@@ -364,6 +434,14 @@ def verify_pack_manifest(
 ) -> dict[str, Any]:
     """Verify a SmartScript pack manifest against its expected SHA-256 seal (fail-closed)."""
     pack_id = _extract_pack_id(manifest)
+    schema_check = validate_pack_manifest(manifest)
+    if not schema_check["ok"]:
+        return _seal_error_result(
+            action="verify",
+            pack_id=pack_id,
+            error_code=str(schema_check["error_code"]),
+            error=str(schema_check["error"]),
+        )
     digest = expected_sha256 if expected_sha256 is not None else manifest.get("seal_sha256")
     if not isinstance(digest, str) or not digest:
         return _seal_error_result(

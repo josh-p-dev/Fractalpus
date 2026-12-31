@@ -50,7 +50,7 @@ pub struct ErrorResponse {
     pub error: str
 }
 
-priv fn contains_pid(pids: &Vec<u64>, target: u64) -> bool needs {} {
+priv fn contains_pid(pids: Vec<u64>, target: u64) -> bool needs {} {
     let i: u64 = 0
     while (i < pids.len()) {
         if (pids[i] == target) {
@@ -61,7 +61,7 @@ priv fn contains_pid(pids: &Vec<u64>, target: u64) -> bool needs {} {
     false
 }
 
-priv fn push_unique_pid(pids: &mut Vec<u64>, pid: u64) needs {} {
+priv fn push_unique_pid(mut pids: Vec<u64>, pid: u64) needs {} {
     if (!contains_pid(pids, pid)) {
         pids.push(pid)
     }
@@ -101,7 +101,7 @@ pub fn validate_meters(req: MeterRequest) -> MeterResponse needs {} {
             if (s.peak >= 0.99) {
                 push_unique_pid(mut clipping_pids, s.pid)
             }
-            if (is_active && !s.muted && s.peak > req.noise_floor && !contains_pid(&req.target_pids, s.pid)) {
+            if (is_active && !s.muted && s.peak > req.noise_floor && !contains_pid(req.target_pids, s.pid)) {
                 push_unique_pid(mut leak_pids, s.pid)
             }
         }

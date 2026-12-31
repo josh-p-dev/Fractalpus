@@ -126,11 +126,16 @@ def _cmd_draft(args: argparse.Namespace) -> int:
     md_path, json_path = save_fn(repo_root, draft)
     out_path: Path | None = None
     if args.output:
-        raw_out = Path(args.output)
+        raw_out = Path(args.output).expanduser()
         out_path = raw_out if raw_out.is_absolute() else (repo_root / raw_out)
+        if out_path.exists() and out_path.is_dir():
+            msg = f"--output path is an existing directory, expected a file path: {out_path}"
+            _emit({"status": "error", "error": msg}, as_json=args.json, text=f"Error: {msg}")
+            return 2
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        markdown_text = str(draft.get("markdown", "")).replace("\r\n", "\n").replace("\r", "\n")
         if out_path.resolve() != Path(md_path).resolve():
-            out_path.write_text(str(draft.get("markdown", "")), encoding="utf-8")
+            out_path.write_text(markdown_text, encoding="utf-8", newline="\n")
 
     payload = {
         "status": "ok",

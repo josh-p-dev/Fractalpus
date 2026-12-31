@@ -233,3 +233,102 @@ test "roi unobserved returns zeroed receipt" {
     assert(r.usd_saved == 0.0)
     assert(r.unmetered_tiers.len() == 0)
 }
+
+test "aggregate detects combined threshold and spike anomaly and respects window" {
+    let req = AggregateRequest {
+        events: [
+            CostEventInput {
+                provider: "openrouter"
+                model: "m"
+                tier: "s2a_openrouter"
+                scope_key: "s2a"
+                input_tokens: 100
+                output_tokens: 50
+                cached_tokens: 0
+                cost_usd: 1.0
+                cache_savings_usd: 0.0
+                latency_ms: 100.0
+                timestamp: 100.0
+                cache_hit: false
+            }
+            CostEventInput {
+                provider: "hosted_jev"
+                model: "jev-1.16.0"
+                tier: "s1_jev"
+                scope_key: "daily_jev"
+                input_tokens: 200
+                output_tokens: 100
+                cached_tokens: 50
+                cost_usd: 3.0
+                cache_savings_usd: 0.5
+                latency_ms: 200.0
+                timestamp: 3900.0
+                cache_hit: true
+            }
+        ]
+        now_ts: 4000.0
+        burn_rate_window_seconds: 1800.0
+        burn_rate_alert_usd_per_hour: 4.0
+        burn_rate_spike_multiplier: 2.0
+        baseline_usd_per_hour: 2.0
+    }
+    let r = aggregate_events(req)
+    assert(r.ok)
+    assert(r.total_events == 2)
+    assert(r.total_cost_usd == 4.0)
+    assert(r.window_events == 1)
+    assert(r.window_cost_usd == 3.0)
+    assert(r.burn_rate_usd_per_hour == 6.0)
+    assert(r.spike_ratio == 3.0)
+    assert(r.threshold_exceeded)
+    assert(r.spike_exceeded)
+    assert(r.burn_rate_anomaly)
+    assert(r.anomaly_reason == "threshold_and_spike_exceeded")
+}
+
+test "aggregate clamps negative values and handles empty events" {
+    let empty_req = AggregateRequest {
+        events: []
+        now_ts: 0.0
+        burn_rate_window_seconds: 0.0
+        burn_rate_alert_usd_per_hour: 0.0
+        burn_rate_spike_multiplier: 0.0
+        baseline_usd_per_hour: 0.0
+    }
+    let empty = aggregate_events(empty_req)
+    assert(empty.ok)
+    assert(empty.total_events == 0)
+    assert(empty.total_cost_usd == 0.0)
+    assert(empty.avg_latency_ms == 0.0)
+    assert(!empty.burn_rate_anomaly)
+    assert(empty.anomaly_reason == "none")
+
+    let neg_req = AggregateRequest {
+        events: [
+            CostEventInput {
+                provider: "local"
+                model: "blood_s0"
+                tier: "s0_blood"
+                scope_key: "s0"
+                input_tokens: 10
+                output_tokens: 5
+                cached_tokens: 0
+                cost_usd: -5.0
+                cache_savings_usd: -1.0
+                latency_ms: -20.0
+                timestamp: 500.0
+                cache_hit: false
+            }
+        ]
+        now_ts: 500.0
+        burn_rate_window_seconds: 3600.0
+        burn_rate_alert_usd_per_hour: 1.0
+        burn_rate_spike_multiplier: 2.0
+        baseline_usd_per_hour: 0.5
+    }
+    let neg = aggregate_events(neg_req)
+    assert(neg.total_cost_usd == 0.0)
+    assert(neg.total_cache_savings_usd == 0.0)
+    assert(neg.total_latency_ms == 0.0)
+    assert(!neg.burn_rate_anomaly)
+}

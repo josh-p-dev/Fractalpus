@@ -40,16 +40,48 @@ def _resolve_native_binary() -> str | None:
 
 def evaluate_tile_coherence_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
     """Pure-stdlib fallback matching `tile_coherence_s0` verdict semantics."""
-    tile_id = str(payload.get("tile_id", ""))
-    cache_gen = int(payload.get("cache_gen", -1))
-    frame_gen = int(payload.get("frame_gen", -1))
-    cache_epoch = int(payload.get("cache_epoch", -1))
-    frame_epoch = int(payload.get("frame_epoch", -1))
-    cache_hash = str(payload.get("cache_hash", ""))
-    frame_hash = str(payload.get("frame_hash", ""))
-    ttl_ms = int(payload.get("ttl_ms", 0))
-    age_ms = int(payload.get("age_ms", 0))
-    force_invalidate = bool(payload.get("force_invalidate", False))
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "backend": "python_stdlib_fallback",
+            "read_only": True,
+            "fallback_reason": None,
+            "tile_id": "",
+            "coherent": False,
+            "action": "invalidate",
+            "reason_codes": ["MALFORMED_INPUT"],
+            "cache_gen": -1,
+            "frame_gen": -1,
+            "cache_epoch": -1,
+            "frame_epoch": -1,
+        }
+
+    try:
+        tile_id = str(payload.get("tile_id", ""))
+        cache_gen = int(payload.get("cache_gen", -1))
+        frame_gen = int(payload.get("frame_gen", -1))
+        cache_epoch = int(payload.get("cache_epoch", -1))
+        frame_epoch = int(payload.get("frame_epoch", -1))
+        cache_hash = str(payload.get("cache_hash", ""))
+        frame_hash = str(payload.get("frame_hash", ""))
+        ttl_ms = int(payload.get("ttl_ms", 0))
+        age_ms = int(payload.get("age_ms", 0))
+        force_invalidate = bool(payload.get("force_invalidate", False))
+    except (TypeError, ValueError):
+        return {
+            "ok": False,
+            "backend": "python_stdlib_fallback",
+            "read_only": True,
+            "fallback_reason": None,
+            "tile_id": str(payload.get("tile_id", "")),
+            "coherent": False,
+            "action": "invalidate",
+            "reason_codes": ["MALFORMED_INPUT"],
+            "cache_gen": -1,
+            "frame_gen": -1,
+            "cache_epoch": -1,
+            "frame_epoch": -1,
+        }
 
     reasons: list[str] = []
     if force_invalidate:
@@ -75,6 +107,8 @@ def evaluate_tile_coherence_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "backend": "python_stdlib_fallback",
+        "read_only": True,
+        "fallback_reason": None,
         "tile_id": tile_id,
         "coherent": is_coherent,
         "action": action,
@@ -89,11 +123,12 @@ def evaluate_tile_coherence_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
 def evaluate_tile_coherence(
     payload: dict[str, Any],
     *,
-    binary_path: str | None = None,
+    binary_path: str | Path | None = None,
     timeout_s: float = 2.0,
 ) -> dict[str, Any]:
     """Evaluate dirty-tile cache coherence using native Blood S0 with stdlib fallback."""
-    resolved = binary_path if binary_path is not None else _resolve_native_binary()
+    resolved = str(binary_path) if binary_path is not None else _resolve_native_binary()
+    fallback_reason = "binary_not_found"
     if resolved and Path(resolved).is_file():
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         try:
@@ -105,11 +140,22 @@ def evaluate_tile_coherence(
                 check=False,
                 creationflags=_NO_WINDOW,
             )
-            if proc.returncode == 0 and proc.stdout:
+            if proc.returncode != 0:
+                fallback_reason = "nonzero_exit"
+            elif not proc.stdout:
+                fallback_reason = "empty_stdout"
+            else:
                 decoded = json.loads(proc.stdout.decode("utf-8").strip())
                 if isinstance(decoded, dict) and "coherent" in decoded:
+                    decoded.setdefault("read_only", True)
+                    decoded.setdefault("fallback_reason", None)
                     return decoded
+                fallback_reason = "invalid_schema"
+        except json.JSONDecodeError:
+            fallback_reason = "invalid_json"
         except (OSError, subprocess.SubprocessError, ValueError):
-            pass
+            fallback_reason = "subprocess_error"
 
-    return evaluate_tile_coherence_stdlib(payload)
+    result = evaluate_tile_coherence_stdlib(payload)
+    result["fallback_reason"] = fallback_reason
+    return result

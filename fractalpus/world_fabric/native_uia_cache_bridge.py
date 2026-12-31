@@ -48,6 +48,8 @@ def find_uia_cache_binary(explicit_path: str | Path | None = None) -> Path | Non
 
 
 def _normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    raw_cache_epoch = payload.get("cache_epoch")
+    raw_frame_epoch = payload.get("frame_epoch")
     return {
         "window_id": str(payload.get("window_id", "")),
         "tree_hash": str(payload.get("tree_hash", "")),
@@ -56,13 +58,22 @@ def _normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "ttl_ms": int(payload.get("ttl_ms", DEFAULT_TTL_MS)),
         "focus_changed": bool(payload.get("focus_changed", False)),
         "geometry_changed": bool(payload.get("geometry_changed", False)),
+        "cache_epoch": int(raw_cache_epoch) if raw_cache_epoch is not None else None,
+        "frame_epoch": int(raw_frame_epoch) if raw_frame_epoch is not None else None,
     }
 
 
-def _fail_safe_miss(reason_code: str, *, backend: str = "stdlib_fallback") -> dict[str, Any]:
+def _fail_safe_miss(
+    reason_code: str,
+    *,
+    backend: str = "stdlib_fallback",
+    fallback_reason: str | None = None,
+) -> dict[str, Any]:
     return {
         "ok": False,
         "backend": backend,
+        "read_only": True,
+        "fallback_reason": fallback_reason,
         "cache_key": "",
         "verdict": "miss",
         "reason_codes": [reason_code],
@@ -124,18 +135,43 @@ def evaluate_uia_cache_stdlib(raw_input: dict[str, Any] | str | bytes) -> dict[s
         elif inp["age_ms"] >= threshold:
             verdict = "stale"
             reasons.append("TTL_EXPIRED")
+        cache_epoch = inp["cache_epoch"]
+        frame_epoch = inp["frame_epoch"]
+        if cache_epoch is not None or frame_epoch is not None:
+            if (cache_epoch is not None and cache_epoch < 0) or (
+                frame_epoch is not None and frame_epoch < 0
+            ):
+                verdict = "stale"
+                reasons.append("INVALID_EPOCH")
+            elif cache_epoch is None or frame_epoch is None:
+                verdict = "stale"
+                reasons.append("EPOCH_MISMATCH")
+            elif cache_epoch > frame_epoch:
+                verdict = "stale"
+                reasons.append("OUT_OF_ORDER_EPOCH")
+            elif cache_epoch < frame_epoch:
+                verdict = "stale"
+                reasons.append("STALE_EPOCH")
         if not reasons:
             reasons.append("FRESH")
 
     return {
         "ok": True,
         "backend": "stdlib_fallback",
+        "read_only": True,
+        "fallback_reason": None,
         "cache_key": cache_key,
         "verdict": verdict,
         "reason_codes": reasons,
         "is_fresh": verdict == "hit",
         "age_ms": inp["age_ms"],
     }
+
+
+def _with_fallback_reason(result: dict[str, Any], reason: str) -> dict[str, Any]:
+    result["fallback_reason"] = reason
+    result["read_only"] = True
+    return result
 
 
 def evaluate_uia_cache(
@@ -147,7 +183,7 @@ def evaluate_uia_cache(
     """Evaluate UIA perception cache freshness via native Blood binary or stdlib fallback."""
     bin_path = find_uia_cache_binary(binary_path)
     if bin_path is None:
-        return evaluate_uia_cache_stdlib(raw_input)
+        return _with_fallback_reason(evaluate_uia_cache_stdlib(raw_input), "binary_not_found")
 
     if isinstance(raw_input, dict):
         try:
@@ -173,17 +209,19 @@ def evaluate_uia_cache(
             creationflags=creationflags,
         )
     except (OSError, subprocess.SubprocessError):
-        return evaluate_uia_cache_stdlib(raw_input)
+        return _with_fallback_reason(evaluate_uia_cache_stdlib(raw_input), "subprocess_error")
 
     stdout = (proc.stdout or "").strip()
     if not stdout:
-        return evaluate_uia_cache_stdlib(raw_input)
+        return _with_fallback_reason(evaluate_uia_cache_stdlib(raw_input), "empty_stdout")
     try:
         result = json.loads(stdout)
     except json.JSONDecodeError:
-        return evaluate_uia_cache_stdlib(raw_input)
+        return _with_fallback_reason(evaluate_uia_cache_stdlib(raw_input), "invalid_json")
     if not isinstance(result, dict) or "verdict" not in result:
-        return evaluate_uia_cache_stdlib(raw_input)
+        return _with_fallback_reason(evaluate_uia_cache_stdlib(raw_input), "invalid_schema")
+    result.setdefault("read_only", True)
+    result.setdefault("fallback_reason", None)
     return result
 
 

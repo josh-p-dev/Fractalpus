@@ -23,6 +23,16 @@ from fractalpus.ci.autonomous_ci_healer import (
     run_fast_gate_precheck,
     validate_repair_safety,
 )
+from fractalpus.ci.failure_root_cause_synthesizer import (
+    ROOT_CAUSE_BUCKETS,
+    SYNTHESIS_SCHEMA_VERSION,
+    FailureEvidence,
+    PRFailureInput,
+    RootCauseCluster,
+    format_ci_failure_synthesis,
+    normalize_ci_log_noise,
+    synthesize_ci_failures,
+)
 
 __all__ = [
     "CAUSE_FAMILIES",
@@ -32,16 +42,24 @@ __all__ = [
     "PROVENANCE_DRY_RUN",
     "PROVENANCE_LIVE",
     "PROVENANCE_SYNTHETIC",
+    "ROOT_CAUSE_BUCKETS",
     "SCHEMA_VERSION",
     "SMARTSCRIPT_SCHEMA_VERSION",
+    "SYNTHESIS_SCHEMA_VERSION",
     "CIFailureClassification",
     "CISelfHealTickReport",
     "CrystallizationResult",
+    "FailureEvidence",
     "FastGateResult",
+    "PRFailureInput",
+    "RootCauseCluster",
     "classify_ci_failure",
     "crystallize_ci_repair_smartscript",
     "discover_crystallized_ci_smartscripts",
+    "format_ci_failure_synthesis",
+    "normalize_ci_log_noise",
     "run_ci_self_heal_tick",
     "run_fast_gate_precheck",
+    "synthesize_ci_failures",
     "validate_repair_safety",
 ]

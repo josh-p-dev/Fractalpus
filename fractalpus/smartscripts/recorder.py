@@ -64,6 +64,9 @@ __all__ = [
     "RecordedStep",
     "RecordedTrajectory",
     "TrajectoryRecorder",
+    "detect_hollowing_shortcut",
+    "assert_hardware_input_write",
+    "validate_recorded_step_graph",
     "start_session",
     "append_session_step",
     "finish_session",
@@ -260,6 +263,98 @@ def _normalize_roi_norm_milli(
             )
         coords.append(coord)
     return (coords[0], coords[1], coords[2], coords[3])
+
+
+_HOLLOWING_SHORTCUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("blender_headless_python", re.compile(r"(?i)\bblender\b.*\s(?:--background|-b)\b.*\s(?:--python|-P)\b")),
+    ("reaper_renderproject", re.compile(r"(?i)\breaper\b.*\s-renderproject\b")),
+    ("fluidsynth_cli", re.compile(r"(?i)\bfluidsynth\b")),
+    ("cdp_runtime_evaluate", re.compile(r"(?i)\bRuntime\.evaluate\b")),
+    ("wm_settext_bypass", re.compile(r"(?i)\bWM_SETTEXT\b")),
+)
+
+
+def _iter_strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        items: list[str] = []
+        for k, v in value.items():
+            if isinstance(k, str):
+                items.append(k)
+            items.extend(_iter_strings(v))
+        return items
+    if isinstance(value, (list, tuple)):
+        items = []
+        for entry in value:
+            items.extend(_iter_strings(entry))
+        return items
+    return []
+
+
+def detect_hollowing_shortcut(
+    action: str,
+    params: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the matched Canon Law 1 hollowing shortcut label, or ``None``."""
+    candidates = [str(action)]
+    if params is not None:
+        candidates.extend(_iter_strings(params))
+    for text in candidates:
+        for label, pattern in _HOLLOWING_SHORTCUT_PATTERNS:
+            if pattern.search(text):
+                return label
+    return None
+
+
+def assert_hardware_input_write(
+    action: str,
+    params: Mapping[str, Any] | None = None,
+) -> None:
+    """Fail closed if a Ghost Hands action attempts a Canon Law 1 hollowing bypass."""
+    matched = detect_hollowing_shortcut(action, params)
+    if matched is not None:
+        raise ValueError(
+            f"Canon Law 1 violation: hollowing shortcut {matched!r} rejected for "
+            f"action {action!r}; Ghost Hands writes must use genuine OS hardware input"
+        )
+
+
+def validate_recorded_step_graph(
+    steps: Sequence[RecordedStep],
+) -> list[RecordedStep]:
+    """Fail-closed validation for a recorded trajectory step sequence."""
+    if isinstance(steps, (str, bytes, bytearray, Mapping)) or not isinstance(
+        steps, Sequence
+    ):
+        raise ValueError("step graph must be a sequence of RecordedStep instances")
+    if not steps:
+        raise ValueError("step graph must not be empty")
+    seen_indices: set[int] = set()
+    prev_index = -1
+    validated: list[RecordedStep] = []
+    for pos, step in enumerate(steps):
+        if not isinstance(step, RecordedStep):
+            raise ValueError(
+                f"step graph element at position {pos} must be RecordedStep, "
+                f"got {type(step).__name__}"
+            )
+        if step.step_kind not in VALID_STEP_KINDS:
+            raise ValueError(
+                f"step at index {step.step_index} has invalid step_kind {step.step_kind!r}"
+            )
+        if not isinstance(step.action, str) or not step.action.strip():
+            raise ValueError(f"step at index {step.step_index} must have a non-empty action")
+        if step.step_index in seen_indices:
+            raise ValueError(f"duplicate step_index {step.step_index} in step graph")
+        if step.step_index <= prev_index:
+            raise ValueError(
+                f"step_index {step.step_index} is out of order after {prev_index}"
+            )
+        seen_indices.add(step.step_index)
+        prev_index = step.step_index
+        validated.append(step)
+    return validated
 
 
 def _validate_non_empty_action(action: str) -> str:
@@ -818,6 +913,28 @@ class RecordedTrajectory:
             total_tokens=total_tokens,
             timestamp_utc=str(data.get("timestamp_utc", "")),
         )
+
+    def replay_fingerprint(self) -> str:
+        """Return a deterministic SHA-256 hex fingerprint for replay verification."""
+        payload = {
+            "trajectory_id": str(self.trajectory_id),
+            "workflow_name": str(self.workflow_name),
+            "provenance": str(self.provenance),
+            "source_tier": str(self.source_tier),
+            "steps": [
+                {
+                    "step_index": int(s.step_index),
+                    "step_kind": str(s.step_kind),
+                    "modality": str(s.modality),
+                    "action": str(s.action),
+                    "stdout_sha256": str(s.stdout_sha256),
+                    "succeeded": bool(s.succeeded),
+                }
+                for s in self.steps
+            ],
+            "verification_receipt_hash": str(self.verification.receipt_hash),
+        }
+        return _sha256_text(_canonical_json(payload))
 
     def to_workflow_trajectory(self) -> WorkflowTrajectory:
         wf_steps = [
@@ -1418,6 +1535,8 @@ class TrajectoryRecorder:
         latency_ms: float = 0.0,
         tokens_used: int = 0,
     ) -> RecordedStep:
+        action_name = _validate_non_empty_action(action)
+        assert_hardware_input_write(action_name, params)
         exit_code_int = _validate_exact_int(exit_code, "exit_code")
         latency_val = _validate_finite_non_negative_float(latency_ms, "latency_ms")
         tokens_val = _validate_exact_int(tokens_used, "tokens_used", min_value=0)
@@ -1470,6 +1589,7 @@ class TrajectoryRecorder:
         sensitive_redacted: bool = False,
     ) -> RecordedStep:
         action_name = _validate_non_empty_action(action)
+        assert_hardware_input_write(action_name, params)
         exit_code_int = _validate_exact_int(exit_code, "exit_code")
         hamming_int = _validate_exact_int(
             max_pixel_hamming, "max_pixel_hamming", min_value=0
@@ -1568,6 +1688,7 @@ class TrajectoryRecorder:
         sensitive_redacted: bool = False,
     ) -> RecordedStep:
         action_name = _validate_non_empty_action(action)
+        assert_hardware_input_write(action_name, params)
         exit_code_int = _validate_exact_int(exit_code, "exit_code")
         hamming_int = _validate_exact_int(
             max_pixel_hamming, "max_pixel_hamming", min_value=0

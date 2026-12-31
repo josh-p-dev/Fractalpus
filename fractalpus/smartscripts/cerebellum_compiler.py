@@ -101,6 +101,7 @@ from fractalpus.smartscripts.jev_s1_adapter import (
     decide_tri_state,
     propose_drift_heal,
 )
+from fractalpus.smartscripts.recorder import detect_hollowing_shortcut
 from fractalpus.smartscripts.subplaybook import (
     SubPlaybookCache,
     SubPlaybookComposer,
@@ -212,14 +213,55 @@ def validate_compiled_dag_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     nodes = payload.get("nodes")
     if not isinstance(nodes, (list, tuple)) or not nodes:
         raise CerebellumError("compiled DAG payload must include a non-empty 'nodes' sequence")
+    seen_node_ids: set[str] = set()
     for idx, node in enumerate(nodes):
         if not isinstance(node, Mapping) or not node:
             raise CerebellumError(
                 f"compiled DAG node at index {idx} must be a non-empty mapping"
             )
+        raw_id = node.get("node_id") or node.get("id")
+        if raw_id is not None:
+            node_id = str(raw_id).strip()
+            if not node_id:
+                raise CerebellumError(
+                    f"compiled DAG node at index {idx} has an empty node_id"
+                )
+            if node_id in seen_node_ids:
+                raise CerebellumError(
+                    f"duplicate node_id {node_id!r} in compiled DAG payload"
+                )
+            seen_node_ids.add(node_id)
+        action = str(node.get("action") or "")
+        params = node.get("params") if isinstance(node.get("params"), Mapping) else None
+        hollow = detect_hollowing_shortcut(action, params)
+        if hollow is not None:
+            raise CerebellumError(
+                f"Canon Law 1 violation: hollowing shortcut {hollow!r} rejected in "
+                f"compiled DAG node at index {idx}"
+            )
+    if "edges" in payload and not isinstance(payload["edges"], (list, tuple)):
+        raise CerebellumError("compiled DAG 'edges' must be a sequence when provided")
     # Ensure strict determinism and reject NaN/Inf anywhere in the payload.
     canonical_compilation_digest(payload)
     return dict(payload)
+
+
+def compute_replay_metadata(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Return deterministic replay metadata for a validated compiled DAG payload."""
+    validated = validate_compiled_dag_payload(payload)
+    node_order: list[str] = []
+    for idx, node in enumerate(validated["nodes"]):
+        raw_id = node.get("node_id") or node.get("id")
+        node_order.append(str(raw_id).strip() if raw_id is not None else f"node-{idx}")
+    return {
+        "dag_id": str(validated["dag_id"]).strip(),
+        "schema_version": str(
+            validated.get("schema_version") or CEREBELLUM_DAG_SCHEMA_VERSION
+        ),
+        "node_count": len(validated["nodes"]),
+        "node_order": node_order,
+        "digest": canonical_compilation_digest(validated),
+    }
 
 
 __all__ = [
@@ -262,4 +304,5 @@ __all__ = [
     "validate_compiler_thresholds",
     "canonical_compilation_digest",
     "validate_compiled_dag_payload",
+    "compute_replay_metadata",
 ]

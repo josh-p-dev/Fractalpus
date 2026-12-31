@@ -325,6 +325,13 @@ priv fn smoke_bus_envelope_lint_s0() -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn smoke_pheromone_decay_s0() -> bool needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = pheromone_decay_s0.run_cli_args(["health"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -410,6 +417,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_seat_fabric_s0() { passed_crates.push("seat_fabric_s0") }
     if smoke_git_lock_probe_s0() { passed_crates.push("git_lock_probe_s0") }
     if smoke_bus_envelope_lint_s0() { passed_crates.push("bus_envelope_lint_s0") }
+    if smoke_pheromone_decay_s0() { passed_crates.push("pheromone_decay_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -530,6 +538,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "seat-fabric-s0" | "seat_fabric_s0" => seat_fabric_s0.run_cli_args(tail.view_of()),
         "git-lock-probe-s0" | "git_lock_probe_s0" => git_lock_probe_s0.run_cli_args(tail.view_of()),
         "bus-envelope-lint-s0" | "bus_envelope_lint_s0" => bus_envelope_lint_s0.run_cli_args(tail.view_of()),
+        "pheromone-decay-s0" | "pheromone_decay_s0" => pheromone_decay_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

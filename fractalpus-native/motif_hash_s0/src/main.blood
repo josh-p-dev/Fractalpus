@@ -191,7 +191,8 @@ priv fn push_str(mut out: std.bytes.Bytes, s: str) {
 }
 
 pub fn redact_params(params: str) -> str {
-    let src = std.bytes.of_str(params.trim())
+    let src_vec = std.bytes.of_str(params.trim())
+    let src = std.bytes.Bytes.from_vec(move src_vec)
     let n = src.len()
     let out = std.bytes.Bytes.new()
     let i: u64 = 0u64

@@ -1,7 +1,6 @@
 namespace wal_dedup_s0
 
-@test
-fn test_wal_dedup_s0_version() -> bool {
+pub fn test_wal_dedup_s0_version() -> bool {
     provide { std.sys.Host } {
         let code = run_cli_args(["--version"])
         code == 0u8

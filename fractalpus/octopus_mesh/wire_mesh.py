@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 import uuid
 from collections.abc import Mapping
@@ -66,6 +67,7 @@ __all__ = [
     "dispatch_wire_frame",
     "escalate_wire_modality",
     "roundtrip_wire_frame",
+    "validate_peer_wire_routes",
 ]
 
 WIRE_MODALITY_TIERS: tuple[str, ...] = (
@@ -103,6 +105,132 @@ _WORKFLOW_CONFIG_FIELDS = (
     "workflow_name",
     "verify_proof_capsules",
 )
+
+
+def validate_peer_wire_routes(routes: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate peer-to-peer wire routing topology fail-closed.
+
+    Accepts:
+    - ``{peer_id: {target_peer: weight, ...}}``
+    - ``{peer_id: [target_peer, ...]}``
+    - ``{"peers": [...], "routes": {...}}``
+
+    Raises ``ValueError`` on non-Mapping/empty inputs, invalid peer IDs,
+    orphan target references, invalid weights (empty, non-numeric, boolean,
+    negative, NaN, Inf), self-loops, or any directed routing cycle.
+    """
+    if not isinstance(routes, Mapping):
+        raise ValueError(f"routes must be a Mapping, got {type(routes).__name__}")  # noqa: TRY004
+    if not routes:
+        raise ValueError("routes must not be empty")
+
+    if "peers" in routes or "routes" in routes:
+        if "peers" not in routes or "routes" not in routes:
+            raise ValueError("envelope routing table must contain both 'peers' and 'routes'")
+        raw_peers = routes["peers"]
+        raw_adj = routes["routes"]
+        if not isinstance(raw_peers, (list, tuple, set, frozenset)):
+            raise ValueError(
+                f"routes['peers'] must be a sequence or set, got {type(raw_peers).__name__}"
+            )
+        if not isinstance(raw_adj, Mapping):
+            raise ValueError(
+                f"routes['routes'] must be a Mapping, got {type(raw_adj).__name__}"
+            )
+        peers_set: set[str] = set()
+        for peer in raw_peers:
+            if not isinstance(peer, str) or not peer.strip():
+                raise ValueError(f"invalid peer ID: {peer!r}")
+            peers_set.add(peer)
+        if not peers_set:
+            raise ValueError("peer set must not be empty")
+        adj_source: Mapping[str, Any] = raw_adj
+    else:
+        peers_set = set()
+        for peer in routes:
+            if not isinstance(peer, str) or not peer.strip():
+                raise ValueError(f"invalid peer ID: {peer!r}")
+            peers_set.add(peer)
+        if not peers_set:
+            raise ValueError("peer set must not be empty")
+        adj_source = routes
+
+    normalized: dict[str, dict[str, float]] = {peer: {} for peer in sorted(peers_set)}
+    edge_count = 0
+
+    for src, targets in adj_source.items():
+        if not isinstance(src, str) or not src.strip():
+            raise ValueError(f"invalid source peer ID: {src!r}")
+        if src not in peers_set:
+            raise ValueError(f"source peer {src!r} not in declared peer set")
+
+        if isinstance(targets, Mapping):
+            for dst, weight in targets.items():
+                if not isinstance(dst, str) or not dst.strip():
+                    raise ValueError(f"invalid target peer ID: {dst!r}")
+                if dst not in peers_set:
+                    raise ValueError(f"orphan target peer reference: {src!r} -> {dst!r}")
+                if src == dst:
+                    raise ValueError(f"self-loop rejected for peer {src!r}")
+                if (
+                    weight is None
+                    or isinstance(weight, bool)
+                    or not isinstance(weight, (int, float))
+                ):
+                    raise ValueError(
+                        f"invalid weight for edge {src!r} -> {dst!r}: {weight!r}"
+                    )
+                w_float = float(weight)
+                if math.isnan(w_float) or math.isinf(w_float):
+                    raise ValueError(
+                        f"non-finite weight for edge {src!r} -> {dst!r}: {weight!r}"
+                    )
+                if w_float < 0.0:
+                    raise ValueError(
+                        f"negative weight for edge {src!r} -> {dst!r}: {weight!r}"
+                    )
+                normalized[src][dst] = w_float
+                edge_count += 1
+        elif isinstance(targets, (list, tuple)):
+            for dst in targets:
+                if not isinstance(dst, str) or not dst.strip():
+                    raise ValueError(f"invalid target peer ID: {dst!r}")
+                if dst not in peers_set:
+                    raise ValueError(f"orphan target peer reference: {src!r} -> {dst!r}")
+                if src == dst:
+                    raise ValueError(f"self-loop rejected for peer {src!r}")
+                if dst not in normalized[src]:
+                    normalized[src][dst] = 1.0
+                    edge_count += 1
+        else:
+            raise ValueError(  # noqa: TRY004
+                f"targets for peer {src!r} must be a Mapping or list/tuple, "
+                f"got {type(targets).__name__}"
+            )
+
+    # 3-color DFS cycle detection: 0=white, 1=gray, 2=black
+    color: dict[str, int] = dict.fromkeys(normalized, 0)
+
+    def _dfs(node: str) -> None:
+        color[node] = 1
+        for nxt in normalized[node]:
+            nxt_color = color[nxt]
+            if nxt_color == 1:
+                raise ValueError(f"directed routing cycle detected: {node!r} -> {nxt!r}")
+            if nxt_color == 0:
+                _dfs(nxt)
+        color[node] = 2
+
+    for node in normalized:
+        if color[node] == 0:
+            _dfs(node)
+
+    return {
+        "valid": True,
+        "peer_count": len(peers_set),
+        "edge_count": edge_count,
+        "normalized_routes": normalized,
+    }
 
 
 def _to_json_safe(value: Any) -> Any:
@@ -958,6 +1086,25 @@ def dispatch_wire_frame(
 
     if repo_root is not None and not work_allowed(Path(repo_root), event_spec):
         repo_root = None
+
+    for route_key in ("peer_routes", "routing_table"):
+        if route_key in event_spec and event_spec[route_key] is not None:
+            try:
+                validate_peer_wire_routes(event_spec[route_key])
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "execution_id": execution_id,
+                    "wire_frame": None,
+                    "decoded": None,
+                    "roundtrip_verified": False,
+                    "fleet_bridge_result": None,
+                    "gh_bridge_result": None,
+                    "organs_invoked": [],
+                    "ledger_events": [],
+                    "errors": [str(exc)],
+                }
+
     msg_type = _extract_msg_type(event_spec)
     entity_id = _extract_entity_id(event_spec)
     state_delta = _extract_state_delta(event_spec)

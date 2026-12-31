@@ -109,7 +109,10 @@ def _extract_active_live(payload: dict[str, Any] | None) -> tuple[int | None, bo
 
 
 def _collect_string_list(value: Any) -> list[str]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if not isinstance(value, Sequence) or isinstance(value, bytes):
         return []
     return sorted({str(item).strip() for item in value if str(item).strip()})
 
@@ -162,7 +165,7 @@ def run_monotonic_ratchet_gate(
                 break
 
     crucible_ok = True
-    if crucible_explicit and receipt_data is None:
+    if (crucible_explicit or bool(receipt_source)) and receipt_data is None:
         crucible_ok = False
         failures.append("crucible_receipt_invalid")
     elif receipt_data is not None:
@@ -295,10 +298,18 @@ def run_monotonic_ratchet_gate(
     current_live, current_invalid = _extract_active_live(current_data)
     baseline_live, baseline_invalid = _extract_active_live(baseline_data)
     activation_ok = True
-    if (current_explicit and (current_data is None or current_invalid or current_live is None)) or current_invalid:
+    if (
+        (current_explicit and (current_data is None or current_invalid or current_live is None))
+        or (bool(current_src) and current_data is None)
+        or current_invalid
+    ):
         activation_ok = False
         failures.append("organ_activation_current_invalid")
-    if (baseline_explicit and (baseline_data is None or baseline_invalid or baseline_live is None)) or baseline_invalid:
+    if (
+        (baseline_explicit and (baseline_data is None or baseline_invalid or baseline_live is None))
+        or (bool(baseline_src) and baseline_data is None)
+        or baseline_invalid
+    ):
         activation_ok = False
         failures.append("organ_activation_baseline_invalid")
     if (

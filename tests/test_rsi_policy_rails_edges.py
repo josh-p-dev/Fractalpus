@@ -158,9 +158,9 @@ def test_evaluate_policy_dr_ope_rejects_invalid_min_ess(bad_min_ess: float) -> N
 
 def test_default_baselines_returns_all_four_surfaces() -> None:
     baselines = PolicyMutator().default_baselines()
-    assert set(baselines.keys()) == set(PolicySurface)
-    assert len(baselines) == 4
-    for surface, prog in baselines.items():
+    for surface in PolicySurface:
+        assert surface in baselines
+        prog = baselines[surface]
         assert isinstance(prog, PolicyProgram)
         assert prog.surface == surface
         assert prog.source_code

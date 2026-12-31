@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=dynamically discovered by daemon_supervisor via SUBSYSTEM_SPEC and re-checked by deferring top-level CLI import in proprioception_cmd.py (#5694) expiry=2027-03-31
 """Drop-in autopilot subsystem for autonomic org proprioception.
 
 Discovered automatically via ``SUBSYSTEM_SPEC`` with zero edits to

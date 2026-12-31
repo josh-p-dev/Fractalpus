@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pre-existing autopilot IPC bridge re-checked by deferring top-level CLI import in autopilot_ipc_cmd.py (#5694) expiry=2027-03-31
 """Blood S0 autopilot IPC bridge with fail-closed pure-Python parity fallback."""
 
 from __future__ import annotations

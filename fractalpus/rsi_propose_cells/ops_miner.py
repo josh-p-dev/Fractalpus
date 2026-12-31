@@ -65,11 +65,81 @@ def _is_graveyard_name(path: Path) -> bool:
     return low == "graveyard.jsonl"
 
 
+_OPS_LEDGER_JSONL_TOKENS: tuple[str, ...] = (
+    "receipt",
+    "ledger",
+    "events",
+    "heartbeat",
+    "audit",
+    "notification",
+    "metrics",
+    "status",
+    "fleet_heal",
+    "drift_recompile",
+)
+
+_PROSE_ERROR_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "none", "true", "false", "null", "unknown", "the", "a", "an", "to",
+        "in", "of", "for", "with", "on", "at", "by", "from", "is", "are",
+        "was", "were", "be", "been", "has", "have", "had", "not", "no",
+        "that", "this", "it", "or", "and", "but", "if", "when", "then",
+        "also", "only", "after", "before", "into", "over", "under", "again",
+        "more", "some", "any", "all", "such", "code", "file", "line", "test",
+        "tests", "run", "running", "check", "checks", "found", "seen",
+        "message", "messages", "detail", "details", "handling", "handled",
+        "reporting", "reported", "detected", "expected", "actual", "should",
+        "must", "will", "would", "could", "can", "cannot", "never", "always",
+    }
+)
+
+_REAL_ERROR_TOKEN_HINTS: tuple[str, ...] = (
+    "error", "err", "exception", "fail", "timeout", "denied", "refused",
+    "corrupt", "invalid", "missing", "crash", "traceback", "errno", "exit",
+    "permission", "broken", "overflow", "underflow", "conflict", "deadlock",
+    "assertion", "syntax", "type", "value", "key", "attribute", "import",
+    "module", "runtime", "oserror", "ioerror", "jsondecode", "subprocess",
+)
+
+
+def _is_ops_ledger_jsonl(path: Path) -> bool:
+    """Return True for operational ``.ops/*.jsonl`` ledger files (not transcripts)."""
+    low = path.name.lower()
+    if not low.endswith(".jsonl"):
+        return False
+    if any(tok in low for tok in _OPS_LEDGER_JSONL_TOKENS):
+        return True
+    parts = [p.lower() for p in path.parts]
+    return bool(".ops" in parts and path.parent.name.lower() == ".ops" and "transcript" not in low)
+
+
+def _is_real_error_signature(sig_raw: str) -> bool:
+    """Filter plain prose words/sentences out of ``err:*`` scar signatures."""
+    cleaned = sig_raw.strip().lower().strip("-_")
+    if len(cleaned) < 3:
+        return False
+    tokens = [t for t in cleaned.split("-") if t]
+    if not tokens:
+        return False
+    if all(t in _PROSE_ERROR_STOPWORDS for t in tokens):
+        return False
+    if len(tokens) >= 4:
+        has_hint = any(
+            any(h in t for h in _REAL_ERROR_TOKEN_HINTS) or any(ch.isdigit() for ch in t)
+            for t in tokens
+        )
+        if not has_hint:
+            return False
+    return True
+
+
 def _is_transcript_name(path: Path) -> bool:
     low = path.name.lower()
     if low == "graveyard.jsonl":
         return False
     if _is_hook_telemetry_name(path.name):
+        return False
+    if _is_ops_ledger_jsonl(path):
         return False
     return low.endswith(".jsonl")
 
@@ -300,9 +370,10 @@ def _scan_text_signals(
     err_match = _ERROR_TEXT_RE.search(text)
     if err_match:
         sig_raw = _slugify(err_match.group(1), max_len=40)
-        sig = f"err:{sig_raw}"
-        error_counts[sig] += 1
-        error_receipts.setdefault(sig, f"{rel}: {_short_text(err_match.group(0), 120)}")
+        if _is_real_error_signature(sig_raw):
+            sig = f"err:{sig_raw}"
+            error_counts[sig] += 1
+            error_receipts.setdefault(sig, f"{rel}: {_short_text(err_match.group(0), 120)}")
 
 
 def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:

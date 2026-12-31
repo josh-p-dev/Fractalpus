@@ -425,13 +425,20 @@ def run_proprioception(
         )
 
         classification = _extract_classification(verdict)
+        snap_map = _to_mapping(snapshot) or {}
+        metrics_map = snap_map.get("metrics") if isinstance(snap_map.get("metrics"), Mapping) else {}
+        raw_counts_map = snap_map.get("raw_counts") if isinstance(snap_map.get("raw_counts"), Mapping) else {}
+        ci_map = snap_map.get("ci") if isinstance(snap_map.get("ci"), Mapping) else {}
+        active_shifts = snap_map.get(
+            "active_shifts",
+            raw_counts_map.get("active_shifts", metrics_map.get("active_shifts")),
+        )
+        telemetry_records = snap_map.get(
+            "telemetry_records",
+            raw_counts_map.get("telemetry_records", metrics_map.get("telemetry_records")),
+        )
         if classification == "drift_warning":
-            snap_map = _to_mapping(snapshot) or {}
-            metrics_map = snap_map.get("metrics") if isinstance(snap_map.get("metrics"), Mapping) else {}
-            ci_map = snap_map.get("ci") if isinstance(snap_map.get("ci"), Mapping) else {}
             max_pr_gate_s = snap_map.get("max_pr_gate_s", ci_map.get("max_pr_gate_s", metrics_map.get("max_pr_gate_s")))
-            active_shifts = snap_map.get("active_shifts", metrics_map.get("active_shifts"))
-            telemetry_records = snap_map.get("telemetry_records", metrics_map.get("telemetry_records"))
             if (
                 max_pr_gate_s is None
                 and (active_shifts is None or active_shifts == 0)
@@ -442,6 +449,11 @@ def run_proprioception(
             "status": "ok",
             "classification": classification,
             "health_state": classification,
+            "active_shifts": active_shifts,
+            "raw_counts": {
+                **dict(raw_counts_map),
+                **({"active_shifts": active_shifts} if active_shifts is not None else {}),
+            },
             "probe_elapsed_ms": probe_elapsed_ms,
             "founder_interventions_per_shift": _extract_founder_interventions(
                 snapshot, verdict, reflexes_result

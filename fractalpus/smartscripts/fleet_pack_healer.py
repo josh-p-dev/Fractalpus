@@ -14,6 +14,8 @@ Composes with :mod:`fractalpus.smartscripts.deopt_auto_healer` to provide:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import time
 from collections.abc import Sequence
@@ -48,6 +50,67 @@ from fractalpus.smartscripts.drift_recompiler import (
     scan_drifted_packs,
 )
 from fractalpus.smartscripts.recorder import atomic_append_jsonl
+
+_FLEET_RECOMPILE_COOLDOWN_SEC = 300.0
+_FLEET_RECOMPILE_STATE_FILENAME = "fleet_recompile_guard.json"
+
+
+def _is_virtual_fleet_target(skill_id: str) -> bool:
+    """Return True for virtual ``fleet.*`` packs that should not churn-recompile."""
+    sid = str(skill_id or "").strip().lower()
+    return sid.startswith("fleet.")
+
+
+def _report_content_hash(report: Any) -> str:
+    """Compute a deterministic content hash for a drift report."""
+    payload = report.to_dict() if hasattr(report, "to_dict") else {"skill_id": str(getattr(report, "skill_id", report))}
+    raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _filter_drifted_packs_with_guard(
+    drifted_packs: Sequence[Any],
+    store_dir: Path,
+    *,
+    cooldown_sec: float = _FLEET_RECOMPILE_COOLDOWN_SEC,
+    now_ts: float | None = None,
+) -> tuple[list[Any], list[str]]:
+    """Skip virtual ``fleet.*`` targets or unchanged packs within cooldown window."""
+    now = float(time.time() if now_ts is None else now_ts)
+    guard_path = store_dir / _FLEET_RECOMPILE_STATE_FILENAME
+    state: dict[str, dict[str, Any]] = {}
+    if guard_path.is_file():
+        try:
+            loaded = json.loads(guard_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except (OSError, ValueError):
+            state = {}
+
+    allowed: list[Any] = []
+    skipped: list[str] = []
+    for report in drifted_packs:
+        sid = str(getattr(report, "skill_id", ""))
+        if _is_virtual_fleet_target(sid):
+            skipped.append(sid)
+            continue
+        chash = _report_content_hash(report)
+        prev = state.get(sid) if isinstance(state.get(sid), dict) else None
+        if prev is not None and prev.get("content_hash") == chash:
+            last_ts = prev.get("last_ts")
+            if isinstance(last_ts, (int, float)) and (now - float(last_ts)) < cooldown_sec:
+                skipped.append(sid)
+                continue
+        state[sid] = {"content_hash": chash, "last_ts": now}
+        allowed.append(report)
+
+    if allowed:
+        try:
+            store_dir.mkdir(parents=True, exist_ok=True)
+            guard_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return allowed, skipped
 
 __all__ = [
     "FLEET_HEAL_RECEIPTS_FILENAME",
@@ -664,12 +727,19 @@ def heal_fleet_smartscripts(
     recompile_failed: list[str] = []
     recompile_outcomes: list[dict[str, Any]] = []
     if drifted_packs:
-        raw_recompile_outcomes = auto_recompile_drifted_packs(
-            resolved_store,
-            repo_root=resolved_repo,
-            dry_run=dry_run,
-            provenance=resolved_provenance,
-            drifted_reports=drifted_packs,
+        guarded_packs, _skipped_guard = _filter_drifted_packs_with_guard(
+            drifted_packs, resolved_store
+        )
+        raw_recompile_outcomes = (
+            auto_recompile_drifted_packs(
+                resolved_store,
+                repo_root=resolved_repo,
+                dry_run=dry_run,
+                provenance=resolved_provenance,
+                drifted_reports=guarded_packs,
+            )
+            if guarded_packs
+            else []
         )
         for rc_outcome in raw_recompile_outcomes:
             recompile_outcomes.append(rc_outcome.to_dict())

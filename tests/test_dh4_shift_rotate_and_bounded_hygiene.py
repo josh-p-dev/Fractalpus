@@ -17,12 +17,11 @@ from typing import Any
 
 import pytest
 
+import fractalpus.cli
 from fractalpus.bus import resolve_org_bus
 from fractalpus.bus import tidy as bus_tidy
 from fractalpus.bus.status import cmd_status
 from fractalpus.bus_cells.done_honesty_cell import validate_done_sentinel
-from fractalpus.commands.shift_cmd import _cmd_shift_hygiene as cmd_shift_hygiene
-from fractalpus.commands.shift_cmd import _cmd_shift_rotate as cmd_shift_rotate
 from fractalpus.comms.directory import load_directory, rebind_logical_role
 from fractalpus.supervisor.cards import rebind_children as supervisor_rebind_children
 
@@ -295,44 +294,57 @@ def test_shift_rotate_end_to_end_lossless_and_bounded_hygiene(
 
     monkeypatch.setattr(bus_tidy, "resolve_org_bus", lambda _mod=None: _FakeBus())
 
-    # 1. Dry-run first: zero mutations
-    dry_ns = argparse.Namespace(
-        role_key="@l0",
-        from_cid=fx["old_l0_cid"],
-        new_cid=fx["new_l0_cid"],
-        repo_root=str(repo_root),
-        shifts_dir=str(shifts_dir),
-        no_notify=True,
-        no_retire=True,
-        no_recursive=True,
-        dry_run=True,
-        json=True,
-    )
+    # 1. Dry-run first via live CLI entrypoint: zero mutations
     buf = io.StringIO()
     with redirect_stdout(buf):
-        rc_dry = cmd_shift_rotate(dry_ns)
+        rc_dry = fractalpus.cli.main(
+            [
+                "shift",
+                "rotate",
+                "--role-key",
+                "@l0",
+                "--from-cid",
+                fx["old_l0_cid"],
+                "--new-cid",
+                fx["new_l0_cid"],
+                "--repo-root",
+                str(repo_root),
+                "--shifts-dir",
+                str(shifts_dir),
+                "--no-notify",
+                "--no-retire",
+                "--dry-run",
+                "--json",
+            ]
+        )
     assert rc_dry == 0
     dry_payload = json.loads(buf.getvalue())
     assert dry_payload.get("dry_run") is True
     # Directory still points to old L0 after dry-run
     assert _resolve_role_cid("@l0", ops_dir=ops_dir) == fx["old_l0_cid"]
 
-    # 2. Live atomic shift rotate
-    live_ns = argparse.Namespace(
-        role_key="@l0",
-        from_cid=fx["old_l0_cid"],
-        new_cid=fx["new_l0_cid"],
-        repo_root=str(repo_root),
-        shifts_dir=str(shifts_dir),
-        no_notify=True,
-        no_retire=True,
-        no_recursive=True,
-        dry_run=False,
-        json=True,
-    )
+    # 2. Live atomic shift rotate via live CLI entrypoint
     buf = io.StringIO()
     with redirect_stdout(buf):
-        rc_live = cmd_shift_rotate(live_ns)
+        rc_live = fractalpus.cli.main(
+            [
+                "shift",
+                "rotate",
+                "--role-key",
+                "@l0",
+                "--from-cid",
+                fx["old_l0_cid"],
+                "--new-cid",
+                fx["new_l0_cid"],
+                "--repo-root",
+                str(repo_root),
+                "--shifts-dir",
+                str(shifts_dir),
+                "--no-notify",
+                "--no-retire",
+                "--json",
+            ]
+        )
     assert rc_live == 0
     live_payload = json.loads(buf.getvalue())
     assert live_payload.get("ok") is True
@@ -474,15 +486,19 @@ def test_shift_hygiene_standalone(
             return {}
 
     monkeypatch.setattr(bus_tidy, "resolve_org_bus", lambda _mod=None: _FakeBus())
-    ns = argparse.Namespace(
-        repo_root=str(fx["repo_root"]),
-        shifts_dir=str(fx["shifts_dir"]),
-        dry_run=False,
-        json=True,
-    )
     buf = io.StringIO()
     with redirect_stdout(buf):
-        rc = cmd_shift_hygiene(ns)
+        rc = fractalpus.cli.main(
+            [
+                "shift",
+                "hygiene",
+                "--repo-root",
+                str(fx["repo_root"]),
+                "--shifts-dir",
+                str(fx["shifts_dir"]),
+                "--json",
+            ]
+        )
     assert rc == 0
     payload = json.loads(buf.getvalue())
     assert payload.get("ok") is True

@@ -86,6 +86,17 @@ def _finding_to_mismatch(finding: dict[str, Any], default_threshold: float) -> d
     )
 
 
+def _extract_mismatched_keys(mismatches: list[dict[str, Any]]) -> list[str]:
+    """Return sorted unique mismatch labels for concise drift/error reporting."""
+    return sorted(
+        {
+            str(item.get("label"))
+            for item in mismatches
+            if isinstance(item, dict) and item.get("label")
+        }
+    )
+
+
 def _is_s0_fatal_error(s0_bundle: dict[str, Any]) -> bool:
     if s0_bundle.get("facts"):
         return False
@@ -142,6 +153,7 @@ def run_living_docs_pipeline(
                     f"Fix {SMARTSCRIPT_REL_PATH.as_posix()} and re-run {REMEDIATION_COMMAND}",
                 )
             ],
+            "mismatched_keys": ["smartscript_load_error"],
             "engine": ENGINE_NAME,
             "smartscript_id": smartscript_id,
             "smartscript_sha256": smartscript_sha256,
@@ -197,6 +209,7 @@ def run_living_docs_pipeline(
             "updated_files": updated_files,
             "matches": all_matches,
             "mismatches": all_mismatches,
+            "mismatched_keys": _extract_mismatched_keys(all_mismatches),
             "engine": ENGINE_NAME,
             "smartscript_id": smartscript_id,
             "smartscript_sha256": smartscript_sha256,
@@ -300,6 +313,7 @@ def run_living_docs_pipeline(
         "updated_files": updated_files,
         "matches": all_matches,
         "mismatches": all_mismatches,
+        "mismatched_keys": _extract_mismatched_keys(all_mismatches),
         "engine": ENGINE_NAME,
         "smartscript_id": smartscript_id,
         "smartscript_sha256": smartscript_sha256,

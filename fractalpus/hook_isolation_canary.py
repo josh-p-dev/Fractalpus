@@ -294,7 +294,7 @@ def run_native_deny_parity_canary(
     with tempfile.TemporaryDirectory(
         prefix="fractalpus-native-canary-", ignore_cleanup_errors=True
     ) as workspace:
-        (Path(workspace) / ".git").mkdir()
+        (Path(workspace) / ".git").write_text("gitdir: .git-canary\n", encoding="utf-8")
         env = dict(os.environ)
         env.pop("FRACTALPUS_DISABLE_NATIVE_HOOKS", None)
         env.pop("FRACTALPUS_DISABLE_NATIVE_BLOOD", None)
@@ -355,7 +355,7 @@ def run_hook_isolation_canary(
     with tempfile.TemporaryDirectory(
         prefix="fractalpus-canary-", ignore_cleanup_errors=True
     ) as workspace:
-        (Path(workspace) / ".git").mkdir()
+        (Path(workspace) / ".git").write_text("gitdir: .git-canary\n", encoding="utf-8")
         env = dict(
             os.environ, PYTHONPATH="", PYTHONNOUSERSITE="1", HOME=workspace,
             USERPROFILE=workspace, PLUGIN_ROOT=str(root), FRACTALPUS_ROOT=str(root),

@@ -363,3 +363,106 @@ def extract_invariants_batch(events: Sequence[Mapping[str, Any]]) -> list[Causal
     if isinstance(events, (str, bytes)) or not isinstance(events, Sequence):
         raise InvariantValidationError("events must be a sequence of event mappings")
     return [extract_invariant(event) for event in events]
+
+
+def _merge_reason_values(existing: Any, incoming: Any) -> str | None:
+    """Merge ``reason`` / ``root_cause`` values deterministically without dropping any."""
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in (existing, incoming):
+        if raw is None:
+            continue
+        items = raw if isinstance(raw, (list, tuple)) else [raw]
+        for item in items:
+            for part in str(item).split(" | "):
+                clean = part.strip()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    unique.append(clean)
+    if not unique:
+        return None
+    return " | ".join(sorted(unique))
+
+
+def _merge_expiry_utc(existing: str | None, incoming: str | None) -> str | None:
+    """Keep the earliest (most conservative) valid UTC expiry across duplicates."""
+    candidates: list[datetime] = []
+    for raw in (existing, incoming):
+        if raw is not None and str(raw).strip():
+            candidates.append(parse_iso8601_utc(str(raw), field_name="expiry_utc"))
+    if not candidates:
+        return None
+    return format_utc_iso(min(candidates))
+
+
+def deduplicate_invariants(invariants: Sequence[CausalInvariant]) -> list[CausalInvariant]:
+    """Deduplicate equivalent wave invariants while preserving Reason+Expiry metadata.
+
+    Groups records by normalized ``(scope, polarity, normalized_statement)``
+    (or ``claim_id`` if it already matched a prior record). When merging
+    duplicates:
+
+    - Keeps the earliest (most conservative) valid ``expiry_utc`` when multiple
+      exist, or the sole non-null expiry when one record omits it.
+    - Preserves all unique non-empty ``reason`` and ``root_cause`` metadata
+      values deterministically (sorted and joined with ``" | "``).
+    - Unions ``concepts`` deterministically.
+    """
+    if isinstance(invariants, (str, bytes)) or not isinstance(invariants, Sequence):
+        raise InvariantValidationError("invariants must be a sequence of CausalInvariant records")
+
+    merged_by_key: dict[tuple[str, str, str], CausalInvariant] = {}
+    key_by_claim_id: dict[str, tuple[str, str, str]] = {}
+    order: list[tuple[str, str, str]] = []
+
+    for inv in invariants:
+        if not isinstance(inv, CausalInvariant):
+            raise InvariantValidationError(
+                f"Expected CausalInvariant instance, got {type(inv).__name__}"
+            )
+        norm_stmt = " ".join(inv.statement.lower().split())
+        norm_key = (inv.scope.strip().lower(), inv.polarity.strip().lower(), norm_stmt)
+        canonical_key = key_by_claim_id.get(inv.claim_id, norm_key)
+
+        if canonical_key not in merged_by_key:
+            merged_by_key[canonical_key] = inv
+            key_by_claim_id[inv.claim_id] = canonical_key
+            order.append(canonical_key)
+            continue
+
+        prev = merged_by_key[canonical_key]
+        merged_meta = dict(prev.metadata)
+        for k, v in inv.metadata.items():
+            if k in {"reason", "root_cause"}:
+                merged_val = _merge_reason_values(merged_meta.get(k), v)
+                if merged_val is not None:
+                    merged_meta[k] = merged_val
+            elif k not in merged_meta or merged_meta[k] in (None, ""):
+                merged_meta[k] = v
+
+        for field_name in ("reason", "root_cause"):
+            if field_name in prev.metadata and field_name not in inv.metadata:
+                merged_val = _merge_reason_values(prev.metadata.get(field_name), None)
+                if merged_val is not None:
+                    merged_meta[field_name] = merged_val
+
+        merged_expiry = _merge_expiry_utc(prev.expiry_utc, inv.expiry_utc)
+        merged_concepts = tuple(dict.fromkeys((*prev.concepts, *inv.concepts)))
+
+        merged_by_key[canonical_key] = CausalInvariant(
+            claim_id=prev.claim_id,
+            statement=prev.statement,
+            scope=prev.scope,
+            polarity=prev.polarity,
+            ttl_sec=prev.ttl_sec if prev.ttl_sec is not None else inv.ttl_sec,
+            evidence_hash=prev.evidence_hash,
+            concepts=merged_concepts,
+            created_at_utc=prev.created_at_utc or inv.created_at_utc,
+            expiry_utc=merged_expiry,
+            source_event_id=prev.source_event_id or inv.source_event_id,
+            metadata=merged_meta,
+            schema_version=prev.schema_version,
+        )
+        key_by_claim_id[inv.claim_id] = canonical_key
+
+    return [merged_by_key[k] for k in order]

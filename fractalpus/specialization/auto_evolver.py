@@ -31,6 +31,8 @@ from ._storage import _locked_read_jsonl
 from .bai_racing import (
     DEFAULT_BAI_ALPHA,
     DEFAULT_BAI_RHO,
+    _validate_bai_hyperparams,
+    _validate_finite_reward,
     race_specialist_variants,
 )
 from .calibration import wilson_ci_95
@@ -788,11 +790,8 @@ def promote_shadow_records_to_active(
 
 def _extract_holdout_score(row: Mapping[str, Any], verified: bool) -> float:
     raw_score = row.get("holdout_score")
-    if raw_score is not None and not isinstance(raw_score, bool):
-        try:
-            return float(raw_score)
-        except (TypeError, ValueError):
-            pass
+    if raw_score is not None:
+        return _validate_finite_reward(raw_score, field_name="holdout_score")
     return 1.0 if verified else 0.0
 
 
@@ -817,6 +816,13 @@ def evolve_specialist_variants_with_bai(
     to ``negative_ledger`` when ``store`` is provided). Only a statistically
     verified winner is promoted to ``ACTIVE``.
     """
+    alpha_f, rho_f, sigma_f, epsilon_f = _validate_bai_hyperparams(
+        alpha=alpha,
+        rho=rho,
+        sigma=sigma,
+        epsilon=epsilon,
+    )
+
     now_dt = _parse_iso_utc(now_utc) if now_utc else datetime.now(timezone.utc)
     if now_dt is None:
         now_dt = datetime.now(timezone.utc)
@@ -829,17 +835,23 @@ def evolve_specialist_variants_with_bai(
         if not vid:
             continue
         if vid in holdout_metrics:
-            variant_scores[vid] = [float(x) for x in holdout_metrics[vid]]
+            variant_scores[vid] = [
+                _validate_finite_reward(x, field_name=f"holdout_metrics[{vid!r}]")
+                for x in holdout_metrics[vid]
+            ]
     if placebo_arm_id and placebo_arm_id in holdout_metrics and placebo_arm_id not in variant_scores:
-        variant_scores[placebo_arm_id] = [float(x) for x in holdout_metrics[placebo_arm_id]]
+        variant_scores[placebo_arm_id] = [
+            _validate_finite_reward(x, field_name=f"holdout_metrics[{placebo_arm_id!r}]")
+            for x in holdout_metrics[placebo_arm_id]
+        ]
 
     if variant_scores:
         race_result = race_specialist_variants(
             variant_scores,
-            sigma=sigma,
-            rho=rho,
-            alpha=alpha,
-            epsilon=epsilon,
+            sigma=sigma_f,
+            rho=rho_f,
+            alpha=alpha_f,
+            epsilon=epsilon_f,
             min_observations=min_observations,
             ttl_days=ttl_days,
             now_utc=now_iso,
@@ -857,9 +869,9 @@ def evolve_specialist_variants_with_bai(
             "arm_stats": {},
             "stopped": False,
             "evaluations_used": 0,
-            "sigma": float(sigma) if sigma is not None else 0.0,
-            "alpha": float(alpha),
-            "rho": float(rho),
+            "sigma": sigma_f if sigma_f is not None else 0.0,
+            "alpha": alpha_f,
+            "rho": rho_f,
         }
 
     verified = bool(race_result.get("verified", False))

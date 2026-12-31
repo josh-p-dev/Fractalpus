@@ -323,7 +323,7 @@ def _is_in_antigravity_brain_scratch(resolved: Path, ws_root: Path | None) -> bo
     if rel_parts is None or len(rel_parts) < 3:
         return False
     cid, subdir = rel_parts[0], rel_parts[1]
-    if cid in ("", ".", "..") or subdir != "scratch":
+    if cid in ("", ".", "..") or subdir.lower() != "scratch":
         return False
     return True
 
@@ -836,10 +836,12 @@ def _is_target_in_declared_sniper_files(
             entry_roots.append(canon_ws)
     except (OSError, ValueError):
         pass
-    ws_primary = _resolve_validated_worktree_primary_repo(ws_root)
+    ws_git_root = _find_git_root(ws_root)
+    ws_primary = _resolve_validated_worktree_primary_repo(ws_git_root)
     if ws_primary is not None and all(_norm_path_key(ws_primary) != _norm_path_key(r) for r in entry_roots):
         entry_roots.append(ws_primary)
-    wt_primary = _resolve_validated_worktree_primary_repo(target_root)
+    wt_git_root = _find_git_root(target_root)
+    wt_primary = _resolve_validated_worktree_primary_repo(wt_git_root)
     if wt_primary is not None and all(_norm_path_key(wt_primary) != _norm_path_key(r) for r in entry_roots):
         entry_roots.append(wt_primary)
 

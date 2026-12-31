@@ -11,19 +11,24 @@ from fractalpus.stigmergic_board.memorag_clue_index import (
     MemoRAGClueHeader,
     MemoRAGClueIndex,
 )
+from fractalpus.stigmergic_board.native_decay_bridge import (
+    evaluate_decay_batch,
+    evaluate_decay_batch_python,
+    resolve_pheromone_decay_s0_binary,
+)
 from fractalpus.stigmergic_board.pheromone import (
     DEFAULT_DECAY_LAMBDA,
     DEFAULT_REINFORCE_ALPHA,
     DEFAULT_TTL_SECONDS,
+    VALID_PHEROMONE_KINDS,
     Pheromone,
     PheromoneKind,
-    VALID_PHEROMONE_KINDS,
     normalize_scope,
 )
 from fractalpus.stigmergic_board.privacy import (
+    SECRET_PATTERNS,
     LeakageError,
     PrivacyViolationError,
-    SECRET_PATTERNS,
     sanitize_public_text,
     validate_no_secrets,
 )
@@ -34,6 +39,8 @@ __all__ = [
     "DEFAULT_DECAY_LAMBDA",
     "DEFAULT_REINFORCE_ALPHA",
     "DEFAULT_TTL_SECONDS",
+    "SECRET_PATTERNS",
+    "VALID_PHEROMONE_KINDS",
     "DeadEndClue",
     "LeakageError",
     "MemoRAGClueHeader",
@@ -41,10 +48,11 @@ __all__ = [
     "Pheromone",
     "PheromoneKind",
     "PrivacyViolationError",
-    "SECRET_PATTERNS",
     "StigmergicBoard",
-    "VALID_PHEROMONE_KINDS",
+    "evaluate_decay_batch",
+    "evaluate_decay_batch_python",
     "normalize_scope",
+    "resolve_pheromone_decay_s0_binary",
     "resolve_shared_board_dir",
     "sanitize_public_text",
     "validate_no_secrets",

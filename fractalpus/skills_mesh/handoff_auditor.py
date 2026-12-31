@@ -8,6 +8,29 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
+MOBILE_FIRST_DESCRIPTION_MAX_CHARS: int = 80
+REQUIRED_DESCRIPTION_END_TAG: str = "(Fractalpus)"
+CANONICAL_PERSONALITY_VISIBLE_SKILLS: frozenset[str] = frozenset(
+    {"megaswarm", "ambitionmaxx", "anti-monkey-paw", "exorcise"}
+)
+
+_TRUTHY_YAML_VALUES: frozenset[str] = frozenset({"true", "yes", "on", "1"})
+_SKILL_DESCRIPTION_RULES: frozenset[str] = frozenset(
+    {
+        "skill_description_missing",
+        "skill_description_brand_prefix",
+        "skill_description_missing_end_tag",
+        "skill_description_too_long",
+    }
+)
+_CANONICAL_INVARIANT_RULES: frozenset[str] = frozenset(
+    {
+        "canonical_skill_missing",
+        "canonical_skill_hidden",
+        "smartscripts_invariant_violation",
+    }
+)
+_BRAND_PREFIX_RE = re.compile(r"^fractalpus\b", re.IGNORECASE)
 
 _FENCE_RE = re.compile(r"^\s*(?:`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
@@ -45,6 +68,19 @@ class HandoffFinding:
 
 
 @dataclass(frozen=True)
+class _SkillFrontmatter:
+    """Parsed subset of YAML frontmatter from a SKILL.md file."""
+
+    present: bool
+    name: str | None = None
+    name_line: int = 1
+    description: str | None = None
+    description_line: int = 1
+    disable_slash_command: bool = False
+    disable_slash_command_line: int = 1
+
+
+@dataclass(frozen=True)
 class HandoffAuditReport:
     """Structured result of a cross-harness handoff audit."""
 
@@ -56,6 +92,8 @@ class HandoffAuditReport:
     dual_surface_leak_count: int
     malformed_slash_command_count: int
     maxx_naming_drift_count: int
+    skill_description_violation_count: int = 0
+    canonical_invariant_violation_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +106,8 @@ class HandoffAuditReport:
                 "dual_surface_leak": self.dual_surface_leak_count,
                 "malformed_slash_command": self.malformed_slash_command_count,
                 "maxx_naming_drift": self.maxx_naming_drift_count,
+                "skill_description_violation": self.skill_description_violation_count,
+                "canonical_invariant_violation": self.canonical_invariant_violation_count,
             },
             "findings": [finding.to_dict() for finding in self.findings],
         }
@@ -175,7 +215,289 @@ def _audit_line(
         )
 
 
-def audit_handoffs(repo_root: Path | None = None) -> HandoffAuditReport:
+def _unquote_yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        inner = value[1:-1]
+        return inner.replace('\\"', '"').replace("\\n", " ").replace("\\\\", "\\").strip()
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'").strip()
+    return value
+
+
+def _parse_skill_frontmatter(text: str) -> _SkillFrontmatter:
+    """Parse optional YAML frontmatter (``--- ... ---``) from a SKILL.md string."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return _SkillFrontmatter(present=False)
+
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return _SkillFrontmatter(present=False)
+
+    name: str | None = None
+    name_line = 1
+    description: str | None = None
+    description_line = 1
+    disable_slash_command = False
+    disable_slash_command_line = 1
+
+    idx = 1
+    while idx < end_idx:
+        raw_line = lines[idx]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        # Only parse top-level keys (not indented continuation lines)
+        if raw_line[0].isspace() or ":" not in raw_line:
+            idx += 1
+            continue
+
+        key, rest = raw_line.split(":", 1)
+        key = key.strip()
+        value = rest.strip()
+        line_num = idx + 1
+
+        if key == "name":
+            name = _unquote_yaml_scalar(value)
+            name_line = line_num
+        elif key == "disable-slash-command":
+            disable_slash_command = (
+                _unquote_yaml_scalar(value).lower() in _TRUTHY_YAML_VALUES
+            )
+            disable_slash_command_line = line_num
+        elif key == "description":
+            description_line = line_num
+            if value in {">", ">-", ">+", "|", "|-", "|+"}:
+                block_lines: list[str] = []
+                idx += 1
+                while idx < end_idx:
+                    cont = lines[idx]
+                    if not cont.strip():
+                        block_lines.append("")
+                        idx += 1
+                        continue
+                    if cont[0].isspace():
+                        block_lines.append(cont.strip())
+                        idx += 1
+                        continue
+                    break
+                if value.startswith(">"):
+                    parts = [p for p in block_lines if p]
+                    description = " ".join(parts).strip()
+                else:
+                    description = "\n".join(block_lines).strip()
+                continue
+            description = _unquote_yaml_scalar(value)
+
+        idx += 1
+
+    return _SkillFrontmatter(
+        present=True,
+        name=name,
+        name_line=name_line,
+        description=description,
+        description_line=description_line,
+        disable_slash_command=disable_slash_command,
+        disable_slash_command_line=disable_slash_command_line,
+    )
+
+
+def audit_skill_descriptions(
+    repo_root: Path | None = None,
+    *,
+    max_prefix_chars: int = MOBILE_FIRST_DESCRIPTION_MAX_CHARS,
+) -> list[HandoffFinding]:
+    """Validate mobile-first YAML ``description`` rules on visible SKILL.md files."""
+    root = (repo_root or Path.cwd()).expanduser().resolve()
+    skills_dir = root / "skills"
+    if not skills_dir.is_dir():
+        return []
+
+    findings: list[HandoffFinding] = []
+    for skill_path in sorted(skills_dir.glob("*/SKILL.md")):
+        if not skill_path.is_file():
+            continue
+        rel_path = skill_path.relative_to(root).as_posix()
+        text = skill_path.read_text(encoding="utf-8", errors="replace")
+        fm = _parse_skill_frontmatter(text)
+        if not fm.present or fm.disable_slash_command:
+            continue
+
+        desc = (fm.description or "").strip()
+        if not desc:
+            findings.append(
+                HandoffFinding(
+                    file=rel_path,
+                    line=fm.description_line,
+                    rule="skill_description_missing",
+                    surface="antigravity_skill",
+                    snippet="",
+                    remediation=(
+                        "Add a non-empty mobile-first YAML 'description' ending "
+                        f"with '{REQUIRED_DESCRIPTION_END_TAG}'."
+                    ),
+                )
+            )
+            continue
+
+        if _BRAND_PREFIX_RE.match(desc):
+            findings.append(
+                HandoffFinding(
+                    file=rel_path,
+                    line=fm.description_line,
+                    rule="skill_description_brand_prefix",
+                    surface="antigravity_skill",
+                    snippet=desc,
+                    remediation=(
+                        "Remove the leading 'Fractalpus' prefix from 'description' "
+                        "and put the value proposition first."
+                    ),
+                )
+            )
+
+        has_end_tag = desc.endswith(REQUIRED_DESCRIPTION_END_TAG)
+        if not has_end_tag:
+            findings.append(
+                HandoffFinding(
+                    file=rel_path,
+                    line=fm.description_line,
+                    rule="skill_description_missing_end_tag",
+                    surface="antigravity_skill",
+                    snippet=desc,
+                    remediation=(
+                        f"End 'description' with '{REQUIRED_DESCRIPTION_END_TAG}'."
+                    ),
+                )
+            )
+
+        prefix = (
+            desc[: -len(REQUIRED_DESCRIPTION_END_TAG)].strip()
+            if has_end_tag
+            else desc
+        )
+        if len(prefix) > max_prefix_chars:
+            findings.append(
+                HandoffFinding(
+                    file=rel_path,
+                    line=fm.description_line,
+                    rule="skill_description_too_long",
+                    surface="antigravity_skill",
+                    snippet=desc,
+                    remediation=(
+                        f"Shorten description text before '{REQUIRED_DESCRIPTION_END_TAG}' "
+                        f"from {len(prefix)} to <= {max_prefix_chars} characters."
+                    ),
+                )
+            )
+
+    return findings
+
+
+def audit_canonical_skill_invariants(
+    repo_root: Path | None = None,
+) -> list[HandoffFinding]:
+    """Validate canonical personality visible skills and smartscripts invariants."""
+    root = (repo_root or Path.cwd()).expanduser().resolve()
+    findings: list[HandoffFinding] = []
+
+    for skill_name in sorted(CANONICAL_PERSONALITY_VISIBLE_SKILLS):
+        rel_path = f"skills/{skill_name}/SKILL.md"
+        skill_path = root / "skills" / skill_name / "SKILL.md"
+        if not skill_path.is_file():
+            findings.append(
+                HandoffFinding(
+                    file=rel_path,
+                    line=1,
+                    rule="canonical_skill_missing",
+                    surface="antigravity_skill",
+                    snippet=skill_name,
+                    remediation=(
+                        f"Restore canonical visible skill '{skill_name}' at '{rel_path}'."
+                    ),
+                )
+            )
+            continue
+
+        text = skill_path.read_text(encoding="utf-8", errors="replace")
+        fm = _parse_skill_frontmatter(text)
+        if fm.present and fm.disable_slash_command:
+            findings.append(
+                HandoffFinding(
+                    file=rel_path,
+                    line=fm.disable_slash_command_line,
+                    rule="canonical_skill_hidden",
+                    surface="antigravity_skill",
+                    snippet="disable-slash-command: true",
+                    remediation=(
+                        f"Canonical personality skill '{skill_name}' must stay visible; "
+                        "remove or set 'disable-slash-command: false'."
+                    ),
+                )
+            )
+
+    smartscripts_rel = "skills/smartscripts/SKILL.md"
+    smartscripts_path = root / "skills" / "smartscripts" / "SKILL.md"
+    if not smartscripts_path.is_file():
+        findings.append(
+            HandoffFinding(
+                file=smartscripts_rel,
+                line=1,
+                rule="smartscripts_invariant_violation",
+                surface="antigravity_skill",
+                snippet="missing",
+                remediation=(
+                    "Restore 'skills/smartscripts/SKILL.md' with 'name: smartscripts' "
+                    "and 'disable-slash-command: true'."
+                ),
+            )
+        )
+    else:
+        text = smartscripts_path.read_text(encoding="utf-8", errors="replace")
+        fm = _parse_skill_frontmatter(text)
+        if not fm.present or fm.name != "smartscripts":
+            findings.append(
+                HandoffFinding(
+                    file=smartscripts_rel,
+                    line=fm.name_line,
+                    rule="smartscripts_invariant_violation",
+                    surface="antigravity_skill",
+                    snippet=f"name: {fm.name!r}",
+                    remediation=(
+                        "'skills/smartscripts/SKILL.md' must keep exact "
+                        "'name: smartscripts'."
+                    ),
+                )
+            )
+        if not fm.present or not fm.disable_slash_command:
+            findings.append(
+                HandoffFinding(
+                    file=smartscripts_rel,
+                    line=fm.disable_slash_command_line,
+                    rule="smartscripts_invariant_violation",
+                    surface="antigravity_skill",
+                    snippet="disable-slash-command",
+                    remediation=(
+                        "'skills/smartscripts/SKILL.md' must set "
+                        "'disable-slash-command: true'."
+                    ),
+                )
+            )
+
+    return findings
+
+
+def audit_handoffs(
+    repo_root: Path | None = None,
+    *,
+    check_skill_descriptions: bool = False,
+    check_canonical_invariants: bool = False,
+) -> HandoffAuditReport:
     """Audit Dual-Surface handoff links and ``*maxx`` naming across a repository."""
     root = (repo_root or Path.cwd()).expanduser().resolve()
     targets = _collect_target_files(root)
@@ -199,6 +521,11 @@ def audit_handoffs(repo_root: Path | None = None) -> HandoffAuditReport:
                 findings=findings,
             )
 
+    if check_skill_descriptions:
+        findings.extend(audit_skill_descriptions(root))
+    if check_canonical_invariants:
+        findings.extend(audit_canonical_skill_invariants(root))
+
     dual_surface_leak_count = sum(
         1 for f in findings if f.rule == "dual_surface_leak"
     )
@@ -207,6 +534,12 @@ def audit_handoffs(repo_root: Path | None = None) -> HandoffAuditReport:
     )
     maxx_naming_drift_count = sum(
         1 for f in findings if f.rule == "maxx_naming_drift"
+    )
+    skill_description_violation_count = sum(
+        1 for f in findings if f.rule in _SKILL_DESCRIPTION_RULES
+    )
+    canonical_invariant_violation_count = sum(
+        1 for f in findings if f.rule in _CANONICAL_INVARIANT_RULES
     )
 
     return HandoffAuditReport(
@@ -218,6 +551,8 @@ def audit_handoffs(repo_root: Path | None = None) -> HandoffAuditReport:
         dual_surface_leak_count=dual_surface_leak_count,
         malformed_slash_command_count=malformed_slash_command_count,
         maxx_naming_drift_count=maxx_naming_drift_count,
+        skill_description_violation_count=skill_description_violation_count,
+        canonical_invariant_violation_count=canonical_invariant_violation_count,
     )
 
 

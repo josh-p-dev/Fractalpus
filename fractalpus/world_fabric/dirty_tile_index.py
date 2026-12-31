@@ -8,12 +8,24 @@ inverted spatial index mapping grid tiles to cached grounding boxes.
 from __future__ import annotations
 
 import hashlib
+import math
 import threading
 import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
 VALID_SOURCES: frozenset[str] = frozenset({"uia", "som", "jev"})
+
+
+def _validate_confidence(confidence: float) -> float:
+    if isinstance(confidence, bool):
+        raise TypeError(f"confidence must be a finite float in [0.0, 1.0], got {confidence!r}")
+    numeric = float(confidence)
+    if not math.isfinite(numeric) or numeric < 0.0 or numeric > 1.0:
+        raise ValueError(
+            f"confidence must be a finite float in [0.0, 1.0], got {confidence!r}"
+        )
+    return numeric
 
 
 def _validate_positive_int(name: str, value: int) -> int:
@@ -368,6 +380,7 @@ class DirtyTileIndex:
             raise ValueError(f"box_id must be a non-empty string, got {box_id!r}")
         validated_bbox = _validate_bbox(bbox)
         validated_source = _validate_source(source)
+        validated_confidence = _validate_confidence(confidence)
         x, y, w, h = validated_bbox
         tiles = _tiles_for_rect(x, y, w, h, self._tile_size)
 
@@ -380,7 +393,7 @@ class DirtyTileIndex:
                 bbox=validated_bbox,
                 source=validated_source,
                 label=label,
-                confidence=float(confidence),
+                confidence=validated_confidence,
                 frame_version=self._frame_version,
                 metadata=dict(metadata) if metadata is not None else {},
             )

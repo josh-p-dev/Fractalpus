@@ -106,6 +106,40 @@ def resolve_stigmergy_s0_binary(repo_root: str | Path | None = None) -> Path | N
     return None
 
 
+def _validate_finite(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return numeric
+
+
+def _validate_decay_inputs(
+    strength: float,
+    created_at: float,
+    ttl_seconds: float,
+    now: float,
+    decay_lambda: float,
+    reinforce_alpha: float,
+) -> tuple[float, float, float, float, float, float]:
+    s = _validate_finite(strength, "strength")
+    if s < 0.0:
+        raise ValueError(f"strength must be >= 0, got {strength!r}")
+    c = _validate_finite(created_at, "created_at")
+    t = _validate_finite(ttl_seconds, "ttl_seconds")
+    if t <= 0.0:
+        raise ValueError(f"ttl_seconds must be > 0, got {ttl_seconds!r}")
+    n = _validate_finite(now, "now")
+    dl = _validate_finite(decay_lambda, "decay_lambda")
+    if dl < 0.0:
+        raise ValueError(f"decay_lambda must be >= 0, got {decay_lambda!r}")
+    ra = _validate_finite(reinforce_alpha, "reinforce_alpha")
+    if ra < 0.0:
+        raise ValueError(f"reinforce_alpha must be >= 0, got {reinforce_alpha!r}")
+    return s, c, t, n, dl, ra
+
+
 def _compute_decay_python(
     strength: float,
     created_at: float,
@@ -117,16 +151,25 @@ def _compute_decay_python(
     superseded: bool = False,
 ) -> tuple[float, str]:
     """Pure-Python FadeMem access-reinforced exponential decay calculation."""
+    s, c, t, n, dl, ra = _validate_decay_inputs(
+        strength=strength,
+        created_at=created_at,
+        ttl_seconds=ttl_seconds,
+        now=now,
+        decay_lambda=decay_lambda,
+        reinforce_alpha=reinforce_alpha,
+    )
     if superseded:
         return 0.0, "superseded"
-    if now >= created_at + ttl_seconds:
+    if n >= c + t:
         return 0.0, "expired"
-    dt = max(0.0, now - created_at)
+    s_bound = min(1.0, s)
+    dt = max(0.0, n - c)
     if dt == 0.0:
-        return _clamp_strength(strength), "zero_dt"
-    denom = 1.0 + max(0.0, reinforce_alpha) * math.log(1.0 + max(0, access_count))
-    decayed = strength * math.exp(-(max(0.0, decay_lambda) * dt) / denom)
-    return _clamp_strength(decayed), "decayed"
+        return s_bound, "zero_dt"
+    denom = 1.0 + ra * math.log(1.0 + max(0, access_count))
+    decayed = s_bound * math.exp(-(dl * dt) / denom)
+    return max(0.0, min(s_bound, _clamp_strength(decayed))), "decayed"
 
 
 def compute_decay_s0(
@@ -147,18 +190,27 @@ def compute_decay_s0(
     Returns ``(effective_strength, reason, engine)`` where ``engine`` is
     ``"blood_s0"`` or ``"python_fallback"``.
     """
+    s, c, t, n, dl, ra = _validate_decay_inputs(
+        strength=strength,
+        created_at=created_at,
+        ttl_seconds=ttl_seconds,
+        now=now,
+        decay_lambda=decay_lambda,
+        reinforce_alpha=reinforce_alpha,
+    )
+    s_bound = min(1.0, s)
     bin_path = resolve_stigmergy_s0_binary(repo_root=repo_root)
     if bin_path is not None:
         cmd = [
             str(bin_path),
             "decay",
-            repr(float(strength)),
-            repr(float(created_at)),
-            repr(float(ttl_seconds)),
+            repr(s),
+            repr(c),
+            repr(t),
             str(max(0, int(access_count))),
-            repr(float(now)),
-            repr(float(decay_lambda)),
-            repr(float(reinforce_alpha)),
+            repr(n),
+            repr(dl),
+            repr(ra),
             "true" if superseded else "false",
         ]
         try:
@@ -180,19 +232,19 @@ def compute_decay_s0(
                     and isinstance(data.get("reason"), str)
                     and data["reason"]
                 ):
-                    eff = _clamp_strength(float(data["effective_strength"]))
+                    eff = max(0.0, min(s_bound, _clamp_strength(float(data["effective_strength"]))))
                     return eff, data["reason"], "blood_s0"
         except (OSError, subprocess.SubprocessError, ValueError, TypeError):
             pass
 
     eff, reason = _compute_decay_python(
-        strength=float(strength),
-        created_at=float(created_at),
-        ttl_seconds=float(ttl_seconds),
+        strength=s,
+        created_at=c,
+        ttl_seconds=t,
         access_count=int(access_count),
-        now=float(now),
-        decay_lambda=float(decay_lambda),
-        reinforce_alpha=float(reinforce_alpha),
+        now=n,
+        decay_lambda=dl,
+        reinforce_alpha=ra,
         superseded=bool(superseded),
     )
     return eff, reason, "python_fallback"
@@ -260,9 +312,16 @@ class Pheromone:
         if not summary_text:
             raise ValueError("summary must be non-empty")
         object.__setattr__(self, "summary", summary_text)
-        if self.ttl_seconds <= 0:
+        created_at = _validate_finite(self.created_at, "created_at")
+        object.__setattr__(self, "created_at", created_at)
+        ttl_seconds = _validate_finite(self.ttl_seconds, "ttl_seconds")
+        if ttl_seconds <= 0.0:
             raise ValueError(f"ttl_seconds must be positive, got {self.ttl_seconds!r}")
-        object.__setattr__(self, "strength", _clamp_strength(self.strength))
+        object.__setattr__(self, "ttl_seconds", ttl_seconds)
+        strength = _validate_finite(self.strength, "strength")
+        if strength < 0.0:
+            raise ValueError(f"strength must be >= 0, got {self.strength!r}")
+        object.__setattr__(self, "strength", _clamp_strength(strength))
         if self.access_count < 0:
             raise ValueError(f"access_count must be >= 0, got {self.access_count!r}")
         norm_tags = tuple(dict.fromkeys(str(t).strip() for t in self.tags if str(t).strip()))
@@ -365,16 +424,21 @@ class Pheromone:
         strength_boost: float = 0.0,
     ) -> Pheromone:
         """Return a reinforced copy with incremented access_count and refreshed TTL."""
-        ts = time.time() if now is None else float(now)
-        refresh_window = self.ttl_seconds if ttl_seconds is None else float(ttl_seconds)
-        if refresh_window <= 0:
+        ts = time.time() if now is None else _validate_finite(now, "now")
+        refresh_window = (
+            self.ttl_seconds
+            if ttl_seconds is None
+            else _validate_finite(ttl_seconds, "ttl_seconds")
+        )
+        if refresh_window <= 0.0:
             raise ValueError(f"ttl_seconds must be positive, got {refresh_window!r}")
+        boost = _validate_finite(strength_boost, "strength_boost")
         new_ttl = max(self.ttl_seconds, max(0.0, ts - self.created_at) + refresh_window)
         updated = replace(
             self,
             access_count=self.access_count + 1,
             ttl_seconds=new_ttl,
-            strength=_clamp_strength(self.strength + float(strength_boost)),
+            strength=_clamp_strength(self.strength + boost),
         )
         _emit_stigmergy_decision_effect(
             organ_id=_ORGAN_ID,

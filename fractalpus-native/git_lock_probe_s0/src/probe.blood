@@ -1,0 +1,116 @@
+namespace git_lock_probe_s0
+
+@derive(std.Json)
+pub struct LockEntry {
+    pub path: str,
+    pub lock_name: str,
+    pub scope: str,
+    pub age_seconds: f64,
+    pub is_stale: bool,
+    pub reason: str,
+}
+
+@derive(std.Json)
+pub struct LockCandidate {
+    pub path: str,
+    pub lock_name: str,
+    pub scope: str,
+    pub mtime_epoch_seconds: f64,
+}
+
+@derive(std.Json)
+pub struct ProbeRequest {
+    pub op: str,
+    pub git_dir: str,
+    pub stale_after_seconds: f64,
+    pub now_epoch_seconds: f64,
+    pub live_git_pids: Vec<i64>,
+    pub candidates: Vec<LockCandidate>,
+}
+
+@derive(std.Json)
+pub struct ProbeResponse {
+    pub ok: bool,
+    pub backend: str,
+    pub engine: str,
+    pub git_dir: str,
+    pub stale_after_seconds: f64,
+    pub lock_count: u64,
+    pub stale_count: u64,
+    pub live_git_pids: Vec<i64>,
+    pub locks: Vec<LockEntry>,
+    pub used_native: bool,
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool,
+    pub backend: str,
+    pub engine: str,
+    pub version: str,
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool,
+    pub backend: str,
+    pub error: str,
+    pub error_code: str,
+}
+
+pub fn evaluate_locks(req: ProbeRequest) -> ProbeResponse {
+    let locks: Vec<LockEntry> = []
+    let stale_count: u64 = 0
+    let has_live_git = req.live_git_pids.len() > 0
+
+    let i: u64 = 0
+    while (i < req.candidates.len()) {
+        let c = req.candidates[i]
+        let raw_age = req.now_epoch_seconds - c.mtime_epoch_seconds
+        let age = if (raw_age < 0.0) { 0.0 } else { raw_age }
+
+        let is_stale = false
+        let reason = "fresh_lock"
+        if (has_live_git) {
+            is_stale = false
+            reason = "live_git_process"
+        } else if (age > req.stale_after_seconds) {
+            is_stale = true
+            reason = "stale_age_no_live_git"
+            stale_count += 1
+        } else {
+            is_stale = false
+            reason = "fresh_lock"
+        }
+
+        locks.push(LockEntry {
+            path: c.path.clone()
+            lock_name: c.lock_name.clone()
+            scope: c.scope.clone()
+            age_seconds: age
+            is_stale: is_stale
+            reason: reason
+        })
+        i += 1
+    }
+
+    ProbeResponse {
+        ok: true
+        backend: "native_blood_s0"
+        engine: "git_lock_probe_s0"
+        git_dir: req.git_dir.clone()
+        stale_after_seconds: req.stale_after_seconds
+        lock_count: locks.len()
+        stale_count: stale_count
+        live_git_pids: req.live_git_pids.clone()
+        locks: locks
+        used_native: true
+    }
+}
+
+pub fn parse_request_json(raw: str) -> Option<ProbeRequest> {
+    let parsed = std.json.decode<ProbeRequest>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(parsed)
+}

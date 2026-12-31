@@ -245,12 +245,19 @@ _NON_REPO_DIR_PREFIXES: frozenset[str] = frozenset(
 )
 
 
+_SHORT_LABEL_RE = re.compile(r"^[A-Za-z]\d{1,2}$")
+
+
 def _is_likely_repo_slug(slug: str) -> bool:
     """Return True if ``slug`` looks like a real owner/repo slug rather than a ratio, English slash-pair, or relative code path."""
     if slug.rstrip(".").lower() == _PRESERVED_PUBLIC_SLUG.lower():
         return False
     owner, repo = slug.split("/", 1)
     if owner.isdigit() or repo.isdigit():
+        return False
+    if len(owner) <= 2 and len(repo) <= 2:
+        return False
+    if _SHORT_LABEL_RE.match(owner) and _SHORT_LABEL_RE.match(repo):
         return False
     if repo.lower().endswith(_NON_REPO_FILE_EXTENSIONS):
         return False

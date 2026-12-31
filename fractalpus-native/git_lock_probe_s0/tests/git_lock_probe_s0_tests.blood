@@ -1,0 +1,120 @@
+namespace git_lock_probe_s0
+
+priv fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+
+    let empty_pids: Vec<i64> = []
+    let empty_cands: Vec<LockCandidate> = []
+    let resp = evaluate_locks(ProbeRequest {
+        op: "probe"
+        git_dir: ".git"
+        stale_after_seconds: 120.0
+        now_epoch_seconds: 1000.0
+        live_git_pids: empty_pids
+        candidates: empty_cands
+    })
+    assert(resp.ok)
+    assert(resp.lock_count == 0u64)
+    assert(resp.stale_count == 0u64)
+    assert(resp.engine == "git_lock_probe_s0")
+    assert(resp.backend == "native_blood_s0")
+    assert(resp.used_native)
+}
+
+test "cli live entrypoint and clean repo" {
+    provide { std.sys.Host } {
+        test_cli_live_entrypoint()
+    }
+}
+
+test "stale lock detected when no live git process" {
+    provide { std.sys.Host } {
+        let pids: Vec<i64> = []
+        let cands: Vec<LockCandidate> = [
+            LockCandidate {
+                path: ".git/index.lock"
+                lock_name: "index.lock"
+                scope: "main"
+                mtime_epoch_seconds: 800.0
+            }
+        ]
+        let resp = evaluate_locks(ProbeRequest {
+            op: "probe"
+            git_dir: ".git"
+            stale_after_seconds: 120.0
+            now_epoch_seconds: 1000.0
+            live_git_pids: pids
+            candidates: cands
+        })
+        assert(resp.ok)
+        assert(resp.lock_count == 1u64)
+        assert(resp.stale_count == 1u64)
+        assert(resp.locks[0].is_stale)
+        assert(resp.locks[0].age_seconds == 200.0)
+        assert(resp.locks[0].reason == "stale_age_no_live_git")
+    }
+}
+
+test "fresh lock not marked stale" {
+    provide { std.sys.Host } {
+        let pids: Vec<i64> = []
+        let cands: Vec<LockCandidate> = [
+            LockCandidate {
+                path: ".git/HEAD.lock"
+                lock_name: "HEAD.lock"
+                scope: "main"
+                mtime_epoch_seconds: 950.0
+            }
+        ]
+        let resp = evaluate_locks(ProbeRequest {
+            op: "probe"
+            git_dir: ".git"
+            stale_after_seconds: 120.0
+            now_epoch_seconds: 1000.0
+            live_git_pids: pids
+            candidates: cands
+        })
+        assert(resp.ok)
+        assert(resp.lock_count == 1u64)
+        assert(resp.stale_count == 0u64)
+        assert(!resp.locks[0].is_stale)
+        assert(resp.locks[0].reason == "fresh_lock")
+    }
+}
+
+test "live git process fails closed" {
+    provide { std.sys.Host } {
+        let pids: Vec<i64> = [4242]
+        let cands: Vec<LockCandidate> = [
+            LockCandidate {
+                path: ".git/worktrees/lane1/index.lock"
+                lock_name: "index.lock"
+                scope: "worktree:lane1"
+                mtime_epoch_seconds: 100.0
+            }
+        ]
+        let resp = evaluate_locks(ProbeRequest {
+            op: "probe"
+            git_dir: ".git"
+            stale_after_seconds: 120.0
+            now_epoch_seconds: 1000.0
+            live_git_pids: pids
+            candidates: cands
+        })
+        assert(resp.ok)
+        assert(resp.lock_count == 1u64)
+        assert(resp.stale_count == 0u64)
+        assert(!resp.locks[0].is_stale)
+        assert(resp.locks[0].reason == "live_git_process")
+        assert(resp.locks[0].scope == "worktree:lane1")
+    }
+}
+
+test "json request parsing invalid fails cleanly" {
+    provide { std.sys.Host } {
+        let bad = parse_request_json("{invalid")
+        assert(bad is .None)
+    }
+}

@@ -17,6 +17,20 @@ from ._shared import (
     record_degraded_organ,
 )
 from org_bus_supervisor import _read_json_dict_quiet
+from .native_envelope_lint_bridge import (
+    lint_directory_card as _s0_lint_directory_card,
+    lint_envelope as _s0_lint_envelope,
+)
+
+
+def lint_bus_envelope_s0(envelope: dict[str, Any]) -> dict[str, Any]:
+    """Validate a bus message envelope via native S0 with pure-stdlib fallback."""
+    return _s0_lint_envelope(envelope)
+
+
+def lint_bus_card_s0(card: dict[str, Any]) -> dict[str, Any]:
+    """Validate a bus directory card via native S0 with pure-stdlib fallback."""
+    return _s0_lint_directory_card(card)
 
 
 def _is_l3_inherited_parent_ticket(

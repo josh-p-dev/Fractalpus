@@ -115,6 +115,8 @@ class ToolEvent:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> ToolEvent:
+        if not isinstance(raw, Mapping):
+            raise TypeError("ToolEvent.from_mapping expects a mapping")
         meta = raw.get("metadata")
         return cls(
             tool_name=str(raw.get("tool_name", "") or "unknown"),
@@ -149,12 +151,14 @@ class StandingOrder:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> StandingOrder:
+        if not isinstance(raw, Mapping):
+            raise TypeError("StandingOrder.from_mapping expects a mapping")
         return cls(
             order_id=str(raw.get("order_id", "") or ""),
             domain=str(raw.get("domain", "") or ""),
             statement=str(raw.get("statement", "") or ""),
-            protected_paths=tuple(str(p) for p in raw.get("protected_paths", ()) if str(p).strip()),
-            required_markers=tuple(str(m) for m in raw.get("required_markers", ()) if str(m).strip()),
+            protected_paths=_as_str_tuple(raw.get("protected_paths")),
+            required_markers=_as_str_tuple(raw.get("required_markers")),
             active=bool(raw.get("active", True)),
         )
 
@@ -182,13 +186,15 @@ class PlanStep:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> PlanStep:
+        if not isinstance(raw, Mapping):
+            raise TypeError("PlanStep.from_mapping expects a mapping")
         return cls(
             step_id=str(raw.get("step_id", "") or ""),
             title=str(raw.get("title", "") or ""),
             status=str(raw.get("status", "pending") or "pending").strip().lower(),
             tier=str(raw.get("tier", "upstream") or "upstream").strip().lower(),
-            paths=tuple(str(p) for p in raw.get("paths", ()) if str(p).strip()),
-            depends_on=tuple(str(d) for d in raw.get("depends_on", ()) if str(d).strip()),
+            paths=_as_str_tuple(raw.get("paths")),
+            depends_on=_as_str_tuple(raw.get("depends_on")),
         )
 
 
@@ -215,12 +221,14 @@ class OrganSpec:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> OrganSpec:
+        if not isinstance(raw, Mapping):
+            raise TypeError("OrganSpec.from_mapping expects a mapping")
         return cls(
             organ_id=str(raw.get("organ_id", "") or ""),
             kind=str(raw.get("kind", "smartscript") or "smartscript").strip().lower(),
             name=str(raw.get("name", "") or ""),
-            domains=tuple(str(d).strip().lower() for d in raw.get("domains", ()) if str(d).strip()),
-            action_kinds=tuple(str(a).strip().lower() for a in raw.get("action_kinds", ()) if str(a).strip()),
+            domains=tuple(d.lower() for d in _as_str_tuple(raw.get("domains"))),
+            action_kinds=tuple(a.lower() for a in _as_str_tuple(raw.get("action_kinds"))),
             description=str(raw.get("description", "") or ""),
         )
 
@@ -248,34 +256,38 @@ class ImpulseContext:
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> ImpulseContext:
+        if not isinstance(raw, Mapping):
+            raise TypeError("ImpulseContext.from_mapping expects a mapping")
         proposed_raw = raw.get("proposed_action")
         if not isinstance(proposed_raw, Mapping):
             proposed_raw = raw
+        raw_orders = raw.get("standing_orders")
+        raw_plan = raw.get("active_plan")
+        raw_history = raw.get("recent_history")
+        raw_organs = raw.get("available_organs")
         return cls(
             proposed_action=ToolEvent.from_mapping(proposed_raw),
             standing_orders=tuple(
                 StandingOrder.from_mapping(o)
-                for o in raw.get("standing_orders", ())
+                for o in (raw_orders if isinstance(raw_orders, Sequence) and not isinstance(raw_orders, (str, bytes)) else ())
                 if isinstance(o, Mapping)
             ),
             active_plan=tuple(
                 PlanStep.from_mapping(s)
-                for s in raw.get("active_plan", ())
+                for s in (raw_plan if isinstance(raw_plan, Sequence) and not isinstance(raw_plan, (str, bytes)) else ())
                 if isinstance(s, Mapping)
             ),
             recent_history=tuple(
                 ToolEvent.from_mapping(h)
-                for h in raw.get("recent_history", ())
+                for h in (raw_history if isinstance(raw_history, Sequence) and not isinstance(raw_history, (str, bytes)) else ())
                 if isinstance(h, Mapping)
             ),
             available_organs=tuple(
                 OrganSpec.from_mapping(o)
-                for o in raw.get("available_organs", ())
+                for o in (raw_organs if isinstance(raw_organs, Sequence) and not isinstance(raw_organs, (str, bytes)) else ())
                 if isinstance(o, Mapping)
             ),
-            verified_organs_run=tuple(
-                str(v).strip() for v in raw.get("verified_organs_run", ()) if str(v).strip()
-            ),
+            verified_organs_run=_as_str_tuple(raw.get("verified_organs_run")),
         )
 
 
@@ -654,6 +666,8 @@ def _detect_premature_shortcut_impulse(context: ImpulseContext) -> ImpulseSignal
 
 def detect_impulses(context: ImpulseContext) -> list[ImpulseSignal]:
     """Run all S0 structural impulse detectors in <5ms (pure deterministic stdlib)."""
+    if not isinstance(context, ImpulseContext):
+        raise TypeError("detect_impulses expects an ImpulseContext instance")
     t0 = time.perf_counter()
     detectors = (
         _detect_repeated_symptom_edit,

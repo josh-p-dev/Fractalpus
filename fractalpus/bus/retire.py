@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -651,6 +652,28 @@ def _run_post_retire_hooks(
     return result
 
 
+def _resolve_retire_target_level(args: argparse.Namespace) -> str:
+    """Best-effort lowercase level ('l0', 'l1', 'l2', 'l3', or '') for a single retire target."""
+    cid = str(getattr(args, "conversation_id", "") or "").strip()
+    if not cid:
+        pos = getattr(args, "positional_cids", None)
+        if isinstance(pos, Sequence) and not isinstance(pos, (str, bytes)) and len(pos) == 1:
+            cid = str(pos[0] or "").strip()
+    if not cid:
+        return ""
+    raw_root = getattr(args, "repo_root", None) or getattr(args, "repo", None)
+    raw_ops = getattr(args, "ops_dir", None)
+    raw_shifts = getattr(args, "shifts_dir", None)
+    repo_root = pathlib.Path(raw_root) if raw_root else pathlib.Path.cwd()
+    target_ops = pathlib.Path(raw_ops) if raw_ops else (repo_root / ".ops")
+    card = _load_retire_card(
+        cid,
+        target_ops=target_ops,
+        shifts_dir=pathlib.Path(raw_shifts) if raw_shifts else None,
+    )
+    return str(card.get("level") or "").strip().lower()
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     """Forward to CLI retire modes with dynamic ``resolve_org_bus`` lookup."""
     raw_root = getattr(args, "repo_root", None) or getattr(args, "repo", None)
@@ -663,11 +686,34 @@ def cmd_retire(args: argparse.Namespace) -> int:
         dry_run=bool(getattr(args, "dry_run", False)),
         emit_receipt=False,
     )
-    return run_cmd_retire(
-        args,
-        resolve_org_bus_fn=resolve_org_bus,
-        run_post_retire_hooks_fn=_run_post_retire_hooks,
-    )
+    target_level = _resolve_retire_target_level(args)
+    if target_level == "l0":
+        # L0 -> L0 shift rotations MUST stay strictly non-recursive so active L1/L2/L3 trees survive.
+        args.recursive = False
+    elif target_level in {"l1", "l2"} and bool(getattr(args, "archive", True)):
+        # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
+        args.recursive = True
+    try:
+        return run_cmd_retire(
+            args,
+            resolve_org_bus_fn=resolve_org_bus,
+            run_post_retire_hooks_fn=_run_post_retire_hooks,
+        )
+    except Exception as exc:  # noqa: BLE001 - structured JSON error boundary
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "action": "retire",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        raise
 
 
 def cmd_rotate(args: argparse.Namespace) -> int:
@@ -802,6 +848,16 @@ def register_retire_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
         cmd_retire_fn=_cmd_retire,
         cmd_prune_cards_fn=_cmd_prune_cards,
     )
+    choices = getattr(subparsers, "choices", None)
+    p_retire = choices.get("retire") if isinstance(choices, dict) else None
+    if p_retire is not None:
+        existing_opts = getattr(p_retire, "_option_string_actions", {})
+        if "--json" not in existing_opts:
+            p_retire.add_argument(
+                "--json",
+                action="store_true",
+                help="Emit structured JSON output on both success and error paths",
+            )
 
 __all__ = [
     "_DECISION_EFFECT_KEYS",

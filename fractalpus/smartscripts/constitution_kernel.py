@@ -139,6 +139,8 @@ class FractalpusConstitutionKernel(ConstitutionKernel, ConstitutionalMixin):
         super().__init__(pin_path=Path(pin_path) if pin_path is not None else self.repo_root / DEFAULT_PIN_REL, max_depth=max_depth)
         self.constitution_text, self.doctrine_sha256 = load_doctrine_text(self.repo_root)
     def review_artifact(self, content: str, *, file_label: str = "<inline>", target_id: str | None = None, env: Mapping[str, str] | None = None, require_intelligence: bool = False, enforce_airlock: bool = True, secret_key: str | None = None) -> dict[str, Any]:
+        if not isinstance(content, str):
+            raise TypeError(f"content must be a str, got {type(content).__name__}")
         t0 = time.perf_counter()
         with self.enter_audit_frame(target_id or file_label):
             if enforce_airlock:
@@ -164,7 +166,16 @@ def run_constitution_evolve(repo_root: Path | str = ".", *, prev_manifest: Subst
         raise ImportError("smartscript-depot is required")
     t0, root = time.perf_counter(), Path(repo_root)
     mp = root / DEFAULT_MANIFEST_REL
-    prev = prev_manifest or to_depot_substrate_manifest(json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else build_substrate_manifest(root))
+    if mp.is_file():
+        try:
+            loaded_manifest = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            raise ConstitutionError(f"malformed substrate manifest at {mp}: {exc}") from exc
+        if not isinstance(loaded_manifest, dict):
+            raise ConstitutionError(f"substrate manifest at {mp} must be a JSON object, got {type(loaded_manifest).__name__}")
+        prev = prev_manifest or to_depot_substrate_manifest(loaded_manifest)
+    else:
+        prev = prev_manifest or to_depot_substrate_manifest(build_substrate_manifest(root))
     curr = curr_manifest or to_depot_substrate_manifest(build_substrate_manifest(root))
     if prev.manifest_sha256 == curr.manifest_sha256:
         return sign_receipt({"portal": PORTAL_URIS["evolve"], "status": "ok", "short_circuited": True, "llm_calls": 0, "changed": False, "should_evolve": False, "reasons": [], "proposals": [], "manifest_sha256": curr.manifest_sha256, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3)}, _resolve_hmac_key(secret_key))
@@ -177,7 +188,11 @@ class ConstitutionReviewSmartScript(SmartScript, ConstitutionalMixin):
     """Composable 3-gear SmartScript wrapper for ``depot://constitution/review``."""
     name, version, description = "constitution-review", "0.2.2", "Constitutional anti-flattening review bound to smartscript_depot v0.2.2"
     def run(self, ctx: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(ctx, Mapping):
+            raise TypeError(f"ctx must be a mapping, got {type(ctx).__name__}")
         inputs = ctx.get("inputs", {})
+        if not isinstance(inputs, Mapping):
+            raise TypeError(f"ctx['inputs'] must be a mapping, got {type(inputs).__name__}")
         return self.run_s0("constitution_s0_review", lambda: run_constitution_review(str(inputs.get("content", "")), repo_root=self.repo_root, file_label=str(inputs.get("file_label", "<inline>")), require_intelligence=bool(inputs.get("require_intelligence", False))), ctx=ctx)
 
 def main(argv: Sequence[str] | None = None) -> int:

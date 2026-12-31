@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import uuid
@@ -46,10 +47,13 @@ __all__ = [
     "SPILLOVER_HEADROOM_ENV",
     "VolumeInfo",
     "bind_pool_conversation",
+    "bind_shift_card_worktree",
     "build_shared_cargo_env",
     "cleanup_retired_lanes",
     "discover_local_volumes",
+    "find_reparse_points",
     "format_pool_brief_section",
+    "is_reparse_point",
     "lookup_card_hint",
     "provision_ephemeral_worktree",
     "prune_card_hints",
@@ -59,10 +63,108 @@ __all__ = [
     "resolve_card_hints_path",
     "resolve_shared_cargo_target_dir",
     "resolve_worktree_pool_plan",
+    "unlink_reparse_points",
 ]
 
 REGISTRY_FILENAME = "worktree_pool_registry.json"
 _CAPABILITY_ID = "worktree_pool"
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def is_reparse_point(path: str | os.PathLike[str]) -> bool:
+    """Return True if *path* is a Windows NTFS ReparsePoint junction or a symlink."""
+    try:
+        if os.path.islink(path):
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def find_reparse_points(root: str | os.PathLike[str]) -> list[Path]:
+    """Walk *root* without following links and collect all ReparsePoint/symlink children."""
+    root_path = Path(root)
+    if not os.path.lexists(root_path):
+        return []
+    found: list[Path] = []
+    if is_reparse_point(root_path):
+        found.append(root_path)
+        return found
+    for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+        base = Path(dirpath)
+        keep_dirs: list[str] = []
+        for name in dirnames:
+            child = base / name
+            if is_reparse_point(child):
+                found.append(child)
+            else:
+                keep_dirs.append(name)
+        dirnames[:] = keep_dirs
+        for name in filenames:
+            child = base / name
+            if is_reparse_point(child):
+                found.append(child)
+    return found
+
+
+def unlink_reparse_points(
+    root: str | os.PathLike[str],
+    *,
+    dry_run: bool = False,
+) -> list[str]:
+    """Safely unlink ReparsePoint junctions/symlinks inside *root* without recursing into targets."""
+    root_path = Path(root)
+    if not os.path.lexists(root_path) or is_reparse_point(root_path):
+        return []
+    unlinked: list[str] = []
+    for rp in find_reparse_points(root_path):
+        if dry_run:
+            unlinked.append(str(rp))
+            continue
+        try:
+            # On Windows, NTFS directory junctions are removed via os.rmdir()
+            # (which removes ONLY the junction, never its target contents).
+            # File symlinks and POSIX symlinks are removed via os.unlink().
+            if os.name == "nt":
+                try:
+                    os.rmdir(rp)
+                except OSError:
+                    os.unlink(rp)
+            else:
+                try:
+                    os.unlink(rp)
+                except OSError:
+                    os.rmdir(rp)
+            unlinked.append(str(rp))
+        except OSError:
+            continue
+    return unlinked
+
+
+def bind_shift_card_worktree(
+    card_path: str | Path,
+    *,
+    worktree_path: str | Path,
+    branch: str = "",
+    conversation_id: str = "",
+) -> dict[str, Any]:
+    """Persist ``worktree_path`` and ``branch`` onto a shift card JSON atomically."""
+    path = Path(_checked_path(card_path)).expanduser().resolve()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError(f"Malformed shift card JSON: {path}")
+    data["worktree_path"] = str(worktree_path)
+    if branch:
+        data["branch"] = str(branch)
+    elif "branch" not in data:
+        data["branch"] = ""
+    if conversation_id:
+        data["conversation_id"] = str(conversation_id)
+    data["worktree_bound_utc"] = _utc_now_iso()
+    atomic_write_json(path, data)
+    return data
 
 
 def _utc_now_iso() -> str:
@@ -431,6 +533,7 @@ def bind_pool_conversation(
     conversation_id: str,
     *,
     ops_dir: str | Path | None = None,
+    shift_card_path: str | Path | None = None,
 ) -> None:
     """Replace a provisional launch owner exactly once, retaining its worker paths."""
     reg_path = _registry_path(repo_root, ops_dir)
@@ -447,6 +550,14 @@ def bind_pool_conversation(
             raise ValueError("Missing or conflicting worktree owner")
         matches[0].update(conversation_id=conversation_id, updated_utc=_utc_now_iso())
         atomic_write_json(reg_path, registry)
+        bound_entry = dict(matches[0])
+    if shift_card_path is not None and str(shift_card_path).strip():
+        bind_shift_card_worktree(
+            shift_card_path,
+            worktree_path=str(bound_entry.get("worktree_path") or ""),
+            branch=str(bound_entry.get("branch") or ""),
+            conversation_id=conversation_id,
+        )
 
 
 def provision_ephemeral_worktree(
@@ -462,6 +573,7 @@ def provision_ephemeral_worktree(
     ops_dir: str | Path | None = None,
     plan: Mapping[str, Any] | None = None,
     run_cmd: Callable[..., Any] | None = None,
+    shift_card_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Resolve a pool plan, create the ephemeral git worktree, and register it."""
     resolved_root = Path(_checked_path(repo_root)).expanduser().resolve()
@@ -537,12 +649,23 @@ def provision_ephemeral_worktree(
         ops_dir=ops_dir,
     )
 
+    shift_card_bound = False
+    if shift_card_path is not None and str(shift_card_path).strip():
+        bind_shift_card_worktree(
+            shift_card_path,
+            worktree_path=wt_path,
+            branch=branch,
+            conversation_id=conversation_id,
+        )
+        shift_card_bound = True
+
     return {
         "ok": True,
         "plan": plan,
         "entry": entry,
         "worktree_path": str(wt_path),
         "branch": str(branch),
+        "shift_card_bound": shift_card_bound,
         "cargo_env": build_shared_cargo_env(resolved_root, base_env=env, pool_plan=plan),
         "shared_cargo_target_dir": str(
             resolve_shared_cargo_target_dir(resolved_root, env=env, pool_plan=plan)
@@ -637,6 +760,9 @@ def cleanup_retired_lanes(
 
                     # Status may have taken time. Recheck the pinned directory before removal.
                     _owned_paths(resolved_root, entry)
+                    # Unlink any Windows NTFS ReparsePoint junctions / symlinks inside the
+                    # worktree BEFORE calling `git worktree remove` so targets are never wiped.
+                    unlink_reparse_points(wt)
                     rc, out, err = _run_command(
                         ["git", "-C", str(resolved_root), "worktree", "remove", str(wt)],
                         run_cmd=run_cmd,

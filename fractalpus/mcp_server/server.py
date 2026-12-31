@@ -21,7 +21,6 @@ from .resources_and_prompts import (
     MCPPromptError,
     MCPResourceError,
     get_prompt,
-    list_prompts,
     list_resources,
     read_resource,
 )
@@ -401,7 +400,6 @@ class MCPServer:
                     "capabilities": {
                         "tools": {"listChanged": True},
                         "resources": {"subscribe": False, "listChanged": False},
-                        "prompts": {"listChanged": False},
                     },
                     "serverInfo": {
                         "name": self.server_name,
@@ -462,10 +460,7 @@ class MCPServer:
                 return _error_response(req_id, JSONRPC_INVALID_PARAMS, str(exc))
 
         if method == "prompts/list":
-            self.repo_root = self._current_workspace()
-            return _result_response(
-                req_id, {"prompts": list_prompts(repo_root=self.repo_root)}
-            )
+            return _result_response(req_id, {"prompts": []})
 
         if method == "prompts/get":
             if not isinstance(params, dict):

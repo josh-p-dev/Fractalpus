@@ -25,15 +25,22 @@ def is_pid_alive(pid: int) -> bool:
     if os.name == "nt":
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        ERROR_INVALID_PARAMETER = 87
         kernel32 = ctypes.windll.kernel32
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
-            return False
+            err = kernel32.GetLastError()
+            if err == ERROR_ACCESS_DENIED:
+                return True
+            # Fail-closed on uncertain Windows errors so a live PID is never evicted.
+            return err != ERROR_INVALID_PARAMETER
         try:
             exit_code = ctypes.c_ulong(0)
             if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return int(exit_code.value) == STILL_ACTIVE
-            return False
+            # Fail-closed if exit code query fails on an open handle.
+            return True
         finally:
             kernel32.CloseHandle(handle)
     try:

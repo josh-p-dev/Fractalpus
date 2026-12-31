@@ -78,6 +78,113 @@ def _canonical_sha256(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _sanitize_receipt_path(path: Path | str, repo_root: Path | None = None) -> str:
+    """Return a repo-relative normalized POSIX path without machine-local prefixes."""
+    raw = Path(path)
+    if repo_root is not None:
+        try:
+            rel = raw.resolve().relative_to(repo_root.resolve())
+            return rel.as_posix()
+        except (OSError, ValueError):
+            pass
+    norm = str(path).replace("\\", "/").strip()
+    if (
+        norm.startswith("/")
+        or norm.startswith("//")
+        or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha())
+    ):
+        return raw.name or "receipt.json"
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm or "receipt.json"
+
+
+def validate_oracle_receipt_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail-closed pure-stdlib validator for ``persona_race_live_receipt_v1`` payloads.
+
+    Raises ``ValueError`` on missing required keys, wrong types, non-finite
+    numeric values (``NaN``/``Inf``), empty identifiers, invalid verdicts, or
+    negative counts/costs/timings.
+    """
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"receipt payload must be a mapping, got {type(payload).__name__}")
+
+    required = (
+        "schema_version",
+        "verdict",
+        "effective_n",
+        "min_effective_n",
+        "total_cases",
+        "total_calls",
+        "orion_arm_id",
+        "placebo_arm_id",
+        "orion_mean",
+        "placebo_mean",
+        "orion_minus_placebo_delta",
+        "orion_flaw_catch_rate",
+        "min_flaw_catch_rate",
+        "flaw_catch_threshold",
+        "total_cost_usd",
+        "elapsed_ms",
+        "receipt_sha256",
+    )
+    missing = [key for key in required if key not in payload]
+    if missing:
+        raise ValueError(f"receipt payload missing required keys: {', '.join(missing)}")
+
+    def _require_non_empty_str(key: str) -> str:
+        val = payload[key]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"receipt field '{key}' must be a non-empty string")
+        return val.strip()
+
+    def _require_non_neg_int(key: str) -> int:
+        val = payload[key]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"receipt field '{key}' must be an int, got {type(val).__name__}")
+        if val < 0:
+            raise ValueError(f"receipt field '{key}' must be >= 0, got {val!r}")
+        return val
+
+    def _require_finite_float(key: str, *, allow_negative: bool = False) -> float:
+        val = payload[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"receipt field '{key}' must be numeric, got {type(val).__name__}")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"receipt field '{key}' must be finite, got {val!r}")
+        if not allow_negative and fval < 0.0:
+            raise ValueError(f"receipt field '{key}' must be >= 0.0, got {fval!r}")
+        return fval
+
+    schema_version = _require_non_empty_str("schema_version")
+    verdict = _require_non_empty_str("verdict")
+    if verdict not in {"PASS", "FALSIFIED"}:
+        raise ValueError(f"receipt field 'verdict' must be 'PASS' or 'FALSIFIED', got {verdict!r}")
+
+    return {
+        "schema_version": schema_version,
+        "verdict": verdict,
+        "effective_n": _require_non_neg_int("effective_n"),
+        "min_effective_n": _require_non_neg_int("min_effective_n"),
+        "total_cases": _require_non_neg_int("total_cases"),
+        "total_calls": _require_non_neg_int("total_calls"),
+        "orion_arm_id": _require_non_empty_str("orion_arm_id"),
+        "placebo_arm_id": _require_non_empty_str("placebo_arm_id"),
+        "orion_mean": _require_finite_float("orion_mean", allow_negative=True),
+        "placebo_mean": _require_finite_float("placebo_mean", allow_negative=True),
+        "orion_minus_placebo_delta": _require_finite_float(
+            "orion_minus_placebo_delta", allow_negative=True
+        ),
+        "orion_flaw_catch_rate": _require_finite_float("orion_flaw_catch_rate"),
+        "min_flaw_catch_rate": _require_finite_float("min_flaw_catch_rate"),
+        "flaw_catch_threshold": _require_finite_float("flaw_catch_threshold"),
+        "total_cost_usd": _require_finite_float("total_cost_usd"),
+        "elapsed_ms": _require_finite_float("elapsed_ms"),
+        "receipt_sha256": _require_non_empty_str("receipt_sha256"),
+    }
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
     lock = _get_path_lock(path)
@@ -904,8 +1011,8 @@ def run_persona_oracle_probe(
         },
         "errors": errors,
         "cases": case_records,
-        "negative_ledger_path": str(resolved_ledger),
-        "receipt_path": str(resolved_receipt),
+        "negative_ledger_path": _sanitize_receipt_path(resolved_ledger, root),
+        "receipt_path": _sanitize_receipt_path(resolved_receipt, root),
     }
     core_receipt["receipt_sha256"] = _canonical_sha256(core_receipt)
 
@@ -1303,4 +1410,5 @@ __all__ = [
     "run_persona_oracle_probe",
     "run_table2_persona_sensitivity_pilot",
     "stratified_persona_pairs",
+    "validate_oracle_receipt_payload",
 ]

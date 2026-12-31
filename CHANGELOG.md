@@ -7,6 +7,129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.18] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the Founder P0 batch: MCP slash-menu prompt suppression (`#6045`), wheel organ import parity registry & CI smoke test (`#6050`), Windows `~*` upgrade debris hygiene & atomic lockfile (`#6049`), live push `ops_dir` forwarding & live-ancestor routing (`#6042`), unified idempotent `lock_path_for()` & Windows `os.replace()` retry (`#6041`), async budget lease binding to `conversation_id` (`#6047`), bus C1 sidebar & lifecycle hardening (`#6048`), Windows NTFS ReparsePoint-safe worktree unlink (`#6044`), feedback collector/redactor alignment (`#6043`), crystallizer differential oracle & strangler deleter hardening (`#6039`), and `reopen_radar` fail-closed trigger precision & Bucket-A path hygiene (`#6037`) (11 merged commits since `v5.21.17`, `6acd9136..d66ada48`).
+
+### Added — Wheel Parity, MCP, Locks, Bus & Worktrees (`#6024`, `#6023`, `#6027`, `#6030`, `#6031`)
+- **Wheel Organ Import Parity Registry & CI Smoke Test (`#6024`, `#6050`):** Added organ import parity registry, real `last_seen` timestamps, and CI smoke test.
+- **MCP Slash-Menu Prompt Suppression (`#6023`, `#6045`):** Stopped advertising slash-menu prompts by default in MCP.
+- **Unified `lock_path_for()` & Windows `os.replace()` Retry (`#6027`, `#6041`):** Unified idempotent `lock_path_for()` and added Windows `os.replace()` retry.
+- **Bus C1 Sidebar & Lifecycle (`#6030`, `#6048`):** Added rebind ENOENT/staleness handling, `retire --json`, tidy isolation, and wake support.
+- **Windows NTFS ReparsePoint-Safe Worktree Unlink (`#6031`, `#6044`):** Added NTFS ReparsePoint-safe unlink and shift-card binding.
+
+### Fixed — Upgrade, Comms, Budget, Feedback, Crystallizer & Reopen Radar (`#6025`, `#6026`, `#6028`, `#6033`, `#5987`, `#5988`)
+- **Upgrade `~*` Debris Hygiene & Native PATH Shadow Check (`#6025`, `#6049`):** Prevented Windows `~*` debris, enforced `<240s` sync timeout, added atomic lockfile, and native PATH shadow check.
+- **Live Push Comms Forwarding & Routing (`#6026`, `#6042`):** Fixed live push `ops_dir` forwarding, delivery receipts, and live-ancestor routing.
+- **Budget Async Lease Binding (`#6028`, `#6047`):** Bound async leases to `conversation_id` and shared the canonical DB.
+- **Feedback Collector & Redactor Alignment (`#6033`, `#6043`):** Fixed collector metadata, redactor slug filter, and `emergent_interview` alignment.
+- **Crystallizer Differential Oracle & Strangler Deleter (`#5987`, `#6039`):** Hardened differential oracle and strangler deleter.
+- **Reopen Radar Trigger Precision & Hygiene (`#5988`, `#6037`):** Hardened fail-closed trigger precision, expiry filtering, and Bucket-A path hygiene.
+
+## [5.21.17] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering octopus-mesh fail-closed routing validation & wire-mesh peer hardening (`#6029`), docs-sync S0 offline facts & zero-drift pipeline hardening (`#6003`), SmartScripts fail-closed drift recompiler & constitution kernel hardening (`#6018`), epistemic calibration CRC & Brier bounds hardening (`#6017`), consolidation contradiction_detector tie-breaking & fail-closed guards (`#6015`), Pure-Blood S0 `bus_envelope_lint_s0` validator (`#5939`), fleet handoff schema fail-closed field checks (`#6012`), and world_fabric dirty_tile_index & freshness_decay fail-closed validation (`#6011`) (8 merged commits since `v5.21.16`, `5d79a4a6..62f9b40f`).
+
+### Added — Pure-Blood S0 & Docs Sync (`#5909`, `#5977`)
+- **Pure-Blood S0 `bus_envelope_lint_s0` (`#5909`, `#5939`):** Added PB5-1 `bus_envelope_lint_s0` pure-Blood S0 validator.
+- **Docs-Sync S0 Offline Facts & Zero-Drift Pipeline (`#5977`, `#6003`):** Hardened S0 offline facts and zero-drift living-docs pipeline.
+
+### Fixed — Routing, SmartScripts, Epistemic, Consolidation, Fleet & World Fabric (`#5993`, `#5997`, `#5996`, `#5995`, `#5994`, `#5992`)
+- **Octopus-Mesh Routing Validation & Wire-Mesh Peer Hardening (`#5993`, `#6029`):** Added fail-closed routing validation and wire-mesh peer hardening.
+- **SmartScripts Drift Recompiler & Constitution Kernel (`#5997`, `#6018`):** Hardened fail-closed drift recompiler and constitution kernel.
+- **Epistemic Calibration CRC & Brier Bounds (`#5996`, `#6017`):** Hardened CRC and Brier bounds with fail-closed validation.
+- **Consolidation Contradiction Detector (`#5995`, `#6015`):** Hardened `contradiction_detector` tie-breaking and fail-closed guards.
+- **Fleet Handoff Schema Validation (`#5994`, `#6012`):** Added fail-closed blank/invalid field check in handoff schema and tests.
+- **World Fabric Index & Decay Validation (`#5992`, `#6011`):** Added fail-closed validation for `dirty_tile_index` and `freshness_decay`.
+
+## [5.21.16] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering local+depot recombiner, anti-slop quality gate & consent-gated PR packager (`#5963`), periodic read-only inbound depot auto-refresh (`#5972`), specialization firewall/negative-ledger/BAI/overlay/receipt hardening (`#5982`, `#5983`, `#5984`), release-train bisector bounds check (`#5998`), supervisor liveness/stall watchdog clock-skew hardening (`#5991`), sovereign harness telemetry & mission handoff hardening (`#5981`), quality noul verdict hardening (`#5980`), speculative tournament judge determinism & lesson harvester containment (`#5978`), and metacognition gravity well/impulse sensor fail-closed validation (`#5979`) (11 merged commits since `v5.21.15`, `e21d01ce..da5d4733`).
+
+### Added — Depot Recombiner & Auto-Refresh (`#5951`, `#5950`)
+- **Local+Depot Recombiner & Consent-Gated PR Packager (`#5951`, `#5963`):** Added local+depot recombiner, anti-slop quality gate, and consent-gated PR packager.
+- **Periodic Read-Only Inbound Depot Auto-Refresh (`#5950`, `#5972`):** Added periodic read-only inbound auto-refresh for SmartScript Depot.
+
+### Fixed — Specialization, Release Train, Supervisor & Sovereign (`#5936`, `#5935`, `#5934`, `#5969`, `#5971`, `#5965`, `#5930`)
+- **Specialization Firewall & Negative Ledger Containment (`#5936`, `#5984`):** Hardened firewall and negative ledger containment.
+- **Specialization BAI Reward & Hyperparam Validation (`#5934`, `#5983`):** Added fail-closed BAI reward and hyperparameter validation.
+- **Specialization Overlay/Receipt & Bucket-A Hygiene (`#5935`, `#5982`):** Added fail-closed overlay/receipt validation and Bucket-A path hygiene.
+- **Release-Train Bisector Bounds Check (`#5969`, `#5998`):** Added fail-closed bounds check in bisector and behavioral tests.
+- **Supervisor Liveness & Stall Watchdog (`#5971`, `#5965`, `#5991`):** Hardened liveness and stall watchdog against clock skew and non-finite timestamps.
+- **Sovereign Harness Telemetry & Mission Handoffs (`#5930`, `#5981`):** Hardened harness telemetry and fail-closed mission handoffs.
+
+### Fixed — Quality, Speculative & Metacognition (`#5929`, `#5921`, `#5928`)
+- **Quality Noul Verdict Hardening (`#5929`, `#5980`):** Hardened fail-closed noul verdict evaluation and behavioral gate tests.
+- **Speculative Tournament Judge & Lesson Harvester (`#5921`, `#5978`):** Hardened tournament judge determinism and lesson harvester containment.
+- **Metacognition Gravity Well & Impulse Sensor (`#5928`, `#5979`):** Added fail-closed validation for gravity well and impulse sensor.
+
+## [5.21.15] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Founder Security Law outbound federation & SmartScript share consent gates (`#5957`, `#5959`, `#5960`), consent-gated `depot-contribute` skill (`#5961`), bus IDLE child sweep on parent retire (`#5962`), Pure-Blood S0 `receipt_digest_s0` & `git_lock_probe_s0` crates (`#5916`, `#5915`), PB5-4 root-checkout protection guard hook (`#5943`), SmartScripts shadow-vs-baseline canary & deopt quarantine (`#5954`), squads speciation/chemistry fail-closed validation (`#5953`), and speculative uncertainty gate & zero-leak worktree cleanup (`#5956`) (11 merged commits since `v5.21.14`, `c2c788e2..9e1b87b9`).
+
+### Fixed — P0 Security & Consent Gates (`#5945`, `#5947`, `#5944`)
+- **Outbound SmartScript Federation Lock (`#5945`, `#5957`):** P0 locked outbound SmartScript federation, compounding, and crystallizer paths.
+- **MCP `federation_publish` & CLI Depot Consent Gate (`#5947`, `#5959`):** Hard-blocked MCP `federation_publish` and CLI depot/federation-hub actions without verbatim consent.
+- **Canonical Verbatim Repo-Name Share Consent Gate (`#5944`, `#5960`):** Enforced canonical verbatim repo-name consent gate for SmartScript sharing.
+
+### Added — Pure-Blood S0, Skills, Hooks, SmartScripts, Squads & Speculative (`#5886`, `#5885`, `#5952`, `#5943`, `#5902`, `#5919`, `#5920`)
+- **Pure-Blood S0 `receipt_digest_s0` & Bridge (`#5886`, `#5916`):** Added Pure-Blood S0 `receipt_digest_s0` crate and stdlib bridge for Merkle receipts.
+- **Pure-Blood S0 `git_lock_probe_s0` & Bridge (`#5885`, `#5915`):** Added Pure-Blood S0 `git_lock_probe_s0` crate, bridge, and tests for scale-ops.
+- **Consent-Gated `depot-contribute` Skill (`#5952`, `#5961`):** Added consent-gated `depot-contribute` skill.
+- **PB5-4 Root-Checkout Protection Guard (`#5943`):** Added PB5-4 root-checkout protection guard hook cell.
+- **SmartScripts Canary & Deopt Quarantine (`#5902`, `#5954`):** Hardened shadow-vs-baseline canary and fail-closed deopt quarantine.
+- **Squads Speciation/Chemistry Validation (`#5919`, `#5953`):** Added fail-closed validation and deterministic tie-breaking for speciation/chemistry.
+- **Speculative Uncertainty Gate & Worktree Cleanup (`#5920`, `#5956`):** Added fail-closed uncertainty gate and zero-leak worktree cleanup.
+
+### Fixed — Bus Lifecycle (`#5955`)
+- **Bus IDLE Child Sweep on Retire (`#5955`, `#5962`):** Swept IDLE L3/L2 children under a retired parent while keeping L0 rotation non-recursive.
+
+## [5.21.14] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Pure-Blood S0 `backoff_window_s0` & `inject_filter_s0` (`#5887`, `#5786`), mobile-first emergent skills & stale-skill pruning CI gates (`#5772`, `#5773`), AgentDojo sole-founder spoofing & hidden-injection red-team probes (`#5833`), autopilot tick fault isolation & anomaly telemetry (`#5891`, `#5892`), consolidation auto-retraction receipt validation (`#5895`), immune root-cause fingerprint normalization (`#5893`), desktop-pool FIFO/aging lease fairness & dead-PID reclamation (`#5890`), world-fabric delta compression (`#5881`), epistemic zero-consensus quorum & monotone CRC (`#5859`), budgeted multi-horizon VOI (`#5860`), TierHysteresisController (`#5862`), seeded Thompson routing determinism (`#5863`), architect/planner disjointness gates (`#5839`, `#5817`), Arena v2 digest/Pareto & eval firewall hardening (`#5847`, `#5848`), Federation v2 Bucket-A redaction (`#5818`), Depot v0.5.0 pack federation hardening (`#5883`), streaming O(log N) Merkle verifier (`#5816`), podcast voice previews & RSS hygiene (`#5836`, `#5838`), humanizer anti-slop prose gate (`#5811`), recover-intent drift scoring (`#5810`), reopen-radar dedup & staleness decay (`#5809`), model-gearing `\-plan` preset (`#5815`), calibration/hardware/stigmergic/cost/hooks/MCP/anti-theater/upgrade hardening (`#5857`, `#5858`, `#5882`, `#5894`, `#5884`, `#5853`, `#5856`, `#5845`, `#5830`, `#5831`, `#5835`) (39 merged commits since `v5.21.13`, `4c669eac..095a8c02`).
+
+### Added — Pure-Blood S0, Security, Chaos & Federation (`#5887`, `#5786`, `#5833`, `#5818`, `#5883`, `#5816`)
+- **Pure-Blood S0 `backoff_window_s0` & Bridge (`#5887`, `#5913`):** Added native `backoff_window_s0` engine and Python bridge for scale-ops.
+- **Native `inject_filter_s0` Scanner, Bridge & Probe (`#5786`, `#5821`):** Added native `inject_filter_s0` scanner, Python bridge, and probe.
+- **AgentDojo Red-Team Probes (`#5833`, `#5869`):** Added HG-3 AgentDojo sole-founder spoofing and hidden-injection red-team probes.
+- **Federation v2 Bucket-A Redaction (`#5818`, `#5870`):** Hardened Bucket-A `/root` path and inline token redaction in `federation_v2`.
+- **Depot v0.5.0 Pack Federation Hardening (`#5883`, `#5914`):** Hardened fail-closed SHA-256, signatures, and Bucket-A regex in Depot pack federation.
+- **Streaming Incremental Merkle Verifier (`#5816`, `#5864`):** Added streaming O(log N) tamper-proof incremental Merkle verifier.
+
+### Added — Skills, Podcast, Humanizer & Model Gearing (`#5772`, `#5773`, `#5836`, `#5838`, `#5811`, `#5815`)
+- **14 Mobile-First Emergent Skills (`#5772`, `#5812`):** Shipped 14 personality-preserving mobile-first emergent skills.
+- **Stale-Skill Pruning & Mobile-First CI Gates (`#5773`, `#5938`):** Added stale-skill pruning on upgrade and permanent mobile-first CI gates.
+- **Podcast Voice Previews, Glossary & RSS Hygiene (`#5836`, `#5876`; `#5838`, `#5878`):** Added offline voice preview metadata, wave-wrap summaries, glossary normalization, and RSS feed server hygiene.
+- **Humanizer Anti-Slop Prose Gate (`#5811`, `#5851`):** Added mobile-scannable anti-slop prose gate and profile UX.
+- **Model-Gearing Canonical Preset (`#5815`, `#5850`):** Added canonical `\-plan` `(Recommended)` preset and quote.
+
+### Added — Autopilot, Immune, Consolidation, Desktop Pool & World Fabric (`#5891`, `#5892`, `#5895`, `#5893`, `#5890`, `#5881`)
+- **Autopilot Fault Isolation & Anomaly Telemetry (`#5891`, `#5922`; `#5892`, `#5923`):** Isolated repo tick faults/timeouts with monotonic progress checks and added deterministic tick anomaly telemetry with CAS/mtime PR lease eviction.
+- **Consolidation Auto-Retraction Validation (`#5895`, `#5931`):** Added fail-closed auto-retraction receipt validation and invariant dedup.
+- **Immune Fingerprint Normalization (`#5893`, `#5927`):** Normalized root-cause fingerprints and enforced fail-closed antibody expiry.
+- **Desktop Pool FIFO/Aging Lease Fairness (`#5890`, `#5924`):** Added FIFO/aging lease fairness and zero-leak dead-PID reclamation.
+- **World-Fabric Delta Compression (`#5881`, `#5906`):** Added O(changed-tiles) delta compression, clean freshness import, and bytes-saved telemetry.
+
+### Added — Architect, Planner, Epistemic, VOI, Routing & Telemetry (`#5839`, `#5817`, `#5859`, `#5860`, `#5862`, `#5863`, `#5848`, `#5810`, `#5809`)
+- **Architect & Planner Disjointness Gates (`#5839`, `#5874`; `#5817`, `#5867`):** Added fail-closed file disjointness/hotspot ranking in architect and directory-prefix disjoint ownership gate in `planner_council`.
+- **Epistemic Quorum & Monotone CRC (`#5859`, `#5900`):** Added fail-closed zero-consensus quorum and monotone CRC mode.
+- **Budgeted Multi-Horizon VOI (`#5860`, `#5898`):** Hardened budgeted multi-horizon VOI and token accounting bounds.
+- **Tier Hysteresis Controller (`#5862`, `#5899`):** Added `TierHysteresisController` and bounded zero-subprocess snapshot.
+- **Seeded Thompson Routing (`#5863`, `#5896`):** Enforced seeded Thompson determinism and fail-closed ban policy.
+- **Arena v2 Digest & Pareto Ranking (`#5848`, `#5873`):** Hardened fail-closed digest verification and deterministic Pareto ranking.
+- **Recover-Intent & Reopen-Radar (`#5810`, `#5861`; `#5809`, `#5852`):** Added deterministic intent-drift scoring with MCP parity, live trigger fingerprint dedup, and fail-closed staleness decay.
+
+### Fixed — Calibration, Hardware, Stigmergic, Cost, Hooks, MCP & Upgrade (`#5857`, `#5858`, `#5882`, `#5894`, `#5884`, `#5847`, `#5853`, `#5856`, `#5845`, `#5830`, `#5831`, `#5835`)
+- **Calibration Bounds & FDR (`#5857`, `#5907`; `#5858`, `#5897`):** Hardened Brier tracker, Conformal PID v2 bounds, e-BH wave FDR, and three-outcome bands determinism.
+- **Hardware RAM Exhaustion Fail-Closed (`#5882`, `#5905`):** Failed closed on RAM exhaustion/critical pressure and added zero-cap tests.
+- **Stigmergic Board Decay & Retention (`#5894`, `#5925`):** Hardened fail-closed decay bounds and replay retention.
+- **Cost Config Loader Fallback (`#5884`, `#5917`):** Fell back to `fractalpus.config_loader` when `scripts` is absent.
+- **Arena v2 Eval Firewall (`#5847`, `#5872`):** Hardened fail-closed eval firewall and e-value gate.
+- **Hooks Schema, Sniper Scoping & Guards (`#5853`, `#5877`; `#5830`, `#5868`; `#5831`, `#5865`):** Enforced `PreInvocationHookResult` protojson schema parity, scoped L2 sniper exemption to `sniper_files`/`owned_globs`, and hardened `contract_lock` and `schedule_guard`.
+- **Anti-Theater Autogen Exemption (`#5856`, `#5875`):** Exempted `FRACTALPUS:AUTOGEN` blocks from diff `ssot_shadow_literal`.
+- **MCP SmartScript Runtime Call (`#5845`, `#5871`):** Passed `inputs=` instead of `params=` to `SmartScriptRuntime.run`.
+- **Windows Silent Subprocess Call (`#5835`, `#5866`):** Passed `windows_silent_subprocess_kwargs` in `shadow_eviction` `ps` call.
+
 ## [5.21.13] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Ghost Hands UIA normalization & `serve-http` seat RPC (`#5509`, `#5510`, `#5512`), Memory Cone Compactor & Pheromone Decay Pruner (`#5763`), live generation activation receipts & Tier-1 canary resilience (`#5800`), doctor plugin shadow backup / wheel parity audit & dry-run-first auto-remediation (`#5762`, `#5761`), RSI scar->PR->merge causal chain collector (`#5801`), zero-TTY greenfield & brownfield onboarding preflight (`#5760`), telemetry compounding velocity & Blood S0 conversion digest (`#5806`), budget settlement rollup Strangler-Fig cell (`#5804`), cost shift-burn rates & counterfactual ROI (`#5805`), native Blood S0 `disk_reap_s0` scratch classifier (`#5787`), and bus retire/ledger truncation fixes (`#5799`) (13 merged commits since `v5.21.12`, `5ffbe3e2..3369c3ef`).

@@ -1035,6 +1035,12 @@ def normalize_candidates(
                     raw_file = raw_file.replace("\\", "/")
             line = int(item.get("line") or idx)
             end_line = int(item.get("end_line") or line)
+            if line < 1:
+                raise ValueError(f"candidate line must be >= 1, got {line}")
+            if end_line < line:
+                raise ValueError(
+                    f"candidate end_line ({end_line}) must be >= line ({line})"
+                )
             surface = str(item.get("surface") or "candidate")
             raw_scope = item.get("scope_tags")
             if isinstance(raw_scope, Sequence) and not isinstance(raw_scope, (str, bytes)):
@@ -1053,6 +1059,10 @@ def normalize_candidates(
                     source_kind=str(item.get("source_kind") or "candidate"),
                 )
             )
+            continue
+        raise TypeError(
+            f"unsupported candidate type at index {idx}: {type(item).__name__}"
+        )
     return result
 
 
@@ -1422,10 +1432,15 @@ def _resolve_supersession_and_ttl(
                 pair.classification == "direct_contradiction"
                 and pair.recommended_action == "supersede_with_reason_and_expiry"
             ):
+                eff_reason = str(pair.reason or "").strip()
+                if not eff_reason:
+                    raise ValueError(
+                        f"Refusing to record supersession for {pair.pair_id} without non-empty reason"
+                    )
                 edge = record_supersession(
                     pair.existing.belief_id,
                     pair.candidate.belief_id,
-                    reason=pair.reason,
+                    reason=eff_reason,
                     expiry_utc=expiry_iso,
                     evidence_digest=sha256_bytes(pair.pair_id.encode("utf-8")),
                     dag_path=dag_path,
@@ -1762,6 +1777,16 @@ def detect_contradictions(
                 )
             )
 
+    _cls_rank = {cls_name: idx for idx, cls_name in enumerate(CLASSIFICATIONS)}
+    all_pairs.sort(
+        key=lambda p: (
+            _cls_rank.get(p.classification, len(CLASSIFICATIONS)),
+            -round(float(p.confidence), 6),
+            p.candidate.anchor,
+            p.existing.anchor,
+            p.pair_id,
+        )
+    )
     conflicts = tuple(p for p in all_pairs if p.classification != "compatible_refinement")
     summary: dict[str, int] = {cls_name: 0 for cls_name in CLASSIFICATIONS}
     for pair in all_pairs:

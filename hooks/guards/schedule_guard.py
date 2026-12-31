@@ -9,6 +9,7 @@ from . import GuardContext, register_guard
 from ._responses import _deny_response
 
 _MIN_DAEMON_CRON_INTERVAL_MINUTES = 5
+_MIN_ONESHOT_WATCHDOG_SECONDS = 180
 
 # Canonical polling keyword / phrase list kept in exact parity with
 # `fractalpus-native/hooks/guards_extended.blood::ge_prompt_looks_like_polling`.
@@ -210,18 +211,44 @@ def _has_timer_condition_arg(args: dict[str, Any]) -> bool:
     return True
 
 
+def _is_allowed_oneshot_watchdog(args: dict[str, Any]) -> bool:
+    """Return True only for one-shot watchdogs with TimerCondition='any' and DurationSeconds >= 180."""
+    _, cron_val = _get_arg_ci(args, "CronExpression", "cron_expression")
+    if isinstance(cron_val, str) and cron_val.strip():
+        return False
+    if cron_val is not None and not isinstance(cron_val, str):
+        return False
+
+    _, daemon_val = _get_arg_ci(args, "IsDaemon", "is_daemon")
+    if daemon_val is True:
+        return False
+
+    found_cond, cond_val = _get_arg_ci(args, "TimerCondition", "timer_condition")
+    if not found_cond or not isinstance(cond_val, str) or cond_val.strip().lower() != "any":
+        return False
+
+    found_dur, dur_val = _get_arg_ci(args, "DurationSeconds", "duration_seconds")
+    if not found_dur or dur_val is None or isinstance(dur_val, bool):
+        return False
+    try:
+        duration_sec = float(dur_val)
+    except (TypeError, ValueError):
+        return False
+    return duration_sec >= _MIN_ONESHOT_WATCHDOG_SECONDS
+
+
 def _is_bus_child_wait_schedule(
     tool_name: str | None,
     args: dict[str, Any],
     payload: dict[str, Any],
 ) -> bool:
-    """Return True if `schedule` should be blocked (all DurationSeconds/TimerCondition timers, non-daemon/high-frequency/polling crons, missing prompt, or empty args)."""
+    """Return True if `schedule` should be blocked (polling/short timers, non-daemon/high-frequency/polling crons, missing prompt, or empty args)."""
     if str(tool_name or "").strip().lower() != "schedule":
         return False
     if not isinstance(args, dict) or not args:
         return True
     if _has_duration_arg(args) or _has_timer_condition_arg(args):
-        return True
+        return not _is_allowed_oneshot_watchdog(args)
 
     _, cron_val = _get_arg_ci(args, "CronExpression", "cron_expression")
     cron_expr = cron_val.strip() if isinstance(cron_val, str) else ""

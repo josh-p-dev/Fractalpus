@@ -788,6 +788,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             prev_lock = {}
     prev_sha = str(prev_lock.get("commit_sha") or "").strip() or None
     prev_ref = str(prev_lock.get("ref") or "").strip() or None
+    prev_spec = str(prev_lock.get("package_spec") or "").strip() or None
     previous_version = get_ver_fn()
     try:
         wheel_res = resolve_wheel_fn(
@@ -883,7 +884,12 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             )
 
     force_flag = bool(getattr(args, "force", False))
-    changed = (not lock_path.is_file()) or (prev_sha != commit_sha) or (prev_ref != ref)
+    changed = (
+        (not lock_path.is_file())
+        or (prev_sha != commit_sha)
+        or (prev_ref != ref)
+        or (bool(package_spec) and prev_spec != package_spec)
+    )
     need_force_reinstall = bool(changed or force_flag)
     existing_mode = detect_mode_fn(plugins_dir / "fractalpus") if callable(detect_mode_fn) else None
     common_extra: dict[str, Any] = {

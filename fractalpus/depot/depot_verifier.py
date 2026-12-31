@@ -299,6 +299,26 @@ def verify_manifest_signature(
     )
 
     if not norm_sig:
+        if raw_sig is not None:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="invalid_signature",
+                sha256=manifest_sha,
+                expected_sha256=None,
+                findings=[
+                    {
+                        "category": "signature",
+                        "rule_id": "DEPOT-SIG-EMPTY",
+                        "severity": "BLOCK",
+                        "source": pack_id or "depot_manifest",
+                        "line": None,
+                        "excerpt": "",
+                        "message": f"Manifest signature is empty or malformed for {pack_id or 'depot_manifest'}",
+                    }
+                ],
+                pack_id=pack_id,
+            )
         if require_signature:
             return VerificationResult(
                 ok=False,
@@ -784,7 +804,7 @@ def verify_pack(
     declared_sig = signature if signature is not None else (
         sig_target.get("signature") if isinstance(sig_target, Mapping) else None
     )
-    if require_signed or (declared_sig is not None and str(declared_sig).strip() != ""):
+    if require_signed or declared_sig is not None:
         if sig_target is None:
             return VerificationResult(
                 ok=False,

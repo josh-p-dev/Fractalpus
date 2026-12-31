@@ -1,0 +1,122 @@
+namespace backoff_window_s0
+
+priv fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+
+    let resp = compute_window(WindowRequest {
+        op: "compute_window"
+        consecutive_failures: 0u64
+        base_delay_seconds: 1.0
+        max_delay_seconds: 60.0
+        retry_after: ""
+        has_retry_after: false
+        now_wall: 0.0
+        ram_pressure: 0.0
+        cpu_pressure: 0.0
+        latency_ratio: 1.0
+        http_429: false
+    })
+    assert(resp.ok)
+    assert(resp.engine == "backoff_window_s0")
+    assert(resp.backend == "native_blood_s0")
+    assert(resp.used_native)
+    assert(resp.delay_seconds == 0.0)
+    assert(!resp.retry_after_used)
+    assert(resp.pressure_state == "clear")
+    assert(!resp.should_shed)
+    assert(resp.recommended_scale_factor == 1.0)
+}
+
+test "cli live entrypoint and clear window" {
+    provide { std.sys.Host } {
+        test_cli_live_entrypoint()
+    }
+}
+
+test "retry_after delta seconds honored and clamped" {
+    provide { std.sys.Host } {
+        let r1 = compute_window(WindowRequest {
+            op: "compute_window"
+            consecutive_failures: 3u64
+            base_delay_seconds: 1.0
+            max_delay_seconds: 60.0
+            retry_after: "12.5"
+            has_retry_after: true
+            now_wall: 0.0
+            ram_pressure: 0.1
+            cpu_pressure: 0.1
+            latency_ratio: 1.0
+            http_429: true
+        })
+        assert(r1.retry_after_used)
+        assert(r1.delay_seconds == 12.5)
+        assert(r1.pressure_state == "rate_limited")
+        assert(r1.should_shed)
+
+        let r2 = compute_retry_after_response("-5")
+        assert(r2.parsed)
+        assert(r2.delay_seconds == 0.0)
+
+        let r3 = compute_retry_after_response("not-a-number")
+        assert(!r3.parsed)
+    }
+}
+
+test "exponential backoff and ram cpu pressure scaling" {
+    provide { std.sys.Host } {
+        let r1 = compute_window(WindowRequest {
+            op: "compute_window"
+            consecutive_failures: 3u64
+            base_delay_seconds: 1.0
+            max_delay_seconds: 60.0
+            retry_after: ""
+            has_retry_after: false
+            now_wall: 0.0
+            ram_pressure: 0.2
+            cpu_pressure: 0.2
+            latency_ratio: 1.0
+            http_429: true
+        })
+        assert(r1.delay_seconds == 4.0)
+        assert(!r1.retry_after_used)
+        assert(r1.pressure_multiplier == 1.0)
+        assert(r1.should_shed)
+
+        let r2 = compute_window(WindowRequest {
+            op: "compute_window"
+            consecutive_failures: 0u64
+            base_delay_seconds: 2.0
+            max_delay_seconds: 60.0
+            retry_after: ""
+            has_retry_after: false
+            now_wall: 0.0
+            ram_pressure: 0.92
+            cpu_pressure: 0.3
+            latency_ratio: 1.0
+            http_429: false
+        })
+        assert(r2.pressure_multiplier == 4.0)
+        assert(r2.pressure_state == "backpressure")
+        assert(r2.should_shed)
+        assert(r2.recommended_scale_factor == 0.25)
+    }
+}
+
+test "json request parsing" {
+    provide { std.sys.Host } {
+        let parsed = parse_request_json("{\"op\":\"compute_window\",\"http_429\":true,\"consecutive_failures\":2,\"retry_after\":\"7\"}")
+        assert(parsed is .Some(_))
+        if (parsed is .Some(req)) {
+            assert(req.op == "compute_window")
+            assert(req.http_429)
+            assert(req.consecutive_failures == 2u64)
+            assert(req.has_retry_after)
+            assert(req.retry_after == "7")
+        }
+
+        let empty = parse_request_json("")
+        assert(empty is .None)
+    }
+}

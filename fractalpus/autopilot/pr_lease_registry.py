@@ -1237,33 +1237,156 @@ class PRLeaseRegistry:
         leases.sort(key=lambda item: item.pr_number)
         return leases
 
+    def evict_stale_lease(
+        self,
+        pr_number: int,
+        *,
+        expected_lease_token: str | None = None,
+        expected_mtime_ns: int | None = None,
+        expected_size: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Fail-closed atomic CAS/mtime-verified eviction of a stale PR lease.
+
+        Refuses to unlink if the lease is active, its token changed, its mtime_ns
+        or byte size changed, or the file mutated between read and unlink.
+        """
+        num = _validate_pr_number(pr_number)
+        target = self.claim_path(num)
+        lock_path = self._sidecar_lock_path(num)
+
+        with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
+            current_now = float(self._clock()) if now is None else float(now)
+            try:
+                stat_before = os.stat(str(target))
+            except FileNotFoundError:
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "not_found",
+                    "holder": None,
+                }
+            except OSError:
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "stat_failed",
+                    "holder": None,
+                }
+
+            if expected_mtime_ns is not None and stat_before.st_mtime_ns != expected_mtime_ns:
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "mtime_mismatch",
+                    "holder": None,
+                }
+            if expected_size is not None and stat_before.st_size != expected_size:
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "size_mismatch",
+                    "holder": None,
+                }
+
+            existing = self._read_claim_file(target, num)
+            if existing is None:
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "unreadable_lease",
+                    "holder": None,
+                }
+            if not existing.is_expired(current_now):
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "lease_active",
+                    "holder": existing.to_dict(),
+                }
+            if expected_lease_token is not None and existing.lease_token != expected_lease_token:
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "token_mismatch",
+                    "holder": existing.to_dict(),
+                }
+
+            try:
+                stat_after = os.stat(str(target))
+            except FileNotFoundError:
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "not_found",
+                    "holder": existing.to_dict(),
+                }
+            if (
+                stat_after.st_mtime_ns != stat_before.st_mtime_ns
+                or stat_after.st_size != stat_before.st_size
+            ):
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "concurrent_modification",
+                    "holder": existing.to_dict(),
+                }
+
+            if not _safe_unlink(target):
+                return {
+                    "evicted": False,
+                    "pr_number": num,
+                    "reason": "already_evicted",
+                    "holder": existing.to_dict(),
+                }
+            return {
+                "evicted": True,
+                "pr_number": num,
+                "reason": "evicted_stale",
+                "shard_id": existing.shard_id,
+                "lease_token": existing.lease_token,
+                "expired_at": existing.expires_at,
+                "expired_utc": existing.expires_utc,
+                "mtime_ns": stat_before.st_mtime_ns,
+            }
+
     def reap_expired_leases(self) -> list[dict[str, Any]]:
         if not self.leases_dir.is_dir():
             return []
         reaped: list[dict[str, Any]] = []
-        candidates: list[tuple[int, Path]] = []
+        candidates: list[tuple[int, Path, str | None, int | None, int | None]] = []
         for entry in sorted(self.leases_dir.iterdir(), key=lambda p: p.name):
             match = _PR_CLAIM_FILE_RE.match(entry.name)
             if match and entry.is_file():
-                candidates.append((int(match.group(1)), entry))
-
-        for pr_num, target in candidates:
-            lock_path = self._sidecar_lock_path(pr_num)
-            with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
-                now = float(self._clock())
-                existing = self._read_claim_file(target, pr_num) if target.exists() else None
-                if existing is None or not existing.is_expired(now):
+                pr_num = int(match.group(1))
+                try:
+                    st = os.stat(str(entry))
+                    mtime_ns: int | None = st.st_mtime_ns
+                    size: int | None = st.st_size
+                except OSError:
                     continue
-                if _safe_unlink(target):
-                    reaped.append(
-                        {
-                            "pr_number": pr_num,
-                            "shard_id": existing.shard_id,
-                            "lease_token": existing.lease_token,
-                            "expired_at": existing.expires_at,
-                            "expired_utc": existing.expires_utc,
-                        }
-                    )
+                snapshot = self._read_claim_file(entry, pr_num)
+                if snapshot is None:
+                    continue
+                candidates.append((pr_num, entry, snapshot.lease_token, mtime_ns, size))
+
+        for pr_num, _target, expected_token, expected_mtime_ns, expected_size in candidates:
+            outcome = self.evict_stale_lease(
+                pr_num,
+                expected_lease_token=expected_token,
+                expected_mtime_ns=expected_mtime_ns,
+                expected_size=expected_size,
+            )
+            if outcome.get("evicted"):
+                reaped.append(
+                    {
+                        "pr_number": pr_num,
+                        "shard_id": outcome["shard_id"],
+                        "lease_token": outcome["lease_token"],
+                        "expired_at": outcome["expired_at"],
+                        "expired_utc": outcome["expired_utc"],
+                    }
+                )
         return reaped
 
     @contextmanager
@@ -1349,7 +1472,12 @@ class PRLeaseRegistry:
                     try:
                         yield receipt
                     finally:
-                        _safe_unlink(meta_path)
+                        try:
+                            cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                        except (FileNotFoundError, OSError, json.JSONDecodeError):
+                            cur = None
+                        if isinstance(cur, dict) and cur.get("lock_token") == lock_token:
+                            _safe_unlink(meta_path)
                     return
 
             if time.monotonic() >= deadline:

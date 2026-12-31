@@ -8,10 +8,114 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import threading
+import time
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+
+_FAST_DEFAULT_HANDOFF_TIMEOUT_S = 1.9
+
+
+def _atomic_write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _try_fast_receipt_handoff(
+    cid: str,
+    target_dir: pathlib.Path,
+    md_path: pathlib.Path,
+    json_path: pathlib.Path,
+    *,
+    repo_root: pathlib.Path | None = None,
+    shifts_dir: str = "",
+) -> dict[str, Any] | None:
+    """Fast sub-2s deterministic receipt-based handoff using local cards/DONE receipts."""
+    receipt_candidates: list[pathlib.Path] = [target_dir / "DONE.json"]
+    if shifts_dir:
+        receipt_candidates.append(pathlib.Path(shifts_dir) / f"{cid}.json")
+    if repo_root is not None:
+        root = pathlib.Path(repo_root)
+        receipt_candidates.append(root / ".ops" / "shifts" / f"{cid}.json")
+
+    loaded_receipt: dict[str, Any] | None = None
+    source_path: pathlib.Path | None = None
+    for candidate in receipt_candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(raw, dict):
+            loaded_receipt = raw
+            source_path = candidate
+            break
+
+    if loaded_receipt is None:
+        return None
+
+    status = str(loaded_receipt.get("status") or "unknown")
+    role = str(loaded_receipt.get("role") or "unknown")
+    slot = str(loaded_receipt.get("slot") or "")
+    deliverable = str(loaded_receipt.get("deliverable_path") or "")
+    completed_utc = str(loaded_receipt.get("completed_utc") or "")
+
+    md_lines = [
+        f"# Shift Handoff Capsule (Deterministic Receipt — {cid})",
+        "",
+        f"- **Outgoing CID:** `{cid}`",
+        f"- **Source Receipt:** `{source_path}`",
+        f"- **Slot / Role:** `{slot or 'n/a'}` / `{role}`",
+        f"- **Status:** `{status}`",
+    ]
+    if completed_utc:
+        md_lines.append(f"- **Completed UTC:** `{completed_utc}`")
+    if deliverable:
+        md_lines.append(f"- **Deliverable:** `{deliverable}`")
+    md_lines.extend(["", "Resume from verified receipt state and `.ops/CURRENT.md`."])
+    markdown = "\n".join(md_lines) + "\n"
+
+    payload = {
+        "schema_version": "1.0",
+        "outgoing_cid": cid,
+        "source": "deterministic_receipt",
+        "receipt_path": str(source_path),
+        "status": status,
+        "role": role,
+        "slot": slot,
+        "deliverable_path": deliverable,
+        "completed_utc": completed_utc,
+        "generated_epoch": time.time(),
+    }
+    _atomic_write_text(md_path, markdown)
+    _atomic_write_text(json_path, json.dumps(payload, indent=2, default=str) + "\n")
+    return {
+        "ok": True,
+        "source": "deterministic_receipt",
+        "markdown": markdown,
+        "handoff_md_path": str(md_path),
+        "handoff_json_path": str(json_path),
+        "reason": "deterministic_receipt_found",
+    }
 
 
 def _synthesize_handoff_from_cid_inner(
@@ -259,7 +363,22 @@ def synthesize_and_attach_handoff_from_cid(
             "reason": "empty_outgoing_cid",
         }
 
-    eff_timeout_s = _lf()._resolve_handoff_timeout_s(timeout_s)
+    if live_s2 is not True and live_s1 is not True:
+        fast_receipt = _try_fast_receipt_handoff(
+            cid,
+            target_dir,
+            md_path,
+            json_path,
+            repo_root=repo_root,
+            shifts_dir=shifts_dir,
+        )
+        if fast_receipt is not None:
+            return fast_receipt
+
+    if timeout_s is None and not str(os.environ.get("FRACTALPUS_HANDOFF_TIMEOUT_S", "") or "").strip():
+        eff_timeout_s = _FAST_DEFAULT_HANDOFF_TIMEOUT_S
+    else:
+        eff_timeout_s = _lf()._resolve_handoff_timeout_s(timeout_s)
     result_box: dict[str, Any] = {}
 
     def _worker() -> None:

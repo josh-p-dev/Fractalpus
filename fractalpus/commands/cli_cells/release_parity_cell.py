@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.docs_sync.pipeline import run_living_docs_pipeline
 from fractalpus.release_parity_mirror import (
     format_human_report,
     run_pre_release_parity_mirror,
@@ -45,12 +46,32 @@ def _build_subparser_args(parser: argparse.ArgumentParser, *, allow_action: bool
         default=False,
         help="Fail on additive living-doc count drift instead of reporting advisories.",
     )
+    parser.add_argument(
+        "--check-docs",
+        action="store_true",
+        default=False,
+        help="Also run the offline S0 living-docs sync check via fractalpus.docs_sync.pipeline.",
+    )
 
 
 def cmd_release_parity(args: argparse.Namespace) -> int:
     """Execute ``fractalpus release-parity`` / ``fractalpus parity-check``."""
     raw_root = getattr(args, "repo_root", None)
     repo_root = Path(raw_root).resolve() if raw_root is not None else None
+    if getattr(args, "check_docs", False):
+        docs_result = run_living_docs_pipeline(
+            repo_root or Path.cwd(),
+            write=False,
+            expected_version=getattr(args, "expected_version", None),
+            offline=True,
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(docs_result, indent=2))
+        else:
+            status = docs_result.get("status", "unknown")
+            keys = docs_result.get("mismatched_keys") or []
+            print(f"living_docs_sync: status={status} mismatched_keys={keys}")
+        return int(docs_result.get("exit_code", 1))
     report = run_pre_release_parity_mirror(
         repo_root,
         expected_version=getattr(args, "expected_version", None),

@@ -972,6 +972,7 @@ class MultiRepoAutopilotHub:
         hub_dir: Path | str | None = None,
         poll_interval: float = DEFAULT_BACKOFF_SCHEDULE[0],
         tick_fn: Callable[[Path, Mapping[str, Any]], dict[str, Any]] | None = None,
+        repo_tick_timeout: float | None = None,
         use_adaptive_scheduler: bool = True,
         adaptive_scheduler: AdaptiveScheduler | None = None,
         federation_hub_dir: Path | str | None = None,
@@ -981,6 +982,11 @@ class MultiRepoAutopilotHub:
         self.paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
         self.poll_interval = max(0.05, float(poll_interval))
         self._tick_fn = tick_fn
+        self.repo_tick_timeout = (
+            max(0.01, float(repo_tick_timeout))
+            if repo_tick_timeout is not None
+            else self._default_repo_tick_timeout()
+        )
         self.use_adaptive_scheduler = bool(use_adaptive_scheduler)
         if adaptive_scheduler is not None:
             self._scheduler: AdaptiveScheduler | None = adaptive_scheduler
@@ -1001,6 +1007,8 @@ class MultiRepoAutopilotHub:
         self.last_cross_repo_sync_receipt: dict[str, Any] | None = None
         self._stop_event = threading.Event()
         self._next_due: dict[str, float] = {}
+        self._repo_fault_streaks: dict[str, int] = {}
+        self._repo_in_flight: dict[str, threading.Thread] = {}
         self._supervisors: dict[str, Any] = {}
         self._hub_pid = os.getpid()
         self._started_utc = utc_iso()
@@ -1248,6 +1256,67 @@ class MultiRepoAutopilotHub:
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             }
 
+    @staticmethod
+    def _default_repo_tick_timeout() -> float:
+        raw = str(os.environ.get("FRACTALPUS_HUB_REPO_TICK_TIMEOUT_S", "") or "").strip()
+        if raw:
+            try:
+                return max(0.01, float(raw))
+            except ValueError:
+                pass
+        return 30.0
+
+    def _invoke_repo_tick_isolated(
+        self,
+        key: str,
+        tick_fn: Callable[[Path, Mapping[str, Any]], dict[str, Any]],
+        repo_dir: Path,
+        entry: Mapping[str, Any],
+        timeout_sec: float | None,
+    ) -> tuple[dict[str, Any] | None, BaseException | None, bool]:
+        """Run ``tick_fn`` with optional non-blocking timeout isolation.
+
+        Returns ``(result, error, timed_out)``. When a timed-out worker thread
+        is still alive on the next cycle, skips spawning a duplicate overlap.
+        """
+        if timeout_sec is None:
+            try:
+                res = tick_fn(repo_dir, entry)
+                return (res if isinstance(res, dict) else {"status": "running"}, None, False)
+            except Exception as exc:  # noqa: BLE001 — isolated per repo
+                return (None, exc, False)
+
+        existing = self._repo_in_flight.get(key)
+        if existing is not None and existing.is_alive():
+            return (None, TimeoutError(f"previous repo tick still running (> {timeout_sec:.3f}s)"), True)
+
+        outcome: dict[str, Any] = {"res": None, "exc": None}
+
+        def _runner() -> None:
+            try:
+                res = tick_fn(repo_dir, entry)
+                outcome["res"] = res if isinstance(res, dict) else {"status": "running"}
+            except Exception as exc:  # noqa: BLE001 — isolated per repo
+                outcome["exc"] = exc
+            finally:
+                if self._repo_in_flight.get(key) is worker:
+                    self._repo_in_flight.pop(key, None)
+
+        worker = threading.Thread(
+            target=_runner,
+            name=f"hub-tick-{Path(repo_dir).name}",
+            daemon=True,
+        )
+        self._repo_in_flight[key] = worker
+        worker.start()
+        worker.join(timeout=timeout_sec)
+        if worker.is_alive():
+            return (None, TimeoutError(f"repo tick exceeded {timeout_sec:.3f}s"), True)
+        self._repo_in_flight.pop(key, None)
+        if outcome["exc"] is not None:
+            return (None, outcome["exc"], False)
+        return (outcome["res"], None, False)
+
     def run_once(self) -> list[dict[str, Any]]:
         """Execute one due round-robin pass across all enrolled repositories with fault isolation."""
         if self._tick_fn is None:
@@ -1288,9 +1357,31 @@ class MultiRepoAutopilotHub:
             started = time.perf_counter()
             tick_utc = utc_iso()
             status = "running"
+            timed_out = False
 
-            try:
-                res = tick_fn(repo_dir, entry)
+            raw_timeout = entry.get("tick_timeout")
+            effective_timeout: float | None = (
+                max(0.01, float(raw_timeout))
+                if raw_timeout is not None
+                else self.repo_tick_timeout
+            )
+
+            res, tick_exc, timed_out = self._invoke_repo_tick_isolated(
+                key,
+                tick_fn,
+                repo_dir,
+                entry,
+                effective_timeout,
+            )
+            if tick_exc is not None:
+                status = "degraded"
+                errors.append(f"{type(tick_exc).__name__}: {tick_exc}")
+                errors = errors[-MAX_REPO_ERROR_HISTORY:]
+                if timed_out:
+                    LOGGER.warning("Hub fault-isolated timeout for repo %s: %s", repo_dir, tick_exc)
+                else:
+                    LOGGER.exception("Hub fault-isolated tick error for repo %s", repo_dir)
+            else:
                 tick_errors = res.get("last_errors") if isinstance(res, dict) else None
                 if isinstance(tick_errors, list) and tick_errors:
                     status = "degraded"
@@ -1300,11 +1391,15 @@ class MultiRepoAutopilotHub:
                 else:
                     raw_status = str(res.get("status") or "running") if isinstance(res, dict) else "running"
                     status = "degraded" if raw_status in {"degraded", "error", "failed"} else "running"
-            except Exception as exc:
-                status = "degraded"
-                errors.append(f"{type(exc).__name__}: {exc}")
-                errors = errors[-MAX_REPO_ERROR_HISTORY:]
-                LOGGER.exception("Hub fault-isolated tick error for repo %s", repo_dir)
+
+            if status == "running":
+                self._repo_fault_streaks.pop(key, None)
+                fault_streak = 0
+                next_delay = interval
+            else:
+                fault_streak = int(self._repo_fault_streaks.get(key, 0)) + 1
+                self._repo_fault_streaks[key] = fault_streak
+                next_delay = interval * (2 ** min(fault_streak, 4))
 
             rsi_flywheel_receipt: dict[str, Any] | None = None
             if self.enable_rsi_flywheel:
@@ -1314,7 +1409,7 @@ class MultiRepoAutopilotHub:
                 )
 
             duration_ms = (time.perf_counter() - started) * 1000.0
-            self._next_due[key] = time.monotonic() + interval
+            self._next_due[key] = time.monotonic() + next_delay
 
             try:
                 write_hub_repo_heartbeat(
@@ -1349,6 +1444,8 @@ class MultiRepoAutopilotHub:
                 "tick_count": tick_count,
                 "duration_ms": round(duration_ms, 3),
                 "error_count": len(errors),
+                "fault_streak": fault_streak,
+                "timed_out": timed_out,
             }
             if rsi_flywheel_receipt is not None:
                 repo_receipt["rsi_flywheel"] = rsi_flywheel_receipt

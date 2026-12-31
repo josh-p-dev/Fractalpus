@@ -2040,7 +2040,11 @@ def resolve_squad_for_task(
             score += max(-0.5, min(0.5, float(squad.causal_synergy_score)))
             score += max(0.0, min(0.25, float(squad.squad_pass_rate) * 0.25))
 
-            if score > best_score:
+            if score > best_score or (
+                score == best_score
+                and best_squad is not None
+                and squad.squad_id < best_squad.squad_id
+            ):
                 best_score = score
                 best_squad = squad
 
@@ -2079,10 +2083,17 @@ def select_complementary_roster(
     req_skill_set = set(req_skill_list)
 
     normalized_candidates: list[dict[str, Any]] = []
-    for raw in candidates:
-        member_id = str(raw.get("member_id") or "").strip()
+    for idx, raw in enumerate(candidates):
+        if not isinstance(raw, Mapping):
+            raise TypeError(
+                f"candidates[{idx}] must be a mapping, got {type(raw).__name__}"
+            )
+        raw_member_id = raw.get("member_id")
+        if raw_member_id is None or not isinstance(raw_member_id, str):
+            raise ValueError(f"candidates[{idx}].member_id must be a non-empty string")
+        member_id = raw_member_id.strip()
         if not member_id:
-            continue
+            raise ValueError(f"candidates[{idx}].member_id must be a non-empty string")
         role = str(raw.get("role") or "builder").strip().lower() or "builder"
         skills = sorted(
             {str(s).strip().lower() for s in _as_str_tuple(raw.get("skills")) if str(s).strip()}
@@ -2099,7 +2110,17 @@ def select_complementary_roster(
             for g in _as_str_tuple(raw.get("owned_globs"))
             if _normalize_rel_path(g)
         ]
-        base_fitness = _as_float(raw.get("base_fitness", 0.0), 0.0)
+        raw_fitness = raw.get("base_fitness", 0.0)
+        if isinstance(raw_fitness, bool) or not isinstance(raw_fitness, (int, float)):
+            raise TypeError(
+                f"candidates[{idx}].base_fitness must be a real number (not bool), "
+                f"got {type(raw_fitness).__name__}"
+            )
+        base_fitness = float(raw_fitness)
+        if base_fitness != base_fitness or abs(base_fitness) == float("inf"):
+            raise ValueError(
+                f"candidates[{idx}].base_fitness must be finite, got {raw_fitness!r}"
+            )
         normalized_candidates.append(
             {
                 "member_id": member_id,
@@ -2110,6 +2131,8 @@ def select_complementary_roster(
                 "base_fitness": base_fitness,
             }
         )
+    # Deterministic order independent of input insertion order.
+    normalized_candidates.sort(key=lambda c: c["member_id"])
 
     s0_resp = _invoke_squad_spec_s0(
         "select_roster",

@@ -497,6 +497,11 @@ def _sync_repo_lockfile(
                 payload[key] = value
     payload["schema_version"] = _read_repo_schema_version(repo_dir)
     payload["installed_version"] = _cli_attr("get_plugin_version", get_plugin_version)(plugin_root)
+    if extra_fields:
+        if "ref" in extra_fields and str(extra_fields.get("ref") or "").strip():
+            payload["ref"] = str(extra_fields["ref"]).strip()
+        if "package_spec" in extra_fields and str(extra_fields.get("package_spec") or "").strip():
+            payload["package_spec"] = str(extra_fields["package_spec"]).strip()
     if existing_valid:
         semantic_existing = {k: v for k, v in existing.items() if k != "updated_utc"}
         semantic_next = {k: v for k, v in payload.items() if k != "updated_utc"}

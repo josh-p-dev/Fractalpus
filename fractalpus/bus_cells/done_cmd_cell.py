@@ -9,7 +9,7 @@ import tempfile
 from datetime import datetime, timezone
 from typing import Any
 
-from ._shared import get_org_bus
+from ._shared import get_org_bus, replace_with_retry
 
 
 def _emit_cell_decision_effect(
@@ -264,7 +264,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         payload["commit_sha"] = commit_sha
 
     tmp_path: pathlib.Path | None = None
-    with ob._manifest_file_lock(out_path.with_suffix(".lock")):
+    with ob._manifest_file_lock(out_path):
         try:
             fd, tmp_name = tempfile.mkstemp(
                 dir=str(out_path.parent),
@@ -302,7 +302,7 @@ def cmd_done(args: argparse.Namespace) -> int:
                 )
                 print(json.dumps(report, indent=2), flush=True)
                 return 1
-            os.replace(tmp_path, out_path)
+            replace_with_retry(tmp_path, out_path)
             tmp_path = None
             if shift_card_path is not None and shift_card_path.is_file():
                 sc = ob._read_json_dict_quiet(shift_card_path) or {}

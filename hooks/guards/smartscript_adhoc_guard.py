@@ -13,7 +13,9 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -56,6 +58,47 @@ _WS_ROOT_KEYS: tuple[str, ...] = (
 
 _INTERCEPTOR_MOD: Any = None
 _HOOK_ENVELOPE_MOD: Any = None
+
+_L0_ALLOW_PREFIX_RE = re.compile(
+    r"^\s*fractalpus\s+(?:smartscripts|board|bus|status)\b",
+    re.IGNORECASE,
+)
+_L0_MULTI_STEP_RE = re.compile(r"(?:;|&&|\|\|)")
+_L0_OPS_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:exorcist|exorcise|worktree\s+remove|worktree\s+prune)\b", re.IGNORECASE), "exorcise-fast"),
+    (re.compile(r"\b(?:feedback|redact(?:ed)?\s+draft)\b", re.IGNORECASE), "feedback-collect"),
+    (re.compile(r"\b(?:upgrade|pip\s+install|git\s+pull\s+--ff-only)\b", re.IGNORECASE), "update-and-verify"),
+    (re.compile(r"\b(?:doctor|setup|init-org|self-heal|heal)\b", re.IGNORECASE), "setup-and-heal"),
+)
+
+
+def _detect_level_marker(payload: dict[str, Any] | None) -> str:
+    """Return normalized org level (e.g. 'L0') from payload or env, else ''."""
+    if isinstance(payload, dict):
+        for key in ("level", "org_level", "agent_level", "role_level"):
+            raw = payload.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip().upper()
+    env_val = os.environ.get("FRACTALPUS_LEVEL", "").strip().upper()
+    return env_val
+
+
+def _match_l0_adhoc_ops_nudge(cmd_text: str) -> tuple[str, str] | None:
+    """Return ``(smartscript_id, guidance)`` when an L0 runs ad-hoc multi-step ops."""
+    stripped = (cmd_text or "").strip()
+    if not stripped or _L0_ALLOW_PREFIX_RE.match(stripped):
+        return None
+    if not _L0_MULTI_STEP_RE.search(stripped):
+        return None
+    for pattern, script_id in _L0_OPS_RULES:
+        if pattern.search(stripped):
+            reason = (
+                f"[L0 OPS GUARD] Avoid ad-hoc multi-step ops directly at L0. "
+                f"Run the $0 SmartScript: `fractalpus smartscripts run {script_id}` "
+                f"or delegate via `fractalpus bus launch-one --level L1 --role chief_of_staff`."
+            )
+            return script_id, reason
+    return None
 
 
 def _get_hook_envelope() -> Any:
@@ -360,6 +403,11 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         if not _has_ops_or_config(ws_root, allow_config=True):
             return _format_allow(harness_str)
 
+        if _detect_level_marker(payload) == "L0":
+            l0_hit = _match_l0_adhoc_ops_nudge(cmd_text)
+            if l0_hit is not None:
+                return _format_advisory(l0_hit[1], harness_str)
+
         interceptor = _get_interceptor()
         decision = interceptor.evaluate_shell_command(
             cmd_text,
@@ -414,6 +462,13 @@ def _handle_pre_tool_use(ctx: Any) -> dict[str, Any] | None:
             return None
         if not _has_ops_or_config(ws_path, allow_config=False):
             return None
+
+        if _detect_level_marker(payload if isinstance(payload, dict) else None) == "L0":
+            l0_hit = _match_l0_adhoc_ops_nudge(cmd_text)
+            if l0_hit is not None:
+                raw_harness = getattr(ctx, "harness", "antigravity")
+                harness_str = raw_harness.value if hasattr(raw_harness, "value") else str(raw_harness)
+                return _format_advisory(l0_hit[1], harness_str)
 
         interceptor = _get_interceptor()
         decision = interceptor.evaluate_shell_command(

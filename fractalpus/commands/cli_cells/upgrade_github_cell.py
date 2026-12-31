@@ -192,6 +192,7 @@ def _resolve_native_install_slots(
     *,
     plugins_dir: Path | None = None,
     home_dir: Path | None = None,
+    repo_dir: Path | None = None,
     extra_slots: list[Path] | None = None,
 ) -> list[Path]:
     """Return deduplicated destination directories for fractalpus-native/nativew binaries."""
@@ -210,6 +211,13 @@ def _resolve_native_install_slots(
         programs_bin = local_app_data / "Programs" / "Fractalpus" / "bin"
         if programs_bin.exists():
             candidates.append(programs_bin)
+
+    wheel_root = _find_wheel_plugin_root()
+    if wheel_root is not None:
+        candidates.append(wheel_root / ".ops" / "native")
+
+    if repo_dir is not None:
+        candidates.append(Path(repo_dir) / ".ops" / "native")
 
     if plugins_dir is not None:
         candidates.append(Path(plugins_dir) / "fractalpus" / ".ops" / "native")
@@ -285,6 +293,36 @@ def _parse_sha256sums(text: str) -> dict[str, str]:
             fname = parts[-1].lstrip("*").split("/")[-1]
             sums[fname] = parts[0].lower()
     return sums
+
+
+def _upsert_sha256sums_to_slot(dest_dir: Path, entries: dict[str, str]) -> tuple[bool, str]:
+    """Atomically upsert SHA256SUMS.txt in dest_dir via temp file + atomic_replace_with_retry."""
+    if not entries:
+        return True, ""
+    sums_path = dest_dir / "SHA256SUMS.txt"
+    tmp_path = dest_dir / f".SHA256SUMS.txt.tmp.{os.getpid()}"
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, str] = {}
+        if sums_path.is_file():
+            try:
+                existing = _parse_sha256sums(sums_path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeDecodeError):
+                existing = {}
+        for name, digest in entries.items():
+            norm = str(digest).strip().lower()
+            if _SHA256_HEX_RE.match(norm):
+                existing[name] = norm
+        content = "".join(f"{existing[k]}  {k}\n" for k in sorted(existing))
+        tmp_path.write_text(content, encoding="utf-8")
+        atomic_replace_with_retry(tmp_path, sums_path)
+        return True, str(sums_path)
+    except OSError as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, f"{type(exc).__name__}: {exc}"
 
 
 def _refresh_native_binary_from_release(
@@ -446,12 +484,15 @@ def _refresh_native_binary_from_release(
             bin_name = "fractalpus-native.exe" if is_win else "fractalpus-native"
             installed_paths: list[str] = []
             nativew_paths: list[str] = []
+            sums_paths: list[str] = []
             slot_errors: list[str] = []
+            slot_sums: dict[str, dict[str, str]] = {}
 
             for slot in slots:
                 ok_s, detail_s = _install_binary_to_slot(tmp_bin, slot, bin_name)
                 if ok_s:
                     installed_paths.append(detail_s)
+                    slot_sums.setdefault(str(slot), {})[bin_name] = expected_sha
                 else:
                     slot_errors.append(f"{slot / bin_name}: {detail_s}")
 
@@ -460,8 +501,18 @@ def _refresh_native_binary_from_release(
                     ok_w, detail_w = _install_binary_to_slot(tmp_nativew_bin, slot, "fractalpus-nativew.exe")
                     if ok_w:
                         nativew_paths.append(detail_w)
+                        slot_sums.setdefault(str(slot), {})["fractalpus-nativew.exe"] = expected_nativew_sha
                     else:
                         slot_errors.append(f"{slot / 'fractalpus-nativew.exe'}: {detail_w}")
+
+            for slot in slots:
+                entries = slot_sums.get(str(slot))
+                if entries:
+                    ok_m, detail_m = _upsert_sha256sums_to_slot(slot, entries)
+                    if ok_m and detail_m:
+                        sums_paths.append(detail_m)
+                    elif not ok_m:
+                        slot_errors.append(f"{slot / 'SHA256SUMS.txt'}: {detail_m}")
 
             receipt: dict[str, Any] = {
                 "ok": True,
@@ -470,6 +521,7 @@ def _refresh_native_binary_from_release(
                 "asset": native_name,
                 "installed_path": installed_paths[0] if installed_paths else "",
                 "installed_paths": installed_paths,
+                "sums_paths": sums_paths,
                 "sha256": expected_sha,
                 "nativew_installed": bool(nativew_paths),
                 "nativew_asset": nativew_name or "",

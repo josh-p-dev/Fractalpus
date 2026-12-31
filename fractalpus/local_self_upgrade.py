@@ -459,13 +459,33 @@ def _default_plugins_dir() -> Path:
 
 
 def _default_native_stage_dirs(repo_root: Path) -> list[Path]:
-    dirs = [repo_root / ".ops" / "native"]
+    candidates: list[Path] = [
+        repo_root / ".ops" / "native",
+        _default_plugins_dir() / "fractalpus" / ".ops" / "native",
+    ]
+    try:
+        from fractalpus.commands.cli_cells.upgrade_github_cell import (
+            _find_wheel_plugin_root,
+        )
+
+        wheel_root = _find_wheel_plugin_root()
+        if wheel_root is not None:
+            candidates.append(wheel_root / ".ops" / "native")
+    except Exception:  # noqa: BLE001, S110
+        pass
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         base = Path(local_app) if local_app else Path.home() / "AppData" / "Local"
-        dirs.append(base / "fractalpus" / "bin")
+        candidates.append(base / "fractalpus" / "bin")
     else:
-        dirs.append(Path.home() / ".local" / "bin")
+        candidates.append(Path.home() / ".local" / "bin")
+    seen: set[str] = set()
+    dirs: list[Path] = []
+    for cand in candidates:
+        key = os.path.normcase(os.path.abspath(str(cand)))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(cand)
     return dirs
 
 
@@ -1700,6 +1720,55 @@ def _stage_binary_and_manifest_atomic(
         )
     _write_sha256sums_for_binary(dest_dir, binary_name, expected)
     return dest_bin
+
+
+def sync_native_binaries_and_sums_atomic(
+    src_dir: Path | str,
+    target_dirs: Sequence[Path | str],
+    *,
+    binary_names: Sequence[str] = ("fractalpus-native.exe", "fractalpus-nativew.exe"),
+) -> dict[str, Any]:
+    """Atomically sync native binaries and matching SHA256SUMS.txt across all target directories."""
+    src_root = Path(src_dir).expanduser().resolve()
+    present_bins: list[tuple[str, Path, str]] = []
+    for name in binary_names:
+        cand = src_root / name
+        if cand.is_file():
+            present_bins.append((name, cand, _sha256_file(cand)))
+
+    if not present_bins:
+        return {"ok": False, "error": f"no_native_binaries_in:{src_root}", "synced_dirs": [], "errors": []}
+
+    synced_dirs: list[str] = []
+    installed_paths: list[str] = []
+    sums_paths: list[str] = []
+    errors: list[str] = []
+
+    seen: set[str] = set()
+    for raw_dir in target_dirs:
+        dest_dir = Path(raw_dir).expanduser().resolve()
+        key = os.path.normcase(os.path.abspath(str(dest_dir)))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for name, src_bin, digest in present_bins:
+                staged = _stage_binary_and_manifest_atomic(src_bin, dest_dir, name, digest)
+                installed_paths.append(str(staged))
+            sums_paths.append(str(dest_dir / "SHA256SUMS.txt"))
+            synced_dirs.append(str(dest_dir))
+        except (OSError, RuntimeError) as exc:
+            errors.append(f"{dest_dir}: {type(exc).__name__}: {exc}")
+
+    return {
+        "ok": len(errors) == 0 and bool(synced_dirs),
+        "binaries": {name: digest for name, _, digest in present_bins},
+        "synced_dirs": synced_dirs,
+        "installed_paths": installed_paths,
+        "sums_paths": sums_paths,
+        "errors": errors,
+    }
 
 
 def build_and_stage_native_blood(

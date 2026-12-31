@@ -25,11 +25,49 @@ from .card_state import (
     _is_unknown_run_state,
     _parse_ts_epoch,
 )
+from .disk_hygiene_cell import DEFAULT_SWEEP_INTERVAL_SEC, reap_stale_scratch_dirs
 from .governor import _jev_check_ambiguity, compute_repo_activity_fingerprint
 
 
 class _SweepMixin:
     """Build active-lane adjacency graphs and execute a single supervisor sweep."""
+
+    def _maybe_run_disk_hygiene(
+        self,
+        now: float,
+        all_cards_by_cid: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Run the autonomic disk-hygiene reaper on cadence with fail-safe isolation."""
+        interval = float(getattr(self, "disk_hygiene_interval_sec", DEFAULT_SWEEP_INTERVAL_SEC))
+        last_run = getattr(self, "_last_disk_hygiene_ts", None)
+        if last_run is not None and (now - float(last_run)) < interval:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "cadence",
+                "interval_sec": interval,
+            }
+        cw_fn = _f("card_worktree", card_worktree)
+        reap_fn = _f("reap_stale_scratch_dirs", reap_stale_scratch_dirs)
+        active_worktrees: list[str] = []
+        for card in all_cards_by_cid.values():
+            wt = cw_fn(card)
+            if wt:
+                active_worktrees.append(str(wt))
+        self._last_disk_hygiene_ts = now
+        try:
+            return reap_fn(
+                repo_root=self.repo_root,
+                active_worktrees=active_worktrees,
+                dry_run=bool(self.dry_run),
+                now_ts=now,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-safe isolation for heartbeat tick
+            return {
+                "ok": False,
+                "dry_run": bool(self.dry_run),
+                "error": str(exc),
+            }
 
     def _build_sweep_graph(
         self,
@@ -154,7 +192,7 @@ class _SweepMixin:
         card: dict[str, Any],
         age: float,
         effective_silence: float,
-        latest_child_done_ts_val: int | float,
+        latest_child_done_ts_val: float,
         source_path: str,
         signal: dict[str, Any],
         lane_state: dict[str, Any],
@@ -269,6 +307,7 @@ class _SweepMixin:
 
         if len(cards) == 0:
             gov = self.governor.evaluate()
+            disk_hygiene = self._maybe_run_disk_hygiene(now, all_cards_by_cid)
             if self._last_idle_fingerprint is not None and fp == self._last_idle_fingerprint:
                 self._idle_streak += 1
                 next_sleep = min(
@@ -290,6 +329,7 @@ class _SweepMixin:
                     "actions": [],
                     "stuck_swarm_events": [],
                     "governor": gov,
+                    "disk_hygiene": disk_hygiene,
                     "dry_run": self.dry_run,
                 }
             self._last_idle_fingerprint = fp
@@ -309,6 +349,7 @@ class _SweepMixin:
                 "actions": [],
                 "stuck_swarm_events": [],
                 "governor": gov,
+                "disk_hygiene": disk_hygiene,
                 "dry_run": self.dry_run,
             }
 
@@ -553,6 +594,7 @@ class _SweepMixin:
                 actions.append(event)
 
         actions.extend(self._check_red_zone_shift_rotations(all_cards_by_cid, state, now))
+        disk_hygiene = self._maybe_run_disk_hygiene(now, all_cards_by_cid)
 
         if not self.dry_run:
             state["updated_at"] = utc_iso(now)
@@ -572,5 +614,6 @@ class _SweepMixin:
             "false_reaps": sum(1 for event in actions if event.get("false_reap")),
             "actions": actions,
             "governor": gov,
+            "disk_hygiene": disk_hygiene,
             "dry_run": self.dry_run,
         }

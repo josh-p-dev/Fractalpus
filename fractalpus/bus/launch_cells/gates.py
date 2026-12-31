@@ -240,7 +240,7 @@ def _run_preflight_architect_cones(
                 exclude_tests=True,
                 max_depth=max_depth,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail-open preflight worker
             result_box["error"] = exc
 
     worker = threading.Thread(
@@ -325,8 +325,8 @@ def _resolve_launch_wave_id(
         ver = str(getattr(fractalpus, "__version__", "") or "").strip()
         if ver:
             return f"release-v{ver.lstrip('v')}"
-    except Exception:
-        pass
+    except (ImportError, AttributeError, ValueError):
+        return "release-untagged"
     return "release-untagged"
 
 
@@ -342,8 +342,6 @@ def _enforce_prelaunch_disk_guard(
     org_bus_mod=None,
 ) -> tuple[bool, dict[str, Any] | None]:
     ob = _lf().resolve_org_bus(org_bus_mod)
-    if ob._disk_guard is None:
-        return (True, None)
     candidates: list[pathlib.Path] = []
     for raw in paths:
         if raw is None:
@@ -363,52 +361,64 @@ def _enforce_prelaunch_disk_guard(
             if worktree_pool_plan.get(key):
                 candidates.append(pathlib.Path(worktree_pool_plan[key]))
 
-    seen_roots: set[str] = set()
-    unique_paths: list[pathlib.Path] = []
-    for cand in candidates:
-        key = ob._disk_root_dedup_key(cand)
-        if key in seen_roots:
-            continue
-        seen_roots.add(key)
-        unique_paths.append(cand)
-
     last_report: dict[str, Any] | None = None
-    for p in unique_paths:
-        report = ob._disk_guard.check_disk_space(p, warn_gb=warn_gb, block_gb=block_gb)
-        last_report = report
-        status = str(report.get("status") or "").strip().lower()
-        if status == "block" and not ignore_disk_guard:
-            # The conversation RPC cannot enforce a remote process environment.
-            # A healthy candidate volume or shell instructions cannot lift a hard block.
-            print(
-                json.dumps(
-                    {
-                        "error": "disk_space_below_block_threshold",
-                        "disk_guard": report,
-                        "recommended_cargo_target_dir": report.get("recommended_cargo_target_dir"),
-                    }
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
-            return (False, report)
-        if status == "warn" or (status == "block" and ignore_disk_guard):
-            rec = report.get("recommended_cargo_target_dir")
-            rec_path = rec.get("path", "") if isinstance(rec, dict) else (rec or "")
-            checked = report.get("checked_path") or report.get("path") or str(p)
-            free_gb = report.get("free_gb")
-            w_gb = report.get("warn_gb")
-            b_gb = report.get("block_gb")
-            suffix = (
-                " (ignored via --ignore-disk-guard)"
-                if (status == "block" and ignore_disk_guard)
-                else ""
-            )
-            print(
-                f"[disk-guard] WARNING: {checked} has {free_gb} GB free "
-                f"(warn={w_gb} GB, block={b_gb} GB){suffix}; "
-                f"recommended CARGO_TARGET_DIR={rec_path}",
-                file=sys.stderr,
-                flush=True,
-            )
-    return (True, last_report)
+    if ob._disk_guard is not None:
+        seen_roots: set[str] = set()
+        unique_paths: list[pathlib.Path] = []
+        for cand in candidates:
+            key = ob._disk_root_dedup_key(cand)
+            if key in seen_roots:
+                continue
+            seen_roots.add(key)
+            unique_paths.append(cand)
+
+        for p in unique_paths:
+            report = ob._disk_guard.check_disk_space(p, warn_gb=warn_gb, block_gb=block_gb)
+            last_report = report
+            status = str(report.get("status") or "").strip().lower()
+            if status == "block" and not ignore_disk_guard:
+                # The conversation RPC cannot enforce a remote process environment.
+                # A healthy candidate volume or shell instructions cannot lift a hard block.
+                print(
+                    json.dumps(
+                        {
+                            "error": "disk_space_below_block_threshold",
+                            "disk_guard": report,
+                            "recommended_cargo_target_dir": report.get("recommended_cargo_target_dir"),
+                        }
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return (False, report)
+            if status == "warn" or (status == "block" and ignore_disk_guard):
+                rec = report.get("recommended_cargo_target_dir")
+                rec_path = rec.get("path", "") if isinstance(rec, dict) else (rec or "")
+                checked = report.get("checked_path") or report.get("path") or str(p)
+                free_gb = report.get("free_gb")
+                w_gb = report.get("warn_gb")
+                b_gb = report.get("block_gb")
+                suffix = (
+                    " (ignored via --ignore-disk-guard)"
+                    if (status == "block" and ignore_disk_guard)
+                    else ""
+                )
+                print(
+                    f"[disk-guard] WARNING: {checked} has {free_gb} GB free "
+                    f"(warn={w_gb} GB, block={b_gb} GB){suffix}; "
+                    f"recommended CARGO_TARGET_DIR={rec_path}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    from fractalpus.bus.launch_cells.disk_floor_gate import enforce_disk_floor_gate
+
+    floor_ok, floor_report = enforce_disk_floor_gate(
+        repo_root=repo_root or (candidates[0] if candidates else None),
+        extra_paths=candidates,
+        floor_gb=block_gb,
+        ignore_disk_guard=ignore_disk_guard,
+    )
+    if not floor_ok:
+        return (False, floor_report)
+    return (True, last_report if last_report is not None else floor_report)

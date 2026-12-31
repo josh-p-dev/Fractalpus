@@ -1,3 +1,11 @@
+pub fn test_cli_live_entrypoint_dispatch() -> bool {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = sniper_scope_s0.run_cli_args(args.view_of())
+        rc == 0u8
+    }
+}
+
 test "test_cli_live_entrypoint" {
     let args: Vec<str> = ["--version"]
     provide { std.sys.Host } {

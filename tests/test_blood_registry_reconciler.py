@@ -224,3 +224,38 @@ def test_live_cli_check_and_reconcile(tmp_path: Path) -> None:
     fail_payload = json.loads(fail_proc.stdout)
     assert fail_payload["ok"] is False
     assert fail_payload["reason_code"] == "deletion_detected"
+
+
+def test_cli_main_entrypoint_direct(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from scripts.blood_workspace_sync import main as cli_main
+
+    base_file = tmp_path / "base.blood"
+    ours_file = tmp_path / "ours.blood"
+    theirs_file = tmp_path / "theirs.blood"
+    base_file.write_text(BASE_WORKSPACE, encoding="utf-8")
+    ours_file.write_text(
+        BASE_WORKSPACE.replace('    "sys_ffi",\n', '    "sys_ffi",\n    "beta_s0",\n'),
+        encoding="utf-8",
+    )
+    theirs_file.write_text(
+        BASE_WORKSPACE.replace('    "sys_ffi",\n', '    "sys_ffi",\n    "alpha_s0",\n'),
+        encoding="utf-8",
+    )
+
+    rc = cli_main(
+        [
+            "--reconcile",
+            "--json",
+            "--base",
+            str(base_file),
+            "--ours",
+            str(ours_file),
+            "--theirs",
+            str(theirs_file),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["added_entries"] == ["alpha_s0", "beta_s0"]
+

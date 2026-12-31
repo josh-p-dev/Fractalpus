@@ -1042,6 +1042,33 @@ def sync_discussions(
                 }
         save_sync_state(repo_root, state)
 
+    open_nums = {
+        fields["discussion_number"]
+        for fields in accepted
+        if fields.get("discussion_number", 0) > 0
+    }
+
+    def _fetch_cached_states(candidate_numbers: list[int]) -> dict[int, dict[str, Any]]:
+        states: dict[int, dict[str, Any]] = {}
+        for disc_num in candidate_numbers:
+            if disc_num in open_nums:
+                states[disc_num] = {"closed": False, "state": "OPEN"}
+                continue
+            if not resolved_slug:
+                continue
+            node = fetch_discussion_by_number(resolved_slug, disc_num, runner=runner)
+            if isinstance(node, dict):
+                states[disc_num] = node
+        return states
+
+    from fractalpus.feedback.intake_dispatcher import reconcile_cached_discussions
+
+    reconciliation = reconcile_cached_discussions(
+        root_path,
+        github_state_fetcher=_fetch_cached_states,
+        dry_run=dry_run,
+    )
+
     return {
         "ok": True,
         "dry_run": bool(dry_run),
@@ -1050,6 +1077,7 @@ def sync_discussions(
         "rejected_non_owner": rejected_non_owner,
         "skipped_closed": skipped_closed,
         "comments": comment_results,
+        "reconciliation": reconciliation,
     }
 
 

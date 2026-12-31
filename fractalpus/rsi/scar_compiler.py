@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from fractalpus.memory_cone_injector import CANONICAL_UNVERIFIED_TRUST_TIER
+from fractalpus.rsi.scar_dedup_bridge import dedup_scars
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
@@ -2456,6 +2457,27 @@ def distill_cross_shift_scars(
         if isinstance(harvest_receipt.get("active_scars"), list)
         else harvest_receipt.get("scars") or []
     )
+    dedup_input: list[dict[str, str]] = [
+        {
+            "file": str(
+                (scar.get("affected_paths") or scar.get("affected_globs") or [""])[0]
+                if isinstance(
+                    scar.get("affected_paths") or scar.get("affected_globs"), list
+                )
+                and (scar.get("affected_paths") or scar.get("affected_globs"))
+                else ""
+            ),
+            "symbol": str(scar.get("symbol") or scar.get("rule_id") or ""),
+            "error_signature": str(
+                scar.get("title") or scar.get("symptom") or scar.get("reason") or ""
+            ),
+            "mast_category": str(scar.get("mast_category") or scar.get("severity") or ""),
+        }
+        for scar in raw_scars
+        if isinstance(scar, Mapping)
+    ]
+    dedup_receipt = dedup_scars(dedup_input) if dedup_input else None
+
     min_occ = max(1, int(min_occurrences))
     findings: list[dict[str, Any]] = []
     for scar in raw_scars:
@@ -2594,6 +2616,7 @@ def distill_cross_shift_scars(
         "compile_receipt": compile_receipt,
         "compiled_guards": compiled_guards,
         "pruning_receipt": pruning_receipt,
+        "dedup_receipt": dedup_receipt,
         "active_rules_count": active_rules_count,
         "active_guards_count": active_guards_count,
     }

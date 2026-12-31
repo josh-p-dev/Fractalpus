@@ -699,7 +699,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
             resolve_org_bus_fn=resolve_org_bus,
             run_post_retire_hooks_fn=_run_post_retire_hooks,
         )
-    except Exception as exc:  # noqa: BLE001 - structured JSON error boundary
+    except Exception as exc:
         if getattr(args, "json", False):
             print(
                 json.dumps(

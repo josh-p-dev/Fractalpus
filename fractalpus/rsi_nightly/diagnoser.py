@@ -71,27 +71,33 @@ _PILLAR_LEVERAGE: dict[str, float] = {
 
 def normalize_family_key(signal: FrictionSignal) -> str:
     """Collapse instance-specific tokens into a stable root-cause issue family key."""
-    base = signal.family_hint.strip() if signal.family_hint.strip() else signal.mast_tag.strip()
+    family_hint = signal.family_hint if isinstance(signal.family_hint, str) else ""
+    mast_tag = signal.mast_tag if isinstance(signal.mast_tag, str) else ""
+    summary = signal.summary if isinstance(signal.summary, str) else ""
+    base = family_hint.strip() if family_hint.strip() else mast_tag.strip()
     if not base:
-        base = signal.summary[:60]
+        base = summary[:60]
     cleaned = _VOLATILE_TOKENS_RE.sub("", base).strip()
     cleaned = re.sub(r"\s+", "_", cleaned.lower())
     cleaned = re.sub(r"[^a-z0-9:_-]+", "_", cleaned).strip("_:")
     if not cleaned:
         cleaned = "unknown_friction"
-    prefix = signal.mast_tag.lower().replace("-", "_")
-    if ":" not in cleaned and not cleaned.startswith(prefix):
+    prefix = re.sub(r"[^a-z0-9_]+", "_", mast_tag.strip().lower().replace("-", "_")).strip("_")
+    if prefix and ":" not in cleaned and not cleaned.startswith(prefix):
         return f"{prefix}:{cleaned}"
     return cleaned
 
 
 def classify_pillar(family_key: str, signals: list[FrictionSignal]) -> str:
     """Classify preventive fix under the 3-Pillar Law (Programs vs Intelligence)."""
-    haystack_parts = [family_key]
+    haystack_parts = [family_key if isinstance(family_key, str) else ""]
     for sig in signals:
-        haystack_parts.append(sig.mast_tag)
-        haystack_parts.append(sig.family_hint)
-        haystack_parts.append(sig.summary)
+        if isinstance(sig.mast_tag, str):
+            haystack_parts.append(sig.mast_tag)
+        if isinstance(sig.family_hint, str):
+            haystack_parts.append(sig.family_hint)
+        if isinstance(sig.summary, str):
+            haystack_parts.append(sig.summary)
     haystack = " ".join(haystack_parts).lower()
 
     if any(tok in haystack for tok in _PROGRAM_GATE_KEYWORDS):
@@ -116,13 +122,31 @@ def compute_roi_score(
     """Compute deterministic ROI priority score favoring recurring, severe, multi-source families."""
     if not signals:
         return 0.0
+    if (
+        isinstance(prior_recurrence, bool)
+        or not isinstance(prior_recurrence, (int, float))
+        or not math.isfinite(float(prior_recurrence))
+        or prior_recurrence < 0
+    ):
+        safe_recurrence = 0
+    else:
+        safe_recurrence = int(prior_recurrence)
     count = len(signals)
-    sources = len({s.source for s in signals})
-    sev_sum = sum(SEVERITY_WEIGHTS.get(s.severity, 2) for s in signals)
+    sources = len({s.source for s in signals if isinstance(s.source, str) and s.source.strip()})
+    sev_sum = sum(
+        SEVERITY_WEIGHTS.get(s.severity, 2) if isinstance(s.severity, str) else 2
+        for s in signals
+    )
     sev_avg = sev_sum / count
     leverage = _PILLAR_LEVERAGE.get(pillar_class, 1.0)
-    recurrence_mult = 1.0 + 0.25 * math.log1p(max(0, prior_recurrence))
-    score = (sev_avg * (1.0 + math.log1p(count)) * (1.0 + 0.15 * max(0, sources - 1))) * leverage * recurrence_mult
+    recurrence_mult = 1.0 + 0.25 * math.log1p(safe_recurrence)
+    score = (
+        sev_avg
+        * (1.0 + math.log1p(count))
+        * (1.0 + 0.15 * max(0, sources - 1))
+    ) * leverage * recurrence_mult
+    if not math.isfinite(score):
+        return 0.0
     return round(score, 4)
 
 
@@ -200,6 +224,8 @@ def _matches_open_item(
     }
     fam_slug = slugify_key(family_key, max_len=36)
     for item in open_items:
+        if not isinstance(item, dict):
+            continue
         blob = " ".join(
             str(item.get(k) or "")
             for k in ("title", "body", "headRefName", "head_ref_name", "url")
@@ -248,22 +274,36 @@ def diagnose_and_propose(
     if cur.tzinfo is None:
         cur = cur.replace(tzinfo=timezone.utc)
     cur_utc = cur.astimezone(timezone.utc)
-    expiry_iso = utc_now_iso(cur_utc + timedelta(days=max(1, int(expiry_days))))
+    if (
+        isinstance(expiry_days, bool)
+        or not isinstance(expiry_days, (int, float))
+        or not math.isfinite(float(expiry_days))
+    ):
+        safe_expiry_days = 30
+    else:
+        safe_expiry_days = max(1, int(expiry_days))
+    expiry_iso = utc_now_iso(cur_utc + timedelta(days=safe_expiry_days))
 
     if open_items is None and fetch_gh_open:
         resolved_open, gh_rec = fetch_open_gh_items(Path(repo_root), gh_runner=gh_runner)
         receipts.append(gh_rec)
     else:
-        resolved_open = list(open_items or [])
+        resolved_open = [item for item in (open_items or []) if isinstance(item, dict)]
 
     prior_counts: dict[str, int] = defaultdict(int)
     for entry in prior_ledger_entries or []:
+        if not isinstance(entry, dict):
+            continue
         fp = str(entry.get("dedup_fingerprint") or "").strip()
         if fp:
             prior_counts[fp] += 1
 
     clusters: dict[str, list[FrictionSignal]] = defaultdict(list)
+    skipped_malformed = 0
     for sig in signals:
+        if not isinstance(sig, FrictionSignal):
+            skipped_malformed += 1
+            continue
         clusters[normalize_family_key(sig)].append(sig)
 
     proposals: list[RsiNightlyProposalV1] = []
@@ -352,6 +392,7 @@ def diagnose_and_propose(
             "clustered_families": len(clusters),
             "emitted_proposals": len(proposals),
             "deduplicated_count": dedup_count,
+            "skipped_malformed": skipped_malformed,
         }
     )
     return proposals, len(clusters), receipts

@@ -1,0 +1,134 @@
+namespace surface_id_s0_tests
+
+pub fn test_deterministic_grounding_hash() {
+    let h1 = surface_id_s0.fnv1a_64_hex("window:main|0,0,1920,1080")
+    let h2 = surface_id_s0.fnv1a_64_hex("window:main|0,0,1920,1080")
+    assert(h1 == h2)
+    assert(h1.len() == 16u64)
+
+    let a = surface_id_s0.SurfaceInput {
+        surface_id: "  Editor\tPane\n1  ",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 1280.0, y2: 720.0 },
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 50.0, y1: 50.0, x2: 100.0, y2: 100.0 },
+            surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 20.0, y2: 20.0 },
+        ],
+    }
+    let b = surface_id_s0.SurfaceInput {
+        surface_id: "editor pane 1",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 1280.0, y2: 720.0 },
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 20.0, y2: 20.0 },
+            surface_id_s0.Rect { x1: 50.0, y1: 50.0, x2: 100.0, y2: 100.0 },
+        ],
+    }
+    let ra = surface_id_s0.canonicalize(a)
+    let rb = surface_id_s0.canonicalize(b)
+    assert(ra.ok)
+    assert(rb.ok)
+    assert(ra.surface_id == "editor pane 1")
+    assert(ra.fingerprint == rb.fingerprint)
+    assert(ra.fingerprint.len() == 16u64)
+}
+
+pub fn test_collision_free_distinct_descriptors() {
+    let base_bounds = surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 800.0, y2: 600.0 }
+    let r1 = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "surface-a",
+        bounds: base_bounds,
+        dirty_regions: [],
+    })
+    let r2 = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "surface-b",
+        bounds: base_bounds,
+        dirty_regions: [],
+    })
+    let r3 = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "surface-a",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 801.0, y2: 600.0 },
+        dirty_regions: [],
+    })
+    let r4 = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "surface-a",
+        bounds: base_bounds,
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 10.0, y2: 10.0 },
+        ],
+    })
+    assert(r1.ok && r2.ok && r3.ok && r4.ok)
+    assert(r1.fingerprint != r2.fingerprint)
+    assert(r1.fingerprint != r3.fingerprint)
+    assert(r1.fingerprint != r4.fingerprint)
+    assert(r2.fingerprint != r3.fingerprint)
+    assert(r2.fingerprint != r4.fingerprint)
+    assert(r3.fingerprint != r4.fingerprint)
+}
+
+pub fn test_boundary_empty_and_zero_dimensions() {
+    let empty_hash = surface_id_s0.fnv1a_64_hex("")
+    assert(empty_hash == "cbf29ce484222325")
+    assert(empty_hash.len() == 16u64)
+
+    let empty_id = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 100.0, y2: 100.0 },
+        dirty_regions: [],
+    })
+    assert(!empty_id.ok)
+    assert(empty_id.error == "empty_surface_id")
+
+    let ws_id = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "   \t\r\n  ",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 100.0, y2: 100.0 },
+        dirty_regions: [],
+    })
+    assert(!ws_id.ok)
+    assert(ws_id.error == "empty_surface_id")
+
+    let zero_w = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "zero-w",
+        bounds: surface_id_s0.Rect { x1: 10.0, y1: 0.0, x2: 10.0, y2: 50.0 },
+        dirty_regions: [],
+    })
+    assert(!zero_w.ok)
+    assert(zero_w.error == "invalid_bounds")
+
+    let zero_h = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "zero-h",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 20.0, x2: 50.0, y2: 20.0 },
+        dirty_regions: [],
+    })
+    assert(!zero_h.ok)
+    assert(zero_h.error == "invalid_bounds")
+}
+
+pub fn test_boundary_large_coords_and_special_chars() {
+    let large = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "app/win:0#panel?a=1&b=2!@$%^*()",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 1000000.0, y2: 1000000.0 },
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 999000.0, y1: 999000.0, x2: 1000500.0, y2: 1000500.0 },
+        ],
+    })
+    assert(large.ok)
+    assert(large.fingerprint.len() == 16u64)
+    assert(large.dirty_regions.len() == 1u64)
+    assert(large.dirty_regions[0u64].x2 == 1000000.0)
+    assert(large.dirty_regions[0u64].y2 == 1000000.0)
+}
+
+test "surface_id_s0 deterministic grounding hash" {
+    test_deterministic_grounding_hash()
+}
+
+test "surface_id_s0 collision-free distinct descriptors" {
+    test_collision_free_distinct_descriptors()
+}
+
+test "surface_id_s0 boundary empty and zero dimensions" {
+    test_boundary_empty_and_zero_dimensions()
+}
+
+test "surface_id_s0 boundary large coords and special chars" {
+    test_boundary_large_coords_and_special_chars()
+}

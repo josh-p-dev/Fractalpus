@@ -124,6 +124,8 @@ def audit_repo(
         scan_python=scan_python,
         diff_base=diff_base,
     )
+    if not isinstance(result, dict):
+        raise ValueError("audit_repo cell backend must return a dict")
     if pcp_only or not frontier:
         result["intelligence_tier"] = "offline_structural_fallback_degraded"
         result["frontier_inquisition"] = None
@@ -141,8 +143,13 @@ def audit_repo(
         offline=offline or not eff_live,
         enable_astra=enable_astra,
     ).to_dict()
+    if not isinstance(inquisition, dict):
+        raise ValueError("frontier inquisition must return a dict")
+    tier = inquisition.get("intelligence_tier")
+    if not isinstance(tier, str) or not tier.strip():
+        raise ValueError("frontier inquisition missing valid intelligence_tier")
     result["frontier_inquisition"] = inquisition
-    result["intelligence_tier"] = inquisition["intelligence_tier"]
+    result["intelligence_tier"] = tier
     return result
 
 
@@ -214,20 +221,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         allow_live_network=False if args.offline else None,
         enable_astra=not args.no_astra,
     )
+    passed = result.get("passed") is True
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        status = "PASS" if result["passed"] else "FAIL"
-        summary = result["summary"]
+        status = "PASS" if passed else "FAIL"
+        summary = result.get("summary") or {}
+        by_sev = summary.get("by_severity") or {}
         print(
             f"[anti_sandbag_auditor] {status} | tier={result.get('intelligence_tier')} "
-            f"| findings={summary['total_findings']} "
-            f"| P0={summary['by_severity'].get('P0', 0)} "
-            f"P1={summary['by_severity'].get('P1', 0)} "
-            f"P2={summary['by_severity'].get('P2', 0)} "
-            f"| topology_unlimited={result['topology_unlimited']}"
+            f"| findings={summary.get('total_findings', 0)} "
+            f"| P0={by_sev.get('P0', 0)} "
+            f"P1={by_sev.get('P1', 0)} "
+            f"P2={by_sev.get('P2', 0)} "
+            f"| topology_unlimited={result.get('topology_unlimited')}"
         )
-    return 0 if result["passed"] else 1
+    return 0 if passed else 1
 
 
 def __getattr__(name: str) -> Any:

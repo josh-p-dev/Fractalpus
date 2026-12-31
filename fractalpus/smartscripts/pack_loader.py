@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from fractalpus.smartscripts.native_verify_bridge import verify_smartscript_v2_pack
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 logger = logging.getLogger(__name__)
@@ -334,6 +335,26 @@ def seal_pack_manifest(
     }
 
 
+def _translate_verify_s0_reason(reason: str) -> str:
+    if reason == "SHA256_MISMATCH":
+        return "DIGEST_MISMATCH"
+    return reason
+
+
+def _is_strict_v2_manifest(manifest: Mapping[str, Any]) -> bool:
+    return (
+        manifest.get("schema_version") == "smartscript.v2"
+        and any(isinstance(manifest.get(k), (list, tuple)) and len(manifest[k]) > 0 for k in ("steps", "nodes"))
+    )
+
+
+def _is_seal_s0_binary(native_bin: Path | str | None) -> bool:
+    if native_bin is None:
+        return False
+    name = Path(native_bin).name.lower()
+    return "smartscript_seal_s0" in name
+
+
 def verify_pack_manifest(
     manifest: Mapping[str, Any],
     expected_sha256: str | None = None,
@@ -358,6 +379,36 @@ def verify_pack_manifest(
             error_code="MALFORMED_DIGEST",
             error="expected_sha256 must be 64 lowercase hex characters",
         )
+
+    if _is_strict_v2_manifest(manifest) and not _is_seal_s0_binary(native_bin):
+        s0_res = verify_smartscript_v2_pack(
+            manifest,
+            expected_sha256=digest,
+            prefer_native=prefer_native,
+            native_bin=native_bin,
+        )
+        ok = bool(s0_res.get("ok") and s0_res.get("verified"))
+        error_code = "" if ok else _translate_verify_s0_reason(str(s0_res.get("reason", "UNKNOWN")))
+        error_msg = ""
+        if not ok:
+            if error_code == "DIGEST_MISMATCH":
+                error_msg = "manifest payload digest does not match expected_sha256"
+            elif s0_res.get("schema_errors"):
+                error_msg = "; ".join(str(e) for e in s0_res["schema_errors"])
+            else:
+                error_msg = f"verification failed: {error_code}"
+        return {
+            "schema_version": "smartscript.v2",
+            "ok": ok,
+            "backend": str(s0_res.get("backend", "python_fallback")),
+            "action": "verify",
+            "pack_id": str(s0_res.get("pack_id", pack_id)),
+            "sha256": str(s0_res.get("actual_sha256", "")),
+            "verified": ok,
+            "replay_digest": "",
+            "error_code": error_code,
+            "error": error_msg,
+        }
 
     canonical = canonicalize_pack_payload(manifest)
     if prefer_native:

@@ -1,0 +1,85 @@
+{
+  "schema": "smartscript.v2",
+  "id": "anti-monkey-paw",
+  "name": "Anti-Monkey-Paw Universal Hostile Multi-Angle Auditor (Dual-Blade)",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_inspect_context",
+      "tier": "S0",
+      "kind": "readonly_context_inspection",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:inspect_project_context",
+      "depends_on": [],
+      "description": "Inspect live repository stack, diff surface, test runners, and .ops/ signals to ground the dual-blade hostile audit without static menus."
+    },
+    {
+      "id": "stage_2_emergent_interview",
+      "tier": "S0+S2_embedded",
+      "kind": "emergent_interview_generation",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:generate_emergent_interview",
+      "depends_on": [
+        "stage_1_inspect_context"
+      ],
+      "description": "Generate minimal, context-grounded discovery questions for native ask_question calibrating both Blade 1 (Hollow Compliance) and Blade 2 (Unintended & Unforeseen Second-Order Consequences)."
+    },
+    {
+      "id": "stage_3_load_ethos_preset",
+      "tier": "S0",
+      "kind": "prompt_preset_resolution",
+      "entrypoint": "fractalpus.prompts.presets:get_builtin_preset",
+      "depends_on": [
+        "stage_1_inspect_context"
+      ],
+      "description": "Load the built-in @prompt:AntiMonkeyPaw ethos preset to enforce intent-integrity, anti-gaming, and honest receipt rules."
+    },
+    {
+      "id": "stage_4a_blade1_hollow_compliance_audit",
+      "tier": "S0+S2_embedded",
+      "kind": "parallel_audit_fanout_blade1",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:build_parameterized_execution_spec",
+      "depends_on": [
+        "stage_2_emergent_interview",
+        "stage_3_load_ethos_preset"
+      ],
+      "description": "Blade 1 — Hollow Compliance parallel audit fan-out targeting INTENT_META_SUBSTITUTION, benchmaxxing, app-overfitting, TDD_THEATER, [cement_exact_registry_eq], INVENTED_CAP, stubbed-out hard parts, silent fallbacks, and fake green receipts."
+    },
+    {
+      "id": "stage_4b_blade2_second_order_genie_redteam",
+      "tier": "S0+S2_embedded",
+      "kind": "parallel_audit_fanout_blade2",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:build_parameterized_execution_spec",
+      "depends_on": [
+        "stage_2_emergent_interview",
+        "stage_3_load_ethos_preset"
+      ],
+      "description": "Blade 2 — Unintended & Unforeseen Second-Order Consequences parallel adversarial genie red-teaming ('If a mischievous genie granted this exact diff/plan literally, how does it backfire in production?'): UX/OS collateral damage (focus steal, popups, handle/worktree leaks), concurrency/idempotency/duplicate-spawn races, cross-repo/downstream regressions, silent state corruption, and subtle invariant erosion."
+    }
+  ],
+  "next_step_triggers": [
+    {
+      "label": "Ship verified changes",
+      "trigger": "[ship](slashCommand;ship)",
+      "when": "All Blade 1 and Blade 2 audit findings are resolved with verified receipts."
+    },
+    {
+      "label": "Elevate to first-principles design",
+      "trigger": "[ambition-max](slashCommand;ambition-max)",
+      "when": "Audit reveals hollow compliance or second-order design flaws needing a clean redesign."
+    },
+    {
+      "label": "Fan out parallel remediation",
+      "trigger": "[megaswarm](slashCommand;megaswarm)",
+      "when": "Multiple disjoint files or subsystems need concurrent fixes and independent verification."
+    },
+    {
+      "label": "Anchor AntiMonkeyPaw across compactions",
+      "trigger": "[pcp](slashCommand;pcp) @prompt:AntiMonkeyPaw",
+      "when": "Long-running session needs persistent dual-blade intent-integrity guardrails."
+    }
+  ]
+}

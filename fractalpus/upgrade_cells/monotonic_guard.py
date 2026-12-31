@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
-from typing import Any, Callable
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.upgrade_cells.activation_receipt import read_activation_receipt
 
 _NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
@@ -71,7 +73,7 @@ def _run_git(
         text=True,
         timeout=timeout,
         shell=False,
-        creationflags=_NO_WINDOW_FLAGS,
+        **windows_silent_subprocess_kwargs(_NO_WINDOW_FLAGS),
         check=False,
     )
     return proc.returncode, proc.stdout or "", proc.stderr or ""

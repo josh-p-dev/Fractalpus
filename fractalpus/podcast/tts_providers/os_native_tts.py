@@ -80,6 +80,7 @@ def _synth_segment_os(text: str, out_wav: Path, *, speed: float = 1.0) -> bool:
             capture_output=True,
             timeout=60.0,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if p1.returncode != 0 or not tmp_aiff.is_file():
             return False
@@ -89,6 +90,7 @@ def _synth_segment_os(text: str, out_wav: Path, *, speed: float = 1.0) -> bool:
             capture_output=True,
             timeout=60.0,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         tmp_aiff.unlink(missing_ok=True)
         return p2.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 44
@@ -103,6 +105,7 @@ def _synth_segment_os(text: str, out_wav: Path, *, speed: float = 1.0) -> bool:
         capture_output=True,
         timeout=60.0,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     return proc.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 44
 

@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 MERKLE_SCHEMA_VERSION = "MerkleProvenanceV1"
 BUS_STATE_SCHEMA_VERSION = "BusStateLeaseV1"
 SHATTER_S0_SCHEMA_VERSION = "ShatterGraphS0V1"
@@ -194,6 +196,7 @@ def probe_native_blood_s0(binary_path: str | Path | None = None) -> dict[str, An
                 text=True,
                 timeout=3.0,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 payload: Any = None

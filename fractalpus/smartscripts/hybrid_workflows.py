@@ -39,6 +39,7 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_PRICING_BASIS,
     estimate_hosted_jev_cost_usd,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 DEFAULT_HYBRID_PACK_ID = "hybrid-browser-os-workflow"
 HYBRID_WORKFLOW_SCHEMA = "smartscript.v2"
@@ -512,6 +513,7 @@ class NativeOSBridge:
                     capture_output=True,
                     timeout=5.0,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 get_proc = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
@@ -519,6 +521,7 @@ class NativeOSBridge:
                     capture_output=True,
                     timeout=5.0,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 if set_proc.returncode == 0 and get_proc.returncode == 0:
                     readback = get_proc.stdout.rstrip("\r\n")
@@ -539,6 +542,7 @@ class NativeOSBridge:
                         capture_output=True,
                         timeout=5.0,
                         check=False,
+                        **windows_silent_subprocess_kwargs(),
                     )
                     get_proc = subprocess.run(
                         ["pbpaste"],
@@ -546,6 +550,7 @@ class NativeOSBridge:
                         capture_output=True,
                         timeout=5.0,
                         check=False,
+                        **windows_silent_subprocess_kwargs(),
                     )
                     if set_proc.returncode == 0 and get_proc.returncode == 0:
                         readback = get_proc.stdout
@@ -566,6 +571,7 @@ class NativeOSBridge:
                         capture_output=True,
                         timeout=5.0,
                         check=False,
+                        **windows_silent_subprocess_kwargs(),
                     )
                     get_proc = subprocess.run(
                         ["xclip", "-selection", "clipboard", "-o"],
@@ -573,6 +579,7 @@ class NativeOSBridge:
                         capture_output=True,
                         timeout=5.0,
                         check=False,
+                        **windows_silent_subprocess_kwargs(),
                     )
                     if set_proc.returncode == 0 and get_proc.returncode == 0:
                         readback = get_proc.stdout

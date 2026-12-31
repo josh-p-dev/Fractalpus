@@ -7,6 +7,8 @@ import pathlib
 import subprocess
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 
 def _silent_subprocess_kwargs() -> dict[str, Any]:
     if os.name == "nt":
@@ -55,7 +57,7 @@ def list_bus_directory(
                 capture_output=True,
                 text=True,
                 timeout=5.0,
-                **_silent_subprocess_kwargs(),
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 data = json.loads(proc.stdout)

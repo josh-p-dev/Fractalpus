@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 _PROSE_ONLY_REASON = "prose-only finding: no executable witness evidence"
 _MAX_TARGET_FILES = 20
 _MAX_FILE_BYTES = 256 * 1024
@@ -294,10 +296,13 @@ def _run_pytest_witness(
         "text": True,
         "timeout": _PYTEST_TIMEOUT_SECONDS,
     }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        proc = subprocess.run(cmd, check=False, **kwargs)
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+            **kwargs,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return _WitnessResult(
             receipt_verified=False,

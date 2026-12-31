@@ -49,6 +49,7 @@ def _get_envelope() -> Any:
     return mod
 
 __all__ = [
+    "DEFAULT_HOOK_BUDGET_MS",
     "DEFAULT_MAX_MEMORY_CHARS",
     "DEFAULT_TRIGGER",
     "MCP_DESCRIPTOR_REL_PATHS",
@@ -57,6 +58,7 @@ __all__ = [
     "run_session_start_hook",
 ]
 
+DEFAULT_HOOK_BUDGET_MS = 800.0
 DEFAULT_MAX_MEMORY_CHARS = 600
 DEFAULT_TRIGGER = "SessionStart"
 SCAR_SSOT_REL_PATH = ".ops/graveyard.jsonl"
@@ -72,6 +74,31 @@ _INACTIVE_SCAR_STATUSES: frozenset[str] = frozenset({
     "superseded",
     "resolved",
 })
+_GRAVEYARD_SCARS_CACHE: dict[tuple[str, int, int], tuple[tuple[int, int], str, int]] = {}
+_PENDING_NOTICE_CACHE: dict[str, tuple[tuple[tuple[int, int] | None, ...], str]] = {}
+
+
+def _file_stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _resolve_hook_budget_ms(budget_ms: float | None = None) -> float:
+    if budget_ms is not None:
+        return _coerce_float(budget_ms, DEFAULT_HOOK_BUDGET_MS)
+    import os
+
+    raw = os.environ.get("FRACTALPUS_SESSION_START_BUDGET_MS", "").strip()
+    if raw:
+        return _coerce_float(raw, DEFAULT_HOOK_BUDGET_MS)
+    return DEFAULT_HOOK_BUDGET_MS
+
+
+def _has_budget(deadline: float, min_ms: float = 0.0) -> bool:
+    return (deadline - time.monotonic()) * 1000.0 > min_ms
 
 
 def _is_initialized_ops_dir(ops_dir: Path) -> bool:
@@ -122,11 +149,16 @@ def _read_active_graveyard_scars(
     max_chars: int = DEFAULT_MAX_MEMORY_CHARS,
     max_scars: int = 3,
 ) -> tuple[str, int]:
-    """Read active scars strictly from canonical ``.ops/graveyard.jsonl`` (pure stdlib)."""
+    """Read active scars strictly from canonical ``.ops/graveyard.jsonl`` (pure stdlib, stat-cached)."""
     try:
         scar_path = Path(repo_root) / SCAR_SSOT_REL_PATH
-        if not scar_path.is_file():
+        sig = _file_stat_sig(scar_path)
+        if sig is None:
             return "", 0
+        cache_key = (str(scar_path), max_chars, max_scars)
+        cached = _GRAVEYARD_SCARS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
         lines_out: list[str] = []
         for raw_line in scar_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
             stripped = raw_line.strip()
@@ -162,10 +194,12 @@ def _read_active_graveyard_scars(
             if len(lines_out) >= max_scars:
                 break
         if not lines_out:
+            _GRAVEYARD_SCARS_CACHE[cache_key] = (sig, "", 0)
             return "", 0
         block = "[ACTIVE SCARS]\n" + "\n".join(lines_out)
         if max_chars > 0 and len(block) > max_chars:
             block = block[: max(0, max_chars - 3)].rstrip() + "..."
+        _GRAVEYARD_SCARS_CACHE[cache_key] = (sig, block, len(lines_out))
         return block, len(lines_out)
     except Exception:
         return "", 0
@@ -437,10 +471,22 @@ def _read_pending_consent_onboarding_notice(repo_root: str | Path) -> str:
     try:
         root = Path(repo_root)
         marker_path = root / ".ops" / "PENDING_CONSENT_ONBOARDING.json"
-        if not marker_path.is_file():
+        marker_sig = _file_stat_sig(marker_path)
+        if marker_sig is None:
             return ""
+        import os
+
+        cfg_override = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
+        cfg_path = Path(cfg_override).expanduser() if cfg_override else (Path.home() / ".fractalpus" / "config.json")
+        repo_cfg_path = root / ".ops" / "fractalpus.json"
+        sig_tuple = (marker_sig, _file_stat_sig(cfg_path), _file_stat_sig(repo_cfg_path))
+        cache_key = f"{root}|{cfg_path}"
+        cached = _PENDING_NOTICE_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig_tuple:
+            return cached[1]
         marker = json.loads(marker_path.read_text(encoding="utf-8-sig"))
         if not isinstance(marker, dict):
+            _PENDING_NOTICE_CACHE[cache_key] = (sig_tuple, "")
             return ""
         unasked = marker.get("unasked_organs")
         if not isinstance(unasked, list):
@@ -448,11 +494,8 @@ def _read_pending_consent_onboarding_notice(repo_root: str | Path) -> str:
         au_unasked = bool(marker.get("auto_upgrade_unasked") is True)
         au_enabled = False
         if not unasked and not au_unasked:
+            _PENDING_NOTICE_CACHE[cache_key] = (sig_tuple, "")
             return ""
-        import os
-
-        cfg_override = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
-        cfg_path = Path(cfg_override).expanduser() if cfg_override else (Path.home() / ".fractalpus" / "config.json")
         decided_ids: set[str] = set()
         if cfg_path.is_file():
             try:
@@ -502,6 +545,7 @@ def _read_pending_consent_onboarding_notice(repo_root: str | Path) -> str:
         if au_unasked:
             lines.append("  - Auto-Upgrade [auto_upgrade]: $0 background check")
         if not lines:
+            _PENDING_NOTICE_CACHE[cache_key] = (sig_tuple, "")
             return ""
         if not au_unasked and not au_enabled:
             cmd_hint = (
@@ -515,11 +559,13 @@ def _read_pending_consent_onboarding_notice(repo_root: str | Path) -> str:
             )
         else:
             cmd_hint = "`fractalpus consent-onboarding unlock-all`"
-        return (
+        notice = (
             f"[CONSENT_ONBOARDING_DUE] {len(lines)} unasked Fractalpus capability(ies) ready — "
             f"offer a 1-reply 'unlock all' switchboard ({cmd_hint}):\n"
             + "\n".join(lines)
         )
+        _PENDING_NOTICE_CACHE[cache_key] = (sig_tuple, notice)
+        return notice
     except Exception:
         return ""
 
@@ -573,38 +619,65 @@ def run_session_start_hook(
     mark_prompted: bool = True,
     record_ledger: bool = True,
     ledger_path: str | Path | None = None,
+    budget_ms: float | None = None,
 ) -> dict[str, Any]:
-    """Run the SessionStart hook fail-closed and return a structured hook payload."""
+    """Run the SessionStart hook fail-closed within a sub-second wall-clock budget."""
     t0 = time.perf_counter()
+    effective_budget_ms = _resolve_hook_budget_ms(budget_ms)
+    deadline = time.monotonic() + (effective_budget_ms / 1000.0)
     effective_trigger = _normalize_trigger(trigger)
+    skipped_steps: list[str] = []
 
     try:
-        cone_block, cone_metrics = _run_cone_memory(
-            repo_root,
-            owned_globs=owned_globs,
-            conversation_id=conversation_id,
-            shift_card_path=shift_card_path,
-            shifts_dir=shifts_dir,
-            pcp_context=pcp_context if isinstance(pcp_context, str) else "",
-            task_context=task_context if isinstance(task_context, str) else "",
-            max_memory_chars=max_memory_chars,
-            record_ledger=record_ledger,
-            ledger_path=ledger_path,
-        )
+        if _has_budget(deadline):
+            cone_block, cone_metrics = _run_cone_memory(
+                repo_root,
+                owned_globs=owned_globs,
+                conversation_id=conversation_id,
+                shift_card_path=shift_card_path,
+                shifts_dir=shifts_dir,
+                pcp_context=pcp_context if isinstance(pcp_context, str) else "",
+                task_context=task_context if isinstance(task_context, str) else "",
+                max_memory_chars=max_memory_chars,
+                record_ledger=record_ledger,
+                ledger_path=ledger_path,
+            )
+        else:
+            cone_block, cone_metrics = _empty_cone_result()
+            cone_metrics["skipped_budget"] = True
+            skipped_steps.append("cone_memory")
+
         effective_globs = cone_metrics.get("resolved_globs") or owned_globs
         remaining_gy_chars = max(0, int(max_memory_chars) - len(cone_block) - (2 if cone_block else 0))
-        gy_block, gy_metrics = _run_graveyard_cells_recall(
-            repo_root,
-            owned_globs=effective_globs,
-            max_chars=remaining_gy_chars if remaining_gy_chars > 0 else 0,
-        )
-        onboarding_text, onboarding_metrics = _run_federation_onboarding(
-            repo_root,
-            trigger=effective_trigger,
-            global_consent_path=global_consent_path,
-            mark_prompted=mark_prompted,
-        )
-        pending_consent_notice = _read_pending_consent_onboarding_notice(repo_root)
+        if _has_budget(deadline):
+            gy_block, gy_metrics = _run_graveyard_cells_recall(
+                repo_root,
+                owned_globs=effective_globs,
+                max_chars=remaining_gy_chars if remaining_gy_chars > 0 else 0,
+            )
+        else:
+            gy_block, gy_metrics = _empty_graveyard_result()
+            gy_metrics["skipped_budget"] = True
+            skipped_steps.append("graveyard_cells")
+
+        if _has_budget(deadline):
+            onboarding_text, onboarding_metrics = _run_federation_onboarding(
+                repo_root,
+                trigger=effective_trigger,
+                global_consent_path=global_consent_path,
+                mark_prompted=mark_prompted,
+            )
+        else:
+            onboarding_text, onboarding_metrics = _empty_onboarding_result()
+            onboarding_metrics["skipped_budget"] = True
+            skipped_steps.append("federation_onboarding")
+
+        if _has_budget(deadline):
+            pending_consent_notice = _read_pending_consent_onboarding_notice(repo_root)
+        else:
+            pending_consent_notice = ""
+            skipped_steps.append("pending_consent_notice")
+
         mcp_mount_detected = _detect_mcp_mount(repo_root)
 
         parts: list[str] = []
@@ -632,6 +705,9 @@ def run_session_start_hook(
             "graveyard_cells": gy_metrics,
             "federation_onboarding": onboarding_metrics,
             "mcp_mount_detected": mcp_mount_detected,
+            "budget_ms": effective_budget_ms,
+            "budget_exhausted": bool(skipped_steps),
+            "skipped_steps": skipped_steps,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         }
     except Exception:
@@ -716,6 +792,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum character budget for injected cone memory.",
     )
     parser.add_argument(
+        "--budget-ms",
+        type=float,
+        default=None,
+        help="Wall-clock budget in milliseconds before skipping optional heavy work.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit JSON output (always enabled).",
@@ -788,6 +870,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mark_prompted=not args.no_mark_prompted,
             record_ledger=not args.no_ledger,
             ledger_path=args.ledger_path,
+            budget_ms=args.budget_ms,
         )
         _write_json(result)
         return 0

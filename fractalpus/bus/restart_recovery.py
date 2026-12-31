@@ -878,6 +878,7 @@ def run_bus_resume(
 
     zombies = [s for s in shifts if s.classification == "zombie_swarm_l3"]
     stalled = [s for s in shifts if s.classification == "stalled_l1_l2"]
+    active_slots = {s.slot for s in shifts if s.classification == "healthy" and s.slot}
 
     planned_commands: list[list[str]] = []
     executed_commands: list[list[str]] = []
@@ -885,6 +886,8 @@ def run_bus_resume(
     seen_action_cids: set[str] = set()
     for zombie in zombies:
         if zombie.conversation_id in seen_action_cids:
+            continue
+        if zombie.slot and zombie.slot in active_slots:
             continue
         seen_action_cids.add(zombie.conversation_id)
         retire_cmd = build_zombie_retire_cmd(zombie.conversation_id)

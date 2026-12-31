@@ -18,6 +18,7 @@ Pure Python 3.10+ stdlib + internal ``fractalpus`` imports.
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -27,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -72,6 +74,98 @@ DRIFT_EXIT_CODE_MISMATCH = "exit_code_mismatch"
 DRIFT_MISSING_TARGET_SYMBOL = "missing_target_symbol"
 DRIFT_SCHEMA_OR_SHA_DRIFT = "schema_or_sha_drift"
 DRIFT_RECOMPILE_RECEIPTS_FILENAME = "drift_recompile_receipts.jsonl"
+_DRIFT_COOLDOWN_FILENAME = ".drift_cooldown.json"
+
+
+def _tail_text(value: Any, *, limit: int = 1000) -> str:
+    """Return a bounded UTF-8 text tail for subprocess stdout/stderr capture."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    else:
+        text = str(value)
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
+def _compute_pack_content_hash(skill_dir: Path, drift_kinds: Sequence[str]) -> str:
+    """Compute a deterministic content hash for a pack's current manifest/script state."""
+    hasher = hashlib.sha256()
+    hasher.update(",".join(sorted(drift_kinds)).encode("utf-8"))
+    if skill_dir.is_dir():
+        for name in ("active.json", "manifest.json"):
+            p = skill_dir / name
+            if p.is_file():
+                try:
+                    hasher.update(name.encode("utf-8"))
+                    hasher.update(p.read_bytes())
+                except OSError:
+                    pass
+        try:
+            for child in sorted(skill_dir.iterdir(), key=lambda c: c.name):
+                if child.is_file() and (
+                    _VERSION_MANIFEST_RE.match(child.name) or child.suffix == ".py"
+                ):
+                    hasher.update(child.name.encode("utf-8"))
+                    hasher.update(child.read_bytes())
+        except OSError:
+            pass
+    return hasher.hexdigest()
+
+
+def _load_drift_cooldown(skill_dir: Path) -> dict[str, Any]:
+    path = skill_dir / _DRIFT_COOLDOWN_FILENAME
+    if not path.is_file():
+        return {}
+    data, _err = _read_json_dict(path)
+    return data if isinstance(data, dict) else {}
+
+
+def _save_drift_cooldown(
+    skill_dir: Path,
+    *,
+    content_hash: str,
+    error: str,
+    cooldown_s: float,
+    now_ts: float,
+    stdout_tail: str = "",
+    stderr_tail: str = "",
+) -> None:
+    if cooldown_s <= 0.0 or not skill_dir.is_dir():
+        return
+    prev = _load_drift_cooldown(skill_dir)
+    same_hash = str(prev.get("content_hash") or "") == content_hash
+    prev_attempts = prev.get("attempt_count")
+    attempt_count = (
+        int(prev_attempts) + 1
+        if same_hash and isinstance(prev_attempts, int) and not isinstance(prev_attempts, bool) and prev_attempts >= 0
+        else 1
+    )
+    payload = {
+        "content_hash": content_hash,
+        "last_attempt_ts": now_ts,
+        "cooldown_until_ts": now_ts + cooldown_s,
+        "attempt_count": attempt_count,
+        "last_error": _tail_text(error, limit=500),
+        "stdout_tail": _tail_text(stdout_tail),
+        "stderr_tail": _tail_text(stderr_tail),
+    }
+    _atomic_write_text(
+        skill_dir / _DRIFT_COOLDOWN_FILENAME,
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+    )
+
+
+def _clear_drift_cooldown(skill_dir: Path) -> None:
+    path = skill_dir / _DRIFT_COOLDOWN_FILENAME
+    if path.is_file():
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 PROVENANCE_LIVE = "live_execution"
 PROVENANCE_DRY_RUN = "dry_run"
@@ -747,6 +841,15 @@ def detect_pack_drift(
                 )
                 actual_exit = int(proc.returncode)
                 exit_detail = (proc.stderr or proc.stdout or "").strip()
+            except subprocess.TimeoutExpired as exc:
+                actual_exit = -1
+                out_tail = _tail_text(exc.stdout)
+                err_tail = _tail_text(exc.stderr)
+                exit_detail = (
+                    f"subprocess timed out after {timeout_s}s"
+                    + (f" stderr_tail={err_tail}" if err_tail else "")
+                    + (f" stdout_tail={out_tail}" if out_tail else "")
+                )
             except Exception as exc:  # noqa: BLE001
                 actual_exit = -1
                 exit_detail = f"subprocess execution failed: {exc}"
@@ -1018,12 +1121,23 @@ def shadow_verify_candidate(
             exit_code = int(proc.returncode)
             if proc.stderr:
                 details["stderr"] = proc.stderr.strip()
+                details["stderr_tail"] = _tail_text(proc.stderr)
             if proc.stdout:
                 details["stdout"] = proc.stdout.strip()
+                details["stdout_tail"] = _tail_text(proc.stdout)
             if exit_code != expected_exit_code:
                 mismatches.append(
                     f"exit_code_mismatch: expected {expected_exit_code}, got {exit_code}"
                 )
+        except subprocess.TimeoutExpired as exc:
+            details["timed_out"] = True
+            out_tail = _tail_text(exc.stdout)
+            err_tail = _tail_text(exc.stderr)
+            if out_tail:
+                details["stdout_tail"] = out_tail
+            if err_tail:
+                details["stderr_tail"] = err_tail
+            mismatches.append(f"subprocess_timeout: exceeded {timeout_s}s")
         except Exception as exc:  # noqa: BLE001
             mismatches.append(f"subprocess_error: {exc}")
 
@@ -1189,10 +1303,18 @@ def recompile_drifted_pack(
     check_exit_code: bool = False,
     expected_exit_code: int = 0,
     timeout_s: float = 30.0,
+    cooldown_s: float = 300.0,
+    now_ts: float | None = None,
 ) -> RecompileOutcome:
     """Recompile, shadow-verify, and atomically promote a drifted SmartScript pack."""
     timeout_s = _validate_timeout_s(timeout_s)
     expected_exit_code = _validate_expected_exit_code(expected_exit_code)
+    if isinstance(cooldown_s, bool) or not isinstance(cooldown_s, (int, float)) or not math.isfinite(float(cooldown_s)) or float(cooldown_s) < 0.0:
+        raise ValueError(f"cooldown_s must be a non-negative finite number, got {cooldown_s!r}")
+    if now_ts is not None and (isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(float(now_ts))):
+        raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
+    cooldown = float(cooldown_s)
+    now = float(time.time() if now_ts is None else now_ts)
     if provenance not in VALID_PROVENANCES:
         raise ValueError(
             f"Invalid provenance {provenance!r}; expected one of {sorted(VALID_PROVENANCES)}"
@@ -1226,6 +1348,47 @@ def recompile_drifted_pack(
         timeout_s=timeout_s,
     )
     drift_kinds = list(report.drift_kinds)
+    content_hash = _compute_pack_content_hash(skill_dir, drift_kinds)
+    if not dry_run and cooldown > 0.0:
+        cd = _load_drift_cooldown(skill_dir)
+        last_hash = str(cd.get("content_hash") or "")
+        until_raw = cd.get("cooldown_until_ts")
+        if (
+            last_hash == content_hash
+            and isinstance(until_raw, (int, float))
+            and not isinstance(until_raw, bool)
+            and now < float(until_raw)
+        ):
+            outcome = RecompileOutcome(
+                skill_id=skill_id,
+                drift_kinds=drift_kinds,
+                candidate_sha256="",
+                candidate_version=None,
+                shadow_parity=ShadowParityResult(
+                    passed=False,
+                    mismatches=["cooldown_active"],
+                    expected_exit_code=expected_exit_code,
+                    details={
+                        "cooldown_active": True,
+                        "content_hash": content_hash,
+                        "cooldown_until_ts": float(until_raw),
+                        "stdout_tail": _tail_text(cd.get("stdout_tail")),
+                        "stderr_tail": _tail_text(cd.get("stderr_tail")),
+                    },
+                ),
+                promoted=False,
+                rolled_back=False,
+                dry_run=False,
+                provenance=provenance,
+                error=(
+                    f"cooldown_active: skipping recompile retry for "
+                    f"content_hash={content_hash[:12]} until {float(until_raw):.1f}"
+                ),
+            )
+            receipt_file = _write_drift_recompile_receipt(resolved_store, outcome)
+            return RecompileOutcome(
+                **{**outcome.__dict__, "receipt_path": str(receipt_file)}
+            )
 
     with tempfile.TemporaryDirectory(prefix=f"fractalpus-drift-{skill_id}-") as tmp_dir:
         try:
@@ -1237,6 +1400,15 @@ def recompile_drifted_pack(
                 provenance=provenance,
             )
         except Exception as exc:  # noqa: BLE001
+            if not dry_run:
+                _save_drift_cooldown(
+                    skill_dir,
+                    content_hash=content_hash,
+                    error=str(exc),
+                    cooldown_s=cooldown,
+                    now_ts=now,
+                    stderr_tail=_tail_text(exc),
+                )
             outcome = RecompileOutcome(
                 skill_id=skill_id,
                 drift_kinds=drift_kinds,
@@ -1267,6 +1439,17 @@ def recompile_drifted_pack(
         )
 
         if not parity.passed:
+            err_msg = "; ".join(parity.mismatches) or "shadow parity verification failed"
+            if not dry_run:
+                _save_drift_cooldown(
+                    skill_dir,
+                    content_hash=content_hash,
+                    error=err_msg,
+                    cooldown_s=cooldown,
+                    now_ts=now,
+                    stdout_tail=_tail_text(parity.details.get("stdout_tail") or parity.details.get("stdout")),
+                    stderr_tail=_tail_text(parity.details.get("stderr_tail") or parity.details.get("stderr")),
+                )
             outcome = RecompileOutcome(
                 skill_id=skill_id,
                 drift_kinds=drift_kinds,
@@ -1277,7 +1460,7 @@ def recompile_drifted_pack(
                 rolled_back=False,
                 dry_run=dry_run,
                 provenance=provenance,
-                error="; ".join(parity.mismatches) or "shadow parity verification failed",
+                error=err_msg,
             )
             receipt_file = _write_drift_recompile_receipt(resolved_store, outcome)
             return RecompileOutcome(
@@ -1306,6 +1489,17 @@ def recompile_drifted_pack(
             candidate,
             post_swap_hook=post_swap_hook,
         )
+        if promoted:
+            _clear_drift_cooldown(skill_dir)
+        else:
+            _save_drift_cooldown(
+                skill_dir,
+                content_hash=content_hash,
+                error=swap_err or "promotion rolled back",
+                cooldown_s=cooldown,
+                now_ts=now,
+                stderr_tail=_tail_text(swap_err),
+            )
         outcome = RecompileOutcome(
             skill_id=skill_id,
             drift_kinds=drift_kinds,

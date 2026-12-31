@@ -8,7 +8,6 @@ proof receipts.
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import math
@@ -18,6 +17,8 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.rsi.native_receipt_hmac_bridge import digest_text
 
 SCHEMA_VERSION = "rsi_proof_receipt.v1"
 DEFAULT_REQUIRED_WINDOW_SECONDS = 3600.0
@@ -87,7 +88,7 @@ def compute_proof_receipt_sha256(receipt: Mapping[str, Any]) -> str:
         for k, v in receipt.items()
         if k not in {"receipt_sha256", "receipt_paths"}
     }
-    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+    return str(digest_text(_canonical_json(payload))["sha256"])
 
 
 def verify_proof_receipt_digest(receipt: Mapping[str, Any]) -> bool:

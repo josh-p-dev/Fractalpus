@@ -187,19 +187,29 @@ def dispatch_launch_one_lane(
             )
             if active_ledger is not None and active_ledger is not budget_ledger:
                 budget_ledger = active_ledger
+            cold_start_card: dict[str, Any] = {
+                "level": pcp_level,
+                "role": pcp_role,
+                "slot": str(args.slot),
+                "title": str(args.title),
+                "parent_conversation_id": str(pcp_parent),
+                "workspace_root": effective_dispatch_cwd,
+                "shifts_dir": str(getattr(args, "shifts_dir", "") or ""),
+                "no_central_index": bool(getattr(args, "no_central_index", False)),
+            }
+            if is_sniper:
+                cold_start_card["sniper"] = True
+                cold_start_card["sniper_files"] = list(sniper_files) if sniper_files else []
+            if owned_globs:
+                cold_start_card["owned_globs"] = list(owned_globs)
+            if isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path"):
+                cold_start_card["worktree_path"] = str(sniper_worktree["worktree_path"])
+                if sniper_worktree.get("branch"):
+                    cold_start_card["branch"] = str(sniper_worktree["branch"])
             conv, used_model = lf._dispatch_lane(
                 ob,
                 lane_pool_plan,
-                cold_start_card={
-                    "level": pcp_level,
-                    "role": pcp_role,
-                    "slot": str(args.slot),
-                    "title": str(args.title),
-                    "parent_conversation_id": str(pcp_parent),
-                    "workspace_root": effective_dispatch_cwd,
-                    "shifts_dir": str(getattr(args, "shifts_dir", "") or ""),
-                    "no_central_index": bool(getattr(args, "no_central_index", False)),
-                },
+                cold_start_card=cold_start_card,
                 project_id=proj_id,
                 title=args.title,
                 model=resolved_model,

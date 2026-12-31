@@ -1,0 +1,65 @@
+namespace tile_cohere_s0_tests
+
+pub fn test_tile_cohere_s0_cli_version_and_self_test() {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = tile_cohere_s0.run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = tile_cohere_s0.run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}
+
+pub fn test_tile_cohere_s0_check_coherence_reasons() {
+    let tiles = Vec<tile_cohere_s0.TileEntry>.new()
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "0,0",
+        tile_epoch: 5i64,
+        digest: "aaa",
+    })
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "1,0",
+        tile_epoch: 3i64,
+        digest: "bbb",
+    })
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "2,0",
+        tile_epoch: 6i64,
+        digest: "ccc",
+    })
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "3,0",
+        tile_epoch: 5i64,
+        digest: "",
+    })
+
+    let resp = tile_cohere_s0.check_coherence(tile_cohere_s0.CohereRequest {
+        current_epoch: 5i64,
+        previous_epoch: 4i64,
+        tiles: tiles,
+    })
+    assert(resp.ok)
+    assert(resp.epoch_monotonic)
+    assert(!resp.coherent)
+    assert(resp.verdict == "stale_tiles")
+    assert(resp.coherent_count == 1u64)
+    assert(resp.invalid_count == 3u64)
+    assert(resp.coherent_tiles[0] == "0,0")
+    assert(resp.stale_tiles[0].reason == "stale_epoch")
+    assert(resp.stale_tiles[1].reason == "future_epoch")
+    assert(resp.stale_tiles[2].reason == "missing_digest")
+}
+
+test "tile_cohere_s0 cli version and self-test" {
+    test_tile_cohere_s0_cli_version_and_self_test()
+}
+
+test "tile_cohere_s0 check coherence reasons" {
+    test_tile_cohere_s0_check_coherence_reasons()
+}

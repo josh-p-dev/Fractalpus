@@ -612,14 +612,19 @@ class ReleasePostVerifier:
                     actual_version = str(
                         raw_probe.get("version") or raw_probe.get("actual_version") or ""
                     ).strip()
-                    parity_ok = bool(raw_probe.get("parity_ok", True))
+                    exit_code = raw_probe.get("exit_code")
+                    cmd_ok = exit_code is None or exit_code == 0
+                    parity_ok = cmd_ok and bool(raw_probe.get("parity_ok", True))
                     error = str(raw_probe.get("error", ""))
+                    if not cmd_ok and not error:
+                        error = f"Probe exited with status {exit_code}"
                     details = dict(raw_probe)
                 else:
                     actual_version = str(raw_probe).strip()
                     parity_ok = bool(actual_version)
 
-            version_matched = actual_version == expected_version
+            expected_clean = expected_version.strip()
+            version_matched = bool(expected_clean) and actual_version == expected_clean
             repo_converged = version_matched and parity_ok
             rollback_triggered = False
             rollback_ok: bool | None = None
@@ -743,7 +748,7 @@ def _default_probe_repo(repo: Any) -> dict[str, Any]:
             payload = None
         if isinstance(payload, Mapping):
             version = str(payload.get("version") or payload.get("actual_version") or "").strip()
-            parity_ok = bool(payload.get("parity_ok", proc.returncode == 0))
+            parity_ok = proc.returncode == 0 and bool(payload.get("parity_ok", True))
             return {
                 **dict(payload),
                 "version": version,

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -265,6 +266,28 @@ class TraceReflectionBundle:
         }
 
 
+def _require_finite_float(value: Any, name: str) -> float:
+    """Validate and convert ``value`` to a finite float (reject bool, NaN, Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite numeric value, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return out
+
+
+def _validate_max_char_budget(max_char_budget: int) -> int:
+    if (
+        isinstance(max_char_budget, bool)
+        or not isinstance(max_char_budget, int)
+        or max_char_budget < 0
+    ):
+        raise ValueError(
+            f"max_char_budget must be a non-negative integer, got {max_char_budget!r}"
+        )
+    return max_char_budget
+
+
 @dataclass(frozen=True)
 class JevReflectionResult:
     evidence_class: str
@@ -280,6 +303,19 @@ class JevReflectionResult:
     recommended_action: str
     raw_answer: Any = None
     fallback_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "latency_ms",
+            _require_finite_float(self.latency_ms, "latency_ms"),
+        )
+        if self.est_cost_usd is not None:
+            object.__setattr__(
+                self,
+                "est_cost_usd",
+                _require_finite_float(self.est_cost_usd, "est_cost_usd"),
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -462,6 +498,9 @@ def reflect_with_jev(
     timeout_s: float = 5.0,
 ) -> JevReflectionResult:
     """Reflect on harvested traces via hosted Jev API with strict receipt honesty."""
+    timeout_s = _require_finite_float(timeout_s, "timeout_s")
+    if timeout_s <= 0.0:
+        raise ValueError(f"timeout_s must be positive and finite, got {timeout_s!r}")
     default_axis, default_action = _derive_deterministic_axis(bundle)
     eff_ops_dir = ops_dir if ops_dir is not None else bundle.ops_dir
 
@@ -661,6 +700,7 @@ def enforce_mutation_firewall(
     max_char_budget: int = DEFAULT_MAX_CHAR_BUDGET,
 ) -> FirewallCheckResult:
     """Enforce privacy, eval-harness, immutable-rail, anti-theater, budget, and dedup checks."""
+    max_char_budget = _validate_max_char_budget(max_char_budget)
     rel_path = _normalize_rel_path(target_path)
     patch_sha256 = sha256_bytes(after_text.encode("utf-8"))
     violations: list[str] = []
@@ -840,6 +880,7 @@ def propose_reflective_mutation(
         raise ValueError(
             f"Invalid artifact_kind {artifact_kind!r}; expected one of {VALID_ARTIFACT_KINDS}"
         )
+    max_char_budget = _validate_max_char_budget(max_char_budget)
 
     rel_path = _normalize_rel_path(target_path)
     reflection = reflect_with_jev(

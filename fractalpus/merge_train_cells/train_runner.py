@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ._common import EvalResult, _facade_attr
+from .native_queue_rank_bridge import rank_pr_queue
 from .speculative_merge_tree import run_speculative_cumulative_gate
 
 __all__ = [
@@ -18,9 +19,20 @@ __all__ = [
     "_extract_pr_numbers",
     "_load_prs_json",
     "_record_merge_train_closed_loop_outcomes",
+    "rank_merge_train_queue",
     "run_merge_train",
     "run_speculative_cumulative_gate",
 ]
+
+
+def rank_merge_train_queue(
+    prs: Sequence[dict[str, Any]],
+    *,
+    prefer_native: bool = True,
+    timeout_sec: float = 5.0,
+) -> dict[str, Any]:
+    """Rank merge-train PR candidates via `pr_queue_rank_s0` (with stdlib parity fallback)."""
+    return rank_pr_queue(prs, prefer_native=prefer_native, timeout_sec=timeout_sec)
 
 
 def _record_merge_train_closed_loop_outcomes(

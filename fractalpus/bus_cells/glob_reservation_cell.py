@@ -80,6 +80,24 @@ def normalize_owned_glob(pattern: str) -> str:
     return ob.gh_board.normalize_owned_glob(pattern)
 
 
+def check_diff_scope(
+    changed_paths: list[str] | tuple[str, ...],
+    owned_globs: list[str] | tuple[str, ...],
+    forbidden_globs: list[str] | tuple[str, ...] | None = None,
+    *,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Verify changed paths stay within owned_globs via Pure-Blood S0 bridge (with fallback)."""
+    from .native_diff_scope_bridge import check_scope as _bridge_check_scope
+
+    return _bridge_check_scope(
+        changed_paths,
+        owned_globs,
+        forbidden_globs,
+        prefer_native=prefer_native,
+    )
+
+
 def globs_may_overlap(
     pat_a: str,
     pat_b: str,

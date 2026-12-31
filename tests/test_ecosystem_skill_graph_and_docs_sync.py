@@ -205,3 +205,33 @@ def test_live_s0_facts_and_sync_living_docs_check_parity() -> None:
     assert expected_subset.issubset(tracked_docs), (
         f"Expected {expected_subset} in living-docs manifest, got {tracked_docs}"
     )
+
+
+def test_render_slash_commands_for_surface_dual_surface_contract() -> None:
+    import scripts.sync_living_docs as sync_mod
+
+    facts = {
+        "user_invocable_skills": ["fractalpus", "ship", "brainstorm", "ship"],
+    }
+    github_rendered = sync_mod.render_slash_commands_for_surface(
+        facts, surface="github_doc"
+    )
+    assert github_rendered == "/brainstorm · /fractalpus · /ship"
+    assert "slashCommand;" not in github_rendered
+
+    ag_rendered = sync_mod.render_slash_commands_for_surface(
+        facts, surface="antigravity_internal"
+    )
+    assert ag_rendered == (
+        "[brainstorm](slashCommand;brainstorm) · "
+        "[fractalpus](slashCommand;fractalpus) · "
+        "[ship](slashCommand;ship)"
+    )
+
+    empty_gh = sync_mod.render_slash_commands_for_surface(
+        {"user_invocable_skills": []}, surface="github_doc"
+    )
+    assert "No user-invocable" in empty_gh
+
+    with pytest.raises(ValueError, match="Unsupported slash command surface"):
+        sync_mod.render_slash_commands_for_surface(facts, surface="unknown_surface")

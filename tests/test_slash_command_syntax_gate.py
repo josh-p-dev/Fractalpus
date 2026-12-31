@@ -63,9 +63,102 @@ def test_catches_bare_commands_in_prompt_and_handoff_fixtures(tmp_path: Path) ->
     assert "/ops-delegate" in found_cmds
     assert "/research-plan" in found_cmds
     assert "/rsi-loop" in found_cmds
-    # Every violation must suggest canonical semicolon syntax.
+    # Every violation must suggest canonical semicolon syntax and report antigravity_internal surface.
     for v in payload["violations"]:
         assert "(slashCommand;" in v["suggested"]
+        assert v["surface"] == "antigravity_internal"
+
+
+def test_classify_surface_dual_surface_routing() -> None:
+    import scripts.slash_command_syntax_gate as gate_mod
+
+    for gh_path in (
+        "README.md",
+        "llms.txt",
+        "docs/AGENT-SETUP.md",
+        "docs/GHOST-HANDS.md",
+        "docs/guide/getting-started.md",
+    ):
+        assert gate_mod.classify_surface(gh_path) == "github_doc", gh_path
+
+    for ag_path in (
+        "rules/AGENTS.md",
+        "skills/fractalpus/SKILL.md",
+        "pcp/levels/l0.md",
+        "fractalpus/bus/launcher.py",
+        "PROMPT.md",
+    ):
+        assert gate_mod.classify_surface(ag_path) == "antigravity_internal", ag_path
+
+
+def test_github_doc_rejects_canonical_links_and_allows_bare_slash_cmds(tmp_path: Path) -> None:
+    readme = tmp_path / "README.md"
+    readme.write_text(
+        "# Demo\n\n"
+        "Use /fractalpus and /megaswarm in clean GitHub docs.\n"
+        "Broken link: [fractalpus](slashCommand;fractalpus) and [ship](slashCommand;ship).\n",
+        encoding="utf-8",
+    )
+
+    proc = _run_gate("--root", str(tmp_path), "--paths", "README.md", "--json")
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload["violation_count"] == 2
+    by_cmd = {v["command"]: v for v in payload["violations"]}
+    assert "[fractalpus](slashCommand;fractalpus)" in by_cmd
+    assert "[ship](slashCommand;ship)" in by_cmd
+    assert by_cmd["[fractalpus](slashCommand;fractalpus)"]["surface"] == "github_doc"
+    assert by_cmd["[fractalpus](slashCommand;fractalpus)"]["suggested"] == "/fractalpus"
+    assert "404" in by_cmd["[fractalpus](slashCommand;fractalpus)"]["message"]
+    assert by_cmd["[ship](slashCommand;ship)"]["suggested"] == "/ship"
+
+    clean_doc = tmp_path / "docs" / "AGENT-SETUP.md"
+    clean_doc.parent.mkdir(parents=True)
+    clean_doc.write_text(
+        "Run /fractalpus, /brainstorm, and /ship.\n",
+        encoding="utf-8",
+    )
+    proc_clean = _run_gate(
+        "--root", str(tmp_path), "--paths", "docs/AGENT-SETUP.md", "--json"
+    )
+    assert proc_clean.returncode == 0, proc_clean.stdout + proc_clean.stderr
+    assert json.loads(proc_clean.stdout)["ok"] is True
+
+
+def test_surface_cli_override_and_allow_comment_bypass(tmp_path: Path) -> None:
+    note = tmp_path / "NOTES.md"
+    note.write_text(
+        "Bare /fractalpus command.\n"
+        "Canonical [ship](slashCommand;ship) command.\n"
+        "Allowed bare /goal <!-- slash-command-gate: allow -->\n"
+        "Allowed link [plan](slashCommand;plan) # slash-command-gate: allow\n",
+        encoding="utf-8",
+    )
+
+    proc_gh = _run_gate(
+        "--root", str(tmp_path), "--paths", "NOTES.md", "--surface", "github_doc", "--json"
+    )
+    assert proc_gh.returncode == 1
+    payload_gh = json.loads(proc_gh.stdout)
+    assert [v["command"] for v in payload_gh["violations"]] == [
+        "[ship](slashCommand;ship)"
+    ]
+    assert payload_gh["violations"][0]["surface"] == "github_doc"
+
+    proc_ag = _run_gate(
+        "--root",
+        str(tmp_path),
+        "--paths",
+        "NOTES.md",
+        "--surface",
+        "antigravity_internal",
+        "--json",
+    )
+    assert proc_ag.returncode == 1
+    payload_ag = json.loads(proc_ag.stdout)
+    assert [v["command"] for v in payload_ag["violations"]] == ["/fractalpus"]
+    assert payload_ag["violations"][0]["surface"] == "antigravity_internal"
 
 
 def test_allows_canonical_urls_paths_and_frontmatter(tmp_path: Path) -> None:

@@ -98,12 +98,13 @@ def require_verbatim_smartscript_share_consent(
     Zero bypass flags are accepted.
     """
     if _upstream_require_consent is not None:
-        return _upstream_require_consent(
+        _upstream_require_consent(
             consent_receipt,
             source_repo_name=source_repo_name,
             target_repo=target_repo,
             pack_sha256=pack_sha256,
         )
+        return dict(consent_receipt) if isinstance(consent_receipt, Mapping) else {}
 
     if not isinstance(consent_receipt, Mapping) or isinstance(consent_receipt, bool):
         raise PermissionError(

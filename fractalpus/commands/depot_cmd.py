@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 from typing import Any
 
 from fractalpus.bridges.ssdepot_v021_bridge import (
@@ -13,6 +14,12 @@ from fractalpus.bridges.ssdepot_v021_bridge import (
     run_race,
 )
 from fractalpus.commands import CommandSpec
+from fractalpus.depot.contribution_packager import (
+    ContributionPackagerError,
+    QualityGateError,
+    build_recombined_manifest,
+    emit_local_pr_bundle,
+)
 
 _OUTBOUND_SHARE_ACTIONS: frozenset[str] = frozenset(
     {"publish", "contribute", "upload", "share", "sync", "push"}
@@ -132,6 +139,91 @@ def _format_human(action: str, result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _handle_package_contribution(args: argparse.Namespace, *, as_json: bool) -> int:
+    def _emit_error(error_type: str, message: str, extra: dict[str, Any] | None = None) -> int:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "error_type": error_type,
+            "message": message,
+        }
+        if extra:
+            payload.update(extra)
+        print(json.dumps(payload, indent=2, sort_keys=True) if as_json else message)
+        return 1
+
+    manifest_raw = getattr(args, "manifest", None)
+    output_dir_raw = getattr(args, "output_dir", None)
+    consent_raw = getattr(args, "consent_receipt", None)
+    denylist_raw = getattr(args, "private_denylist", None)
+
+    if not consent_raw:
+        return _emit_error(
+            "ConsentDeniedError",
+            (
+                "Contribution packaging requires --consent-receipt with a verbatim "
+                "human-typed phrase (I CONSENT TO SHARE SMARTSCRIPTS FROM "
+                "<source_repo_name> TO <target_repo>)."
+            ),
+        )
+    if not manifest_raw:
+        return _emit_error("ContributionPackagerError", "Missing required --manifest path.")
+    if not output_dir_raw:
+        return _emit_error("ContributionPackagerError", "Missing required --output-dir path.")
+
+    try:
+        manifest_data = json.loads(Path(str(manifest_raw)).read_text(encoding="utf-8"))
+        if not isinstance(manifest_data, dict):
+            return _emit_error("ContributionPackagerError", "Manifest JSON must be an object.")
+        consent_data = json.loads(Path(str(consent_raw)).read_text(encoding="utf-8"))
+        if not isinstance(consent_data, dict):
+            return _emit_error("ConsentDeniedError", "Consent receipt JSON must be an object.")
+
+        denylist: list[str] = []
+        if denylist_raw:
+            denylist_path = Path(str(denylist_raw))
+            if denylist_path.is_file():
+                text = denylist_path.read_text(encoding="utf-8").strip()
+                if text.startswith("["):
+                    parsed = json.loads(text)
+                    denylist = [str(item) for item in parsed if str(item).strip()]
+                else:
+                    denylist = [line.strip() for line in text.splitlines() if line.strip()]
+            else:
+                denylist = [item.strip() for item in str(denylist_raw).split(",") if item.strip()]
+
+        manifest = build_recombined_manifest(
+            pack_id=str(manifest_data.get("pack_id") or ""),
+            version=str(manifest_data.get("version") or ""),
+            source_repo_name=str(manifest_data.get("source_repo_name") or ""),
+            target_repo=str(manifest_data.get("target_repo") or ""),
+            local_scripts=manifest_data.get("local_scripts") or (),
+            depot_packs=manifest_data.get("depot_packs") or (),
+            metadata=manifest_data.get("metadata"),
+        )
+        receipt = emit_local_pr_bundle(
+            manifest,
+            Path(str(output_dir_raw)),
+            consent_receipt=consent_data,
+            private_denylist=denylist,
+        )
+    except PermissionError as exc:
+        return _emit_error("ConsentDeniedError", str(exc))
+    except QualityGateError as exc:
+        return _emit_error("QualityGateError", str(exc), {"report": exc.report.to_dict()})
+    except (ContributionPackagerError, OSError, json.JSONDecodeError, ValueError) as exc:
+        return _emit_error(type(exc).__name__, str(exc))
+
+    payload = {"ok": True, **receipt.to_dict()}
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"pr bundle emitted: {receipt.bundle_dir} "
+            f"(sha256={receipt.bundle_sha256}, network_action_performed={receipt.network_action_performed})"
+        )
+    return 0
+
+
 def cmd_depot(args: argparse.Namespace) -> int:
     action = str(getattr(args, "depot_command", None) or "status")
     as_json = bool(getattr(args, "json", False))
@@ -158,6 +250,12 @@ def cmd_depot(args: argparse.Namespace) -> int:
         }
         print(json.dumps(err, indent=2, sort_keys=True) if as_json else err["message"])
         return 1
+
+    if action == "package-contribution":
+        return _handle_package_contribution(args, as_json=as_json)
+
+    if action == "package-contribution":
+        return _handle_package_contribution(args, as_json=as_json)
 
     if action == "status":
         result = probe_depot_capabilities()
@@ -231,6 +329,25 @@ def register_parser(
     p_race.add_argument("--timeout", type=float, default=5.0, help="Race timeout in seconds (default: 5.0).")
     p_race.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
     p_race.set_defaults(func=cmd_depot, depot_command="race")
+
+    p_pkg = depot_sub.add_parser(
+        "package-contribution",
+        help="Build and emit a consent-gated local PR bundle for SmartScript contribution.",
+    )
+    p_pkg.add_argument("--manifest", required=True, help="Path to contribution manifest JSON.")
+    p_pkg.add_argument("--output-dir", required=True, help="Directory to write the local PR bundle.")
+    p_pkg.add_argument(
+        "--consent-receipt",
+        default=None,
+        help="Path to verbatim human-typed consent receipt JSON.",
+    )
+    p_pkg.add_argument(
+        "--private-denylist",
+        default=None,
+        help="Optional path to private-repo denylist file or comma-separated terms.",
+    )
+    p_pkg.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
+    p_pkg.set_defaults(func=cmd_depot, depot_command="package-contribution")
 
     return p_depot
 

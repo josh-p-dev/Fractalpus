@@ -56,6 +56,8 @@ def _valid_consent(manifest) -> dict[str, object]:
         "source_repo_name": manifest.source_repo_name,
         "target_repo": manifest.target_repo,
         "pack_sha256": manifest.sha256,
+        "preview_shown": True,
+        "bucket_a_redacted": True,
         "typed_phrase": (
             f"I CONSENT TO SHARE SMARTSCRIPTS FROM "
             f"{manifest.source_repo_name} TO {manifest.target_repo}"
@@ -174,6 +176,8 @@ def test_consent_gate_requires_exact_verbatim_phrase_and_no_bypasses() -> None:
         "source_repo_name": "alpha-repo",
         "target_repo": "beta/depot",
         "pack_sha256": sha,
+        "preview_shown": True,
+        "bucket_a_redacted": True,
         "typed_phrase": "I CONSENT TO SHARE SMARTSCRIPTS FROM alpha-repo TO beta/depot",
     }
     assert require_verbatim_smartscript_share_consent(
@@ -284,3 +288,115 @@ def test_emit_local_pr_bundle_writes_verified_checksums_without_network(tmp_path
             tmp_path / "bad_bundle",
             consent_receipt=_valid_consent(bad_manifest),
         )
+
+
+def test_depot_cmd_package_contribution_wires_packager_and_enforces_consent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    from fractalpus.commands.depot_cmd import cmd_depot, register_parser
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    register_parser(sub)
+
+    manifest_input = {
+        "pack_id": "cli-pack",
+        "version": "1.0.0",
+        "source_repo_name": "alpha-repo",
+        "target_repo": "josh-p-dev/Smartscript-Depot",
+        "local_scripts": [_valid_local_script()],
+        "depot_packs": [_valid_depot_pack()],
+    }
+    manifest_path = tmp_path / "input_manifest.json"
+    manifest_path.write_text(json.dumps(manifest_input), encoding="utf-8")
+
+    expected_manifest = build_recombined_manifest(
+        pack_id=manifest_input["pack_id"],
+        version=manifest_input["version"],
+        source_repo_name=manifest_input["source_repo_name"],
+        target_repo=manifest_input["target_repo"],
+        local_scripts=manifest_input["local_scripts"],
+        depot_packs=manifest_input["depot_packs"],
+    )
+
+    # 1. Missing consent is blocked (exit 1, ConsentDeniedError, no output dir)
+    missing_out = tmp_path / "missing_out"
+    args_missing = parser.parse_args(
+        [
+            "depot",
+            "package-contribution",
+            "--manifest",
+            str(manifest_path),
+            "--output-dir",
+            str(missing_out),
+            "--json",
+        ]
+    )
+    assert cmd_depot(args_missing) == 1
+    missing_payload = json.loads(capsys.readouterr().out)
+    assert missing_payload["ok"] is False
+    assert missing_payload["error_type"] == "ConsentDeniedError"
+    assert not missing_out.exists()
+
+    # 2. Invalid consent phrase is blocked (exit 1, ConsentDeniedError, no output dir)
+    invalid_consent_path = tmp_path / "invalid_consent.json"
+    invalid_consent_path.write_text(
+        json.dumps(
+            {
+                "source_repo_name": "alpha-repo",
+                "target_repo": "josh-p-dev/Smartscript-Depot",
+                "pack_sha256": expected_manifest.sha256,
+                "typed_phrase": "yes ship it",
+            }
+        ),
+        encoding="utf-8",
+    )
+    invalid_out = tmp_path / "invalid_out"
+    args_invalid = parser.parse_args(
+        [
+            "depot",
+            "package-contribution",
+            "--manifest",
+            str(manifest_path),
+            "--output-dir",
+            str(invalid_out),
+            "--consent-receipt",
+            str(invalid_consent_path),
+            "--json",
+        ]
+    )
+    assert cmd_depot(args_invalid) == 1
+    invalid_payload = json.loads(capsys.readouterr().out)
+    assert invalid_payload["ok"] is False
+    assert invalid_payload["error_type"] == "ConsentDeniedError"
+    assert not invalid_out.exists()
+
+    # 3. Valid verbatim consent emits the local PR bundle
+    valid_consent_path = tmp_path / "valid_consent.json"
+    valid_consent_path.write_text(
+        json.dumps(_valid_consent(expected_manifest)),
+        encoding="utf-8",
+    )
+    valid_out = tmp_path / "valid_out"
+    args_valid = parser.parse_args(
+        [
+            "depot",
+            "package-contribution",
+            "--manifest",
+            str(manifest_path),
+            "--output-dir",
+            str(valid_out),
+            "--consent-receipt",
+            str(valid_consent_path),
+            "--json",
+        ]
+    )
+    assert cmd_depot(args_valid) == 0
+    valid_payload = json.loads(capsys.readouterr().out)
+    assert valid_payload["ok"] is True
+    assert valid_payload["network_action_performed"] is False
+    assert (valid_out / "manifest.json").is_file()
+    assert (valid_out / "BUNDLE_SHA256SUMS.txt").is_file()
+

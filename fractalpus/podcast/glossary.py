@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,27 @@ def load_pronunciation_glossary(
     return merged
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_UNICODE_SPACES_RE = re.compile(r"[\u00a0\u2007\u2008\u2009\u200a\u202f]")
+_WHITESPACE_RE = re.compile(r"\s+")
+_SMART_QUOTES_TRANS = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+    }
+)
+
+
+def _normalize_unicode_text(text: str) -> str:
+    """Normalize unicode (NFC), smart quotes, and special spaces (pure stdlib)."""
+    normalized = unicodedata.normalize("NFC", text)
+    normalized = _ZERO_WIDTH_RE.sub("", normalized)
+    normalized = _UNICODE_SPACES_RE.sub(" ", normalized)
+    return normalized.translate(_SMART_QUOTES_TRANS)
+
+
 def _build_pattern_and_lookup(
     glossary: Mapping[str, str],
 ) -> tuple[re.Pattern[str] | None, dict[str, str]]:
@@ -66,17 +88,20 @@ def _build_pattern_and_lookup(
     for term, spoken in glossary.items():
         if not isinstance(term, str) or not isinstance(spoken, str):
             continue
-        cleaned = term.strip()
+        cleaned = _WHITESPACE_RE.sub(" ", _normalize_unicode_text(term)).strip()
         if not cleaned:
             continue
-        lookup[cleaned.lower()] = spoken
+        lookup[cleaned.lower()] = _normalize_unicode_text(spoken)
 
     if not lookup:
         return None, {}
 
     # Longest terms first so multi-word entries match before shorter sub-terms.
     ordered_terms = sorted(lookup.keys(), key=len, reverse=True)
-    alternation = "|".join(re.escape(term) for term in ordered_terms)
+    alternation = "|".join(
+        r"\s+".join(re.escape(part) for part in term.split(" "))
+        for term in ordered_terms
+    )
     pattern = re.compile(rf"(?<!\w)(?:{alternation})(?!\w)", re.IGNORECASE)
     return pattern, lookup
 
@@ -86,21 +111,25 @@ def _apply_with_count(
     pattern: re.Pattern[str] | None,
     lookup: Mapping[str, str],
 ) -> tuple[str, int]:
-    if not text or pattern is None:
+    if not text:
         return text, 0
+    normalized = _normalize_unicode_text(text)
+    if pattern is None:
+        return normalized, 0
 
     replacements = 0
 
     def _replace(match: re.Match[str]) -> str:
         nonlocal replacements
         matched = match.group(0)
-        replacement = lookup.get(matched.lower(), matched)
+        key = _WHITESPACE_RE.sub(" ", matched).lower()
+        replacement = lookup.get(key, matched)
         if replacement != matched:
             replacements += 1
         return replacement
 
     # Single-pass regex substitution ensures replacement text is never re-scanned.
-    return pattern.sub(_replace, text), replacements
+    return pattern.sub(_replace, normalized), replacements
 
 
 def apply_pronunciation_glossary(

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.11] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering live `degraded_organs` drilldown & 1-command remediation (`#5754`), Ghost Hands StageA-Hardening-2 live-Jev & concurrent Docker multi-seat superlinear benchmark with HD mosaic (`#5512`), `/model-gearing` DE-2 ergonomics RSI fixes (`#5751`), RSI Cockpit cross-project pressure broker telemetry aggregator & live 60-min autonomous RSI proof observer (`#5735`, `#5734`), multi-repo `smartscript.v2.1` pack-sync with SHA-256 provenance (`#5733`), and detached-worktree post-merge regression bisector (`#5725`) (7 merged commits since `v5.21.10`, `9972011f..501123d8`).
+
+### Added — Vitals, Ghost Hands StageA-Hardening-2 & RSI Cockpit (`#5754`, `#5512`, `#5734`, `#5735`)
+- **Live `degraded_organs` Drilldown & Remediation (`#5754`, `#5782`):** Added live `degraded_organs` drilldown and 1-command remediation in vitals.
+- **Ghost Hands StageA-Hardening-2 (`#5512`, `#5746`):** Added live-Jev + concurrent Docker multi-seat superlinear benchmark and HD mosaic verification.
+- **RSI Cockpit Telemetry & Proof Observer (`#5735`, `#5778`; `#5734`, `#5775`):** Added cross-project pressure broker telemetry aggregator and live 60-min autonomous RSI proof observer.
+
+### Added — SmartScript Depot Pack-Sync & Release Bisector (`#5733`, `#5725`)
+- **Multi-Repo `smartscript.v2.1` Pack-Sync (`#5733`, `#5776`):** Added multi-repo `smartscript.v2.1` pack-sync with SHA-256 provenance.
+- **Detached-Worktree Regression Bisector (`#5725`, `#5756`):** Added detached-worktree post-merge regression bisector to the release train.
+
+### Fixed — `/model-gearing` Ergonomics (`#5751`)
+- **DE-2 Ergonomics RSI Catches (`#5751`, `#5781`):** Cured DE-2 ergonomics RSI catches in `/model-gearing`.
+
 ## [5.21.10] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the Desktop Pool Gen-3 organs & watchable mosaic telemetry (`#5697`, `#5698`, `#5699`), World-Fabric adaptive freshness decay & multi-agent read-share coherency (`#5658`, `#5659`), Skills Mesh dynamic skill-graph validator & cross-harness Dual-Surface/`*maxx` handoff auditor (`#5720`, `#5721`), zero-leak prompt vault & `/pcp` compounding telemetry (`#5722`), post-release live canary scorer (`#5723`), and RSI DP-3 native bin test isolation & wheel install timeout retries (`#5715`) (10 merged commits since `v5.21.9`, `c5c0923a..d498c6d3`).

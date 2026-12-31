@@ -26,6 +26,9 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.bus.lease_broker_bridge import arbitrate_leases, release_leases
+from fractalpus.desktop_pool.native_seat_sched_bridge import (
+    score_and_admit_seat as _score_and_admit_seat_s0,
+)
 from fractalpus.runtime.headroom_broker import (
     CrossProjectHeadroomBroker,
     HeadroomBrokerDecision,
@@ -747,6 +750,35 @@ class SeatPoolScheduler:
                 "active_seat_count": len(self._seats),
                 "lease_backend": last_backend,
             }
+
+    def score_seat_admission(
+        self,
+        *,
+        requested_desktop_index: int = 0,
+        hdesk_forbidden: bool = False,
+        default_profile_forbidden: bool = False,
+        requested_seats: int = 1,
+        wait_age_seconds: float = 0.0,
+        ram_used_pct: float = 0.0,
+        cpu_used_pct: float = 0.0,
+        retry_after_ms: int = 0,
+        rate_limited: bool = False,
+    ) -> dict[str, Any]:
+        """Delegate pressure-governed seat scoring to ``seat_sched_s0`` with stdlib fallback."""
+        with self._lock:
+            active_seats = len(self._seats)
+        return _score_and_admit_seat_s0(
+            requested_desktop_index=requested_desktop_index,
+            hdesk_forbidden=hdesk_forbidden,
+            default_profile_forbidden=default_profile_forbidden,
+            active_seats=active_seats,
+            requested_seats=requested_seats,
+            wait_age_seconds=wait_age_seconds,
+            ram_used_pct=ram_used_pct,
+            cpu_used_pct=cpu_used_pct,
+            retry_after_ms=retry_after_ms,
+            rate_limited=rate_limited,
+        )
 
     def pool_snapshot(self) -> PoolSnapshot:
         """Return an immutable snapshot of active seats and headroom broker state."""

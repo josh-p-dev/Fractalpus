@@ -128,3 +128,47 @@ test "cli version, self-test, and health" {
         }
     }
 }
+
+test "fail-closed on malformed JSON, missing fields, empty payload, empty slot, and unknown level" {
+    provide { std.sys.Clock.Fixed } {
+        let e1 = route_launch_json("")
+        assert(std.text.contains(e1, "\"ok\":false"))
+        assert(std.text.contains(e1, "\"error\":\"empty_payload\""))
+
+        let e2 = route_launch_json("not-json{")
+        assert(std.text.contains(e2, "\"ok\":false"))
+        assert(std.text.contains(e2, "\"error\":\"invalid_json\""))
+
+        let e3 = route_launch_json("{\"slot\":\"L3-01\"}")
+        assert(std.text.contains(e3, "\"ok\":false"))
+        assert(std.text.contains(e3, "\"error\":\"invalid_json\""))
+
+        let e4 = route_launch_json("{\"slot\":\"   \",\"level\":\"L3\",\"coupled\":false,\"disjoint\":true,\"fast_spawn_eligible\":true,\"owned_globs\":[]}")
+        assert(std.text.contains(e4, "\"ok\":false"))
+        assert(std.text.contains(e4, "\"error\":\"empty_slot\""))
+
+        let e5 = route_launch_json("{\"slot\":\"L9-01\",\"level\":\"L9\",\"coupled\":false,\"disjoint\":true,\"fast_spawn_eligible\":true,\"owned_globs\":[]}")
+        assert(std.text.contains(e5, "\"ok\":false"))
+        assert(std.text.contains(e5, "\"error\":\"unknown_level\""))
+
+        let e6 = reserve_slot_json("")
+        assert(std.text.contains(e6, "\"ok\":false"))
+        assert(std.text.contains(e6, "\"error\":\"empty_payload\""))
+
+        let e7 = reserve_slot_json("{\"slot\":\"\",\"owned_globs\":[],\"active_reservations\":[]}")
+        assert(std.text.contains(e7, "\"ok\":false"))
+        assert(std.text.contains(e7, "\"error\":\"empty_slot\""))
+
+        let e8 = check_disjoint_wave_json("   ")
+        assert(std.text.contains(e8, "\"ok\":false"))
+        assert(std.text.contains(e8, "\"error\":\"empty_payload\""))
+
+        let e9 = check_disjoint_wave_json("{\"tasks\":\"unexpected_string\"}")
+        assert(std.text.contains(e9, "\"ok\":false"))
+        assert(std.text.contains(e9, "\"error\":\"invalid_json\""))
+
+        let e10 = arbitrate_fast_spawn_json("{\"slot\":\"L3\",\"level\":\"BOGUS\",\"daemon_alive\":true,\"pool_available\":false,\"worktree_ready\":false,\"allow_synthetic\":false,\"fast_spawn_enabled\":true}")
+        assert(std.text.contains(e10, "\"ok\":false"))
+        assert(std.text.contains(e10, "\"error\":\"unknown_level\""))
+    }
+}

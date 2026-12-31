@@ -201,7 +201,21 @@ pub fn route_launch_struct(input: RouteLaunchInput) -> RouteLaunchResponse needs
     }
 }
 
+priv fn is_valid_level(level: str) -> bool needs {} {
+    let norm = level.trim()
+    norm == "L0" || norm == "l0"
+        || norm == "L1" || norm == "l1"
+        || norm == "L2" || norm == "l2"
+        || norm == "L3" || norm == "l3"
+}
+
 pub fn route_launch_json(raw_json: str) -> str needs { std.sys.Clock } {
+    if (raw_json.trim().is_empty()) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "empty_payload",
+        })
+    }
     let input = std.json.decode<RouteLaunchInput>(raw_json) catch {
         std.json.Bad { .. } => {
             return std.json.encode(ErrorResponse {
@@ -209,6 +223,18 @@ pub fn route_launch_json(raw_json: str) -> str needs { std.sys.Clock } {
                 error: "invalid_json",
             })
         }
+    }
+    if (input.slot.trim().is_empty()) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "empty_slot",
+        })
+    }
+    if (!is_valid_level(input.level)) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "unknown_level",
+        })
     }
     std.json.encode(route_launch_struct(input))
 }
@@ -252,6 +278,12 @@ pub fn reserve_slot_struct(input: ReserveSlotInput) -> ReserveSlotResponse needs
 }
 
 pub fn reserve_slot_json(raw_json: str) -> str needs { std.sys.Clock } {
+    if (raw_json.trim().is_empty()) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "empty_payload",
+        })
+    }
     let input = std.json.decode<ReserveSlotInput>(raw_json) catch {
         std.json.Bad { .. } => {
             return std.json.encode(ErrorResponse {
@@ -259,6 +291,12 @@ pub fn reserve_slot_json(raw_json: str) -> str needs { std.sys.Clock } {
                 error: "invalid_json",
             })
         }
+    }
+    if (input.slot.trim().is_empty()) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "empty_slot",
+        })
     }
     std.json.encode(reserve_slot_struct(input))
 }
@@ -308,6 +346,12 @@ pub fn check_disjoint_wave_struct(input: CheckDisjointWaveInput) -> CheckDisjoin
 }
 
 pub fn check_disjoint_wave_json(raw_json: str) -> str needs { std.sys.Clock } {
+    if (raw_json.trim().is_empty()) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "empty_payload",
+        })
+    }
     let input = std.json.decode<CheckDisjointWaveInput>(raw_json) catch {
         std.json.Bad { .. } => {
             return std.json.encode(ErrorResponse {
@@ -356,6 +400,12 @@ pub fn arbitrate_fast_spawn_struct(input: ArbitrateFastSpawnInput) -> ArbitrateF
 }
 
 pub fn arbitrate_fast_spawn_json(raw_json: str) -> str needs { std.sys.Clock } {
+    if (raw_json.trim().is_empty()) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "empty_payload",
+        })
+    }
     let input = std.json.decode<ArbitrateFastSpawnInput>(raw_json) catch {
         std.json.Bad { .. } => {
             return std.json.encode(ErrorResponse {
@@ -363,6 +413,18 @@ pub fn arbitrate_fast_spawn_json(raw_json: str) -> str needs { std.sys.Clock } {
                 error: "invalid_json",
             })
         }
+    }
+    if (input.slot.trim().is_empty()) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "empty_slot",
+        })
+    }
+    if (!is_valid_level(input.level)) {
+        return std.json.encode(ErrorResponse {
+            ok: false,
+            error: "unknown_level",
+        })
     }
     std.json.encode(arbitrate_fast_spawn_struct(input))
 }

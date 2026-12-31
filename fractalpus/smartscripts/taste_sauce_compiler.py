@@ -481,6 +481,21 @@ def classify_step_via_jev_s1(
     allow_offline_fallback: bool = True,
 ) -> JevStepClassification:
     """Classify a trajectory step via Jev S1 7-Noul pack (fail-closed against calcification)."""
+    if not isinstance(step, Mapping):
+        fallback_pack = build_flattening_realm_pack(
+            asked=str(asked or "Classify trajectory step without calcifying judgment").strip(),
+            plan="invalid_step_payload",
+            rulings=[],
+        )
+        return JevStepClassification(
+            step_class="taste_checkpoint",
+            source="s0_offline_fallback",
+            decision="escalate",
+            reason="invalid_step_payload",
+            noul_pack=fallback_pack,
+            flagged_nouls=(),
+            uncertain_nouls=(),
+        )
     redacted_step = _redact_value(dict(step))
     cmd = _redact_secrets(
         str(step.get("command") or step.get("cmd") or step.get("action") or "")
@@ -493,9 +508,12 @@ def classify_step_via_jev_s1(
     effective_asked = _redact_secrets(
         str(asked or desc or cmd or "Classify trajectory step without calcifying judgment")
     ).strip()
-    rulings_list = _redact_value(
-        [rulings] if isinstance(rulings, (str, bytes)) else list(rulings)
-    )
+    if isinstance(rulings, (str, bytes)):
+        rulings_list = _redact_value([rulings])
+    elif isinstance(rulings, Sequence) and not isinstance(rulings, Mapping):
+        rulings_list = _redact_value(list(rulings))
+    else:
+        rulings_list = []
 
     noul_pack = build_flattening_realm_pack(
         asked=effective_asked,
@@ -829,6 +847,36 @@ def compile_taste_sauce_trajectory(
     check + ``DeepSeek S2`` synthesis checkpoint instead of calcifying it into
     a fixed shell rule.
     """
+    if not isinstance(trajectory, Mapping):
+        compiled_dag: dict[str, Any] = {
+            "schema_version": "smartscript.v2",
+            "trajectory_id": "invalid_trajectory",
+            "nodes": [],
+            "prep_s0_count": 0,
+            "taste_checkpoint_count": 0,
+        }
+        dag_sha256 = hashlib.sha256(
+            json.dumps(compiled_dag, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        decision_effect = _build_decision_effect(
+            decision="escalate",
+            prep_s0_count=0,
+            taste_checkpoint_count=0,
+            dag_sha256=dag_sha256,
+        )
+        return {
+            "trajectory_id": "invalid_trajectory",
+            "decision": "escalate",
+            "outcome": "escalate",
+            "reason": "invalid_trajectory_payload",
+            "prep_steps": [],
+            "taste_checkpoints": [],
+            "calcification_prevented_count": 0,
+            "compiled_smartscript": compiled_dag,
+            "dag_sha256": dag_sha256,
+            "decision_effect": decision_effect,
+            "classification_sources": [],
+        }
     traj_id = _redact_secrets(
         str(trajectory.get("trajectory_id") or trajectory.get("id") or "trajectory")
     )
@@ -836,9 +884,12 @@ def compile_taste_sauce_trajectory(
         str(trajectory.get("asked") or trajectory.get("goal") or traj_id)
     )
     raw_rulings = trajectory.get("rulings") or ()
-    rulings = _redact_value(
-        [raw_rulings] if isinstance(raw_rulings, (str, bytes)) else list(raw_rulings)
-    )
+    if isinstance(raw_rulings, (str, bytes)):
+        rulings = _redact_value([raw_rulings])
+    elif isinstance(raw_rulings, Sequence) and not isinstance(raw_rulings, Mapping):
+        rulings = _redact_value(list(raw_rulings))
+    else:
+        rulings = []
     raw_steps = trajectory.get("steps")
     steps_invalid = False
     dropped_steps_count = 0
@@ -944,6 +995,9 @@ def compile_taste_sauce_trajectory(
     elif dropped_steps_count > 0:
         decision = "escalate"
         reason = f"malformed_step_entries:{dropped_steps_count}"
+    elif not steps:
+        decision = "escalate"
+        reason = "empty_trajectory_steps"
     elif judge_fn is None:
         decision = "escalate"
         reason = "no_judge_fail_closed"
@@ -1052,11 +1106,16 @@ def scan_and_compile_taste_sauce(
     skipped_malformed_lines = 0
     read_errors: list[str] = []
     if trajectories is not None:
-        for traj in trajectories:
-            if isinstance(traj, Mapping):
-                loaded.append(traj)
-            else:
-                skipped_malformed_lines += 1
+        if isinstance(trajectories, (str, bytes, Mapping)) or not isinstance(
+            trajectories, Sequence
+        ):
+            read_errors.append(f"invalid_trajectories_type:{type(trajectories).__name__}")
+        else:
+            for traj in trajectories:
+                if isinstance(traj, Mapping):
+                    loaded.append(traj)
+                else:
+                    skipped_malformed_lines += 1
     else:
         candidates: list[Path] = []
         if traces_path is not None:

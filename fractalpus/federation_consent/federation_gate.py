@@ -121,26 +121,47 @@ def _resolve_federation_dir(federation_dir: str | Path | None) -> Path:
     return Path.home() / DEFAULT_FEDERATION_DIR_REL
 
 
+def _safe_allowed_peer_refs(raw_allowed: Any) -> set[str]:
+    """Return canonicalized peer repo refs from a valid iterable of non-empty strings."""
+    if not isinstance(raw_allowed, (list, tuple, set, frozenset)):
+        return set()
+    refs: set[str] = set()
+    for entry in raw_allowed:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        canon = canonicalize_repo_ref(entry)
+        if canon:
+            refs.add(canon)
+    return refs
+
+
 def _check_consent_and_peer(
     record: ConsentRecord,
     peer_repo: str | Path | None,
 ) -> tuple[bool, str]:
     """Fail-closed consent, airgap, and peer allowlist check."""
+    if record is None or not isinstance(record, ConsentRecord):
+        return False, "consent_missing"
+
     if record.source == "airgap_override":
         return False, "airgap_blocked"
 
-    if record.consent_state != "granted" or not record.enabled:
-        return False, f"consent_{record.consent_state}"
+    if (
+        not isinstance(record.consent_state, str)
+        or record.consent_state != "granted"
+        or record.enabled is not True
+    ):
+        state = record.consent_state if isinstance(record.consent_state, str) else "invalid"
+        return False, f"consent_{state}"
+
+    if not isinstance(record.scope, str) or not record.scope.strip():
+        return False, "invalid_consent_scope"
 
     if record.scope == "selected_peer_repos":
         if peer_repo is None or not str(peer_repo).strip():
             return False, "peer_not_allowlisted"
         peer_ref = canonicalize_repo_ref(peer_repo)
-        allowed = {
-            canonicalize_repo_ref(entry)
-            for entry in record.allowed_peer_repos
-            if str(entry).strip()
-        }
+        allowed = _safe_allowed_peer_refs(record.allowed_peer_repos)
         if not peer_ref or peer_ref not in allowed:
             return False, "peer_not_allowlisted"
 
@@ -449,13 +470,11 @@ class ConsentGatedFederation:
                 latency_ms=_elapsed_ms(t0),
             )
 
-        enforce_producer_allowlist = record.scope == "selected_peer_repos"
+        enforce_producer_allowlist = (
+            isinstance(record, ConsentRecord) and record.scope == "selected_peer_repos"
+        )
         allowed_peer_repos = (
-            {
-                canon
-                for peer in record.allowed_peer_repos
-                if (canon := canonicalize_repo_ref(peer))
-            }
+            _safe_allowed_peer_refs(record.allowed_peer_repos)
             if enforce_producer_allowlist
             else set()
         )

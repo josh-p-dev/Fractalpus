@@ -5,15 +5,16 @@ Pure Python 3.10+ standard library only, ``python -I`` safe, zero network calls.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import getpass
 import hashlib
 import json
+import math
 import os
 import re
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.merkle_provenance.ledger import (
@@ -230,12 +231,17 @@ def _canonical_json_bytes(obj: Any) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
 
 
 def _normalize_for_hash(value: Any) -> Any:
     """Make arbitrary Python objects deterministically JSON-serializable for hashing."""
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return {"__non_finite_float__": repr(value)}
         return value
     if isinstance(value, (bytes, bytearray)):
         return {"__bytes_sha256__": hashlib.sha256(bytes(value)).hexdigest()}
@@ -300,8 +306,8 @@ def _detect_active_os_usernames() -> tuple[str, ...]:
         gu = getpass.getuser()
         if gu:
             names.add(gu)
-    except Exception:
-        pass
+    except (OSError, KeyError):
+        names.update()
     for env_key in ("USERNAME", "USER"):
         val = os.environ.get(env_key, "").strip()
         if val:
@@ -528,8 +534,13 @@ def build_federation_capsule(
         raise ValueError("title must be a non-empty string")
     if not isinstance(payload, Mapping):
         raise TypeError(f"payload must be a Mapping, got {type(payload).__name__}")
-    if isinstance(tags, (str, bytes)):
+    if isinstance(tags, (str, bytes, bytearray)) or not isinstance(tags, Sequence):
         raise TypeError("tags must be a sequence of strings, not str/bytes")
+    normalized_tags: list[str] = []
+    for t in tags:
+        if not isinstance(t, str) or not t.strip():
+            raise ValueError("tags entries must be non-empty strings")
+        normalized_tags.append(t)
     if created_utc is not None:
         if not isinstance(created_utc, str) or not created_utc.strip():
             raise ValueError("created_utc must be a non-empty string when provided")
@@ -543,7 +554,7 @@ def build_federation_capsule(
         "kind": kind,
         "producer_repo_slug": producer_repo_slug,
         "title": title,
-        "tags": [str(t) for t in tags],
+        "tags": normalized_tags,
         "payload": dict(payload),
     }
     raw_core = _canonical_json_bytes(core)
@@ -584,13 +595,14 @@ def verify_federation_capsule(
     if missing:
         return False, f"missing_fields:{','.join(missing)}", report
 
-    extra_fields = sorted(str(k) for k in capsule.keys() if k not in _REQUIRED_CAPSULE_FIELDS)
+    extra_fields = sorted(str(k) for k in capsule if k not in _REQUIRED_CAPSULE_FIELDS)
     if extra_fields:
         if "proof" in extra_fields:
             return False, "top_level_proof_not_hashed", report
         return False, f"unexpected_unhashed_fields:{','.join(extra_fields)}", report
 
-    if capsule.get("schema_version") != SCHEMA_VERSION:
+    schema_version = capsule.get("schema_version")
+    if not isinstance(schema_version, str) or schema_version != SCHEMA_VERSION:
         return False, "invalid_schema_version", report
 
     kind = capsule.get("kind")
@@ -603,7 +615,9 @@ def verify_federation_capsule(
             return False, f"invalid_field:{str_field}", report
 
     tags = capsule.get("tags")
-    if not isinstance(tags, (list, tuple)) or not all(isinstance(t, str) for t in tags):
+    if not isinstance(tags, (list, tuple)) or not all(
+        isinstance(t, str) and t.strip() for t in tags
+    ):
         return False, "invalid_field:tags", report
 
     payload = capsule.get("payload")

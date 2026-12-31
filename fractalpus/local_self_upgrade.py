@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Sequence
+import zipfile
 
 from fractalpus.hook_isolation_canary import (
     audit_hooks_pure_stdlib,
@@ -40,10 +41,14 @@ from fractalpus.plugin_recovery import (
     quarantine_and_restore,
     staging_path,
 )
-from fractalpus.subprocess_utils import build_powershell_command
+from fractalpus.subprocess_utils import (
+    build_powershell_command,
+    windows_silent_subprocess_kwargs,
+)
 
 _NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 _SCHEMA_VERSION = "1.0"
+_WHEEL_INSTALL_META_FILENAME = ".fractalpus_wheel_meta.json"
 _RECEIPT_REL_PATH = Path(".ops") / "rsi" / "host_upgrade_receipts.jsonl"
 _WHEEL_CACHE_REL_PATH = Path(".ops") / "cache" / "wheels"
 _BUS_INBOX_REL_PATH = Path(".ops") / "bus_inbox"
@@ -596,8 +601,8 @@ def build_wheel_once(
             text=True,
             timeout=timeout,
             shell=False,
-            creationflags=_NO_WINDOW_FLAGS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     elapsed_s = round(time.perf_counter() - t0, 3)
     if proc.returncode != 0:
@@ -750,13 +755,46 @@ def discover_local_python_interpreters(
     return discovered
 
 
+def _is_local_tree_newer_than_wheel(repo_root: Path, wheel_path: Path) -> bool:
+    """Return True if local source files are newer than ``wheel_path`` (or on ``OSError``)."""
+    try:
+        wheel_mtime_ns = wheel_path.stat().st_mtime_ns
+    except OSError:
+        return True
+    for meta_name in ("pyproject.toml", "plugin.json"):
+        meta_path = repo_root / meta_name
+        if meta_path.is_file():
+            try:
+                if meta_path.stat().st_mtime_ns > wheel_mtime_ns:
+                    return True
+            except OSError:
+                return True
+    pkg_dir = repo_root / "fractalpus"
+    if pkg_dir.is_dir():
+        try:
+            for dirpath, dirnames, filenames in os.walk(pkg_dir):
+                dirnames[:] = [d for d in dirnames if d not in _PLUGIN_COPY_EXCLUDES]
+                for fname in filenames:
+                    if not fname.endswith(".py"):
+                        continue
+                    fpath = Path(dirpath) / fname
+                    if fpath.stat().st_mtime_ns > wheel_mtime_ns:
+                        return True
+        except OSError:
+            return True
+    return False
+
+
 def _read_cached_wheel_info(
     repo_root: Path,
     *,
     merge_commit_sha: str,
     version: str,
+    dirty: bool = False,
 ) -> dict[str, Any] | None:
     """Return cached wheel metadata when HEAD SHA + version match a prior verified build."""
+    if dirty or not str(merge_commit_sha or "").strip():
+        return None
     cache_dir = repo_root / _WHEEL_CACHE_REL_PATH
     if not cache_dir.is_dir():
         return None
@@ -776,6 +814,8 @@ def _read_cached_wheel_info(
             continue
         if not (isinstance(row, dict) and row.get("ok") is True):
             continue
+        if row.get("dirty_checkout") is True:
+            continue
         if str(row.get("merge_commit_sha") or "").strip() != merge_commit_sha:
             continue
         if str(row.get("version") or "").strip() != version:
@@ -792,6 +832,8 @@ def _read_cached_wheel_info(
     if not cand.is_file():
         return None
     if _sha256_file(cand) != matched_sha256:
+        return None
+    if _is_local_tree_newer_than_wheel(repo_root, cand):
         return None
     return {
         "wheel_path": cand,
@@ -973,6 +1015,93 @@ def emit_self_upgrade_activated_event(
     return {"event_path": str(event_path), "event_id": event_id, "payload": payload}
 
 
+_WHEEL_CANONICAL_VERIFY_MEMBERS: tuple[str, ...] = (
+    "fractalpus/__init__.py",
+    "fractalpus/local_self_upgrade.py",
+    "fractalpus/upgrade_cells/local_main_sync.py",
+    "fractalpus/commands/upgrade_cmd.py",
+)
+
+_POST_INSTALL_VERIFY_SNIPPET = (
+    "import hashlib, importlib.metadata, importlib.util, json, os, site, sys, sysconfig\n"
+    "check_files = json.loads(sys.argv[1]) if len(sys.argv) > 1 else []\n"
+    "import fractalpus\n"
+    "ver = str(getattr(fractalpus, '__version__', '') or '').strip()\n"
+    "if not ver:\n"
+    "    try:\n"
+    "        ver = str(importlib.metadata.version('fractalpus') or '').strip()\n"
+    "    except Exception:\n"
+    "        ver = ''\n"
+    "origin = getattr(fractalpus, '__file__', None)\n"
+    "if not origin:\n"
+    "    spec = importlib.util.find_spec('fractalpus')\n"
+    "    origin = getattr(spec, 'origin', None) if spec is not None else None\n"
+    "pkg_loc = os.path.realpath(str(origin)) if origin else ''\n"
+    "pkg_dir = os.path.dirname(pkg_loc) if pkg_loc else ''\n"
+    "roots = []\n"
+    "try:\n"
+    "    roots.extend(site.getsitepackages())\n"
+    "except Exception:\n"
+    "    pass\n"
+    "try:\n"
+    "    user_site = site.getusersitepackages()\n"
+    "    if user_site:\n"
+    "        roots.append(user_site)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "for key in ('purelib', 'platlib'):\n"
+    "    try:\n"
+    "        p = sysconfig.get_path(key)\n"
+    "        if p:\n"
+    "            roots.append(p)\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "norm_loc = os.path.normcase(pkg_loc)\n"
+    "is_site = ('site-packages' in norm_loc or 'dist-packages' in norm_loc)\n"
+    "if not is_site and pkg_loc:\n"
+    "    for r in roots:\n"
+    "        nr = os.path.normcase(os.path.realpath(r))\n"
+    "        if nr and (norm_loc == nr or norm_loc.startswith(nr + os.sep)):\n"
+    "            is_site = True\n"
+    "            break\n"
+    "digests = {}\n"
+    "for rel in check_files:\n"
+    "    fpath = os.path.join(pkg_dir, *rel.split('/')) if pkg_dir else ''\n"
+    "    if fpath and os.path.isfile(fpath):\n"
+    "        h = hashlib.sha256()\n"
+    "        with open(fpath, 'rb') as fh:\n"
+    "            for chunk in iter(lambda: fh.read(65536), b''):\n"
+    "                h.update(chunk)\n"
+    "        digests[rel] = h.hexdigest().lower()\n"
+    "    else:\n"
+    "        digests[rel] = None\n"
+    "print(json.dumps({'version': ver, 'package_location': pkg_loc, 'package_dir': pkg_dir, 'is_site_packages': is_site, 'digests': digests}))\n"
+)
+
+
+def _extract_wheel_verification_digests(whl: Path) -> dict[str, str]:
+    """Return ``{rel_inside_fractalpus_pkg: sha256_hex}`` for key Python files inside ``whl``."""
+    digests: dict[str, str] = {}
+    try:
+        with zipfile.ZipFile(whl, "r") as zf:
+            names = set(zf.namelist())
+            targets = [m for m in _WHEEL_CANONICAL_VERIFY_MEMBERS if m in names]
+            if not targets:
+                targets = sorted(
+                    n
+                    for n in names
+                    if n.startswith("fractalpus/") and n.endswith(".py") and not n.endswith("/")
+                )[:8]
+            for member in targets:
+                rel = member[len("fractalpus/") :]
+                if not rel:
+                    continue
+                digests[rel] = hashlib.sha256(zf.read(member)).hexdigest().lower()
+    except (OSError, zipfile.BadZipFile, KeyError):
+        return {}
+    return digests
+
+
 def _install_single_wheel_and_verify(
     exe: str,
     whl: Path,
@@ -980,11 +1109,22 @@ def _install_single_wheel_and_verify(
     clean_env: dict[str, str],
     norm_expected: str,
     timeout: float,
+    *,
+    expected_commit_sha: str | None = None,
+    expected_wheel_sha256: str = "",
+    expected_digests: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    digests_to_check = dict(expected_digests or {})
+    check_files = sorted(digests_to_check.keys())
     row: dict[str, Any] = {
         "interpreter": exe,
         "ok": False,
         "version": "",
+        "is_site_packages": False,
+        "package_location": "",
+        "commit_sha": expected_commit_sha,
+        "wheel_sha256": expected_wheel_sha256,
+        "verified_files": [],
         "install_rc": None,
         "verify_rc": None,
         "error": None,
@@ -998,8 +1138,8 @@ def _install_single_wheel_and_verify(
             text=True,
             timeout=timeout,
             shell=False,
-            creationflags=_NO_WINDOW_FLAGS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         row["install_rc"] = inst.returncode
         if inst.returncode != 0:
@@ -1007,22 +1147,43 @@ def _install_single_wheel_and_verify(
             return row
 
         ver_proc = subprocess.run(
-            [exe, "-B", "-c", "import fractalpus; print(getattr(fractalpus, '__version__', ''))"],
+            [exe, "-I", "-B", "-c", _POST_INSTALL_VERIFY_SNIPPET, json.dumps(check_files)],
             cwd=tmp_cwd,
             env=clean_env,
             capture_output=True,
             text=True,
             timeout=15.0,
             shell=False,
-            creationflags=_NO_WINDOW_FLAGS,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         row["verify_rc"] = ver_proc.returncode
         if ver_proc.returncode != 0:
             row["error"] = (ver_proc.stderr or ver_proc.stdout or "").strip()[-400:]
             return row
-        imported_ver = ver_proc.stdout.strip()
+        raw_lines = [ln.strip() for ln in (ver_proc.stdout or "").splitlines() if ln.strip()]
+        if not raw_lines:
+            row["error"] = "empty post-install verification output"
+            return row
+        try:
+            probe = json.loads(raw_lines[-1])
+        except (json.JSONDecodeError, ValueError) as exc:
+            row["error"] = f"invalid post-install verification JSON: {exc}"
+            return row
+        if not isinstance(probe, dict):
+            row["error"] = "post-install verification output is not a JSON object"
+            return row
+
+        imported_ver = str(probe.get("version") or "").strip()
+        pkg_loc = str(probe.get("package_location") or "").strip()
+        pkg_dir = str(probe.get("package_dir") or "").strip()
+        is_site_packages = bool(probe.get("is_site_packages"))
+        actual_digests = probe.get("digests") if isinstance(probe.get("digests"), dict) else {}
+
         row["version"] = imported_ver
+        row["package_location"] = pkg_loc
+        row["is_site_packages"] = is_site_packages
+
         if not imported_ver:
             row["error"] = "empty imported fractalpus.__version__"
             return row
@@ -1031,6 +1192,37 @@ def _install_single_wheel_and_verify(
                 f"imported version mismatch: got {imported_ver!r}, expected {norm_expected!r}"
             )
             return row
+        if not is_site_packages:
+            row["error"] = f"imported fractalpus is not from site-packages: {pkg_loc!r}"
+            return row
+
+        for rel, expected_sha in digests_to_check.items():
+            actual_sha = actual_digests.get(rel)
+            if actual_sha is None:
+                row["error"] = f"installed site-packages missing expected wheel file: {rel}"
+                return row
+            if str(actual_sha).lower() != expected_sha:
+                row["error"] = (
+                    f"installed site-packages digest mismatch for {rel}: "
+                    f"got {actual_sha}, expected {expected_sha}"
+                )
+                return row
+
+        if pkg_dir and Path(pkg_dir).is_dir():
+            meta_payload = {
+                "schema_version": _SCHEMA_VERSION,
+                "commit_sha": expected_commit_sha,
+                "version": imported_ver,
+                "wheel_name": whl.name,
+                "wheel_sha256": expected_wheel_sha256,
+                "installed_utc": _utc_now_iso(),
+            }
+            _atomic_write_bytes(
+                Path(pkg_dir) / _WHEEL_INSTALL_META_FILENAME,
+                (json.dumps(meta_payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            )
+
+        row["verified_files"] = check_files
         row["ok"] = True
     except (OSError, subprocess.TimeoutExpired) as exc:
         row["error"] = f"{type(exc).__name__}: {exc}"
@@ -1042,6 +1234,7 @@ def install_wheel_across_interpreters(
     interpreters: Sequence[str | Path],
     *,
     expected_version: str | None = None,
+    expected_commit_sha: str | None = None,
     timeout: float = 120.0,
 ) -> list[dict[str, Any]]:
     """Force-reinstall wheel across all interpreters in parallel and verify import with ``PYTHONPATH=''``."""
@@ -1049,6 +1242,8 @@ def install_wheel_across_interpreters(
     if not whl.is_file():
         raise FileNotFoundError(f"Wheel not found: {whl}")
     norm_expected = str(expected_version or "").strip().lstrip("v") if expected_version is not None else ""
+    expected_wheel_sha256 = _sha256_file(whl)
+    expected_digests = _extract_wheel_verification_digests(whl)
     exe_list = [str(raw_exe) for raw_exe in interpreters]
     if not exe_list:
         return []
@@ -1060,7 +1255,15 @@ def install_wheel_across_interpreters(
         if len(exe_list) == 1:
             return [
                 _install_single_wheel_and_verify(
-                    exe_list[0], whl, tmp_cwd, clean_env, norm_expected, timeout
+                    exe_list[0],
+                    whl,
+                    tmp_cwd,
+                    clean_env,
+                    norm_expected,
+                    timeout,
+                    expected_commit_sha=expected_commit_sha,
+                    expected_wheel_sha256=expected_wheel_sha256,
+                    expected_digests=expected_digests,
                 )
             ]
         # Parallelize across all discovered interpreters (no static invented cap).
@@ -1074,6 +1277,9 @@ def install_wheel_across_interpreters(
                     clean_env,
                     norm_expected,
                     timeout,
+                    expected_commit_sha=expected_commit_sha,
+                    expected_wheel_sha256=expected_wheel_sha256,
+                    expected_digests=expected_digests,
                 )
                 for exe in exe_list
             ]
@@ -2506,6 +2712,7 @@ def run_local_self_upgrade(
                         root,
                         merge_commit_sha=merge_sha,
                         version=version,
+                        dirty=bool(meta.get("dirty")),
                     )
                     if cached_wheel is not None:
                         wheel_info = cached_wheel
@@ -2514,16 +2721,19 @@ def run_local_self_upgrade(
                             wheel_info["wheel_path"],
                             interpreters,
                             expected_version=version,
+                            expected_commit_sha=merge_sha,
                         )
                     else:
                         receipt["wheel_reused"] = False
                         with tempfile.TemporaryDirectory(prefix="fractalpus-local-whl-") as wheel_dir:
                             wheel_info = build_wheel_once(root, wheel_dir, python_exe=interpreters[0])
-                            _cache_built_wheel(root, wheel_info)
+                            if not meta.get("dirty"):
+                                _cache_built_wheel(root, wheel_info)
                             install_results = install_wheel_across_interpreters(
                                 wheel_info["wheel_path"],
                                 interpreters,
                                 expected_version=version,
+                                expected_commit_sha=merge_sha,
                             )
                     receipt["interpreters_verified"] = install_results
                     failed_installs = [r for r in install_results if not r.get("ok")]
@@ -2691,6 +2901,7 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
     raw_repo = getattr(args, "repo_root", None) or getattr(args, "repo", None)
     repo_root = Path(raw_repo).expanduser().resolve() if raw_repo else Path.cwd().resolve()
     plugins_dir = getattr(args, "plugins_dir", None)
+    skip_wheel = bool(getattr(args, "skip_wheel", False))
     skip_native = bool(getattr(args, "skip_native", False))
     rebuild_native = bool(getattr(args, "rebuild_native", False))
     dry_run = bool(getattr(args, "dry_run", False))
@@ -2701,6 +2912,7 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
         receipt = run_local_self_upgrade(
             repo_root,
             plugins_dir=plugins_dir,
+            skip_wheel=skip_wheel,
             skip_native=skip_native,
             rebuild_native=rebuild_native,
             dry_run=dry_run,

@@ -77,12 +77,13 @@ def cmd_fleet_upgrade_verify(args: argparse.Namespace) -> int:
         status = "PASS" if report["ok"] else "FAIL"
         repos = report.get("repos") or []
         converged = report.get("converged_count", 0)
-        total = report.get("total_repos", len(repos))
+        total = report.get("fleet_size", len(repos))
         drifted = report.get("drifted_count", 0)
         nul = report.get("total_nul_files", 0)
         warnings = report.get("total_script_import_warnings", 0)
+        target = report.get("target_version") or "unknown"
         print(
-            f"[fleet-upgrade-verify] {status} | converged={converged}/{total} "
+            f"[fleet-upgrade-verify] {status} | target={target} | converged={converged}/{total} "
             f"| drifted={drifted} | nul={nul} | warnings={warnings}"
         )
         for item in repos:
@@ -90,7 +91,9 @@ def cmd_fleet_upgrade_verify(args: argparse.Namespace) -> int:
             path = item.get("repo") or item.get("path") or "<unknown>"
             version = item.get("wheel_version") or "unknown"
             r_nul = len(item.get("nul_corrupted_files", []))
-            print(f"  - {path}: {r_status} (version={version}, nul={r_nul})")
+            actions = item.get("remediation_actions") or []
+            suffix = f", actions={','.join(actions)}" if actions else ""
+            print(f"  - {path}: {r_status} (version={version}, nul={r_nul}{suffix})")
 
     return 0 if report["ok"] else 1
 

@@ -13,6 +13,7 @@ from typing import Any
 
 from fractalpus.projects.discovery import discover_projects, normalize_workspace_path
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.fleet_upgrade_convergence import normalize_version
 
 MULTI_REPO_HEALTH_SNAPSHOT_SCHEMA_VERSION = "multi_repo_health_snapshot.v1"
 
@@ -482,7 +483,11 @@ def inspect_workspace_health(
 
     observed_version = _detect_workspace_version(workspace_dir)
     entry["observed_version"] = observed_version
-    if expected_version and observed_version and expected_version != observed_version:
+    if (
+        expected_version
+        and observed_version
+        and normalize_version(expected_version) != normalize_version(observed_version)
+    ):
         entry["version_skew"] = True
         has_degraded = True
         _add_issue(
@@ -640,6 +645,7 @@ def collect_multi_repo_health_snapshot(
 
     counts = {"healthy": 0, "degraded": 0, "unhealthy": 0, "missing": 0}
     total_issues = 0
+    version_skew_count = 0
     for ws in workspaces:
         status = str(ws.get("status") or "unhealthy")
         if status in counts:
@@ -647,6 +653,8 @@ def collect_multi_repo_health_snapshot(
         else:
             counts["unhealthy"] += 1
         total_issues += len(ws.get("issues") or [])
+        if ws.get("version_skew"):
+            version_skew_count += 1
 
     if counts["unhealthy"] > 0 or counts["missing"] > 0:
         overall_status = "unhealthy"
@@ -667,6 +675,7 @@ def collect_multi_repo_health_snapshot(
             "degraded": counts["degraded"],
             "unhealthy": counts["unhealthy"],
             "missing": counts["missing"],
+            "version_skew_count": version_skew_count,
             "overall_status": overall_status,
             "total_issues": total_issues,
         },

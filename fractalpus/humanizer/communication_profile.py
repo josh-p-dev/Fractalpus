@@ -128,6 +128,7 @@ class CommunicationProfile:
     preserve_exact_receipts: bool = True
     max_hook_budget_ms: float = 50.0
     enable_llm_escalation: bool = False
+    mobile_scannable: bool = False
     mode: str = "auto"
     source: str = "default"
 
@@ -181,6 +182,9 @@ def _apply_profile_layer(
         touched = True
     if "enable_llm_escalation" in raw_block and isinstance(raw_block["enable_llm_escalation"], bool):
         state["enable_llm_escalation"] = raw_block["enable_llm_escalation"]
+        touched = True
+    if "mobile_scannable" in raw_block and isinstance(raw_block["mobile_scannable"], bool):
+        state["mobile_scannable"] = raw_block["mobile_scannable"]
         touched = True
     raw_mode = raw_block.get("mode")
     if isinstance(raw_mode, str) and raw_mode.strip():
@@ -270,6 +274,7 @@ def load_communication_profile(
         preserve_exact_receipts=bool(state["preserve_exact_receipts"]),
         max_hook_budget_ms=float(state["max_hook_budget_ms"]),
         enable_llm_escalation=bool(state["enable_llm_escalation"]),
+        mobile_scannable=bool(state.get("mobile_scannable", False)),
         mode=str(state.get("mode") or "auto"),
         source=str(state["source"]),
     )
@@ -463,6 +468,55 @@ def _call_openrouter_escalation(prompt: str, system_prompt: str, timeout_s: floa
     return None
 
 
+def format_mobile_scannable(
+    text: str,
+    *,
+    lead_in: str = "",
+    max_bullet_chars: int = 160,
+) -> str:
+    """Format prose into concise mobile-scannable bullets while preserving exact receipts."""
+    raw = (text or "").strip()
+    if not raw:
+        return lead_in.strip()
+
+    chunks: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(("- ", "* ", "• ")):
+            chunks.append(stripped[2:].strip())
+            continue
+        if "|" in stripped and len(stripped.split("|")) >= 2:
+            for part in stripped.split("|"):
+                cleaned = part.strip()
+                if cleaned:
+                    chunks.append(cleaned)
+            continue
+        # Split long multi-sentence lines into scannable bullets without breaking abbreviations/versions
+        if len(stripped) > max_bullet_chars:
+            sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9#`])", stripped)
+            for sent in sentences:
+                s = sent.strip()
+                if s:
+                    chunks.append(s)
+        else:
+            chunks.append(stripped)
+
+    lines: list[str] = []
+    if lead_in.strip():
+        lines.append(lead_in.strip())
+    for chunk in chunks:
+        lines.append(f"- {chunk}")
+    formatted = "\n".join(lines)
+
+    check = verify_locked_receipts(raw, formatted)
+    if not check["preserved"] and check["missing"]:
+        anchor = ", ".join(check["missing"])
+        formatted = f"{formatted}\n- Verified Receipts: {anchor}"
+    return formatted
+
+
 def humanize_with_profile(
     text: str,
     *,
@@ -470,6 +524,7 @@ def humanize_with_profile(
     repo_root: str | Path | None = None,
     mode: str = "auto",
     deterministic: bool | None = None,
+    mobile_scannable: bool | None = None,
     llm_fn: Callable[[str, str], str | None] | None = None,
     jev_fidelity_fn: Callable[[str, str], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
@@ -477,15 +532,20 @@ def humanize_with_profile(
     t0 = time.perf_counter()
     resolved = profile if profile is not None else load_communication_profile(repo_root=repo_root)
     effective_mode = (mode or resolved.mode or "auto").strip().lower()
+    effective_mobile = (
+        bool(mobile_scannable) if mobile_scannable is not None else bool(resolved.mobile_scannable)
+    )
 
     if not resolved.humanize_reports:
+        out_text = format_mobile_scannable(text) if effective_mobile else text
         return {
             "humanized": False,
-            "text": text,
+            "text": out_text,
             "metaphor": resolved.metaphor,
             "audience": resolved.audience,
             "style": resolved.style,
             "mode": effective_mode,
+            "mobile_scannable": effective_mobile,
             "engine": "passthrough",
             "claims_preserved": True,
             "claims_preserved_ratio": 1.0,
@@ -539,6 +599,9 @@ def humanize_with_profile(
             else:
                 fallback_used = True
 
+    if effective_mobile:
+        candidate = format_mobile_scannable(candidate)
+
     if resolved.preserve_exact_receipts:
         check = verify_locked_receipts(text, candidate)
         if not check["preserved"]:
@@ -561,6 +624,7 @@ def humanize_with_profile(
         "audience": resolved.audience,
         "style": resolved.style,
         "mode": effective_mode,
+        "mobile_scannable": effective_mobile,
         "engine": engine,
         "claims_preserved": bool(check["preserved"]),
         "claims_preserved_ratio": float(check["preserved_ratio"]),
@@ -651,6 +715,7 @@ __all__ = [
     "VALID_METAPHORS",
     "VALID_STYLES",
     "extract_locked_receipts",
+    "format_mobile_scannable",
     "get_dyadic_showrunner_personas",
     "humanize_done_or_handoff",
     "humanize_with_profile",

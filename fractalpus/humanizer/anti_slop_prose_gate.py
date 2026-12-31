@@ -11,6 +11,7 @@ from typing import Any
 __all__ = [
     "METAPHOR_FAMILIES",
     "ProseSlopAuditor",
+    "audit_mobile_scannable_prose",
     "audit_prose_slop",
     "audit_s0_leaks_only",
     "audit_source_grounding",
@@ -1278,6 +1279,181 @@ def audit_source_grounding(
         "chapter_recalls": chapter_recalls,
         "jev_grounding_checked": False,
         "jev_invents_unsupported_facts_or_timelines": None,
+        "findings": findings,
+        "reasons": reasons,
+    }
+
+
+_JARGON_LEAK_TERMS: tuple[str, ...] = (
+    "stigmergic",
+    "pheromone",
+    "epistemic tablet",
+    "colmad",
+    "mast-tagged",
+    "blood s0",
+    "jev s1",
+    "s0 gate",
+    "s1 pack",
+    "s2 planner",
+    "orchestrator",
+    "subagent",
+    "worktree",
+    "smartscript",
+    "circuit breaker",
+    "backpressure",
+    "idempotent",
+    "fail-closed",
+)
+
+_JARGON_LEAK_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(term) for term in sorted(_JARGON_LEAK_TERMS, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+
+_INLINE_EXPLANATION_RE = re.compile(
+    r"(?:\([^)]{3,120}\)|\b(?:meaning|means|i\.e\.|e\.g\.|aka|which is|in plain english)\b)",
+    re.IGNORECASE,
+)
+
+_UNANCHORED_HEDGE_RE = re.compile(
+    r"\b(?:"
+    r"maybe|probably|might|could possibly|seems like|appears to|kind of|sort of|"
+    r"somewhat|arguably|perhaps|i think|i guess|should hopefully|pretty much"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CONFIDENCE_ANCHOR_RE = re.compile(
+    r"(?:"
+    r"\b(?:high|medium|low)\s+confidence\b"
+    r"|\b(?:hypothesis|unverified|deduction|estimate|estimated|unit_verified|live_verified|verified)\b"
+    r"|\b(?:exit_code|returncode)=-?\d+\b"
+    r"|#\d+\b"
+    r"|\b\d+(?:\.\d+)?%"
+    r"|\b(?=[\da-f]{7,40}\b)(?:[0-9]+[a-f]|[a-f]+[0-9])[0-9a-f]*\b"
+    r"|\b(?:because|since|measured|observed|receipt)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_LIST_OR_HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s+)")
+
+
+def audit_mobile_scannable_prose(
+    text: str,
+    *,
+    max_paragraph_words: int = 85,
+    max_paragraph_lines: int = 6,
+    max_unanchored_hedges: int = 0,
+    max_jargon_leaks: int = 0,
+) -> dict[str, Any]:
+    """Pure-stdlib audit for jargon leaks, wall-of-text bloat, and unanchored hedging.
+
+    Preserves punchy Founder voice (direct claims with concrete receipts/SHAs/exit codes).
+    """
+    content = text or ""
+    lines = content.splitlines()
+    findings: list[dict[str, Any]] = []
+
+    jargon_leak_count = 0
+    wall_of_text_count = 0
+    unanchored_hedge_count = 0
+
+    in_fence = False
+    para_lines: list[str] = []
+    para_start_line = 1
+
+    def _flush_paragraph() -> None:
+        nonlocal wall_of_text_count
+        if not para_lines:
+            return
+        para_text = " ".join(part.strip() for part in para_lines if part.strip())
+        word_count = len(_WORD_RE.findall(para_text))
+        line_count = len(para_lines)
+        if word_count > max_paragraph_words or line_count > max_paragraph_lines:
+            wall_of_text_count += 1
+            findings.append(
+                {
+                    "kind": "wall_of_text_bloat",
+                    "line_number": para_start_line,
+                    "snippet": _snippet(para_text),
+                    "detail": (
+                        f"Dense paragraph ({word_count} words, {line_count} lines) exceeds "
+                        f"mobile-scannable bounds ({max_paragraph_words} words / {max_paragraph_lines} lines)."
+                    ),
+                }
+            )
+        para_lines.clear()
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            _flush_paragraph()
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if not stripped:
+            _flush_paragraph()
+            continue
+        if _LIST_OR_HEADING_RE.match(raw_line):
+            _flush_paragraph()
+        else:
+            if not para_lines:
+                para_start_line = line_no
+            para_lines.append(raw_line)
+
+        if not _INLINE_EXPLANATION_RE.search(stripped):
+            seen_terms: set[str] = set()
+            for match in _JARGON_LEAK_RE.finditer(stripped):
+                term = match.group(0).lower()
+                if term in seen_terms:
+                    continue
+                seen_terms.add(term)
+                jargon_leak_count += 1
+                findings.append(
+                    {
+                        "kind": "jargon_leak",
+                        "line_number": line_no,
+                        "snippet": _snippet(stripped),
+                        "detail": f"Unexplained internal jargon term detected: {match.group(0)!r}",
+                    }
+                )
+
+        hedge_match = _UNANCHORED_HEDGE_RE.search(stripped)
+        if hedge_match and not _CONFIDENCE_ANCHOR_RE.search(stripped):
+            unanchored_hedge_count += 1
+            findings.append(
+                {
+                    "kind": "unanchored_hedging",
+                    "line_number": line_no,
+                    "snippet": _snippet(stripped),
+                    "detail": (
+                        f"Unanchored hedge {hedge_match.group(0)!r} without explicit "
+                        "confidence anchor or receipt."
+                    ),
+                }
+            )
+
+    _flush_paragraph()
+
+    reasons: list[str] = []
+    if jargon_leak_count > max_jargon_leaks:
+        reasons.append(f"jargon_leak_count={jargon_leak_count} exceeds max={max_jargon_leaks}")
+    if wall_of_text_count > 0:
+        reasons.append(f"wall_of_text_count={wall_of_text_count} exceeds max=0")
+    if unanchored_hedge_count > max_unanchored_hedges:
+        reasons.append(
+            f"unanchored_hedge_count={unanchored_hedge_count} exceeds max={max_unanchored_hedges}"
+        )
+
+    return {
+        "ok": len(reasons) == 0,
+        "gate": "mobile_scannable_prose",
+        "jargon_leak_count": jargon_leak_count,
+        "wall_of_text_count": wall_of_text_count,
+        "unanchored_hedge_count": unanchored_hedge_count,
+        "total_findings": len(findings),
         "findings": findings,
         "reasons": reasons,
     }

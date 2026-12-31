@@ -939,7 +939,10 @@ def _surviving_code_targets(sp_dir: Path) -> list[Path]:
     _add(pkg_dir)
     if pkg_dir.is_dir():
         try:
-            for root_dir, dirnames, filenames in os.walk(pkg_dir, followlinks=False):
+            for root_dir, dirnames, filenames in os.walk(pkg_dir, topdown=True, followlinks=False):
+                dirnames[:] = [
+                    d for d in dirnames if d not in {"worktrees", ".worktrees", ".git", "__pycache__", "node_modules"}
+                ]
                 root_path = Path(root_dir)
                 for dname in dirnames:
                     dpath = root_path / dname

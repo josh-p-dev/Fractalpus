@@ -120,7 +120,8 @@ def _detect_illegal_tier_launch(
                 "L0_SNIPER_FORBIDDEN",
                 "[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L0 cannot call `launch-sniper` directly "
                 "(L0 spawns ONLY L1s: `L0 -> L1 -> L2 -> L3 -> /swarm`). "
-                "Replace with: `fractalpus bus launch-one --level L1 ...`.",
+                "Replace with: `fractalpus bus launch-one --level L1 ...`."
+                ' Fix (1 line): `fractalpus bus launch-one --level L1 --role builder --slot <slot> --title "<t>" --epic <E> --issue <I> --brief-file <f>` (or batch via `fractalpus bus launch --manifest <MANIFEST.json>`).',
             )
 
         if (
@@ -155,7 +156,8 @@ def _detect_illegal_tier_launch(
                     f"via `{subcmd}` (tier-skipping is forbidden). "
                     "Replace with: `fractalpus bus launch-one --level L1 ...` "
                     "(or `fractalpus bus launch --manifest <MANIFEST.json>` targeting L1; "
-                    "`--level L0` is allowed for shift rotation).",
+                    "`--level L0` is allowed for shift rotation)."
+                    ' Fix (1 line): `fractalpus bus launch-one --level L1 --role builder --slot <slot> --title "<t>" --epic <E> --issue <I> --brief-file <f>` (or batch via `fractalpus bus launch --manifest <MANIFEST.json>`).',
                 )
 
             if caller == "L1":
@@ -165,7 +167,8 @@ def _detect_illegal_tier_launch(
                         f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L1 cannot launch `--level {target_lbl}` "
                         f"via `{subcmd}`. "
                         "Replace with: `fractalpus bus launch-one --level L2 ...` "
-                        "(or `fractalpus bus launch-sniper ...`, or `--level L1` with `rotate-shift`).",
+                        "(or `fractalpus bus launch-sniper ...`, or `--level L1` with `rotate-shift`)."
+                        ' Fix (1 line): `fractalpus bus launch-one --level L2 --role builder --slot <slot> --title "<t>" --epic <E> --issue <I> --brief-file <f>` (or batch via `fractalpus bus launch --manifest <MANIFEST.json>`).',
                     )
                 if target_num == 1 and not is_rotate:
                     return (
@@ -173,7 +176,8 @@ def _detect_illegal_tier_launch(
                         f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L1 cannot launch `--level L1` "
                         f"via `{subcmd}` without `rotate-shift`. "
                         "Replace with: `fractalpus bus launch-one --level L2 ...` "
-                        "(or `fractalpus bus launch-sniper ...`, or pass `rotate-shift` for shift rotation).",
+                        "(or `fractalpus bus launch-sniper ...`, or pass `rotate-shift` for shift rotation)."
+                        ' Fix (1 line): `fractalpus bus launch-one --level L2 --role builder --slot <slot> --title "<t>" --epic <E> --issue <I> --brief-file <f>` (or batch via `fractalpus bus launch --manifest <MANIFEST.json>`).',
                     )
 
             if caller == "L2":
@@ -183,7 +187,8 @@ def _detect_illegal_tier_launch(
                         f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L2 cannot launch `--level {target_lbl}` "
                         f"via `{subcmd}`. "
                         "Replace with: `fractalpus bus launch-one --level L3 ...` "
-                        "(or `fractalpus bus launch-sniper ...`, or `--level L2` with `rotate-shift`).",
+                        "(or `fractalpus bus launch-sniper ...`, or `--level L2` with `rotate-shift`)."
+                        ' Fix (1 line): `fractalpus bus launch-one --level L3 --role builder --slot <slot> --title "<t>" --epic <E> --issue <I> --brief-file <f>` (or batch via `fractalpus bus launch --manifest <MANIFEST.json>`).',
                     )
                 if target_num == 2 and not is_rotate:
                     return (
@@ -191,7 +196,8 @@ def _detect_illegal_tier_launch(
                         f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L2 cannot launch `--level L2` "
                         f"via `{subcmd}` without `rotate-shift`. "
                         "Replace with: `fractalpus bus launch-one --level L3 ...` "
-                        "(or `fractalpus bus launch-sniper ...`, or pass `rotate-shift` for shift rotation).",
+                        "(or `fractalpus bus launch-sniper ...`, or pass `rotate-shift` for shift rotation)."
+                        ' Fix (1 line): `fractalpus bus launch-one --level L3 --role builder --slot <slot> --title "<t>" --epic <E> --issue <I> --brief-file <f>` (or batch via `fractalpus bus launch --manifest <MANIFEST.json>`).',
                     )
 
     return None

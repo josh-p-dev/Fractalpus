@@ -110,10 +110,17 @@ def _record_l0_ops_hit(
 
 def _format_l0_ops_guard(reason: str, *, escalation_level: str, count: int) -> str:
     """Format a 1-line L0 ops-surface redirect to chief_of_staff."""
-    return (
+    msg = (
         f"[L0-OPS GUARD] [{escalation_level.upper()} ({count}x)] `{reason}` belongs to "
         f"`chief_of_staff`; delegate it via `fractalpus bus launch-one --level L1 --role chief_of_staff`."
     )
+    if reason in ("polling loop", "gh pr checks loop"):
+        msg += (
+            " Fix (1 line): end your turn cleanly with zero polling tasks for reactive send_message wakeup, "
+            "or run a single non-polling check `fractalpus bus status` / ensure watchdog via "
+            "`fractalpus autopilot start --background --subsystems heartbeat`."
+        )
+    return msg
 
 
 def l0_ops_guard_decision(
@@ -207,11 +214,18 @@ def _record_l1_exec_hit(session_id: str, state_path: Path | None = None) -> tupl
 
 def _format_l1_execution_guard(reason: str, *, escalation_level: str, count: int) -> str:
     """Format a 1-line L1 execution-surface redirect to parallel L2 lanes or chief_of_staff."""
-    return (
+    msg = (
         f"[L1-EXEC GUARD] [{escalation_level.upper()} ({count}x)] `{reason}` must not run directly at L1; "
         "spawn parallel `--level L2` lanes via `fractalpus bus launch --manifest <MANIFEST.json>` "
         "(or delegate ops to `chief_of_staff`)."
     )
+    if reason in ("polling loop", "gh pr checks loop"):
+        msg += (
+            " Fix (1 line): end your turn cleanly with zero polling tasks for reactive send_message wakeup, "
+            "or run a single non-polling check `fractalpus bus status` / ensure watchdog via "
+            "`fractalpus autopilot start --background --subsystems heartbeat`."
+        )
+    return msg
 
 
 def l1_execution_guard_decision(

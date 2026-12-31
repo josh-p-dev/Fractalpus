@@ -1,0 +1,476 @@
+"""Adaptive freshness decay and Jev-box confidence scorer for cached visual grounding."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
+DECISION_HIT_FRESH = "hit_fresh"
+DECISION_VERIFY_GEAR1 = "verify_gear1"
+DECISION_EVICT_STALE = "evict_stale"
+
+DEFAULT_SOURCE_WEIGHTS: dict[str, float] = {
+    "jev": 1.0,
+    "uia": 0.92,
+    "som": 0.88,
+}
+
+
+def _clamp01(value: float) -> float:
+    """Clamp a finite numeric value into ``[0.0, 1.0]``."""
+    numeric = float(value)
+    if math.isnan(numeric) or math.isinf(numeric):
+        return 0.0 if math.isnan(numeric) or numeric < 0.0 else 1.0
+    if numeric < 0.0:
+        return 0.0
+    if numeric > 1.0:
+        return 1.0
+    return numeric
+
+
+def _clamp_non_negative_int(value: int) -> int:
+    """Clamp an integer count to ``>= 0``."""
+    return max(0, int(value))
+
+
+def _clamp_non_negative_float(value: float) -> float:
+    """Clamp a float duration or rate to ``>= 0.0``."""
+    numeric = float(value)
+    if math.isnan(numeric) or numeric < 0.0:
+        return 0.0
+    return numeric
+
+
+def compute_region_pixel_delta(
+    before: bytes | bytearray | memoryview,
+    after: bytes | bytearray | memoryview,
+) -> float:
+    """Compute the normalized differing-byte ratio in ``[0.0, 1.0]`` for two raw buffers.
+
+    - Both empty buffers return ``0.0``.
+    - One empty and one non-empty buffer return ``1.0``.
+    - Differing lengths count every extra trailing byte as a mismatch,
+      dividing by ``max(len(before), len(after))``.
+    """
+    b_view = memoryview(before)
+    a_view = memoryview(after)
+    b_len = len(b_view)
+    a_len = len(a_view)
+    if b_len == 0 and a_len == 0:
+        return 0.0
+    if b_len == 0 or a_len == 0:
+        return 1.0
+    total = max(b_len, a_len)
+    overlap = min(b_len, a_len)
+    differing = sum(1 for i in range(overlap) if b_view[i] != a_view[i])
+    differing += abs(b_len - a_len)
+    return _clamp01(differing / total)
+
+
+@dataclass(frozen=True)
+class CachedGroundingEntry:
+    """A cached UI grounding entry scored by the freshness decay policy."""
+
+    entry_id: str
+    label: str
+    base_confidence: float
+    source: str = "jev"
+    cached_at: float = 0.0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "entry_id", str(self.entry_id))
+        object.__setattr__(self, "label", str(self.label))
+        object.__setattr__(self, "base_confidence", _clamp01(self.base_confidence))
+        object.__setattr__(self, "source", str(self.source or "jev").strip().lower())
+        object.__setattr__(self, "cached_at", _clamp_non_negative_float(self.cached_at))
+        if not isinstance(self.metadata, dict):
+            object.__setattr__(self, "metadata", dict(self.metadata))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this grounding entry to a plain JSON-safe dictionary."""
+        return {
+            "entry_id": self.entry_id,
+            "label": self.label,
+            "base_confidence": self.base_confidence,
+            "source": self.source,
+            "cached_at": self.cached_at,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> CachedGroundingEntry:
+        """Construct a ``CachedGroundingEntry`` from a mapping."""
+        metadata_raw = data.get("metadata")
+        metadata = dict(metadata_raw) if isinstance(metadata_raw, Mapping) else {}
+        return cls(
+            entry_id=str(data.get("entry_id", "")),
+            label=str(data.get("label", "")),
+            base_confidence=float(data.get("base_confidence", 0.0)),
+            source=str(data.get("source", "jev")),
+            cached_at=float(data.get("cached_at", 0.0)),
+            metadata=metadata,
+        )
+
+
+@dataclass(frozen=True)
+class FreshnessSignals:
+    """Observed surface and input signals used to decay a cached grounding entry."""
+
+    pixel_delta_magnitude: float = 0.0
+    focus_transitions: int = 0
+    input_mutations: int = 0
+    elapsed_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "pixel_delta_magnitude",
+            _clamp01(self.pixel_delta_magnitude),
+        )
+        object.__setattr__(
+            self,
+            "focus_transitions",
+            _clamp_non_negative_int(self.focus_transitions),
+        )
+        object.__setattr__(
+            self,
+            "input_mutations",
+            _clamp_non_negative_int(self.input_mutations),
+        )
+        if self.elapsed_seconds is not None:
+            object.__setattr__(
+                self,
+                "elapsed_seconds",
+                _clamp_non_negative_float(self.elapsed_seconds),
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize signals to a plain JSON-safe dictionary."""
+        return {
+            "pixel_delta_magnitude": self.pixel_delta_magnitude,
+            "focus_transitions": self.focus_transitions,
+            "input_mutations": self.input_mutations,
+            "elapsed_seconds": self.elapsed_seconds,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> FreshnessSignals:
+        """Construct ``FreshnessSignals`` from a mapping."""
+        elapsed_raw = data.get("elapsed_seconds")
+        elapsed = None if elapsed_raw is None else float(elapsed_raw)
+        return cls(
+            pixel_delta_magnitude=float(data.get("pixel_delta_magnitude", 0.0)),
+            focus_transitions=int(data.get("focus_transitions", 0)),
+            input_mutations=int(data.get("input_mutations", 0)),
+            elapsed_seconds=elapsed,
+        )
+
+
+@dataclass(frozen=True)
+class FreshnessDecision:
+    """Result of evaluating a single cached grounding entry."""
+
+    entry_id: str
+    label: str
+    source: str
+    decision: str
+    effective_confidence: float
+    base_confidence: float
+    source_weight: float
+    age_factor: float
+    pixel_penalty: float
+    focus_penalty: float
+    input_penalty: float
+    elapsed_seconds: float
+    reason: str
+    model_slug: str = MODEL_SLUG_JEV_1_16_0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this decision to a plain JSON-safe dictionary."""
+        return {
+            "entry_id": self.entry_id,
+            "label": self.label,
+            "source": self.source,
+            "decision": self.decision,
+            "effective_confidence": self.effective_confidence,
+            "base_confidence": self.base_confidence,
+            "source_weight": self.source_weight,
+            "age_factor": self.age_factor,
+            "pixel_penalty": self.pixel_penalty,
+            "focus_penalty": self.focus_penalty,
+            "input_penalty": self.input_penalty,
+            "elapsed_seconds": self.elapsed_seconds,
+            "reason": self.reason,
+            "model_slug": self.model_slug,
+        }
+
+
+@dataclass(frozen=True)
+class BatchDecayResult:
+    """Aggregated outcome of evaluating a batch of cached grounding entries."""
+
+    total: int
+    fresh: list[FreshnessDecision]
+    needs_verify: list[FreshnessDecision]
+    evicted: list[FreshnessDecision]
+    eviction_rate: float
+    mean_effective_confidence: float
+    decision_histogram: dict[str, int]
+    decisions: list[FreshnessDecision]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this batch result to a plain JSON-safe dictionary."""
+        return {
+            "total": self.total,
+            "fresh": [d.to_dict() for d in self.fresh],
+            "needs_verify": [d.to_dict() for d in self.needs_verify],
+            "evicted": [d.to_dict() for d in self.evicted],
+            "eviction_rate": self.eviction_rate,
+            "mean_effective_confidence": self.mean_effective_confidence,
+            "decision_histogram": dict(self.decision_histogram),
+            "decisions": [d.to_dict() for d in self.decisions],
+        }
+
+
+@dataclass(frozen=True)
+class FreshnessPolicy:
+    """Adaptive decay policy governing cached grounding confidence."""
+
+    half_life_seconds: float = 30.0
+    pixel_decay_rate: float = 2.0
+    focus_decay_rate: float = 0.35
+    input_decay_rate: float = 0.55
+    fresh_threshold: float = 0.78
+    verify_threshold: float = 0.42
+    pixel_evict_threshold: float = 0.45
+    pixel_verify_threshold: float = 0.02
+    focus_evict_threshold: int = 3
+    input_evict_threshold: int = 2
+    source_weights: dict[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_SOURCE_WEIGHTS)
+    )
+    default_source_weight: float = 0.80
+    model_slug: str = MODEL_SLUG_JEV_1_16_0
+
+    def __post_init__(self) -> None:
+        if self.half_life_seconds <= 0.0:
+            raise ValueError("half_life_seconds must be > 0")
+        object.__setattr__(self, "pixel_decay_rate", _clamp_non_negative_float(self.pixel_decay_rate))
+        object.__setattr__(self, "focus_decay_rate", _clamp_non_negative_float(self.focus_decay_rate))
+        object.__setattr__(self, "input_decay_rate", _clamp_non_negative_float(self.input_decay_rate))
+        object.__setattr__(self, "fresh_threshold", _clamp01(self.fresh_threshold))
+        object.__setattr__(self, "verify_threshold", _clamp01(self.verify_threshold))
+        object.__setattr__(self, "pixel_evict_threshold", _clamp01(self.pixel_evict_threshold))
+        object.__setattr__(self, "pixel_verify_threshold", _clamp01(self.pixel_verify_threshold))
+        object.__setattr__(self, "focus_evict_threshold", _clamp_non_negative_int(self.focus_evict_threshold))
+        object.__setattr__(self, "input_evict_threshold", _clamp_non_negative_int(self.input_evict_threshold))
+        object.__setattr__(self, "default_source_weight", _clamp01(self.default_source_weight))
+        normalized_weights = {
+            str(k).strip().lower(): _clamp01(v) for k, v in self.source_weights.items()
+        }
+        object.__setattr__(self, "source_weights", normalized_weights)
+
+    def resolve_source_weight(self, source: str) -> float:
+        """Return the configured reliability weight for ``source``."""
+        key = str(source or "").strip().lower()
+        return self.source_weights.get(key, self.default_source_weight)
+
+    def evaluate(
+        self,
+        entry: CachedGroundingEntry,
+        signals: FreshnessSignals | None = None,
+        *,
+        now_ts: float | None = None,
+    ) -> FreshnessDecision:
+        """Score a cached grounding entry and return a deterministic 3-outcome decision."""
+        sig = signals if signals is not None else FreshnessSignals()
+        if sig.elapsed_seconds is not None:
+            elapsed = _clamp_non_negative_float(sig.elapsed_seconds)
+        elif now_ts is not None:
+            elapsed = _clamp_non_negative_float(float(now_ts) - entry.cached_at)
+        else:
+            elapsed = 0.0
+
+        source_weight = self.resolve_source_weight(entry.source)
+        age_factor = 0.5 ** (elapsed / self.half_life_seconds)
+
+        pixel_factor = math.exp(-self.pixel_decay_rate * sig.pixel_delta_magnitude)
+        pixel_penalty = _clamp01(1.0 - pixel_factor)
+
+        focus_factor = math.exp(-self.focus_decay_rate * sig.focus_transitions)
+        focus_penalty = _clamp01(1.0 - focus_factor)
+
+        input_factor = math.exp(-self.input_decay_rate * sig.input_mutations)
+        input_penalty = _clamp01(1.0 - input_factor)
+
+        effective_confidence = _clamp01(
+            entry.base_confidence
+            * source_weight
+            * age_factor
+            * (1.0 - pixel_penalty)
+            * (1.0 - focus_penalty)
+            * (1.0 - input_penalty)
+        )
+
+        reasons: list[str] = []
+        if sig.pixel_delta_magnitude >= self.pixel_evict_threshold:
+            reasons.append("pixel_delta_evict_threshold")
+        if sig.focus_transitions >= self.focus_evict_threshold:
+            reasons.append("focus_evict_threshold")
+        if sig.input_mutations >= self.input_evict_threshold:
+            reasons.append("input_evict_threshold")
+        if effective_confidence < self.verify_threshold:
+            reasons.append("below_verify_threshold")
+
+        if reasons:
+            decision = DECISION_EVICT_STALE
+            reason = ",".join(reasons)
+        elif (
+            effective_confidence >= self.fresh_threshold
+            and sig.pixel_delta_magnitude < self.pixel_verify_threshold
+            and sig.focus_transitions == 0
+            and sig.input_mutations == 0
+        ):
+            decision = DECISION_HIT_FRESH
+            reason = "fresh_and_stable"
+        else:
+            decision = DECISION_VERIFY_GEAR1
+            reason_parts: list[str] = []
+            if sig.pixel_delta_magnitude >= self.pixel_verify_threshold:
+                reason_parts.append("pixel_perturbation")
+            if sig.focus_transitions > 0:
+                reason_parts.append("focus_transition")
+            if sig.input_mutations > 0:
+                reason_parts.append("input_mutation")
+            if effective_confidence < self.fresh_threshold:
+                reason_parts.append("below_fresh_threshold")
+            reason = ",".join(reason_parts) if reason_parts else "verify_recommended"
+
+        return FreshnessDecision(
+            entry_id=entry.entry_id,
+            label=entry.label,
+            source=entry.source,
+            decision=decision,
+            effective_confidence=effective_confidence,
+            base_confidence=entry.base_confidence,
+            source_weight=source_weight,
+            age_factor=age_factor,
+            pixel_penalty=pixel_penalty,
+            focus_penalty=focus_penalty,
+            input_penalty=input_penalty,
+            elapsed_seconds=elapsed,
+            reason=reason,
+            model_slug=self.model_slug,
+        )
+
+    def summary(self) -> dict[str, Any]:
+        """Return a JSON-safe summary of this policy's parameters."""
+        return {
+            "half_life_seconds": self.half_life_seconds,
+            "pixel_decay_rate": self.pixel_decay_rate,
+            "focus_decay_rate": self.focus_decay_rate,
+            "input_decay_rate": self.input_decay_rate,
+            "fresh_threshold": self.fresh_threshold,
+            "verify_threshold": self.verify_threshold,
+            "pixel_evict_threshold": self.pixel_evict_threshold,
+            "pixel_verify_threshold": self.pixel_verify_threshold,
+            "focus_evict_threshold": self.focus_evict_threshold,
+            "input_evict_threshold": self.input_evict_threshold,
+            "source_weights": dict(self.source_weights),
+            "default_source_weight": self.default_source_weight,
+            "model_slug": self.model_slug,
+        }
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> FreshnessPolicy:
+        """Construct a ``FreshnessPolicy`` from a partial mapping of overrides."""
+        defaults = cls()
+        source_weights_raw = data.get("source_weights")
+        source_weights = (
+            dict(source_weights_raw)
+            if isinstance(source_weights_raw, Mapping)
+            else dict(defaults.source_weights)
+        )
+        return cls(
+            half_life_seconds=float(data.get("half_life_seconds", defaults.half_life_seconds)),
+            pixel_decay_rate=float(data.get("pixel_decay_rate", defaults.pixel_decay_rate)),
+            focus_decay_rate=float(data.get("focus_decay_rate", defaults.focus_decay_rate)),
+            input_decay_rate=float(data.get("input_decay_rate", defaults.input_decay_rate)),
+            fresh_threshold=float(data.get("fresh_threshold", defaults.fresh_threshold)),
+            verify_threshold=float(data.get("verify_threshold", defaults.verify_threshold)),
+            pixel_evict_threshold=float(
+                data.get("pixel_evict_threshold", defaults.pixel_evict_threshold)
+            ),
+            pixel_verify_threshold=float(
+                data.get("pixel_verify_threshold", defaults.pixel_verify_threshold)
+            ),
+            focus_evict_threshold=int(
+                data.get("focus_evict_threshold", defaults.focus_evict_threshold)
+            ),
+            input_evict_threshold=int(
+                data.get("input_evict_threshold", defaults.input_evict_threshold)
+            ),
+            source_weights=source_weights,
+            default_source_weight=float(
+                data.get("default_source_weight", defaults.default_source_weight)
+            ),
+            model_slug=str(data.get("model_slug", defaults.model_slug)),
+        )
+
+
+def decay_entries(
+    entries: Sequence[CachedGroundingEntry],
+    signals_by_id: Mapping[str, FreshnessSignals] | None = None,
+    *,
+    policy: FreshnessPolicy | None = None,
+    now_ts: float | None = None,
+) -> BatchDecayResult:
+    """Evaluate a sequence of cached grounding entries and partition the outcomes."""
+    active_policy = policy if policy is not None else FreshnessPolicy()
+    signal_map = signals_by_id if signals_by_id is not None else {}
+
+    decisions: list[FreshnessDecision] = []
+    fresh: list[FreshnessDecision] = []
+    needs_verify: list[FreshnessDecision] = []
+    evicted: list[FreshnessDecision] = []
+
+    for entry in entries:
+        decision = active_policy.evaluate(
+            entry,
+            signal_map.get(entry.entry_id),
+            now_ts=now_ts,
+        )
+        decisions.append(decision)
+        if decision.decision == DECISION_HIT_FRESH:
+            fresh.append(decision)
+        elif decision.decision == DECISION_VERIFY_GEAR1:
+            needs_verify.append(decision)
+        else:
+            evicted.append(decision)
+
+    total = len(decisions)
+    eviction_rate = (len(evicted) / total) if total > 0 else 0.0
+    mean_confidence = (
+        sum(d.effective_confidence for d in decisions) / total if total > 0 else 0.0
+    )
+    histogram = {
+        DECISION_HIT_FRESH: len(fresh),
+        DECISION_VERIFY_GEAR1: len(needs_verify),
+        DECISION_EVICT_STALE: len(evicted),
+    }
+
+    return BatchDecayResult(
+        total=total,
+        fresh=fresh,
+        needs_verify=needs_verify,
+        evicted=evicted,
+        eviction_rate=eviction_rate,
+        mean_effective_confidence=mean_confidence,
+        decision_histogram=histogram,
+        decisions=decisions,
+    )

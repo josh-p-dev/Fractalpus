@@ -609,6 +609,18 @@ def _parse_semver_tuple(version_str: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
+def normalize_release_version(version_or_ref: str) -> str:
+    """Return a clean semver string (no leading ``v``) if valid, else ``''``."""
+    cleaned = str(version_or_ref or "").strip().lstrip("vV")
+    if not cleaned:
+        return ""
+    if not _parse_semver_tuple(cleaned):
+        return ""
+    if not all(seg.isdigit() for seg in cleaned.split(".")):
+        return ""
+    return cleaned
+
+
 def _is_auto_upgrade_hook_enabled() -> bool:
     hooks_json = _cli_attr("find_plugin_root", find_plugin_root)() / "hooks" / "hooks.json"
     if not hooks_json.is_file():
@@ -645,6 +657,7 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "verify_all_release_assets_sha256",
     "_fetch_latest_github_release",
     "_parse_semver_tuple",
+    "normalize_release_version",
     "_is_auto_upgrade_hook_enabled",
     "_stamp_installed_hooks_json_python",
 )

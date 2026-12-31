@@ -116,6 +116,54 @@ def is_python_hub_opt_out(python_hub: bool = False) -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def _parse_semver_key(name: str) -> tuple[int, ...] | None:
+    cleaned = str(name or "").strip().lstrip("vV")
+    if not cleaned:
+        return None
+    parts: list[int] = []
+    for seg in cleaned.split("."):
+        if not seg.isdigit():
+            return None
+        parts.append(int(seg))
+    return tuple(parts) if parts else None
+
+
+def _iter_user_config_native_bins(exe_names: tuple[str, ...]) -> list[Path]:
+    """Return existing native daemon binaries under user-config bin root, newest semver first."""
+    env_bin_dir = os.environ.get("FRACTALPUS_NATIVE_BIN_DIR", "").strip()
+    bin_root = (
+        Path(env_bin_dir).expanduser()
+        if env_bin_dir
+        else Path.home() / ".config" / "fractalpus" / "bin"
+    )
+    if not bin_root.is_dir():
+        return []
+
+    versioned: list[tuple[tuple[int, ...], Path]] = []
+    try:
+        for entry in bin_root.iterdir():
+            if not entry.is_dir():
+                continue
+            key = _parse_semver_key(entry.name)
+            if key is not None:
+                versioned.append((key, entry))
+    except OSError:
+        return []
+
+    versioned.sort(key=lambda item: item[0], reverse=True)
+    candidates: list[Path] = []
+    for _key, ver_dir in versioned:
+        for name in exe_names:
+            cand = ver_dir / name
+            if _is_existing_file(cand):
+                candidates.append(cand)
+    for name in exe_names:
+        cand = bin_root / name
+        if _is_existing_file(cand):
+            candidates.append(cand)
+    return candidates
+
+
 def resolve_native_daemon_bin(
     native_bin: str | Path | None = None,
     repo_root: str | Path | None = None,
@@ -126,7 +174,9 @@ def resolve_native_daemon_bin(
     1. Explicit ``native_bin`` argument (fail-closed: returns ``None`` if missing).
     2. ``FRACTALPUS_NATIVE_DAEMON_BIN`` environment variable override.
     3. ``<repo_root>/fractalpus-native/target/release/<bin>``.
-    4. ``PATH`` lookup via ``shutil.which``.
+    4. User-config native bin root (``FRACTALPUS_NATIVE_BIN_DIR`` or
+       ``~/.config/fractalpus/bin``), preferring the newest installed semver subdir.
+    5. ``PATH`` lookup via ``shutil.which``.
     """
     if native_bin is not None:
         candidate = Path(native_bin).expanduser()
@@ -152,6 +202,8 @@ def resolve_native_daemon_bin(
         candidate = release_dir / name
         if _is_existing_file(candidate):
             return candidate
+    for candidate in _iter_user_config_native_bins(exe_names):
+        return candidate
     for name in exe_names:
         found = shutil.which(name)
         if found:
@@ -164,7 +216,7 @@ def resolve_native_daemon_bin(
 def probe_native_hub_run_support(
     binary_path: Path,
     *,
-    timeout_sec: float = 2.0,
+    timeout_sec: float = 5.0,
 ) -> tuple[bool, str | None]:
     """Probe whether ``binary_path`` supports ``autopilot hub-run``."""
     try:
@@ -196,7 +248,7 @@ def select_hub_daemon_engine(
     python_hub: bool = False,
     native_bin: str | Path | None = None,
     repo_root: str | Path | None = None,
-    timeout_sec: float = 2.0,
+    timeout_sec: float = 5.0,
 ) -> dict[str, Any]:
     """Select native Blood daemon vs Python fallback with an explicit receipt."""
     spawn_kwargs = windows_silent_subprocess_kwargs()

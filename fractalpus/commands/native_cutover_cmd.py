@@ -7,10 +7,8 @@ import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.native_cutover.__main__ import (
-    DEFAULT_ACTIVATE_MODE,
-    main as native_cutover_main,
-)
+from fractalpus.native_cutover.__main__ import DEFAULT_ACTIVATE_MODE
+from fractalpus.native_cutover.__main__ import main as native_cutover_main
 
 _SUBCOMMANDS = ("status", "install", "evaluate", "activate", "rollback")
 

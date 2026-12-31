@@ -36,6 +36,7 @@ from fractalpus.commands.cli_cells._upgrade_github_helpers import (
     _pip_install_from_github,
     _resolve_github_ref,
     _resolve_verified_release_wheel_spec,
+    normalize_release_version,
 )
 from fractalpus.commands.cli_cells._upgrade_helpers import (
     MIGRATION_NOTE_V1_2,
@@ -203,6 +204,7 @@ def _resolve_native_install_slots(
     exe_dir = Path(sys.executable).resolve().parent
     candidates.append(exe_dir)
     candidates.append(home / ".local" / "bin")
+    candidates.append(home / ".config" / "fractalpus" / "bin")
 
     if is_win:
         local_app_data_env = os.environ.get("LOCALAPPDATA", "").strip()
@@ -325,6 +327,40 @@ def _upsert_sha256sums_to_slot(dest_dir: Path, entries: dict[str, str]) -> tuple
         return False, f"{type(exc).__name__}: {exc}"
 
 
+def _resolve_user_config_native_bin_root(home_dir: Path | None = None) -> Path:
+    env_root = os.environ.get("FRACTALPUS_NATIVE_BIN_DIR", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    return home / ".config" / "fractalpus" / "bin"
+
+
+def _write_native_cutover_active_pointer(
+    bin_root: Path,
+    version: str,
+    *,
+    installed_paths: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Atomically write ``active.json`` pointer under the user-config native bin root."""
+    clean_ver = normalize_release_version(version)
+    if not clean_ver:
+        return False, "invalid_version"
+    pointer_path = bin_root / "active.json"
+    ver_dir = bin_root / clean_ver
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "active_version": clean_ver,
+        "bin_dir": str(ver_dir),
+        "installed_paths": list(installed_paths or ()),
+    }
+    try:
+        bin_root.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(pointer_path, payload, indent=2, sort_keys=False)
+        return True, str(pointer_path)
+    except OSError as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 def _refresh_native_binary_from_release(
     repo_slug: str,
     ref: str,
@@ -333,6 +369,7 @@ def _refresh_native_binary_from_release(
     plugins_dir: Path | None = None,
     home_dir: Path | None = None,
     extra_slots: list[Path] | None = None,
+    version: str | None = None,
 ) -> dict[str, Any]:
     """Refresh fractalpus-native (and fractalpus-nativew on Windows) from verified release assets; HARD-FAIL on SHA-256 mismatch."""
     if os.environ.get("FRACTALPUS_SKIP_NATIVE_REFRESH", "").strip() == "1":
@@ -475,10 +512,18 @@ def _refresh_native_binary_from_release(
                         "error": f"nativew_binary_sha256_mismatch:{nativew_name}:{ver_w.get('error', 'mismatch')}",
                     }
 
+            clean_version = normalize_release_version(version or ref)
+            user_bin_root = _resolve_user_config_native_bin_root(home_dir=home_dir)
+            ver_extra = list(extra_slots or ())
+            user_ver_dir: Path | None = None
+            if clean_version:
+                user_ver_dir = user_bin_root / clean_version
+                ver_extra.append(user_ver_dir)
+
             slots = _resolve_native_install_slots(
                 plugins_dir=plugins_dir,
                 home_dir=home_dir,
-                extra_slots=extra_slots,
+                extra_slots=ver_extra,
             )
             is_win = sys.platform.lower() == "win32" or os.name == "nt"
             bin_name = "fractalpus-native.exe" if is_win else "fractalpus-native"
@@ -514,6 +559,23 @@ def _refresh_native_binary_from_release(
                     elif not ok_m:
                         slot_errors.append(f"{slot / 'SHA256SUMS.txt'}: {detail_m}")
 
+            active_pointer_path = ""
+            if clean_version and user_ver_dir is not None:
+                ver_installed = [
+                    p
+                    for p in (*installed_paths, *nativew_paths)
+                    if str(Path(p).parent) == str(user_ver_dir)
+                ]
+                ok_ptr, ptr_detail = _write_native_cutover_active_pointer(
+                    user_bin_root,
+                    clean_version,
+                    installed_paths=ver_installed,
+                )
+                if ok_ptr:
+                    active_pointer_path = ptr_detail
+                else:
+                    slot_errors.append(f"{user_bin_root / 'active.json'}: {ptr_detail}")
+
             receipt: dict[str, Any] = {
                 "ok": True,
                 "skipped": False,
@@ -527,6 +589,8 @@ def _refresh_native_binary_from_release(
                 "nativew_asset": nativew_name or "",
                 "nativew_sha256": expected_nativew_sha,
                 "nativew_paths": nativew_paths,
+                "user_config_version_dir": str(user_ver_dir) if user_ver_dir is not None else "",
+                "active_pointer_path": active_pointer_path,
             }
             if sys.platform.lower() == "win32" and not nativew_name:
                 receipt["nativew_warning"] = "nativew_asset_absent_in_release"
@@ -1272,7 +1336,12 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         # Req 4: Refresh fractalpus-native (and fractalpus-nativew on Windows) from verified release assets.
         # Non-fatal if platform asset absent; HARD-FAIL on SHA-256 mismatch (never fail open).
         try:
-            native_rep = _refresh_native_binary_from_release(repo_slug, ref, plugins_dir=plugins_dir)
+            native_rep = _refresh_native_binary_from_release(
+                repo_slug,
+                ref,
+                plugins_dir=plugins_dir,
+                version=installed_version or ref,
+            )
         except TypeError:
             native_rep = _refresh_native_binary_from_release(repo_slug, ref)
         state["native_refresh"] = native_rep

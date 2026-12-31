@@ -272,7 +272,7 @@ def test_launch_sniper_issue_without_epic_sets_epic_and_raw_issue(
         patch.object(lf_real, "_resolve_lane_worktree_pool", return_value=None),
         patch.object(lf_real, "_enforce_prelaunch_disk_guard", return_value=(True, {})),
         patch.object(lf_real, "_provision_sniper_worktree", return_value=None),
-        patch.object(lf_real, "_route_launch_model", return_value=("gemini-4-neon-medium", {})),
+        patch.object(lf_real, "_route_launch_model", return_value=("test-model", {})),
     ):
         ctx = single_prepare.prepare_launch_one_context(args, ob=ob)
 

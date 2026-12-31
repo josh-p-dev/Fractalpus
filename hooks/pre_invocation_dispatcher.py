@@ -133,7 +133,16 @@ def _extract_pre_invocation_prompt_text(payload: dict[str, Any]) -> str:
     """Extract user prompt text from common PreInvocation payload fields."""
     if not isinstance(payload, dict):
         return ""
-    for key in ("prompt", "userPrompt", "user_prompt", "message", "query", "input"):
+    for key in (
+        "lastUserInput",
+        "last_user_input",
+        "prompt",
+        "userPrompt",
+        "user_prompt",
+        "message",
+        "query",
+        "input",
+    ):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -359,9 +368,25 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
         repo_root = _resolve_repo_root(payload)
         cell_out = cells_pkg.discover_and_run_cells(payload, repo_root)
         if isinstance(cell_out, dict):
+            has_prompt_vault_step = any(
+                isinstance(existing, dict)
+                and isinstance(existing.get("systemMessage"), dict)
+                and "[PromptVault]" in str(existing["systemMessage"].get("systemMessage") or "")
+                for existing in inject_steps
+            )
             for step in cell_out.get("injectSteps") or ():
-                if step and step not in inject_steps:
-                    inject_steps.append(step)
+                if not step or step in inject_steps:
+                    continue
+                is_prompt_vault_step = (
+                    isinstance(step, dict)
+                    and isinstance(step.get("systemMessage"), dict)
+                    and "[PromptVault]" in str(step["systemMessage"].get("systemMessage") or "")
+                )
+                if is_prompt_vault_step and has_prompt_vault_step:
+                    continue
+                inject_steps.append(step)
+                if is_prompt_vault_step:
+                    has_prompt_vault_step = True
             for sm in cell_out.get("systemMessage") or ():
                 if isinstance(sm, str) and sm.strip() and sm.strip() not in system_messages:
                     system_messages.append(sm.strip())

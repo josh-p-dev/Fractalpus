@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.4] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering native `@prompt:<Name>` expansion & MCP autocomplete parity, zero-rollback host upgrades across PEP 668 / `uv`-managed Pythons, Ghost Hands Wave 1 anti-app-overfit & zero-CUL drift CI gates, and upgraded README Start Here & dynamic slash command syntax gates (4 merged commits since `v5.21.3`, `a14f2958..2f30254a`).
+
+### Added — Prompts, Ghost Hands CI & Docs
+- **Native `@prompt:<Name>` Expansion & MCP Autocomplete (`#5567`, `#5580`):** Python + Native Blood PreInvocation `@prompt:<Name>` auto-expansion and MCP autocomplete parity.
+- **Ghost Hands Wave 1 (`W1-3`, `#5504`, `#5518`):** Permanent anti-app-overfit and zero-CUL drift CI gates.
+- **README Start Here & Dynamic Slash Command Gate (`#5568`, `#5571`):** Upgraded README Start Here prompts & Slash Commands catalog + dynamic `slash_command_syntax_gate`.
+
+### Fixed — Local Upgrade
+- **Zero-Rollback Host Upgrade (`#5572`, `#5579`):** Skip PEP 668 `EXTERNALLY-MANAGED` and `uv`-managed base Pythons in `fractalpus upgrade --local-main` so default live hot-swap succeeds cleanly across all host Pythons.
+
 ## [5.21.3] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 zero-popup autopilot workers, default live hot-swap upgrades with `WinError 32` neutralization, Ghost Hands Wave 1 legacy CUL naming purge, and CI facade parity & README slash syntax updates (4 merged commits since `v5.21.2`, `d3ec88d5..b61ec387`).

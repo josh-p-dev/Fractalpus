@@ -16,6 +16,7 @@ A domain-agnostic ambition and craft amplifier for any software, engineering, or
 5. **Deep First-Principles Research Before Guessing:** Inspect primary sources, real code, and live runtime behavior before proposing abstractions or fixes.
 6. **Live End-User Verification:** `unit_verified` is never equivalent to `live_verified`. Prove every ambitious claim with real end-to-end execution and command receipts.
 7. **Celebratory, High-Trust Team Spirit:** Hold an uncompromising bar for the work while collaborating with high trust, clarity, and momentum.
+8. **Plain English by Default:** Express ambition upgrades, trade-offs, and live verification results in crisp, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) in user replies unless the user explicitly asks for verbose or debug details.
 
 ## Prompt Vault Integration
 
@@ -52,3 +53,7 @@ Use `fractalpus/skill_prefs/emergent_interview.py` with native `ask_question` (z
 - Fan out disjoint parallel worktrees to build the upgraded plan: [megaswarm](slashCommand;megaswarm)
 - Stress-test the result for hidden flaws or shortcuts: [anti-monkey-paw](slashCommand;anti-monkey-paw)
 - Compose `@prompt:AmbitionMaxx` into a custom prompt pipeline: [pcp](slashCommand;pcp) @prompt:AmbitionMaxx
+
+## Advanced / Power-User Options
+- **Prompt Vault Composition:** Chain `@prompt:AmbitionMaxx` with reusable project prompt packs via [pp](slashCommand;pp) or [pcp](slashCommand;pcp) `@prompt:AmbitionMaxx` for custom frontier-quality workflows.
+- **Custom Acceptance Bars:** Override default verification depth in the emergent interview to require live benchmarks, end-to-end browser checks, or cross-platform smoke receipts.

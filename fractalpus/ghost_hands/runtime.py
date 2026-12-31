@@ -22,6 +22,14 @@ from typing import Any
 from fractalpus.bloodshot_runtime import audit_path as bloodshot_audit_path
 from fractalpus.bloodshot_runtime import dispatch_python as bloodshot_dispatch_python
 from fractalpus.bloodshot_runtime import query_parity as bloodshot_query_parity
+from fractalpus.ghost_hands.browser_farm import (
+    BrowserFarm,
+    HeadroomSnapshot,
+    probe_browser_headroom,
+)
+from fractalpus.ghost_hands.browser_farm import (
+    dispatch_browser_farm as _dispatch_browser_farm,
+)
 from fractalpus.ghost_hands.cerebellum_playbook_compiler import (
     CerebellumPlaybookV1,
     ReplayOutcome,
@@ -65,6 +73,13 @@ from fractalpus.ghost_hands.menu_hotkey_discovery import (
     MenuHotkeyDiscovery,
     MenuTreeSnapshot,
     extract_menu_tree,
+)
+from fractalpus.ghost_hands.mosaic_recorder import (
+    MosaicConfig,
+    MosaicRecorder,
+)
+from fractalpus.ghost_hands.mosaic_recorder import (
+    dispatch_mosaic_recorder as _dispatch_mosaic_recorder,
 )
 from fractalpus.ghost_hands.os_notifier import (
     NotificationReceipt,
@@ -111,6 +126,7 @@ __all__ = [
 
 WIRED_ORGAN_IDS: tuple[str, ...] = (
     "fractalpus.bloodshot_runtime",
+    "fractalpus.ghost_hands.browser_farm",
     "fractalpus.ghost_hands.cerebellum_playbook_compiler",
     "fractalpus.ghost_hands.closed_loop_agent",
     "fractalpus.ghost_hands.continuous_purity_monitor",
@@ -119,6 +135,7 @@ WIRED_ORGAN_IDS: tuple[str, ...] = (
     "fractalpus.ghost_hands.live_fleet_scheduler",
     "fractalpus.ghost_hands.live_headroom_controller",
     "fractalpus.ghost_hands.menu_hotkey_discovery",
+    "fractalpus.ghost_hands.mosaic_recorder",
     "fractalpus.ghost_hands.os_notifier",
     "fractalpus.ghost_hands.platform_matrix_ssrf_guard",
     "fractalpus.ghost_hands.prove_live",
@@ -228,6 +245,8 @@ class GhostHandsRuntime:
         fleet_scheduler: LiveFleetScheduler | None = None,
         headroom_controller: LiveHeadroomController | None = None,
         purity_monitor: ContinuousPurityMonitor | None = None,
+        browser_farm: BrowserFarm | None = None,
+        mosaic_recorder: MosaicRecorder | None = None,
         outcomes_log_path: Path | str | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
@@ -246,6 +265,8 @@ class GhostHandsRuntime:
         self._fleet_scheduler = fleet_scheduler
         self._headroom_controller = headroom_controller
         self._purity_monitor = purity_monitor
+        self._browser_farm = browser_farm
+        self._mosaic_recorder = mosaic_recorder
         if outcomes_log_path is None:
             self.outcomes_log_path = self.repo_root / ".ops" / "ghost_hands_outcomes.jsonl"
         else:
@@ -770,6 +791,50 @@ class GhostHandsRuntime:
         """Run the 4-axis compounding proof benchmark on SharedWorldStateFabric."""
         return run_four_axis_proof(**kwargs)
 
+    # ------------------------------------------------------------------
+    # Isolated browser farm & multi-seat mosaic recorder
+    # ------------------------------------------------------------------
+
+    def get_browser_farm(self) -> BrowserFarm:
+        """Return the runtime's isolated, hardware-only browser farm."""
+        if self._browser_farm is None:
+            self._browser_farm = BrowserFarm(repo_root=self.repo_root)
+        return self._browser_farm
+
+    def probe_browser_farm_headroom(
+        self,
+        *,
+        per_browser_ram_mb: float = 256.0,
+    ) -> HeadroomSnapshot:
+        """Probe live host RAM/CPU headroom for isolated browser farm seats."""
+        return probe_browser_headroom(per_browser_ram_mb=per_browser_ram_mb)
+
+    def dispatch_browser_farm(
+        self,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a browser farm command through the runtime's farm instance."""
+        return _dispatch_browser_farm(action, payload, farm=self.get_browser_farm())
+
+    def get_mosaic_recorder(
+        self,
+        *,
+        config: MosaicConfig | None = None,
+    ) -> MosaicRecorder:
+        """Return the runtime's fail-closed multi-seat mosaic recorder."""
+        if self._mosaic_recorder is None:
+            self._mosaic_recorder = MosaicRecorder(config=config, repo_root=self.repo_root)
+        return self._mosaic_recorder
+
+    def dispatch_mosaic_recorder(
+        self,
+        action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a mosaic recorder command through the runtime's recorder instance."""
+        return _dispatch_mosaic_recorder(action, payload, recorder=self.get_mosaic_recorder())
+
     def status(self) -> dict[str, Any]:
         """Return a structured runtime status snapshot across wired organs."""
         platform_report = self.probe_platform()
@@ -785,6 +850,8 @@ class GhostHandsRuntime:
             "purity_monitor_initialized": self._purity_monitor is not None,
             "fleet_scheduler_initialized": self._fleet_scheduler is not None,
             "headroom_controller_initialized": self._headroom_controller is not None,
+            "browser_farm_initialized": self._browser_farm is not None,
+            "mosaic_recorder_initialized": self._mosaic_recorder is not None,
         }
 
 

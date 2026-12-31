@@ -54,6 +54,11 @@ For each selected or recommended superpower, provide:
 - **Expected outcome** (what it produces or verifies)
 
 ## Guardrails
+- **Plain English by Default:** Speak in crisp, friendly, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) in user replies unless the user explicitly asks for verbose or debug details.
 - **Zero static menus:** Every skill, SmartScript, and `@prompt:` preset shown must come from the live catalog.
 - **No machine-local paths or secrets:** Keep commands portable and relative to the repo root (`.`).
 - **Actionable over verbose:** Lead with the top tailored options and runnable commands.
+
+## Advanced / Power-User Options
+- **Programmatic Catalog Inspection:** Call `build_surface_catalog` directly from Python when integrating capability discovery into custom scripts or dashboards.
+- **Deep Surface Filtering:** Inspect the full JSON output of `python -m fractalpus.capability_discovery --surface-catalog --repo-root .` to audit untouched SmartScripts, `@prompt:` presets, and `.ops/` ledger entries in detail.

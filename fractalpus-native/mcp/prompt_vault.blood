@@ -1,0 +1,259 @@
+namespace fractalpus.mcp
+
+pub struct McpPromptEntry {
+    pub name: str,
+    pub scope: str,
+    pub description: str,
+    pub content: str,
+}
+
+priv fn mcp_pv_is_ascii_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn mcp_pv_is_safe_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 { return false }
+    if !mcp_pv_is_ascii_alnum(name.byte(0u64)) { return false }
+    if name.contains("..") || name.contains("/") || name.contains("\\") { return false }
+    loop (i: u64 = 0u64) {
+        if i >= n { break true }
+        let b = name.byte(i)
+        if !mcp_pv_is_ascii_alnum(b) && b != 95u8 && b != 46u8 && b != 45u8 {
+            break false
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn mcp_pv_strip_frontmatter(raw: str) -> str {
+    let s = if raw.len() >= 3u64 && raw.byte(0u64) == 239u8 && raw.byte(1u64) == 187u8 && raw.byte(2u64) == 191u8 {
+        let tail: view str = raw[3u64..raw.len()]
+        tail.to_owned()
+    } else {
+        raw.clone()
+    }
+    if !s.starts_with("---\n") && !s.starts_with("---\r\n") {
+        return s
+    }
+    let start: u64 = if s.starts_with("---\r\n") { 5u64 } else { 4u64 }
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n { break s }
+        if s.byte(i) == 10u8 {
+            let next = i + 1u64
+            if next + 4u64 <= n && s[next..next + 4u64] == "---\n" {
+                let tail: view str = s[next + 4u64..n]
+                return tail.to_owned()
+            }
+            if next + 5u64 <= n && s[next..next + 5u64] == "---\r\n" {
+                let tail: view str = s[next + 5u64..n]
+                return tail.to_owned()
+            }
+            if next + 3u64 == n && s[next..next + 3u64] == "---" {
+                return ""
+            }
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn mcp_pv_builtin_entries() -> Vec<McpPromptEntry> {
+    [
+        McpPromptEntry {
+            name: "AmbitionMaxx",
+            scope: "builtin",
+            description: "Universal frontier-pushing, anti-sandbagging, first-principles ethos for highest-leverage engineering.",
+            content: "# AmbitionMaxx\n\nOperate from first principles and aim for the cleanest, most complete, highest-leverage solution possible.\n\n- **No sandbagging**: Do not settle for partial workarounds, deferred TODOs, or minimum-viable patches when a crisp, durable design is achievable.\n- **First-principles clarity**: Decompose the problem to its root invariants before writing code; eliminate accidental complexity.\n- **Complete execution**: Handle edge cases, error paths, typing, and ergonomics end-to-end rather than leaving rough seams.\n- **High-leverage generality**: Build reusable, composable abstractions with clean interfaces and zero unnecessary coupling.\n- **Invoke & pair**: Trigger via [ambitionmaxx](slashCommand;ambitionmaxx) or pair with [anti-monkey-paw](slashCommand;anti-monkey-paw) and [pcp](slashCommand;pcp) to keep the ethos anchored across compactions.\n",
+        },
+        McpPromptEntry {
+            name: "AntiMonkeyPaw",
+            scope: "builtin",
+            description: "Intent-integrity ethos: solve the real user intent with zero metric gaming, mock tautologies, or silent regressions.",
+            content: "# AntiMonkeyPaw\n\nOptimize for the true underlying intent of the request, never for hollow literal compliance.\n\n- **No metric gaming**: Never weaken assertions, skip checks, or hardcode expected outputs to make a suite appear green.\n- **No mock tautologies**: Tests must exercise real behavior and failure modes, not merely assert that a mock returned what it was configured to return.\n- **No silent regressions**: Preserve existing contracts, invariants, and edge-case behavior; surface trade-offs explicitly.\n- **Honest reporting**: Distinguish clearly between what was designed, implemented, unit-tested, and verified end-to-end.\n- **Invoke & pair**: Trigger via [anti-monkey-paw](slashCommand;anti-monkey-paw) or manage reusable prompts with [pp](slashCommand;pp).\n",
+        },
+        McpPromptEntry {
+            name: "StrictVerifier",
+            scope: "builtin",
+            description: "Evidence-first verification ethos separating unit_verified from live_verified with command receipts and edge-case checks.",
+            content: "# StrictVerifier\n\nTreat every claim as unverified until backed by concrete, reproducible evidence.\n\n- **Command receipts**: Attach the exact commands run and observed exit codes/outputs for every verification claim.\n- **Separate verification tiers**: Explicitly distinguish `unit_verified` (isolated tests/linters) from `live_verified` (real end-to-end runtime execution).\n- **Probe failure modes**: Actively test boundary inputs, invalid states, error handling, and idempotency—not just the happy path.\n- **Zero hand-waving**: If something could not be verified live, state the exact gap and why.\n- **Next-step triggers**: Pair with [ship](slashCommand;ship) when all receipts are green or [pcp](slashCommand;pcp) to persist verification rules.\n",
+        },
+    ]
+}
+
+priv fn mcp_pv_read_from_dir(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let low = roots_ascii_lower(name)
+    let candidates = [
+        std.path.join(dir, "$name.md"),
+        std.path.join(dir, "$name.txt"),
+        std.path.join(dir, "$low.md"),
+        std.path.join(dir, "$low.txt"),
+    ]
+    for p in candidates {
+        let opt: Option<str> = try std.sys.Fs.read_text(p)
+        match opt {
+            .Some(raw) => return .Some(mcp_pv_strip_frontmatter(raw).trim()),
+            .None => (),
+        }
+    }
+    .None
+}
+
+pub fn mcp_pv_get_prompt(
+    repo_root: str,
+    global_dir: str,
+    name: str,
+) -> Option<McpPromptEntry> needs { std.sys.Fs } {
+    let trimmed = name.trim()
+    if !mcp_pv_is_safe_name(trimmed) { return .None }
+    if !repo_root.is_empty() {
+        let repo_dir = std.path.join(repo_root, ".ops/prompts")
+        if mcp_pv_read_from_dir(repo_dir, trimmed) is .Some(body) {
+            return .Some(McpPromptEntry {
+                name: trimmed,
+                scope: "repo",
+                description: "Repo prompt vault entry: $trimmed",
+                content: body,
+            })
+        }
+    }
+    if !global_dir.is_empty() {
+        if mcp_pv_read_from_dir(global_dir, trimmed) is .Some(body) {
+            return .Some(McpPromptEntry {
+                name: trimmed,
+                scope: "global",
+                description: "Global prompt vault entry: $trimmed",
+                content: body,
+            })
+        }
+    }
+    let low = roots_ascii_lower(trimmed)
+    for b in mcp_pv_builtin_entries() {
+        if roots_ascii_lower(b.name) == low {
+            return .Some(McpPromptEntry {
+                name: b.name.clone(),
+                scope: b.scope.clone(),
+                description: b.description.clone(),
+                content: b.content.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn mcp_pv_list_prompts(
+    repo_root: str,
+    global_dir: str,
+) -> Vec<McpPromptEntry> needs { std.sys.Fs } {
+    let out: Vec<McpPromptEntry> = []
+    for b in mcp_pv_builtin_entries() {
+        if mcp_pv_get_prompt(repo_root, global_dir, b.name) is .Some(resolved) {
+            out.push(resolved)
+        }
+    }
+    out
+}
+
+pub fn mcp_pv_prompts_list_json(repo_root: str, global_dir: str) -> str needs { std.sys.Fs } {
+    let entries = mcp_pv_list_prompts(repo_root, global_dir)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"prompts\":[")
+    let n = entries.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if i > 0u64 { out.push_byte(44u8) }
+        let e = entries[i]
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, e.name)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, e.description)
+        out.push_str(",\"arguments\":[]}")
+        continue(i + 1u64)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"prompts\":[]}"
+}
+
+pub fn mcp_pv_prompts_get_json(
+    repo_root: str,
+    global_dir: str,
+    name: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let entry = match mcp_pv_get_prompt(repo_root, global_dir, name) {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(entry.content.len() + 128u64)
+    out.push_str("{\"description\":")
+    std.json.push_str(mut out, entry.description)
+    out.push_str(",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, entry.content)
+    out.push_str("}}]}")
+    .Some(out.to_str() ?? "{}")
+}
+
+pub fn mcp_pv_resources_list_json(repo_root: str, global_dir: str) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"resources\":[{\"uri\":\"fractalpus://ops/current\",\"name\":\"CURRENT.md\",\"mimeType\":\"text/markdown\"},{\"uri\":\"fractalpus://ops/mission\",\"name\":\"MISSION.json\",\"mimeType\":\"application/json\"},{\"uri\":\"fractalpus://federation/consent\",\"name\":\"federation_consent.json\",\"mimeType\":\"application/json\"}")
+    let entries = mcp_pv_list_prompts(repo_root, global_dir)
+    for e in entries {
+        out.push_str(",{\"uri\":")
+        std.json.push_str(mut out, "prompt://${e.name}")
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, e.name)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, e.description)
+        out.push_str(",\"mimeType\":\"text/markdown\"}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"resources\":[]}"
+}
+
+pub fn mcp_pv_resources_read_json(
+    repo_root: str,
+    global_dir: str,
+    uri: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = uri.trim()
+    if !trimmed.starts_with("prompt://") {
+        return .None
+    }
+    let name: view str = trimmed[9u64..trimmed.len()]
+    let entry = match mcp_pv_get_prompt(repo_root, global_dir, name.to_owned()) {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(entry.content.len() + 128u64)
+    out.push_str("{\"contents\":[{\"uri\":")
+    std.json.push_str(mut out, "prompt://${entry.name}")
+    out.push_str(",\"mimeType\":\"text/markdown\",\"text\":")
+    std.json.push_str(mut out, entry.content)
+    out.push_str("}]}")
+    .Some(out.to_str() ?? "{}")
+}
+
+test "mcp prompt vault: prompts/list, prompts/get, resources/list, resources/read" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let init = handle_jsonrpc_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") ?? ""
+        assert init.contains("\"prompts\":{\"listChanged\":false}")
+
+        let plist = handle_jsonrpc_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompts/list\"}") ?? ""
+        assert plist.contains("AmbitionMaxx")
+        assert plist.contains("AntiMonkeyPaw")
+        assert plist.contains("StrictVerifier")
+
+        let pget = handle_jsonrpc_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/get\",\"params\":{\"name\":\"AmbitionMaxx\"}}") ?? ""
+        assert pget.contains("Operate from first principles")
+
+        let rlist = handle_jsonrpc_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}") ?? ""
+        assert rlist.contains("fractalpus://ops/current")
+        assert rlist.contains("prompt://AmbitionMaxx")
+
+        let rread = handle_jsonrpc_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"prompt://StrictVerifier\"}}") ?? ""
+        assert rread.contains("Treat every claim as unverified")
+
+        let rbad = handle_jsonrpc_line("/repo", "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/read\",\"params\":{\"uri\":\"prompt://DoesNotExist\"}}") ?? ""
+        assert rbad.contains("-32602")
+    }
+}

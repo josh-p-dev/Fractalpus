@@ -479,7 +479,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "hook-pre-invocation" => {
             let fwd: Vec<str> = ["pre-invocation"]
             for i in 1u64..args.len() { fwd.push(args[i].clone()) }
-            fractalpus_hooks.run_cli_args(fwd.view_of())
+            fractalpus_hooks.run_cli_args_with_env(fwd.view_of())
         }
         "bus-s0" => bus_s0.run_cli(tail),
         "bus-comms" | "bus" | "comms" => bus_comms.run_cli_full_args(tail.view_of()),

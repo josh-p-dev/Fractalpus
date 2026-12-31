@@ -4,6 +4,7 @@ pub struct McpSession {
     pub explicit_server_root: str,
     pub env_workspace_root: str,
     pub env_repo_root: str,
+    pub env_prompts_global_dir: str = "",
     pub client_roots: Vec<str>,
     pub client_supports_roots: bool,
     pub pending_roots_req_id: i64,

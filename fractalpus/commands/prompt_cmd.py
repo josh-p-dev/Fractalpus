@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -82,8 +83,32 @@ def register_parser(subparsers: Any) -> Any:
     # save
     p_save = prompt_sub.add_parser("save", help="Save a prompt to the vault.")
     p_save.add_argument("name", help="Prompt name")
+    p_save.add_argument(
+        "positional_text",
+        nargs="?",
+        default=None,
+        metavar="text",
+        help="Optional inline prompt text",
+    )
     p_save.add_argument("--text", default=None, help="Inline prompt text")
-    p_save.add_argument("--file", dest="file_path", default=None, help="Read prompt text from file")
+    p_save.add_argument(
+        "--file",
+        dest="file_path",
+        default=None,
+        help="Read prompt text from file (use '-' for stdin)",
+    )
+    p_save.add_argument(
+        "--stdin",
+        action="store_true",
+        default=False,
+        help="Read prompt text from standard input",
+    )
+    p_save.add_argument(
+        "--raw",
+        action="store_true",
+        default=False,
+        help="Disable auto-invoke normalization of /<cmd> tokens",
+    )
     p_save.add_argument(
         "--scope",
         choices=("repo", "global"),
@@ -126,6 +151,12 @@ def register_parser(subparsers: Any) -> Any:
         "--overwrite",
         action="store_true",
         help="Overwrite existing prompts with the same name",
+    )
+    p_imp.add_argument(
+        "--raw",
+        action="store_true",
+        default=False,
+        help="Disable auto-invoke normalization of /<cmd> tokens",
     )
     _add_vault_args(p_imp)
     p_imp.set_defaults(func=_cmd_import)
@@ -213,16 +244,21 @@ def _cmd_list(args: Any) -> int:
 
 def _cmd_save(args: Any) -> int:
     text = getattr(args, "text", None)
+    positional_text = getattr(args, "positional_text", None)
     file_path = getattr(args, "file_path", None)
-    if text is None and not file_path:
-        msg = "Error: provide either --text or --file when saving a prompt."
+    use_stdin = bool(getattr(args, "stdin", False)) or file_path == "-"
+
+    if not use_stdin and not file_path and text is None and positional_text is None:
+        msg = "Error: provide --text, --file <path>, --stdin, or positional text when saving a prompt."
         if getattr(args, "json_output", False):
             print(json.dumps({"ok": False, "error": msg}, indent=2))
         else:
             print(msg)
         return 1
 
-    if file_path:
+    if use_stdin:
+        content = sys.stdin.read().lstrip("\ufeff")
+    elif file_path:
         src = Path(file_path)
         if not src.is_file():
             msg = f"Error: file not found: {file_path}"
@@ -232,8 +268,10 @@ def _cmd_save(args: Any) -> int:
                 print(msg)
             return 1
         content = src.read_text(encoding="utf-8-sig")
-    else:
+    elif text is not None:
         content = str(text)
+    else:
+        content = str(positional_text)
 
     vault = _build_vault(args)
     entry = vault.save(
@@ -241,12 +279,31 @@ def _cmd_save(args: Any) -> int:
         content,
         scope=getattr(args, "scope", "repo"),
         summary=getattr(args, "summary", "") or "",
+        normalize_auto_invoke=not bool(getattr(args, "raw", False)),
     )
     if getattr(args, "json_output", False):
-        print(json.dumps({"ok": True, "prompt": entry.to_dict()}, indent=2, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "prompt": entry.to_dict(),
+                    "auto_invoke_normalized_count": entry.auto_invoke_normalized_count,
+                    "auto_invoke_commands": list(entry.auto_invoke_commands),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
     else:
         tok = format_token_estimate(entry.tokens)
-        print(f"Saved prompt '{entry.name}' [{entry.scope}] ({tok}) -> {entry.path}")
+        suffix = ""
+        if entry.auto_invoke_normalized_count > 0:
+            cmds = ", ".join(entry.auto_invoke_commands)
+            suffix = (
+                f" — auto-invoked {entry.auto_invoke_normalized_count} "
+                f"slash command(s): {cmds}"
+            )
+        print(f"Saved prompt '{entry.name}' [{entry.scope}] ({tok}) -> {entry.path}{suffix}")
     return 0
 
 
@@ -310,6 +367,7 @@ def _cmd_import(args: Any) -> int:
         args.folder,
         scope=getattr(args, "scope", "repo"),
         overwrite=bool(getattr(args, "overwrite", False)),
+        normalize_auto_invoke=not bool(getattr(args, "raw", False)),
     )
     if getattr(args, "json_output", False):
         print(
@@ -321,6 +379,8 @@ def _cmd_import(args: Any) -> int:
                     "skipped": list(report.skipped),
                     "total_tokens": report.total_tokens,
                     "token_estimate": format_token_estimate(report.total_tokens),
+                    "auto_invoke_normalized_count": report.auto_invoke_normalized_count,
+                    "auto_invoke_commands": list(report.auto_invoke_commands),
                 },
                 indent=2,
                 ensure_ascii=False,
@@ -328,9 +388,16 @@ def _cmd_import(args: Any) -> int:
         )
     else:
         tok = format_token_estimate(report.total_tokens)
+        suffix = ""
+        if report.auto_invoke_normalized_count > 0:
+            cmds = ", ".join(report.auto_invoke_commands)
+            suffix = (
+                f" — auto-invoked {report.auto_invoke_normalized_count} "
+                f"slash command(s): {cmds}"
+            )
         print(
             f"Imported {len(report.imported)} prompt(s) into '{report.scope}' "
-            f"(skipped {len(report.skipped)}, {tok})."
+            f"(skipped {len(report.skipped)}, {tok}).{suffix}"
         )
     return 0
 

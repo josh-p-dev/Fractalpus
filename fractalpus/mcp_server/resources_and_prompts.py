@@ -306,14 +306,70 @@ RESOURCE_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 
-def list_resources() -> list[dict[str, Any]]:
-    """Return the list of read-only MCP resource definitions."""
-    return [dict(item) for item in RESOURCE_DEFINITIONS]
+def _load_prompt_vault(repo_root: Path) -> Any:
+    """Best-effort loader for ``PromptVault(repo_root=...)``."""
+    try:
+        from fractalpus.prompts.vault import PromptVault
+
+        return PromptVault(repo_root=repo_root)
+    except Exception:
+        return None
+
+
+def _strip_prompt_prefix(name: str) -> str:
+    """Strip optional ``@prompt:`` or ``prompt:`` prefix from a prompt name."""
+    cleaned = name.strip()
+    lower = cleaned.lower()
+    if lower.startswith("@prompt:"):
+        return cleaned[8:].strip()
+    if lower.startswith("prompt:"):
+        return cleaned[7:].strip()
+    return cleaned
+
+
+def list_resources(*, repo_root: Path | None = None) -> list[dict[str, Any]]:
+    """Return the list of read-only MCP resource definitions (including PromptVault)."""
+    items = [dict(item) for item in RESOURCE_DEFINITIONS]
+    root = _resolve_repo_root(repo_root)
+    vault = _load_prompt_vault(root)
+    if vault is not None:
+        try:
+            for entry in vault.list_prompts():
+                desc = getattr(entry, "summary", "") or f"PromptVault prompt ({getattr(entry, 'scope', 'vault')})."
+                items.append(
+                    {
+                        "uri": f"prompt://{entry.name}",
+                        "name": entry.name,
+                        "description": sanitize_text(str(desc)),
+                        "mimeType": "text/markdown",
+                    }
+                )
+        except Exception:
+            pass
+    return items
 
 
 def read_resource(uri: str, *, repo_root: Path | None = None) -> dict[str, Any]:
     """Read a read-only MCP resource by URI and return a sanitized MCP response."""
     root = _resolve_repo_root(repo_root)
+
+    if uri.startswith("prompt://"):
+        prompt_name = uri[len("prompt://") :].strip()
+        if not prompt_name:
+            raise MCPResourceError(f"Unknown MCP resource URI: {uri}")
+        vault = _load_prompt_vault(root)
+        entry = vault.get(prompt_name) if vault is not None else None
+        if entry is None:
+            raise MCPResourceError(f"Unknown MCP prompt resource: {uri}")
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": sanitize_text(str(getattr(entry, "content", "") or "")),
+                }
+            ]
+        }
 
     if uri == "fractalpus://status":
         ops_dir = root / ".ops"
@@ -415,9 +471,25 @@ PROMPT_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 
-def list_prompts() -> list[dict[str, Any]]:
-    """Return the list of reusable MCP prompt definitions."""
-    return [dict(item) for item in PROMPT_DEFINITIONS]
+def list_prompts(*, repo_root: Path | None = None) -> list[dict[str, Any]]:
+    """Return the list of reusable MCP prompt definitions (including PromptVault)."""
+    items = [dict(item) for item in PROMPT_DEFINITIONS]
+    root = _resolve_repo_root(repo_root)
+    vault = _load_prompt_vault(root)
+    if vault is not None:
+        try:
+            for entry in vault.list_prompts():
+                desc = getattr(entry, "summary", "") or f"PromptVault prompt ({getattr(entry, 'scope', 'vault')})."
+                items.append(
+                    {
+                        "name": entry.name,
+                        "description": sanitize_text(str(desc)),
+                        "arguments": [],
+                    }
+                )
+        except Exception:
+            pass
+    return items
 
 
 def get_prompt(
@@ -475,7 +547,13 @@ def get_prompt(
             "4. Flag any unverified claims on the Honesty Ladder."
         )
     else:
-        raise MCPPromptError(f"Unknown MCP prompt name: {name}")
+        lookup_name = _strip_prompt_prefix(name)
+        vault = _load_prompt_vault(root)
+        entry = vault.get(lookup_name) if (vault is not None and lookup_name) else None
+        if entry is None:
+            raise MCPPromptError(f"Unknown MCP prompt name: {name}")
+        description = getattr(entry, "summary", "") or f"PromptVault prompt: {entry.name}"
+        prompt_text = str(getattr(entry, "content", "") or "")
 
     return {
         "description": sanitize_text(description),

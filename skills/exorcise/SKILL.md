@@ -35,6 +35,7 @@ Audit any existing repository (Python, Blood, JS/TS, Rust, Go) to separate real 
 
 ## Core Safety Rules
 
+- **Plain English by Default:** Present audit findings, protected rules, and cleanup plans in crisp, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) in user replies unless the user explicitly asks for verbose or debug details.
 - **Bucket A (`KEEP_REAL_INVARIANT`) — Protected:** Real security, authentication, secret redaction, capture privacy (`.ops/captures/` outside git), banned-model policy, and data-integrity rules. Fails closed — never deleted automatically.
 - **Bucket B (`CHALLENGE_SUSPECT_DEMON`) — Review With Human:** Unnecessary rules, invented caps (`HARD_CAP_*`, `MAX_WORKERS`), shadow-mode leftovers, and test theater flagged with exact `file:line` citations.
 - **Bucket C (`DISJOINT_RESCUE_PLAN`) — Safe Cleanup Plan:** Disjoint, parallelizable follow-up edits with clear verification steps.
@@ -99,15 +100,15 @@ fractalpus exorcise --repo . --council-verdicts .ops/exorcism/council_verdicts.j
 
 Launch approved disjoint cleanup work via `fractalpus bus launch --manifest <rescue_manifest.json> --parent-cid <CID>` (or `fractalpus astra-pool run` for Codex worktrees) and verify with targeted tests and `python -B -m fractalpus.anti_sandbag_auditor --repo . --strict`.
 
-## Optional: Modularization Plan (`--modularize`)
+## Advanced / Power-User Options
 
-Generate a non-destructive split plan for oversized files (always dry-run here):
-
-```bash
-fractalpus exorcise --repo . --modularize --dry-run --json
-```
-
-Optional flags: `--modularize-top-n N` (default `3`), `--modularize-target <path>`.
+- **Modularization Plan (`--modularize`):** Generate a non-destructive split plan for oversized files (always dry-run here):
+  ```bash
+  fractalpus exorcise --repo . --modularize --dry-run --json
+  ```
+  Optional flags: `--modularize-top-n N` (default `3`), `--modularize-target <path>`.
+- **Optional Live Hosted Jev Pass:** Add `--live-jev --jev-model jev-1.16.0 --receipts-path .ops/exorcism/jev_receipts.jsonl` when generating `EXORCISM_REPORT.md`.
+- **Codex Worktree Pool:** Use `fractalpus astra-pool run` instead of `fractalpus bus launch` when executing approved Bucket C cleanup lanes on Codex worktrees.
 
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to the exorcism report using native auto-invoke syntax:

@@ -83,10 +83,16 @@ Both providers check the same locations in order:
 
 ## Safety Rules
 
+- **Plain English by Default:** Keep setup instructions and key status summaries in crisp, plain human English. Never leak raw secrets or internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) in user replies unless the user explicitly asks for verbose or debug details.
 - Never paste raw API keys into chat when `--prompt`, `--from-file`, or `--stdin` is available.
 - Never log or commit `~/.fractalpus/secrets.json`, `.ops/fractalpus.local.json`, or `.ops/*key*` files.
 - Remove stored keys anytime with `fractalpus keys clear --all` (or `--openrouter` / `--jev`).
 - Extended guide: [JEV-SETUP.md](../../docs/guide/JEV-SETUP.md).
+
+## Advanced / Power-User Options
+- **Non-Interactive & OS-Level Storage:** Pass `--from-file <path>` or `--stdin` for scripted setups, or add `--persist-user-env` on Windows to save directly to `HKCU\Environment` via `winreg`.
+- **Routing Inspection:** Preview live routing decisions with `fractalpus keys route --task bulk_logs --explain --json` or `fractalpus keys route --task general --privacy privacy_strict --json`.
+- **Offline / Unkeyed Mode:** Silence onboarding reminders with `fractalpus playbook dismiss-keys-nudge` (re-enable anytime with `fractalpus playbook reset-keys-nudge`).
 
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to the outcome using native auto-invoke syntax:

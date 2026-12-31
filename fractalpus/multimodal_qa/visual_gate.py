@@ -91,6 +91,12 @@ _EXEMPT_INPUT_TYPES = frozenset({"hidden", "submit", "button", "reset", "image"}
 _EXCLUDED_VISIBLE_TEXT_TAGS = frozenset({"script", "style", "noscript", "template"})
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
 def _srgb_to_linear(channel: float) -> float:
     c = max(0.0, min(1.0, channel))
     if c <= 0.04045:
@@ -270,6 +276,31 @@ def inspect_png_bytes(
         "variance_ok": False,
         "not_blank": False,
     }
+
+    if (
+        not _is_finite_number(min_width)
+        or min_width < 0
+        or not _is_finite_number(min_height)
+        or min_height < 0
+        or not _is_finite_number(min_contrast_ratio)
+        or min_contrast_ratio <= 0
+        or not _is_finite_number(min_variance)
+        or min_variance < 0
+    ):
+        issues.append("invalid_visual_threshold")
+        return {
+            "ok": False,
+            "dimensions": None,
+            "contrast_ratio": None,
+            "luminance_variance": None,
+            "luminance_min": None,
+            "luminance_max": None,
+            "is_blank": None,
+            "color_type": None,
+            "bit_depth": None,
+            "issues": issues,
+            "checks": checks,
+        }
 
     if not isinstance(data, (bytes, bytearray)) or not data.startswith(_PNG_SIGNATURE):
         issues.append("invalid_png_signature")
@@ -1062,6 +1093,15 @@ class _HTMLQAInspector(HTMLParser):
 
 def inspect_html_text(html_text: str, *, min_contrast_ratio: float = 4.5) -> dict[str, Any]:
     """Inspect HTML text purely with Python stdlib for accessibility, layout, and contrast."""
+    if not _is_finite_number(min_contrast_ratio) or min_contrast_ratio <= 0:
+        return {
+            "ok": False,
+            "contrast_ratio": None,
+            "is_blank": None,
+            "issues": ["invalid_contrast_threshold"],
+            "checks": {"contrast_ok": False},
+        }
+
     parser = _HTMLQAInspector()
     parser.feed(html_text or "")
     parser.close()
@@ -1320,6 +1360,24 @@ def evaluate_visual_qa(
             jev_confidence=None,
             issues=("asset_read_error",),
             summary=f"Unable to read visual asset {safe_ref}: {err_msg}",
+            latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
+            asset_ref=safe_ref,
+        )
+
+    if len(raw_bytes) == 0:
+        return VisualQAResult(
+            status="FAIL",
+            decision="hold",
+            asset_type="unknown",
+            provenance=prov,
+            checks={"exists": True, "readable": True, "empty": True},
+            contrast_ratio=None,
+            dimensions=None,
+            jev_used=False,
+            jev_provenance="not_requested",
+            jev_confidence=None,
+            issues=("empty_asset_file",),
+            summary=f"Visual asset is empty: {safe_ref}",
             latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
             asset_ref=safe_ref,
         )

@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=runtime seam wiring is outside SD-1 (#6392) owned globs expiry=2027-01-31
 """Lightweight S0-only autonomic composition hook for SmartScripts.
 
 Designed to be called by ``do_router`` / ``pre_invocation`` with:

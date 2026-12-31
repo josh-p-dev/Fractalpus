@@ -165,3 +165,53 @@ test "replay_envelope is deterministic and rejects tampered payload" {
     assert(bad.error_code == "DIGEST_MISMATCH")
     assert(bad.replay_digest.is_empty())
 }
+
+pub fn test_seal_sha256_determinism_and_boundary() -> u8 {
+    let d1 = sha256_hex("abc")
+    let d2 = sha256_hex("abc")
+    if d1 != d2 { return 1u8 }
+    let b = sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    if b != "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" { return 2u8 }
+    0u8
+}
+
+pub fn test_seal_default_schema_and_empty_fail_closed() -> u8 {
+    let r = seal_pack(SealRequest {
+        schema_version: ""
+        pack_id: "p-default"
+        canonical_payload: "abc"
+        expected_sha256: ""
+        replay_nonce: ""
+    })
+    if !r.ok || r.schema_version != "smartscript.seal.v1" { return 1u8 }
+    let bad = seal_pack(SealRequest {
+        schema_version: ""
+        pack_id: "p-empty"
+        canonical_payload: ""
+        expected_sha256: ""
+        replay_nonce: ""
+    })
+    if bad.ok || bad.error_code != "EMPTY_PAYLOAD" { return 2u8 }
+    0u8
+}
+
+pub fn test_seal_verify_and_replay_nonce_sensitivity() -> u8 {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let r1 = replay_envelope(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-n"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        replay_nonce: "nonce-a"
+    })
+    let r2 = replay_envelope(SealRequest {
+        schema_version: "smartscript.seal.v1"
+        pack_id: "pack-n"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        replay_nonce: "nonce-b"
+    })
+    if !r1.ok || !r2.ok { return 1u8 }
+    if r1.replay_digest == r2.replay_digest { return 2u8 }
+    0u8
+}

@@ -132,3 +132,54 @@ test "run_cli_args rejects invalid json input" {
     }
     assert(bad_req.op == "invalid")
 }
+
+pub fn test_verify_sha256_determinism_and_boundary() -> u8 {
+    let d1 = smartscript_verify_s0.sha256_hex("abc")
+    let d2 = smartscript_verify_s0.sha256_hex("abc")
+    if d1 != d2 { return 1u8 }
+    if d1 != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { return 2u8 }
+    let boundary = smartscript_verify_s0.sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    if boundary != "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" { return 3u8 }
+    0u8
+}
+
+pub fn test_verify_digest_validation_boundaries() -> u8 {
+    let valid = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    if !smartscript_verify_s0.is_valid_sha256_hex(valid) { return 1u8 }
+    if smartscript_verify_s0.is_valid_sha256_hex("ba7816bf") { return 2u8 }
+    if smartscript_verify_s0.is_valid_sha256_hex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD") { return 3u8 }
+    if smartscript_verify_s0.digests_equal(valid, "ca7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") { return 4u8 }
+    if smartscript_verify_s0.digests_equal(valid, "short") { return 5u8 }
+    0u8
+}
+
+pub fn test_verify_fail_closed_priority_order() -> u8 {
+    let r1 = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v1"
+        pack_id: ""
+        has_steps_or_nodes: false
+        canonical_payload: "abc"
+        expected_sha256: ""
+    })
+    if r1.ok || r1.reason != "SCHEMA_INVALID" { return 1u8 }
+    let r2 = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v2"
+        pack_id: "p1"
+        has_steps_or_nodes: true
+        canonical_payload: "abc"
+        expected_sha256: ""
+    })
+    if r2.ok || r2.reason != "MISSING_DIGEST" { return 2u8 }
+    let r3 = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v2"
+        pack_id: "p1"
+        has_steps_or_nodes: true
+        canonical_payload: "abc"
+        expected_sha256: "INVALID"
+    })
+    if r3.ok || r3.reason != "MALFORMED_DIGEST" { return 3u8 }
+    0u8
+}

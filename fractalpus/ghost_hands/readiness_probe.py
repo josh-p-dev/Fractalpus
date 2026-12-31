@@ -83,6 +83,8 @@ class WindowsReadinessSnapshot:
     orchestrator_exportable: bool
     yield_gate_ready: bool = True
     focus_guard_ready: bool = True
+    timed_out: bool = False
+    error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -204,13 +206,35 @@ def probe_windows_readiness(
     except ImportError:
         orchestrator_ok = False
 
+    probe_errors: list[str] = []
+    timed_out = False
+
     try:
         from fractalpus.ghost_hands.native_yield_gate_bridge import evaluate_yield_gate
 
         verdict = evaluate_yield_gate({"lease_active": True, "action_class": "read"})
-        yield_gate_ok = bool(verdict.get("ok") and verdict.get("allow"))
-    except Exception:  # noqa: BLE001 - best-effort readiness check
+        if isinstance(verdict, Mapping):
+            yield_gate_ok = bool(verdict.get("ok") and verdict.get("allow"))
+            if verdict.get("timed_out") is True:
+                timed_out = True
+                yield_gate_ok = False
+                probe_errors.append("yield_gate_timeout")
+            elif not yield_gate_ok:
+                err_detail = verdict.get("error") or verdict.get("reason")
+                if isinstance(err_detail, str) and err_detail.strip():
+                    probe_errors.append(f"yield_gate: {err_detail.strip()}")
+                else:
+                    probe_errors.append("yield_gate_denied")
+        else:
+            yield_gate_ok = False
+            probe_errors.append("yield_gate_invalid_verdict")
+    except TimeoutError:
         yield_gate_ok = False
+        timed_out = True
+        probe_errors.append("yield_gate_timeout")
+    except Exception as exc:  # noqa: BLE001 - best-effort readiness check
+        yield_gate_ok = False
+        probe_errors.append(f"yield_gate_error: {type(exc).__name__}")
 
     try:
         from fractalpus.ghost_hands.native_focus_guard_bridge import (
@@ -227,9 +251,28 @@ def probe_windows_readiness(
                 "requires_focus": False,
             }
         )
-        focus_guard_ok = bool(fg_verdict.get("ok") and fg_verdict.get("allow"))
-    except Exception:  # noqa: BLE001 - best-effort readiness check
+        if isinstance(fg_verdict, Mapping):
+            focus_guard_ok = bool(fg_verdict.get("ok") and fg_verdict.get("allow"))
+            if fg_verdict.get("timed_out") is True:
+                timed_out = True
+                focus_guard_ok = False
+                probe_errors.append("focus_guard_timeout")
+            elif not focus_guard_ok:
+                err_detail = fg_verdict.get("error") or fg_verdict.get("reason")
+                if isinstance(err_detail, str) and err_detail.strip():
+                    probe_errors.append(f"focus_guard: {err_detail.strip()}")
+                else:
+                    probe_errors.append("focus_guard_denied")
+        else:
+            focus_guard_ok = False
+            probe_errors.append("focus_guard_invalid_verdict")
+    except TimeoutError:
         focus_guard_ok = False
+        timed_out = True
+        probe_errors.append("focus_guard_timeout")
+    except Exception as exc:  # noqa: BLE001 - best-effort readiness check
+        focus_guard_ok = False
+        probe_errors.append(f"focus_guard_error: {type(exc).__name__}")
 
     return WindowsReadinessSnapshot(
         platform=sys.platform,
@@ -241,6 +284,8 @@ def probe_windows_readiness(
         orchestrator_exportable=orchestrator_ok,
         yield_gate_ready=yield_gate_ok,
         focus_guard_ready=focus_guard_ok,
+        timed_out=timed_out,
+        error="; ".join(probe_errors) if probe_errors else None,
     )
 
 
@@ -299,6 +344,15 @@ def validate_readiness_snapshot(
 
     if "focus_guard_ready" in data and not isinstance(data.get("focus_guard_ready"), bool):
         reasons.append("invalid_focus_guard_ready")
+
+    if data.get("timed_out") is True:
+        reasons.append("probe_timed_out")
+    elif "timed_out" in data and not isinstance(data.get("timed_out"), bool):
+        reasons.append("invalid_timed_out")
+
+    error_val = data.get("error")
+    if error_val is not None and (not isinstance(error_val, str) or error_val.strip()):
+        reasons.append("probe_error")
 
     if now_ns is not None and (isinstance(now_ns, bool) or not isinstance(now_ns, int) or now_ns < 0):
         reasons.append("invalid_now_ns")

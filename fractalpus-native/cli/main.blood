@@ -213,6 +213,13 @@ priv fn smoke_dirty_tile_s0() -> bool needs { std.sys.Fs, std.sys.Random } {
     }
 }
 
+priv fn smoke_dirty_hash_s0() -> bool {
+    provide { std.sys.Stdio.Capture } {
+        let code = dirty_hash_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_proc_hygiene_s0() -> bool needs { std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = proc_hygiene_s0.run_cli_args(["--version"])
@@ -422,6 +429,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_cli_doctor_fast() { passed_crates.push("cli_doctor_fast") }
     if smoke_bus_status_fast() { passed_crates.push("bus_status_fast") }
     if smoke_dirty_tile_s0() { passed_crates.push("dirty_tile_s0") }
+    if smoke_dirty_hash_s0() { passed_crates.push("dirty_hash_s0") }
     if smoke_proc_hygiene_s0() { passed_crates.push("proc_hygiene_s0") }
     if smoke_input_lease_arbiter() { passed_crates.push("input_lease_arbiter") }
     if smoke_memory_cone_s0() { passed_crates.push("memory_cone_s0") }
@@ -550,6 +558,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "wire-mesh" => wire_mesh.run_cli_args(tail.view_of()),
         "world-ring-shm" | "world_ring_shm" => world_ring_shm.run_cli(tail),
         "dirty-tile-s0" | "dirty_tile_s0" => dirty_tile_s0.run_cli_args(tail.view_of()),
+        "dirty-hash-s0" | "dirty_hash_s0" => dirty_hash_s0.run_cli_args(tail.view_of()),
         "proc-hygiene-s0" | "proc_hygiene_s0" => proc_hygiene_s0.run_cli_args(tail.view_of()),
         "disjoint-glob-s0" | "disjoint_glob_s0" => disjoint_glob_s0.run_cli_args(tail.view_of()),
         "multi-repo-hub-s0" | "multi_repo_hub_s0" => multi_repo_hub_s0.run_cli_args(tail.view_of()),

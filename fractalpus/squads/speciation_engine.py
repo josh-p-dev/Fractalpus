@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1323,6 +1324,27 @@ class SpeciationEngine:
         min_wilson_promote: float = 0.55,
     ) -> SquadFitnessMetrics:
         """Evaluate squad pass rate, Wilson CI, synergy lift, and promotion/prune eligibility."""
+        if isinstance(solo_baseline_pass_rate, bool):
+            raise TypeError(
+                "solo_baseline_pass_rate must be a real number, not bool: "
+                f"{solo_baseline_pass_rate!r}"
+            )
+        baseline_val = float(solo_baseline_pass_rate)
+        if not math.isfinite(baseline_val) or not (0.0 <= baseline_val <= 1.0):
+            raise ValueError(
+                f"solo_baseline_pass_rate must be finite in [0.0, 1.0], got {solo_baseline_pass_rate!r}"
+            )
+        if isinstance(min_evidence, bool) or int(min_evidence) < 0:
+            raise ValueError(f"min_evidence must be a non-negative int, got {min_evidence!r}")
+        if isinstance(min_wilson_promote, bool):
+            raise TypeError(
+                f"min_wilson_promote must be a real number, not bool: {min_wilson_promote!r}"
+            )
+        wilson_min = float(min_wilson_promote)
+        if not math.isfinite(wilson_min) or not (0.0 <= wilson_min <= 1.0):
+            raise ValueError(
+                f"min_wilson_promote must be finite in [0.0, 1.0], got {min_wilson_promote!r}"
+            )
         matched: list[Mapping[str, Any]] = []
         solo: list[Mapping[str, Any]] = []
         for row in outcomes:
@@ -1411,6 +1433,19 @@ class SpeciationEngine:
         config: Mapping[str, Any] | None = None,
     ) -> list[SquadBlueprintV1]:
         """Split a multi-domain squad into specialized sub-teams when outcomes diverge."""
+        if isinstance(min_branch_evidence, bool) or int(min_branch_evidence) < 1:
+            raise ValueError(
+                f"min_branch_evidence must be an int >= 1, got {min_branch_evidence!r}"
+            )
+        if isinstance(divergence_threshold, bool):
+            raise TypeError(
+                f"divergence_threshold must be a real number, not bool: {divergence_threshold!r}"
+            )
+        div_val = float(divergence_threshold)
+        if not math.isfinite(div_val) or not (0.0 <= div_val <= 1.0):
+            raise ValueError(
+                f"divergence_threshold must be finite in [0.0, 1.0], got {divergence_threshold!r}"
+            )
         matched = [r for r in outcomes if _outcome_matches_squad(r, squad)]
         by_family: dict[str, list[Mapping[str, Any]]] = {}
         for row in matched:
@@ -1481,6 +1516,8 @@ class SpeciationEngine:
         min_evidence: int = 3,
     ) -> tuple[list[SquadBlueprintV1], list[str], list[SpeciationAction]]:
         """Retire squads performing below solo baseline with sufficient evidence."""
+        if isinstance(min_evidence, bool) or int(min_evidence) < 0:
+            raise ValueError(f"min_evidence must be a non-negative int, got {min_evidence!r}")
         updated_squads: list[SquadBlueprintV1] = []
         pruned_ids: list[str] = []
         actions: list[SpeciationAction] = []

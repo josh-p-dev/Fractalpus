@@ -750,7 +750,7 @@ def summarize_verifiable_savings(
         "frontier_baseline_usd": round(frontier_baseline_usd, 8),
         "arbitrage_saved_usd": round(arbitrage_saved_usd, 8),
         "429_fallback_count": fallback_429_count,
-        "by_tier": by_tier,
+        "by_tier": dict(sorted(by_tier.items())),
     }
 
 
@@ -1306,10 +1306,55 @@ def collect_cascade_telemetry(
     }
 
 
+def build_bounded_telemetry_snapshot(telemetry: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a fixed-shape, deterministic, zero-subprocess snapshot from telemetry."""
+    raw_tiers = telemetry.get("tiers")
+    tiers_map = raw_tiers if isinstance(raw_tiers, Mapping) else {}
+    tier_summaries: dict[str, dict[str, Any]] = {}
+    for tier_name in CASCADE_TIERS:
+        t = tiers_map.get(tier_name)
+        t_map = t if isinstance(t, Mapping) else {}
+        lat = t_map.get("latency_ms")
+        lat_map = lat if isinstance(lat, Mapping) else {}
+        tier_summaries[tier_name] = {
+            "observed": bool(t_map.get("observed", False)),
+            "calls": int(t_map.get("calls") or 0),
+            "realized_spend_usd": round(float(t_map.get("realized_spend_usd") or 0.0), 8),
+            "cost_metered": bool(t_map.get("cost_metered", False)),
+            "p50_ms": round(float(lat_map.get("p50") or 0.0), 3),
+            "p95_ms": round(float(lat_map.get("p95") or 0.0), 3),
+        }
+
+    reconciliation = telemetry.get("reconciliation")
+    rec_map = reconciliation if isinstance(reconciliation, Mapping) else {}
+    dcp = rec_map.get("double_counting_prevented")
+    dcp_count = len(dcp) if isinstance(dcp, Sequence) and not isinstance(dcp, (str, bytes)) else 0
+
+    savings = telemetry.get("verifiable_savings")
+    sav_map = savings if isinstance(savings, Mapping) else {}
+    pareto = telemetry.get("pareto_frontier")
+    par_map = pareto if isinstance(pareto, Mapping) else {}
+
+    return {
+        "schema_version": str(telemetry.get("schema_version") or CASCADE_SCHEMA_VERSION),
+        "since": str(telemetry.get("since") or "all"),
+        "observed": bool(telemetry.get("observed", False)),
+        "tiers": tier_summaries,
+        "double_counting_prevented_count": dcp_count,
+        "verifiable_savings_total_requests": int(sav_map.get("total_requests") or 0),
+        "verifiable_savings_arbitrage_saved_usd": round(
+            float(sav_map.get("arbitrage_saved_usd") or 0.0), 8
+        ),
+        "pareto_frontier_count": int(par_map.get("frontier_count") or 0),
+        "subprocess_used": False,
+    }
+
+
 __all__ = [
     "CASCADE_SCHEMA_VERSION",
     "CASCADE_TIERS",
     "VALID_SINCE_WINDOWS",
+    "build_bounded_telemetry_snapshot",
     "collect_cascade_telemetry",
     "compute_pareto_frontier",
     "summarize_verifiable_savings",

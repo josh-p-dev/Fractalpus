@@ -70,6 +70,7 @@ Workspace {
     "lock_path_s0",
     "scar_cluster_s0",
     "epoch_stamp_s0",
+    "sniper_scope_s0",
   ],
   toolchain: "0.0.23",
 }

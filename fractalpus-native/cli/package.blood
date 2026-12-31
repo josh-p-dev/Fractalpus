@@ -64,6 +64,7 @@ Package {
         Dep { name: "lock_path_s0", source: .Path { path: "../lock_path_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "scar_cluster_s0", source: .Path { path: "../scar_cluster_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "epoch_stamp_s0", source: .Path { path: "../epoch_stamp_s0" }, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "sniper_scope_s0", source: .Path { path: "../sniper_scope_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

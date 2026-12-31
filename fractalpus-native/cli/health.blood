@@ -104,6 +104,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "epoch_stamp_s0",
         "sys_ffi",
         "cli",
+        "sniper_scope_s0",
     ]
 }
 

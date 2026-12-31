@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -76,9 +77,13 @@ def _invoke_contract_verify_s0(cmd: str, payload: dict[str, Any]) -> dict[str, A
     if binary is None:
         return None
     try:
+        serialized = json.dumps(payload, allow_nan=False)
+    except (ValueError, TypeError):
+        return None
+    try:
         proc = subprocess.run(
             [str(binary), cmd],
-            input=json.dumps(payload),
+            input=serialized,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -172,7 +177,10 @@ def _check_json(value: Any) -> None:
     elif type(value) is list:
         for child in value:
             _check_json(child)
-    elif type(value) not in (str, int, float, bool, type(None)):
+    elif type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("non-finite float in schema")
+    elif type(value) not in (str, int, bool, type(None)):
         raise ValueError("non-JSON schema value")
 
 
@@ -305,7 +313,8 @@ def validate_contract(
     if (
         not isinstance(consumer, str)
         or not consumer.strip()
-        or consumer.strip() == producer
+        or consumer != consumer.strip()
+        or consumer == producer
     ):
         raise ValueError("expected a distinct consumer lane")
     if not isinstance(expected_sha256, str) or not re.fullmatch(
@@ -356,6 +365,19 @@ def validate_contract(
                     actual,
                 )
         elif s0_resp.get("valid") is True:
+            if published != expected_sha256:
+                reason = "missing snapshot" if published is None else "snapshot pin mismatch"
+                _block(Path(root), name, producer, consumer, reason, expected_sha256, published)
+            if local != expected_sha256:
+                _block(
+                    Path(root),
+                    name,
+                    producer,
+                    consumer,
+                    "consumer schema drift",
+                    expected_sha256,
+                    local,
+                )
             record_provenance_decision(
                 __name__,
                 surface="pre_tool_use",

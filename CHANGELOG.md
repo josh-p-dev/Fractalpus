@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.5] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, completing the UX Overhaul (`#5573` — 5/5) and Ghost Hands Wave 2 Phase A (`#5505` — 3/3) alongside 4/5 landed Swarm-ASI Wave 1 (`#5570`) milestones (12 merged commits since `v5.21.4`, `e007f672..4986ba2a`).
+
+### Added — UX Overhaul (`#5573` — 5/5 Complete)
+- **UX-1 (`#5574`, `#5596`):** GitHub README Day-0 UX & Dual-Surface Slash Command Gate.
+- **UX-2 (`#5575`, `#5597`):** Frictionless org setup, repo-aware emergent interview & bulletproof init.
+- **UX-3 (`#5576`, `#5592`):** Polished human-facing skills, `/status`, and `/guide` output.
+- **UX-4 (`#5577`, `#5598`):** Agent-native ergonomics & clean-room dogfood crucible.
+- **UX-5 (`#5578`, `#5594`):** `/pp` & `/pcp` Antigravity auto-invoke normalizer & `prompt save --file/--stdin` UX.
+
+### Added — Ghost Hands Wave 2 Phase A (`#5505` — 3/3 Complete)
+- **W2-1 (`#5506`, `#5581`):** Unified dual-surface `seat_runtime`, real pixel-delta perception & generic GPU `ghost_seat` Dockerfile.
+- **W2-2 (`#5507`, `#5595`):** Pure-Blood S0 `world_state` & 3-Gear `closed_loop_agent`.
+- **W2-3 (`#5508`, `#5582`):** Consolidated private hardware `browser_farm` & split-screen `mosaic_recorder`.
+
+### Added & Fixed — Swarm-ASI Wave 1 (`#5570` — 4/5 Landed)
+- **W1-1 (`#5583`, `#5601`):** Atomic dual-manifest co-commit, self-healing breaker, and honest `wire_mesh` attribution.
+- **W1-3 (`#5585`, `#5599`):** Canonical effectiveness join, bus stub cure & live directory tidy guard.
+- **W1-4 (`#5586`, `#5602`):** Tier 1/2 live contract & Win32 0-popup canaries and probe/guard theater cure.
+- **W1-5 (`#5587`, `#5600`):** Unified WAL motif mining, store lock & fail-closed airlock.
+
 ## [5.21.4] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering native `@prompt:<Name>` expansion & MCP autocomplete parity, zero-rollback host upgrades across PEP 668 / `uv`-managed Pythons, Ghost Hands Wave 1 anti-app-overfit & zero-CUL drift CI gates, and upgraded README Start Here & dynamic slash command syntax gates (4 merged commits since `v5.21.3`, `a14f2958..2f30254a`).

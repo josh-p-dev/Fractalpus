@@ -6,7 +6,7 @@ import copy
 import json
 import pathlib
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
@@ -64,6 +64,31 @@ def reserve_manifest_lanes_locked(
             force_relaunch=force_relaunch,
         )
 
+        target_slot_str = str(args.slot or "")
+        reconciling_indices: set[int] = set()
+        for idx, rec_entry in enumerate(pruned_convs):
+            if not isinstance(rec_entry, dict):
+                continue
+            if str(rec_entry.get("status") or "").strip().lower() != "reconciling":
+                continue
+            rec_slot = str(rec_entry.get("slot") or "").strip()
+            is_target = (not target_slot_str) or (rec_slot == target_slot_str)
+            if is_target:
+                raise ValueError(
+                    f"Slot {rec_slot!r} has an active reconciling timed-out reservation "
+                    f"(fencing_token={rec_entry.get('fencing_token')!r}); "
+                    "wait for settlement before retrying."
+                )
+            reconciling_indices.add(idx)
+            reconciling_holder = ob._expand_entry_ownership_for_conflict(copy.deepcopy(rec_entry))
+            reconciling_holder["status"] = "reserving"
+            reconciling_holder["reserve_expires_utc"] = (
+                now_dt + timedelta(seconds=3600)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            active_existing.append(reconciling_holder)
+        if reconciling_indices:
+            target_indices = [idx for idx in target_indices if idx not in reconciling_indices]
+
         candidate_entries: list[dict[str, Any]] = []
         prepared_lanes: list[dict[str, Any]] = []
         for idx in target_indices:
@@ -77,8 +102,8 @@ def reserve_manifest_lanes_locked(
             norm_bus_lvl = ob.normalize_bus_level(raw_pcp_level)
             pcp_level = ob._format_level_display(norm_bus_lvl)
             if live_entry.get("sniper") and not live_entry.get("level"):
-                norm_bus_lvl = "l2"
-                pcp_level = "L2"
+                norm_bus_lvl = "l3"
+                pcp_level = "L3"
             parent_issue_val = str(live_entry.get("parent_issue") or manifest.get("parent_issue") or "").strip()
             raw_epic = str(
                 live_entry.get("epic_issue")
@@ -152,9 +177,14 @@ def reserve_manifest_lanes_locked(
                 if k in pf_entry:
                     entry[k] = copy.deepcopy(pf_entry[k])
 
+            if entry.get("sniper") and not str(entry.get("role") or "").strip():
+                entry["role"] = "builder"
+
             cand_entry = dict(entry)
             cand_entry["status"] = "reserving"
             cand_entry["level"] = pf["pcp_level"]
+            if cand_entry.get("sniper") and not str(cand_entry.get("role") or "").strip():
+                cand_entry["role"] = "builder"
             if pf["ticket_val"]:
                 cand_entry["ticket_issue"] = pf["ticket_val"]
             if pf["parent_issue_val"]:
@@ -183,7 +213,7 @@ def reserve_manifest_lanes_locked(
                 "tags": list(pf["tags"]),
                 "norm_bus_lvl": pf["norm_bus_lvl"],
                 "pcp_level": pf["pcp_level"],
-                "pcp_role": pf["pcp_role"],
+                "pcp_role": pf["pcp_role"] or ("builder" if entry.get("sniper") else ""),
                 "pcp_engine_role": pf["pcp_engine_role"],
                 "parent_issue_val": pf["parent_issue_val"],
                 "epic_val": pf["epic_val"],
@@ -350,6 +380,19 @@ def reserve_manifest_lanes_locked(
         )
 
         reserved_convs = list(pruned_convs)
+        meta_obj = manifest.get("metadata") if isinstance(manifest.get("metadata"), dict) else {}
+        raw_next_ft = meta_obj.get("next_fencing_token", 1)
+        try:
+            next_fencing_token = max(1, int(raw_next_ft))
+        except (TypeError, ValueError):
+            next_fencing_token = 1
+        for existing_c in pruned_convs:
+            if isinstance(existing_c, dict) and existing_c.get("fencing_token") is not None:
+                try:
+                    next_fencing_token = max(next_fencing_token, int(existing_c["fencing_token"]) + 1)
+                except (TypeError, ValueError):
+                    pass
+
         for lane in prepared_lanes:
             res_pcid = str(
                 lane["entry"].get("parent_conversation_id")
@@ -370,8 +413,15 @@ def reserve_manifest_lanes_locked(
                 now=now_dt,
                 base_entry=lane["original_entry"],
             )
+            fencing_token = next_fencing_token
+            next_fencing_token += 1
+            res_rec["fencing_token"] = fencing_token
+            lane["fencing_token"] = fencing_token
             lane["reservation_token"] = res_rec["reservation_token"]
             reserved_convs[lane["idx"]] = res_rec
+        if not isinstance(manifest.get("metadata"), dict):
+            manifest["metadata"] = {}
+        manifest["metadata"]["next_fencing_token"] = next_fencing_token
         manifest["conversations"] = reserved_convs
         ob._atomic_write_json(spec_path, manifest)
 

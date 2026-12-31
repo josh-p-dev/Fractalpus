@@ -697,6 +697,100 @@ def arbitrate_fast_spawn(
     }
 
 
+def _extract_subsystem_bucket(raw_glob: str) -> str:
+    """Extract the top-level subsystem bucket from a normalized glob or path."""
+    norm = _normalize_glob(raw_glob)
+    base = _strip_glob_wildcard_suffix(norm)
+    if not base:
+        return ""
+    parts = [p for p in base.split("/") if p and p != "."]
+    if not parts:
+        return ""
+    return parts[0].lower()
+
+
+def route_sniper_or_four_tier(
+    slot: str,
+    *,
+    owned_globs: list[str] | None = None,
+    subsystems: list[str] | None = None,
+    coupled: bool = False,
+    active_reservations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Route strictly by subsystem coupling & disjoint glob reservation (never file count).
+
+    - Overlapping glob against ``active_reservations`` -> fail closed
+      (``ok=False``, ``allowed=False``, ``route="blocked_glob_overlap"``, ``conflicts=[...]``).
+    - Cross-subsystem coupled diff (``coupled=True`` or ``len(distinct_subsystems) > 1``) ->
+      ``route="four_tier"`` (``is_sniper=False``).
+    - Single-subsystem disjoint diff (regardless of file count) ->
+      ``route="direct_l3_sniper"`` (``level="L3"``, ``is_sniper=True``, ``role="builder"``).
+    """
+    t0 = time.perf_counter_ns()
+    slot_str = str(slot)
+    globs = [str(g) for g in (owned_globs or []) if str(g).strip()]
+
+    if active_reservations:
+        res = reserve_slot(
+            slot_str,
+            owned_globs=globs,
+            active_reservations=active_reservations,
+        )
+        conflicts = list(res.get("conflicts") or [])
+        if not res.get("reserved", True) or conflicts:
+            elapsed_us = round((time.perf_counter_ns() - t0) / 1000.0, 3)
+            return {
+                "ok": False,
+                "allowed": False,
+                "slot": slot_str,
+                "route": "blocked_glob_overlap",
+                "reason": "glob_overlap_with_active_reservation",
+                "conflicts": conflicts,
+                "glob_count": len(globs),
+                "elapsed_us": elapsed_us,
+                "backend": res.get("backend", "python_fallback"),
+            }
+
+    if subsystems is not None:
+        distinct_subsystems = sorted({str(s).strip().lower() for s in subsystems if str(s).strip()})
+    else:
+        distinct_subsystems = sorted({b for b in (_extract_subsystem_bucket(g) for g in globs) if b})
+
+    elapsed_us = round((time.perf_counter_ns() - t0) / 1000.0, 3)
+    if coupled or len(distinct_subsystems) > 1:
+        return {
+            "ok": True,
+            "allowed": True,
+            "slot": slot_str,
+            "route": "four_tier",
+            "reason": "coupled_cross_subsystem",
+            "level": "L1",
+            "is_sniper": False,
+            "role": "coordinator",
+            "distinct_subsystems": distinct_subsystems,
+            "conflicts": [],
+            "glob_count": len(globs),
+            "elapsed_us": elapsed_us,
+            "backend": "python_fallback",
+        }
+
+    return {
+        "ok": True,
+        "allowed": True,
+        "slot": slot_str,
+        "route": "direct_l3_sniper",
+        "reason": "single_subsystem_disjoint_sniper",
+        "level": "L3",
+        "is_sniper": True,
+        "role": "builder",
+        "distinct_subsystems": distinct_subsystems,
+        "conflicts": [],
+        "glob_count": len(globs),
+        "elapsed_us": elapsed_us,
+        "backend": "python_fallback",
+    }
+
+
 __all__ = [
     "arbitrate_fast_spawn",
     "check_disjoint_wave",
@@ -708,5 +802,6 @@ __all__ = [
     "reserve_slot",
     "route_inbox",
     "route_launch",
+    "route_sniper_or_four_tier",
     "run_dispatch_benchmark",
 ]

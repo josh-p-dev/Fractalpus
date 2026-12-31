@@ -37,7 +37,7 @@ def prepare_launch_one_context(
         title=raw_title_in,
     )
     raw_lvl_preview = str(getattr(args, "level", "") or "").strip() or (
-        "L2" if is_sniper_preview else inferred_lvl_preview
+        "L3" if is_sniper_preview else inferred_lvl_preview
     )
     norm_lvl_preview = ob.normalize_bus_level(raw_lvl_preview)
     if norm_lvl_preview == "l0":
@@ -207,7 +207,7 @@ def prepare_launch_one_context(
             if sf.lower() not in {g.lower() for g in owned_globs}:
                 owned_globs.append(sf)
 
-    raw_pcp_level = args.level or ("L2" if is_sniper else inferred_lvl)
+    raw_pcp_level = args.level or ("L3" if is_sniper else inferred_lvl)
     norm_bus_lvl = ob.normalize_bus_level(raw_pcp_level)
     pcp_level = ob._format_level_display(norm_bus_lvl)
     pcp_role = ob.normalize_composable_role(args.role or ("builder" if is_sniper else inferred_role))

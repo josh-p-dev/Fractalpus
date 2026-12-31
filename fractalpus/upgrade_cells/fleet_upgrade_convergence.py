@@ -367,6 +367,88 @@ def verify_fleet_convergence(
     }
 
 
+def verify_serving_process_generation(
+    repo_root: str | Path,
+    *,
+    expected_generation: str | None = None,
+    epoch_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify serving-process generation ack / non-torn generation convergence.
+
+    Resilient to ``hotswap-lock-worker`` additions (``ack_serving_process_generation``,
+    ``pending_generation``, and ``loaded_generation``) in
+    ``fractalpus.mcp_server.live_state``.
+    """
+    root = Path(repo_root)
+    try:
+        from fractalpus.mcp_server import live_state
+
+        read_fn = getattr(live_state, "read_upgrade_epoch", None)
+        ack_available = callable(getattr(live_state, "ack_serving_process_generation", None))
+        if not callable(read_fn):
+            return {
+                "ok": False,
+                "torn_generation": False,
+                "pending_generation": None,
+                "loaded_generation": None,
+                "expected_generation": expected_generation,
+                "ack_available": ack_available,
+                "epoch_found": False,
+                "error": "read_upgrade_epoch_unavailable",
+            }
+        epoch = read_fn(Path(epoch_path) if epoch_path is not None else root)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "torn_generation": False,
+            "pending_generation": None,
+            "loaded_generation": None,
+            "expected_generation": expected_generation,
+            "ack_available": False,
+            "epoch_found": False,
+            "error": f"live_state_read_failed:{type(exc).__name__}: {exc}",
+        }
+
+    if not isinstance(epoch, dict):
+        return {
+            "ok": expected_generation is None,
+            "torn_generation": False,
+            "pending_generation": None,
+            "loaded_generation": None,
+            "expected_generation": expected_generation,
+            "ack_available": ack_available,
+            "epoch_found": False,
+            "error": "" if expected_generation is None else "upgrade_epoch_missing",
+        }
+
+    pending_gen = epoch.get("pending_generation")
+    loaded_gen = epoch.get("loaded_generation")
+    torn = pending_gen is not None and loaded_gen is not None and pending_gen != loaded_gen
+    mismatch = (
+        expected_generation is not None
+        and loaded_gen is not None
+        and str(loaded_gen) != str(expected_generation)
+    )
+    ok = not torn and not mismatch
+    errors: list[str] = []
+    if torn:
+        errors.append(f"torn_generation:pending={pending_gen}:loaded={loaded_gen}")
+    if mismatch:
+        errors.append(
+            f"generation_mismatch:expected={expected_generation}:loaded={loaded_gen}"
+        )
+    return {
+        "ok": ok,
+        "torn_generation": torn,
+        "pending_generation": pending_gen,
+        "loaded_generation": loaded_gen,
+        "expected_generation": expected_generation,
+        "ack_available": ack_available,
+        "epoch_found": True,
+        "error": "; ".join(errors),
+    }
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "audit_repo_convergence",
@@ -374,4 +456,5 @@ __all__ = [
     "normalize_version",
     "scan_nul_corrupted_files",
     "verify_fleet_convergence",
+    "verify_serving_process_generation",
 ]

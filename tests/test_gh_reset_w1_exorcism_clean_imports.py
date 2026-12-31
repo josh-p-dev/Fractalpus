@@ -51,7 +51,7 @@ def test_generic_docker_seat_files_preserved() -> None:
 def test_live_ghost_hands_import_and_cli_hands_help_dispatch() -> None:
     """Live import of fractalpus.ghost_hands and CLI dispatch for `hands --help` succeed."""
     gh = importlib.import_module("fractalpus.ghost_hands")
-    assert hasattr(gh, "GhostHands")
+    assert hasattr(gh, "GhostHandsOrchestrator")
     assert hasattr(gh, "TierPolicy")
 
     cli = importlib.import_module("fractalpus.cli")

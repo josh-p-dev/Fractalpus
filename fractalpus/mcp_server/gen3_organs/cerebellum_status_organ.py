@@ -32,12 +32,6 @@ def handle(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         store_available = False
 
     daemon_available = False
-    try:
-        from fractalpus.ghost_hands import cerebellum_daemon  # noqa: F401
-
-        daemon_available = True
-    except Exception:  # noqa: BLE001
-        daemon_available = False
 
     available = store_available or daemon_available or cerebellum_dir.is_dir()
     return {

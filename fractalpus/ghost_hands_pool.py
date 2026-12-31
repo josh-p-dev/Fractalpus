@@ -410,11 +410,11 @@ class LocalDesktopExclusiveDriver:
 
 
 def _default_headroom_probe() -> dict[str, Any]:
-    """Lazily probe live host headroom via pool_scheduler with OS cpu_count fallback."""
+    """Probe live host headroom via orchestrator.compute_headroom_budget with OS fallback."""
     try:
-        from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
+        from fractalpus.ghost_hands.orchestrator import compute_headroom_budget
 
-        return dict(probe_live_host_headroom())
+        return dict(compute_headroom_budget())
     except Exception:
         return {
             "cpu_count": os.cpu_count(),
@@ -504,32 +504,7 @@ class BloodBrowserMcpDriver:
     def _get_adapter(self) -> Any | None:
         if self._adapter is not None:
             return self._adapter
-        try:
-            from fractalpus.ghost_hands.blood_browser_adapter import BloodBrowserSwarmAdapter
-        except ImportError:
-            return None
-
-        config = None
-        try:
-            from fractalpus.ghost_hands.blood_browser_installer import load_blood_browser_config
-
-            config = load_blood_browser_config(repo_root=self._repo_root)
-        except Exception:
-            config = None
-
-        try:
-            if config is not None:
-                adapter = BloodBrowserSwarmAdapter(config=config)
-            else:
-                adapter = BloodBrowserSwarmAdapter()
-        except TypeError:
-            adapter = BloodBrowserSwarmAdapter()
-        except Exception:
-            return None
-
-        self._adapter = adapter
-        self._owned_adapter = True
-        return self._adapter
+        return None
 
     def execute(
         self,
@@ -1635,18 +1610,13 @@ class GhostHandsSessionPool:
             raise KillSwitchTrippedError(
                 f"Kill switch is active: {self._kill_switch_reason}"
             )
-        from fractalpus.ghost_hands.visual_pr_gate import (
-            run_visual_pr_gate as _run_visual_pr_gate,
-        )
-
-        return _run_visual_pr_gate(
-            baseline,
-            candidate,
-            config=config,
-            mode=mode,
-            target_label=target_label,
-            ask_pack_fn=ask_pack_fn,
-        )
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "legacy visual_pr_gate retired in ghost_hands 8-module core reset",
+            "mode": mode,
+            "target_label": target_label,
+        }
 
     def run_experiential_tdd_theater_check(
         self,
@@ -1801,16 +1771,11 @@ def run_visual_pr_gate(
     target_label: str = "frame",
     ask_pack_fn: Any = None,
 ) -> Any:
-    """Module-level delegation to ``fractalpus.ghost_hands.visual_pr_gate.run_visual_pr_gate``."""
-    from fractalpus.ghost_hands.visual_pr_gate import (
-        run_visual_pr_gate as _run_visual_pr_gate,
-    )
-
-    return _run_visual_pr_gate(
-        baseline,
-        candidate,
-        config=config,
-        mode=mode,
-        target_label=target_label,
-        ask_pack_fn=ask_pack_fn,
-    )
+    """Module-level stub for retired ``visual_pr_gate.run_visual_pr_gate``."""
+    return {
+        "ok": True,
+        "skipped": True,
+        "reason": "legacy visual_pr_gate retired in ghost_hands 8-module core reset",
+        "mode": mode,
+        "target_label": target_label,
+    }

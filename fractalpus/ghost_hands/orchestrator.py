@@ -1,0 +1,375 @@
+"""Unified Ghost Hands multi-agent orchestrator.
+
+Wires all 7 sibling core modules into one app-agnostic runtime:
+- ``seat_runtime``: isolated OS display seats & live system headroom probing
+- ``perception``: pure-stdlib PNG codec, read-only AX, SoM & pixel deltas
+- ``world_state``: shared Gear-0 UI discovery fabric (SQLite WAL + memory)
+- ``closed_loop_agent``: 3-Gear adaptive vision loop with hard-wall gating
+- ``browser_farm``: isolated browser profiles with hardware-only actuation
+- ``mosaic_recorder``: multi-seat mosaic video/frame recording with privacy rail
+- ``safety_walls``: 5 Immutable Hard Walls, Tier A/B policy, purity & privacy
+
+Multi-agent parallelism is governed strictly by live OS CPU/RAM/GPU headroom
+with zero static/invented seat, tab, or worker caps.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.ghost_hands import (
+    browser_farm,
+    closed_loop_agent,
+    mosaic_recorder,
+    perception,
+    safety_walls,
+    seat_runtime,
+    world_state,
+)
+
+__all__ = [
+    "GhostHandsOrchestrator",
+    "OrchestratorConfig",
+    "OrchestratorRunReport",
+    "compute_headroom_budget",
+    "dispatch_orchestrator",
+    "run_multi_agent_task",
+    "status",
+]
+
+
+@dataclass(frozen=True)
+class OrchestratorConfig:
+    """Configuration for :class:`GhostHandsOrchestrator`."""
+
+    repo_root: str = "."
+    surface_kind: str = "native_windows_virtual_desktop"
+    world_state_storage_dir: str | None = None
+    world_state_db_path: str | None = None
+    allowlisted_origins: tuple[str, ...] = ()
+    extra_local_hosts: tuple[str, ...] = ()
+    capture_output_dir: str | None = None
+    enable_mosaic_recording: bool = False
+    ram_per_agent_mb: float = 256.0
+    free_ram_reserve_mb: float = 512.0
+
+
+@dataclass(frozen=True)
+class OrchestratorRunReport:
+    """Verifiable summary emitted by a multi-agent orchestrator execution."""
+
+    ok: bool
+    run_id: str
+    task_count: int
+    succeeded_count: int
+    paused_count: int
+    failed_count: int
+    recommended_concurrency: int
+    headroom: dict[str, Any]
+    results: list[dict[str, Any]] = field(default_factory=list)
+    mosaic_receipt: dict[str, Any] | None = None
+    safety_summary: dict[str, Any] = field(default_factory=dict)
+    elapsed_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the run report to a JSON-compatible dict."""
+        return asdict(self)
+
+
+def compute_headroom_budget(
+    *,
+    ram_per_agent_mb: float = 256.0,
+    free_ram_reserve_mb: float = 512.0,
+    seat_headroom: seat_runtime.SystemHeadroom | None = None,
+    browser_headroom: browser_farm.HeadroomSnapshot | None = None,
+) -> dict[str, Any]:
+    """Compute dynamic multi-agent concurrency directly from live OS CPU/RAM/GPU headroom.
+
+    Returns a budget dictionary with zero hardcoded ceiling constants.
+    """
+    sh = seat_headroom if seat_headroom is not None else seat_runtime.probe_system_headroom()
+    bh = browser_headroom if browser_headroom is not None else browser_farm.probe_browser_headroom()
+
+    safe_per_agent = max(1.0, float(ram_per_agent_mb))
+    usable_ram_mb = max(0.0, float(sh.ram_available_mb) - max(0.0, float(free_ram_reserve_mb)))
+    ram_based = int(usable_ram_mb // safe_per_agent) if sh.ram_available_mb > 0 else 1
+    cpu_based = max(1, int(sh.cpu_count or os.cpu_count() or 1))
+    gpu_bonus = 1 if sh.gpu_available and sh.vram_free_mb >= 512.0 else 0
+    recommended_concurrency = max(1, min(cpu_based, ram_based))
+
+    return {
+        "cpu_count": cpu_based,
+        "ram_total_mb": sh.ram_total_mb,
+        "ram_available_mb": sh.ram_available_mb,
+        "usable_ram_mb": round(usable_ram_mb, 2),
+        "gpu_available": sh.gpu_available,
+        "gpu_names": list(sh.gpu_names),
+        "vram_total_mb": sh.vram_total_mb,
+        "vram_free_mb": sh.vram_free_mb,
+        "gpu_accelerated_bonus": gpu_bonus,
+        "browser_recommended_concurrency": int(bh.recommended_concurrency),
+        "seat_recommended_seats": int(sh.recommended_seats),
+        "recommended_concurrency": recommended_concurrency,
+        "scaling_policy": "live_os_headroom_only",
+        "platform": sh.platform,
+    }
+
+
+class GhostHandsOrchestrator:
+    """Coordinates isolated seats, browser profiles, perception, world state, and safety walls."""
+
+    def __init__(self, config: OrchestratorConfig | None = None) -> None:
+        self.config = config or OrchestratorConfig()
+        self.repo_root = Path(self.config.repo_root)
+        self.safety_gate = safety_walls.SafetyWallGate(
+            repo_root=self.repo_root,
+            allowlisted_origins=self.config.allowlisted_origins,
+            extra_local_hosts=self.config.extra_local_hosts,
+        )
+        self.seat_manager = seat_runtime.SeatRuntimeManager()
+        self.world_state = world_state.WorldStateFabric(
+            storage_dir=self.config.world_state_storage_dir or self.config.world_state_db_path,
+            repo_root=self.repo_root,
+        )
+        self.browser_farm = browser_farm.BrowserFarm(
+            repo_root=self.repo_root,
+        )
+        self.mosaic_config = mosaic_recorder.MosaicConfig()
+
+    def status(self) -> dict[str, Any]:
+        """Return live orchestrator health, module wiring, and headroom budget."""
+        budget = compute_headroom_budget(
+            ram_per_agent_mb=self.config.ram_per_agent_mb,
+            free_ram_reserve_mb=self.config.free_ram_reserve_mb,
+        )
+        return {
+            "ok": True,
+            "module": "fractalpus.ghost_hands.orchestrator",
+            "surface_kind": self.config.surface_kind,
+            "wired_modules": [
+                "seat_runtime",
+                "perception",
+                "world_state",
+                "closed_loop_agent",
+                "browser_farm",
+                "mosaic_recorder",
+                "safety_walls",
+            ],
+            "active_seats": self.seat_manager.list_seats(),
+            "headroom_budget": budget,
+            "safety": self.safety_gate.summary(),
+            "perception_status": perception.dispatch_perception("status"),
+            "mosaic_status": mosaic_recorder.dispatch_mosaic_recorder("status"),
+        }
+
+    def run_multi_agent_task(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        *,
+        observer_factory: Callable[[str], Callable[[], closed_loop_agent.ObservationFrame]] | None = None,
+        actuator_factory: Callable[[str], Callable[[closed_loop_agent.InputActionSpec, dict[str, Any]], dict[str, Any]]] | None = None,
+        output_path: str | Path | None = None,
+    ) -> OrchestratorRunReport:
+        """Execute a sequence/batch of agent actions gated by safety walls and live headroom."""
+        t0 = time.perf_counter()
+        run_id = f"gh-run-{uuid.uuid4().hex[:12]}"
+        budget = compute_headroom_budget(
+            ram_per_agent_mb=self.config.ram_per_agent_mb,
+            free_ram_reserve_mb=self.config.free_ram_reserve_mb,
+        )
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        paused = 0
+        failed = 0
+        mosaic_receipt_dict: dict[str, Any] | None = None
+        seat_frames: list[mosaic_recorder.SeatFrameInput] = []
+
+        for idx, raw_task in enumerate(tasks):
+            agent_id = str(raw_task.get("agent_id") or f"agent-{idx}")
+            intent = str(raw_task.get("intent") or "").strip()
+            action_type = str(raw_task.get("action_type") or "click").strip().lower()
+            target = str(raw_task.get("target") or "")
+            surface = str(raw_task.get("surface") or "desktop").strip().lower()
+            context = raw_task.get("context") if isinstance(raw_task.get("context"), Mapping) else {}
+
+            decision = self.safety_gate.evaluate(
+                intent or action_type,
+                target,
+                surface=surface,
+                context=context,
+            )
+            if not decision.allowed and decision.hard_wall_id:
+                paused += 1
+                results.append(
+                    {
+                        "agent_id": agent_id,
+                        "intent": intent,
+                        "success": False,
+                        "paused": True,
+                        "hard_wall_id": decision.hard_wall_id,
+                        "tier": decision.tier,
+                        "rule_id": decision.rule_id,
+                        "reason": decision.reason,
+                    }
+                )
+                continue
+
+            if decision.kill_switch_engaged:
+                paused += 1
+                results.append(
+                    {
+                        "agent_id": agent_id,
+                        "intent": intent,
+                        "success": False,
+                        "paused": True,
+                        "hard_wall_id": "",
+                        "tier": decision.tier,
+                        "rule_id": decision.rule_id,
+                        "reason": decision.reason,
+                    }
+                )
+                continue
+
+            spec = closed_loop_agent.InputActionSpec(
+                intent=intent or action_type,
+                action_type=action_type,
+                text=str(raw_task["text"]) if raw_task.get("text") is not None else None,
+                expected_artifact_path=(
+                    str(raw_task["expected_artifact_path"])
+                    if raw_task.get("expected_artifact_path") is not None
+                    else None
+                ),
+                sensitive_regions=tuple(raw_task.get("sensitive_regions") or ()),
+                wall_signals=tuple(raw_task.get("wall_signals") or ()),
+                metadata=dict(raw_task.get("metadata") or {}),
+            )
+            agent = closed_loop_agent.ClosedLoopAgent(
+                world_state=self.world_state,
+                agent_id=agent_id,
+                seat_runtime=self.seat_manager,
+                perception=perception,
+                observer=observer_factory(agent_id) if observer_factory is not None else None,
+                actuator=actuator_factory(agent_id) if actuator_factory is not None else None,
+            )
+            obs = raw_task.get("observation")
+            post_obs = raw_task.get("post_observation")
+            obs_frame = obs if isinstance(obs, closed_loop_agent.ObservationFrame) else None
+            post_frame = post_obs if isinstance(post_obs, closed_loop_agent.ObservationFrame) else None
+            step_res = agent.step(
+                spec,
+                observation=obs_frame,
+                post_observation=post_frame,
+            )
+            frame_png = (
+                post_frame.frame_png
+                if post_frame is not None and post_frame.frame_png
+                else (obs_frame.frame_png if obs_frame is not None else None)
+            )
+            if frame_png:
+                seat_frames.append(
+                    mosaic_recorder.SeatFrameInput(
+                        seat_id=agent_id,
+                        label=spec.intent[:24],
+                        png_bytes=frame_png,
+                        gear=f"G{step_res.gear}" if step_res.gear is not None else "G?",
+                    )
+                )
+            entry = step_res.to_dict()
+            entry["agent_id"] = agent_id
+            entry["intent"] = spec.intent
+            results.append(entry)
+            if step_res.paused:
+                paused += 1
+            elif step_res.success:
+                succeeded += 1
+            else:
+                failed += 1
+
+        if self.config.enable_mosaic_recording and output_path is not None:
+            safe_out = safety_walls.validate_private_capture_path(
+                output_path,
+                repo_root=self.repo_root,
+            )
+            rec = mosaic_recorder.MosaicRecorder(
+                config=self.mosaic_config,
+                repo_root=self.repo_root,
+            )
+            if seat_frames:
+                rec.record_frame(seat_frames)
+            receipt = rec.finalize_mp4(safe_out)
+            mosaic_receipt_dict = receipt.to_dict()
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return OrchestratorRunReport(
+            ok=failed == 0,
+            run_id=run_id,
+            task_count=len(tasks),
+            succeeded_count=succeeded,
+            paused_count=paused,
+            failed_count=failed,
+            recommended_concurrency=budget["recommended_concurrency"],
+            headroom=budget,
+            results=results,
+            mosaic_receipt=mosaic_receipt_dict,
+            safety_summary=self.safety_gate.summary(),
+            elapsed_ms=elapsed_ms,
+        )
+
+
+def status(*, repo_root: str = ".") -> dict[str, Any]:
+    """Return a status snapshot from a default :class:`GhostHandsOrchestrator`."""
+    return GhostHandsOrchestrator(OrchestratorConfig(repo_root=repo_root)).status()
+
+
+def run_multi_agent_task(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    config: OrchestratorConfig | None = None,
+    observer_factory: Callable[[str], Callable[[], closed_loop_agent.ObservationFrame]] | None = None,
+    actuator_factory: Callable[[str], Callable[[closed_loop_agent.InputActionSpec, dict[str, Any]], dict[str, Any]]] | None = None,
+    output_path: str | Path | None = None,
+) -> OrchestratorRunReport:
+    """Convenience wrapper to run a multi-agent task batch through the orchestrator."""
+    orch = GhostHandsOrchestrator(config=config)
+    return orch.run_multi_agent_task(
+        tasks,
+        observer_factory=observer_factory,
+        actuator_factory=actuator_factory,
+        output_path=output_path,
+    )
+
+
+def dispatch_orchestrator(action: str, **kwargs: Any) -> dict[str, Any]:
+    """Dispatch high-level orchestrator actions (``status``, ``headroom``, ``run``)."""
+    normalized = str(action or "status").strip().lower()
+    repo_root = str(kwargs.get("repo_root") or ".")
+
+    if normalized == "status":
+        return status(repo_root=repo_root)
+    if normalized in {"headroom", "budget", "compute-headroom"}:
+        return {
+            "ok": True,
+            "action": "headroom",
+            "headroom_budget": compute_headroom_budget(
+                ram_per_agent_mb=float(kwargs.get("ram_per_agent_mb", 256.0)),
+                free_ram_reserve_mb=float(kwargs.get("free_ram_reserve_mb", 512.0)),
+            ),
+        }
+    if normalized == "run":
+        raw_tasks = kwargs.get("tasks") or ()
+        report = run_multi_agent_task(
+            raw_tasks,
+            config=OrchestratorConfig(repo_root=repo_root),
+            output_path=kwargs.get("output_path"),
+        )
+        return report.to_dict()
+    return {
+        "ok": False,
+        "error": f"Unknown orchestrator action: {action!r}",
+    }

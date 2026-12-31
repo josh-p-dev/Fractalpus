@@ -26,9 +26,8 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
-from fractalpus.ghost_hands.win_hdesk_studio_bridge import (
-    MultiSeatTelemetrySnapshot,
-)
+# Legacy win_hdesk_studio_bridge removed in ghost_hands 8-module core reset.
+MultiSeatTelemetrySnapshot = Any
 from fractalpus.hardware.cross_repo_headroom_broker import (
     CrossRepoHeadroomBroker,
     HeadroomArbitration,

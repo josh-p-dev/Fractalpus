@@ -19,15 +19,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
-from fractalpus.ghost_hands.choreographer import (
-    CanonLawViolationError,
-    validate_canon_law_1,
-)
-from fractalpus.ghost_hands.universal_apps import (
-    DiscoveredApp,
-    DiscoveryReceipt,
-    discover_universal_apps,
-)
+from fractalpus.ghost_hands.safety_walls import InputPurityViolation as CanonLawViolationError
+
+# Legacy choreographer / universal_apps modules retired in 8-module core reset.
+validate_canon_law_1: Any = None
+DiscoveredApp: Any = Any
+DiscoveryReceipt: Any = Any
+discover_universal_apps: Any = None
 from fractalpus.smartscripts.dag import (
     PLAN_SCHEMA_VERSION,
     DagNode,

@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import errno
 import json
 import math
 import os
-from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Mapping, Sequence
 import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from fractalpus.subprocess_utils import (
     build_powershell_command,
@@ -83,9 +84,7 @@ def _is_breakaway_access_denied(exc: BaseException) -> bool:
         return True
     if _extract_winerror(exc) == WIN32_ERROR_ACCESS_DENIED:
         return True
-    if getattr(exc, "errno", None) == errno.EACCES:
-        return True
-    return False
+    return getattr(exc, "errno", None) == errno.EACCES
 
 
 def _read_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -204,6 +203,8 @@ class LeaseEvictionReceipt:
     failed_pids: dict[str, str] = field(default_factory=dict)
     evicted_utc: str = field(default_factory=_utc_now_iso)
     reason: str = "lease_expired"
+    dry_run: bool = False
+    would_terminate_pids: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -214,6 +215,8 @@ class LeaseEvictionReceipt:
             "failed_pids": dict(self.failed_pids),
             "evicted_utc": self.evicted_utc,
             "reason": self.reason,
+            "dry_run": self.dry_run,
+            "would_terminate_pids": list(self.would_terminate_pids),
         }
 
 
@@ -382,7 +385,7 @@ def atomic_write_json(path: str | Path, payload: Any) -> Path:
             try:
                 os.unlink(tmp_path)
             except OSError:
-                return target
+                pass
     return target
 
 
@@ -1005,8 +1008,17 @@ def reclaim_expired_leases(
     terminate_fn: Callable[[int], Any] | None = None,
     now_utc: str | None = None,
     persist: bool = True,
+    verify_process_identity_fn: Callable[[int, Mapping[str, Any]], Any] | None = None,
+    expected_lease_generation: int | str | None = None,
+    process_identity_map: Mapping[int | str, Mapping[str, Any]] | None = None,
 ) -> list[LeaseEvictionReceipt]:
-    """Detect expired subsystem leases and hard-terminate their tracked PIDs."""
+    """Detect expired subsystem leases and hard-terminate their tracked PIDs.
+
+    When ``persist=False`` (dry-run), zero OS termination calls are executed;
+    PIDs that would be terminated are recorded in ``would_terminate_pids``.
+    When ``persist=True``, lease generation and optional process identity
+    (birth-time / cmdline) are verified before terminating any PID.
+    """
     state_path = (
         Path(daemon_state_path)
         if daemon_state_path is not None
@@ -1066,21 +1078,71 @@ def reclaim_expired_leases(
             _collect_pids_from_mapping(summary, pids, seen)
 
         terminated_pids: list[int] = []
+        would_terminate_pids: list[int] = []
         failed_pids: dict[str, str] = {}
-        for pid in pids:
-            try:
-                result = terminator(pid)
-            except OSError as exc:
-                failed_pids[str(pid)] = str(exc)
-                continue
-            if isinstance(result, tuple) and len(result) == 2:
-                ok, err = bool(result[0]), result[1]
-            else:
-                ok, err = bool(result), None
-            if ok:
-                terminated_pids.append(pid)
-            else:
-                failed_pids[str(pid)] = str(err or "terminate_failed")
+
+        entry_gen = entry.get("lease_generation")
+        if entry_gen is None and summary:
+            entry_gen = summary.get("lease_generation")
+        gen_mismatch = (
+            expected_lease_generation is not None
+            and entry_gen is not None
+            and str(entry_gen) != str(expected_lease_generation)
+        )
+
+        if not persist:
+            # Zero-mutation dry-run: never invoke terminator for any PID.
+            would_terminate_pids = list(pids)
+        else:
+            for pid in pids:
+                if gen_mismatch:
+                    failed_pids[str(pid)] = "lease_generation_mismatch"
+                    continue
+
+                id_meta: dict[str, Any] = {}
+                if process_identity_map:
+                    raw_meta = process_identity_map.get(pid)
+                    if raw_meta is None:
+                        raw_meta = process_identity_map.get(str(pid))
+                    if isinstance(raw_meta, Mapping):
+                        id_meta.update(raw_meta)
+                if "lease_generation" not in id_meta and entry_gen is not None:
+                    id_meta["lease_generation"] = entry_gen
+                for key in ("birth_time", "create_time", "cmdline"):
+                    if key not in id_meta:
+                        val = entry.get(key)
+                        if val is None and summary:
+                            val = summary.get(key)
+                        if val is not None:
+                            id_meta[key] = val
+
+                if verify_process_identity_fn is not None:
+                    try:
+                        v_res = verify_process_identity_fn(pid, id_meta)
+                    except OSError as exc:
+                        failed_pids[str(pid)] = f"identity_check_error:{exc}"
+                        continue
+                    if isinstance(v_res, tuple) and len(v_res) == 2:
+                        v_ok, v_err = bool(v_res[0]), v_res[1]
+                    else:
+                        v_ok, v_err = bool(v_res), None
+                    if not v_ok:
+                        failed_pids[str(pid)] = str(v_err or "identity_mismatch")
+                        continue
+
+                try:
+                    result = terminator(pid)
+                except OSError as exc:
+                    failed_pids[str(pid)] = str(exc)
+                    continue
+                if isinstance(result, tuple) and len(result) == 2:
+                    ok, err = bool(result[0]), result[1]
+                else:
+                    ok, err = bool(result), None
+                if ok:
+                    terminated_pids.append(pid)
+                else:
+                    failed_pids[str(pid)] = str(err or "terminate_failed")
 
         receipt = LeaseEvictionReceipt(
             subsystem=name,
@@ -1089,6 +1151,8 @@ def reclaim_expired_leases(
             terminated_pids=terminated_pids,
             failed_pids=failed_pids,
             evicted_utc=evicted_ts,
+            dry_run=not persist,
+            would_terminate_pids=would_terminate_pids,
         )
         receipts.append(receipt)
 
@@ -1783,6 +1847,9 @@ class AutopilotWatchdog:
         terminate_fn: Callable[[int], Any] | None = None,
         now_utc: str | None = None,
         persist: bool = True,
+        verify_process_identity_fn: Callable[[int, Mapping[str, Any]], Any] | None = None,
+        expected_lease_generation: int | str | None = None,
+        process_identity_map: Mapping[int | str, Mapping[str, Any]] | None = None,
     ) -> list[LeaseEvictionReceipt]:
         return reclaim_expired_leases(
             self.repo_root,
@@ -1792,6 +1859,9 @@ class AutopilotWatchdog:
             terminate_fn=terminate_fn,
             now_utc=now_utc,
             persist=persist,
+            verify_process_identity_fn=verify_process_identity_fn,
+            expected_lease_generation=expected_lease_generation,
+            process_identity_map=process_identity_map,
         )
 
     def ensure_alive(self, **kwargs: Any) -> dict[str, Any]:
@@ -1834,7 +1904,6 @@ class AutopilotWatchdog:
 
 
 __all__ = [
-    "AutopilotWatchdog",
     "DAEMON_STATE_REL_PATH",
     "DEFAULT_BACKOFF_BASE_SEC",
     "DEFAULT_BACKOFF_MAX_SEC",
@@ -1845,20 +1914,21 @@ __all__ = [
     "DEFAULT_RAM_HEADROOM_GB",
     "DEFAULT_STALE_THRESHOLD_SEC",
     "DEFAULT_WINDOW_SEC",
-    "DaemonHealthReport",
     "ENDURANCE_RECEIPT_REL_PATH",
-    "EnduranceHealthReceipt",
-    "LeaseEvictionReceipt",
-    "LoadAwareTimeoutConfig",
     "POSTMORTEM_REL_PATH",
-    "SpawnReceipt",
-    "StateQuarantineReceipt",
     "WATCHDOG_STATE_REL_PATH",
     "WIN32_CREATE_BREAKAWAY_FROM_JOB",
     "WIN32_CREATE_NEW_PROCESS_GROUP",
     "WIN32_CREATE_NO_WINDOW",
     "WIN32_DETACHED_PROCESS",
     "WIN32_ERROR_ACCESS_DENIED",
+    "AutopilotWatchdog",
+    "DaemonHealthReport",
+    "EnduranceHealthReceipt",
+    "LeaseEvictionReceipt",
+    "LoadAwareTimeoutConfig",
+    "SpawnReceipt",
+    "StateQuarantineReceipt",
     "WatchdogState",
     "append_jsonl",
     "atomic_write_json",

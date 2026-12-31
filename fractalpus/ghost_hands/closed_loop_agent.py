@@ -1356,27 +1356,9 @@ class ClosedLoopAgent:
                         )
                         return ("jev_vision", target, cost, "hosted_api", MODEL_SLUG_JEV_1_16_0, redacted_count)
             else:
-                from fractalpus.ghost_hands.jev_vision_pyramid import (
-                    ground_and_act_on_frame,
-                )
-
-                res = ground_and_act_on_frame(
-                    redacted_png,
-                    action.intent,
-                    pyramid=self.visual_pyramid,
-                    hwnd=observation.hwnd,
-                    window_origin_px=observation.window_origin_px,
-                    sensitive_regions=action.sensitive_regions,
-                    dpi_scale=observation.dpi_scale,
-                    use_som=False,
-                    dry_run=True,
-                )
-                if res.get("ok") and isinstance(res.get("target"), Mapping):
-                    target = dict(res["target"])
-                    target["element_key"] = element_key
-                    cost = float(target.get("cost_usd", 0.0))
-                    exec_kind = str(target.get("execution_kind", "hosted_api"))
-                    return ("jev_vision", target, cost, exec_kind, MODEL_SLUG_JEV_1_16_0, redacted_count)
+                # Optional external visual_pyramid objects without `.find` are ignored
+                # now that the legacy `jev_vision_pyramid` module has been removed.
+                return ("none", None, 0.0, "local_zero_cost", None, redacted_count)
 
         return ("none", None, 0.0, "local_zero_cost", None, redacted_count)
 
@@ -1666,66 +1648,8 @@ class ClosedLoopAgent:
         focus_probe: Any | None = None,
         cursor_probe: Callable[[], tuple[int, int]] | None = None,
     ) -> Any:
-        """Run the Universal Desktop App Live Crucible via lazy import of ``app_crucible``."""
-        from fractalpus.ghost_hands.app_crucible import (
-            SurfaceDescriptor,
-            UniversalAppCrucible,
-        )
-
-        def _dispatch(
-            action_kind: str,
-            surface: SurfaceDescriptor,
-            payload: dict[str, Any],
-        ) -> dict[str, Any]:
-            spec = InputActionSpec(
-                intent=str(payload.get("intent") or action_kind),
-                action_type=action_kind,
-                text=str(payload["text"]) if "text" in payload else None,
-                metadata=dict(payload),
-            )
-            target = dict(payload)
-            target.setdefault("surface_id", surface.surface_id)
-            res = self._actuate(spec, target)
-            res.setdefault("dispatched", bool(res.get("ok", True)))
-            return res
-
-        def _observe(surface: SurfaceDescriptor) -> SurfaceDescriptor:
-            if self.observer is None:
-                return surface
-            obs = self.observer()
-            return SurfaceDescriptor(
-                surface_id=surface.surface_id,
-                hwnd=obs.hwnd if obs.hwnd is not None else surface.hwnd,
-                window_title=obs.window_title or surface.window_title,
-                window_origin_px=obs.window_origin_px,
-                viewport_size_px=surface.viewport_size_px,
-                dpi_scale=obs.dpi_scale,
-                desktop_name=surface.desktop_name,
-                menu_snapshot=obs.menu_snapshot or surface.menu_snapshot,
-                uia_snapshot=dict(obs.uia_snapshot) if obs.uia_snapshot else dict(surface.uia_snapshot),
-                uia_elements=obs.uia_elements or surface.uia_elements,
-                frame_png=obs.frame_png if obs.frame_png is not None else surface.frame_png,
-                metadata=dict(surface.metadata),
-            )
-
-        crucible = UniversalAppCrucible(
-            repo_root=repo_root,
-            output_dir=output_dir,
-            menu_discovery=self.menu_discovery,
-            delta_verifier=self.delta_verifier,
-            focus_probe=focus_probe,
-            cursor_probe=cursor_probe,
-            cli_resolver=cli_resolver,
-            display_probe=display_probe,
-            action_dispatcher=_dispatch,
-            surface_observer=_observe,
-        )
-        return crucible.run(
-            surfaces=surfaces,
-            require_native=require_native,
-            menu_intent=menu_intent,
-            text_payload=text_payload,
-        )
+        """Legacy self-check stub; ``app_crucible`` was consolidated away."""
+        raise RuntimeError("app_crucible has been consolidated into the unified Ghost Hands orchestrator")
 
     def run_iterative_studio_refinement(
         self,

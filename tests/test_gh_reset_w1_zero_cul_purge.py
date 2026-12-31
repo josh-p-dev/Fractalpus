@@ -65,14 +65,14 @@ def test_zero_legacy_cul_tokens_in_cli_entry() -> None:
     assert not matches, f"Legacy CUL tokens found in fractalpus/cli.py: {matches}"
 
 
-def test_live_imports_daemon_client_and_errors() -> None:
-    daemon_client_mod = importlib.import_module("fractalpus.ghost_hands.daemon_client")
-    errors_mod = importlib.import_module("fractalpus.ghost_hands.errors")
+def test_live_imports_orchestrator_and_safety_walls() -> None:
+    orchestrator_mod = importlib.import_module("fractalpus.ghost_hands.orchestrator")
+    safety_walls_mod = importlib.import_module("fractalpus.ghost_hands.safety_walls")
 
-    assert hasattr(daemon_client_mod, "DaemonClient")
-    assert hasattr(daemon_client_mod, "DaemonError")
-    assert hasattr(errors_mod, "GhostHandsError")
-    assert issubclass(errors_mod.GhostHandsError, Exception)
+    assert hasattr(orchestrator_mod, "GhostHandsOrchestrator")
+    assert hasattr(orchestrator_mod, "dispatch_orchestrator")
+    assert hasattr(safety_walls_mod, "GhostHandsError")
+    assert issubclass(safety_walls_mod.GhostHandsError, Exception)
 
 
 def test_live_cli_hands_help_dispatch() -> None:

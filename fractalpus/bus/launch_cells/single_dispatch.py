@@ -70,11 +70,17 @@ def dispatch_launch_one_lane(
             spec_fn_one = getattr(ob, "_record_launch_specialization", None)
             pre_stages_one: dict[str, Callable[[], Any]] = {}
 
+            explicit_jev_override = bool(
+                getattr(args, "use_jev", False) or getattr(args, "force_jev", False)
+            )
+            no_jev_flag = bool(getattr(args, "no_jev", False))
+            sniper_skip_jev = is_sniper and not explicit_jev_override
+
             def _stage_bridge() -> Any:
                 bridge = ob._make_stigmergic_bridge(
                     budget_ops_dir,
                     repo_id=proj_id or "fractalpus",
-                    use_jev=(not is_coord_one) and (not bool(getattr(args, "no_jev", False))),
+                    use_jev=(not is_coord_one) and (not no_jev_flag) and (not sniper_skip_jev),
                 )
                 if bridge is None:
                     return None
@@ -120,7 +126,7 @@ def dispatch_launch_one_lane(
                                 role=pcp_role,
                                 tags=tags,
                                 delivered_prompt_sha256="",
-                                use_jev="auto" if not bool(getattr(args, "no_jev", False)) else False,
+                                use_jev="auto" if (not no_jev_flag and not sniper_skip_jev) else False,
                                 owned_globs=owned_globs,
                                 repo_root=effective_repo_root_one,
                             )

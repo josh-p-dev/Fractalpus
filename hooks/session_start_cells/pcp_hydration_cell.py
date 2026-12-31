@@ -350,13 +350,7 @@ def _load_autonomic_bootstrap() -> Any:
         except Exception:  # noqa: BLE001
             pass
 
-    try:
-        from fractalpus.ghost_hands import autonomic_bootstrap as _mod
-
-        _AUTONOMIC_BOOTSTRAP_MOD = _mod
-        return _mod
-    except Exception:  # noqa: BLE001
-        return None
+    return None
 
 
 def _format_ghost_hands_probe_badge(

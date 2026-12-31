@@ -165,54 +165,9 @@ def _refresh_gh_binaries(
     if getattr(args, "skip_gh_binaries", False):
         return {"gh_binaries_refresh": "skipped_flag"}
 
-    from fractalpus.ghost_hands import binary_installer
-
-    support = binary_installer.resolve_platform_support()
-    if not support.get("supported"):
-        return {
-            "gh_binaries_refresh": "skipped_non_windows",
-            "gh_binaries_reason": str(support.get("reason") or "unsupported platform"),
-        }
-
-    target_tag = _resolve_gh_target_tag(
-        ref=getattr(args, "ref", None),
-        payload=payload,
-        cli=cli,
-        binary_installer=binary_installer,
-    )
-    try:
-        result = binary_installer.install_ghost_hands_binaries(
-            version=target_tag,
-            force=True,
-        )
-    except Exception as exc:
-        return {
-            "gh_binaries_refresh": "warn_offline_fallback",
-            "gh_binaries_tag": target_tag,
-            "gh_binaries_warning": str(exc),
-        }
-
-    if not isinstance(result, dict):
-        return {
-            "gh_binaries_refresh": "warn_offline_fallback",
-            "gh_binaries_tag": target_tag,
-            "gh_binaries_warning": "binary installer returned non-mapping result",
-        }
-    if result.get("supported") is False or result.get("status") == "unsupported_platform":
-        return {
-            "gh_binaries_refresh": "skipped_non_windows",
-            "gh_binaries_reason": str(result.get("reason") or "unsupported platform"),
-        }
-    if not result.get("ok"):
-        return {
-            "gh_binaries_refresh": "warn_offline_fallback",
-            "gh_binaries_tag": target_tag,
-            "gh_binaries_warning": str(result.get("error") or result.get("status") or "install failed"),
-        }
-
     return {
-        "gh_binaries_refresh": "refreshed",
-        "gh_binaries_tag": str(result.get("tag") or target_tag),
+        "gh_binaries_refresh": "skipped_legacy_installer_retired",
+        "gh_binaries_reason": "binary_installer consolidated/retired in ghost_hands 8-module core reset",
     }
 
 
@@ -232,23 +187,6 @@ def _resolve_native_target_tag(
     cli: Any,
 ) -> tuple[str, str]:
     """Resolve ``(tag, version)`` as ``('vX.Y.Z', 'X.Y.Z')`` or ``('latest', '')``."""
-    try:
-        from fractalpus.ghost_hands import binary_installer
-
-        resolved = _resolve_gh_target_tag(
-            ref=ref,
-            payload=payload,
-            cli=cli,
-            binary_installer=binary_installer,
-        )
-        if isinstance(resolved, str) and resolved.strip() and resolved.strip() != "latest":
-            match = _SEMVER_RE.match(resolved.strip())
-            if match:
-                version = match.group(1)
-                return (f"v{version}", version)
-    except Exception:
-        pass
-
     candidates: list[Any] = []
     if isinstance(payload, dict):
         candidates.append(payload.get("latest_release"))

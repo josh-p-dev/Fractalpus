@@ -1,0 +1,393 @@
+"""Superlinear World-Fabric multi-seat cache bridge for Desktop Pool.
+
+Connects concurrent desktop-pool seats to ``fractalpus.world_fabric``:
+- ``DirtyTileIndex`` for O(1) spatial tile lookup and dirty-region invalidation.
+- ``FreshnessPolicy`` / ``CachedGroundingEntry`` for adaptive freshness decay.
+- ``ReadShareLedger`` for multi-seat compounding telemetry and SHA-256 witness receipts.
+
+Pure Python 3.11+ stdlib implementation with ``threading.RLock`` synchronization
+and zero invented seat/concurrency caps.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from fractalpus.world_fabric.dirty_tile_index import (
+    CachedBoxEntry,
+    DirtyTileIndex,
+    FrameDiffResult,
+    GroundingBox,
+    InvalidationResult,
+)
+from fractalpus.world_fabric.freshness_decay import (
+    DECISION_EVICT_STALE,
+    DECISION_HIT_FRESH,
+    DECISION_VERIFY_GEAR1,
+    CachedGroundingEntry,
+    FreshnessDecision,
+    FreshnessPolicy,
+    FreshnessSignals,
+)
+from fractalpus.world_fabric.read_share_metrics import (
+    LookupReceipt,
+    ReadShareLedger,
+    ScalingSummary,
+    verify_witness_receipt,
+)
+
+__all__ = [
+    "DECISION_EVICT_STALE",
+    "DECISION_HIT_FRESH",
+    "DECISION_VERIFY_GEAR1",
+    "BridgeCompoundingMetrics",
+    "CachedBoxEntry",
+    "DesktopPoolFabricSyncBridge",
+    "FrameDiffResult",
+    "GroundingBox",
+    "InvalidationResult",
+    "SeatGroundingLookupResult",
+    "verify_witness_receipt",
+]
+
+
+@dataclass(frozen=True)
+class SeatGroundingLookupResult:
+    """Outcome of a single seat lookup against the shared World-Fabric cache."""
+
+    seat_id: str
+    box_id: str
+    hit: bool
+    entry: CachedBoxEntry | None
+    freshness_decision: FreshnessDecision | None
+    evicted_stale: bool
+    receipt: LookupReceipt
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of this lookup result."""
+        return {
+            "seat_id": self.seat_id,
+            "box_id": self.box_id,
+            "hit": self.hit,
+            "entry": self.entry.to_dict() if self.entry is not None else None,
+            "freshness_decision": (
+                self.freshness_decision.to_dict()
+                if self.freshness_decision is not None
+                else None
+            ),
+            "evicted_stale": self.evicted_stale,
+            "receipt": self.receipt.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class BridgeCompoundingMetrics:
+    """Pool-wide compounding telemetry and SHA-256-sealed witness receipt."""
+
+    scaling: ScalingSummary
+    witness_receipt: dict[str, Any]
+    witness_valid: bool
+    index_stats: dict[str, Any]
+    active_seats: int
+    evicted_stale_count: int
+    invalidation_events: int
+    frame_diffs_applied: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of these compounding metrics."""
+        return {
+            "scaling": self.scaling.to_dict(),
+            "witness_receipt": dict(self.witness_receipt),
+            "witness_valid": self.witness_valid,
+            "index_stats": dict(self.index_stats),
+            "active_seats": self.active_seats,
+            "evicted_stale_count": self.evicted_stale_count,
+            "invalidation_events": self.invalidation_events,
+            "frame_diffs_applied": self.frame_diffs_applied,
+        }
+
+
+class DesktopPoolFabricSyncBridge:
+    """Thread-safe multi-seat World-Fabric cache bridge for Desktop Pool."""
+
+    def __init__(
+        self,
+        *,
+        tile_size: int = 64,
+        freshness_policy: FreshnessPolicy | None = None,
+        cold_baseline_latency_ms: float = 120.0,
+        cold_baseline_cost_usd: float = 0.002,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._index = DirtyTileIndex(tile_size=tile_size)
+        self._policy = freshness_policy if freshness_policy is not None else FreshnessPolicy()
+        self._ledger = ReadShareLedger()
+        self._cold_baseline_latency_ms = float(cold_baseline_latency_ms)
+        self._cold_baseline_cost_usd = float(cold_baseline_cost_usd)
+
+        self._freshness_entries: dict[str, CachedGroundingEntry] = {}
+        self._evicted_box_ids: set[str] = set()
+        self._evicted_stale_count = 0
+        self._invalidation_events = 0
+        self._frame_diffs_applied = 0
+
+    @property
+    def tile_size(self) -> int:
+        """Return the spatial tile size in pixels."""
+        return self._index.tile_size
+
+    @property
+    def freshness_policy(self) -> FreshnessPolicy:
+        """Return the active freshness decay policy."""
+        return self._policy
+
+    def publish_grounding(
+        self,
+        seat_id: str,
+        box_id: str,
+        bbox: tuple[int, int, int, int],
+        *,
+        source: str = "uia",
+        label: str = "",
+        confidence: float = 1.0,
+        cached_at: float | None = None,
+        latency_ms: float | None = None,
+        cost_usd: float | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CachedBoxEntry:
+        """Write back a verified visual/UIA grounding box from a seat into the shared cache."""
+        if not isinstance(seat_id, str) or not seat_id.strip():
+            raise ValueError(f"seat_id must be a non-empty string, got {seat_id!r}")
+
+        ts = time.time() if cached_at is None else float(cached_at)
+        merged_metadata: dict[str, Any] = dict(metadata) if metadata is not None else {}
+        merged_metadata["seat_id"] = seat_id
+        merged_metadata["cached_at"] = ts
+
+        write_latency = (
+            self._cold_baseline_latency_ms if latency_ms is None else float(latency_ms)
+        )
+        write_cost = self._cold_baseline_cost_usd if cost_usd is None else float(cost_usd)
+
+        with self._lock:
+            entry = self._index.register_box(
+                box_id,
+                bbox,
+                source=source,
+                label=label,
+                confidence=confidence,
+                metadata=merged_metadata,
+            )
+            self._evicted_box_ids.discard(box_id)
+            self._freshness_entries[box_id] = CachedGroundingEntry(
+                entry_id=box_id,
+                label=label,
+                base_confidence=confidence,
+                source=source,
+                cached_at=ts,
+                metadata=merged_metadata,
+            )
+            self._ledger.record_lookup(
+                seat_id,
+                box_id,
+                hit=False,
+                write_back=True,
+                latency_ms=write_latency,
+                cost_usd=write_cost,
+                cold_baseline_latency_ms=self._cold_baseline_latency_ms,
+                cold_baseline_cost_usd=self._cold_baseline_cost_usd,
+                entry_version=entry.frame_version,
+                current_version=entry.frame_version,
+            )
+            return entry
+
+    write_grounding = publish_grounding
+
+    def lookup_grounding(
+        self,
+        seat_id: str,
+        box_id: str,
+        *,
+        signals: FreshnessSignals | None = None,
+        now_ts: float | None = None,
+        hit_latency_ms: float = 0.5,
+        miss_latency_ms: float | None = None,
+    ) -> SeatGroundingLookupResult:
+        """Query a cached grounding box for ``seat_id``, applying freshness decay evaluation."""
+        if not isinstance(seat_id, str) or not seat_id.strip():
+            raise ValueError(f"seat_id must be a non-empty string, got {seat_id!r}")
+        if not isinstance(box_id, str) or not box_id.strip():
+            raise ValueError(f"box_id must be a non-empty string, got {box_id!r}")
+
+        resolved_miss_latency = (
+            self._cold_baseline_latency_ms
+            if miss_latency_ms is None
+            else float(miss_latency_ms)
+        )
+
+        with self._lock:
+            if box_id in self._evicted_box_ids:
+                raw_entry: CachedBoxEntry | None = None
+            else:
+                queried = self._index.query_box(box_id=box_id)
+                raw_entry = queried if isinstance(queried, CachedBoxEntry) else None
+
+            if raw_entry is None:
+                self._freshness_entries.pop(box_id, None)
+                receipt = self._ledger.record_lookup(
+                    seat_id,
+                    box_id,
+                    hit=False,
+                    write_back=False,
+                    latency_ms=resolved_miss_latency,
+                    cost_usd=self._cold_baseline_cost_usd,
+                    cold_baseline_latency_ms=self._cold_baseline_latency_ms,
+                    cold_baseline_cost_usd=self._cold_baseline_cost_usd,
+                )
+                return SeatGroundingLookupResult(
+                    seat_id=seat_id,
+                    box_id=box_id,
+                    hit=False,
+                    entry=None,
+                    freshness_decision=None,
+                    evicted_stale=False,
+                    receipt=receipt,
+                )
+
+            freshness_entry = self._freshness_entries.get(box_id)
+            if freshness_entry is None:
+                freshness_entry = CachedGroundingEntry(
+                    entry_id=raw_entry.box_id,
+                    label=raw_entry.label,
+                    base_confidence=raw_entry.confidence,
+                    source=raw_entry.source,
+                    cached_at=float(raw_entry.metadata.get("cached_at", 0.0)),
+                    metadata=dict(raw_entry.metadata),
+                )
+                self._freshness_entries[box_id] = freshness_entry
+
+            eval_ts = time.time() if now_ts is None else float(now_ts)
+            decision = self._policy.evaluate(
+                freshness_entry,
+                signals=signals,
+                now_ts=eval_ts,
+            )
+
+            if decision.decision == DECISION_EVICT_STALE:
+                self._evicted_box_ids.add(box_id)
+                self._freshness_entries.pop(box_id, None)
+                self._evicted_stale_count += 1
+                receipt = self._ledger.record_lookup(
+                    seat_id,
+                    box_id,
+                    hit=False,
+                    write_back=False,
+                    latency_ms=resolved_miss_latency,
+                    cost_usd=self._cold_baseline_cost_usd,
+                    cold_baseline_latency_ms=self._cold_baseline_latency_ms,
+                    cold_baseline_cost_usd=self._cold_baseline_cost_usd,
+                )
+                return SeatGroundingLookupResult(
+                    seat_id=seat_id,
+                    box_id=box_id,
+                    hit=False,
+                    entry=None,
+                    freshness_decision=decision,
+                    evicted_stale=True,
+                    receipt=receipt,
+                )
+
+            receipt = self._ledger.record_lookup(
+                seat_id,
+                box_id,
+                hit=True,
+                write_back=False,
+                latency_ms=float(hit_latency_ms),
+                cost_usd=0.0,
+                cold_baseline_latency_ms=self._cold_baseline_latency_ms,
+                cold_baseline_cost_usd=self._cold_baseline_cost_usd,
+                entry_version=raw_entry.frame_version,
+                current_version=raw_entry.frame_version,
+            )
+            return SeatGroundingLookupResult(
+                seat_id=seat_id,
+                box_id=box_id,
+                hit=True,
+                entry=raw_entry,
+                freshness_decision=decision,
+                evicted_stale=False,
+                receipt=receipt,
+            )
+
+    query_grounding = lookup_grounding
+
+    def invalidate_dirty_tiles(
+        self,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        *,
+        reason: str = "region_mutation",
+    ) -> InvalidationResult:
+        """Invalidate cached grounding boxes intersecting the given dirty rectangle."""
+        with self._lock:
+            result = self._index.invalidate_region(x, y, width, height, reason=reason)
+            for box_id in result.invalidated_box_ids:
+                self._freshness_entries.pop(box_id, None)
+                self._evicted_box_ids.discard(box_id)
+            self._invalidation_events += 1
+            return result
+
+    def apply_frame_diff(
+        self,
+        frame_bytes: bytes,
+        width: int,
+        height: int,
+        *,
+        channels: int = 4,
+        frame_id: str | None = None,
+    ) -> FrameDiffResult:
+        """Ingest a raw frame buffer, invalidating only boxes on dirty tiles."""
+        with self._lock:
+            result = self._index.update_frame(
+                frame_bytes,
+                width,
+                height,
+                channels=channels,
+                frame_id=frame_id,
+            )
+            for box_id in result.invalidated_box_ids:
+                self._freshness_entries.pop(box_id, None)
+                self._evicted_box_ids.discard(box_id)
+            self._frame_diffs_applied += 1
+            return result
+
+    def get_metrics(
+        self,
+        *,
+        verification_level: str = "unit_verified",
+    ) -> BridgeCompoundingMetrics:
+        """Return pool-wide superlinear compounding metrics and SHA-256 witness receipt."""
+        with self._lock:
+            scaling = self._ledger.summarize_scaling(
+                verification_level=verification_level
+            )
+            witness_receipt = scaling.to_witness_receipt()
+            witness_valid = verify_witness_receipt(witness_receipt)
+            index_stats = self._index.snapshot_stats()
+            return BridgeCompoundingMetrics(
+                scaling=scaling,
+                witness_receipt=witness_receipt,
+                witness_valid=witness_valid,
+                index_stats=index_stats,
+                active_seats=scaling.active_agents,
+                evicted_stale_count=self._evicted_stale_count,
+                invalidation_events=self._invalidation_events,
+                frame_diffs_applied=self._frame_diffs_applied,
+            )
+
+    summarize_compounding = get_metrics

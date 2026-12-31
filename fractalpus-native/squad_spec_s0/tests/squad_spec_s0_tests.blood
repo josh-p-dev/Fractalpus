@@ -231,3 +231,114 @@ priv fn test_namespace_entrypoints() {
 test "namespace-qualified crate entrypoints dispatch cleanly without Host" {
     test_namespace_entrypoints()
 }
+
+pub fn test_glob_overlap_boundary_and_backslash() -> u8 {
+    if (!globs_overlap("src\\a\\b.py", "src/a/*.py")) { return 1u8 }
+    if (!globs_overlap("fractalpus-native/**", "fractalpus-native/squad_spec_s0/src/main.blood")) { return 2u8 }
+    if (!globs_overlap("a?c.rs", "abc.rs")) { return 3u8 }
+    if (globs_overlap("src/*.py", "tests/*.rs")) { return 4u8 }
+    if (!globs_overlap("", "")) { return 5u8 }
+    if (globs_overlap("", "a")) { return 6u8 }
+    0u8
+}
+
+test "glob overlap handles backslashes wildcards and empty strings" {
+    assert(test_glob_overlap_boundary_and_backslash() == 0u8)
+}
+
+pub fn test_helpers_clamp_and_unique_hits() -> u8 {
+    if (clamp_f64(-5.0, -0.5, 0.5) != -0.5) { return 1u8 }
+    if (clamp_f64(5.0, -0.5, 0.5) != 0.5) { return 2u8 }
+    if (clamp_f64(0.25, -0.5, 0.5) != 0.25) { return 3u8 }
+
+    let q: Vec<str> = ["a", "a", "b", "c"]
+    let t: Vec<str> = ["b", "c", "d"]
+    if (count_distinct_hits(q, t) != 2) { return 4u8 }
+
+    let u = unique_strings_preserve_order(["x", "y", "x", "z"])
+    if (u.len() != 3) { return 5u8 }
+    if (u[0] != "x" || u[1] != "y" || u[2] != "z") { return 6u8 }
+    0u8
+}
+
+test "clamp_f64 unique_strings_preserve_order and count_distinct_hits" {
+    assert(test_helpers_clamp_and_unique_hits() == 0u8)
+}
+
+pub fn test_score_catalog_empty_candidates_fallback() -> u8 {
+    let resp = score_catalog(ScoreCatalogRequest {
+        extensions: [".py"]
+        filenames: ["pyproject.toml"]
+        path_tokens: ["api"]
+        title_tokens: ["test"]
+        epic_tokens: []
+        stack_tokens: ["python"]
+        task_family_norm: "backend"
+        candidates: []
+    })
+    if (!resp.ok) { return 1u8 }
+    if (resp.best_squad_id != "polyglot-swe-squad") { return 2u8 }
+    if (resp.best_score != 1.0) { return 3u8 }
+    0u8
+}
+
+test "score_catalog falls back cleanly on empty candidate list" {
+    assert(test_score_catalog_empty_candidates_fallback() == 0u8)
+}
+
+pub fn test_resolve_task_include_shadow_and_unicode() -> u8 {
+    let resp = resolve_task(ResolveTaskRequest {
+        query_tokens: ["\u{4E2D}\u{6587}", "blood"]
+        owned_globs: ["fractalpus-native/**"]
+        include_shadow: true
+        squads: [
+            SquadCandidate {
+                squad_id: "shadow-uni"
+                state: "SHADOW_EVAL"
+                squad_tokens: ["\u{4E2D}\u{6587}"]
+                member_globs: ["fractalpus-native/**"]
+                causal_synergy_score: 0.2
+                squad_pass_rate: 0.5
+            }
+        ]
+    })
+    if (!resp.ok) { return 1u8 }
+    if (resp.ranked.len() != 1) { return 2u8 }
+    if (resp.best_squad_id != "shadow-uni") { return 3u8 }
+    0u8
+}
+
+test "resolve_task includes shadow squad when requested and handles unicode tokens" {
+    assert(test_resolve_task_include_shadow_and_unicode() == 0u8)
+}
+
+pub fn test_select_roster_empty_inputs() -> u8 {
+    let resp = select_roster(SelectRosterRequest {
+        required_skills: []
+        candidates: []
+    })
+    if (!resp.ok) { return 1u8 }
+    if (resp.selected.len() != 0) { return 2u8 }
+    if (resp.total_chemistry_score != 0.0) { return 3u8 }
+    if (resp.role_diversity_count != 0) { return 4u8 }
+    0u8
+}
+
+test "select_roster handles empty required_skills and candidates" {
+    assert(test_select_roster_empty_inputs() == 0u8)
+}
+
+pub fn test_cli_unknown_subcommand_and_missing_input() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let u_args: Vec<str> = ["nonexistent_subcommand"]
+    if (run_cli_args(u_args.view_of()) == 0u8) { return 1u8 }
+
+    let m_args: Vec<str> = ["score_catalog", "--input", "__nonexistent_wd3_squad_spec_input__.json"]
+    if (run_cli_args(m_args.view_of()) == 0u8) { return 2u8 }
+    0u8
+}
+
+test "cli fails closed on unknown subcommand and missing input file" {
+    provide { std.sys.Host } {
+        assert(test_cli_unknown_subcommand_and_missing_input() == 0u8)
+    }
+}

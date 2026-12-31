@@ -650,9 +650,12 @@ def _record_graveyard_scar_unlocked(
         raise ValueError(f"Graveyard scar `e_value` must be a finite float (got {e_value!r}).")
     eff_e_value = float(e_value)
 
-    if ttl_days is not None:
-        if isinstance(ttl_days, bool) or not math.isfinite(float(ttl_days)) or float(ttl_days) <= 0:
-            raise ValueError(f"Graveyard scar `ttl_days` must be a finite positive number (got {ttl_days!r}).")
+    if ttl_days is not None and (
+        isinstance(ttl_days, bool)
+        or not math.isfinite(float(ttl_days))
+        or float(ttl_days) <= 0
+    ):
+        raise ValueError(f"Graveyard scar `ttl_days` must be a finite positive number (got {ttl_days!r}).")
 
     for field_name, field_val in (
         ("summary", eff_symptom),

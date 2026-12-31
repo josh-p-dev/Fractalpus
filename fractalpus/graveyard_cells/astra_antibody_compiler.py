@@ -102,7 +102,7 @@ def _has_bucket_a_leak(value: Any) -> bool:
     return bool(_BUCKET_A_LEAK_RE.search(value))
 
 
-def _rule_sort_key(rule: "AntibodyRuleV1") -> tuple[str, str, str]:
+def _rule_sort_key(rule: AntibodyRuleV1) -> tuple[str, str, str]:
     """Deterministic canonical ordering key for compiled antibody rules."""
     return (rule.severity, rule.source, rule.rule_id)
 

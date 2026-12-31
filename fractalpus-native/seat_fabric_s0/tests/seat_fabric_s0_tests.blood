@@ -393,3 +393,92 @@ test "order_events deterministic sort across 128 events" {
     assert(resp.ordered_events[0u64].timestamp_us == 1200i64)
     assert(resp.ordered_events[107u64].timestamp_us == 2270i64)
 }
+
+pub fn test_seat_fabric_ping_and_backend_contract() -> u8 {
+    let arb = new_arbiter()
+    let out = dispatch_json_line(mut arb, "{\"op\":\"ping\"}")
+    let resp = std.json.decode<PingResponse>(out) catch {
+        std.json.Bad { .. } => return 1u8
+    }
+    if (!resp.ok || resp.status != "PONG" || resp.backend != "blood_s0") {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_seat_fabric_acquire_renew_release_boundary() -> u8 {
+    let arb = new_arbiter()
+    let g = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"wk2-a\",\"seat_id\":\"wk2-s1\",\"hwnd\":\"0x99\",\"ttl_ms\":1000,\"now_ms\":50}",
+    )
+    let g_resp = std.json.decode<AcquireGrantedResponse>(g) catch {
+        std.json.Bad { .. } => return 1u8
+    }
+    if (!g_resp.ok || g_resp.status != "GRANTED" || g_resp.lease.expires_at_ms != 1050i64) {
+        return 2u8
+    }
+    let tok = g_resp.lease.lease_token.clone()
+
+    let bad_rel = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"release_lease\",\"lease_token\":\"${tok}\",\"agent_id\":\"wk2-wrong\"}",
+    )
+    let bad_rel_resp = std.json.decode<RenewStatusResponse>(bad_rel) catch {
+        std.json.Bad { .. } => return 3u8
+    }
+    if (bad_rel_resp.ok || bad_rel_resp.status != "TOKEN_MISMATCH") {
+        return 4u8
+    }
+
+    let ok_rel = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"release_lease\",\"lease_token\":\"${tok}\",\"agent_id\":\"wk2-a\"}",
+    )
+    let ok_rel_resp = std.json.decode<ReleaseOkResponse>(ok_rel) catch {
+        std.json.Bad { .. } => return 5u8
+    }
+    if (!ok_rel_resp.ok || ok_rel_resp.status != "RELEASED" || arb.leases.len() != 0u64) {
+        return 6u8
+    }
+    0u8
+}
+
+pub fn test_seat_fabric_malformed_json_and_unknown_op() -> u8 {
+    let arb = new_arbiter()
+    let e_bad = dispatch_json_line(mut arb, "{malformed")
+    let bad_resp = std.json.decode<ErrorResponse>(e_bad) catch {
+        std.json.Bad { .. } => return 1u8
+    }
+    if (bad_resp.ok || bad_resp.error_code != "INVALID_JSON") {
+        return 2u8
+    }
+    let e_unk = dispatch_json_line(mut arb, "{\"op\":\"wk2_unknown\"}")
+    let unk_resp = std.json.decode<ErrorResponse>(e_unk) catch {
+        std.json.Bad { .. } => return 3u8
+    }
+    if (unk_resp.ok || unk_resp.error_code != "UNKNOWN_OP") {
+        return 4u8
+    }
+    0u8
+}
+
+pub fn test_seat_fabric_empty_resources_and_order_events_empty() -> u8 {
+    let arb = new_arbiter()
+    let e_empty = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"wk2-a\",\"ttl_ms\":1000,\"now_ms\":100}",
+    )
+    let empty_resp = std.json.decode<ErrorResponse>(e_empty) catch {
+        std.json.Bad { .. } => return 1u8
+    }
+    if (empty_resp.ok || empty_resp.error_code != "EMPTY_RESOURCES") {
+        return 2u8
+    }
+    let events: Vec<RingEvent> = []
+    let ord = order_events(events.view_of(), .None)
+    if (!ord.ok || ord.pruned_count != 0i64 || ord.ordered_events.len() != 0u64) {
+        return 3u8
+    }
+    0u8
+}

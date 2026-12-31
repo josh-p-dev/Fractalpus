@@ -110,3 +110,59 @@ test "test_dirty_hash_deterministic_repeat_and_unknown_cli" {
         assert(code == 1u8)
     }
 }
+
+pub fn test_dirty_hash_empty_frames_zero_ratio() -> u8 {
+    let resp = compute_delta(DeltaRequest {
+        previous: Vec<TileDigest>.new(),
+        current: Vec<TileDigest>.new(),
+    })
+    if (!resp.ok || resp.backend != "blood_s0" || resp.engine != "dirty_hash_s0") {
+        return 1u8
+    }
+    if (resp.total_prev != 0u64 || resp.total_curr != 0u64 || resp.changed_count != 0u64) {
+        return 2u8
+    }
+    if (resp.dirty_ratio != 0.0f64) {
+        return 3u8
+    }
+    0u8
+}
+
+pub fn test_dirty_hash_mixed_added_modified_removed() -> u8 {
+    let prev = Vec<TileDigest>.new()
+    prev.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "same" })
+    prev.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "old" })
+    prev.push(TileDigest { tile_id: "2:0", x: 2i64, y: 0i64, digest: "gone" })
+
+    let curr = Vec<TileDigest>.new()
+    curr.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "same" })
+    curr.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "new" })
+    curr.push(TileDigest { tile_id: "3:0", x: 3i64, y: 0i64, digest: "added" })
+
+    let resp = compute_delta(DeltaRequest { previous: prev, current: curr })
+    if (!resp.ok || resp.unchanged_count != 1u64 || resp.changed_count != 3u64) {
+        return 1u8
+    }
+    if (resp.dirty_ratio != 0.75f64) {
+        return 2u8
+    }
+    if (resp.dirty[0].change != "modified" || resp.dirty[1].change != "added" || resp.dirty[2].change != "removed") {
+        return 3u8
+    }
+    0u8
+}
+
+pub fn test_dirty_hash_cli_version_and_unknown_cmd() -> u8 {
+    let ver = Vec<str>.new()
+    ver.push("--version")
+    let bad = Vec<str>.new()
+    bad.push("wk2-invalid-cmd")
+    provide { std.sys.Stdio.Capture } {
+        let ver_code = dirty_hash_s0.run_cli_args(ver.view_of())
+        let bad_code = dirty_hash_s0.run_cli_args(bad.view_of())
+        if (ver_code != 0u8 || bad_code != 1u8) {
+            return 1u8
+        }
+    }
+    0u8
+}

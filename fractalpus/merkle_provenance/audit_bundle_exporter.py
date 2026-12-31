@@ -1,0 +1,244 @@
+"""Deterministic, Replayable Hash-Chained Audit Bundle Exporter.
+
+Emits pure-Python stdlib SHA-256 hash-chained run audit bundles into a target
+directory containing:
+- ``MANIFEST.json``: schema version, sorted file digests, RFC 6962 Merkle root,
+  genesis hash, entry counts, and zero-intervention proof summary.
+- ``INTERVENTION_LOG.jsonl``: hash-chained intervention/event log from GENESIS_HASH.
+- ``TRAJECTORY_GRAPH.jsonl``: hash-chained DAG/trajectory nodes & edges from GENESIS_HASH.
+- ``COST_LEDGER.json``: honest accounting summary with ``$0`` native/SmartScript share.
+
+All exported records are validated fail-closed via ``validate_provenance_payload``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from fractalpus.merkle_provenance.ledger import (
+    GENESIS_HASH,
+    canonical_json_bytes,
+    compute_entry_hash,
+    compute_merkle_root,
+    hash_leaf,
+    validate_provenance_payload,
+)
+
+AUDIT_BUNDLE_SCHEMA_VERSION: str = "1.0"
+
+MANIFEST_FILENAME: str = "MANIFEST.json"
+INTERVENTION_LOG_FILENAME: str = "INTERVENTION_LOG.jsonl"
+TRAJECTORY_GRAPH_FILENAME: str = "TRAJECTORY_GRAPH.jsonl"
+COST_LEDGER_FILENAME: str = "COST_LEDGER.json"
+
+REQUIRED_BUNDLE_FILES: tuple[str, ...] = (
+    COST_LEDGER_FILENAME,
+    INTERVENTION_LOG_FILENAME,
+    MANIFEST_FILENAME,
+    TRAJECTORY_GRAPH_FILENAME,
+)
+
+CONTENT_BUNDLE_FILES: tuple[str, ...] = (
+    COST_LEDGER_FILENAME,
+    INTERVENTION_LOG_FILENAME,
+    TRAJECTORY_GRAPH_FILENAME,
+)
+
+HUMAN_INTERVENTION_ACTOR_TYPES: frozenset[str] = frozenset({"human", "user", "operator"})
+HUMAN_INTERVENTION_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "human_intervention",
+        "manual_override",
+        "operator_intervention",
+        "user_intervention",
+    }
+)
+
+
+def is_human_intervention_event(record: Mapping[str, Any]) -> bool:
+    """Return True iff *record* represents a human intervention during a trial."""
+    if bool(record.get("is_human_intervention")):
+        return True
+    event_type = str(record.get("event_type", "")).strip().lower()
+    if event_type in HUMAN_INTERVENTION_EVENT_TYPES:
+        return True
+    actor_type = str(record.get("actor_type", "")).strip().lower()
+    return actor_type in HUMAN_INTERVENTION_ACTOR_TYPES
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _build_chained_jsonl_lines(
+    records: Sequence[Mapping[str, Any]],
+) -> tuple[bytes, int, list[dict[str, Any]]]:
+    """Serialize *records* into a deterministic SHA-256 hash-chained JSONL byte stream."""
+    prev_entry_hash = GENESIS_HASH
+    lines: list[bytes] = []
+    entries: list[dict[str, Any]] = []
+
+    for seq, raw_record in enumerate(records):
+        if not isinstance(raw_record, Mapping):
+            raise TypeError(
+                f"Expected mapping for bundle record at seq {seq}, got {type(raw_record).__name__}"
+            )
+        record = dict(raw_record)
+        validate_provenance_payload(record)
+
+        core = {
+            "seq": seq,
+            "prev_entry_hash": prev_entry_hash,
+            "payload": record,
+        }
+        leaf_hash = hash_leaf(core)
+        entry_hash = compute_entry_hash(prev_entry_hash, leaf_hash)
+        entry = {
+            **core,
+            "leaf_hash": leaf_hash,
+            "entry_hash": entry_hash,
+        }
+        entries.append(entry)
+        lines.append(canonical_json_bytes(entry) + b"\n")
+        prev_entry_hash = entry_hash
+
+    return b"".join(lines), len(entries), entries
+
+
+def _build_cost_ledger(cost_summary: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Build a canonical, validated COST_LEDGER.json payload."""
+    raw = dict(cost_summary) if cost_summary is not None else {}
+    validate_provenance_payload(raw)
+
+    total_cost_usd = float(raw.get("total_cost_usd", 0.0))
+    paid_cost_usd = float(raw.get("paid_cost_usd", total_cost_usd))
+    native_smartscript_count = int(raw.get("native_smartscript_count", 0))
+    paid_call_count = int(raw.get("paid_call_count", 0))
+    total_calls = int(raw.get("total_calls", native_smartscript_count + paid_call_count))
+
+    if total_cost_usd < 0.0 or paid_cost_usd < 0.0:
+        raise ValueError("Cost totals must be non-negative")
+    if native_smartscript_count < 0 or paid_call_count < 0 or total_calls < 0:
+        raise ValueError("Call counts must be non-negative")
+
+    if "zero_cost_share" in raw:
+        zero_cost_share = float(raw["zero_cost_share"])
+    elif total_calls > 0:
+        zero_cost_share = native_smartscript_count / total_calls
+    else:
+        zero_cost_share = 1.0 if total_cost_usd == 0.0 else 0.0
+
+    if not (0.0 <= zero_cost_share <= 1.0):
+        raise ValueError(f"zero_cost_share must be within [0.0, 1.0], got {zero_cost_share}")
+
+    breakdown = raw.get("breakdown", {})
+    if not isinstance(breakdown, Mapping):
+        raise TypeError("COST_LEDGER breakdown must be a mapping")
+
+    ledger: dict[str, Any] = {
+        "schema_version": AUDIT_BUNDLE_SCHEMA_VERSION,
+        "total_cost_usd": round(total_cost_usd, 12),
+        "paid_cost_usd": round(paid_cost_usd, 12),
+        "native_smartscript_count": native_smartscript_count,
+        "paid_call_count": paid_call_count,
+        "total_calls": total_calls,
+        "zero_cost_share": round(zero_cost_share, 12),
+        "breakdown": dict(breakdown),
+    }
+    validate_provenance_payload(ledger)
+    return ledger
+
+
+def compute_bundle_merkle_root(file_digests: Mapping[str, str]) -> str:
+    """Compute the RFC 6962 Merkle root over sorted ``(filename, sha256)`` pairs."""
+    leaf_hashes = [
+        hash_leaf({"file": name, "sha256": file_digests[name]})
+        for name in sorted(file_digests.keys())
+    ]
+    return compute_merkle_root(leaf_hashes)
+
+
+@dataclass(frozen=True)
+class AuditBundleExportResult:
+    """Summary returned after exporting a deterministic audit bundle."""
+
+    bundle_dir: Path
+    manifest: dict[str, Any]
+    bundle_merkle_root: str
+    file_digests: dict[str, str]
+    human_interventions_during_trial: int
+    zero_intervention_proof: bool
+
+
+def export_audit_bundle(
+    target_dir: Path | str,
+    *,
+    interventions: Sequence[Mapping[str, Any]] = (),
+    trajectory_nodes: Sequence[Mapping[str, Any]] = (),
+    cost_summary: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> AuditBundleExportResult:
+    """Export a deterministic, hash-chained audit bundle into *target_dir*.
+
+    Raises ``ReceiptPrivacyError`` if any record or metadata value violates the
+    Hard Privacy Rail (secrets, credentials, or machine-local user paths).
+    """
+    out_dir = Path(target_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    intervention_bytes, intervention_count, intervention_entries = _build_chained_jsonl_lines(
+        interventions
+    )
+    trajectory_bytes, trajectory_node_count, _ = _build_chained_jsonl_lines(trajectory_nodes)
+    cost_ledger = _build_cost_ledger(cost_summary)
+    cost_ledger_bytes = canonical_json_bytes(cost_ledger) + b"\n"
+
+    human_interventions = sum(
+        1 for entry in intervention_entries if is_human_intervention_event(entry["payload"])
+    )
+    zero_intervention_proof = human_interventions == 0
+
+    meta_dict = dict(metadata) if metadata is not None else {}
+    validate_provenance_payload(meta_dict)
+
+    file_bytes_map: dict[str, bytes] = {
+        COST_LEDGER_FILENAME: cost_ledger_bytes,
+        INTERVENTION_LOG_FILENAME: intervention_bytes,
+        TRAJECTORY_GRAPH_FILENAME: trajectory_bytes,
+    }
+    file_digests: dict[str, str] = {
+        name: _sha256_bytes(file_bytes_map[name]) for name in sorted(file_bytes_map.keys())
+    }
+    bundle_merkle_root = compute_bundle_merkle_root(file_digests)
+
+    manifest: dict[str, Any] = {
+        "schema_version": AUDIT_BUNDLE_SCHEMA_VERSION,
+        "genesis_hash": GENESIS_HASH,
+        "files": sorted(file_digests.keys()),
+        "file_digests": file_digests,
+        "bundle_merkle_root": bundle_merkle_root,
+        "intervention_count": intervention_count,
+        "trajectory_node_count": trajectory_node_count,
+        "human_interventions_during_trial": human_interventions,
+        "zero_intervention_proof": zero_intervention_proof,
+        "metadata": meta_dict,
+    }
+    validate_provenance_payload(manifest)
+    manifest_bytes = canonical_json_bytes(manifest) + b"\n"
+
+    for name, data in file_bytes_map.items():
+        (out_dir / name).write_bytes(data)
+    (out_dir / MANIFEST_FILENAME).write_bytes(manifest_bytes)
+
+    return AuditBundleExportResult(
+        bundle_dir=out_dir,
+        manifest=manifest,
+        bundle_merkle_root=bundle_merkle_root,
+        file_digests=file_digests,
+        human_interventions_during_trial=human_interventions,
+        zero_intervention_proof=zero_intervention_proof,
+    )

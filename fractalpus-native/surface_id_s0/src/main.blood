@@ -99,12 +99,12 @@ priv fn normalize_surface_id(raw: str) -> str {
         let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
         if is_ws {
             if !prev_space && out.len() > 0u64 {
-                out.push(32u8)
+                out.push_byte(32u8)
                 prev_space = true
             }
         } else {
             let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-            out.push(lower)
+            out.push_byte(lower)
             prev_space = false
         }
         i += 1u64
@@ -207,7 +207,7 @@ priv fn u64_to_hex16(val: u64) -> str {
     let i: u64 = 0u64
     while i < 16u64 {
         let nibble = ((val >> shift) & 15u64).to_u8()
-        out.push(hex_digit(nibble))
+        out.push_byte(hex_digit(nibble))
         if shift >= 4u64 {
             shift -= 4u64
         }

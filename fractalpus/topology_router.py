@@ -68,6 +68,19 @@ TOPOLOGIES: tuple[str, ...] = (
     "heterarchy",
 )
 
+RIGHT_SIZED_TOPOLOGIES: tuple[str, ...] = (
+    "1hop_sniper",
+    "l1_to_l3",
+)
+
+_WRAPPER_TOPOLOGIES: frozenset[str] = frozenset(
+    {
+        "heterogeneous_4tier",
+        "fractalpus_4tier",
+        "2tier_lean",
+    }
+)
+
 ALLOWED_FEATURE_FIELDS: frozenset[str] = frozenset(
     {
         "files",
@@ -1228,6 +1241,93 @@ def _compute_win_rates(records: list[dict[str, Any]]) -> dict[str, float]:
     if total == 0:
         return {t: 0.0 for t in TOPOLOGIES}
     return {t: wins[t] / total for t in TOPOLOGIES}
+
+
+def right_size_topology(
+    proposed_topology: str,
+    *,
+    width: int = 1,
+    shared_contracts: int = 0,
+    risk: str = "low",
+    coupling_score: float = 0.0,
+    cross_subsystem: bool = False,
+    has_cross_module_edges: bool = False,
+    disjoint: bool = True,
+    is_sniper_eligible: bool | None = None,
+) -> dict[str, Any]:
+    """Right-size hollow width-1 disjoint wrappers strictly by coupling and risk.
+
+    Never uses arbitrary file-count thresholds: a large disjoint low-risk codemod
+    can still collapse a hollow 1:1 ``L2 -> L3`` wrapper, while a small tightly-
+    coupled or high-risk slice strictly preserves 4-tier topology.
+    """
+    norm_risk = str(risk or "low").strip().lower()
+    if norm_risk not in VALID_RISKS:
+        raise ValueError(f"right_size_topology: risk must be one of {sorted(VALID_RISKS)}, got {risk!r}")
+    norm_width = max(0, int(width))
+    norm_shared = max(0, int(shared_contracts))
+    norm_coupling = min(1.0, max(0.0, float(coupling_score)))
+
+    signals = {
+        "shared_contracts": norm_shared,
+        "risk": norm_risk,
+        "coupling_score": round(norm_coupling, 6),
+        "cross_subsystem": bool(cross_subsystem),
+        "has_cross_module_edges": bool(has_cross_module_edges),
+        "disjoint": bool(disjoint),
+    }
+
+    if norm_width > 1:
+        reason = "multi_slice_fanout_preserve"
+        right_sized = proposed_topology
+        eliminated = False
+    elif norm_risk == "high":
+        reason = "high_risk_preserve_topology"
+        right_sized = proposed_topology
+        eliminated = False
+    elif norm_shared > 0:
+        reason = "shared_contracts_preserve_topology"
+        right_sized = proposed_topology
+        eliminated = False
+    elif cross_subsystem:
+        reason = "cross_subsystem_preserve_topology"
+        right_sized = proposed_topology
+        eliminated = False
+    elif has_cross_module_edges:
+        reason = "cross_module_edges_preserve_topology"
+        right_sized = proposed_topology
+        eliminated = False
+    elif not disjoint:
+        reason = "non_disjoint_preserve_topology"
+        right_sized = proposed_topology
+        eliminated = False
+    elif norm_coupling >= 0.5:
+        reason = "high_coupling_preserve_topology"
+        right_sized = proposed_topology
+        eliminated = False
+    elif proposed_topology not in _WRAPPER_TOPOLOGIES:
+        reason = "already_lean_topology"
+        right_sized = proposed_topology
+        eliminated = False
+    elif is_sniper_eligible is True or (
+        is_sniper_eligible is None and norm_risk == "low" and norm_coupling <= 0.1
+    ):
+        reason = "width1_disjoint_low_risk_sniper"
+        right_sized = "1hop_sniper"
+        eliminated = True
+    else:
+        reason = "width1_disjoint_collapse_l2_wrapper"
+        right_sized = "l1_to_l3"
+        eliminated = True
+
+    return {
+        "original_topology": proposed_topology,
+        "right_sized_topology": right_sized,
+        "hollow_wrapper_eliminated": eliminated,
+        "reason": reason,
+        "width": norm_width,
+        "signals": signals,
+    }
 
 
 def predict_topology(

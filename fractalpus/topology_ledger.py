@@ -96,6 +96,8 @@ __all__ = [
     "canonical_json_sha256",
     "append_ledger_record",
     "read_ledger_records",
+    "record_right_sizing_decision",
+    "read_right_sizing_decisions",
     "verify_split_isolation",
     "validate_ledger_file",
     "OUTCOME_PRECEDENCE",
@@ -355,6 +357,55 @@ def read_ledger_records(path: Path | str) -> list[dict[str, Any]]:
                     )
                 records.append(parsed)
     return records
+
+
+def record_right_sizing_decision(
+    path: Path | str,
+    decision: dict[str, Any],
+    *,
+    task_id: str = "",
+    notes: str = "",
+    context: str = "right_sizing",
+) -> dict[str, Any]:
+    """Validate zero-leakage and append a topology right-sizing decision record."""
+    if not isinstance(decision, dict):
+        raise ValueError(
+            f"{context}: decision must be a dict, got {type(decision).__name__}"
+        )
+
+    leaked = _scan_forbidden_keys(decision)
+    if leaked:
+        raise LeakageError(
+            f"{context}: forbidden leakage field(s) detected: {', '.join(leaked)}"
+        )
+
+    entry: dict[str, Any] = {
+        "record_type": "topology_right_sizing",
+        "original_topology": str(decision.get("original_topology", "")),
+        "right_sized_topology": str(decision.get("right_sized_topology", "")),
+        "hollow_wrapper_eliminated": bool(decision.get("hollow_wrapper_eliminated", False)),
+        "reason": str(decision.get("reason", "")),
+        "width": int(decision.get("width", 1)),
+        "signals": dict(decision.get("signals") or {}),
+    }
+    if task_id:
+        entry["task_id"] = str(task_id)
+    if notes:
+        entry["notes"] = str(notes)
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _locked_append_jsonl(target, entry)
+    return entry
+
+
+def read_right_sizing_decisions(path: Path | str) -> list[dict[str, Any]]:
+    """Read topology right-sizing decision records from a JSONL ledger."""
+    return [
+        rec
+        for rec in read_ledger_records(path)
+        if rec.get("record_type") == "topology_right_sizing"
+    ]
 
 
 def verify_split_isolation(

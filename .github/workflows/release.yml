@@ -199,6 +199,7 @@ jobs:
           PY
 
       - name: Upload Windows Ghost Hands binaries
+        timeout-minutes: 3
         uses: actions/upload-artifact@v4
         with:
           name: ghost-hands-windows-x86_64
@@ -422,6 +423,7 @@ jobs:
           PY
 
       - name: Upload macOS Ghost Hands binaries
+        timeout-minutes: 3
         uses: actions/upload-artifact@v4
         with:
           name: ghost-hands-macos-arm64
@@ -645,6 +647,7 @@ jobs:
           PY
 
       - name: Upload Linux Ghost Hands binaries
+        timeout-minutes: 3
         uses: actions/upload-artifact@v4
         with:
           name: ghost-hands-linux-x86_64
@@ -696,26 +699,106 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           python -B - <<'PY'
+          from collections import deque
           import hashlib
           import hmac
           import json
           import os
           from pathlib import Path
+          import re
+          import shutil
           import subprocess
+          import sys
           import tempfile
 
           platform = os.environ["PLATFORM"].strip()
           exe_ext = os.environ["EXE_EXT"]
           repository = os.environ["REPOSITORY"].strip()
           asset = f"fractalpus-native-{platform}{exe_ext}"
+          is_windows = platform.startswith("windows")
+          windowless_asset = "fractalpus-nativew-windows-x86_64.exe"
+          assets = (asset, windowless_asset) if is_windows else (asset,)
+
+          def collect_unified_native_paths(repo_root: Path) -> list[str]:
+              repo_resolved = repo_root.resolve()
+              native_root = (repo_resolved / "fractalpus-native").resolve()
+              workspace_file = native_root / "workspace.blood"
+              if not workspace_file.is_file():
+                  raise ValueError(f"Missing workspace manifest: {workspace_file}")
+              ws_text = workspace_file.read_text(encoding="utf-8")
+              m_block = re.search(r"members\s*:\s*\[([^\]]+)\]", ws_text, re.S)
+              if not m_block:
+                  raise ValueError("Unable to parse members from fractalpus-native/workspace.blood")
+              raw_members = [
+                  m.strip()
+                  for m in re.findall(r'"([^"]+)"', m_block.group(1))
+                  if m.strip() and m.strip() != "."
+              ]
+              if not raw_members:
+                  raise ValueError("Empty workspace members after skipping '.' in fractalpus-native/workspace.blood")
+
+              watch_dirs: set[Path] = set()
+              for member in raw_members:
+                  member_dir = (native_root / member).resolve()
+                  try:
+                      member_dir.relative_to(native_root)
+                  except ValueError as exc:
+                      raise ValueError(f"Workspace member escapes fractalpus-native/: {member}") from exc
+                  if not member_dir.is_dir():
+                      raise ValueError(f"Workspace member directory does not exist: {member}")
+                  watch_dirs.add(member_dir)
+
+              cli_dir = (native_root / "cli").resolve()
+              cli_pkg = cli_dir / "package.blood"
+              if not cli_pkg.is_file():
+                  raise ValueError(f"Missing CLI package manifest: {cli_pkg}")
+              path_dep_re = re.compile(r'\.Path\s*\{\s*path\s*:\s*"([^"]+)"\s*\}')
+              cli_deps = path_dep_re.findall(cli_pkg.read_text(encoding="utf-8"))
+              if not cli_deps:
+                  raise ValueError("No .Path dependencies found in fractalpus-native/cli/package.blood")
+
+              queue: deque[Path] = deque([cli_dir])
+              visited: set[Path] = set()
+              while queue:
+                  pkg_dir = queue.popleft()
+                  if pkg_dir in visited:
+                      continue
+                  visited.add(pkg_dir)
+                  watch_dirs.add(pkg_dir)
+                  pkg_file = pkg_dir / "package.blood"
+                  if not pkg_file.is_file():
+                      continue
+                  for rel_dep in path_dep_re.findall(pkg_file.read_text(encoding="utf-8")):
+                      dep_dir = (pkg_dir / rel_dep).resolve()
+                      try:
+                          dep_dir.relative_to(native_root)
+                      except ValueError as exc:
+                          raise ValueError(f"Path dependency escapes fractalpus-native/: {rel_dep}") from exc
+                      if not dep_dir.is_dir():
+                          raise ValueError(f"Path dependency directory does not exist: {rel_dep}")
+                      if dep_dir not in visited:
+                          queue.append(dep_dir)
+
+              watch_paths: set[str] = {
+                  "fractalpus-native/workspace.blood",
+                  "fractalpus-native/package.blood",
+                  "fractalpus-native/package.lock",
+                  "fractalpus-native/toolchain/",
+                  "fractalpus-native/scripts/build_windowless_pe.py",
+              }
+              for d in watch_dirs:
+                  rel_posix = d.relative_to(repo_resolved).as_posix().rstrip("/") + "/"
+                  watch_paths.add(rel_posix)
+              return sorted(watch_paths)
 
           def reuse():
               previous = subprocess.check_output(
                   ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD^"],
                   text=True,
               ).strip()
+              watch_paths = collect_unified_native_paths(Path.cwd())
               if subprocess.check_output([
-                  "git", "diff", "--name-only", f"refs/tags/{previous}..HEAD", "--", "fractalpus-native/",
+                  "git", "diff", "--name-only", f"refs/tags/{previous}..HEAD", "--", *watch_paths,
               ]):
                   print("fractalpus-native changed; building from source")
                   return False
@@ -726,9 +809,9 @@ jobs:
                       "gh", "release", "download", previous,
                       "--repo", repository,
                       "--dir", tmp,
-                      "--pattern", asset,
-                      "--pattern", "SHA256SUMS.txt",
                   ]
+                  for name in (*assets, "SHA256SUMS.txt"):
+                      download.extend(["--pattern", name])
                   subprocess.run(download, check=True)
 
                   hashes = {}
@@ -739,11 +822,15 @@ jobs:
                       if name in hashes:
                           raise ValueError(f"Duplicate checksum for {name}")
                       hashes[name] = digest.lower()
-                  if asset not in hashes:
-                      raise ValueError(f"Missing checksum entry for {asset}")
-                  actual = hashlib.sha256((root / asset).read_bytes()).hexdigest().lower()
-                  if not hmac.compare_digest(actual, hashes[asset]):
-                      raise ValueError(f"SHA-256 mismatch for {asset}")
+                  for name in assets:
+                      if name not in hashes:
+                          raise ValueError(f"Missing checksum entry for {name}")
+                      actual = hashlib.sha256((root / name).read_bytes()).hexdigest().lower()
+                      if not hmac.compare_digest(actual, hashes[name]):
+                          raise ValueError(f"SHA-256 mismatch for {name}")
+
+                  if not is_windows:
+                      (root / asset).chmod(0o755)
 
                   clean_env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
                   bin_path = str((root / asset).resolve())
@@ -758,11 +845,43 @@ jobs:
                       if not isinstance(json.loads(smoke.stdout), dict):
                           raise ValueError(f"Expected JSON object from {asset} {' '.join(args)}")
 
+                  if is_windows:
+                      verify_proc = subprocess.run(
+                          [
+                              sys.executable,
+                              "-B",
+                              "fractalpus-native/scripts/build_windowless_pe.py",
+                              "--verify",
+                              "--input",
+                              str((root / windowless_asset).resolve()),
+                              "--json",
+                          ],
+                          capture_output=True,
+                          text=True,
+                          check=False,
+                          env=clean_env,
+                      )
+                      if verify_proc.returncode != 0:
+                          raise ValueError(
+                              f"build_windowless_pe.py --verify failed (exit {verify_proc.returncode}): {verify_proc.stderr}"
+                          )
+                      verify_data = json.loads(verify_proc.stdout)
+                      if (
+                          not isinstance(verify_data, dict)
+                          or verify_data.get("ok") is not True
+                          or verify_data.get("subsystem") != 2
+                          or verify_data.get("checksum_valid") is False
+                      ):
+                          raise ValueError(f"Windowless PE verification failed for {windowless_asset}: {verify_data}")
+
                   stage = root / "verified"
                   stage.mkdir()
-                  (root / asset).rename(stage / asset)
+                  for name in assets:
+                      (root / name).rename(stage / name)
+                  if is_windows:
+                      shutil.copy2(stage / windowless_asset, stage / "fractalpus-nativew.exe")
                   stage.rename("dist-native")
-              print(f"Verified and reused {asset} from {previous}")
+              print(f"Verified and reused {', '.join(assets)} from {previous}")
               return True
 
           try:
@@ -1092,7 +1211,7 @@ jobs:
           PY
 
       - name: Build & verify windowless Windows Blood binary (fractalpus-nativew.exe)
-        if: runner.os == 'Windows'
+        if: steps.native_reuse.outputs.reused != 'true' && runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -1146,6 +1265,7 @@ jobs:
           PY
 
       - name: Upload unified native Blood CLI artifact
+        timeout-minutes: 3
         uses: actions/upload-artifact@v4
         with:
           name: native-blood-${{ matrix.platform }}
@@ -1452,24 +1572,28 @@ jobs:
           PY
 
       - name: Download prebuilt Windows Ghost Hands binaries
+        timeout-minutes: 3
         uses: actions/download-artifact@v4
         with:
           name: ghost-hands-windows-x86_64
           path: dist
 
       - name: Download prebuilt macOS Ghost Hands binaries
+        timeout-minutes: 3
         uses: actions/download-artifact@v4
         with:
           name: ghost-hands-macos-arm64
           path: dist
 
       - name: Download prebuilt Linux Ghost Hands binaries
+        timeout-minutes: 3
         uses: actions/download-artifact@v4
         with:
           name: ghost-hands-linux-x86_64
           path: dist
 
       - name: Download prebuilt unified native Blood CLI binaries
+        timeout-minutes: 3
         uses: actions/download-artifact@v4
         with:
           pattern: native-blood-*

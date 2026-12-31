@@ -143,12 +143,10 @@ def test_validate_capture_output_path_privacy_walls(tmp_path: Path) -> None:
     with pytest.raises(PrivacyRailError):
         validate_capture_output_path(outside_zone, repo_root=repo)
 
-    # Symlink escaping allowed boundary (skip cleanly if OS denies symlink creation)
-    outside = tmp_path / "outside_dir"
-    outside.mkdir()
+    # Symlink escaping allowed boundary into tracked repo dir (skip cleanly if OS denies symlink creation)
     link_path = captures / "escape_link"
     try:
-        os.symlink(outside, link_path, target_is_directory=True)
+        os.symlink(tracked_dir, link_path, target_is_directory=True)
     except OSError:
         pytest.skip("OS denied symlink creation without elevated privilege")
     else:

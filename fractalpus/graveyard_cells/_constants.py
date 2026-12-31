@@ -45,9 +45,10 @@ def get_facade_module() -> Any | None:
 
 def _import_sibling_loader():
     try:
-        from scripts._sibling_loader import load_sibling_module
-        return load_sibling_module
-    except ImportError:  # pragma: no cover - script-mode import fallback
+        from fractalpus._paths import load_plugin_script
+
+        return load_plugin_script("_sibling_loader").load_sibling_module
+    except (ImportError, OSError, AttributeError):  # pragma: no cover - script-mode import fallback
         _spec = importlib.util.spec_from_file_location("_sibling_loader", _THIS_DIR / "_sibling_loader.py")
         if _spec is None or _spec.loader is None:
             raise ImportError(f"Cannot load sibling loader from {_THIS_DIR}")

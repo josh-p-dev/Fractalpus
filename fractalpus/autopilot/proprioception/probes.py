@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pre-existing CLI proprioception probe touched only for bare scripts.* import cleanup (#5625) expiry=2027-06-30
 """Fast, read-only, factual System-0 proprioception probes (<50ms, $0).
 
 All probes:
@@ -160,11 +161,12 @@ def _resolve_shift_dirs(ops_dir: Path, repo_root: Path | None = None) -> list[Pa
         env_ops_path = Path(env_ops)
         candidates.append(env_ops_path / "shifts")
 
-    # Config-based resolver via scripts.pcp_engine.resolve_shifts_dir when available.
+    # Config-based resolver via pcp_engine.resolve_shifts_dir when available.
     if repo_root is not None:
         try:
-            from scripts import pcp_engine  # noqa: PLC0415
+            from fractalpus._paths import load_plugin_script  # noqa: PLC0415
 
+            pcp_engine = load_plugin_script("pcp_engine")
             resolved = pcp_engine.resolve_shifts_dir(repo_root)
             if resolved is not None:
                 candidates.append(Path(resolved))

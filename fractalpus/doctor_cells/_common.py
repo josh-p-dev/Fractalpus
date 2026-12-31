@@ -226,19 +226,15 @@ def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
     if cached is not _CACHE_MISS:
         return cached
     result = repo_root / ".ops"
-    for loader in ("fractalpus", "scripts"):
-        try:
-            if loader == "fractalpus":
-                from fractalpus.config_loader import resolve_ops_root as resolver
-            else:
-                from scripts.config_loader import resolve_ops_root as resolver
-            if callable(resolver):
-                resolved = resolver(repo_root, filename=filename)
-                if resolved is not None:
-                    result = Path(resolved)
-                    break
-        except Exception:
-            continue
+    try:
+        from fractalpus.config_loader import resolve_ops_root as resolver
+
+        if callable(resolver):
+            resolved = resolver(repo_root, filename=filename)
+            if resolved is not None:
+                result = Path(resolved)
+    except Exception:
+        pass
     return _cache_set(key, result)
 
 
@@ -249,18 +245,14 @@ def _resolve_primary_repo_root(repo_root: Path) -> Path | None:
     if cached is not _CACHE_MISS:
         return cached
     result: Path | None = None
-    for loader in ("fractalpus", "scripts"):
-        try:
-            if loader == "fractalpus":
-                from fractalpus.config_loader import resolve_primary_repo_root as resolver
-            else:
-                from scripts.config_loader import resolve_primary_repo_root as resolver
-            if callable(resolver):
-                primary = resolver(repo_root)
-                result = Path(primary) if primary is not None else None
-                break
-        except Exception:
-            continue
+    try:
+        from fractalpus.config_loader import resolve_primary_repo_root as resolver
+
+        if callable(resolver):
+            primary = resolver(repo_root)
+            result = Path(primary) if primary is not None else None
+    except Exception:
+        pass
     return _cache_set(key, result)
 
 

@@ -65,7 +65,7 @@ class PheromoneEntry:
         )
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except Exception:  # pragma: no cover - fallback when config_loader lacks slug or python -I
     MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 

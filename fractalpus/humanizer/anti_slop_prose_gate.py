@@ -25,14 +25,14 @@ __all__ = [
 def resolve_jev_model_slug() -> str:
     """Resolve hosted Jev model slug via SSOT config loader (no hardcoded literals)."""
     try:
-        from scripts.config_loader import MODEL_SLUG_JEV_1_16_0  # type: ignore[attr-defined]
+        from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 
         if isinstance(MODEL_SLUG_JEV_1_16_0, str) and MODEL_SLUG_JEV_1_16_0.strip():
             return MODEL_SLUG_JEV_1_16_0.strip()
     except (ImportError, AttributeError, KeyError, TypeError, ValueError):
         pass
     try:
-        from scripts.config_loader import resolve_jev_config
+        from fractalpus.config_loader import resolve_jev_config
 
         cfg = resolve_jev_config()
         model = cfg.get("model") if isinstance(cfg, Mapping) else None

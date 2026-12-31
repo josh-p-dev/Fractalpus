@@ -55,7 +55,7 @@ def _resolve_default_jev_model() -> str:
     except Exception:
         pass
     try:
-        from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _jev_slug  # type: ignore[import-not-found]
+        from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0 as _jev_slug
 
         if isinstance(_jev_slug, str) and _jev_slug.strip():
             return _jev_slug.strip()

@@ -31,7 +31,7 @@ from fractalpus.smartscripts.base import ALIGNMENT_VERDICTS
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
-    from scripts import config_loader as _config_loader
+    from fractalpus import config_loader as _config_loader
 except ImportError:  # pragma: no cover
     _config_loader = None  # type: ignore[assignment]
 

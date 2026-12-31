@@ -32,13 +32,11 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 def _load_optional_script(module_name: str) -> Any | None:
     """Load an optional plugin helper without bare ``from scripts`` imports or ``sys.path`` mutations."""
-    for mod_key in (f"scripts.{module_name}", module_name):
-        existing = sys.modules.get(mod_key)
-        if existing is not None:
-            return existing
     try:
-        return importlib.import_module(f"scripts.{module_name}")
-    except ImportError:
+        from fractalpus._paths import load_plugin_script
+
+        return load_plugin_script(module_name)
+    except Exception:
         pass
     candidates: list[Path] = []
     try:

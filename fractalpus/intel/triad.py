@@ -22,7 +22,7 @@ from fractalpus.intel.openrouter_client import (
 )
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _SSOT_JEV_MODEL_SLUG
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0 as _SSOT_JEV_MODEL_SLUG
 except ImportError:
     _SSOT_JEV_MODEL_SLUG = HOSTED_JEV_MODEL_ID
 

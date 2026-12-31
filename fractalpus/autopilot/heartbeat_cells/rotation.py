@@ -211,14 +211,6 @@ class _RotationMixin:
                 return defaults
         except Exception:
             pass
-        try:
-            from scripts.config_loader import resolve_shift_budgets
-
-            loaded = resolve_shift_budgets(self.repo_root, level=norm_lvl)
-            if isinstance(loaded, dict):
-                defaults.update({k: float(v) for k, v in loaded.items() if isinstance(v, (int, float))})
-        except Exception:
-            pass
         return defaults
 
     def _read_persisted_shift_state(self, cid: str, card: dict[str, Any]) -> dict[str, Any]:
@@ -595,16 +587,14 @@ class _RotationMixin:
 
     def _resolve_l0_successor_model(self) -> str:
         """Resolve configured default L0 model (default ``gemini-4-neon-xhigh``)."""
-        for mod_name in ("fractalpus.config_loader", "scripts.config_loader"):
-            try:
-                import importlib
+        try:
+            from fractalpus import config_loader as cl
 
-                cl = importlib.import_module(mod_name)
-                resolved = str(cl.resolve_model("l0", cwd=self.repo_root) or "").strip()
-                if resolved:
-                    return resolved
-            except Exception:
-                continue
+            resolved = str(cl.resolve_model("l0", cwd=self.repo_root) or "").strip()
+            if resolved:
+                return resolved
+        except Exception:
+            pass
         return "gemini-4-neon-xhigh"
 
     def _next_rotated_slot(self, card: dict[str, Any], cid: str, lvl: str) -> str:

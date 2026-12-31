@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pre-existing CLI prior-art gate touched only for bare scripts.* import cleanup (#5625) expiry=2027-06-30
 """Anti-Skim Primary-Source Prior-Art Mechanism Verification Gate.
 
 Pure Python 3.10+ stdlib core (with optional lazy S1 Jev depth check resolved
@@ -531,9 +532,9 @@ def _extract_markdown_units(text: str) -> list[tuple[int, str, str]]:
 
 
 def _resolve_default_s1_model() -> str:
-    """Resolve the configured System-1 model slug via ``scripts.config_loader``."""
+    """Resolve the configured System-1 model slug via ``fractalpus.config_loader``."""
     try:
-        from scripts.config_loader import load_config  # type: ignore[import-not-found]
+        from fractalpus.config_loader import load_config
 
         cfg = load_config()
         models = cfg.get("models") if isinstance(cfg, Mapping) else {}

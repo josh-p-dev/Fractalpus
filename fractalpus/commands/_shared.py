@@ -72,7 +72,4 @@ def get_cli_module() -> ModuleType:
         ):
             return main_mod
 
-    try:
-        return importlib.import_module("scripts.fractalpus_cli")
-    except ModuleNotFoundError:
-        return _load_cli_by_path()
+    return _load_cli_by_path()

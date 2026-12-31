@@ -193,10 +193,7 @@ def resolve_org_bus(org_bus_mod: Any = None) -> Any:
         ):
             return main_mod
 
-    try:
-        return importlib.import_module("scripts.org_bus")
-    except ModuleNotFoundError:
-        return _load_org_bus_by_path()
+    return _load_org_bus_by_path()
 
 
 def register_bus_command(

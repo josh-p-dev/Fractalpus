@@ -920,7 +920,7 @@ def _is_truthy_env(name: str) -> bool:
 
 def _resolve_jev_model() -> str:
     try:
-        from scripts import config_loader as cfg_mod
+        from fractalpus import config_loader as cfg_mod
 
         slug = getattr(cfg_mod, "MODEL_SLUG_JEV_1_16_0", None)
         if isinstance(slug, str) and slug.strip():

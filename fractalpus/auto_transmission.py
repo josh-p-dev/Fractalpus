@@ -38,7 +38,11 @@ try:
 except Exception:  # pragma: no cover - defensive fallback
     _locked_append_jsonl = None
 
-_gear_shifting = load_plugin_script("gear_shifting")
+try:
+    from . import gear_shifting as _gear_shifting
+except ImportError:  # pragma: no cover - wheel/script fallback
+    _gear_shifting = load_plugin_script("gear_shifting")
+
 _config_loader = load_plugin_script("config_loader")
 
 GEAR_ORDER: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")

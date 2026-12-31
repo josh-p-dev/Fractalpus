@@ -57,15 +57,21 @@ else:
     _self = _sys.modules.get(__name__)
     _board_cells.set_facade_module(_self)
     if _self is not None and __name__ != "__main__":
-        _sys.modules.setdefault("scripts.gh_board", _self)
         _sys.modules.setdefault("gh_board", _self)
-        try:
-            import scripts as _scripts_pkg
-        except ModuleNotFoundError as _exc:
-            if _exc.name != "scripts":
-                raise
-        else:
-            _scripts_pkg.gh_board = _self
+        _existing_scripts = _sys.modules.get("scripts")
+        if _existing_scripts is not None:
+            _existing_scripts_file = getattr(_existing_scripts, "__file__", None)
+            if _existing_scripts_file:
+                try:
+                    from pathlib import Path as _Path
+
+                    from fractalpus._paths import get_scripts_dir as _get_scripts_dir
+
+                    if _Path(_existing_scripts_file).resolve().parent == _get_scripts_dir().resolve():
+                        _sys.modules.setdefault("scripts.gh_board", _self)
+                        _existing_scripts.gh_board = _self
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

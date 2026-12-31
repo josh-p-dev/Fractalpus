@@ -268,7 +268,7 @@ class FrontierInquisitionResult:
 def _resolve_jev_model(repo_root: Path | None = None) -> str:
     """Resolve hosted Jev model dynamically from config_loader or jev_adapter (no literal)."""
     try:
-        from scripts import config_loader  # type: ignore[import-not-found]
+        from fractalpus import config_loader
 
         cfg_fn = getattr(config_loader, "resolve_jev_config", None)
         if callable(cfg_fn):

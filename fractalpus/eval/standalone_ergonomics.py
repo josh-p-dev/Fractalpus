@@ -62,11 +62,17 @@ def _utc_now_iso() -> str:
 
 
 def _load_config_loader() -> Any:
-    """Dynamically load ``scripts/config_loader.py`` without duplicating policy logic."""
+    """Dynamically load ``config_loader`` without duplicating policy logic."""
     try:
-        from scripts import config_loader as mod  # type: ignore[import-not-found]
+        from fractalpus import config_loader as mod
 
         return mod
+    except ImportError:
+        pass
+    try:
+        from fractalpus._paths import load_plugin_script
+
+        return load_plugin_script("config_loader")
     except ImportError:
         pass
     existing = sys.modules.get("scripts.config_loader") or sys.modules.get("config_loader")

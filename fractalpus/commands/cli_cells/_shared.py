@@ -230,19 +230,6 @@ def _load_script_module(module_name: str, *, plugin_root: Path | None = None) ->
         and (root_scripts_dir / f"{module_name}.py").is_file()
     )
 
-    try:
-        pkg_mod = importlib.import_module(f"scripts.{module_name}")
-    except ImportError:
-        pkg_mod = None
-    if pkg_mod is not None:
-        pkg_file_raw = getattr(pkg_mod, "__file__", None)
-        if pkg_file_raw:
-            pkg_file = Path(pkg_file_raw)
-            in_root_scripts = root_scripts_dir is not None and _is_path_within(pkg_file, root_scripts_dir)
-            in_sibling_scripts = _is_path_within(pkg_file, sibling_scripts_dir)
-            if in_root_scripts or (not explicit_root_has_script and in_sibling_scripts):
-                return pkg_mod
-
     candidate_dirs: list[Path] = []
     if root_scripts_dir is not None:
         candidate_dirs.append(root_scripts_dir)

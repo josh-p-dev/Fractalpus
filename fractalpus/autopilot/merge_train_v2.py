@@ -1816,7 +1816,7 @@ class MergeVerifyStageResult:
 def _load_jev_enabled_config(repo_dir: Path) -> bool:
     """Resolve ``jev.enabled`` from Fractalpus config (defaults to True)."""
     try:
-        from scripts.config_loader import load_config
+        from fractalpus.config_loader import load_config
 
         cfg = load_config(repo_dir)
         jev_cfg = cfg.get("jev")

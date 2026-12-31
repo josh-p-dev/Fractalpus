@@ -295,7 +295,7 @@ def resolve_s2_floor_config(repo_root: Path | str | None = None) -> dict[str, An
     provider_sort: str = "price"
 
     try:
-        from scripts.config_loader import load_config
+        from fractalpus.config_loader import load_config
 
         cfg = load_config(repo_root=root)
         if isinstance(cfg, Mapping):

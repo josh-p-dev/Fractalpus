@@ -30,9 +30,8 @@ from typing import Any
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 from fractalpus.ghost_hands.world_state import WorldStateFabric
-
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ImportError:
     MODEL_SLUG_JEV_1_16_0 = HOSTED_JEV_MODEL_ID
 

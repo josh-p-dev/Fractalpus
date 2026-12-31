@@ -1087,7 +1087,7 @@ SCAR_CATEGORIES: tuple[str, ...] = (
 def _resolve_jev_model_slug() -> str:
     """Resolve the hosted Jev S1 model slug via scripts/config_loader.py (SSOT)."""
     try:
-        from scripts import config_loader as _cfg_loader
+        from fractalpus import config_loader as _cfg_loader
 
         explicit = getattr(_cfg_loader, "MODEL_SLUG_JEV_1_16_0", None)
         if isinstance(explicit, str) and explicit.strip():

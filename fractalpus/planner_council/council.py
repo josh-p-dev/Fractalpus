@@ -465,7 +465,7 @@ def _resolve_invoke_astra_script(repo_root: Path) -> Path | None:
 def _resolve_peer_sniper_label(repo_root: Path) -> str:
     """Resolve configured peer sniper model label dynamically."""
     try:
-        from scripts import config_loader
+        from fractalpus import config_loader
 
         resolved = config_loader.resolve_model("peer_sniper", cwd=repo_root)
         if isinstance(resolved, str) and resolved.strip():

@@ -189,7 +189,7 @@ def _emit_pipeline_core_decision_effect(
 def _default_challenger_model() -> str:
     """Resolve the default challenger model slug dynamically without hardcoding."""
     try:
-        from scripts.config_loader import MODEL_SLUG_GEMINI_4_NEON_HIGH
+        from fractalpus.config_loader import MODEL_SLUG_GEMINI_4_NEON_HIGH
 
         if isinstance(MODEL_SLUG_GEMINI_4_NEON_HIGH, str) and MODEL_SLUG_GEMINI_4_NEON_HIGH.strip():
             return MODEL_SLUG_GEMINI_4_NEON_HIGH.strip()

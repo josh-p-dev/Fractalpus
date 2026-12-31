@@ -6,13 +6,10 @@ import argparse
 import json
 from typing import Any
 
-from fractalpus.autopilot.tick_latency_guard import (
-    DEFAULT_BUDGET_MS,
-    DEFAULT_STALE_THRESHOLD_MS,
-    format_health_report_text,
-    inspect_autopilot_health,
-)
 from fractalpus.commands import CommandSpec
+
+DEFAULT_BUDGET_MS = 500.0
+DEFAULT_STALE_THRESHOLD_MS = 60_000.0
 
 
 def register_parser(subparsers: Any) -> Any:
@@ -61,6 +58,11 @@ def register_parser(subparsers: Any) -> Any:
 
 
 def cmd_autopilot_health(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.tick_latency_guard import (
+        format_health_report_text,
+        inspect_autopilot_health,
+    )
+
     report = inspect_autopilot_health(
         repo_dir=args.repo,
         status_path=args.status_file,

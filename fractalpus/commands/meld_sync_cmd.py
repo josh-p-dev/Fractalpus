@@ -8,31 +8,13 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.federation_meld import (
-    DEFAULT_MIN_CONFIDENCE,
-    MeldOutcome,
-    WorktreeCone,
-    analyze_interface_conflict,
-    broadcast_advisory_notices,
-    build_meld_decision_pair,
-    classify_meld_candidate,
-    read_meld_ledger,
-    sync_worktree_ledgers,
-)
 
-_ACCEPTED_OUTCOMES = frozenset({MeldOutcome.FAST_ACCEPT.value, MeldOutcome.SEMANTIC_MERGE.value})
-_BLOCKING_OUTCOMES = frozenset(
-    {
-        MeldOutcome.QUARANTINE_CONFLICT.value,
-        MeldOutcome.REJECT_REGRESSION.value,
-        MeldOutcome.HOLD_NEEDS_EVIDENCE.value,
-    }
-)
+DEFAULT_MIN_CONFIDENCE: float = 0.6
 
 
 def _load_json_file(raw_path: str, label: str) -> Any:
@@ -52,14 +34,16 @@ def _load_candidates_list(raw_path: str, label: str = "Candidate") -> list[dict[
     raise ValueError(f"{label} JSON must be an object or array of objects.")
 
 
-def _load_worktree_cones(raw_path: str) -> list[WorktreeCone]:
+def _load_worktree_cones(raw_path: str) -> list[Any]:
+    from fractalpus.federation_meld import WorktreeCone
+
     data = _load_json_file(raw_path, "Cones")
     if not isinstance(data, list):
-        raise ValueError("Cones JSON must be an array of WorktreeCone objects.")
+        raise ValueError("Cones JSON must be an array of WorktreeCone objects.")  # noqa: TRY004
     cones: list[WorktreeCone] = []
     for idx, item in enumerate(data):
         if not isinstance(item, dict):
-            raise ValueError(f"Cone entry at index {idx} must be a JSON object.")
+            raise ValueError(f"Cone entry at index {idx} must be a JSON object.")  # noqa: TRY004
         worktree_id = str(item.get("worktree_id", "")).strip()
         worktree_path = str(item.get("worktree_path", "")).strip()
         if not worktree_id or not worktree_path:
@@ -89,6 +73,8 @@ def _load_worktree_cones(raw_path: str) -> list[WorktreeCone]:
 
 
 def _empty_outcome_counts() -> dict[str, int]:
+    from fractalpus.federation_meld import MeldOutcome
+
     return {outcome.value: 0 for outcome in MeldOutcome}
 
 
@@ -99,7 +85,7 @@ def _outcome_value(classification: Any) -> str:
 
 def _validate_min_confidence(raw: Any) -> float:
     if isinstance(raw, bool):
-        raise ValueError(f"--min-confidence must be a finite float in [0.0, 1.0], got {raw!r}.")
+        raise ValueError(f"--min-confidence must be a finite float in [0.0, 1.0], got {raw!r}.")  # noqa: TRY004
     try:
         value = float(raw)
     except (TypeError, ValueError) as exc:
@@ -110,6 +96,21 @@ def _validate_min_confidence(raw: Any) -> float:
 
 
 def _cmd_classify(args: argparse.Namespace) -> int:
+    from fractalpus.federation_meld import (
+        MeldOutcome,
+        build_meld_decision_pair,
+        classify_meld_candidate,
+        read_meld_ledger,
+    )
+
+    accepted_outcomes = frozenset({MeldOutcome.FAST_ACCEPT.value, MeldOutcome.SEMANTIC_MERGE.value})
+    blocking_outcomes = frozenset(
+        {
+            MeldOutcome.QUARANTINE_CONFLICT.value,
+            MeldOutcome.REJECT_REGRESSION.value,
+            MeldOutcome.HOLD_NEEDS_EVIDENCE.value,
+        }
+    )
     try:
         min_confidence = _validate_min_confidence(args.min_confidence)
         candidates = _load_candidates_list(args.candidate_file, "Candidate")
@@ -142,7 +143,7 @@ def _cmd_classify(args: argparse.Namespace) -> int:
             outcome_val = _outcome_value(result)
             counts[outcome_val] = counts.get(outcome_val, 0) + 1
             if (
-                outcome_val in _ACCEPTED_OUTCOMES
+                outcome_val in accepted_outcomes
                 and isinstance(result.merged_record, dict)
                 and isinstance(result.candidate_key, str)
                 and result.candidate_key
@@ -152,8 +153,8 @@ def _cmd_classify(args: argparse.Namespace) -> int:
         print(f"meld-sync classify error: {exc}", file=sys.stderr)
         return 2
 
-    has_blocking = any(_outcome_value(c) in _BLOCKING_OUTCOMES for c in classifications)
-    all_accepted = not has_blocking and all(_outcome_value(c) in _ACCEPTED_OUTCOMES for c in classifications)
+    has_blocking = any(_outcome_value(c) in blocking_outcomes for c in classifications)
+    all_accepted = not has_blocking and all(_outcome_value(c) in accepted_outcomes for c in classifications)
     digest_seed = json.dumps(
         {
             "candidate_count": len(classifications),
@@ -193,6 +194,11 @@ def _cmd_classify(args: argparse.Namespace) -> int:
 
 
 def _cmd_repair_plan(args: argparse.Namespace) -> int:
+    from fractalpus.federation_meld import (
+        analyze_interface_conflict,
+        broadcast_advisory_notices,
+    )
+
     try:
         base_path = Path(args.base_file)
         head_path = Path(args.head_file)
@@ -279,6 +285,8 @@ def _cmd_repair_plan(args: argparse.Namespace) -> int:
 
 
 def _cmd_sync_worktrees(args: argparse.Namespace) -> int:
+    from fractalpus.federation_meld import sync_worktree_ledgers
+
     try:
         min_confidence = _validate_min_confidence(args.min_confidence)
         candidates = (

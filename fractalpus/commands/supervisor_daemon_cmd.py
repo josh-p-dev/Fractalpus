@@ -7,8 +7,6 @@ import json
 import os
 from pathlib import Path
 
-from fractalpus.autopilot.ci_triage_v2 import CITriageSniperV2
-from fractalpus.autopilot.heartbeat_supervisor import HeartbeatSupervisorDaemon
 from fractalpus.commands import CommandSpec, register_command
 
 
@@ -51,6 +49,8 @@ def register_supervisor_daemon_parser(subparsers: argparse._SubParsersAction) ->
 
 
 def cmd_supervisor_daemon(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.heartbeat_supervisor import HeartbeatSupervisorDaemon
+
     repo_root = _resolve_repo_root()
     shifts_dir = Path(args.shifts_dir) if args.shifts_dir else _default_shifts_dir(repo_root)
     daemon = HeartbeatSupervisorDaemon(
@@ -93,6 +93,8 @@ def register_ci_triage_parser(subparsers: argparse._SubParsersAction) -> argpars
 
 
 def cmd_ci_triage(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.ci_triage_v2 import CITriageSniperV2
+
     sniper = CITriageSniperV2(
         interval=args.interval,
         dry_run=bool(args.dry_run),

@@ -7,25 +7,22 @@ autowiring with deterministic JSON/human outputs and strict input validation.
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import json
-from pathlib import Path
 import sys
+from dataclasses import replace
+from pathlib import Path
 
-from fractalpus.auditor_cells.lifecycle_consumption_auditor import (
-    find_cli_wrapper_only_organs,
-    format_consumption_summary,
-    scan_lifecycle_consumption,
-)
 from fractalpus.commands import CommandSpec
-from fractalpus.consolidation.post_wave_organ_autowirer import (
-    POST_WAVE_ORGAN_IDS,
-    format_post_wave_summary,
-    run_post_wave_consolidation_pipeline,
-)
 
 __all__ = ["COMMAND_SPEC", "cmd_lifecycle_audit", "register_parser"]
 
+POST_WAVE_ORGAN_IDS: tuple[str, ...] = (
+    "VerifierBrierEngine",
+    "NegativeLedgerAntibodies",
+    "ShinkaNoveltyUCB1",
+    "NativeWalMotifMiner",
+    "PromptRetirementAuditor",
+)
 _VALID_POST_WAVE_ORGANS: frozenset[str] = frozenset(POST_WAVE_ORGAN_IDS)
 _SUBCOMMANDS: tuple[str, ...] = ("scan", "cli-only", "run-post-wave")
 
@@ -211,6 +208,11 @@ def register_parser(
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    from fractalpus.auditor_cells.lifecycle_consumption_auditor import (
+        format_consumption_summary,
+        scan_lifecycle_consumption,
+    )
+
     repo_root = _validate_path_arg(
         getattr(args, "repo_root", "."),
         "--repo-root",
@@ -250,6 +252,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def _cmd_cli_only(args: argparse.Namespace) -> int:
+    from fractalpus.auditor_cells.lifecycle_consumption_auditor import (
+        find_cli_wrapper_only_organs,
+    )
+
     repo_root = _validate_path_arg(
         getattr(args, "repo_root", "."),
         "--repo-root",
@@ -307,6 +313,11 @@ def _cmd_cli_only(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_post_wave(args: argparse.Namespace) -> int:
+    from fractalpus.consolidation.post_wave_organ_autowirer import (
+        format_post_wave_summary,
+        run_post_wave_consolidation_pipeline,
+    )
+
     repo_root = _validate_path_arg(
         getattr(args, "repo_root", "."),
         "--repo-root",

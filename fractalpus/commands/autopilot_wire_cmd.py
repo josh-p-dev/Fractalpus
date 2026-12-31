@@ -10,18 +10,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from fractalpus.autopilot.tick_organ_wiring import (
-    TickWorkload,
-    read_last_tick_receipt,
-    run_autopilot_tick_wiring,
-    verify_tick_wiring,
-)
 from fractalpus.commands import CommandSpec
-from fractalpus.routing.s2_floor_arbitrage import S2FloorArbitrageActivator
-from fractalpus.vitals.live_hud_receipt_generator import (
-    probe_cpu_headroom,
-    probe_ram_headroom,
-)
 
 
 def register_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
@@ -162,6 +151,18 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> int:
 
 
 def cmd_autopilot_wire(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.tick_organ_wiring import (
+        TickWorkload,
+        read_last_tick_receipt,
+        run_autopilot_tick_wiring,
+        verify_tick_wiring,
+    )
+    from fractalpus.routing.s2_floor_arbitrage import S2FloorArbitrageActivator
+    from fractalpus.vitals.live_hud_receipt_generator import (
+        probe_cpu_headroom,
+        probe_ram_headroom,
+    )
+
     action = args.action
     repo_root = args.repo_root or Path.cwd()
     as_json = bool(args.json)

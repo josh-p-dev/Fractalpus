@@ -5,18 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
-from fractalpus.capsules.genius_capsule_v1 import (
-    GeniusCapsuleError,
-    inspect_capsule,
-    load_genius_capsule,
-    pack_genius_capsule,
-    save_genius_capsule,
-    verify_capsule,
-)
 from fractalpus.commands import CommandSpec
 
 
@@ -27,7 +19,7 @@ def _load_json_object(path_str: str, label: str) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"failed to read {label} JSON from {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(f"{label} JSON must be an object")
+        raise TypeError(f"{label} JSON must be an object")
     return data
 
 
@@ -51,6 +43,13 @@ def _resolve_capsule_path(args: argparse.Namespace) -> str:
 
 
 def _cmd_pack(args: argparse.Namespace) -> int:
+    from fractalpus.capsules.genius_capsule_v1 import (
+        GeniusCapsuleError,
+        inspect_capsule,
+        pack_genius_capsule,
+        save_genius_capsule,
+    )
+
     try:
         if args.spec:
             spec_data = _load_json_object(args.spec, "--spec")
@@ -122,6 +121,12 @@ def _cmd_pack(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
+    from fractalpus.capsules.genius_capsule_v1 import (
+        GeniusCapsuleError,
+        load_genius_capsule,
+        verify_capsule,
+    )
+
     try:
         capsule_path = _resolve_capsule_path(args)
         signing_key = _resolve_signing_key(args)
@@ -153,6 +158,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
+    from fractalpus.capsules.genius_capsule_v1 import (
+        GeniusCapsuleError,
+        inspect_capsule,
+        load_genius_capsule,
+    )
+
     try:
         capsule_path = _resolve_capsule_path(args)
         capsule = load_genius_capsule(capsule_path)

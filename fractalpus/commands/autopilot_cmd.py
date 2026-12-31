@@ -7,18 +7,14 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
-from fractalpus.autopilot.cross_os_proc import (
-    inspect_pid_lock,
-    reclaim_stale_lockfile,
-)
-from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
-    inspect_honest_autopilot_status,
-    redirect_daemon_stdio_to_log,
-    spawn_detached_autopilot,
-)
 from fractalpus.commands import CommandSpec
-from fractalpus.subprocess_utils import windows_pythonw_executable
+
+spawn_detached_autopilot: Any = None
+inspect_pid_lock: Any = None
+reclaim_stale_lockfile: Any = None
+windows_pythonw_executable: Any = None
 
 
 def _resolve_repo(repo_arg: str | None) -> Path:
@@ -43,13 +39,32 @@ def _start_detached_background(
     force_merge_train: bool = False,
     preset: str | None = None,
 ) -> dict[str, object]:
+    reclaim_fn = reclaim_stale_lockfile
+    inspect_fn = inspect_pid_lock
+    if reclaim_fn is None or inspect_fn is None:
+        from fractalpus.autopilot.cross_os_proc import (
+            inspect_pid_lock as _inspect_pid_lock,
+        )
+        from fractalpus.autopilot.cross_os_proc import (
+            reclaim_stale_lockfile as _reclaim_stale_lockfile,
+        )
+        if reclaim_fn is None:
+            reclaim_fn = _reclaim_stale_lockfile
+        if inspect_fn is None:
+            inspect_fn = _inspect_pid_lock
+    pythonw_fn = windows_pythonw_executable
+    if pythonw_fn is None:
+        from fractalpus.subprocess_utils import (
+            windows_pythonw_executable as pythonw_fn,
+        )
+
     ops_dir = repo_dir / ".ops"
     pid_path = ops_dir / "autopilot_daemon.pid"
     status_path = ops_dir / "autopilot_daemon.json"
     stop_path = ops_dir / "autopilot_daemon.stop"
     log_path = ops_dir / "autopilot.log"
 
-    pid_check = reclaim_stale_lockfile(pid_path, expected_repo_dir=repo_dir)
+    pid_check = reclaim_fn(pid_path, expected_repo_dir=repo_dir)
     if pid_check.get("active_pid") is not None:
         existing_data = (pid_check.get("inspection") or {}).get("data") or {}
         return {
@@ -84,7 +99,7 @@ def _start_detached_background(
         }
 
     cmd = [
-        windows_pythonw_executable(sys.executable),
+        pythonw_fn(sys.executable),
         "-B",
         "-m",
         "fractalpus.cli",
@@ -109,11 +124,16 @@ def _start_detached_background(
         cmd.extend(["--max-ticks", str(max_ticks)])
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    proc, spawn_telemetry = spawn_detached_autopilot(cmd, cwd=repo_dir)
+    spawn_fn = spawn_detached_autopilot
+    if spawn_fn is None:
+        from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
+            spawn_detached_autopilot as spawn_fn,
+        )
+    proc, spawn_telemetry = spawn_fn(cmd, cwd=repo_dir)
 
     deadline = time.monotonic() + 0.15
     while time.monotonic() < deadline:
-        lock_check = inspect_pid_lock(pid_path, expected_repo_dir=repo_dir)
+        lock_check = inspect_fn(pid_path, expected_repo_dir=repo_dir)
         if lock_check.is_active and lock_check.pid == proc.pid:
             break
         if proc.poll() is not None:
@@ -235,8 +255,18 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
             return 2
 
         if bool(getattr(args, "detached_log", False)):
+            from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
+                redirect_daemon_stdio_to_log,
+            )
+
             redirect_daemon_stdio_to_log(repo_dir / ".ops" / "autopilot.log")
-        reclaim_stale_lockfile(supervisor.pid_path, expected_repo_dir=repo_dir)
+        reclaim_fn = reclaim_stale_lockfile
+        if reclaim_fn is None:
+            from fractalpus.autopilot.cross_os_proc import (
+                reclaim_stale_lockfile as reclaim_fn,
+            )
+
+        reclaim_fn(supervisor.pid_path, expected_repo_dir=repo_dir)
         result = supervisor.start(
             background=False,
             dry_run=bool(args.dry_run),
@@ -298,6 +328,9 @@ def cmd_autopilot_stop(args: argparse.Namespace) -> int:
 
 def cmd_autopilot_status(args: argparse.Namespace) -> int:
     from fractalpus.autopilot.daemon_supervisor import AutopilotDaemonSupervisor
+    from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
+        inspect_honest_autopilot_status,
+    )
     from fractalpus.autopilot.multi_repo_hub import inspect_hub_status
 
     repo_dir = _resolve_repo(args.repo)

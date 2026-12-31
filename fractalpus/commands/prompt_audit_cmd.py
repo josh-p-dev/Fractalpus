@@ -4,17 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
-from fractalpus.autophagy.prompt_retirement_auditor import (
-    SCHEMA_VERSION,
-    audit_prompt_retirement,
-    audit_session_start_budget,
-    scan_duplicate_prose_rules,
-    sha256_canonical,
-)
 from fractalpus.commands import CommandSpec
 
 _COMMAND_HELP = (
@@ -48,6 +41,10 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    from fractalpus.autophagy.prompt_retirement_auditor import (
+        audit_prompt_retirement,
+    )
+
     repo_path = _validate_repo_dir(args.repo)
     report = audit_prompt_retirement(repo_root=repo_path, emit_telemetry=False)
     if args.as_json:
@@ -66,6 +63,12 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def _cmd_duplicates(args: argparse.Namespace) -> int:
+    from fractalpus.autophagy.prompt_retirement_auditor import (
+        SCHEMA_VERSION,
+        scan_duplicate_prose_rules,
+        sha256_canonical,
+    )
+
     repo_path = _validate_repo_dir(args.repo)
     findings = scan_duplicate_prose_rules(repo_root=repo_path)
     serialized_findings = [finding.to_dict() for finding in findings]
@@ -101,6 +104,10 @@ def _cmd_duplicates(args: argparse.Namespace) -> int:
 
 
 def _cmd_session_start_budget(args: argparse.Namespace) -> int:
+    from fractalpus.autophagy.prompt_retirement_auditor import (
+        audit_session_start_budget,
+    )
+
     repo_path = _validate_repo_dir(args.repo)
     report = audit_session_start_budget(repo_root=repo_path, emit_telemetry=False)
     if args.as_json:

@@ -7,10 +7,6 @@ import json
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.release_train.precut_hard_gate import (
-    format_precut_gate_report,
-    run_precut_hard_gate,
-)
 
 
 def register_parser(subparsers: Any) -> argparse.ArgumentParser:
@@ -94,6 +90,11 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
 
 def cmd_release_precut_gate(args: argparse.Namespace) -> int:
     """Execute the release train hard pre-cut gate."""
+    from fractalpus.release_train.precut_hard_gate import (
+        format_precut_gate_report,
+        run_precut_hard_gate,
+    )
+
     report = run_precut_hard_gate(
         getattr(args, "repo_root", "."),
         commands_dir=getattr(args, "commands_dir", None),

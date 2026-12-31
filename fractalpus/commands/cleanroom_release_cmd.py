@@ -9,10 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.release_train.cross_os_cleanroom_release import (
-    run_cross_os_cleanroom_crucible,
-)
-from fractalpus.release_train.receipts import _atomic_write_json
 
 _COMMAND_HELP = (
     "Run the cross-OS cleanroom release crucible against a wheel or package root."
@@ -109,6 +105,10 @@ def _dispatch_cleanroom_release(forwarded: list[str]) -> int:
         return 2
 
     try:
+        from fractalpus.release_train.cross_os_cleanroom_release import (
+            run_cross_os_cleanroom_crucible,
+        )
+
         profiles = _parse_profiles(args.profiles)
         receipt = run_cross_os_cleanroom_crucible(
             wheel_path=Path(args.wheel) if args.wheel else None,
@@ -123,6 +123,8 @@ def _dispatch_cleanroom_release(forwarded: list[str]) -> int:
     payload = receipt.to_dict()
     if args.out:
         try:
+            from fractalpus.release_train.receipts import _atomic_write_json
+
             _atomic_write_json(Path(args.out), payload)
         except OSError as exc:
             print(f"cleanroom-release failed to write receipt: {exc}", file=sys.stderr)

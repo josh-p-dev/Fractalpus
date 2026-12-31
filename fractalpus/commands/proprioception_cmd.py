@@ -8,10 +8,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from fractalpus.autopilot.subsystems.proprioception import (
-    load_latest_proprioception,
-    run_proprioception,
-)
 from fractalpus.commands import CommandSpec
 
 _KPI_LATENCY_LABELS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -196,6 +192,11 @@ def register_parser(
 
 
 def cmd_proprioception(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.subsystems.proprioception import (
+        load_latest_proprioception,
+        run_proprioception,
+    )
+
     as_json = bool(getattr(args, "json", False))
     repo_dir, repo_error = _resolve_repo(getattr(args, "repo", None))
     if repo_error is not None or repo_dir is None:

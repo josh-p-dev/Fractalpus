@@ -12,12 +12,10 @@ import argparse
 import json
 from typing import Any
 
-from fractalpus.autopilot.multi_repo_flywheel_crucible import (
-    DEFAULT_HOOK_TIMEOUT_SECONDS,
-    DEFAULT_MAX_RSS_MB,
-    run_multi_repo_flywheel_crucible,
-)
 from fractalpus.commands import CommandSpec
+
+DEFAULT_MAX_RSS_MB: float = 50.0
+DEFAULT_HOOK_TIMEOUT_SECONDS: float = 30.0
 
 
 def _format_human_summary(report: dict[str, Any]) -> str:
@@ -46,6 +44,10 @@ def _format_human_summary(report: dict[str, Any]) -> str:
 
 
 def cmd_flywheel_crucible(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.multi_repo_flywheel_crucible import (
+        run_multi_repo_flywheel_crucible,
+    )
+
     report = run_multi_repo_flywheel_crucible(
         depot_dir=args.depot_dir,
         keep_temp=bool(args.keep_temp),

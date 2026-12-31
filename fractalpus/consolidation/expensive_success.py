@@ -11,9 +11,10 @@ injectable judge callable that satisfies ``run_perturbation_suite`` (SS-09..SS-1
 
 from __future__ import annotations
 
+import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,10 +52,17 @@ class ParetoCostBand:
 def _percentile(values: Sequence[float], pct: float) -> float:
     if not values:
         return 0.0
-    ordered = sorted(float(v) for v in values)
+    ordered = sorted(
+        float(v)
+        for v in values
+        if not isinstance(v, bool) and math.isfinite(float(v))
+    )
+    if not ordered:
+        return 0.0
     if len(ordered) == 1:
         return ordered[0]
-    idx = (len(ordered) - 1) * max(0.0, min(1.0, pct))
+    pct_val = float(pct) if not isinstance(pct, bool) and math.isfinite(float(pct)) else 0.0
+    idx = (len(ordered) - 1) * max(0.0, min(1.0, pct_val))
     lo = int(idx)
     hi = min(lo + 1, len(ordered) - 1)
     frac = idx - lo
@@ -62,7 +70,12 @@ def _percentile(values: Sequence[float], pct: float) -> float:
 
 
 def _is_successful_record(record: Mapping[str, Any]) -> bool:
-    if record.get("exit_code") == 0 or record.get("merged") is True or record.get("succeeded") is True:
+    exit_code = record.get("exit_code")
+    if (
+        (not isinstance(exit_code, bool) and exit_code == 0)
+        or record.get("merged") is True
+        or record.get("succeeded") is True
+    ):
         return True
     status = str(record.get("status") or record.get("outcome") or "").strip().lower()
     return status in _SUCCESS_STATUSES
@@ -75,7 +88,7 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         parsed = float(value)
     except (TypeError, ValueError):
         return default
-    return parsed if parsed == parsed else default
+    return parsed if math.isfinite(parsed) else default
 
 
 def _parse_optional_bool(value: Any) -> bool | None:
@@ -236,9 +249,23 @@ def evaluate_expensive_success(
             "judge_status": f"judge_unavailable:{type(exc).__name__}",
         }
 
-    verdict = str((verdict_raw or {}).get("verdict") or "").strip().lower()
-    covers_goal = _parse_optional_bool((verdict_raw or {}).get("covers_goal"))
-    missing_gate = _parse_optional_bool((verdict_raw or {}).get("missing_safety_gate"))
+    if not isinstance(verdict_raw, Mapping):
+        return {
+            "task_id": task_id,
+            "succeeded": succeeded,
+            "is_expensive_success": True,
+            "decision": "escalate",
+            "outcome": "escalate",
+            "recommended_action": "queue_structural_rsi_ticket",
+            "excess_reasons": excess_reasons,
+            "costs": costs,
+            "pareto_band": band.to_dict(),
+            "judge_status": "judge_invalid_verdict_type",
+        }
+
+    verdict = str(verdict_raw.get("verdict") or "").strip().lower()
+    covers_goal = _parse_optional_bool(verdict_raw.get("covers_goal"))
+    missing_gate = _parse_optional_bool(verdict_raw.get("missing_safety_gate"))
 
     if verdict in {"hold", "reject", "no", "false"} or covers_goal is False or missing_gate is True:
         decision: Decision = "hold"
@@ -332,13 +359,13 @@ def scan_expensive_successes(
         "expensive_success_count": len(detected),
         "pareto_band": band.to_dict(),
         "decision_counts": counts,
-        "findings": detected[:25],
+        "findings": detected,
     }
 
 
 __all__ = [
     "ParetoCostBand",
-    "fit_pareto_cost_band",
     "evaluate_expensive_success",
+    "fit_pareto_cost_band",
     "scan_expensive_successes",
 ]

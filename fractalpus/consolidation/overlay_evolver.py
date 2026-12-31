@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import os
+import re
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-import hashlib
-import json
-import os
 from pathlib import Path
-import re
 from typing import Any
-import uuid
 
 EXIT_REGRESSION = 2
 
@@ -23,15 +24,29 @@ class _ReceiptComparison:
     critical_regressions: list[str] = field(default_factory=list)
 
 
+def _parse_finite_rate(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 def compare_release_receipts(baseline: Any, candidate: Any) -> _ReceiptComparison:
-    b_rate = float(getattr(baseline, "aggregate_pass_rate", baseline.get("aggregate_pass_rate", 0.0) if isinstance(baseline, Mapping) else 0.0))
-    c_rate = float(getattr(candidate, "aggregate_pass_rate", candidate.get("aggregate_pass_rate", 0.0) if isinstance(candidate, Mapping) else 0.0))
+    b_raw = getattr(baseline, "aggregate_pass_rate", baseline.get("aggregate_pass_rate", 0.0) if isinstance(baseline, Mapping) else 0.0)
+    c_raw = getattr(candidate, "aggregate_pass_rate", candidate.get("aggregate_pass_rate", 0.0) if isinstance(candidate, Mapping) else 0.0)
+    b_rate = _parse_finite_rate(b_raw)
+    c_rate = _parse_finite_rate(c_raw)
     b_crit = bool(getattr(baseline, "critical_checks_ok", baseline.get("critical_checks_ok", True) if isinstance(baseline, Mapping) else True))
     c_crit = bool(getattr(candidate, "critical_checks_ok", candidate.get("critical_checks_ok", True) if isinstance(candidate, Mapping) else True))
     crits: list[str] = []
+    if b_rate is None or c_rate is None:
+        crits.append("invalid_pass_rate")
     if b_crit and not c_crit:
         crits.append("critical_checks_regressed")
-    regressed = bool(crits) or (c_rate < b_rate)
+    regressed = bool(crits) or (c_rate < b_rate)  # type: ignore[operator]
     return _ReceiptComparison(regressed=regressed, exit_code=EXIT_REGRESSION if regressed else 0, critical_regressions=crits)
 from fractalpus.rsi.immutable_rails import (
     ENV_DISABLE_PATTERNS,
@@ -281,24 +296,35 @@ def _check_gate3(
 ) -> tuple[bool, int, str | None, str, dict[str, Any]]:
     if arena_evaluator is None:
         return False, 0, None, "structural_preflight_only", {}
-    raw = arena_evaluator(proposal)
-    verdict = dict(raw) if isinstance(raw, Mapping) else {}
+    try:
+        raw = arena_evaluator(proposal)
+    except Exception as exc:  # noqa: BLE001
+        return True, EXIT_REGRESSION, f"arena_evaluator_error:{type(exc).__name__}", "arena_evaluator_failed", {}
+    if not isinstance(raw, Mapping):
+        return True, EXIT_REGRESSION, "arena_evaluator_invalid_verdict_type", "arena_evaluator_failed", {}
+    verdict = dict(raw)
     evidence = str(verdict.get("evidence_class") or "arena_evaluator_verified")
     if "baseline" in verdict and "candidate" in verdict:
         cmp_res = compare_release_receipts(verdict["baseline"], verdict["candidate"])
         b_raw, c_raw = verdict["baseline"], verdict["candidate"]
-        b_rate = float(getattr(b_raw, "aggregate_pass_rate", b_raw.get("aggregate_pass_rate", 0.0) if isinstance(b_raw, Mapping) else 0.0))
-        c_rate = float(getattr(c_raw, "aggregate_pass_rate", c_raw.get("aggregate_pass_rate", 0.0) if isinstance(c_raw, Mapping) else 0.0))
-        regressed = bool(cmp_res.regressed) or cmp_res.exit_code == EXIT_REGRESSION or c_rate < b_rate
-        parts = list(cmp_res.critical_regressions) + ([f"pass_rate_drop:{b_rate:.4f}->{c_rate:.4f}"] if c_rate < b_rate else [])
+        b_rate = _parse_finite_rate(getattr(b_raw, "aggregate_pass_rate", b_raw.get("aggregate_pass_rate", 0.0) if isinstance(b_raw, Mapping) else 0.0))
+        c_rate = _parse_finite_rate(getattr(c_raw, "aggregate_pass_rate", c_raw.get("aggregate_pass_rate", 0.0) if isinstance(c_raw, Mapping) else 0.0))
+        rate_drop = b_rate is not None and c_rate is not None and c_rate < b_rate
+        regressed = bool(cmp_res.regressed) or cmp_res.exit_code == EXIT_REGRESSION or b_rate is None or c_rate is None or rate_drop
+        parts = list(cmp_res.critical_regressions) + ([f"pass_rate_drop:{b_rate:.4f}->{c_rate:.4f}"] if rate_drop else [])
         reason = ("arena_regression:" + (",".join(parts) if parts else "regressed")) if regressed else None
         return regressed, EXIT_REGRESSION if regressed else 0, reason, evidence, {
             "baseline_pass_rate": b_rate, "candidate_pass_rate": c_rate, "comparison_exit_code": cmp_res.exit_code,
         }
-    b_rate = float(verdict.get("baseline_pass_rate", 1.0) or 0.0)
-    c_rate = float(verdict.get("candidate_pass_rate", b_rate) or 0.0)
-    v_exit = int(verdict.get("exit_code", 0) or 0)
-    regressed = bool(verdict.get("regressed", False)) or v_exit == EXIT_REGRESSION or c_rate < b_rate
+    b_rate = _parse_finite_rate(verdict.get("baseline_pass_rate", 1.0))
+    c_rate = _parse_finite_rate(verdict.get("candidate_pass_rate", b_rate))
+    v_exit_raw = verdict.get("exit_code", 0)
+    v_exit = EXIT_REGRESSION if isinstance(v_exit_raw, bool) else int(v_exit_raw or 0)
+    if b_rate is None or c_rate is None:
+        return True, EXIT_REGRESSION, "arena_regression:invalid_pass_rate", evidence, {
+            "baseline_pass_rate": b_rate, "candidate_pass_rate": c_rate, "evaluator_exit_code": v_exit,
+        }
+    regressed = bool(verdict.get("regressed", False)) or v_exit != 0 or c_rate < b_rate
     reason = str(verdict.get("reason") or verdict.get("rejection_reason") or f"arena_regression:{b_rate:.4f}->{c_rate:.4f}") if regressed else None
     return regressed, EXIT_REGRESSION if regressed else 0, reason, evidence, {
         "baseline_pass_rate": b_rate, "candidate_pass_rate": c_rate, "evaluator_exit_code": v_exit,

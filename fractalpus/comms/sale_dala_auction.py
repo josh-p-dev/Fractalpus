@@ -303,6 +303,8 @@ class StrategyBid:
         else:
             object.__setattr__(self, "expected_files", tuple(str(f) for f in self.expected_files))
 
+        if isinstance(self.confidence, bool):
+            raise TypeError(f"confidence must be a real number, not bool: {self.confidence!r}")
         conf = float(self.confidence)
         if not math.isfinite(conf):
             raise ValueError(f"confidence must be finite, got {self.confidence!r}")
@@ -312,12 +314,20 @@ class StrategyBid:
             conf = 1.0
         object.__setattr__(self, "confidence", conf)
 
+        if isinstance(self.estimated_tokens, bool):
+            raise TypeError(
+                f"estimated_tokens must be an int, not bool: {self.estimated_tokens!r}"
+            )
         est_tokens = int(self.estimated_tokens)
         if est_tokens < 0:
             raise ValueError(f"estimated_tokens must be >= 0, got {self.estimated_tokens!r}")
         object.__setattr__(self, "estimated_tokens", est_tokens)
 
         if self.unit_token_cost_usd is not None:
+            if isinstance(self.unit_token_cost_usd, bool):
+                raise TypeError(
+                    f"unit_token_cost_usd must be a real number, not bool: {self.unit_token_cost_usd!r}"
+                )
             utc = float(self.unit_token_cost_usd)
             if not math.isfinite(utc) or utc < 0.0:
                 raise ValueError(
@@ -326,6 +336,10 @@ class StrategyBid:
             object.__setattr__(self, "unit_token_cost_usd", utc)
 
         if self.task_value_usd is not None:
+            if isinstance(self.task_value_usd, bool):
+                raise TypeError(
+                    f"task_value_usd must be a real number, not bool: {self.task_value_usd!r}"
+                )
             tv = float(self.task_value_usd)
             if not math.isfinite(tv) or tv < 0.0:
                 raise ValueError(
@@ -353,6 +367,11 @@ class StrategyBid:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StrategyBid:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"StrategyBid data must be a Mapping, got {type(data).__name__}")
+        for req_key in ("bidder_id", "model_tier"):
+            if req_key not in data or not str(data[req_key]).strip():
+                raise ValueError(f"StrategyBid missing required field {req_key!r}")
         raw_files = data.get("expected_files", ())
         if isinstance(raw_files, str):
             files_tuple: tuple[str, ...] = (raw_files,)
@@ -391,6 +410,41 @@ class SaleAuctionConfig:
     )
     flagship_tiers: frozenset[str] = DEFAULT_FLAGSHIP_TIERS
     use_jev: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_bid_tokens, bool):
+            raise TypeError(
+                f"max_bid_tokens must be an int, not bool: {self.max_bid_tokens!r}"
+            )
+        max_toks = int(self.max_bid_tokens)
+        if max_toks < 1:
+            raise ValueError(f"max_bid_tokens must be >= 1, got {self.max_bid_tokens!r}")
+        object.__setattr__(self, "max_bid_tokens", max_toks)
+
+        if isinstance(self.task_value_usd, bool):
+            raise TypeError(
+                f"task_value_usd must be a real number, not bool: {self.task_value_usd!r}"
+            )
+        tv = float(self.task_value_usd)
+        if not math.isfinite(tv) or tv < 0.0:
+            raise ValueError(
+                f"task_value_usd must be finite and >= 0, got {self.task_value_usd!r}"
+            )
+        object.__setattr__(self, "task_value_usd", tv)
+
+        validated_prices: dict[str, float] = {}
+        for tier, raw_price in self.tier_price_per_1k_tokens_usd.items():
+            if isinstance(raw_price, bool):
+                raise TypeError(
+                    f"tier price for {tier!r} must be a real number, not bool: {raw_price!r}"
+                )
+            price = float(raw_price)
+            if not math.isfinite(price) or price < 0.0:
+                raise ValueError(
+                    f"tier price for {tier!r} must be finite and >= 0, got {raw_price!r}"
+                )
+            validated_prices[str(tier)] = price
+        object.__setattr__(self, "tier_price_per_1k_tokens_usd", validated_prices)
 
 
 @dataclass(frozen=True)
@@ -524,6 +578,8 @@ def _bid_expected_value(bid: StrategyBid, config: SaleAuctionConfig) -> float:
 def _coerce_bid(item: StrategyBid | Mapping[str, Any]) -> StrategyBid:
     if isinstance(item, StrategyBid):
         return item
+    if not isinstance(item, Mapping):
+        raise TypeError(f"Expected StrategyBid or Mapping, got {type(item).__name__}")
     return StrategyBid.from_dict(item)
 
 
@@ -847,6 +903,26 @@ class BoardMessage:
             object.__setattr__(self, "claims", tuple(str(c) for c in self.claims))
         else:
             object.__setattr__(self, "claims", tuple(str(c) for c in self.claims))
+        if self.reported_value is not None:
+            if isinstance(self.reported_value, bool):
+                raise TypeError(
+                    f"reported_value must be a real number, not bool: {self.reported_value!r}"
+                )
+            rv = float(self.reported_value)
+            if not math.isfinite(rv) or rv < 0.0:
+                raise ValueError(
+                    f"reported_value must be finite and >= 0, got {self.reported_value!r}"
+                )
+            object.__setattr__(self, "reported_value", rv)
+        if self.message_tokens is not None:
+            if isinstance(self.message_tokens, bool):
+                raise TypeError(
+                    f"message_tokens must be an int, not bool: {self.message_tokens!r}"
+                )
+            mt = int(self.message_tokens)
+            if mt < 1:
+                raise ValueError(f"message_tokens must be >= 1, got {self.message_tokens!r}")
+            object.__setattr__(self, "message_tokens", mt)
         if not isinstance(self.metadata, dict):
             object.__setattr__(self, "metadata", dict(self.metadata))
 
@@ -866,6 +942,13 @@ class BoardMessage:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> BoardMessage:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"BoardMessage data must be a Mapping, got {type(data).__name__}")
+        for req_key in ("message_id", "sender_id", "envelope_kind"):
+            if req_key not in data or (
+                isinstance(data[req_key], str) and not data[req_key].strip()
+            ):
+                raise ValueError(f"BoardMessage missing required field {req_key!r}")
         raw_claims = data.get("claims", ())
         claims_tuple = (raw_claims,) if isinstance(raw_claims, str) else tuple(str(c) for c in raw_claims)
         return cls(
@@ -933,6 +1016,15 @@ def compute_externality_cost(
     message_tokens: int,
 ) -> float:
     """Compute broadcast externality cost imposed on awake board readers."""
+    if isinstance(awake_readers, bool):
+        raise TypeError(f"awake_readers must be an int, not bool: {awake_readers!r}")
+    if isinstance(reader_context_token_price, bool):
+        raise TypeError(
+            "reader_context_token_price must be a real number, not bool: "
+            f"{reader_context_token_price!r}"
+        )
+    if isinstance(message_tokens, bool):
+        raise TypeError(f"message_tokens must be an int, not bool: {message_tokens!r}")
     readers = int(awake_readers)
     price = float(reader_context_token_price)
     tokens = int(message_tokens)
@@ -996,6 +1088,18 @@ def compute_marginal_info_gain(
     contract_weight: float = 0.15,
 ) -> float:
     """Estimate marginal information gain of a board message over prior claims."""
+    for _name, _raw in (
+        ("token_weight", token_weight),
+        ("claim_weight", claim_weight),
+        ("blocker_weight", blocker_weight),
+        ("contract_weight", contract_weight),
+    ):
+        if isinstance(_raw, bool):
+            raise TypeError(f"{_name} must be a real number, not bool: {_raw!r}")
+        _val = float(_raw)
+        if not math.isfinite(_val) or _val < 0.0:
+            raise ValueError(f"{_name} must be finite and >= 0, got {_raw!r}")
+
     prior_token_sets: list[set[str]] = []
     prior_vocab: set[str] = set()
     prior_claim_norms: set[str] = set()
@@ -1039,6 +1143,8 @@ def compute_marginal_info_gain(
 def _coerce_message(item: BoardMessage | Mapping[str, Any]) -> BoardMessage:
     if isinstance(item, BoardMessage):
         return item
+    if not isinstance(item, Mapping):
+        raise TypeError(f"Expected BoardMessage or Mapping, got {type(item).__name__}")
     return BoardMessage.from_dict(item)
 
 

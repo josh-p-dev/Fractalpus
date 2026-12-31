@@ -1,0 +1,75 @@
+{
+  "schema": "smartscript.v2",
+  "id": "mega-plan",
+  "name": "Ultra-Planning & Frozen Disjoint Roadmap Swarm",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_context_and_emergent_interview",
+      "tier": "S0+S2_embedded",
+      "kind": "emergent_interview",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:build_parameterized_execution_spec",
+      "depends_on": [],
+      "description": "Inspect live repository context (inspect_project_context), run a repo-grounded adaptive interview (generate_emergent_interview + render_ask_question_payload), and adapt planning depth to live coupling and risk."
+    },
+    {
+      "id": "stage_2_parallel_readonly_scouts",
+      "tier": "S2_parallel_swarm",
+      "kind": "readonly_architecture_scouts",
+      "entrypoint": "skills/mega-plan/SKILL.md#phase-2-parallel-read-only-codebase--architecture-scouts",
+      "depends_on": [
+        "stage_1_context_and_emergent_interview"
+      ],
+      "description": "Fan out read-only codebase scouts in parallel to map prior art, scars, dependency graphs, conflict cones, and verification contracts."
+    },
+    {
+      "id": "stage_3_cross_family_skeptic_falsification",
+      "tier": "S2_adversarial_review",
+      "kind": "skeptic_falsification_gate",
+      "entrypoint": "skills/mega-plan/SKILL.md#phase-3-cross-family-skeptic-falsification-pass",
+      "depends_on": [
+        "stage_2_parallel_readonly_scouts"
+      ],
+      "description": "Run a cross-family @skeptic falsification pass challenging assumptions, race conditions, hidden coupling, and verification gaps."
+    },
+    {
+      "id": "stage_4_freeze_disjoint_github_roadmap",
+      "tier": "S1_board_sync",
+      "kind": "github_epic_and_subissues",
+      "entrypoint": "skills/mega-plan/SKILL.md#phase-4-frozen-disjoint-github-epic--sub-issue-roadmap",
+      "depends_on": [
+        "stage_3_cross_family_skeptic_falsification"
+      ],
+      "description": "Create and link a frozen, strictly disjoint GitHub Epic and Sub-Issue roadmap via fractalpus board create and fractalpus board link with explicit owned globs, invariants, and verification contracts."
+    },
+    {
+      "id": "stage_5_contextual_handoffs",
+      "tier": "S0",
+      "kind": "contextual_handoff_triggers",
+      "entrypoint": "skills/mega-plan/SKILL.md#phase-5-contextual-1-tap-handoffs",
+      "depends_on": [
+        "stage_4_freeze_disjoint_github_roadmap"
+      ],
+      "description": "Present 1-tap contextual handoff triggers to launch parallel execution, adversarial auditing, or shipping."
+    }
+  ],
+  "next_steps": [
+    {
+      "label": "Execute the frozen disjoint roadmap in parallel",
+      "trigger": "[megaswarm](slashCommand;megaswarm)"
+    },
+    {
+      "label": "Audit the plan for loopholes and reward-hacking risks",
+      "trigger": "[anti-monkey-paw](slashCommand;anti-monkey-paw)"
+    },
+    {
+      "label": "Ship and verify completed changes cleanly",
+      "trigger": "[ship](slashCommand;ship)"
+    }
+  ]
+}

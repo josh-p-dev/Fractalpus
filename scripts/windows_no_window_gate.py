@@ -212,6 +212,14 @@ def scan_file(path: Path) -> list[dict[str, Any]]:
     return violations
 
 
+def _is_skipped_worktree_path(raw: str) -> bool:
+    """Return True if path lives inside a nested ``.ops/worktrees/`` checkout."""
+    norm = raw.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.startswith(".ops/worktrees/") or "/.ops/worktrees/" in norm
+
+
 def _files_from_diff_base(diff_base: str) -> list[Path]:
     result = subprocess.run(
         ["git", "diff", "--name-only", "--diff-filter=ACMR", diff_base],
@@ -226,7 +234,7 @@ def _files_from_diff_base(diff_base: str) -> list[Path]:
     files: list[Path] = []
     for raw in result.stdout.splitlines():
         rel = raw.strip()
-        if not rel or not rel.endswith(".py"):
+        if not rel or not rel.endswith(".py") or _is_skipped_worktree_path(rel):
             continue
         candidate = Path(rel)
         if candidate.is_file():
@@ -234,9 +242,41 @@ def _files_from_diff_base(diff_base: str) -> list[Path]:
     return files
 
 
+def _files_from_git_diff(base_ref: str = "origin/main") -> list[Path]:
+    """Return ``.py`` paths changed vs ``base_ref``, staged, or untracked."""
+    commands = (
+        ["git", "diff", "--name-only", "--diff-filter=ACMR", base_ref],
+        ["git", "diff", "--name-only", "--cached", "--diff-filter=ACMR"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    )
+    files: list[Path] = []
+    for cmd in commands:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        if result.returncode != 0:
+            continue
+        for raw in result.stdout.splitlines():
+            rel = raw.strip()
+            if not rel or not rel.endswith(".py") or _is_skipped_worktree_path(rel):
+                continue
+            candidate = Path(rel)
+            if candidate.is_file():
+                files.append(candidate)
+    return _dedupe_paths(files)
+
+
 def _files_from_paths(raw_paths: list[str]) -> list[Path]:
     files: list[Path] = []
     for raw in raw_paths:
+        if _is_skipped_worktree_path(raw):
+            continue
         target = Path(raw)
         if not target.exists() and not target.is_absolute():
             candidate = REPO_ROOT / raw
@@ -245,7 +285,13 @@ def _files_from_paths(raw_paths: list[str]) -> list[Path]:
         if target.is_file() and target.suffix == ".py":
             files.append(target)
         elif target.is_dir():
-            files.extend(sorted(p for p in target.rglob("*.py") if p.is_file()))
+            files.extend(
+                sorted(
+                    p
+                    for p in target.rglob("*.py")
+                    if p.is_file() and not _is_skipped_worktree_path(str(p))
+                )
+            )
     return files
 
 
@@ -264,7 +310,20 @@ def _dedupe_paths(paths: list[Path]) -> list[Path]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AST gate for Windows no-window subprocess calls.")
     parser.add_argument("--diff-base", help="Git ref to diff against (e.g. origin/main).")
+    parser.add_argument("--base", default=None, help="Git ref for --git-diff (defaults to origin/main).")
+    parser.add_argument(
+        "--git-diff",
+        action="store_true",
+        help="Scan .py files changed vs --base (plus staged and untracked), skipping .ops/worktrees/.",
+    )
     parser.add_argument("--paths", nargs="*", help="Python files or directories to scan.")
+    parser.add_argument(
+        "--changed-files",
+        nargs="*",
+        action="extend",
+        default=None,
+        help="Incremental list of changed Python file paths to scan.",
+    )
     parser.add_argument(
         "--strict-roots",
         "--all-strict",
@@ -275,12 +334,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
+    has_scoped_arg = any(
+        (
+            args.diff_base is not None,
+            args.base is not None,
+            args.git_diff,
+            args.paths is not None,
+            args.changed_files is not None,
+        )
+    )
+
     target_files: list[Path] = []
     if args.diff_base:
         target_files.extend(_files_from_diff_base(args.diff_base))
+    if args.git_diff:
+        git_base = args.base or args.diff_base or "origin/main"
+        target_files.extend(_files_from_git_diff(base_ref=git_base))
     if args.paths:
         target_files.extend(_files_from_paths(args.paths))
-    if args.strict_roots or (not args.diff_base and not args.paths):
+    if args.changed_files:
+        target_files.extend(_files_from_paths(args.changed_files))
+    if args.strict_roots or not has_scoped_arg:
         target_files.extend(_files_from_paths(list(STRICT_RUNTIME_ROOTS)))
 
     target_files = _dedupe_paths(target_files)

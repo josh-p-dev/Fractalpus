@@ -9,7 +9,12 @@ from typing import Any
 
 from fractalpus.cascade import collect_cascade_telemetry
 from fractalpus.commands import CommandSpec
-from fractalpus.cost import compute_cascade_roi, format_cascade_cost_summary
+from fractalpus.cost import (
+    analyze_swarm_roi_forensics,
+    compute_cascade_roi,
+    format_cascade_cost_summary,
+    format_swarm_roi_forensics_summary,
+)
 from fractalpus.cost_arbitrage import (
     VALID_SINCE_WINDOWS,
     collect_cost_arbitrage,
@@ -120,11 +125,20 @@ def cmd_cost(args: argparse.Namespace) -> int:
     report["four_system_roi"] = _build_four_system_roi(cascade, roi, s0_cutover)
     report["assumptions"] = list(DEFAULT_ASSUMPTIONS)
     report["unmetered_providers"] = list(UNMETERED_PROVIDERS)
+    forensics_enabled = bool(getattr(args, "forensics", False))
+    if forensics_enabled:
+        report["swarm_roi_forensics"] = analyze_swarm_roi_forensics(
+            repo_root=repo_root,
+            since=since,
+        )
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2))
     else:
         base_out = format_cascade_cost_summary(report, base_summary=format_cost_summary(report))
-        print(base_out + _format_s0_cutover_section(report))
+        output = base_out + _format_s0_cutover_section(report)
+        if forensics_enabled:
+            output += "\n" + format_swarm_roi_forensics_summary(report["swarm_roi_forensics"])
+        print(output)
     return 0
 
 
@@ -145,6 +159,12 @@ def register_parser(
         "--repo",
         default=None,
         help="Repository root directory to inspect (defaults to cwd).",
+    )
+    parser.add_argument(
+        "--forensics",
+        action="store_true",
+        default=False,
+        help="Include read-only swarm cost and shift-ROI forensics analysis.",
     )
     parser.add_argument(
         "--json",

@@ -122,12 +122,12 @@ priv fn paths_overlap(entry_norm: str, prot_norm: str) -> bool {
     let pl = pb.len()
     // entry is inside protected path: entry starts with prot + "/"
     if (el > pl && eb[pl] == 47u8) {
-        let ok = true
-        for i in 0..pl {
+        let ok = for i in 0..pl {
             if (eb[i] != pb[i]) {
-                ok = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if (ok) {
             return true
@@ -135,12 +135,12 @@ priv fn paths_overlap(entry_norm: str, prot_norm: str) -> bool {
     }
     // protected path is inside entry: prot starts with entry + "/"
     if (pl > el && pb[el] == 47u8) {
-        let ok = true
-        for i in 0..el {
+        let ok = for i in 0..el {
             if (pb[i] != eb[i]) {
-                ok = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if (ok) {
             return true

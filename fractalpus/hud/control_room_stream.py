@@ -1229,6 +1229,110 @@ def render_control_room_view(
     )
 
 
+_STRIPPED_PIXEL_KEYS: frozenset[str] = frozenset(
+    {
+        "png_bytes",
+        "rgb_bytes",
+        "png_b64",
+        "rgb_b64",
+        "frame_bytes",
+        "raw_pixels",
+    }
+)
+
+_PRESERVED_SEAT_KEYS: tuple[str, ...] = (
+    "seat_id",
+    "status",
+    "privacy_local_only",
+    "readiness_state",
+    "recovery_actions",
+    "gear",
+    "cache_hit_rate",
+    "latency_ms",
+    "timestamp_utc",
+)
+
+_HOME_PATH_RE: re.Pattern[str] = re.compile(
+    r"(?:[A-Za-z]:\\Users\\[^\\/\s\"']+|/Users/[^/\s\"']+|/home/[^/\s\"']+)"
+)
+
+_SECRET_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|Bearer\s+[A-Za-z0-9._\-]{8,})",
+    re.IGNORECASE,
+)
+
+
+def _redact_telemetry_string(text: str) -> str:
+    redacted = _HOME_PATH_RE.sub("<LOCAL_HOME>", text)
+    return _SECRET_TOKEN_RE.sub("<REDACTED_SECRET>", redacted)
+
+
+def _sanitize_telemetry_value(value: Any) -> Any:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return None
+    if isinstance(value, str):
+        return _redact_telemetry_string(value)
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if str(k) in _STRIPPED_PIXEL_KEYS:
+                continue
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                continue
+            cleaned[k] = _sanitize_telemetry_value(v)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_telemetry_value(item)
+            for item in value
+            if not isinstance(item, (bytes, bytearray, memoryview))
+        ]
+    return value
+
+
+def sanitize_seat_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
+    """Sanitize per-seat mosaic telemetry for outward control-room streaming.
+
+    Preserves seat status/privacy/readiness fields while stripping raw pixel/image
+    payloads and redacting local home paths and secret-like tokens.
+    """
+    sanitized: dict[str, Any] = {}
+    for key in _PRESERVED_SEAT_KEYS:
+        if key in payload:
+            raw_val = payload[key]
+            if isinstance(raw_val, (bytes, bytearray, memoryview)):
+                continue
+            sanitized[key] = _sanitize_telemetry_value(raw_val)
+
+    for key, raw_val in payload.items():
+        if key in _PRESERVED_SEAT_KEYS or key in _STRIPPED_PIXEL_KEYS:
+            continue
+        if isinstance(raw_val, (bytes, bytearray, memoryview)):
+            continue
+        sanitized[key] = _sanitize_telemetry_value(raw_val)
+    return sanitized
+
+
+def format_seat_telemetry_events(
+    seats: Sequence[dict[str, Any]],
+    *,
+    event_type: str = "seat_telemetry",
+) -> list[dict[str, Any]]:
+    """Format sanitized per-seat telemetry payloads into control-room stream events."""
+    events: list[dict[str, Any]] = []
+    for seat in seats:
+        if not isinstance(seat, dict):
+            continue
+        events.append(
+            {
+                "type": event_type,
+                "schema_version": SCHEMA_VERSION,
+                **sanitize_seat_telemetry(seat),
+            }
+        )
+    return events
+
+
 __all__ = [
     "HEALTH_BADGES",
     "SCHEMA_VERSION",
@@ -1236,7 +1340,9 @@ __all__ = [
     "collect_control_room_snapshot",
     "emit_control_room_jsonl",
     "format_control_room_jsonl",
+    "format_seat_telemetry_events",
     "render_control_room_plain_english",
     "render_control_room_view",
+    "sanitize_seat_telemetry",
     "stream_control_room_events",
 ]

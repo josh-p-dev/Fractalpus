@@ -11,19 +11,51 @@ import math
 import os
 import shutil
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "HONESTY_LADDER_STATES",
+    "CreativeSeatReadiness",
     "ReadinessValidationResult",
     "WindowsReadinessSnapshot",
+    "build_readiness_recovery_plan",
+    "evaluate_creative_seat_readiness",
     "find_gh_cli",
     "probe_cpu_load",
     "probe_windows_readiness",
     "validate_readiness_snapshot",
 ]
+
+HONESTY_LADDER_STATES: tuple[str, ...] = (
+    "live_verified",
+    "degraded",
+    "unavailable",
+    "unverified",
+)
+
+
+@dataclass(frozen=True)
+class CreativeSeatReadiness:
+    """Honesty-Ladder readiness evaluation and recovery signals for a creative seat."""
+
+    seat_id: str
+    state: str
+    live_verified: bool
+    reasons: tuple[str, ...]
+    recovery_actions: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {
+            "seat_id": self.seat_id,
+            "state": self.state,
+            "live_verified": self.live_verified,
+            "reasons": list(self.reasons),
+            "recovery_actions": list(self.recovery_actions),
+        }
 
 
 @dataclass(frozen=True)
@@ -291,3 +323,141 @@ def validate_readiness_snapshot(
                 reasons.append("stale_timestamp")
 
     return ReadinessValidationResult(ok=not reasons, reasons=tuple(reasons))
+
+
+def evaluate_creative_seat_readiness(
+    seat_id: str,
+    snapshot: WindowsReadinessSnapshot | Mapping[str, Any] | None,
+    *,
+    window_alive: bool | None = None,
+    lease_active: bool | None = None,
+) -> CreativeSeatReadiness:
+    """Evaluate a single creative seat's Honesty-Ladder readiness and recovery actions."""
+    if not isinstance(seat_id, str) or not seat_id.strip():
+        raise ValueError("seat_id must be a non-empty string")
+    clean_seat_id = seat_id.strip()
+
+    if window_alive is not None and not isinstance(window_alive, bool):
+        raise ValueError("window_alive must be a bool or None")
+    if lease_active is not None and not isinstance(lease_active, bool):
+        raise ValueError("lease_active must be a bool or None")
+
+    if snapshot is None:
+        return CreativeSeatReadiness(
+            seat_id=clean_seat_id,
+            state="unverified",
+            live_verified=False,
+            reasons=("missing_snapshot",),
+            recovery_actions=("probe_again",),
+        )
+
+    validation = validate_readiness_snapshot(snapshot)
+    if not validation.ok:
+        return CreativeSeatReadiness(
+            seat_id=clean_seat_id,
+            state="unavailable",
+            live_verified=False,
+            reasons=validation.reasons,
+            recovery_actions=("probe_again",),
+        )
+
+    data: Mapping[str, Any] = (
+        snapshot.to_dict() if isinstance(snapshot, WindowsReadinessSnapshot) else snapshot
+    )
+
+    reasons: list[str] = []
+    actions: list[str] = []
+    unavailable = False
+    degraded = False
+    unverified = False
+
+    if window_alive is False:
+        unavailable = True
+        reasons.append("window_not_alive")
+        actions.append("restart_seat_window")
+
+    if lease_active is False:
+        unavailable = True
+        reasons.append("lease_inactive")
+        actions.append("reacquire_lease")
+
+    if data.get("orchestrator_exportable") is False:
+        unavailable = True
+        reasons.append("orchestrator_unavailable")
+        actions.append("probe_again")
+
+    if data.get("gh_cli_available") is False:
+        degraded = True
+        reasons.append("gh_cli_unavailable")
+        actions.append("check_gh_cli")
+
+    if data.get("yield_gate_ready") is False:
+        degraded = True
+        reasons.append("yield_gate_not_ready")
+        actions.append("enable_yield_gate")
+
+    if data.get("focus_guard_ready") is False:
+        degraded = True
+        reasons.append("focus_guard_not_ready")
+        actions.append("enable_focus_guard")
+
+    if data.get("cpu_load_source") == "fallback.unavailable":
+        unverified = True
+        reasons.append("cpu_load_source_unavailable")
+        actions.append("probe_again")
+
+    if unavailable:
+        state = "unavailable"
+    elif degraded:
+        state = "degraded"
+    elif unverified:
+        state = "unverified"
+    else:
+        state = "live_verified"
+
+    deduped_actions = tuple(dict.fromkeys(actions))
+    return CreativeSeatReadiness(
+        seat_id=clean_seat_id,
+        state=state,
+        live_verified=(state == "live_verified"),
+        reasons=tuple(reasons),
+        recovery_actions=deduped_actions,
+    )
+
+
+def build_readiness_recovery_plan(
+    seats: Sequence[CreativeSeatReadiness],
+) -> dict[str, Any]:
+    """Build a deterministic recovery plan across multiple creative seats."""
+    if not isinstance(seats, Sequence) or isinstance(seats, (str, bytes, bytearray)):
+        raise TypeError("seats must be a sequence of CreativeSeatReadiness instances")
+
+    state_counts: dict[str, int] = dict.fromkeys(HONESTY_LADDER_STATES, 0)
+    actions_by_seat: dict[str, list[str]] = {}
+    recovery_queue: list[dict[str, Any]] = []
+
+    for seat in seats:
+        if not isinstance(seat, CreativeSeatReadiness):
+            raise TypeError(
+                f"Expected CreativeSeatReadiness, got {type(seat).__name__}"
+            )
+        state_counts[seat.state] = state_counts.get(seat.state, 0) + 1
+        actions_list = list(seat.recovery_actions)
+        actions_by_seat[seat.seat_id] = actions_list
+        if not seat.live_verified:
+            recovery_queue.append(
+                {
+                    "seat_id": seat.seat_id,
+                    "state": seat.state,
+                    "reasons": list(seat.reasons),
+                    "actions": actions_list,
+                }
+            )
+
+    return {
+        "total_seats": len(seats),
+        "all_live_verified": len(seats) > 0 and all(s.live_verified for s in seats),
+        "state_counts": state_counts,
+        "actions_by_seat": actions_by_seat,
+        "recovery_queue": recovery_queue,
+    }

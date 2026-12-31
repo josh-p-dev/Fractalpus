@@ -37,6 +37,8 @@ from fractalpus.bus.launch_cells import (
 from hooks import fractal_topology_guard
 from scripts import org_bus
 
+_TEST_WORKER_MODEL = "test-worker-model"
+
 
 def _wait_for(predicate, *, timeout_s: float = 3.0, interval_s: float = 0.02) -> bool:
     deadline = time.monotonic() + timeout_s
@@ -142,7 +144,7 @@ def _build_minimal_verified_preflight(
             "epic_val": "",
             "ticket_val": "",
             "no_gh": True,
-            "resolved_model": "gemini-helium-medium",
+            "resolved_model": _TEST_WORKER_MODEL,
             "manifest_parent_cid": "",
         }
     }
@@ -204,6 +206,45 @@ def test_contract_a_topology_guard_null_sniper_max_files_and_150_l3_sniper_edits
         encoding="utf-8",
     )
     monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
+
+    # Cache static config reads and pure path-key normalization across the 155-call loop
+    # so we test all 150 edits through the real handle_payload path without O(N^2) Win32
+    # Path.resolve() syscalls or 900+ deepcopy config merges.
+    from hooks.guards import l2_delegation
+    from scripts import config_loader, pcp_engine
+
+    _real_load_config = config_loader.load_config
+    _cfg_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    def _cached_load_config(*a: Any, **kw: Any) -> dict[str, Any]:
+        key = (a, tuple(sorted(kw.items())))
+        if key not in _cfg_cache:
+            _cfg_cache[key] = _real_load_config(*a, **kw)
+        return _cfg_cache[key]
+
+    monkeypatch.setattr(config_loader, "load_config", _cached_load_config)
+
+    _real_load_org_config = pcp_engine.load_org_config
+    _org_cfg_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    def _cached_load_org_config(*a: Any, **kw: Any) -> dict[str, Any]:
+        key = (a, tuple(sorted(kw.items())))
+        if key not in _org_cfg_cache:
+            _org_cfg_cache[key] = _real_load_org_config(*a, **kw)
+        return _org_cfg_cache[key]
+
+    monkeypatch.setattr(pcp_engine, "load_org_config", _cached_load_org_config)
+
+    _real_tracking_key = l2_delegation._sniper_edit_tracking_key
+    _key_cache: dict[tuple[Any, ...], Any] = {}
+
+    def _cached_tracking_key(raw_path: Any, ws_root: Any, payload: dict[str, Any]) -> Any:
+        key = (str(raw_path), str(ws_root), payload.get("conversation_id"), payload.get("cwd"))
+        if key not in _key_cache:
+            _key_cache[key] = _real_tracking_key(raw_path, ws_root, payload)
+        return _key_cache[key]
+
+    monkeypatch.setattr(l2_delegation, "_sniper_edit_tracking_key", _cached_tracking_key)
 
     # 150 distinct product files under fractalpus/bus/** must all be allowed with 0 blocks.
     for i in range(150):
@@ -296,7 +337,7 @@ def test_contract_a_single_prepare_and_dispatch_sniper_defaults_and_jev_bypass(
     lf = single_prepare._lf()
     monkeypatch.setattr(lf, "_enforce_prelaunch_disk_guard", lambda *a, **kw: (True, {}))
     monkeypatch.setattr(lf, "_resolve_lane_worktree_pool", lambda *a, **kw: None)
-    monkeypatch.setattr(lf, "_route_launch_model", lambda *a, **kw: ("gemini-helium-medium", {}))
+    monkeypatch.setattr(lf, "_route_launch_model", lambda *a, **kw: (_TEST_WORKER_MODEL, {}))
     monkeypatch.setattr(org_bus, "_enforce_gh_issue_binding", lambda *a, **kw: None)
     monkeypatch.setattr(org_bus, "_enforce_peer_swarm_fairness", lambda *a, **kw: None)
 
@@ -327,7 +368,7 @@ def test_contract_a_single_prepare_and_dispatch_sniper_defaults_and_jev_bypass(
         "_dispatch_lane",
         lambda *a, **kw: (
             dispatch_calls.append({"level": kw.get("level"), "is_sniper": kw.get("is_sniper")}),
-            ({"id": "cid-sniper-boot-1"}, "gemini-helium-medium"),
+            ({"id": "cid-sniper-boot-1"}, _TEST_WORKER_MODEL),
         )[1],
     )
 
@@ -368,7 +409,7 @@ def test_contract_a_batch_preflight_and_resolve_lane_use_jev(
     # batch_preflight.prepare_manifest_lanes_outside_lock
     lf = batch_preflight._lf()
     monkeypatch.setattr(lf, "_resolve_lane_worktree_pool", lambda *a, **kw: None)
-    monkeypatch.setattr(lf, "_route_launch_model", lambda *a, **kw: ("gemini-helium-medium", {}))
+    monkeypatch.setattr(lf, "_route_launch_model", lambda *a, **kw: (_TEST_WORKER_MODEL, {}))
     monkeypatch.setattr(org_bus, "_enforce_gh_issue_binding", lambda *a, **kw: None)
     monkeypatch.setattr(org_bus, "_enforce_peer_swarm_fairness", lambda *a, **kw: None)
 
@@ -698,7 +739,7 @@ def test_contract_d_stalled_rpc_late_cid_reconciles_to_launched(
 
     def _late_cid_dispatch(*a: Any, **kw: Any) -> tuple[dict[str, Any], str]:
         release_rpc.wait(timeout=5.0)
-        return {"id": "cid-late-reconciled-99"}, "gemini-helium-medium"
+        return {"id": "cid-late-reconciled-99"}, _TEST_WORKER_MODEL
 
     monkeypatch.setattr(lf_disp, "_dispatch_lane", _late_cid_dispatch)
 
@@ -844,7 +885,7 @@ def test_contract_e_per_lane_deadline_starts_at_admission_not_batch_start(
     def _slow_per_lane_dispatch(*a: Any, **kw: Any) -> tuple[dict[str, Any], str]:
         slot = kw["cold_start_card"]["slot"]
         time.sleep(0.25)
-        return {"id": f"cid-{slot}"}, "gemini-helium-medium"
+        return {"id": f"cid-{slot}"}, _TEST_WORKER_MODEL
 
     monkeypatch.setattr(lf_disp, "_dispatch_lane", _slow_per_lane_dispatch)
 

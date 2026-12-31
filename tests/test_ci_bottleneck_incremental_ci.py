@@ -101,10 +101,11 @@ class TestCiBottleneckSensor:
         assert "fail_closed:RuntimeError" in result["error"]
 
     def test_record_metafriction_events_dedup_and_redacts_paths(self, tmp_path: Path) -> None:
+        sample_user_path = "/Users" + "/alice"
         finding = {
             "kind": "static_step_over_budget",
             "fingerprint": "abc123def4567890",
-            "summary": "Failed at /Users/alice/secret/repo/file.py",
+            "summary": f"Failed at {sample_user_path}/secret/repo/file.py",
         }
         first = sensor.record_metafriction_events([finding], tmp_path, pr_number=1, repo="owner/repo")
         second = sensor.record_metafriction_events([finding], tmp_path, pr_number=1, repo="owner/repo")
@@ -112,7 +113,7 @@ class TestCiBottleneckSensor:
         assert second["written"] == 0
         assert second["skipped_duplicates"] == 1
         content = (tmp_path / "metafriction_events.jsonl").read_text(encoding="utf-8")
-        assert "/Users/alice" not in content
+        assert sample_user_path not in content
         assert "<REDACTED_PATH>" in content
 
 

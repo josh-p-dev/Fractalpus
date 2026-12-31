@@ -24,7 +24,7 @@ priv fn smoke_bus() -> bool needs {} {
     }
 }
 
-priv fn smoke_bus_comms() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+priv fn smoke_bus_comms() -> bool needs { RawSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = bus_comms.run_cli_full_args(["--version"])
         code == 0u8
@@ -38,7 +38,7 @@ priv fn smoke_bus_dispatch() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.
     }
 }
 
-priv fn smoke_autopilot() -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, autopilot.Win32Kernel32 } {
+priv fn smoke_autopilot() -> bool needs { RawSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, autopilot.Win32Kernel32 } {
     provide { std.sys.Stdio.Capture } {
         let code = autopilot.run_cli_args(["--version"])
         code == 0u8
@@ -59,7 +59,7 @@ priv fn smoke_autopilot_fast_ticks() -> bool {
     }
 }
 
-priv fn smoke_smartscripts() -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn smoke_smartscripts() -> bool needs { RawSys, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = smartscripts.run_cli_args(["--version"])
         code == 0u8
@@ -178,7 +178,7 @@ priv fn smoke_intel() -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn smoke_lifecycle() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn smoke_lifecycle() -> bool needs { RawSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     provide { std.sys.Stdio.Capture } {
         let code = fractalpus_lifecycle.run_cli_args(["--version"])
         code == 0u8
@@ -346,7 +346,7 @@ priv fn smoke_cli() -> bool needs {} {
     res.exit_code == 0u8 && std.text.contains(res.stdout, "\"native_unified\"")
 }
 
-priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, autopilot.Win32Kernel32 } fails { std.sys.IoError } {
+priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, autopilot.Win32Kernel32 } fails { std.sys.IoError } {
     let passed_crates: Vec<str> = []
     let total: u64 = canonical_crates().len()
 
@@ -454,7 +454,7 @@ priv fn run_board_cmd(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std
     }
 }
 
-priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, autopilot.Win32Kernel32 } fails { std.sys.IoError } {
+priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, autopilot.Win32Kernel32 } fails { std.sys.IoError } {
     if args.is_empty() {
         return write_route_result(route_args(args))?
     }

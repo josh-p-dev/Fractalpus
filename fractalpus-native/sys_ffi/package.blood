@@ -9,6 +9,7 @@ Package {
             "fp_sys_disk_free_bytes",
             "fp_sys_sha256_bytes",
             "fp_sys_sha256_file",
+            "fp_sys_run_silent",
         ]
         windows: Link {
             c_sources: ["c/sys_win32.c"]

@@ -1467,3 +1467,56 @@ exec "$$exe" $${1+"$$@"}
         assert bad_cwd is .Err(SysFfiError.OsError { code: c, .. }) && c != 0
     }
 }
+
+test "live_run_silent_stdout_stderr_exit_stdin_timeout" {
+    provide { RawSys, std.sys.Host } {
+        if std.sys.Env.var("FP_SYS_FFI_PROBE_MODE") is .Some(_) {
+            return
+        }
+        if std.os.target() is .Windows {
+            // 1. Exit 0 + stdout
+            let ok = run_silent("cmd.exe", ["/c", "echo", "hello_silent"], "", "", 10000)?
+            assert ok.exit_code == 0
+            assert !ok.timed_out
+            assert ok.stdout.contains("hello_silent")
+
+            // 2. Nonzero exit + stderr
+            let fail_out = run_silent("cmd.exe", ["/c", "echo err_msg 1>&2 && exit /b 7"], "", "", 10000)?
+            assert fail_out.exit_code == 7
+            assert !fail_out.timed_out
+            assert fail_out.stderr.contains("err_msg")
+
+            // 3. Stdin piping
+            let piped = run_silent("findstr", [".*"], "", "line_one\nline_two\n", 10000)?
+            assert piped.exit_code == 0
+            assert !piped.timed_out
+            assert piped.stdout.contains("line_one")
+            assert piped.stdout.contains("line_two")
+
+            // 4. Timeout enforcement
+            let to = run_silent("ping.exe", ["-n", "10", "127.0.0.1"], "", "", 300)?
+            assert to.timed_out
+
+            // 5. Nonexistent binary error
+            let missing = try run_silent("__fractalpus_nonexistent_silent_5547__.exe", [], "", "", 5000)
+            assert missing is .Err(SysFfiError.OsError { op: "run_silent", code: c }) && c != 0
+        } else {
+            // POSIX smoke: exit 0 + stdout, nonzero + stderr, stdin piping, missing binary
+            let ok = run_silent("/bin/sh", ["-c", "printf 'hello_silent'"], "", "", 10000)?
+            assert ok.exit_code == 0
+            assert !ok.timed_out
+            assert ok.stdout == "hello_silent"
+
+            let fail_out = run_silent("/bin/sh", ["-c", "printf 'err_msg' >&2; exit 7"], "", "", 10000)?
+            assert fail_out.exit_code == 7
+            assert fail_out.stderr == "err_msg"
+
+            let piped = run_silent("/bin/cat", [], "", "line_one\nline_two\n", 10000)?
+            assert piped.exit_code == 0
+            assert piped.stdout == "line_one\nline_two\n"
+
+            let missing = try run_silent("__fractalpus_nonexistent_silent_5547__", [], "", "", 5000)
+            assert missing is .Err(_)
+        }
+    }
+}

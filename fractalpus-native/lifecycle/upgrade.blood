@@ -673,7 +673,7 @@ priv fn ensure_prev_dir_safe(prev_dir: str) needs { std.sys.Fs } fails { Lifecyc
 }
 
 /// Ensures the `fractalpus[.exe]` alias points to `fractalpus-native[.exe]`.
-priv fn update_binary_alias(plan: ActivationPlan) needs { std.sys.Fs, std.sys.Process } fails { LifecycleError } {
+priv fn update_binary_alias(plan: ActivationPlan) needs { std.sys.Fs, std.sys.Process, RawSys } fails { LifecycleError } {
     if plan.target.os != "windows" {
         let tmp_link = "${plan.alias_bin}.tmp.${plan.nonce}"
         let _rm = best_effort_remove(tmp_link)
@@ -699,7 +699,7 @@ priv fn restore_alias_snapshot(
     prev_alias_symlink_target: str,
     prev_alias_mode: u16,
     nonce: str,
-) needs { std.sys.Fs, std.sys.Process } fails { LifecycleError } {
+) needs { std.sys.Fs, std.sys.Process, RawSys } fails { LifecycleError } {
     if !had_prev_alias {
         if path_exists_strict(alias_bin)? {
             try {
@@ -1007,7 +1007,7 @@ priv fn upg_validate_symlink_not_in_prev(link_path: str, prev_dir: str) needs { 
 
 priv fn run_upgrade_activation_locked(
     plan: ActivationPlan,
-) -> UpgradeReport needs { std.sys.Fs, std.sys.Process, CanaryRunner } fails { LifecycleError } {
+) -> UpgradeReport needs { std.sys.Fs, std.sys.Process, RawSys, CanaryRunner } fails { LifecycleError } {
     let prev_dir = join_path(plan.install_root, ".prev_known_good")
     let prev_bin = join_path(prev_dir, plan.effective_bin_name)
     let prev_alias_bin = join_path(prev_dir, plan.target.alias_name)
@@ -1496,7 +1496,7 @@ pub fn normalize_version_token(raw: str) -> str {
     }
 }
 
-pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } fails { LifecycleError } {
+pub fn run_upgrade(opts: UpgradeOptions) -> UpgradeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, RawSys, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } fails { LifecycleError } {
     // Step 1: Detect canonical host platform target (strictly 3 published unversioned assets).
     let target = PlatformProvider.target()?
     let effective_bin_name = validate_canonical_bin_name(opts.bin_name, target)?
@@ -1716,7 +1716,7 @@ priv fn write_stdout_upgrade(text: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_upgrade_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } {
+pub fn run_upgrade_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, RawSys, std.sys.Random, PlatformProvider, ExternalHttps, AuditedCrypto, CanaryRunner } {
     let opts = parse_upgrade_args(args) catch {
         e => {
             std.sys.Stdio.eprintln("error: ${format_upgrade_error(e)}")

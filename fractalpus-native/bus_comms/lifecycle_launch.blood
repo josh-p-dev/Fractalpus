@@ -7,7 +7,7 @@ namespace bus_comms.lifecycle
 priv fn rollback_allocated_worktree(
     repo_root: str,
     wt_path: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+) needs { std.sys.Fs, RawSys, std.sys.Process, std.sys.Random } {
     let trimmed = strip_windows_verbatim_prefix(wt_path)
     if trimmed.is_empty() || !path_exists_safe(trimmed) {
         return
@@ -184,7 +184,7 @@ priv fn write_shift_cards(
 priv fn launch_single_lane(
     cfg: bus_comms.connect_rpc.ConnectRpcConfig,
     lane: LaneSpec,
-) -> LaunchedLane needs { bus_comms.connect_rpc.ConnectRpcTransport, DiskSpace, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+) -> LaunchedLane needs { bus_comms.connect_rpc.ConnectRpcTransport, DiskSpace, std.sys.Clock, std.sys.Fs, RawSys, std.sys.Process, std.sys.Random } fails { BusError } {
     // P1 #6: `--allow-l0-model` / `allow_l0: true` is strictly restricted to L0 shift rotations.
     let lv_upper = to_ascii_upper(lane.level.trim())
     if lane.allow_l0 && lv_upper != "L0" {
@@ -477,7 +477,7 @@ priv fn launched_lane_to_json(l: LaunchedLane) -> bus_comms.envelope.JsonVal nee
 priv fn fan_out_launch_lanes(
     cfg: bus_comms.connect_rpc.ConnectRpcConfig,
     lanes: Vec<LaneSpec>,
-) -> Vec<LaunchedLane> needs { bus_comms.connect_rpc.ConnectRpcTransport, DiskSpace, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+) -> Vec<LaunchedLane> needs { bus_comms.connect_rpc.ConnectRpcTransport, DiskSpace, std.sys.Clock, std.sys.Fs, RawSys, std.sys.Process, std.sys.Random } fails { BusError } {
     let results: Vec<LaunchedLane> = []
     for lane in lanes {
         results.push(launch_single_lane(cfg, lane)?)
@@ -606,7 +606,7 @@ priv fn parse_lane_flags(args: Vec<str>, start_idx: u64) -> (LaneSpec, Vec<str>,
     (spec, sniper_files, manifest_path)
 }
 
-pub fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let parsed_flags = try parse_lane_flags(args, 1u64)
     let (base, _, manifest_path) = match parsed_flags {
         .Ok(v) => v,
@@ -665,7 +665,7 @@ pub fn verb_launch(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
     }
 }
 
-pub fn verb_launch_one(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn verb_launch_one(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let parsed_flags = try parse_lane_flags(args, 1u64)
     let (spec, _, _) = match parsed_flags {
         .Ok(v) => v,
@@ -698,7 +698,7 @@ pub fn verb_launch_one(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env,
     }
 }
 
-pub fn verb_launch_sniper(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn verb_launch_sniper(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let parsed_flags = try parse_lane_flags(args, 1u64)
     let (spec, sniper_files, _) = match parsed_flags {
         .Ok(v) => v,

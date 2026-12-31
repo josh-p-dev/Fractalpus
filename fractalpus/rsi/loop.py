@@ -304,14 +304,16 @@ class MetaRSIConfig:
     def __post_init__(self) -> None:
         if self.auto_merge is not False:
             raise ValueError("MetaRSIConfig invariant violated: auto_merge must always be False")
-        if not (0.0 < self.alpha < 1.0):
-            raise ValueError(f"alpha must be in (0, 1), got {self.alpha}")
-        if not (0.0 < self.fdr_alpha < 1.0):
-            raise ValueError(f"fdr_alpha must be in (0, 1), got {self.fdr_alpha}")
-        if self.min_ess < 0.0:
-            raise ValueError(f"min_ess must be >= 0, got {self.min_ess}")
-        if not (0.0 <= self.max_clipping_rate <= 1.0):
-            raise ValueError(f"max_clipping_rate must be in [0, 1], got {self.max_clipping_rate}")
+        if not (math.isfinite(self.alpha) and 0.0 < self.alpha < 1.0):
+            raise ValueError(f"alpha must be finite and in (0, 1), got {self.alpha}")
+        if not (math.isfinite(self.fdr_alpha) and 0.0 < self.fdr_alpha < 1.0):
+            raise ValueError(f"fdr_alpha must be finite and in (0, 1), got {self.fdr_alpha}")
+        if not math.isfinite(self.min_ess) or self.min_ess < 0.0:
+            raise ValueError(f"min_ess must be finite and >= 0, got {self.min_ess}")
+        if not (math.isfinite(self.max_clipping_rate) and 0.0 <= self.max_clipping_rate <= 1.0):
+            raise ValueError(
+                f"max_clipping_rate must be finite and in [0, 1], got {self.max_clipping_rate}"
+            )
         low, high = self.value_bounds
         if not (math.isfinite(low) and math.isfinite(high) and low < high):
             raise ValueError(f"value_bounds must be finite with low < high, got {self.value_bounds}")
@@ -319,9 +321,9 @@ class MetaRSIConfig:
             raise ValueError(f"forge_generations must be >= 1, got {self.forge_generations}")
         if self.forge_population_size < 2:
             raise ValueError(f"forge_population_size must be >= 2, got {self.forge_population_size}")
-        if self.regression_tolerance < 0.0:
+        if not math.isfinite(self.regression_tolerance) or self.regression_tolerance < 0.0:
             raise ValueError(
-                f"regression_tolerance must be >= 0, got {self.regression_tolerance}"
+                f"regression_tolerance must be finite and >= 0, got {self.regression_tolerance}"
             )
 
 
@@ -362,6 +364,18 @@ class ShadowPRProposalPacket:
             raise ValueError(
                 "ShadowPRProposalPacket invariant violated: auto_merge must always be False"
             )
+        for field_name in (
+            "expected_delta",
+            "e_value",
+            "symmetric_e_value",
+            "lane_a_pass_rate",
+            "lane_b_score",
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(
+                    f"ShadowPRProposalPacket.{field_name} must be finite, got {val!r}"
+                )
         if not self.candidate_sha256:
             object.__setattr__(
                 self,
@@ -463,6 +477,17 @@ class MetaRSICycleReport:
             raise ValueError(
                 "MetaRSICycleReport invariant violated: auto_merge must always be False"
             )
+        for field_name in (
+            "e_value",
+            "symmetric_e_value",
+            "lane_a_pass_rate",
+            "lane_b_score",
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(
+                    f"MetaRSICycleReport.{field_name} must be finite, got {val!r}"
+                )
         if not self.candidate_sha256:
             if self.proposal_packet is not None:
                 object.__setattr__(self, "candidate_sha256", self.proposal_packet.candidate_sha256)
@@ -996,6 +1021,7 @@ class MetaRSILoop:
                         "target_paths": paths_to_check,
                         "reason": immutable_violation_reason,
                     },
+                    idempotency_key=f"immutable:{self.config.cycle_id}:{selected_id or 'none'}",
                 )
             finally:
                 self._dry_run = prev_dry_run

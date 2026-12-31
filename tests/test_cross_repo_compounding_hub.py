@@ -70,7 +70,25 @@ def test_cli_discovery_and_full_subcommand_dispatch(
     repo_a.mkdir()
     repo_b.mkdir()
 
-    # 1. publish via CLI inline flags
+    # 1. publish via CLI inline flags (with verbatim consent receipt)
+    import hashlib
+    cli_pack_input = {
+        "kind": "scar",
+        "name": "cli-ps51-scar",
+        "summary": "Use semicolons in Windows PowerShell 5.1.",
+        "payload": {"guard": "Check $LASTEXITCODE after each command."},
+        "tags": ["windows", "powershell"],
+    }
+    cli_pack_sha = hashlib.sha256(
+        json.dumps(
+            cli_pack_input, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    cli_consent = _valid_consent(
+        source_repo_name=repo_a.name,
+        target_repo=hub_dir.name,
+        pack_sha256=cli_pack_sha,
+    )
     args = parser.parse_args(
         [
             "federation-hub",
@@ -90,6 +108,10 @@ def test_cli_discovery_and_full_subcommand_dispatch(
             json.dumps({"guard": "Check $LASTEXITCODE after each command."}),
             "--tags",
             "windows,powershell",
+            "--target-repo",
+            hub_dir.name,
+            "--consent-receipt",
+            json.dumps(cli_consent),
         ]
     )
     rc = cmd_federation_hub(args)

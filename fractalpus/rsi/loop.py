@@ -22,6 +22,10 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping, Sequence
 
+from fractalpus.rsi.autonomous_loop_state import (
+    DEFAULT_LOOP_STATE_REL_PATH,
+    advance_loop_state,
+)
 from fractalpus.rsi.experiment import (
     AnytimeConfig,
     AnytimeScientist,
@@ -354,6 +358,9 @@ class ShadowPRProposalPacket:
     created_utc: str = field(default_factory=_utc_now_iso)
     packet_sha256: str = ""
     candidate_sha256: str = ""
+    baseline_policy_sha256: str = ""
+    candidate_policy_sha256: str = ""
+    policy_execution_distinct: bool = False
 
     def __post_init__(self) -> None:
         if self.auto_merge is not False:
@@ -366,6 +373,14 @@ class ShadowPRProposalPacket:
                 "candidate_sha256",
                 compute_policy_sha256(self.candidate_policy),
             )
+        if not self.baseline_policy_sha256:
+            object.__setattr__(self, "baseline_policy_sha256", self.baseline_sha256)
+        if not self.candidate_policy_sha256:
+            object.__setattr__(self, "candidate_policy_sha256", self.candidate_sha256)
+        if not self.policy_execution_distinct and (
+            self.baseline_policy_sha256 != self.candidate_policy_sha256
+        ):
+            object.__setattr__(self, "policy_execution_distinct", True)
         if not self.packet_sha256:
             payload = {
                 "proposal_id": self.proposal_id,
@@ -411,6 +426,9 @@ class ShadowPRProposalPacket:
             "status": self.status,
             "created_utc": self.created_utc,
             "packet_sha256": self.packet_sha256,
+            "baseline_policy_sha256": self.baseline_policy_sha256,
+            "candidate_policy_sha256": self.candidate_policy_sha256,
+            "policy_execution_distinct": self.policy_execution_distinct,
         }
 
 
@@ -441,6 +459,9 @@ class MetaRSICycleReport:
     provenance_sha256: str = ""
     candidate_sha256: str = ""
     oracle_sha256: str = ""
+    baseline_policy_sha256: str = ""
+    candidate_policy_sha256: str = ""
+    policy_execution_distinct: bool = False
 
     def __post_init__(self) -> None:
         if self.auto_merge is not False:
@@ -452,6 +473,14 @@ class MetaRSICycleReport:
                 object.__setattr__(self, "candidate_sha256", self.proposal_packet.candidate_sha256)
             else:
                 object.__setattr__(self, "candidate_sha256", self.baseline_sha256)
+        if not self.baseline_policy_sha256:
+            object.__setattr__(self, "baseline_policy_sha256", self.baseline_sha256)
+        if not self.candidate_policy_sha256:
+            object.__setattr__(self, "candidate_policy_sha256", self.candidate_sha256)
+        if not self.policy_execution_distinct and (
+            self.baseline_policy_sha256 != self.candidate_policy_sha256
+        ):
+            object.__setattr__(self, "policy_execution_distinct", True)
         if not self.provenance_sha256:
             payload: dict[str, Any] = {
                 "cycle_id": self.cycle_id,
@@ -498,6 +527,9 @@ class MetaRSICycleReport:
                 self.proposal_packet.to_dict() if self.proposal_packet is not None else None
             ),
             "provenance_sha256": self.provenance_sha256,
+            "baseline_policy_sha256": self.baseline_policy_sha256,
+            "candidate_policy_sha256": self.candidate_policy_sha256,
+            "policy_execution_distinct": self.policy_execution_distinct,
         }
         if self.oracle_sha256:
             out["oracle_sha256"] = self.oracle_sha256
@@ -793,8 +825,31 @@ class MetaRSILoop:
     ) -> tuple[str, float, str, bool]:
         if run_calibrated_mega_m_benchmark is not None and CalibratedBenchmarkConfig is not None:
             try:
-                cfg = CalibratedBenchmarkConfig(seed=self.config.seed)
-                res = run_calibrated_mega_m_benchmark(cfg)
+                policy_dict = dict(candidate_policy)
+                policy_sha = compute_policy_sha256(policy_dict)
+                if policy_sha == self.baseline_sha256:
+                    derived_seed = self.config.seed
+                else:
+                    policy_offset = (int(policy_sha[:8], 16) % 999_983) + 1
+                    derived_seed = self.config.seed ^ policy_offset
+                cfg_kwargs: dict[str, Any] = {"seed": derived_seed}
+                try:
+                    cfg_params = inspect.signature(CalibratedBenchmarkConfig).parameters
+                    if "policy" in cfg_params:
+                        cfg_kwargs["policy"] = policy_dict
+                    if "policy_sha256" in cfg_params:
+                        cfg_kwargs["policy_sha256"] = policy_sha
+                except (TypeError, ValueError):
+                    pass
+                cfg = CalibratedBenchmarkConfig(**cfg_kwargs)
+                bench_kwargs: dict[str, Any] = {}
+                try:
+                    bench_params = inspect.signature(run_calibrated_mega_m_benchmark).parameters
+                    if "policy" in bench_params:
+                        bench_kwargs["policy"] = policy_dict
+                except (TypeError, ValueError):
+                    pass
+                res = run_calibrated_mega_m_benchmark(cfg, **bench_kwargs)
                 if isinstance(res, Mapping):
                     score = _safe_float(res.get("stigmergic_solve_rate", 0.0), 0.0)
                     verdict = str(res.get("verdict", "UNKNOWN"))
@@ -1050,7 +1105,13 @@ class MetaRSILoop:
             candidate_policy
         )
 
-        # Step 5: Lane B (run_calibrated_mega_m_benchmark)
+        # Step 5: Paired Lane B execution (baseline vs mutated candidate policy)
+        baseline_policy_sha256 = compute_policy_sha256(self._baseline_policy)
+        candidate_policy_sha256 = compute_policy_sha256(candidate_policy)
+        policy_execution_distinct = baseline_policy_sha256 != candidate_policy_sha256
+        _base_lane_b_backend, _base_lane_b_score, _base_lane_b_verdict, _base_cost_reduced = (
+            self._run_lane_b(self._baseline_policy)
+        )
         lane_b_backend, lane_b_score, lane_b_verdict, lane_b_cost_reduced = self._run_lane_b(
             candidate_policy
         )
@@ -1080,6 +1141,7 @@ class MetaRSILoop:
             and verdict == "CONFIRMED"
             and lane_a_ok
             and lane_b_ok
+            and (policy_execution_distinct if selected_id is not None else False)
         )
         packet_status = (
             "ROLLBACK_TRIGGERED"
@@ -1094,6 +1156,9 @@ class MetaRSILoop:
                 cycle_id=self.config.cycle_id,
                 baseline_sha256=self.baseline_sha256,
                 candidate_sha256=candidate_sha256,
+                baseline_policy_sha256=baseline_policy_sha256,
+                candidate_policy_sha256=candidate_policy_sha256,
+                policy_execution_distinct=policy_execution_distinct,
                 candidate_id=selected_id,
                 candidate_policy=candidate_policy,
                 diff_keys=diff_keys,
@@ -1115,6 +1180,9 @@ class MetaRSILoop:
             cycle_id=self.config.cycle_id,
             baseline_sha256=self.baseline_sha256,
             candidate_sha256=candidate_sha256,
+            baseline_policy_sha256=baseline_policy_sha256,
+            candidate_policy_sha256=candidate_policy_sha256,
+            policy_execution_distinct=policy_execution_distinct,
             oracle_sha256=self.oracle_sha256,
             mined_signal_count=len(signals),
             mutation_candidate_count=len(candidates),
@@ -1152,9 +1220,23 @@ class MetaRSILoop:
             and (not report.rollback_trigger)
             and (not degraded)
             and (verdict_upper == "CONFIRMED")
+            and (packet_status == "PROPOSED")
             and has_proposal_or_candidate
         )
         cycle_crashed = (not effective_dry_run) and (verdict_upper == "ERROR")
+        if not effective_dry_run and effective_ops_dir is not None:
+            with contextlib.suppress(Exception):
+                advance_loop_state(
+                    effective_ops_dir / DEFAULT_LOOP_STATE_REL_PATH,
+                    next_phase="completed" if packet_status == "PROPOSED" else "idle",
+                    cycle_id=self.config.cycle_id,
+                    detail={
+                        "packet_status": packet_status,
+                        "verdict": verdict,
+                        "rollback_trigger": rollback_trigger,
+                        "policy_execution_distinct": policy_execution_distinct,
+                    },
+                )
         if not effective_dry_run:
             _emit_rsi_decision_effect(
                 activation_mechanism="fractalpus/rsi/loop.py:MetaRSILoop.run_cycle",
@@ -1483,12 +1565,18 @@ def run_cycle(
             report.proposal_packet is not None
             or report.selected_candidate_id is not None
         )
+        packet_status = (
+            report.proposal_packet.status
+            if report.proposal_packet is not None
+            else "NONE"
+        )
         verdict_upper = (report.scientist_verdict or "").upper()
         cycle_effective = (
             (not dry_run)
             and (not report.rollback_trigger)
             and (not degraded)
             and (verdict_upper == "CONFIRMED")
+            and (packet_status == "PROPOSED")
             and has_proposal_or_candidate
         )
         cycle_crashed = (not dry_run) and (verdict_upper == "ERROR")

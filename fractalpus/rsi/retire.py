@@ -12,9 +12,13 @@ import difflib
 import json
 import os
 import re
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from ._io import (
     append_jsonl_locked,
@@ -578,4 +582,322 @@ def audit_retirements(
         "patches_written": patches_written,
         "queue_path": str(queue_path),
         "dry_run": bool(dry_run),
+    }
+
+
+def _evaluate_negative_control_canary_result(result: Any) -> tuple[bool, dict[str, Any]]:
+    """Verify whether a negative-control S0 gate canary caught a synthetic violation."""
+    if isinstance(result, bool):
+        return result, {"passed": result}
+    if isinstance(result, Mapping):
+        detail = dict(result)
+        for key in ("passed", "verified", "caught_violation", "ok"):
+            if key in result:
+                return bool(result[key]), detail
+        for code_key in ("exit_code", "returncode"):
+            code = result.get(code_key)
+            if isinstance(code, int) and not isinstance(code, bool):
+                return code != 0, detail
+        return False, detail
+    return False, {"raw_result": repr(result)}
+
+
+def _run_negative_control_canary(
+    *,
+    repo_root: Path,
+    negative_control_canary: Mapping[str, Any] | Callable[[], Any] | None,
+    canary_command: Sequence[str] | None,
+    canary_timeout_seconds: float,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Execute or evaluate a negative-control S0 gate canary fail-closed."""
+    if negative_control_canary is None and not canary_command:
+        return False, "negative_control_canary_missing", {}
+
+    if canary_command:
+        cmd = [str(part) for part in canary_command]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, float(canary_timeout_seconds)),
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return (
+                False,
+                "negative_control_canary_failed",
+                {"command": cmd, "error": str(exc)},
+            )
+        # Negative-control S0 gate canary passes iff the gate rejects the synthetic violation (non-zero).
+        passed = int(proc.returncode) != 0
+        detail = {
+            "command": cmd,
+            "returncode": int(proc.returncode),
+            "stdout": (proc.stdout or "")[:500],
+            "stderr": (proc.stderr or "")[:500],
+            "caught_violation": passed,
+        }
+        return (
+            passed,
+            "verified" if passed else "negative_control_canary_failed",
+            detail,
+        )
+
+    if callable(negative_control_canary):
+        try:
+            raw_res = negative_control_canary()
+        except Exception as exc:
+            return (
+                False,
+                "negative_control_canary_failed",
+                {"error": str(exc)},
+            )
+        passed, detail = _evaluate_negative_control_canary_result(raw_res)
+        return (
+            passed,
+            "verified" if passed else "negative_control_canary_failed",
+            detail,
+        )
+
+    if isinstance(negative_control_canary, Mapping):
+        passed, detail = _evaluate_negative_control_canary_result(negative_control_canary)
+        return (
+            passed,
+            "verified" if passed else "negative_control_canary_failed",
+            detail,
+        )
+
+    return False, "negative_control_canary_failed", {}
+
+
+def execute_verified_rule_retirement(
+    *,
+    repo_root: Path | str,
+    ops_dir: Path | str,
+    target_path: Path | str,
+    rule_marker: str | None = None,
+    line_number: int | None = None,
+    superseding_gate: str = "",
+    negative_control_canary: Mapping[str, Any] | Callable[[], Any] | None = None,
+    canary_command: Sequence[str] | None = None,
+    canary_timeout_seconds: float = 30.0,
+    dry_run: bool = False,
+    now_utc: str | None = None,
+) -> dict[str, Any]:
+    """Retire a superseded prose rule ONLY after a verified negative-control S0 gate canary passes.
+
+    Fails closed (`retired=False`) if the negative-control canary is missing or fails.
+    """
+    repo_path = Path(repo_root).resolve()
+    ops_path = Path(ops_dir).resolve()
+    now_dt = _parse_now_utc(now_utc)
+    ts_utc = utc_now_iso() if not now_utc else now_dt.isoformat()
+
+    raw_target = Path(target_path)
+    resolved_target = (
+        raw_target.resolve()
+        if raw_target.is_absolute()
+        else (repo_path / raw_target).resolve()
+    )
+    try:
+        rel_target = resolved_target.relative_to(repo_path).as_posix()
+    except ValueError:
+        return {
+            "schema_version": "1.0",
+            "retired": False,
+            "reason": "unsafe_target_path",
+            "target": str(target_path),
+            "superseding_gate": superseding_gate,
+            "canary_verified": False,
+            "canary_detail": {},
+            "removed_lines": [],
+            "removed_count": 0,
+            "dry_run": bool(dry_run),
+            "ts_utc": ts_utc,
+        }
+
+    canary_ok, canary_reason, canary_detail = _run_negative_control_canary(
+        repo_root=repo_path,
+        negative_control_canary=negative_control_canary,
+        canary_command=canary_command,
+        canary_timeout_seconds=canary_timeout_seconds,
+    )
+    if not canary_ok:
+        _emit_rsi_decision_effect(
+            organ_id="fractalpus.rsi.retire",
+            surface="stop",
+            event="rsi.retire.rule_retirement_refused",
+            consumer_id="fractalpus.rsi.adapter_closeout_consumer",
+            activation_mechanism="fractalpus/rsi/retire.py:execute_verified_rule_retirement",
+            before=f"target={rel_target}",
+            after=f"retired=False:reason={canary_reason}",
+            receipt_id=f"retire-refused:{rel_target}:{canary_reason}",
+            effective=False,
+            dry_run=dry_run,
+            ops_dir=ops_path,
+            detail={
+                "target": rel_target,
+                "reason": canary_reason,
+                "superseding_gate": superseding_gate,
+                "canary_verified": False,
+            },
+        )
+        return {
+            "schema_version": "1.0",
+            "retired": False,
+            "reason": canary_reason,
+            "target": rel_target,
+            "superseding_gate": superseding_gate,
+            "canary_verified": False,
+            "canary_detail": canary_detail,
+            "removed_lines": [],
+            "removed_count": 0,
+            "dry_run": bool(dry_run),
+            "ts_utc": ts_utc,
+        }
+
+    if not resolved_target.is_file():
+        return {
+            "schema_version": "1.0",
+            "retired": False,
+            "reason": "target_not_found",
+            "target": rel_target,
+            "superseding_gate": superseding_gate,
+            "canary_verified": True,
+            "canary_detail": canary_detail,
+            "removed_lines": [],
+            "removed_count": 0,
+            "dry_run": bool(dry_run),
+            "ts_utc": ts_utc,
+        }
+
+    if line_number is None and not (rule_marker and str(rule_marker).strip()):
+        return {
+            "schema_version": "1.0",
+            "retired": False,
+            "reason": "rule_selector_missing",
+            "target": rel_target,
+            "superseding_gate": superseding_gate,
+            "canary_verified": True,
+            "canary_detail": canary_detail,
+            "removed_lines": [],
+            "removed_count": 0,
+            "dry_run": bool(dry_run),
+            "ts_utc": ts_utc,
+        }
+
+    orig_lines = resolved_target.read_text(encoding="utf-8", errors="replace").splitlines(
+        keepends=True
+    )
+    removed_lines: list[str] = []
+    kept_lines: list[str] = []
+
+    if line_number is not None:
+        idx = int(line_number) - 1
+        if 0 <= idx < len(orig_lines):
+            candidate_line = orig_lines[idx]
+            if rule_marker is None or str(rule_marker) in candidate_line:
+                for i, line in enumerate(orig_lines):
+                    if i == idx:
+                        removed_lines.append(line.rstrip("\r\n"))
+                    else:
+                        kept_lines.append(line)
+            else:
+                kept_lines = list(orig_lines)
+        else:
+            kept_lines = list(orig_lines)
+    else:
+        marker_str = str(rule_marker)
+        for line in orig_lines:
+            if marker_str in line:
+                removed_lines.append(line.rstrip("\r\n"))
+            else:
+                kept_lines.append(line)
+
+    if not removed_lines:
+        return {
+            "schema_version": "1.0",
+            "retired": False,
+            "reason": "rule_not_found",
+            "target": rel_target,
+            "superseding_gate": superseding_gate,
+            "canary_verified": True,
+            "canary_detail": canary_detail,
+            "removed_lines": [],
+            "removed_count": 0,
+            "dry_run": bool(dry_run),
+            "ts_utc": ts_utc,
+        }
+
+    if not dry_run:
+        atomic_write_text(resolved_target, "".join(kept_lines))
+        receipt_id = sha256_canonical_json(
+            {
+                "target": rel_target,
+                "removed_lines": removed_lines,
+                "superseding_gate": superseding_gate,
+                "ts_utc": ts_utc,
+            }
+        )[:16]
+        receipt = {
+            "schema_version": "1.0",
+            "receipt_id": f"retire-exec-{receipt_id}",
+            "ts_utc": ts_utc,
+            "target": rel_target,
+            "superseding_gate": superseding_gate,
+            "canary_verified": True,
+            "removed_lines": removed_lines,
+            "removed_count": len(removed_lines),
+        }
+        append_jsonl_locked(
+            ops_path / "rsi" / "retired_rules.jsonl",
+            receipt,
+            idempotency_key=receipt["receipt_id"],
+        )
+        try:
+            emit_event(
+                ops_path,
+                "rsi.rule_retired",
+                source="rsi.retire",
+                payload=receipt,
+                idempotency_key=f"event:{receipt['receipt_id']}",
+            )
+        except Exception:
+            pass
+
+    _emit_rsi_decision_effect(
+        organ_id="fractalpus.rsi.retire",
+        surface="stop",
+        event="rsi.retire.rule_retired",
+        consumer_id="fractalpus.rsi.adapter_closeout_consumer",
+        activation_mechanism="fractalpus/rsi/retire.py:execute_verified_rule_retirement",
+        before=f"target={rel_target}:lines={len(orig_lines)}",
+        after=f"retired=True:removed={len(removed_lines)}",
+        receipt_id=f"retire-exec:{rel_target}:{len(removed_lines)}",
+        effective=not dry_run,
+        dry_run=dry_run,
+        ops_dir=ops_path,
+        detail={
+            "target": rel_target,
+            "superseding_gate": superseding_gate,
+            "canary_verified": True,
+            "removed_count": len(removed_lines),
+        },
+    )
+
+    return {
+        "schema_version": "1.0",
+        "retired": True,
+        "reason": "retired_after_verified_negative_control_canary",
+        "target": rel_target,
+        "superseding_gate": superseding_gate,
+        "canary_verified": True,
+        "canary_detail": canary_detail,
+        "removed_lines": removed_lines,
+        "removed_count": len(removed_lines),
+        "dry_run": bool(dry_run),
+        "ts_utc": ts_utc,
     }

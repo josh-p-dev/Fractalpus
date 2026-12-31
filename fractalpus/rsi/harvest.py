@@ -695,15 +695,48 @@ def _normalize_signal(
     }
 
 
-def _load_cross_shift_scars_store(store_path: Path) -> list[dict[str, Any]]:
+def _extract_scar_receipt_digests(scar: Mapping[str, Any]) -> set[str]:
+    digests: set[str] = set()
+    receipts = scar.get("evidence_receipts")
+    if isinstance(receipts, list):
+        for r in receipts:
+            if isinstance(r, Mapping):
+                d = str(r.get("receipt_digest") or "").strip()
+                if d:
+                    digests.add(d)
+    return digests
+
+
+def _load_cross_shift_store_state(
+    store_path: Path,
+) -> tuple[list[dict[str, Any]], set[str]]:
     raw = _safe_load_json(store_path)
+    scars: list[dict[str, Any]] = []
+    consumed: set[str] = set()
     if isinstance(raw, dict):
-        scars = raw.get("scars")
-        if isinstance(scars, list):
-            return [dict(s) for s in scars if isinstance(s, dict)]
+        raw_scars = raw.get("scars")
+        if isinstance(raw_scars, list):
+            scars = [dict(s) for s in raw_scars if isinstance(s, dict)]
+        raw_consumed = raw.get("consumed_evidence_digests")
+        if isinstance(raw_consumed, list):
+            consumed.update(
+                str(d).strip() for d in raw_consumed if str(d or "").strip()
+            )
+        elif isinstance(raw_consumed, Mapping):
+            consumed.update(
+                str(k).strip() for k in raw_consumed.keys() if str(k or "").strip()
+            )
     elif isinstance(raw, list):
-        return [dict(s) for s in raw if isinstance(s, dict)]
-    return []
+        scars = [dict(s) for s in raw if isinstance(s, dict)]
+
+    for scar in scars:
+        consumed.update(_extract_scar_receipt_digests(scar))
+    return scars, consumed
+
+
+def _load_cross_shift_scars_store(store_path: Path) -> list[dict[str, Any]]:
+    scars, _ = _load_cross_shift_store_state(store_path)
+    return scars
 
 
 def harvest_cross_shift_friction(
@@ -725,7 +758,7 @@ def harvest_cross_shift_friction(
     expires_at_iso = _format_iso_utc(now_dt + timedelta(days=int(ttl_days)))
     created_wave_idx = int(wave_index) if wave_index is not None else 0
 
-    existing_list = _load_cross_shift_scars_store(store_path)
+    existing_list, consumed_digests = _load_cross_shift_store_state(store_path)
     scars_by_id: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for rec in existing_list:
@@ -803,6 +836,12 @@ def harvest_cross_shift_friction(
         receipt = norm["receipt"]
         receipt_digest = receipt["receipt_digest"]
 
+        if receipt_digest in consumed_digests:
+            deduped_count += 1
+            continue
+
+        consumed_digests.add(receipt_digest)
+
         if sid not in scars_by_id:
             source_shifts = sorted({norm["shift_id"]}) if norm["shift_id"] else []
             source_waves = sorted({norm["wave_id"]}) if norm["wave_id"] else []
@@ -872,6 +911,7 @@ def harvest_cross_shift_friction(
                 "schema_version": "1.0",
                 "updated_utc": ts_utc,
                 "scars": active_scars,
+                "consumed_evidence_digests": sorted(consumed_digests),
             },
             ops_dir=ops_path,
         )
@@ -885,6 +925,7 @@ def harvest_cross_shift_friction(
         "new_signals_count": new_signals_count,
         "deduped_count": deduped_count,
         "active_scars_count": len(active_scars),
+        "consumed_evidence_digests_count": len(consumed_digests),
         "scars": active_scars,
         "store_path": str(store_path),
     }
@@ -908,13 +949,14 @@ def prune_expired_harvested_scars(
         now_dt = now_dt.astimezone(timezone.utc)
     ts_utc = _format_iso_utc(now_dt)
 
-    existing_scars = _load_cross_shift_scars_store(store_path)
+    existing_scars, consumed_digests = _load_cross_shift_store_state(store_path)
     before_count = len(existing_scars)
 
     kept: list[dict[str, Any]] = []
     pruned_records: list[dict[str, Any]] = []
 
     for scar in existing_scars:
+        consumed_digests.update(_extract_scar_receipt_digests(scar))
         scar_id = str(scar.get("scar_id") or "").strip()
         reason = str(scar.get("reason") or "").strip()
         expires_after = scar.get("expires_after_waves")
@@ -967,6 +1009,7 @@ def prune_expired_harvested_scars(
                 "schema_version": "1.0",
                 "updated_utc": ts_utc,
                 "scars": kept,
+                "consumed_evidence_digests": sorted(consumed_digests),
             },
             ops_dir=ops_path,
         )
@@ -977,6 +1020,7 @@ def prune_expired_harvested_scars(
         "before_count": before_count,
         "after_count": len(kept),
         "pruned_count": len(pruned_records),
+        "consumed_evidence_digests_count": len(consumed_digests),
         "pruned_ids": [r["scar_id"] for r in pruned_records],
         "pruned_records": pruned_records,
         "dry_run": bool(dry_run),

@@ -1846,7 +1846,7 @@ def compile_scars_from_findings(
                 root / ".ops/capability_ledger.jsonl",
                 capability_id="rsi.scar_compiler",
                 kind="organ",
-                state="effective" if promoted or entries or compiled_tablets else "terminal_run",
+                state="effective" if (promoted or compiled_tablets) else "terminal_run",
                 detail=counts,
             )
         _emit_rsi_decision_effect(
@@ -1855,7 +1855,7 @@ def compile_scars_from_findings(
             before=f"findings={len(findings)}",
             after=f"promoted={len(promoted)}:tablets={len(compiled_tablets)}:graveyard={len(entries)}",
             receipt_id=f"scar_compile:{wave}:{source_pr}:{len(promoted)}:{len(compiled_tablets)}:{len(entries)}",
-            effective=bool(promoted or entries or compiled_tablets),
+            effective=bool(promoted or compiled_tablets),
             ops_dir=root / ".ops",
             detail=counts,
         )

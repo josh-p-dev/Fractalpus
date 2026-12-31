@@ -40,13 +40,22 @@ def test_is_blocking_dirty_line_exempts_untracked_local_ops(line: str) -> None:
         "A  fractalpus/new_file.py",
         "D  README.md",
         "R  old.py -> new.py",
+    ],
+)
+def test_is_blocking_dirty_line_fails_closed_on_tracked_changes(line: str) -> None:
+    assert _is_blocking_dirty_line(line) is True
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
         " M AGENTS.md",
         " M .ops/CURRENT.md",
         " M worktrees/tracked.txt",
         "?? fractalpus/untracked_source.py",
     ],
 )
-def test_is_blocking_dirty_line_fails_closed_on_real_changes(line: str) -> None:
+def test_is_blocking_dirty_line_fails_closed_on_tracked_ops_and_untracked_src(line: str) -> None:
     assert _is_blocking_dirty_line(line) is True
 
 

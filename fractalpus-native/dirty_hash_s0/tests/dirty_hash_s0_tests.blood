@@ -15,11 +15,12 @@ test "test_dirty_hash_s0_tests_compute_delta" {
     assert(resp.changed_count == 2u64)
 }
 
-test "test_dirty_hash_s0_tests_cli_entrypoint" {
+#[test]
+fn test_dirty_hash_s0_tests_cli_entrypoint() {
     let args = Vec<str>.new()
     args.push("self-test")
     provide { std.sys.Stdio.Capture } {
-        let code = run_cli_args(args.view_of())
+        let code = dirty_hash_s0.run_cli_args(args.view_of())
         assert(code == 0u8)
     }
 }

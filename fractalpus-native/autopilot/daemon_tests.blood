@@ -811,3 +811,12 @@ test "hub_run adaptive idle backoff schedule" {
     assert next_hub_backoff_ms(250u64, 9u64, true) == 60000u64
     assert next_hub_backoff_ms(100u64, 3u64, false) == 100u64
 }
+
+test "hub_run help and short help exit 0 immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32, RawSys } {
+        let rc_long = run_cli(["hub-run", "--help"])
+        assert rc_long == 0u8
+        let rc_short = run_cli(["hub-run", "-h"])
+        assert rc_short == 0u8
+    }
+}

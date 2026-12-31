@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.8] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, completing all 3/3 Pure-Blood S0 Engines (`#5646`), Cross-Repo SmartScripts Federation (ASI-F1), Control Room drift auto-recompiler & cross-project headroom broker, speculative pre-merge cumulative integration gate, Swarm Observability SO-2/SO-3, downstream hardening & precision fixes, and Ghost Hands StageA-1 real Win32 `PrintWindow` capture (13 merged commits since `v5.21.7`, `4037d9b0..7dd22d5c`).
+
+### Added — Pure-Blood S0 Engines (`#5646` — 3/3 Complete)
+- **PB-1 (`#5648`, `#5690`):** Pure-Blood S0 multi-hundred-agent disjoint lease broker (`lease_broker_s0`).
+- **PB-2 (`#5684`):** Pure-Blood S0 event-bus coalescer (`bus_compact_s0`).
+- **PB-3 (`#5691`):** Pure-Blood S0 SmartScript v2 SHA-256 verifier (`smartscript_verify_s0`).
+
+### Added — Control Room, Headroom & Frontier Unlocks
+- **Cross-Repo SmartScripts Federation (`#5611`, `#5673`):** Signed zero-secret cross-repo federation sync (ASI-F1).
+- **Control Room & Headroom (`#5647`):** CR-2 closed-loop SmartScripts drift auto-recompiler (`#5652`, `#5689`) & CR-3 Cross-Project Live OS Headroom Broker (`#5653`, `#5682`).
+- **Frontier Unlocks (`#5634`):** FU-3 speculative pre-merge cumulative integration gate (`git merge-tree --write-tree`, `#5637`, `#5688`).
+- **Swarm Observability (`#5641`):** SO-2 CI Failure & Flake Root-Cause Synthesizer (`#5643`, `#5674`) & SO-3 multi-repo workspace health snapshot (`projects health`, `#5644`, `#5686`).
+
+### Fixed — Downstream Hardening, Precision & Ghost Hands
+- **Downstream Hardening (`#5624`):** DH-1 degraded-organ import storm & bare `scripts.*` wheel imports cure (`#5625`, `#5668`); DH-2 `manifest_sha256` auto-migration (`doctor --fix`) & hard-ban `.ops` NTFS junctions (`#5626`, `#5676`).
+- **Downstream Precision (`#5630`):** DP-3 BOM-tolerant Blood status, `*.staleness` filter & atomic `SHA256SUMS`/manifest parity (`#5633`, `#5680`).
+- **Ghost Hands StageA-1 (`#5510`, `#5683`):** Real Win32 HDESK `PrintWindow` capture for StageA-1 live proof.
+
 ## [5.21.7] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering clean-wheel & Windows host hardening, PreInvocation hook + Blood `prompt_vault.blood` fixes, routing economy & exit-code telemetry calibration, Phase 1 real-target feasibility probe gate, lossless shift ergonomics, and Swarm-ASI W3-1 completing 9/9 Epic `#5570` milestones (8 merged commits since `v5.21.6`, `1d2888fd..53159697`).

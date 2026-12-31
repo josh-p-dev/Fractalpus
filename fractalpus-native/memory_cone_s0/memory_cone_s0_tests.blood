@@ -11,26 +11,63 @@ test "normalize_hook_event_all_four_and_invalid" {
 
     let r1b = normalize_hook_event("pre_invocation")
     assert(r1b.ok && r1b.event_type == "PreInvocation" && r1b.phase == "pre-invocation")
+    let r1c = normalize_hook_event("  pre-invocation  ")
+    assert(r1c.ok && r1c.event_type == "PreInvocation" && r1c.phase == "pre-invocation")
+    let r1d = normalize_hook_event("preinvocation")
+    assert(r1d.ok && r1d.event_type == "PreInvocation" && r1d.phase == "pre-invocation")
 
-    let r2 = normalize_hook_event("post-invocation")
+    let r2 = normalize_hook_event("PostInvocation")
     assert(r2.ok && r2.event_type == "PostInvocation" && r2.phase == "post-invocation")
+    let r2b = normalize_hook_event("post-invocation")
+    assert(r2b.ok && r2b.event_type == "PostInvocation" && r2b.phase == "post-invocation")
+    let r2c = normalize_hook_event("post_invocation")
+    assert(r2c.ok && r2c.event_type == "PostInvocation" && r2c.phase == "post-invocation")
+    let r2d = normalize_hook_event("postinvocation")
+    assert(r2d.ok && r2d.event_type == "PostInvocation" && r2d.phase == "post-invocation")
 
-    let r3 = normalize_hook_event("pretooluse")
+    let r3 = normalize_hook_event("PreToolUse")
     assert(r3.ok && r3.event_type == "PreToolUse" && r3.phase == "pre-tool-use")
+    let r3b = normalize_hook_event("pre-tool-use")
+    assert(r3b.ok && r3b.event_type == "PreToolUse" && r3b.phase == "pre-tool-use")
+    let r3c = normalize_hook_event("pre_tool_use")
+    assert(r3c.ok && r3c.event_type == "PreToolUse" && r3c.phase == "pre-tool-use")
+    let r3d = normalize_hook_event("pretooluse")
+    assert(r3d.ok && r3d.event_type == "PreToolUse" && r3d.phase == "pre-tool-use")
 
     let r4 = normalize_hook_event("PostToolUse")
     assert(r4.ok && r4.event_type == "PostToolUse" && r4.phase == "post-tool-use")
+    let r4b = normalize_hook_event("post-tool-use")
+    assert(r4b.ok && r4b.event_type == "PostToolUse" && r4b.phase == "post-tool-use")
+    let r4c = normalize_hook_event("post_tool_use")
+    assert(r4c.ok && r4c.event_type == "PostToolUse" && r4c.phase == "post-tool-use")
+    let r4d = normalize_hook_event("posttooluse")
+    assert(r4d.ok && r4d.event_type == "PostToolUse" && r4d.phase == "post-tool-use")
 
     let bad = normalize_hook_event("unknown-event")
     assert(!bad.ok)
     assert(bad.error == "unsupported_hook_event")
+
+    let empty = normalize_hook_event("")
+    assert(!empty.ok && empty.error == "unsupported_hook_event")
+
+    let ws = normalize_hook_event("   ")
+    assert(!ws.ok && ws.error == "unsupported_hook_event")
 }
 
 test "normalize_globs_csv_dedup_and_traversal_rejection" {
-    let globs = normalize_globs_csv(" ./src\\*.py , /src/*.py/ , ../secret , a/../b , C:/Windows/system32 , , docs/** , docs/** ")
+    let globs = normalize_globs_csv(" ./src\\*.py , /src/*.py/ , ../secret , a/../b , .. , C:/Windows/system32 , d:\\foo , ,   , docs/** , docs/** ")
     assert(globs.len() == 2u64)
     assert(globs[0] == "src/*.py")
     assert(globs[1] == "docs/**")
+
+    let case_ws = normalize_globs_csv("  ././Src/*.py/// , ///src/*.py// ,  docs/  ")
+    assert(case_ws.len() == 3u64)
+    assert(case_ws[0] == "Src/*.py")
+    assert(case_ws[1] == "src/*.py")
+    assert(case_ws[2] == "docs")
+
+    let empty_only = normalize_globs_csv(" , / , ./ ,   ")
+    assert(empty_only.len() == 0u64)
 }
 
 test "assemble_cone_block_assembly_and_truncation" {
@@ -42,11 +79,38 @@ test "assemble_cone_block_assembly_and_truncation" {
     assert(full.block == "[Memory Cone]\nScope: src/*.py, docs/**\nitem one\nitem two")
     assert(full.char_count == full.block.len())
 
+    let exact = assemble_cone_block("[Memory Cone]", full.char_count, "src/*.py, docs/**", "item one | | item two ")
+    assert(exact.ok)
+    assert(!exact.truncated)
+    assert(exact.block == full.block)
+    assert(exact.char_count == exact.block.len())
+
+    let smaller_than_header = assemble_cone_block("[Memory Cone]", 5u64, "src/*.py", "item one")
+    assert(smaller_than_header.ok)
+    assert(smaller_than_header.truncated)
+    assert(smaller_than_header.block == "[Memo")
+    assert(smaller_than_header.char_count == 5u64)
+    assert(smaller_than_header.char_count == smaller_than_header.block.len())
+
     let trunc = assemble_cone_block("[Memory Cone]", 20u64, "src/*.py", "item one | item two")
     assert(trunc.ok)
     assert(trunc.truncated)
     assert(trunc.char_count <= 20u64)
     assert(trunc.char_count == trunc.block.len())
+
+    let utf8_accent = assemble_cone_block("café", 4u64, "", "next")
+    assert(utf8_accent.ok)
+    assert(utf8_accent.truncated)
+    assert(utf8_accent.block == "caf")
+    assert(utf8_accent.char_count == 3u64)
+    assert(utf8_accent.char_count == utf8_accent.block.len())
+
+    let utf8_emoji = assemble_cone_block("hi🔥end", 4u64, "", "")
+    assert(utf8_emoji.ok)
+    assert(utf8_emoji.truncated)
+    assert(utf8_emoji.block == "hi")
+    assert(utf8_emoji.char_count == 2u64)
+    assert(utf8_emoji.char_count == utf8_emoji.block.len())
 }
 
 priv fn test_cli_helper(args: [str]) -> u8 needs {} {
@@ -57,9 +121,15 @@ priv fn test_cli_helper(args: [str]) -> u8 needs {} {
 
 test "cli_health_frame_hook_and_assemble_cone" {
     provide { std.sys.Host } {
+        assert(test_cli_helper([]) == 1u8)
+        assert(test_cli_helper(["unknown"]) == 1u8)
         assert(test_cli_helper(["health"]) == 0u8)
+        assert(test_cli_helper(["frame-hook"]) == 1u8)
         assert(test_cli_helper(["frame-hook", "pre-tool-use"]) == 0u8)
         assert(test_cli_helper(["frame-hook", "bogus"]) == 1u8)
+        assert(test_cli_helper(["assemble-cone"]) == 0u8)
+        assert(test_cli_helper(["assemble-cone", "Header"]) == 0u8)
+        assert(test_cli_helper(["assemble-cone", "Header", "not-a-number", "src/*.py", "a|b"]) == 0u8)
         assert(test_cli_helper(["assemble-cone", "Header", "12", "src/*.py", "a|b"]) == 0u8)
     }
 }

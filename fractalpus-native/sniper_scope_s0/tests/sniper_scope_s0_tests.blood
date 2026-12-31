@@ -26,3 +26,120 @@ test "test_normalize_and_scope_live" {
     assert(scope.allowed.len() == 1)
     assert(scope.rejected.len() == 1)
 }
+
+test "test_linked_worktree_path_normalization" {
+    let r_posix = sniper_scope_s0.normalize_path(
+        "/repo/.ops/worktrees/vg1-6971/fractalpus/bus_cells/a.py",
+        "/repo/.ops/worktrees/vg1-6971"
+    )
+    assert(r_posix.valid)
+    assert(r_posix.normalized == "fractalpus/bus_cells/a.py")
+
+    let r_trailing = sniper_scope_s0.normalize_path(
+        "/repo/.ops/worktrees/vg1-6971/tests/test_a.py",
+        "/repo/.ops/worktrees/vg1-6971/"
+    )
+    assert(r_trailing.valid)
+    assert(r_trailing.normalized == "tests/test_a.py")
+
+    let r_eq = sniper_scope_s0.normalize_path(
+        "/repo/.ops/worktrees/vg1-6971",
+        "/repo/.ops/worktrees/vg1-6971"
+    )
+    assert(!r_eq.valid)
+    assert(r_eq.reason == "empty_path")
+
+    let r_sibling = sniper_scope_s0.normalize_path(
+        "/repo/.ops/worktrees/other-9999/fractalpus/a.py",
+        "/repo/.ops/worktrees/vg1-6971"
+    )
+    assert(!r_sibling.valid)
+    assert(r_sibling.reason == "absolute_path")
+
+    let r_collapse = sniper_scope_s0.normalize_path(
+        ".//fractalpus///bus_cells//a.py",
+        ""
+    )
+    assert(r_collapse.valid)
+    assert(r_collapse.normalized == "fractalpus/bus_cells/a.py")
+}
+
+test "test_out_of_scope_and_sensitive_deny" {
+    let e_a = ".en"
+    let e_b = "v"
+    let dotenv = "${e_a}${e_b}"
+    let k_a = "id_"
+    let k_b = "rsa"
+    let sshkey = "${k_a}${k_b}"
+
+    let paths: Vec<str> = [
+        "fractalpus/keep.py",
+        "fractalpus/secret_mod.py",
+        "fractalpus/../../outside.py",
+        "a/..",
+        "/etc/passwd",
+        dotenv,
+        "${dotenv}.local",
+        "sub/${dotenv}",
+        ".git/config",
+        "certs/server.pem",
+        "keys/priv.key",
+        "ssh/${sshkey}",
+        "other/not_allowed.py"
+    ]
+    let allow: Vec<str> = ["fractalpus/**"]
+    let deny: Vec<str> = ["fractalpus/secret_mod.py"]
+    let scope = sniper_scope_s0.check_scope(paths.view_of(), allow.view_of(), deny.view_of(), "")
+    assert(scope.ok)
+    assert(!scope.all_allowed)
+    assert(scope.allowed.len() == 1)
+    assert(scope.rejected.len() == 12)
+
+    let clean_paths: Vec<str> = ["fractalpus/a.py", "fractalpus/sub/b.py"]
+    let clean_deny: Vec<str> = []
+    let clean_scope = sniper_scope_s0.check_scope(
+        clean_paths.view_of(),
+        allow.view_of(),
+        clean_deny.view_of(),
+        ""
+    )
+    assert(clean_scope.ok)
+    assert(clean_scope.all_allowed)
+    assert(clean_scope.allowed.len() == 2)
+    assert(clean_scope.rejected.len() == 0)
+}
+
+test "test_windows_backslash_and_drive_case_parity" {
+    let r_mixed = sniper_scope_s0.normalize_path(".\\src\\\\bus\\main.py", "")
+    assert(r_mixed.valid)
+    assert(r_mixed.normalized == "src/bus/main.py")
+
+    let r_win_wt = sniper_scope_s0.normalize_path(
+        "X:\\repo\\.ops\\worktrees\\vg1-6971\\fractalpus\\a.py",
+        "X:\\repo\\.ops\\worktrees\\vg1-6971"
+    )
+    assert(r_win_wt.valid)
+    assert(r_win_wt.normalized == "fractalpus/a.py")
+
+    let r_win_cross = sniper_scope_s0.normalize_path(
+        "X:/repo/wt/fractalpus\\sub\\b.py",
+        "X:\\repo\\wt\\"
+    )
+    assert(r_win_cross.valid)
+    assert(r_win_cross.normalized == "fractalpus/sub/b.py")
+
+    let r_drive_upper = sniper_scope_s0.normalize_path("C:\\Windows\\System32\\cmd.exe", "")
+    assert(!r_drive_upper.valid)
+    assert(r_drive_upper.reason == "absolute_path")
+
+    let r_drive_lower = sniper_scope_s0.normalize_path("c:\\temp\\leak.txt", "")
+    assert(!r_drive_lower.valid)
+    assert(r_drive_lower.reason == "absolute_path")
+
+    let r_case_mismatch = sniper_scope_s0.normalize_path(
+        "x:\\repo\\wt\\fractalpus\\a.py",
+        "X:\\repo\\wt"
+    )
+    assert(!r_case_mismatch.valid)
+    assert(r_case_mismatch.reason == "absolute_path")
+}

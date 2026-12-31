@@ -1,0 +1,31 @@
+namespace play_lint_s0
+
+test "test_cli_live_entrypoint_dispatch" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}
+
+test "test_lint_playbook_valid_dispatch" {
+    let pb = PlaybookPayload {
+        name: "nightly_heal"
+        version: "1.0"
+        repos: ["org/repo-a"]
+        steps: [
+            PlaybookStep {
+                id: "triage"
+                playbook: "pr_triage"
+                repo: "org/repo-a"
+                branch: "main"
+                gate: "ci_green"
+                depends_on: []
+            }
+        ]
+    }
+    let resp = lint_playbook(pb)
+    assert(resp.ok)
+    assert(resp.valid)
+    assert(resp.step_count == 1)
+}

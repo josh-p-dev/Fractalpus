@@ -239,6 +239,99 @@ def _install_file_incremental(
                 pass
 
 
+def prune_stale_skill_dirs(
+    source_root: Path | str,
+    dest_root: Path | str,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Prune stale skill directories in ``dest_root/skills`` not present in ``source_root/skills``."""
+    source_skills_dir = Path(source_root).expanduser().resolve() / "skills"
+    dest_skills_dir = Path(dest_root).expanduser().resolve() / "skills"
+
+    if not source_skills_dir.exists() or not source_skills_dir.is_dir():
+        return {
+            "ok": True,
+            "pruned_skill_dirs": [],
+            "kept_skill_dirs": [],
+            "dry_run": bool(dry_run),
+            "warnings": [],
+            "skipped": "source_skills_missing",
+            "source_skills_dir": str(source_skills_dir),
+            "dest_skills_dir": str(dest_skills_dir),
+        }
+
+    if not dest_skills_dir.exists() or not dest_skills_dir.is_dir():
+        return {
+            "ok": True,
+            "pruned_skill_dirs": [],
+            "kept_skill_dirs": [],
+            "dry_run": bool(dry_run),
+            "warnings": [],
+            "skipped": "dest_skills_missing",
+            "source_skills_dir": str(source_skills_dir),
+            "dest_skills_dir": str(dest_skills_dir),
+        }
+
+    canonical_names = {
+        entry.name for entry in source_skills_dir.iterdir() if entry.is_dir()
+    }
+    pruned_skill_dirs: list[str] = []
+    kept_skill_dirs: list[str] = []
+    warnings: list[Any] = []
+    ok = True
+
+    for entry in dest_skills_dir.iterdir():
+        if entry.is_symlink():
+            if entry.name in canonical_names:
+                kept_skill_dirs.append(entry.name)
+                continue
+            if dry_run:
+                pruned_skill_dirs.append(entry.name)
+            else:
+                try:
+                    entry.unlink(missing_ok=True)
+                    pruned_skill_dirs.append(entry.name)
+                except OSError as exc:
+                    ok = False
+                    warnings.append(
+                        {
+                            "path": str(entry),
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "winerror": getattr(exc, "winerror", None),
+                            "errno": getattr(exc, "errno", None),
+                        }
+                    )
+            continue
+
+        if not entry.is_dir():
+            continue
+
+        if entry.name in canonical_names:
+            kept_skill_dirs.append(entry.name)
+            continue
+
+        if dry_run:
+            pruned_skill_dirs.append(entry.name)
+        else:
+            res = resilient_rmtree(entry)
+            if res.get("ok"):
+                pruned_skill_dirs.append(entry.name)
+            else:
+                ok = False
+                warnings.append(res.get("warning"))
+
+    return {
+        "ok": ok,
+        "pruned_skill_dirs": sorted(pruned_skill_dirs),
+        "kept_skill_dirs": sorted(kept_skill_dirs),
+        "dry_run": bool(dry_run),
+        "warnings": warnings,
+        "source_skills_dir": str(source_skills_dir),
+        "dest_skills_dir": str(dest_skills_dir),
+    }
+
+
 def sync_plugin_tree_incremental(
     source_dir: Path | str,
     dest_dir: Path | str,
@@ -317,6 +410,9 @@ def sync_plugin_tree_incremental(
             if did_hardlink:
                 hardlinked_count += 1
 
+    skill_prune = prune_stale_skill_dirs(src_root, dst_root, dry_run=dry_run)
+    pruned_count += len(skill_prune["pruned_skill_dirs"])
+
     if dst_root.is_dir():
         for dirpath, dirnames, filenames in os.walk(dst_root, topdown=False):
             dir_p = Path(dirpath)
@@ -353,6 +449,8 @@ def sync_plugin_tree_incremental(
         "updated_count": updated_count,
         "hardlinked_count": hardlinked_count,
         "pruned_count": pruned_count,
+        "pruned_skill_dirs": skill_prune["pruned_skill_dirs"],
+        "skill_prune": skill_prune,
         "excluded_dirs_skipped": sorted(excluded_dirs_skipped),
         "elapsed_ms": elapsed_ms,
     }
@@ -1095,6 +1193,23 @@ def run_local_main_with_full_sync(
         else ""
     )
 
+    if rc == 0 and upgrade_ok and not upgrade_deferred:
+        skill_prune = prune_stale_skill_dirs(root, p_dir / "fractalpus", dry_run=dry_run)
+    else:
+        skill_prune_skip = (
+            "deferred_active_shifts"
+            if upgrade_deferred
+            else "upgrade_failed"
+        )
+        skill_prune = {
+            "ok": True,
+            "pruned_skill_dirs": [],
+            "kept_skill_dirs": [],
+            "dry_run": bool(dry_run),
+            "warnings": [],
+            "skipped": skill_prune_skip,
+        }
+
     extra_calls = evict_ctx.get("calls") or []
     for call_res in extra_calls:
         if isinstance(call_res, dict) and not call_res.get("ok", True):
@@ -1483,6 +1598,8 @@ def run_local_main_with_full_sync(
         "exit_code": rc_out,
         "failed_steps": failed_steps,
         "shadow_eviction": shadow_eviction,
+        "skill_prune": skill_prune,
+        "pruned_skill_dirs": skill_prune["pruned_skill_dirs"],
         "wheel_sync": wheel_sync,
         "native_sync": native_sync,
         "lockfile_sync": lockfile_sync,

@@ -8,6 +8,7 @@ backed by an atomic SQLite WAL database. No static slot caps are used.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import platform as _platform
 import random
@@ -53,12 +54,42 @@ def _utc_iso(epoch: float | None = None) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
+def _require_finite_non_negative(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number >= 0.0, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError(f"{name} must be a finite number >= 0.0, got {value!r}")
+    return num
+
+
+def _require_finite_positive(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number > 0.0, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num) or num <= 0.0:
+        raise ValueError(f"{name} must be a finite number > 0.0, got {value!r}")
+    return num
+
+
+def _require_unit_ratio(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number in [0.0, 1.0], got {value!r}")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0 or num > 1.0:
+        raise ValueError(f"{name} must be a finite number in [0.0, 1.0], got {value!r}")
+    return num
+
+
 def _clamp_ratio(value: float) -> float:
-    if value < 0.0:
-        return 0.0
-    if value > 1.0:
+    num = float(value)
+    if not math.isfinite(num):
         return 1.0
-    return float(value)
+    if num < 0.0:
+        return 0.0
+    if num > 1.0:
+        return 1.0
+    return num
 
 
 def resolve_machine_lease_dir(env: Mapping[str, str] | None = None) -> Path:
@@ -249,10 +280,11 @@ def _sample_posix_cpu_busy_ratio(cpu_count: int) -> float:
 
 def sample_machine_pressure(*, cpu_sample_seconds: float = 0.05) -> dict[str, Any]:
     """Sample live OS memory and CPU pressure using pure Python stdlib."""
+    sample_wait = _require_finite_non_negative("cpu_sample_seconds", cpu_sample_seconds)
     cpu_count = max(1, int(os.cpu_count() or 1))
     if sys.platform == "win32":
         total_ram_mb, avail_ram_mb = _sample_windows_memory_mb()
-        cpu_busy_ratio = _sample_windows_cpu_busy_ratio(cpu_sample_seconds)
+        cpu_busy_ratio = _sample_windows_cpu_busy_ratio(sample_wait)
     elif sys.platform == "darwin":
         total_ram_mb, avail_ram_mb = _sample_darwin_memory_mb()
         cpu_busy_ratio = _sample_posix_cpu_busy_ratio(cpu_count)
@@ -260,8 +292,17 @@ def sample_machine_pressure(*, cpu_sample_seconds: float = 0.05) -> dict[str, An
         total_ram_mb, avail_ram_mb = _sample_linux_memory_mb()
         cpu_busy_ratio = _sample_posix_cpu_busy_ratio(cpu_count)
 
-    total_ram_mb = max(0.0, float(total_ram_mb))
-    avail_ram_mb = max(0.0, min(total_ram_mb, float(avail_ram_mb))) if total_ram_mb > 0.0 else max(0.0, float(avail_ram_mb))
+    raw_total = float(total_ram_mb)
+    raw_avail = float(avail_ram_mb)
+    total_ram_mb = max(0.0, raw_total) if math.isfinite(raw_total) else 0.0
+    if not math.isfinite(raw_avail):
+        avail_ram_mb = 0.0
+    else:
+        avail_ram_mb = (
+            max(0.0, min(total_ram_mb, raw_avail))
+            if total_ram_mb > 0.0
+            else max(0.0, raw_avail)
+        )
     free_ram_ratio = _clamp_ratio(avail_ram_mb / total_ram_mb) if total_ram_mb > 0.0 else 0.0
 
     return {
@@ -327,9 +368,21 @@ def _reclaim_in_tx(
     active_rows: list[dict[str, Any]] = []
     for row in rows:
         lease_id = str(row["lease_id"])
-        pid = int(row["pid"])
-        expires_epoch = float(row["expires_epoch"])
-        if now_epoch >= expires_epoch or not pid_alive_fn(pid):
+        try:
+            pid = int(row["pid"])
+            expires_epoch = float(row["expires_epoch"])
+            est_ram = float(row["estimated_ram_mb"])
+        except (TypeError, ValueError):
+            reclaimed_ids.append(lease_id)
+            continue
+        if (
+            pid <= 0
+            or not math.isfinite(expires_epoch)
+            or not math.isfinite(est_ram)
+            or est_ram < 0.0
+            or now_epoch >= expires_epoch
+            or not pid_alive_fn(pid)
+        ):
             reclaimed_ids.append(lease_id)
         else:
             active_rows.append(dict(row))
@@ -447,9 +500,11 @@ def acquire_machine_lease(
     resolved_repo_root = (
         str(Path(repo_root)) if repo_root is not None else os.getcwd()
     )
-    est_ram = max(0.0, float(estimated_ram_mb))
-    ttl = max(0.001, float(ttl_seconds))
-    timeout = max(0.0, float(timeout_seconds))
+    est_ram = _require_finite_non_negative("estimated_ram_mb", estimated_ram_mb)
+    ttl = _require_finite_positive("ttl_seconds", ttl_seconds)
+    timeout = _require_finite_non_negative("timeout_seconds", timeout_seconds)
+    min_free_ratio = _require_unit_ratio("min_free_ram_ratio", min_free_ram_ratio)
+    max_cpu_ratio = _require_unit_ratio("max_cpu_busy_ratio", max_cpu_busy_ratio)
 
     start_mono = time.monotonic()
     deadline = start_mono + timeout
@@ -474,21 +529,30 @@ def acquire_machine_lease(
                 )
                 reserved_ram_mb = sum(float(r["estimated_ram_mb"]) for r in active_rows)
                 pressure = dict(sampler())
-                total_ram_mb = max(0.0, float(pressure.get("total_ram_mb", 0.0)))
-                avail_ram_mb = max(0.0, float(pressure.get("avail_ram_mb", 0.0)))
-                cpu_busy_ratio = _clamp_ratio(float(pressure.get("cpu_busy_ratio", 0.0)))
+                raw_total_ram = float(pressure.get("total_ram_mb", 0.0))
+                raw_avail_ram = float(pressure.get("avail_ram_mb", 0.0))
+                raw_cpu_busy = float(pressure.get("cpu_busy_ratio", 0.0))
+                sample_finite = (
+                    math.isfinite(raw_total_ram)
+                    and math.isfinite(raw_avail_ram)
+                    and math.isfinite(raw_cpu_busy)
+                )
+                total_ram_mb = max(0.0, raw_total_ram) if math.isfinite(raw_total_ram) else 0.0
+                avail_ram_mb = max(0.0, raw_avail_ram) if math.isfinite(raw_avail_ram) else 0.0
+                cpu_busy_ratio = _clamp_ratio(raw_cpu_busy)
 
                 effective_avail_ram_mb = max(0.0, avail_ram_mb - reserved_ram_mb)
                 post_acquire_avail_ram_mb = effective_avail_ram_mb - est_ram
                 post_ratio_ok = (
-                    (post_acquire_avail_ram_mb / total_ram_mb) >= min_free_ram_ratio
+                    (post_acquire_avail_ram_mb / total_ram_mb) >= min_free_ratio
                     if total_ram_mb > 0.0
                     else True
                 )
                 admitted = (
-                    effective_avail_ram_mb >= est_ram
+                    sample_finite
+                    and effective_avail_ram_mb >= est_ram
                     and post_ratio_ok
-                    and cpu_busy_ratio <= max_cpu_busy_ratio
+                    and cpu_busy_ratio <= max_cpu_ratio
                 )
 
                 last_effective_avail = effective_avail_ram_mb

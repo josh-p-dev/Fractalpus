@@ -8,6 +8,7 @@ without losing forensic evidence.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -106,6 +107,21 @@ def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
                 pass
 
 
+def _require_finite_number(value: Any, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Invalid {name}: {value!r} (expected finite number)")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"Invalid {name}: {value!r} (must be finite)")
+    return out
+
+
+def _require_non_bool_nonneg_int(value: Any, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"Invalid {name}: {value!r} (expected non-negative int)")
+    return value
+
+
 @dataclass
 class RSILoopStateV1:
     """Versioned autonomous RSI loop state persisted to `.ops/rsi/loop_state.json`."""
@@ -148,9 +164,7 @@ class RSILoopStateV1:
         if not isinstance(phase, str) or phase not in VALID_PHASES:
             raise ValueError(f"Invalid loop phase: {phase!r}")
 
-        generation = data.get("generation")
-        if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
-            raise ValueError(f"Invalid generation: {generation!r}")
+        generation = _require_non_bool_nonneg_int(data.get("generation"), name="generation")
 
         scar_oscillations = data.get("scar_oscillations", {})
         quarantined_scars = data.get("quarantined_scars", {})
@@ -159,19 +173,32 @@ class RSILoopStateV1:
 
         if not isinstance(scar_oscillations, dict):
             raise TypeError("scar_oscillations must be a dict")
+        if not all(isinstance(k, str) and isinstance(v, dict) for k, v in scar_oscillations.items()):
+            raise TypeError("scar_oscillations entries must map str keys to dict values")
         if not isinstance(quarantined_scars, dict):
             raise TypeError("quarantined_scars must be a dict")
+        if not all(isinstance(k, str) and isinstance(v, dict) for k, v in quarantined_scars.items()):
+            raise TypeError("quarantined_scars entries must map str keys to dict values")
         if not isinstance(last_transition_receipt, dict):
             raise TypeError("last_transition_receipt must be a dict")
         if not isinstance(history, list):
             raise TypeError("history must be a list")
+        if not all(isinstance(item, dict) for item in history):
+            raise TypeError("history entries must be dicts")
+
+        cycle_id = data.get("cycle_id", "")
+        if cycle_id is None or not isinstance(cycle_id, str):
+            raise TypeError(f"cycle_id must be a str, got {type(cycle_id).__name__}")
+        updated_utc = data.get("updated_utc", "")
+        if updated_utc is None or not isinstance(updated_utc, str):
+            raise TypeError(f"updated_utc must be a str, got {type(updated_utc).__name__}")
 
         return cls(
             schema_version=schema_version,
             generation=generation,
             phase=phase,
-            cycle_id=str(data.get("cycle_id", "")),
-            updated_utc=str(data.get("updated_utc", "")),
+            cycle_id=cycle_id,
+            updated_utc=updated_utc,
             scar_oscillations=dict(scar_oscillations),
             quarantined_scars=dict(quarantined_scars),
             last_transition_receipt=dict(last_transition_receipt),
@@ -337,6 +364,8 @@ def advance_loop_state(
         "jev_model_slug": JEV_TRIAGE_MODEL_SLUG,
     }
     if detail is not None:
+        if not isinstance(detail, Mapping):
+            raise TypeError("detail must be a mapping when provided")
         transition_receipt["detail"] = dict(detail)
     if quarantine_receipt is not None:
         transition_receipt["quarantine_receipt"] = quarantine_receipt
@@ -355,13 +384,31 @@ def record_scar_oscillation(
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Record a scar oscillation event and quarantine if >= 2 oscillations occur in 24h."""
-    ts = float(time.time() if now_ts is None else now_ts)
+    if not isinstance(scar_fingerprint, str) or not scar_fingerprint.strip():
+        raise ValueError("scar_fingerprint must be a non-empty string")
+    if not isinstance(touched_glob, str) or not touched_glob.strip():
+        raise ValueError("touched_glob must be a non-empty string")
+    ts = (
+        float(time.time())
+        if now_ts is None
+        else _require_finite_number(now_ts, name="now_ts")
+    )
     key = _scar_key(scar_fingerprint, touched_glob)
     window_start = ts - OSCILLATION_WINDOW_SECONDS
 
     existing = state.scar_oscillations.get(key)
-    raw_timestamps = existing.get("timestamps", []) if isinstance(existing, Mapping) else []
-    recent_timestamps = [float(t) for t in raw_timestamps if float(t) >= window_start]
+    raw_timestamps = (
+        existing.get("timestamps", [])
+        if isinstance(existing, Mapping) and isinstance(existing.get("timestamps", []), list)
+        else []
+    )
+    recent_timestamps: list[float] = []
+    for raw_t in raw_timestamps:
+        if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
+            continue
+        t_val = float(raw_t)
+        if math.isfinite(t_val) and t_val >= window_start:
+            recent_timestamps.append(t_val)
     recent_timestamps.append(ts)
 
     oscillation_count_24h = len(recent_timestamps)
@@ -380,7 +427,14 @@ def record_scar_oscillation(
     quarantine_until_ts: float | None = None
     if oscillation_count_24h >= OSCILLATION_QUARANTINE_THRESHOLD:
         prev_q = state.quarantined_scars.get(key)
-        prev_count = int(prev_q.get("quarantine_count", 0)) if isinstance(prev_q, Mapping) else 0
+        raw_prev_count = prev_q.get("quarantine_count", 0) if isinstance(prev_q, Mapping) else 0
+        prev_count = (
+            raw_prev_count
+            if not isinstance(raw_prev_count, bool)
+            and isinstance(raw_prev_count, int)
+            and raw_prev_count >= 0
+            else 0
+        )
         backoff_idx = min(prev_count, len(BACKOFF_SCHEDULE_SECONDS) - 1)
         backoff_seconds = int(BACKOFF_SCHEDULE_SECONDS[backoff_idx])
         quarantine_until_ts = ts + backoff_seconds
@@ -415,15 +469,26 @@ def is_scar_quarantined(
     now_ts: float | None = None,
 ) -> bool:
     """Return ``True`` if ``(scar_fingerprint, touched_glob)`` is currently quarantined."""
-    ts = float(time.time() if now_ts is None else now_ts)
+    ts = (
+        float(time.time())
+        if now_ts is None
+        else _require_finite_number(now_ts, name="now_ts")
+    )
     key = _scar_key(scar_fingerprint, touched_glob)
     entry = state.quarantined_scars.get(key)
     if not isinstance(entry, Mapping):
         return False
     until_ts = entry.get("quarantine_until_ts")
-    if until_ts is None:
+    if (
+        until_ts is None
+        or isinstance(until_ts, bool)
+        or not isinstance(until_ts, (int, float))
+    ):
         return False
-    return ts < float(until_ts)
+    until_val = float(until_ts)
+    if not math.isfinite(until_val):
+        return False
+    return ts < until_val
 
 
 __all__ = [

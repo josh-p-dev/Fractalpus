@@ -17,6 +17,7 @@ standing orders, active long-horizon plan steps, and available composable organs
 from __future__ import annotations
 
 import hashlib
+import math
 import posixpath
 import time
 from collections.abc import Mapping, Sequence
@@ -57,10 +58,22 @@ def _normalize_target(raw: str) -> str:
     return cleaned.rstrip("/").lower()
 
 
+def _safe_latency_ms(raw: Any) -> float:
+    """Return a finite non-negative latency in ms, defaulting to 0.0."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.0
+    val = float(raw)
+    if math.isnan(val) or math.isinf(val) or val < 0.0:
+        return 0.0
+    return val
+
+
 def _as_str_tuple(raw: Any) -> tuple[str, ...]:
     """Safely coerce an optional metadata field to a tuple of non-empty strings."""
-    if raw is None or isinstance(raw, (str, bytes)):
-        return (str(raw).strip(),) if isinstance(raw, str) and raw.strip() else ()
+    if raw is None or isinstance(raw, bytes):
+        return ()
+    if isinstance(raw, str):
+        return (raw.strip(),) if raw.strip() else ()
     if isinstance(raw, Sequence):
         return tuple(str(x).strip() for x in raw if x is not None and str(x).strip())
     return ()
@@ -118,12 +131,22 @@ class ToolEvent:
         if not isinstance(raw, Mapping):
             raise TypeError("ToolEvent.from_mapping expects a mapping")
         meta = raw.get("metadata")
+        raw_tool = raw.get("tool_name")
+        tool_name = raw_tool.strip() if isinstance(raw_tool, str) and raw_tool.strip() else "unknown"
+        raw_target = raw.get("target")
+        target = raw_target.strip() if isinstance(raw_target, str) and raw_target.strip() else ""
+        raw_kind = raw.get("action_kind")
+        action_kind = raw_kind.strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else "generic"
+        raw_summary = raw.get("summary")
+        summary = raw_summary if isinstance(raw_summary, str) else ""
+        raw_ts = raw.get("timestamp")
+        timestamp = raw_ts if isinstance(raw_ts, str) else ""
         return cls(
-            tool_name=str(raw.get("tool_name", "") or "unknown"),
-            target=str(raw.get("target", "") or ""),
-            action_kind=str(raw.get("action_kind", "") or "generic").strip().lower(),
-            summary=str(raw.get("summary", "") or ""),
-            timestamp=str(raw.get("timestamp", "") or ""),
+            tool_name=tool_name,
+            target=target,
+            action_kind=action_kind,
+            summary=summary,
+            timestamp=timestamp,
             metadata=dict(meta) if isinstance(meta, Mapping) else {},
         )
 
@@ -153,10 +176,13 @@ class StandingOrder:
     def from_mapping(cls, raw: Mapping[str, Any]) -> StandingOrder:
         if not isinstance(raw, Mapping):
             raise TypeError("StandingOrder.from_mapping expects a mapping")
+        raw_id = raw.get("order_id")
+        raw_domain = raw.get("domain")
+        raw_stmt = raw.get("statement")
         return cls(
-            order_id=str(raw.get("order_id", "") or ""),
-            domain=str(raw.get("domain", "") or ""),
-            statement=str(raw.get("statement", "") or ""),
+            order_id=raw_id.strip() if isinstance(raw_id, str) else "",
+            domain=raw_domain.strip() if isinstance(raw_domain, str) else "",
+            statement=raw_stmt if isinstance(raw_stmt, str) else "",
             protected_paths=_as_str_tuple(raw.get("protected_paths")),
             required_markers=_as_str_tuple(raw.get("required_markers")),
             active=bool(raw.get("active", True)),
@@ -188,11 +214,15 @@ class PlanStep:
     def from_mapping(cls, raw: Mapping[str, Any]) -> PlanStep:
         if not isinstance(raw, Mapping):
             raise TypeError("PlanStep.from_mapping expects a mapping")
+        raw_id = raw.get("step_id")
+        raw_title = raw.get("title")
+        raw_status = raw.get("status")
+        raw_tier = raw.get("tier")
         return cls(
-            step_id=str(raw.get("step_id", "") or ""),
-            title=str(raw.get("title", "") or ""),
-            status=str(raw.get("status", "pending") or "pending").strip().lower(),
-            tier=str(raw.get("tier", "upstream") or "upstream").strip().lower(),
+            step_id=raw_id.strip() if isinstance(raw_id, str) else "",
+            title=raw_title if isinstance(raw_title, str) else "",
+            status=raw_status.strip().lower() if isinstance(raw_status, str) and raw_status.strip() else "pending",
+            tier=raw_tier.strip().lower() if isinstance(raw_tier, str) and raw_tier.strip() else "upstream",
             paths=_as_str_tuple(raw.get("paths")),
             depends_on=_as_str_tuple(raw.get("depends_on")),
         )
@@ -223,13 +253,17 @@ class OrganSpec:
     def from_mapping(cls, raw: Mapping[str, Any]) -> OrganSpec:
         if not isinstance(raw, Mapping):
             raise TypeError("OrganSpec.from_mapping expects a mapping")
+        raw_id = raw.get("organ_id")
+        raw_kind = raw.get("kind")
+        raw_name = raw.get("name")
+        raw_desc = raw.get("description")
         return cls(
-            organ_id=str(raw.get("organ_id", "") or ""),
-            kind=str(raw.get("kind", "smartscript") or "smartscript").strip().lower(),
-            name=str(raw.get("name", "") or ""),
+            organ_id=raw_id.strip() if isinstance(raw_id, str) else "",
+            kind=raw_kind.strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else "smartscript",
+            name=raw_name.strip() if isinstance(raw_name, str) else "",
             domains=tuple(d.lower() for d in _as_str_tuple(raw.get("domains"))),
             action_kinds=tuple(a.lower() for a in _as_str_tuple(raw.get("action_kinds"))),
-            description=str(raw.get("description", "") or ""),
+            description=raw_desc if isinstance(raw_desc, str) else "",
         )
 
 
@@ -313,7 +347,7 @@ class ImpulseSignal:
             "related_standing_orders": list(self.related_standing_orders),
             "related_plan_steps": list(self.related_plan_steps),
             "related_organs": list(self.related_organs),
-            "latency_ms": round(self.latency_ms, 4),
+            "latency_ms": round(_safe_latency_ms(self.latency_ms), 4),
         }
 
 
@@ -525,7 +559,8 @@ def _pair_has_identical_hash(prev_evt: ToolEvent, curr_evt: ToolEvent) -> bool:
 
 def _event_indicates_failure(event: ToolEvent) -> bool:
     meta = event.metadata
-    if meta.get("exit_code") not in (None, 0):
+    exit_code = meta.get("exit_code")
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
         return True
     for key in ("status", "outcome"):
         val = meta.get(key)

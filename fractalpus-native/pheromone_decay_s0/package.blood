@@ -1,0 +1,6 @@
+Package {
+    name: "pheromone_decay_s0"
+    version: "0.1.0"
+    entry: "pheromone_decay_s0.main"
+    caps: [.Env, .Stdio]
+}

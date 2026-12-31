@@ -1,0 +1,309 @@
+namespace pheromone_decay_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub engine: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+}
+
+@derive(std.Json)
+pub struct DecayEntryInput {
+    pub id: str,
+    pub weight: f64,
+    pub age_s: f64,
+    pub half_life_s: f64,
+    pub floor_threshold: f64,
+    pub kind: str,
+}
+
+@derive(std.Json)
+pub struct DecayBatchInput {
+    pub entries: Vec<DecayEntryInput>,
+}
+
+@derive(std.Json)
+pub struct DecayedEntry {
+    pub id: str,
+    pub kind: str,
+    pub weight: f64,
+    pub decayed_weight: f64,
+    pub age_s: f64,
+    pub half_life_s: f64,
+    pub floor_threshold: f64,
+}
+
+@derive(std.Json)
+pub struct DecayBatchReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub evaluated: u64,
+    pub pruned: u64,
+    pub active: Vec<DecayedEntry>,
+    pub error: str,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn make_error_receipt(msg: str) -> DecayBatchReceipt {
+    DecayBatchReceipt {
+        ok: false,
+        engine: "blood_s0",
+        evaluated: 0u64,
+        pruned: 0u64,
+        active: [],
+        error: msg.clone(),
+    }
+}
+
+priv fn is_finite(x: f64) -> bool {
+    !std.f64.is_nan(x) && !std.f64.is_infinite(x)
+}
+
+pub fn decay_weight(weight: f64, age_s: f64, half_life_s: f64) -> f64 {
+    if age_s <= 0.0 {
+        return weight
+    }
+    let ln2 = 0.6931471805599453
+    let exponent = -(ln2 * age_s) / half_life_s
+    weight * std.f64.exp(exponent)
+}
+
+priv fn should_come_before(a: DecayedEntry, b: DecayedEntry) -> bool {
+    if a.decayed_weight > b.decayed_weight {
+        return true
+    }
+    if a.decayed_weight < b.decayed_weight {
+        return false
+    }
+    a.id < b.id
+}
+
+priv fn clone_decayed(e: DecayedEntry) -> DecayedEntry {
+    DecayedEntry {
+        id: e.id.clone(),
+        kind: e.kind.clone(),
+        weight: e.weight,
+        decayed_weight: e.decayed_weight,
+        age_s: e.age_s,
+        half_life_s: e.half_life_s,
+        floor_threshold: e.floor_threshold,
+    }
+}
+
+priv fn sort_decayed(mut items: Vec<DecayedEntry>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = clone_decayed(items[i])
+        let j = i
+        while j > 0u64 && should_come_before(key, items[j - 1u64]) {
+            let prev = clone_decayed(items[j - 1u64])
+            items[j] = prev
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+pub fn evaluate_batch(batch: DecayBatchInput) -> DecayBatchReceipt {
+    let evaluated: u64 = 0u64
+    let pruned: u64 = 0u64
+    let active: Vec<DecayedEntry> = []
+
+    for entry in batch.entries {
+        if !is_finite(entry.weight) || !is_finite(entry.age_s) || !is_finite(entry.half_life_s) || !is_finite(entry.floor_threshold) {
+            return make_error_receipt("non_finite_numeric_field")
+        }
+        if entry.half_life_s <= 0.0 {
+            return make_error_receipt("invalid_half_life")
+        }
+        if entry.id.trim().is_empty() {
+            return make_error_receipt("empty_id")
+        }
+        evaluated += 1u64
+        let decayed = decay_weight(entry.weight, entry.age_s, entry.half_life_s)
+        if decayed < entry.floor_threshold {
+            pruned += 1u64
+        } else {
+            active.push(DecayedEntry {
+                id: entry.id.clone(),
+                kind: entry.kind.clone(),
+                weight: entry.weight,
+                decayed_weight: decayed,
+                age_s: entry.age_s,
+                half_life_s: entry.half_life_s,
+                floor_threshold: entry.floor_threshold,
+            })
+        }
+    }
+
+    sort_decayed(mut active)
+    DecayBatchReceipt {
+        ok: true,
+        engine: "blood_s0",
+        evaluated: evaluated,
+        pruned: pruned,
+        active: active,
+        error: "",
+    }
+}
+
+pub fn evaluate_batch_json(raw_json: str) -> DecayBatchReceipt {
+    let decoded = try {
+        std.json.decode<DecayBatchInput>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return make_error_receipt("malformed_json"),
+    }
+    evaluate_batch(decoded)
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.read_in(mut buf)?
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdin_read_failed")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("stdin_invalid_utf8")
+            ""
+        },
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0u64 {
+        let receipt = HealthReceipt {
+            ok: true,
+            package: "pheromone_decay_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    let cmd = args[0u64].trim()
+    if cmd == "health" {
+        let receipt = HealthReceipt {
+            ok: true,
+            package: "pheromone_decay_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    if cmd == "eval" || cmd == "decay-batch" {
+        let raw = if args.len() > 1u64 {
+            args[1u64].clone()
+        } else {
+            read_stdin_text()
+        }
+        let receipt = evaluate_batch_json(raw)
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 2u8 }
+    }
+
+    let err = make_error_receipt("unknown_command")
+    write_stdout_line(std.json.encode(err))
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
+
+test "test_half_life_decay_accuracy" {
+    let d0 = decay_weight(1.0, 0.0, 60.0)
+    assert(std.f64.abs(d0 - 1.0) < 1e-9)
+    let d1 = decay_weight(1.0, 60.0, 60.0)
+    assert(std.f64.abs(d1 - 0.5) < 1e-9)
+    let d2 = decay_weight(1.0, 120.0, 60.0)
+    assert(std.f64.abs(d2 - 0.25) < 1e-9)
+}
+
+test "test_batch_prune_and_order" {
+    let batch = DecayBatchInput {
+        entries: [
+            DecayEntryInput {
+                id: "low",
+                weight: 0.2,
+                age_s: 120.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.1,
+                kind: "attract",
+            },
+            DecayEntryInput {
+                id: "repel-b",
+                weight: 1.0,
+                age_s: 60.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.1,
+                kind: "repel",
+            },
+            DecayEntryInput {
+                id: "attract-a",
+                weight: 1.0,
+                age_s: 0.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.1,
+                kind: "attract",
+            },
+        ],
+    }
+    let receipt = evaluate_batch(batch)
+    assert(receipt.ok)
+    assert(receipt.evaluated == 3u64)
+    assert(receipt.pruned == 1u64)
+    assert(receipt.active.len() == 2u64)
+    assert(receipt.active[0u64].id == "attract-a")
+    assert(receipt.active[1u64].id == "repel-b")
+}
+
+test "test_invalid_half_life_rejected" {
+    let batch = DecayBatchInput {
+        entries: [
+            DecayEntryInput {
+                id: "bad",
+                weight: 1.0,
+                age_s: 10.0,
+                half_life_s: 0.0,
+                floor_threshold: 0.1,
+                kind: "attract",
+            },
+        ],
+    }
+    let receipt = evaluate_batch(batch)
+    assert(!receipt.ok)
+    assert(receipt.error == "invalid_half_life")
+}
+
+test "test_cli_live_entrypoint" {
+    let payload = "{\"entries\":[{\"id\":\"sig-1\",\"weight\":1.0,\"age_s\":60.0,\"half_life_s\":60.0,\"floor_threshold\":0.1,\"kind\":\"attract\"}]}"
+    let code = provide { std.sys.Stdio.Capture } {
+        let args: Vec<str> = ["eval", payload]
+        run_cli(args)
+    }
+    assert(code == 0u8)
+}

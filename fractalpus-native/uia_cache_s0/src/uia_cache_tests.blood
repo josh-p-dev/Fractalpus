@@ -1,6 +1,6 @@
 namespace uia_cache_s0
 
-#[test]
+@test
 fn test_uia_cache_cli_version_and_health() -> bool {
     provide { std.sys.Stdio.Capture } {
         let code_v = run_cli_args(["--version"])
@@ -9,7 +9,7 @@ fn test_uia_cache_cli_version_and_health() -> bool {
     }
 }
 
-#[test]
+@test
 fn test_uia_cache_hit_and_stale() -> bool {
     let hit = evaluate_uia_cache(UiaCacheInput {
         window_id: "hwnd-1",

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import secrets
 import shutil
 import socket
 import subprocess
@@ -23,6 +24,12 @@ import time
 from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.request
+
+try:
+    from fractalpus.crucibles import live_contract_canaries, win32_popup_canary
+except ImportError:
+    live_contract_canaries = None  # type: ignore[assignment]
+    win32_popup_canary = None  # type: ignore[assignment]
 
 HONESTY_LEVELS: tuple[str, ...] = (
     "UNAVAILABLE",
@@ -259,6 +266,32 @@ PROBE_SPECS: tuple[ProbeSpec, ...] = (
         remediation="Register the Octopus Mesh MCP tools and check the wire dispatch roundtrip.",
         target="fractalpus/mcp_server/octopus_mesh_tools.py",
     ),
+    ProbeSpec(
+        id="canary.live_contract",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=1500,
+        failure_code="CANARY_LIVE_CONTRACT_FAILED",
+        remediation="Check fractalpus/crucibles/live_contract_canaries.py live contract canaries.",
+        target="fractalpus/crucibles/live_contract_canaries.py",
+    ),
+    ProbeSpec(
+        id="canary.win32_popup",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=350,
+        failure_code="CANARY_WIN32_POPUP_FAILED",
+        remediation="Check fractalpus/crucibles/win32_popup_canary.py Win32 popup canary.",
+        target="fractalpus/crucibles/win32_popup_canary.py",
+    ),
+)
+
+MANDATORY_PROBE_IDS: frozenset[str] = frozenset(
+    {
+        "core.bus_contract",
+        "core.bus_roundtrip",
+        "core.config_loader",
+        "canary.live_contract",
+        "canary.win32_popup",
+    }
 )
 
 NETWORK_PROBE_SPECS: tuple[ProbeSpec, ...] = (
@@ -328,6 +361,8 @@ WINDOWS_BUDGET_MS: dict[str, int] = {
     "hook.spool_filter": 1750,
     "organ.runtime_activation": 900,
     "octopus.mesh_wiring": 500,
+    "canary.live_contract": 1800,
+    "canary.win32_popup": 500,
 }
 
 
@@ -850,11 +885,48 @@ def _probe_core_bus_roundtrip(repo_root: Path, temp_dir: Path, env: dict[str, st
     bus_mod = _load_module_from_path("_lp_org_bus", _resolve_engine_path(repo_root, "scripts/org_bus.py"))
     bc_mod = _load_module_from_path("_lp_bus_contract", _resolve_engine_path(repo_root, "fractalpus/bus_contract.py"))
     contract = bc_mod.OrgPhysicsContract()
-    assert contract.validate_tier("L3") is True
-    assert contract.validate_tier("L4") is False
+    if contract.validate_tier("L3") is not True or contract.validate_tier("L4") is not False:
+        return "FAILED", "BUS_CONTRACT_TIER_INVALID", "OrgPhysicsContract tier validation failed."
     ops_dir = temp_dir / ".ops"
+    bb_dir = str(ops_dir / "blackboard")
     ops_dir.mkdir(parents=True, exist_ok=True)
-    assert hasattr(bus_mod, "main") or hasattr(bus_mod, "load_config") or len(dir(bus_mod)) > 0
+    post_fn = getattr(bus_mod, "blackboard_post", None)
+    read_fn = getattr(bus_mod, "blackboard_read", None)
+    supersede_fn = getattr(bus_mod, "blackboard_supersede", None)
+    clear_fn = getattr(bus_mod, "blackboard_clear", None)
+    if not (callable(post_fn) and callable(read_fn) and callable(clear_fn)):
+        return (
+            "FAILED",
+            "BUS_ROUNDTRIP_API_MISSING",
+            "scripts/org_bus.py must expose blackboard_post, blackboard_read, and blackboard_clear.",
+        )
+    nonce = secrets.token_hex(16)
+    scope = f"probe-roundtrip-{nonce[:8]}"
+    posted = post_fn(
+        scope=scope,
+        kind="note",
+        message=f"roundtrip_nonce:{nonce}",
+        blackboard_dir=bb_dir,
+        cwd=temp_dir,
+    )
+    entry_id = posted.get("id", "") if isinstance(posted, dict) else ""
+    if not entry_id:
+        return "FAILED", "BUS_ROUNDTRIP_PUBLISH_FAILED", "bus publish did not return a message id."
+    rows = read_fn(scope=scope, blackboard_dir=bb_dir, cwd=temp_dir)
+    if not isinstance(rows, list) or not any(nonce in str(r.get("message", "")) for r in rows if isinstance(r, dict)):
+        return "FAILED", "BUS_ROUNDTRIP_NONCE_MISMATCH", "Published nonce was dropped or mismatched on read-back."
+    if callable(supersede_fn):
+        supersede_fn(
+            scope=scope,
+            old_id=entry_id,
+            superseded_by=f"ack-{nonce[:8]}",
+            blackboard_dir=bb_dir,
+            cwd=temp_dir,
+        )
+    clear_fn(scope=scope, blackboard_dir=bb_dir, cwd=temp_dir)
+    remaining = read_fn(scope=scope, blackboard_dir=bb_dir, cwd=temp_dir)
+    if remaining:
+        return "FAILED", "BUS_ROUNDTRIP_ACK_FAILED", "bus clear/ack did not consume the roundtrip message."
     return "LIVE_VERIFIED", "", ""
 
 
@@ -1185,17 +1257,104 @@ def _probe_smartscript_pre_pr_verify(repo_root: Path, temp_dir: Path, env: dict[
             "Ensure .ops/smartscripts/pre-pr-verify/v1.manifest.json is a JSON object.",
         )
     expected_sha = str(data.get("script_sha256") or data.get("sha256") or "").strip()
-    if expected_sha:
-        entry_rel = str(data.get("entrypoint") or data.get("script_filename") or "v1_script.py").strip()
-        if entry_rel:
-            entry_path = (manifest.parent / entry_rel).resolve()
-            if entry_path.is_file():
-                if not _sha256_matches_with_lf(entry_path, expected_sha):
-                    return (
-                        "FAILED",
-                        "SMARTSCRIPT_SHA_MISMATCH",
-                        "Regenerate .ops/smartscripts/pre-pr-verify/v1.manifest.json SHA-256.",
-                    )
+    entry_rel = str(data.get("entrypoint") or data.get("script_filename") or "").strip()
+    if not expected_sha or not entry_rel:
+        return (
+            "FAILED",
+            "SMARTSCRIPT_MANIFEST_INVALID",
+            "Manifest must include non-empty script_sha256/sha256 and entrypoint/script_filename.",
+        )
+    entry_path = (manifest.parent / entry_rel).resolve()
+    if not entry_path.is_file():
+        return (
+            "FAILED",
+            "SMARTSCRIPT_ENTRYPOINT_MISSING",
+            f"SmartScript entrypoint missing on disk: {entry_rel}.",
+        )
+    if not _sha256_matches_with_lf(entry_path, expected_sha):
+        return (
+            "FAILED",
+            "SMARTSCRIPT_SHA_MISMATCH",
+            "Regenerate .ops/smartscripts/pre-pr-verify/v1.manifest.json SHA-256.",
+        )
+    timed_out, rc, stdout, stderr = run_subprocess_with_timeout(
+        [sys.executable, "-B", "-S", str(entry_path), "--help"],
+        env=env,
+        cwd=temp_dir,
+        timeout_s=min(max(0.2, timeout_s), 1.5),
+    )
+    if timed_out:
+        return (
+            "TIMED_OUT",
+            "SMARTSCRIPT_EXEC_TIMEOUT",
+            f"SmartScript entrypoint {entry_rel} --help timed out.",
+        )
+    if rc != 0 or not (stdout.strip() or stderr.strip()):
+        return (
+            "FAILED",
+            "SMARTSCRIPT_EXEC_FAILED",
+            f"SmartScript entrypoint {entry_rel} --help exited {rc} without output.",
+        )
+    return "LIVE_VERIFIED", "", ""
+
+
+def _probe_canary_live_contract(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    _ = temp_dir, env
+    if live_contract_canaries is None:
+        return (
+            "UNAVAILABLE",
+            "CANARY_LIVE_CONTRACT_UNAVAILABLE",
+            "fractalpus/crucibles/live_contract_canaries.py is not yet installed or importable.",
+        )
+    fn = getattr(live_contract_canaries, "run_live_contract_canaries", None)
+    if not callable(fn):
+        return (
+            "FAILED",
+            "CANARY_LIVE_CONTRACT_ENTRYPOINT_MISSING",
+            "run_live_contract_canaries not found in fractalpus.crucibles.live_contract_canaries.",
+        )
+    report = fn(repo_root=repo_root, timeout_s=min(timeout_s, 1.5), include_cli=False)
+    if not isinstance(report, dict):
+        return (
+            "FAILED",
+            "CANARY_LIVE_CONTRACT_FAILED",
+            "run_live_contract_canaries returned a non-dict report.",
+        )
+    if not report.get("ok", False):
+        detail = str(report.get("summary") or report.get("failures") or "canary failed")
+        return "FAILED", "CANARY_LIVE_CONTRACT_FAILED", detail
+    return "LIVE_VERIFIED", "", ""
+
+
+def _probe_canary_win32_popup(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    _ = temp_dir, env
+    if win32_popup_canary is None:
+        return (
+            "UNAVAILABLE",
+            "CANARY_WIN32_POPUP_UNAVAILABLE",
+            "fractalpus/crucibles/win32_popup_canary.py is not yet installed or importable.",
+        )
+    fn = getattr(win32_popup_canary, "run_win32_popup_canary", None)
+    if not callable(fn):
+        return (
+            "FAILED",
+            "CANARY_WIN32_POPUP_ENTRYPOINT_MISSING",
+            "run_win32_popup_canary not found in fractalpus.crucibles.win32_popup_canary.",
+        )
+    report = fn(
+        repo_root=repo_root,
+        duration_s=min(0.25, max(0.05, timeout_s * 0.25)),
+        run_workload=False,
+    )
+    if not isinstance(report, dict):
+        return (
+            "FAILED",
+            "CANARY_WIN32_POPUP_FAILED",
+            "run_win32_popup_canary returned a non-dict report.",
+        )
+    if not report.get("ok", False):
+        detail = str(report.get("summary") or report.get("failures") or "popup canary failed")
+        return "FAILED", "CANARY_WIN32_POPUP_FAILED", detail
     return "LIVE_VERIFIED", "", ""
 
 
@@ -1499,6 +1658,8 @@ _PROBE_RUNNERS: dict[str, Callable[[Path, Path, dict[str, str], float], tuple[st
     ),
     "organ.runtime_activation": _probe_organ_runtime_activation,
     "octopus.mesh_wiring": _probe_octopus_mesh_wiring,
+    "canary.live_contract": _probe_canary_live_contract,
+    "canary.win32_popup": _probe_canary_win32_popup,
     "network.jev_api": _probe_network_jev_api,
     "network.openrouter_api": _probe_network_openrouter_api,
     "network.blood_toolchain": _probe_network_blood_toolchain,
@@ -1796,6 +1957,16 @@ def run_live_probes(
     over_budget_probes = [row["id"] for row in ordered_results if row.get("over_budget")]
     over_budget_count = len(over_budget_probes)
     budget_status = "warn" if (over_budget_probes or wall_ms > effective_global_budget_ms) else "ok"
+    mandatory_failures = (
+        []
+        if skip_live
+        else [
+            row["id"]
+            for row in ordered_results
+            if row["id"] in MANDATORY_PROBE_IDS
+            and row["status"] in {"FAILED", "TIMED_OUT", "UNAVAILABLE"}
+        ]
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "command": command_name,
@@ -1805,6 +1976,7 @@ def run_live_probes(
         "over_budget_probes": over_budget_probes,
         "over_budget_count": over_budget_count,
         "budget_status": budget_status,
+        "mandatory_failures": mandatory_failures,
         "probes": ordered_results,
         "summary": summary,
     }
@@ -1876,7 +2048,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(format_table(report) + "\n")
 
     summary = report.get("summary", {})
-    if summary.get("FAILED", 0) > 0 or summary.get("TIMED_OUT", 0) > 0:
+    if summary.get("FAILED", 0) > 0 or summary.get("TIMED_OUT", 0) > 0 or bool(report.get("mandatory_failures")):
         return 1
     return 0
 

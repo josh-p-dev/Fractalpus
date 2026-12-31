@@ -1,0 +1,575 @@
+"""Tier 1 Live Contract Canaries (<5s wall time, zero Windows console popups).
+
+Runnable via:
+    python -m fractalpus.crucibles.live_contract_canaries --json [--repo PATH] [--timeout SECONDS]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+_ALLOWED_PRE_INVOCATION_KEYS = frozenset({"injectSteps"})
+_AT_PROMPT_RE = re.compile(r"@prompt:([A-Za-z0-9_.\-/]*)")
+_SLASH_CMD_LINK_RE = re.compile(r"\[([^\]]*)\]\(slashCommand;([^)]*)\)")
+
+
+def windows_silent_subprocess_kwargs() -> dict[str, Any]:
+    """Return kwargs that suppress console windows on Windows."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {"creationflags": 0}
+
+
+def validate_pre_invocation_hook_result(payload: Any) -> tuple[bool, list[str]]:
+    """Validate Antigravity PreInvocationHookResult protojson schema.
+
+    Rules:
+    - Payload must be a dict.
+    - Top-level key allowlist: ONLY {"injectSteps"} (empty {} is valid).
+    - If injectSteps is present, it must be a list of dicts where each item has
+      systemMessage (dict) -> metadata (dict) -> user_markdown (str).
+    """
+    errors: list[str] = []
+    if not isinstance(payload, dict):
+        return False, [f"expected dict, got {type(payload).__name__}"]
+
+    unknown_keys = sorted(k for k in payload if k not in _ALLOWED_PRE_INVOCATION_KEYS)
+    if unknown_keys:
+        errors.append(
+            f"unknown top-level key(s) in PreInvocationHookResult: {', '.join(unknown_keys)}"
+        )
+
+    if "injectSteps" in payload:
+        steps = payload["injectSteps"]
+        if not isinstance(steps, list):
+            errors.append(f"injectSteps must be a list, got {type(steps).__name__}")
+        else:
+            for idx, item in enumerate(steps):
+                if not isinstance(item, dict):
+                    errors.append(
+                        f"injectSteps[{idx}] must be a dict, got {type(item).__name__}"
+                    )
+                    continue
+                sys_msg = item.get("systemMessage")
+                if not isinstance(sys_msg, dict):
+                    errors.append(
+                        f"injectSteps[{idx}].systemMessage must be a dict, "
+                        f"got {type(sys_msg).__name__}"
+                    )
+                    continue
+                metadata = sys_msg.get("metadata")
+                if not isinstance(metadata, dict):
+                    errors.append(
+                        f"injectSteps[{idx}].systemMessage.metadata must be a dict, "
+                        f"got {type(metadata).__name__}"
+                    )
+                    continue
+                user_md = metadata.get("user_markdown")
+                if not isinstance(user_md, str):
+                    errors.append(
+                        f"injectSteps[{idx}].systemMessage.metadata.user_markdown must be a str, "
+                        f"got {type(user_md).__name__}"
+                    )
+
+    return len(errors) == 0, errors
+
+
+def _extract_primary_command(command: str) -> str:
+    """Extract the first shell command segment before '||' if shell-chained."""
+    return command.split("||", 1)[0].strip()
+
+
+def _extract_python_c_code(command: str) -> str | None:
+    """Extract the code string from `python -B -c "..."` if present."""
+    primary = _extract_primary_command(command)
+    match = re.match(r'^python(?:3)?\s+(?:-[A-Za-z]+\s+)*-c\s+"(.*)"$', primary, re.DOTALL)
+    if not match:
+        return None
+    raw = match.group(1)
+    # Undo double-quote escaping from hooks.json shell command string.
+    return raw.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _run_hook_command(
+    command: str,
+    stdin_payload: dict[str, Any],
+    *,
+    cwd: Path,
+    timeout_s: float,
+    disable_native: bool = False,
+) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+    """Run a hooks.json command string with JSON stdin and no Windows console popup."""
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if disable_native:
+        env["FRACTALPUS_DISABLE_NATIVE_HOOKS"] = "1"
+    else:
+        env.pop("FRACTALPUS_DISABLE_NATIVE_HOOKS", None)
+
+    stdin_text = json.dumps(stdin_payload)
+    code = _extract_python_c_code(command)
+    if code is not None:
+        args: list[str] = [sys.executable, "-B", "-c", code]
+    else:
+        primary = _extract_primary_command(command)
+        args = [primary]
+
+    try:
+        proc = subprocess.run(
+            args,
+            input=stdin_text,
+            check=False,
+            text=True,
+            capture_output=True,
+            cwd=str(cwd),
+            env=env,
+            timeout=timeout_s,
+            shell=(code is None),
+            **windows_silent_subprocess_kwargs(),
+        )
+        return proc, None
+    except subprocess.TimeoutExpired:
+        return None, f"timeout after {timeout_s:.2f}s"
+    except OSError as exc:
+        return None, f"os error: {exc}"
+
+
+def _find_hook_command(hooks_data: dict[str, Any], event_name: str, matcher: str | None = None) -> str | None:
+    """Locate a hook command string inside hooks.json."""
+    for entry in hooks_data.values():
+        if not isinstance(entry, dict) or not entry.get("enabled", True):
+            continue
+        items = entry.get(event_name)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if matcher is not None:
+                if item.get("matcher") != matcher:
+                    continue
+                sub_hooks = item.get("hooks")
+                if isinstance(sub_hooks, list):
+                    for sub in sub_hooks:
+                        if isinstance(sub, dict) and isinstance(sub.get("command"), str):
+                            return sub["command"]
+            else:
+                if isinstance(item.get("command"), str):
+                    return item["command"]
+    return None
+
+
+def _parse_json_output(stdout: str) -> tuple[Any | None, str | None]:
+    stripped = stdout.strip()
+    if not stripped:
+        return None, "empty stdout"
+    try:
+        return json.loads(stripped), None
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON: {exc}"
+
+
+def _check_hooks_json_pre_invocation_parity(repo_root: Path, timeout_s: float) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    check_id = "hooks_json_pre_invocation_parity"
+    hooks_path = repo_root / "hooks.json"
+    if not hooks_path.is_file():
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": f"missing hooks.json at {hooks_path}",
+            "receipt": {"hooks_json_exists": False},
+        }
+
+    try:
+        hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": f"failed to parse hooks.json: {exc}",
+            "receipt": {"hooks_json_valid": False},
+        }
+
+    pre_inv_cmd = _find_hook_command(hooks_data, "PreInvocation")
+    pre_tool_cmd = _find_hook_command(hooks_data, "PreToolUse", matcher="run_command")
+    errors: list[str] = []
+    receipt: dict[str, Any] = {
+        "pre_invocation_found": pre_inv_cmd is not None,
+        "pre_tool_use_found": pre_tool_cmd is not None,
+    }
+
+    if not pre_inv_cmd:
+        errors.append("PreInvocation command not found in hooks.json")
+    if not pre_tool_cmd:
+        errors.append("PreToolUse run_command command not found in hooks.json")
+
+    sub_timeout = max(0.5, min(timeout_s, 3.0))
+    pre_inv_payload = {
+        "lastUserInput": "check status",
+        "invocationNum": 2,
+        "cwd": str(repo_root),
+        "workspacePaths": [str(repo_root)],
+    }
+    pre_tool_payload = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_command",
+        "tool_input": {"CommandLine": "git status"},
+        "cwd": str(repo_root),
+    }
+
+    def _run_one_hook(
+        label: str,
+        cmd: str,
+        payload: dict[str, Any],
+        disable_native: bool,
+        *,
+        validate_pre_inv: bool,
+    ) -> tuple[str, dict[str, Any], str | None]:
+        proc, err = _run_hook_command(
+            cmd,
+            payload,
+            cwd=repo_root,
+            timeout_s=sub_timeout,
+            disable_native=disable_native,
+        )
+        if err or proc is None:
+            return label, {"ok": False, "error": err}, f"{label} failed: {err}"
+        if proc.returncode != 0:
+            return (
+                label,
+                {"ok": False, "returncode": proc.returncode, "stderr": proc.stderr[:200]},
+                f"{label} exit={proc.returncode}",
+            )
+        parsed, parse_err = _parse_json_output(proc.stdout)
+        if parse_err is not None:
+            return label, {"ok": False, "error": parse_err}, f"{label} {parse_err}"
+        if validate_pre_inv:
+            valid, schema_errs = validate_pre_invocation_hook_result(parsed)
+            return (
+                label,
+                {
+                    "ok": valid,
+                    "returncode": proc.returncode,
+                    "keys": sorted(parsed.keys()) if isinstance(parsed, dict) else None,
+                },
+                None if valid else f"{label} schema invalid: {'; '.join(schema_errs)}",
+            )
+        if not isinstance(parsed, dict):
+            return (
+                label,
+                {"ok": False, "error": f"expected dict, got {type(parsed).__name__}"},
+                f"{label} invalid output: {type(parsed).__name__}",
+            )
+        return (
+            label,
+            {"ok": True, "returncode": proc.returncode, "keys": sorted(parsed.keys())},
+            None,
+        )
+
+    subtasks: list[tuple[str, str, dict[str, Any], bool, bool]] = []
+    if pre_inv_cmd:
+        subtasks.append(("pre_invocation_native_default", pre_inv_cmd, pre_inv_payload, False, True))
+        subtasks.append(("pre_invocation_python_parity", pre_inv_cmd, pre_inv_payload, True, True))
+    if pre_tool_cmd:
+        subtasks.append(("pre_tool_use_native_default", pre_tool_cmd, pre_tool_payload, False, False))
+        subtasks.append(("pre_tool_use_python_parity", pre_tool_cmd, pre_tool_payload, True, False))
+
+    if subtasks:
+        with ThreadPoolExecutor(max_workers=len(subtasks)) as subpool:
+            futs = [
+                subpool.submit(_run_one_hook, lbl, cmd, pl, dis, validate_pre_inv=vpi)
+                for lbl, cmd, pl, dis, vpi in subtasks
+            ]
+            for fut in futs:
+                lbl, entry, err_msg = fut.result()
+                receipt[lbl] = entry
+                if err_msg:
+                    errors.append(err_msg)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "id": check_id,
+        "ok": len(errors) == 0,
+        "elapsed_ms": elapsed_ms,
+        "detail": "ok" if not errors else "; ".join(errors),
+        "receipt": receipt,
+    }
+
+
+def _check_invocation_num_1_debounce(repo_root: Path, timeout_s: float) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    check_id = "invocation_num_1_debounce"
+    hooks_path = repo_root / "hooks.json"
+    if not hooks_path.is_file():
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": f"missing hooks.json at {hooks_path}",
+            "receipt": {},
+        }
+
+    try:
+        hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": f"failed to parse hooks.json: {exc}",
+            "receipt": {},
+        }
+
+    pre_inv_cmd = _find_hook_command(hooks_data, "PreInvocation")
+    if not pre_inv_cmd:
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": "PreInvocation command not found in hooks.json",
+            "receipt": {},
+        }
+
+    payload = {
+        "lastUserInput": "hello",
+        "invocationNum": 1,
+        "cwd": str(repo_root),
+        "workspacePaths": [str(repo_root)],
+    }
+    proc, err = _run_hook_command(
+        pre_inv_cmd,
+        payload,
+        cwd=repo_root,
+        timeout_s=max(0.5, min(timeout_s, 3.0)),
+        disable_native=True,
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if err or proc is None:
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": elapsed_ms,
+            "detail": f"PreInvocation invocationNum=1 failed: {err}",
+            "receipt": {"error": err},
+        }
+    if proc.returncode != 0:
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": elapsed_ms,
+            "detail": f"PreInvocation invocationNum=1 exit={proc.returncode}",
+            "receipt": {"returncode": proc.returncode, "stderr": proc.stderr[:200]},
+        }
+    parsed, parse_err = _parse_json_output(proc.stdout)
+    if parse_err is not None:
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": elapsed_ms,
+            "detail": f"PreInvocation invocationNum=1 {parse_err}",
+            "receipt": {"returncode": proc.returncode},
+        }
+    valid, schema_errs = validate_pre_invocation_hook_result(parsed)
+    return {
+        "id": check_id,
+        "ok": valid,
+        "elapsed_ms": elapsed_ms,
+        "detail": "ok" if valid else "; ".join(schema_errs),
+        "receipt": {
+            "returncode": proc.returncode,
+            "keys": sorted(parsed.keys()) if isinstance(parsed, dict) else None,
+            "schema_valid": valid,
+        },
+    }
+
+
+def _check_readme_copy_paste_prompts(repo_root: Path) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    check_id = "readme_copy_paste_prompts"
+    readme_path = repo_root / "README.md"
+    if not readme_path.is_file():
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": f"missing README.md at {readme_path}",
+            "receipt": {},
+        }
+
+    text = readme_path.read_text(encoding="utf-8")
+    issues: list[str] = []
+
+    slash_matches = list(_SLASH_CMD_LINK_RE.finditer(text))
+    for match in slash_matches:
+        label, cmd = match.group(1), match.group(2)
+        if not label.strip() or not cmd.strip():
+            issues.append(f"empty slashCommand link: {match.group(0)!r}")
+        elif any(ch.isspace() for ch in cmd):
+            issues.append(f"whitespace in slashCommand target: {match.group(0)!r}")
+
+    prompt_matches = list(_AT_PROMPT_RE.finditer(text))
+    for match in prompt_matches:
+        name = match.group(1)
+        if not name:
+            issues.append("malformed @prompt: with empty name")
+
+    # Detect dangling "@prompt:" followed immediately by whitespace or invalid symbol.
+    for match in re.finditer(r"@prompt:([^\s`)\],;]*)", text):
+        name = match.group(1)
+        if not name or not re.fullmatch(r"[A-Za-z0-9_.\-/]+", name):
+            issues.append(f"invalid @prompt: token {match.group(0)!r}")
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "id": check_id,
+        "ok": len(issues) == 0,
+        "elapsed_ms": elapsed_ms,
+        "detail": "ok" if not issues else "; ".join(issues[:5]),
+        "receipt": {
+            "slash_command_links": len(slash_matches),
+            "prompt_refs": len(prompt_matches),
+            "issue_count": len(issues),
+        },
+    }
+
+
+def _check_cli_contract_health(repo_root: Path, timeout_s: float) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    check_id = "cli_contract_health"
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    cmd = [sys.executable, "-B", "-m", "fractalpus.cli", "--help"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            cwd=str(repo_root),
+            env=env,
+            timeout=max(0.5, min(timeout_s, 3.0)),
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": f"cli --help timed out after {timeout_s:.2f}s",
+            "receipt": {"command": cmd},
+        }
+    except OSError as exc:
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": f"cli --help os error: {exc}",
+            "receipt": {"command": cmd},
+        }
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    has_output = bool(proc.stdout.strip())
+    ok = proc.returncode == 0 and has_output
+    detail = "ok"
+    if proc.returncode != 0:
+        detail = f"exit={proc.returncode}"
+    elif not has_output:
+        detail = "empty stdout"
+
+    return {
+        "id": check_id,
+        "ok": ok,
+        "elapsed_ms": elapsed_ms,
+        "detail": detail,
+        "receipt": {
+            "command": cmd,
+            "returncode": proc.returncode,
+            "stdout_bytes": len(proc.stdout),
+        },
+    }
+
+
+def run_live_contract_canaries(
+    repo_root: Path | str | None = None,
+    *,
+    timeout_s: float = 4.5,
+    include_cli: bool = True,
+) -> dict[str, Any]:
+    """Run Tier 1 Live Contract Canaries concurrently."""
+    t0 = time.perf_counter()
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+
+    tasks: list[tuple[str, Any]] = [
+        ("hooks_json_pre_invocation_parity", lambda: _check_hooks_json_pre_invocation_parity(root, timeout_s)),
+        ("invocation_num_1_debounce", lambda: _check_invocation_num_1_debounce(root, timeout_s)),
+        ("readme_copy_paste_prompts", lambda: _check_readme_copy_paste_prompts(root)),
+    ]
+    if include_cli:
+        tasks.append(("cli_contract_health", lambda: _check_cli_contract_health(root, timeout_s)))
+
+    checks: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = [(cid, pool.submit(fn)) for cid, fn in tasks]
+        for cid, fut in futures:
+            try:
+                checks.append(fut.result(timeout=max(0.5, timeout_s + 0.5)))
+            except Exception as exc:  # noqa: BLE001
+                checks.append(
+                    {
+                        "id": cid,
+                        "ok": False,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        "detail": f"canary raised exception: {exc}",
+                        "receipt": {},
+                    }
+                )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "ok": all(bool(c.get("ok")) for c in checks),
+        "elapsed_ms": elapsed_ms,
+        "checks": checks,
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run Tier 1 Live Contract Canaries.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    parser.add_argument("--repo", default=None, help="Repository root path (default: cwd).")
+    parser.add_argument("--timeout", type=float, default=4.5, help="Per-check timeout in seconds.")
+    parser.add_argument("--no-cli", action="store_true", help="Skip CLI contract health check.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    result = run_live_contract_canaries(
+        args.repo,
+        timeout_s=args.timeout,
+        include_cli=not args.no_cli,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        status = "PASS" if result["ok"] else "FAIL"
+        print(f"Tier 1 Live Contract Canaries: {status} ({result['elapsed_ms']}ms)")
+        for check in result["checks"]:
+            mark = "PASS" if check["ok"] else "FAIL"
+            print(f"  [{mark}] {check['id']} ({check['elapsed_ms']}ms): {check['detail']}")
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -888,6 +888,32 @@ def _has_valid_pre_pr_receipt(paths: list[Path], head_sha: str) -> bool:
         ts = data.get("timestamp_utc") or data.get("timestamp")
         if not (isinstance(ts, str) and ts.strip()):
             continue
+        disposition = str(data.get("disposition") or "").strip().lower()
+        if data.get("no_applicable_tests") is True or disposition == "no_applicable_tests":
+            evidence = (
+                data.get("no_applicable_tests_reason")
+                or data.get("verified_by")
+                or data.get("reason")
+            )
+            if isinstance(evidence, str) and evidence.strip():
+                return True
+            continue
+        has_evidence = False
+        if "executed_checks" in data:
+            exec_checks = data.get("executed_checks")
+            if isinstance(exec_checks, bool) or not isinstance(exec_checks, int) or exec_checks <= 0:
+                continue
+            has_evidence = True
+        invalid_container = False
+        for key in ("checks", "results", "gates", "steps"):
+            if key in data:
+                container = data.get(key)
+                if not isinstance(container, (list, dict)) or len(container) == 0:
+                    invalid_container = True
+                    break
+                has_evidence = True
+        if invalid_container or not has_evidence:
+            continue
         return True
     return False
 

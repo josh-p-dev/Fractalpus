@@ -831,6 +831,177 @@ def _cmd_skill_compile(argv: list[str]) -> int:
     return 0
 
 
+def _bundled_pack_search_roots(*, sandbox: str | Path | None = None) -> list[Path]:
+    candidates: list[Path] = []
+    if sandbox is not None:
+        candidates.append(Path(sandbox).resolve() / "smartscripts" / "packs")
+    candidates.append(Path.cwd().resolve() / "smartscripts" / "packs")
+    cmd_file = Path(__file__).resolve()
+    candidates.append(cmd_file.parents[2] / "smartscripts" / "packs")
+    candidates.append(cmd_file.parents[1] / "_plugin_root" / "smartscripts" / "packs")
+    candidates.append(Path(sys.prefix) / "share" / "fractalpus" / "smartscripts" / "packs")
+    candidates.append(Path(sys.base_prefix) / "share" / "fractalpus" / "smartscripts" / "packs")
+    try:
+        plugin_root = get_cli_module().find_plugin_root()
+    except Exception:  # noqa: BLE001
+        plugin_root = None
+    if plugin_root:
+        candidates.append(Path(plugin_root) / "smartscripts" / "packs")
+
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        roots.append(resolved)
+    return roots
+
+
+def _pack_stem(pack_path: Path) -> str:
+    name = pack_path.name
+    suffix = ".smartscript.json"
+    if name.endswith(suffix):
+        return name[: -len(suffix)]
+    return pack_path.stem
+
+
+def discover_bundled_smartscript_packs(
+    *,
+    sandbox: str | Path | None = None,
+    search_roots: list[Path] | None = None,
+) -> dict[str, Path]:
+    roots = (
+        search_roots
+        if search_roots is not None
+        else _bundled_pack_search_roots(sandbox=sandbox)
+    )
+    packs: dict[str, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pack_path in sorted(root.rglob("*.smartscript.json")):
+            if not pack_path.is_file():
+                continue
+            try:
+                data = json.loads(pack_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            canonical_id = str(data.get("id") or data.get("skill_id") or "").strip()
+            stem = _pack_stem(pack_path).strip()
+            if canonical_id and canonical_id not in packs:
+                packs[canonical_id] = pack_path
+            if stem and stem != canonical_id and stem not in packs:
+                packs[stem] = pack_path
+    return packs
+
+
+def find_bundled_smartscript_pack(
+    skill_id: str,
+    *,
+    sandbox: str | Path | None = None,
+    search_roots: list[Path] | None = None,
+) -> tuple[Path, dict[str, Any]] | None:
+    target = str(skill_id or "").strip()
+    if not target:
+        return None
+    packs = discover_bundled_smartscript_packs(
+        sandbox=sandbox,
+        search_roots=search_roots,
+    )
+    pack_path = packs.get(target)
+    if pack_path is None:
+        return None
+    try:
+        data = json.loads(pack_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return (pack_path, data)
+
+
+def _cmd_inspect_with_bundled_fallback(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        return _dispatch_smartscripts(["inspect", *argv])
+
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts inspect", add_help=False)
+    parser.add_argument("skill_id", nargs="?")
+    parser.add_argument("--store-dir", default=None)
+    parser.add_argument("--sandbox", default=None)
+    parser.add_argument("--version", type=int, default=None)
+    parser.add_argument("--json", action="store_true")
+    try:
+        args, unknown = parser.parse_known_args(argv)
+    except SystemExit:
+        return _dispatch_smartscripts(["inspect", *argv])
+
+    if unknown or not args.skill_id or args.version is not None:
+        return _dispatch_smartscripts(["inspect", *argv])
+
+    skill_id = str(args.skill_id)
+    if args.store_dir is not None:
+        resolved_store_dir = str(args.store_dir)
+    elif args.sandbox is not None:
+        resolved_store_dir = str(Path(args.sandbox) / ".ops" / "smartscripts")
+    else:
+        resolved_store_dir = _DEFAULT_STORE_DIR
+
+    from fractalpus.smartscripts.runtime import SmartScriptStore
+
+    store = SmartScriptStore(resolved_store_dir)
+    try:
+        store.load_manifest(skill_id, version=args.version)
+        return _dispatch_smartscripts(["inspect", *argv])
+    except FileNotFoundError:
+        pass
+    except Exception:  # noqa: BLE001
+        return _dispatch_smartscripts(["inspect", *argv])
+
+    found = find_bundled_smartscript_pack(skill_id, sandbox=args.sandbox)
+    if found is None:
+        return _dispatch_smartscripts(["inspect", *argv])
+
+    pack_path, pack_data = found
+    resolved_skill_id = str(pack_data.get("id") or pack_data.get("skill_id") or skill_id)
+    resolved_name = str(pack_data.get("name") or skill_id)
+    stages = pack_data.get("stages", [])
+    payload: dict[str, Any] = {
+        "manifest": pack_data,
+        "manifest_path": str(pack_path),
+        "script_path": str(pack_path),
+        "pack_path": str(pack_path),
+        "skill_id": resolved_skill_id,
+        "name": resolved_name,
+        "source": "bundled_pack",
+        "stages": stages,
+        "integrity_ok": True,
+        "integrity_message": "bundled_pack",
+    }
+    if args.json:
+        envelope: dict[str, Any] = {
+            "schema": "fractalpus.ss.v1",
+            "verb": "inspect",
+            "ok": True,
+            "data": payload,
+            **payload,
+        }
+        print(json.dumps(envelope, indent=2, sort_keys=True, default=str))
+    else:
+        stage_count = len(stages) if isinstance(stages, list) else 0
+        print(
+            f"skill_id={resolved_skill_id} name={resolved_name} "
+            f"source=bundled_pack stages={stage_count} pack_path={pack_path}"
+        )
+    return 0
+
+
 def _dispatch_smartscripts_cli(forwarded: list[str]) -> int:
     args = list(forwarded or [])
     if not args or args[0] in {"-h", "--help"}:
@@ -839,6 +1010,8 @@ def _dispatch_smartscripts_cli(forwarded: list[str]) -> int:
 
     subcmd = args[0]
     rest = args[1:]
+    if subcmd in {"inspect", "info"}:
+        return _cmd_inspect_with_bundled_fallback(rest)
     if subcmd == "gc":
         return _cmd_gc(rest)
     if subcmd == "create":

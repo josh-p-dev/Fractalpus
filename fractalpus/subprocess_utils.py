@@ -23,6 +23,12 @@ WIN32_BELOW_NORMAL_PRIORITY_CLASS: int = int(
 WIN32_CREATE_NO_WINDOW: int = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
 WIN32_DETACHED_PROCESS: int = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
 WIN32_CREATE_NEW_CONSOLE: int = int(getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010))
+WIN32_CREATE_NEW_PROCESS_GROUP: int = int(
+    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+)
+WIN32_CREATE_BREAKAWAY_FROM_JOB: int = int(
+    getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+)
 
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _POWERSHELL_EXES: frozenset[str] = frozenset(
@@ -149,6 +155,98 @@ def windows_silent_subprocess_kwargs(
             kwargs["startupinfo"] = si
         return kwargs
     return {"creationflags": int(creationflags)} if creationflags else {}
+
+
+def windows_detached_subprocess_kwargs(
+    creationflags: int = 0,
+    *,
+    platform: str | None = None,
+    below_normal: bool | None = None,
+    breakaway_from_job: bool = True,
+) -> dict[str, Any]:
+    """Return subprocess keyword arguments for spawning detached windowless processes.
+
+    On Windows, strips ``DETACHED_PROCESS`` and ``CREATE_NEW_CONSOLE`` and sets
+    ``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`` (plus
+    ``CREATE_BREAKAWAY_FROM_JOB`` when ``breakaway_from_job`` is True and
+    ``BELOW_NORMAL_PRIORITY_CLASS`` when ``_resolve_below_normal(below_normal)``
+    is True), along with a hidden ``STARTUPINFO`` when available.
+    """
+    target_platform = platform if platform is not None else sys.platform
+    if target_platform == "win32":
+        flags = (
+            int(creationflags) & ~(WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_CONSOLE)
+        ) | (WIN32_CREATE_NO_WINDOW | WIN32_CREATE_NEW_PROCESS_GROUP)
+        if breakaway_from_job:
+            flags |= WIN32_CREATE_BREAKAWAY_FROM_JOB
+        if _resolve_below_normal(below_normal):
+            flags |= WIN32_BELOW_NORMAL_PRIORITY_CLASS
+        kwargs: dict[str, Any] = {"creationflags": flags}
+        if hasattr(subprocess, "STARTUPINFO"):
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+            si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+            kwargs["startupinfo"] = si
+        return kwargs
+    return {"creationflags": int(creationflags)} if creationflags else {}
+
+
+def spawn_detached_subprocess(
+    args: Sequence[str],
+    *,
+    platform: str | None = None,
+    below_normal: bool | None = None,
+    breakaway_from_job: bool = True,
+    **popen_kwargs: Any,
+) -> subprocess.Popen[Any]:
+    """Spawn a detached windowless subprocess, retrying once without job breakaway on Windows."""
+    cmd = list(args)
+    if not cmd:
+        raise ValueError("args must be a non-empty command sequence")
+
+    target_platform = platform if platform is not None else sys.platform
+    base_flags = int(popen_kwargs.pop("creationflags", 0))
+    caller_startupinfo = popen_kwargs.pop("startupinfo", None)
+
+    detached_kwargs = windows_detached_subprocess_kwargs(
+        base_flags,
+        platform=target_platform,
+        below_normal=below_normal,
+        breakaway_from_job=breakaway_from_job,
+    )
+    if caller_startupinfo is not None:
+        detached_kwargs["startupinfo"] = caller_startupinfo
+    if target_platform != "win32":
+        popen_kwargs.setdefault("start_new_session", True)
+
+    try:
+        if target_platform == "win32":
+            detached_flags = int(detached_kwargs.pop("creationflags", 0)) | WIN32_CREATE_NO_WINDOW
+            return subprocess.Popen(
+                cmd,
+                creationflags=detached_flags,
+                **detached_kwargs,
+                **popen_kwargs,
+            )
+        return subprocess.Popen(cmd, **detached_kwargs, **popen_kwargs)  # windows-no-window: allow (non-win32-branch)
+    except (PermissionError, OSError):
+        if target_platform == "win32" and breakaway_from_job:
+            fallback_kwargs = windows_detached_subprocess_kwargs(
+                base_flags,
+                platform=target_platform,
+                below_normal=below_normal,
+                breakaway_from_job=False,
+            )
+            if caller_startupinfo is not None:
+                fallback_kwargs["startupinfo"] = caller_startupinfo
+            fallback_flags = int(fallback_kwargs.pop("creationflags", 0)) | WIN32_CREATE_NO_WINDOW
+            return subprocess.Popen(
+                cmd,
+                creationflags=fallback_flags,
+                **fallback_kwargs,
+                **popen_kwargs,
+            )
+        raise
 
 
 def windows_pythonw_executable(
@@ -711,7 +809,9 @@ def audit_managed_subprocess_handles(
 
 __all__ = [
     "WIN32_BELOW_NORMAL_PRIORITY_CLASS",
+    "WIN32_CREATE_BREAKAWAY_FROM_JOB",
     "WIN32_CREATE_NEW_CONSOLE",
+    "WIN32_CREATE_NEW_PROCESS_GROUP",
     "WIN32_CREATE_NO_WINDOW",
     "WIN32_DETACHED_PROCESS",
     "ManagedSubprocess",
@@ -722,9 +822,11 @@ __all__ = [
     "popen_host_polite",
     "resolve_windowless_executable",
     "resolve_windowless_fractalpus_cli_cmd",
+    "spawn_detached_subprocess",
     "spawn_managed_subprocess",
     "track_managed_subprocess_pid",
     "validate_exact_numeric_pid",
+    "windows_detached_subprocess_kwargs",
     "windows_pythonw_executable",
     "windows_silent_subprocess_kwargs",
 ]

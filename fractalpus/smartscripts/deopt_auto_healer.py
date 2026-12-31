@@ -13,7 +13,9 @@ Refuses unsafe/unknown causes and tracked-file mutations fail-closed.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,8 +64,65 @@ SAFE_REPAIR_CAUSES: frozenset[str] = frozenset(
 
 _EPHEMERAL_DIR_PREFIXES: tuple[str, ...] = (".ops/",)
 _EPHEMERAL_FILENAMES: frozenset[str] = frozenset({"DONE.json"})
+_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"']+")
+_POSIX_HOME_PATH_RE = re.compile(r"/(?:Users|home|root)/[^\s\"']+")
 
 ShadowChecker = Callable[[str, Path], tuple[bool, dict[str, Any]]]
+
+
+def scrub_machine_paths_from_slug(raw_slug: str) -> str:
+    """Scrub Windows drive prefixes and POSIX home paths from a SmartScript slug."""
+    cleaned = _WIN_PATH_RE.sub("local-path", str(raw_slug or ""))
+    cleaned = _POSIX_HOME_PATH_RE.sub("local-path", cleaned)
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", cleaned).strip("-._")
+    return cleaned or "unnamed-skill"
+
+
+def compute_recommended_timeout_s(
+    steps: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+    *,
+    base_timeout_s: float = 15.0,
+) -> float:
+    """Compute a bounded ``recommended_timeout_s`` from step definitions using ``enumerate(steps)``."""
+    total = float(base_timeout_s)
+    if steps:
+        for step_idx, step in enumerate(steps):
+            _idx = step.get("step_index", step_idx)
+            step_t = step.get("timeout_s") or step.get("timeout_sec")
+            if isinstance(step_t, (int, float)) and not isinstance(step_t, bool) and step_t > 0:
+                total += float(step_t)
+            else:
+                total += 5.0
+            _ = _idx
+    return round(min(max(total, 5.0), 600.0), 3)
+
+
+def dedup_pending_pre_invocation_notices(
+    notices: list[dict[str, Any]],
+    *,
+    ttl_seconds: float = 300.0,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Drop expired notices (TTL) and deduplicate repeated notice keys."""
+    now = float(time.time() if now_ts is None else now_ts)
+    seen: set[str] = set()
+    kept: list[dict[str, Any]] = []
+    for notice in notices:
+        if not isinstance(notice, dict):
+            continue
+        ts = notice.get("ts") or notice.get("created_ts")
+        if (
+            isinstance(ts, (int, float))
+            and not isinstance(ts, bool)
+            and (now - float(ts)) > ttl_seconds
+        ):
+            continue
+        key = str(notice.get("key") or notice.get("notice_id") or notice.get("message") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        kept.append(notice)
+    return kept
 
 
 @dataclass(frozen=True)
@@ -126,6 +185,8 @@ class AutoHealOutcome:
     shadow_details: dict[str, Any] = field(default_factory=dict)
     receipt_path: str | None = None
     error: str = ""
+    health_state: str = "unknown"
+    recommended_timeout_s: float = 15.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,6 +194,8 @@ class AutoHealOutcome:
             "healed": self.healed,
             "promoted": self.promoted,
             "status": self.status,
+            "health_state": self.health_state if self.health_state != "unknown" else ("healthy" if self.healed else self.status),
+            "recommended_timeout_s": self.recommended_timeout_s,
             "diagnosis": self.diagnosis.to_dict(),
             "repair_plan": self.repair_plan.to_dict() if self.repair_plan else None,
             "shadow_verified": self.shadow_verified,
@@ -678,6 +741,9 @@ def promote_smartscript_active(
                 "event": "smartscript.auto_healed",
                 "skill_id": skill_id,
                 "ts_utc": now,
+                "exit_code": 0,
+                "status": "healed",
+                "health_state": "healthy",
                 "cause_class": diagnosis.cause_class,
                 "deopt_code": diagnosis.deopt_code,
                 "artifacts_repaired": list(diagnosis.artifacts),

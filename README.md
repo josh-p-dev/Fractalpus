@@ -50,8 +50,8 @@ repository:
 
 1. Install the latest Fractalpus release wheel (Python 3.10+, zero dependencies).
 2. Run `fractalpus install --mode copy` to install the plugin and slash commands.
-3. Walk me through `fractalpus init --interactive` so I can choose my autonomy
-   profile and feature toggles.
+3. Ask me 3 quick questions about my autonomy profile and feature toggles, then
+   run `fractalpus init` non-interactively with my choices.
 4. Run `fractalpus doctor` and confirm everything is healthy.
 
 Once setup is verified, stop and tell me I am ready to run Step 2.

@@ -518,8 +518,390 @@ def cmd_atomic_rotate(args: argparse.Namespace) -> int:
     return rc
 
 
+def run_shift_rotate(
+    *,
+    role_key: str = "",
+    from_cid: str = "",
+    new_cid: str = "",
+    repo_root: str = "",
+    shifts_dir: str = "",
+    no_notify: bool = False,
+    no_retire: bool = False,
+    recursive: bool = False,
+    archive: bool = True,
+    dry_run: bool = False,
+    level: str = "",
+    role: str = "",
+    slot: str = "",
+    title: str = "",
+    brief_file: str = "",
+    brief: str = "",
+    model: str = "",
+    project_id: str = "",
+    prefix: str = "[SHIFT-ENDED]",
+    force: bool = False,
+    live_cids: set[str] | list[str] | tuple[str, ...] | None = None,
+    launch_fn: Callable[..., dict[str, Any]] | None = None,
+    retire_fn: Callable[..., dict[str, Any]] | None = None,
+    hygiene_fn: Callable[..., dict[str, Any]] | None = None,
+    notify_fn: Callable[[str, str], dict[str, Any]] | None = None,
+    org_bus_mod: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """Atomically rotate a logical shift role (``@l0``, ``@cos-1``, etc.).
+
+    Steps:
+      (a) Rebind ``@role`` directory alias to ``new_cid``.
+      (b) Rewrite both ``parent_conversation_id`` and ``parent_cid`` across
+          ``shifts/active/*.json``, ``shifts/*.json``, and ``runs/*/pcp_card.json``
+          (clearing both on the new L0 card when rotating ``@l0``).
+      (c) & (d) Run shift hygiene (prune stale/orphaned active zombies & compact
+          retired / ``level=unknown`` historical records) while preserving live
+          conversations and live ``@role`` directory CIDs.
+      (e) Optionally notify live children and archive predecessor non-recursively.
+    """
+    import pathlib
+
+    from fractalpus.bus.rebind import rewrite_parent_references
+    from fractalpus.bus.tidy import run_shift_hygiene
+    from fractalpus.comms.directory import load_directory, rebind_logical_role
+
+    norm_role_key = str(role_key or "").strip()
+    if norm_role_key and not norm_role_key.startswith("@"):
+        norm_role_key = f"@{norm_role_key}"
+
+    effective_repo = (
+        pathlib.Path(repo_root).resolve()
+        if str(repo_root or "").strip()
+        else pathlib.Path.cwd().resolve()
+    )
+    ops_dir = (
+        effective_repo / ".ops"
+        if str(repo_root or "").strip()
+        else (
+            pathlib.Path(shifts_dir).resolve().parent
+            if str(shifts_dir or "").strip()
+            else (effective_repo / ".ops")
+        )
+    )
+
+    cleaned_from = str(from_cid or "").strip()
+    if not cleaned_from and norm_role_key:
+        snap = load_directory(ops_dir=ops_dir)
+        entry = (
+            snap.get("entries", {}).get(norm_role_key)
+            if isinstance(snap, dict) and isinstance(snap.get("entries"), dict)
+            else None
+        )
+        if isinstance(entry, dict):
+            cleaned_from = str(entry.get("conversation_id") or entry.get("cid") or "").strip()
+
+    if not cleaned_from:
+        return (
+            {
+                "ok": False,
+                "action": "shift_rotate",
+                "error": "Provide --from-cid (or a bound --role-key) to rotate.",
+            },
+            2,
+        )
+
+    cleaned_new = str(new_cid or "").strip()
+    if cleaned_new and cleaned_new == cleaned_from:
+        return (
+            {
+                "ok": False,
+                "action": "shift_rotate",
+                "error": "--new-cid must be distinct from --from-cid.",
+            },
+            2,
+        )
+
+    norm_level = str(level or "").strip().upper()
+    if not norm_level:
+        norm_level = "L0" if norm_role_key.lower() == "@l0" else "L1"
+
+    steps: list[dict[str, Any]] = []
+
+    # Step 0: Launch successor if --new-cid omitted
+    if cleaned_new:
+        steps.append(
+            {
+                "step": "launch",
+                "status": "skipped",
+                "reason": "explicit_new_cid_provided",
+                "conversation_id": cleaned_new,
+            }
+        )
+    elif dry_run:
+        cleaned_new = f"dry-run-successor-{cleaned_from[:8]}"
+        steps.append(
+            {
+                "step": "launch",
+                "status": "planned",
+                "dry_run": True,
+                "level": norm_level,
+                "role": role or norm_role_key,
+                "slot": slot or f"{norm_level.lower()}-rotated",
+                "conversation_id": cleaned_new,
+            }
+        )
+    else:
+        ob = resolve_org_bus(org_bus_mod)
+        launcher = launch_fn or _default_launch_successor
+        launch_res = launcher(
+            ob=ob,
+            level=norm_level,
+            role=role,
+            slot=slot,
+            title=title,
+            brief_file=brief_file,
+            brief=brief,
+            model=model,
+            repo_root=str(effective_repo),
+            shifts_dir=shifts_dir,
+            from_cid=cleaned_from,
+            project_id=project_id,
+        )
+        cleaned_new = str(launch_res.get("conversation_id") or "").strip()
+        steps.append(
+            {
+                "step": "launch",
+                "status": "ok" if launch_res.get("ok") else "failed",
+                **launch_res,
+            }
+        )
+        if not launch_res.get("ok") or not cleaned_new:
+            return (
+                {
+                    "ok": False,
+                    "action": "shift_rotate",
+                    "dry_run": False,
+                    "role_key": norm_role_key,
+                    "from_cid": cleaned_from,
+                    "new_cid": cleaned_new,
+                    "error": "Successor launch failed; aborted before directory rebind/retire.",
+                    "steps": steps,
+                },
+                1,
+            )
+
+    # Step (a): Rebind @role directory alias
+    rebind_dir_res: dict[str, Any] = {"status": "skipped", "role_key": norm_role_key}
+    if norm_role_key:
+        if dry_run:
+            rebind_dir_res = {
+                "status": "planned",
+                "dry_run": True,
+                "role_key": norm_role_key,
+                "from_cid": cleaned_from,
+                "new_cid": cleaned_new,
+            }
+        else:
+            try:
+                entry = rebind_logical_role(
+                    norm_role_key,
+                    cleaned_new,
+                    old_cid=cleaned_from,
+                    slot=(slot or None),
+                    force=force,
+                    ops_dir=ops_dir,
+                )
+                rebind_dir_res = {
+                    "status": "ok",
+                    "role_key": norm_role_key,
+                    "from_cid": cleaned_from,
+                    "new_cid": cleaned_new,
+                    "rotation_seq": entry.get("rotation_seq"),
+                    "entry": entry,
+                }
+            except ValueError as exc:
+                steps.append({"step": "rebind_directory", "status": "failed", "error": str(exc)})
+                return (
+                    {
+                        "ok": False,
+                        "action": "shift_rotate",
+                        "dry_run": False,
+                        "role_key": norm_role_key,
+                        "from_cid": cleaned_from,
+                        "new_cid": cleaned_new,
+                        "error": f"Directory rebind failed: {exc}",
+                        "steps": steps,
+                    },
+                    2,
+                )
+    steps.append({"step": "rebind_directory", **rebind_dir_res})
+
+    # Step (b): Rewrite parent_conversation_id & parent_cid across shifts & runs
+    parent_rewrite = rewrite_parent_references(
+        from_cid=cleaned_from,
+        new_cid=cleaned_new,
+        role_key=norm_role_key,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        dry_run=dry_run,
+    )
+    steps.append(
+        {
+            "step": "rewrite_parent_references",
+            "status": "planned" if dry_run else ("ok" if parent_rewrite.get("ok") else "failed"),
+            "rewritten_count": parent_rewrite.get("rewritten_count", 0),
+            "cleared_new_l0_count": len(parent_rewrite.get("cleared_new_l0_cards") or []),
+            "detail": parent_rewrite,
+        }
+    )
+
+    # Step (e-1): Optionally notify live children
+    notifications: list[dict[str, Any]] = []
+    if no_notify:
+        steps.append({"step": "notify", "status": "skipped", "reason": "no_notify_flag"})
+    else:
+        child_cids: list[str] = []
+        seen_children: set[str] = set()
+        for rec in parent_rewrite.get("rewritten") or []:
+            ccid = str(rec.get("cid") or "").strip()
+            if ccid and ccid not in {cleaned_from, cleaned_new} and ccid not in seen_children:
+                seen_children.add(ccid)
+                child_cids.append(ccid)
+        if dry_run:
+            steps.append(
+                {
+                    "step": "notify",
+                    "status": "planned",
+                    "dry_run": True,
+                    "target_cids": child_cids,
+                }
+            )
+        else:
+            sender = notify_fn
+            if sender is None:
+                try:
+                    ob = resolve_org_bus(org_bus_mod)
+                    sender = getattr(ob, "send_conversation_message", None)
+                except Exception:  # noqa: BLE001
+                    sender = None
+            msg = (
+                f"[SHIFT-ROTATE] Parent {norm_role_key or 'coordinator'} rotated "
+                f"from {cleaned_from} to {cleaned_new}. Report future updates to {cleaned_new}."
+            )
+            for ccid in child_cids:
+                if not callable(sender):
+                    notifications.append({"cid": ccid, "sent": False, "error": "send_unavailable"})
+                    continue
+                try:
+                    receipt = sender(ccid, msg)
+                    notifications.append({"cid": ccid, "sent": True, "receipt": receipt})
+                except Exception as exc:  # noqa: BLE001
+                    notifications.append({"cid": ccid, "sent": False, "error": str(exc)})
+            steps.append(
+                {
+                    "step": "notify",
+                    "status": "ok",
+                    "notified_count": sum(1 for n in notifications if n.get("sent")),
+                    "notifications": notifications,
+                }
+            )
+
+    # Steps (c) & (d): Shift hygiene (prune stale active zombies & compact root shifts)
+    hygiene_runner = hygiene_fn or run_shift_hygiene
+    hygiene_res = hygiene_runner(
+        repo_root=repo_root,
+        shifts_dir=shifts_dir,
+        dry_run=dry_run,
+        live_cids=live_cids,
+        preserve_cids={cleaned_new},
+        org_bus_mod=org_bus_mod,
+    )
+    steps.append(
+        {
+            "step": "hygiene",
+            "status": "planned" if dry_run else ("ok" if hygiene_res.get("ok") else "failed"),
+            "pruned_active_count": hygiene_res.get("pruned_active_count", 0),
+            "archived_root_count": hygiene_res.get("archived_root_count", 0),
+            "pruned_sidecars_count": hygiene_res.get("pruned_sidecars_count", 0),
+            "detail": hygiene_res,
+        }
+    )
+
+    # Step (e-2): Optionally retire predecessor non-recursively by default
+    retire_res: dict[str, Any] = {}
+    if no_retire:
+        retire_res = {
+            "status": "skipped",
+            "reason": "no_retire_flag",
+            "conversation_id": cleaned_from,
+            "recursive": False,
+        }
+        steps.append({"step": "retire", **retire_res})
+    elif dry_run:
+        retire_res = {
+            "status": "planned",
+            "dry_run": True,
+            "conversation_id": cleaned_from,
+            "recursive": bool(recursive),
+            "archive": bool(archive),
+            "prefix": prefix,
+        }
+        steps.append({"step": "retire", **retire_res})
+    else:
+        retirer = retire_fn or _default_retire_old
+        retire_res = retirer(
+            from_cid=cleaned_from,
+            archive=bool(archive),
+            recursive=bool(recursive),
+            prefix=prefix,
+            shifts_dir=shifts_dir,
+            repo_root=repo_root,
+            dry_run=False,
+        )
+        steps.append(
+            {
+                "step": "retire",
+                "status": "ok" if retire_res.get("ok") else "failed",
+                **retire_res,
+            }
+        )
+        if not retire_res.get("ok"):
+            return (
+                {
+                    "ok": False,
+                    "action": "shift_rotate",
+                    "dry_run": False,
+                    "role_key": norm_role_key,
+                    "from_cid": cleaned_from,
+                    "new_cid": cleaned_new,
+                    "error": "Predecessor retire failed after directory rebind and parent rewrite.",
+                    "rebind_directory": rebind_dir_res,
+                    "parent_rewrite": parent_rewrite,
+                    "hygiene": hygiene_res,
+                    "notifications": notifications,
+                    "retire": retire_res,
+                    "steps": steps,
+                },
+                1,
+            )
+
+    payload = {
+        "ok": True,
+        "action": "shift_rotate",
+        "dry_run": bool(dry_run),
+        "role_key": norm_role_key,
+        "from_cid": cleaned_from,
+        "new_cid": cleaned_new,
+        "recursive": bool(recursive),
+        "archive": bool(archive),
+        "rebind_directory": rebind_dir_res,
+        "parent_rewrite": parent_rewrite,
+        "hygiene": hygiene_res,
+        "notifications": notifications,
+        "retire": retire_res,
+        "steps": steps,
+    }
+    return payload, 0
+
+
 __all__ = [
     "VALID_ATOMIC_TRIGGERS",
     "cmd_atomic_rotate",
     "run_atomic_rotate",
+    "run_shift_rotate",
 ]

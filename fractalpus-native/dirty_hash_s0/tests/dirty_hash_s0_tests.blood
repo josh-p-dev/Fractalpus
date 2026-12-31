@@ -23,3 +23,90 @@ pub fn test_dirty_hash_s0_tests_cli_entrypoint() {
         assert(code == 0u8)
     }
 }
+
+test "test_dirty_hash_identical_and_empty_frames" {
+    let empty_resp = compute_delta(DeltaRequest {
+        previous: Vec<TileDigest>.new(),
+        current: Vec<TileDigest>.new(),
+    })
+    assert(empty_resp.ok)
+    assert(empty_resp.total_prev == 0u64)
+    assert(empty_resp.total_curr == 0u64)
+    assert(empty_resp.changed_count == 0u64)
+    assert(empty_resp.unchanged_count == 0u64)
+    assert(empty_resp.dirty_ratio == 0.0f64)
+
+    let prev = Vec<TileDigest>.new()
+    prev.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "h0" })
+    prev.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "h1" })
+    let curr = Vec<TileDigest>.new()
+    curr.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "h0" })
+    curr.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "h1" })
+
+    let same = compute_delta(DeltaRequest { previous: prev, current: curr })
+    assert(same.ok)
+    assert(same.unchanged_count == 2u64)
+    assert(same.changed_count == 0u64)
+    assert(same.dirty_ratio == 0.0f64)
+}
+
+test "test_dirty_hash_all_added_and_all_removed" {
+    let curr = Vec<TileDigest>.new()
+    curr.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "a1" })
+    curr.push(TileDigest { tile_id: "0:1", x: 0i64, y: 1i64, digest: "a2" })
+    let added = compute_delta(DeltaRequest {
+        previous: Vec<TileDigest>.new(),
+        current: curr,
+    })
+    assert(added.changed_count == 2u64)
+    assert(added.unchanged_count == 0u64)
+    assert(added.dirty_ratio == 1.0f64)
+    assert(added.dirty[0].change == "added")
+    assert(added.dirty[1].change == "added")
+
+    let prev = Vec<TileDigest>.new()
+    prev.push(TileDigest { tile_id: "9:9", x: 9i64, y: 9i64, digest: "r1" })
+    let removed = compute_delta(DeltaRequest {
+        previous: prev,
+        current: Vec<TileDigest>.new(),
+    })
+    assert(removed.changed_count == 1u64)
+    assert(removed.dirty_ratio == 1.0f64)
+    assert(removed.dirty[0].change == "removed")
+    assert(removed.dirty[0].prev_digest == "r1")
+    assert(removed.dirty[0].curr_digest == "")
+}
+
+test "test_dirty_hash_deterministic_repeat_and_unknown_cli" {
+    let p1 = Vec<TileDigest>.new()
+    p1.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "same" })
+    p1.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "old" })
+    let c1 = Vec<TileDigest>.new()
+    c1.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "same" })
+    c1.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "new" })
+    c1.push(TileDigest { tile_id: "2:0", x: 2i64, y: 0i64, digest: "add" })
+    let r1 = compute_delta(DeltaRequest { previous: p1, current: c1 })
+
+    let p2 = Vec<TileDigest>.new()
+    p2.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "same" })
+    p2.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "old" })
+    let c2 = Vec<TileDigest>.new()
+    c2.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "same" })
+    c2.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "new" })
+    c2.push(TileDigest { tile_id: "2:0", x: 2i64, y: 0i64, digest: "add" })
+    let r2 = compute_delta(DeltaRequest { previous: p2, current: c2 })
+
+    assert(r1.changed_count == r2.changed_count)
+    assert(r1.unchanged_count == r2.unchanged_count)
+    assert(r1.dirty_ratio == r2.dirty_ratio)
+    assert(r1.dirty[0].tile_id == r2.dirty[0].tile_id)
+    assert(r1.dirty[0].change == "modified")
+    assert(r1.dirty[1].change == "added")
+
+    let bad = Vec<str>.new()
+    bad.push("unknown-op")
+    provide { std.sys.Stdio.Capture } {
+        let code = dirty_hash_s0.run_cli_args(bad.view_of())
+        assert(code == 1u8)
+    }
+}

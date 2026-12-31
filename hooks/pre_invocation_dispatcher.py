@@ -209,6 +209,11 @@ def _load_pre_invocation_cells_package() -> Any:
 
 
 _FENCED_CODE_BLOCK_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_CODE_FILENAME_RE = re.compile(
+    r"(?<![a-zA-Z0-9_])[a-zA-Z0-9_./\\-]+\.(?:py|tsx?|jsx?|rs|blood|go|json|ya?ml|toml|md)\b",
+    re.IGNORECASE,
+)
 _MARKDOWN_BLOCKQUOTE_RE = re.compile(r"(?m)^\s*>.*$")
 _QUOTED_GUI_SURFACE_RE = re.compile(
     r"""(["'])(?:desktop|browser|window|screen|ui|gui|tab)s?\1""",
@@ -217,8 +222,10 @@ _QUOTED_GUI_SURFACE_RE = re.compile(
 
 
 def _sanitize_ghost_hands_prompt_text(text: str) -> str:
-    """Strip non-intent prose (fenced code, blockquotes, quoted GUI literals) before intent detection."""
+    """Strip non-intent prose (fenced/inline code, filenames, blockquotes, quoted GUI literals)."""
     cleaned = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+    cleaned = _CODE_FILENAME_RE.sub(" ", cleaned)
     cleaned = _MARKDOWN_BLOCKQUOTE_RE.sub(" ", cleaned)
     cleaned = _QUOTED_GUI_SURFACE_RE.sub(" ", cleaned)
     try:

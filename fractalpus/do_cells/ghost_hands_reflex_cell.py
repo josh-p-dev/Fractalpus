@@ -14,20 +14,69 @@ CELL_META: dict[str, Any] = {
     "priority": 90,
 }
 
+_CODE_FILENAME_RE = re.compile(
+    r"(?<![a-zA-Z0-9_])[a-zA-Z0-9_./\\-]+\.(?:py|tsx?|jsx?|rs|blood|go|md|json|ya?ml|toml)\b",
+    re.IGNORECASE,
+)
+
 _GH_DESKTOP_APP_RE = re.compile(
     r"\b(?:"
-    r"audacity|ableton|fl\s*studio|logic\s+pro|reaper|pro\s*tools|garageband|cubase|obs\s+studio|daw|"
+    r"audacity|ableton|fl\s*studio|logic\s+pro|pro\s*tools|garageband|cubase|obs\s+studio|daw|"
     r"blender|maya|cinema\s*4d|houdini|unreal\s+engine|unity\s+editor|godot|"
     r"autocad|solidworks|fusion\s*360|freecad|"
-    r"photoshop|illustrator|figma|sketch|gimp|inkscape|krita|"
+    r"photoshop|illustrator|figma|gimp|inkscape|krita|"
     r"premiere|after\s+effects|davinci\s+resolve|final\s+cut|canva|lightroom|"
-    r"excel|powerpoint|libreoffice|notepad|calculator|paint|"
-    r"file\s+explorer|finder|task\s+manager|control\s+panel|system\s+settings|"
+    r"excel|powerpoint|libreoffice|notepad|"
+    r"file\s+explorer|task\s+manager|control\s+panel|system\s+settings|"
     r"desktop\s+apps?|native\s+apps?|gui\s+apps?|window\s+layout|virtual\s+desktop|hdesk|"
     r"watchable\s+(?:pip|preview|desktop)|real\s+mouse|mouse\s+and\s+keyboard|"
     r"uia\s+tree|accessibility\s+tree"
     r")\b",
     re.IGNORECASE,
+)
+
+_REAPER_WORD_RE = re.compile(r"\breaper\b", re.IGNORECASE)
+_REAPER_SYSTEMS_CTX_RE = re.compile(
+    r"\b(?:"
+    r"disk[-\s]?hygiene|disk[-\s]?reaper|hygiene|orphan|zombie|process|scratch|"
+    r"worktree|reap\s+stale|stale|autopilot|gc|cleanup|prune|daemon|memory|cache|tmp"
+    r")\b",
+    re.IGNORECASE,
+)
+_REAPER_DAW_CUE_RE = re.compile(
+    r"\b(?:"
+    r"daw|audio|tracks?|midi|mix(?:ing)?|master(?:ing)?|stems?|score|orchestral|"
+    r"synth|vst|plugin|fx|render|export|record(?:ing)?|reascript|cockos|"
+    r"open|launch|gui|window|timeline|project|session|rpp"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_DESKTOP_SPECS: tuple[tuple[str, re.Pattern[str], re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "sketch",
+        re.compile(r"\bsketch\b", re.IGNORECASE),
+        re.compile(r"\b(?:sketch\s+out|rough\s+sketch|quick\s+sketch|initial\s+sketch)\b", re.IGNORECASE),
+        re.compile(r"\b(?:open|launch|app|design|ui|canvas|vector|artboard|draw|in\s+sketch|figma|gui|window)\b", re.IGNORECASE),
+    ),
+    (
+        "paint",
+        re.compile(r"\bpaint\b", re.IGNORECASE),
+        re.compile(r"\b(?:coat\s+of\s+paint|fresh\s+paint|paint\s+a\s+picture|paint\s+the\s+town)\b", re.IGNORECASE),
+        re.compile(r"\b(?:open|launch|draw|in\s+paint|ms\s*paint|app|canvas|image|pixel|brush|gui|window)\b", re.IGNORECASE),
+    ),
+    (
+        "finder",
+        re.compile(r"\bfinder\b", re.IGNORECASE),
+        re.compile(r"\b(?:path|bug|root|dup(?:licate)?|dead\s+code|symbol|file)\s+finder\b", re.IGNORECASE),
+        re.compile(r"\b(?:open|launch|in\s+finder|mac(?:os)?\s+finder|finder\s+window|app|gui|window|folder|(?:reveal|show)\s+in\s+finder)\b", re.IGNORECASE),
+    ),
+    (
+        "calculator",
+        re.compile(r"\bcalculator\b", re.IGNORECASE),
+        re.compile(r"\b(?:cost|hash|risk|score|roi|size|token|price|budget|eta)\s+calculator\b", re.IGNORECASE),
+        re.compile(r"\b(?:open|launch|in\s+calculator|windows\s+calculator|app|gui|window|desktop)\b", re.IGNORECASE),
+    ),
 )
 
 _GH_DESKTOP_ACTION_RE = re.compile(
@@ -46,7 +95,7 @@ _GH_BROWSER_RE = re.compile(
     r"screenshot(?:s|ted|ting)?|record(?:s|ed|ing)?|hover(?:s|ed|ing)?|"
     r"scroll(?:s|ed|ing)?|smoke[-\s]?test(?:s|ed|ing)?)"
     r"(?:\s+[a-z0-9_'\".:/-]+){0,4}\s+browser|"
-    r"chrome|chromium|edge|firefox|safari|"
+    r"chrome|chromium|microsoft\s+edge|msedge|firefox|safari|"
     r"web\s*app|webapp|website|webpage|frontend|landing\s+page|"
     r"mobile\s+(?:view|viewport|layout)|on\s+mobile|tablet\s+(?:view|viewport|layout)|"
     r"responsive\s+(?:layout|design|check)|viewport|devtools|console\s+errors|"
@@ -61,7 +110,48 @@ _GH_BROWSER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EDGE_NON_BROWSER_RE = re.compile(
+    r"\b(?:edge[-\s]cases?|graph\s+edges?|symbol\s+edges?|cutting[-\s]edge|bleeding[-\s]edge|edge\s+nodes?|edge\s+rout(?:er|ing))\b",
+    re.IGNORECASE,
+)
+_EDGE_WORD_RE = re.compile(r"\bedge\b", re.IGNORECASE)
+_EDGE_BROWSER_CTX_RE = re.compile(
+    r"\b(?:browser|tabs?|window|open|launch|click|navigate|url|https?|localhost|web|site|page|(?:test\s+)?in\s+edge)\b",
+    re.IGNORECASE,
+)
+
 _GH_VALID_SURFACES = frozenset({"desktop", "browser", "hybrid"})
+
+
+def _strip_code_filenames(text: str) -> str:
+    return _CODE_FILENAME_RE.sub(" ", text)
+
+
+def _match_reaper_daw(text: str) -> str | None:
+    if not _REAPER_WORD_RE.search(text):
+        return None
+    if _REAPER_SYSTEMS_CTX_RE.search(text):
+        return None
+    if _REAPER_DAW_CUE_RE.search(text):
+        return "reaper"
+    return None
+
+
+def _match_ambiguous_desktop_app(text: str) -> str | None:
+    for term, word_re, reject_re, cue_re in _AMBIGUOUS_DESKTOP_SPECS:
+        if not word_re.search(text):
+            continue
+        scrubbed = reject_re.sub(" ", text)
+        if word_re.search(scrubbed) and cue_re.search(scrubbed):
+            return term
+    return None
+
+
+def _match_edge_browser(text: str) -> str | None:
+    scrubbed = _EDGE_NON_BROWSER_RE.sub(" ", text)
+    if _EDGE_WORD_RE.search(scrubbed) and _EDGE_BROWSER_CTX_RE.search(scrubbed):
+        return "edge"
+    return None
 
 
 def _format_ghost_hands_hint(surface: str) -> str:
@@ -80,23 +170,33 @@ def classify_ghost_hands_intent(
     """Classify GUI/desktop/creative/visual-QA intent via S0 regex and optional S1 hook."""
     cleaned = text.strip() if isinstance(text, str) else ""
     if cleaned:
+        matchable = _strip_code_filenames(cleaned)
         desktop_reasons: list[str] = []
-        app_match = _GH_DESKTOP_APP_RE.search(cleaned)
+        app_match = _GH_DESKTOP_APP_RE.search(matchable)
         if app_match:
             desktop_reasons.append(f"desktop_term:{app_match.group(0).lower()}")
-        action_match = _GH_DESKTOP_ACTION_RE.search(cleaned)
+        else:
+            reaper_match = _match_reaper_daw(matchable)
+            if reaper_match:
+                desktop_reasons.append(f"desktop_term:{reaper_match}")
+            else:
+                ambig_match = _match_ambiguous_desktop_app(matchable)
+                if ambig_match:
+                    desktop_reasons.append(f"desktop_term:{ambig_match}")
+        action_match = _GH_DESKTOP_ACTION_RE.search(matchable)
         if action_match:
             desktop_reasons.append(f"desktop_action:{action_match.group(0).lower()}")
 
-        browser_match = _GH_BROWSER_RE.search(cleaned)
+        browser_match = _GH_BROWSER_RE.search(matchable)
+        browser_term = browser_match.group(0).lower() if browser_match else _match_edge_browser(matchable)
         has_desktop = bool(desktop_reasons)
-        has_browser = browser_match is not None
+        has_browser = browser_term is not None
 
         if has_desktop or has_browser:
             if has_desktop and has_browser:
                 surface = "hybrid"
                 confidence = 0.95
-                reason = ",".join([*desktop_reasons, f"browser_term:{browser_match.group(0).lower()}"])
+                reason = ",".join([*desktop_reasons, f"browser_term:{browser_term}"])
             elif has_desktop:
                 surface = "desktop"
                 confidence = 0.92
@@ -104,7 +204,7 @@ def classify_ghost_hands_intent(
             else:
                 surface = "browser"
                 confidence = 0.92
-                reason = f"browser_term:{browser_match.group(0).lower()}"
+                reason = f"browser_term:{browser_term}"
             return {
                 "matched": True,
                 "surface": surface,

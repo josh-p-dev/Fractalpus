@@ -364,6 +364,7 @@ def discover_live_descendants_for_retire(
     queue: deque[str] = deque([clean_root])
     source_by_cid: dict[str, str] = {}
     parent_by_cid: dict[str, str] = {}
+    meta_by_cid: dict[str, tuple[str, list[str], str, bool]] = {}
     order: list[str] = []
 
     while queue:
@@ -423,32 +424,21 @@ def discover_live_descendants_for_retire(
             if not cascade_active and run_state in _RUNNING_STATES and not _has_verified_done_sentinel(card, title):
                 continue
 
+            archived = bool(ann.get("archived")) or bool(conv.get("archived"))
             visited.add(d_cid)
             queue.append(d_cid)
             source_by_cid[d_cid] = "both" if (in_card and in_cs) else ("shift_card" if in_card else "conversation_service")
             parent_by_cid[d_cid] = p_cid
+            meta_by_cid[d_cid] = (title, tags, level, archived)
             order.append(d_cid)
 
     results: list[dict[str, Any]] = []
     for d_cid in order:
         if d_cid in excludes:
             continue
-        card = cards_map.get(d_cid) if isinstance(cards_map.get(d_cid), dict) else {}
-        conv = cs_conv_by_cid.get(d_cid) if isinstance(cs_conv_by_cid.get(d_cid), dict) else {}
-        ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
-        if bool(ann.get("archived")) or bool(conv.get("archived")):
+        title, tags, level, archived = meta_by_cid[d_cid]
+        if archived:
             continue
-        title = str(ann.get("title") or conv.get("title") or card.get("title") or "").strip()
-        tags = []
-        seen_tags = set()
-        for raw_tags in (ann.get("tags"), conv.get("tags"), card.get("tags")):
-            if isinstance(raw_tags, list):
-                for t in raw_tags:
-                    t_str = str(t or "").strip()
-                    if t_str and t_str not in seen_tags:
-                        seen_tags.add(t_str)
-                        tags.append(t_str)
-        level = _infer_level(card, tags, title)
         results.append({
             "conversation_id": d_cid,
             "parent_cid": parent_by_cid[d_cid],

@@ -21,6 +21,7 @@ import hashlib
 import json
 import pathlib
 import threading
+import time
 from typing import Any, Mapping, Sequence
 
 from .file_lock import (
@@ -62,6 +63,7 @@ EFFECT_STATE_RANK: dict[str, int] = {
 }
 
 _WISDOM_APPEND_LOCK = threading.Lock()
+_LAST_S0_RECEIPTS: dict[str, dict[str, Any]] = {}
 
 __all__ = [
     "DECISION_EFFECT_STATES",
@@ -72,10 +74,17 @@ __all__ = [
     "WISDOM_STAGES",
     "WisdomPipeline",
     "WisdomScarReceipt",
+    "cluster_wisdom_items",
     "evaluate_effectiveness",
+    "get_last_s0_receipts",
     "recall_with_receipts",
     "record_stage",
 ]
+
+
+def get_last_s0_receipts() -> dict[str, dict[str, Any]]:
+    """Return a copy of the latest S0 bridge receipts recorded in this process."""
+    return {key: dict(val) for key, val in _LAST_S0_RECEIPTS.items()}
 
 
 def _validate_stage(stage: str) -> str:
@@ -111,9 +120,77 @@ def _make_item_id(entry: Mapping[str, Any], *, source: str = "graveyard") -> str
         sort_keys=True,
         separators=(",", ":"),
     )
-    digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
+    t0_ns = time.perf_counter_ns()
+    digest: str
+    backend = "python_fallback"
+    used_native = False
+    fallback_reason: str | None = None
+    try:
+        from fractalpus.merkle_provenance.native_digest_bridge import digest_text
+
+        resp = digest_text(basis)
+        raw_sha = resp.get("sha256")
+        if isinstance(raw_sha, str) and len(raw_sha) >= 12:
+            digest = raw_sha[:12]
+            backend = str(resp.get("backend") or "python_fallback")
+            used_native = bool(resp.get("used_native", False))
+            fallback_reason = (
+                None if used_native else (resp.get("fallback_reason") or "python_fallback")
+            )
+        else:
+            digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
+            fallback_reason = "invalid_digest_response"
+    except (ImportError, OSError, ValueError, TypeError, KeyError) as exc:
+        digest = hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
+        fallback_reason = f"{type(exc).__name__}: {exc}"
+    _LAST_S0_RECEIPTS["digest_text"] = {
+        "backend": backend,
+        "used_native": used_native,
+        "fallback_reason": fallback_reason,
+        "elapsed_ms": round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4),
+    }
     prefix = "rollup" if source == "memory_rollup" else "wisdom"
     return f"{prefix}-{digest}"
+
+
+def cluster_wisdom_items(
+    items: Sequence[Mapping[str, Any] | str],
+    *,
+    force_python: bool = False,
+) -> dict[str, Any]:
+    """Cluster wisdom/scar items via the S0 scar cluster bridge with pure-stdlib guard."""
+    t0_ns = time.perf_counter_ns()
+    try:
+        from fractalpus.rsi.native_scar_cluster_bridge import cluster_scars
+
+        result = cluster_scars(items, force_python=force_python)
+        _LAST_S0_RECEIPTS["cluster_scars"] = {
+            "backend": result.get("backend", "python_fallback"),
+            "used_native": bool(result.get("used_native", False)),
+            "fallback_reason": result.get("fallback_reason"),
+            "elapsed_ms": result.get("elapsed_ms", 0.0),
+        }
+        return result
+    except (ImportError, OSError) as exc:
+        elapsed_ms = round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4)
+        reason = f"{type(exc).__name__}: {exc}"
+        _LAST_S0_RECEIPTS["cluster_scars"] = {
+            "backend": "python_fallback",
+            "used_native": False,
+            "fallback_reason": reason,
+            "elapsed_ms": elapsed_ms,
+        }
+        return {
+            "ok": False,
+            "backend": "python_fallback",
+            "used_native": False,
+            "fallback_reason": reason,
+            "elapsed_ms": elapsed_ms,
+            "total_input": len(items),
+            "noise_filtered": 0,
+            "cluster_count": 0,
+            "clusters": [],
+        }
 
 
 @dataclass(frozen=True)

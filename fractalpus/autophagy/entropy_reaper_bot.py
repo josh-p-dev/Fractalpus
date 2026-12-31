@@ -19,6 +19,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -50,7 +51,9 @@ from fractalpus.consolidation.autophagy import (
 from fractalpus.effective_work import STATUS_UNREALIZED_POTENTIAL
 from fractalpus.jev_adapter import DEFAULT_MODEL as JEV_DEFAULT_MODEL
 from fractalpus.jev_adapter import ask_pack
+from fractalpus.merkle_provenance.native_digest_bridge import digest_text
 from fractalpus.rsi.immutable_rails import ImmutableRailViolation, check_path_immutable
+from fractalpus.rsi.scar_dedup_bridge import dedup_scars
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
@@ -64,10 +67,18 @@ __all__ = [
     "detect_dead_compatibility_shims",
     "detect_obsolete_scars",
     "detect_ssot_constant_drifts",
+    "get_last_s0_receipts",
     "run_autonomous_pruning_pipeline",
     "run_entropy_reaper_bot",
     "triage_findings_with_jev",
 ]
+
+_LAST_S0_RECEIPTS: dict[str, dict[str, Any]] = {}
+
+
+def get_last_s0_receipts() -> dict[str, dict[str, Any]]:
+    """Return a copy of the latest S0 bridge receipts recorded in this module."""
+    return {k: dict(v) for k, v in _LAST_S0_RECEIPTS.items()}
 
 SCHEMA_VERSION = "1.0"
 _GIT_TIMEOUT_SECONDS = 30
@@ -87,10 +98,29 @@ def _format_utc(dt: datetime) -> str:
 
 
 def _sha256_canonical(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
+    canonical_text = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
-    return hashlib.sha256(encoded).hexdigest()
+    t0_ns = time.perf_counter_ns()
+    try:
+        res = digest_text(canonical_text)
+        digest = str(res["sha256"])
+        _LAST_S0_RECEIPTS["native_digest"] = {
+            "backend": str(res.get("backend") or "unknown"),
+            "used_native": bool(res.get("used_native", False)),
+            "fallback_reason": res.get("fallback_reason"),
+            "elapsed_ms": round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4),
+        }
+        return digest
+    except Exception as exc:  # noqa: BLE001
+        digest = hashlib.sha256(canonical_text.encode("utf-8")).hexdigest()
+        _LAST_S0_RECEIPTS["native_digest"] = {
+            "backend": "python_fallback",
+            "used_native": False,
+            "fallback_reason": f"bridge_error:{type(exc).__name__}",
+            "elapsed_ms": round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4),
+        }
+        return digest
 
 
 def _finding_id(category: str, path: str, detail: str) -> str:
@@ -260,13 +290,22 @@ def _iter_python_files(repo_root: Path) -> list[Path]:
     return files
 
 
-def _collect_imported_modules(py_files: Sequence[Path], repo_root: Path) -> dict[str, set[str]]:
+def _collect_imported_modules(
+    py_files: Sequence[Path],
+    repo_root: Path,
+    source_cache: dict[str, str] | None = None,
+) -> dict[str, set[str]]:
     """Map imported module/symbol names to the set of relpaths that import them."""
     importers: dict[str, set[str]] = defaultdict(set)
     for path in py_files:
         rel = _normalize_relpath(path.relative_to(repo_root))
         try:
-            source = path.read_text(encoding="utf-8", errors="replace")
+            if source_cache is not None and rel in source_cache:
+                source = source_cache[rel]
+            else:
+                source = path.read_text(encoding="utf-8", errors="replace")
+                if source_cache is not None:
+                    source_cache[rel] = source
             tree = ast.parse(source, filename=rel)
         except (OSError, SyntaxError):
             continue
@@ -292,7 +331,14 @@ def detect_dead_compatibility_shims(
     """Route unreferenced shims to exposure diagnosis or comparative review."""
     root = Path(repo_root).resolve()
     py_files = _iter_python_files(root)
-    importers = _collect_imported_modules(py_files, root)
+    source_cache: dict[str, str] = {}
+    for path in py_files:
+        rel = _normalize_relpath(path.relative_to(root))
+        try:
+            source_cache[rel] = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    importers = _collect_imported_modules(py_files, root, source_cache=source_cache)
     scores = None
     findings: list[ReaperFinding] = []
 
@@ -307,9 +353,8 @@ def detect_dead_compatibility_shims(
         if len(posix.parts) >= 2 and posix.parts[-2] == "commands" and posix.name.endswith("_cmd.py"):
             continue
 
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        text = source_cache.get(rel)
+        if text is None:
             continue
         lines = text.splitlines()
         line_count = len(lines)
@@ -444,7 +489,11 @@ def detect_obsolete_scars(
 
     now_dt = (now_utc or _utc_now()).astimezone(timezone.utc)
     findings: list[ReaperFinding] = []
+    candidates: list[tuple[str, int, list[str], dict[str, str]]] = []
     inactive_states = {"retired", "archived", "deleted", "expired", "superseded"}
+    rel_gy = _normalize_relpath(
+        gy_path.relative_to(root) if gy_path.is_relative_to(root) else gy_path
+    )
 
     try:
         raw_lines = gy_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -494,9 +543,47 @@ def detect_obsolete_scars(
         if not reasons:
             continue
 
-        rel_gy = _normalize_relpath(
-            gy_path.relative_to(root) if gy_path.is_relative_to(root) else gy_path
-        )
+        scar_key = {
+            "file": rel_gy,
+            "symbol": scar_id,
+            "error_signature": ";".join(reasons),
+            "mast_category": "obsolete_scar",
+        }
+        candidates.append((scar_id, idx, reasons, scar_key))
+
+    dedup_flags: list[bool] = [False] * len(candidates)
+    if candidates:
+        t0_ns = time.perf_counter_ns()
+        try:
+            dedup_resp = dedup_scars([c[3] for c in candidates])
+            raw_results = dedup_resp.get("results")
+            if isinstance(raw_results, list) and len(raw_results) == len(candidates):
+                dedup_flags = [
+                    bool(item.get("is_duplicate", False)) if isinstance(item, dict) else False
+                    for item in raw_results
+                ]
+            _LAST_S0_RECEIPTS["scar_dedup"] = {
+                "backend": str(dedup_resp.get("backend") or "unknown"),
+                "used_native": bool(dedup_resp.get("used_native", False)),
+                "fallback_reason": dedup_resp.get("fallback_reason"),
+                "elapsed_ms": float(
+                    dedup_resp.get(
+                        "elapsed_ms",
+                        round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4),
+                    )
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001
+            _LAST_S0_RECEIPTS["scar_dedup"] = {
+                "backend": "python_fallback",
+                "used_native": False,
+                "fallback_reason": f"bridge_error:{type(exc).__name__}",
+                "elapsed_ms": round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4),
+            }
+
+    for (scar_id, idx, reasons, _scar_key), is_dup in zip(candidates, dedup_flags):
+        if is_dup:
+            continue
         findings.append(
             ReaperFinding(
                 finding_id=_finding_id("obsolete_scar", scar_id, ";".join(reasons)),

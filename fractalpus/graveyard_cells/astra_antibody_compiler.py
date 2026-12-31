@@ -18,7 +18,24 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
+
+try:
+    from fractalpus.merkle_provenance.native_digest_bridge import (
+        digest_text as _native_digest_text,
+    )
+    _NATIVE_DIGEST_IMPORT_ERROR: str | None = None
+except (ImportError, OSError) as _exc:
+    _native_digest_text = None  # type: ignore[assignment]
+    _NATIVE_DIGEST_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+
+_LAST_S0_RECEIPTS: dict[str, dict[str, Any]] = {}
+
+
+def get_last_s0_receipts() -> dict[str, dict[str, Any]]:
+    """Return a copy of the latest S0 native-bridge receipts recorded by this module."""
+    return {k: dict(v) for k, v in _LAST_S0_RECEIPTS.items()}
 
 DEFAULT_TTL_DAYS = 90
 _VALID_SOURCES = frozenset({"astra", "graveyard"})
@@ -218,6 +235,7 @@ __all__ = [
     "compile_graveyard_scars",
     "emit_verify_falsify_telemetry",
     "evaluate_antibodies",
+    "get_last_s0_receipts",
 ]
 
 
@@ -272,7 +290,44 @@ def _normalize_globs(raw: Any) -> tuple[str, ...]:
 
 
 def _deterministic_rule_id(prefix: str, seed: str) -> str:
-    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+    start = time.perf_counter()
+    digest: str | None = None
+    backend = "python_fallback"
+    used_native = False
+    fallback_reason: str | None = None
+
+    if _native_digest_text is not None:
+        try:
+            resp = _native_digest_text(seed)
+            candidate = resp.get("sha256") if isinstance(resp, dict) else None
+            if (
+                isinstance(resp, dict)
+                and resp.get("ok") is True
+                and isinstance(candidate, str)
+                and len(candidate) >= 12
+            ):
+                digest = candidate[:12]
+                backend = str(resp.get("backend") or "python_fallback")
+                used_native = bool(resp.get("used_native", False))
+            else:
+                fallback_reason = "invalid_native_digest_response"
+        except Exception as exc:  # noqa: BLE001
+            fallback_reason = f"{type(exc).__name__}: {exc}"
+    else:
+        fallback_reason = _NATIVE_DIGEST_IMPORT_ERROR or "native_digest_bridge_unavailable"
+
+    if digest is None:
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+        backend = "python_fallback"
+        used_native = False
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    _LAST_S0_RECEIPTS["deterministic_rule_id"] = {
+        "backend": backend,
+        "used_native": used_native,
+        "fallback_reason": fallback_reason,
+        "elapsed_ms": round(elapsed_ms, 4),
+    }
     return f"{prefix}-{digest}"
 
 

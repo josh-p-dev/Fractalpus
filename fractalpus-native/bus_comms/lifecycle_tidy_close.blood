@@ -659,7 +659,7 @@ pub fn verb_validate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, s
     }
 }
 
-pub fn verb_close_wave(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn verb_close_wave(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let wave_id: str = "wave"
     let ops_dir: str = ""
     let shifts_dir: str = ""

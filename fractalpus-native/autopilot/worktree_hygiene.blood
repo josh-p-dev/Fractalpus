@@ -252,37 +252,16 @@ priv fn wh_is_file_safe(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn wh_run_git(args: [str], cwd: str) -> Option<(i32, str)> needs { std.sys.Process } {
-    let cmd_args: Vec<str> = []
-    for i in 0u64..args.len() {
-        cmd_args.push(args[i].clone())
-    }
-    let cmd = std.sys.command("git")
-    cmd.args = cmd_args
-    cmd.cwd = cwd.clone()
-    cmd.stdout = .Capture
-    cmd.stderr = .Capture
-    cmd.timeout_ns = 10_000_000_000
-
+priv fn wh_run_git(args: [str], cwd: str) -> Option<(i32, str)> needs { RawSys, std.sys.Process } {
     let out = try {
-        std.sys.Process.run(cmd)?
+        run_silent("git", args, cwd, "", 10_000u64)?
     } catch {
-        std.sys.Nonzero { output } => {
-            let code = match output.status {
-                .Code { code } => code.to_i32(),
-                .Signal { number } => 128 + number.to_i32(),
-                .Unknown => -1,
-            }
-            return .Some((code, output.stdout))
-        },
-        std.sys.IoError { .. } => return .None,
+        _ => return .None,
     }
-    let code = match out.status {
-        .Code { code } => code.to_i32(),
-        .Signal { number } => 128 + number.to_i32(),
-        .Unknown => -1,
+    if out.timed_out {
+        return .None
     }
-    .Some((code, out.stdout))
+    .Some((out.exit_code, out.stdout))
 }
 
 priv fn wh_resolve_packed_ref(common_dir: str, ref_name: str) -> str needs { std.sys.Fs } {
@@ -817,7 +796,7 @@ priv fn wh_check_dirty_via_index_at(
     .Some(false)
 }
 
-priv fn wh_is_worktree_dirty(wt_path: str, wt_git_dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn wh_is_worktree_dirty(wt_path: str, wt_git_dir: str) -> bool needs { std.sys.Fs, RawSys, std.sys.Process, std.sys.Random } {
     match wh_check_dirty_via_index(wt_path, wt_git_dir) {
         .Some(dirty) => return dirty,
         .None => (),
@@ -881,7 +860,7 @@ priv fn wh_save_ancestry_cache(cache_path: str, lines: Vec<str>) -> bool needs {
     }
 }
 
-priv fn wh_is_commit_merged(repo_path: str, head: str, base_ref: str, base_head: str) -> bool needs { std.sys.Process } {
+priv fn wh_is_commit_merged(repo_path: str, head: str, base_ref: str, base_head: str) -> bool needs { RawSys, std.sys.Process } {
     if head.is_empty() || base_head.is_empty() {
         // Fail closed: cannot prove merged without known commits.
         return false
@@ -906,7 +885,7 @@ pub fn run_worktree_scan(
     active_paths: [str],
     now_sec: i64,
     ancestry_cache_path: str,
-) -> WorktreeScanResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+) -> WorktreeScanResult needs { std.sys.Fs, std.sys.Clock, RawSys, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
     let start_ns = std.sys.Clock.wall().ns
     let effective_base_ref = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() }
     let effective_min_age = if min_age_sec < 0.0 { 0.0 } else { min_age_sec }

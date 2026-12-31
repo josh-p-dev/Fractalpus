@@ -296,7 +296,7 @@ priv fn is_non_routable_card(cm: std.SecureMap<str, bus_comms.envelope.JsonVal>)
     false
 }
 
-pub fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let target_cid: str = ""
     let archive: bool = true
     let recursive: bool = true

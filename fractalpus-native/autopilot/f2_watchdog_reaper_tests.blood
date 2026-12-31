@@ -906,7 +906,7 @@ test "f2 fallback requires explicit structured decisions at accepted exit codes"
 }
 
 test "f2 piped fallback bounds a hung process and retains successful output" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let python = if std.os.target() is .Windows { "python" } else { "python3" }
         let cmd = std.sys.command(python)
         cmd.args = ["-c", "import sys; print(sys.stdin.read())"]
@@ -926,7 +926,7 @@ test "f2 piped fallback bounds a hung process and retains successful output" {
 }
 
 test "f2 missing hook executable reports a failed probe and alerts after rollback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         provide { HookCanaryRunner.Host } {
             let td = std.r#test.TempDir.with_prefix("fp_f2_missing")?
             defer { let _ = try std.r#test.TempDir.close(move td) }

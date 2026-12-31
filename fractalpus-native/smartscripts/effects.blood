@@ -264,7 +264,7 @@ pub layer SmartLedger.MemShared(move state: std.sync.Shared<std.sync.Mutex<MemLe
 // Host Layers (Zero `std.Unsafe`)
 // ---------------------------------------------------------------------------
 
-pub layer SmartProcess.Host: SmartProcess needs { std.sys.Process } {
+pub layer SmartProcess.Host: SmartProcess needs { std.sys.Process, RawSys } {
     fn run_argv(program: str, args: Vec<str>) -> ExecOutput fails { EffectError } {
         if program.is_empty() {
             fail .ProcessFailed("empty program")
@@ -272,23 +272,15 @@ pub layer SmartProcess.Host: SmartProcess needs { std.sys.Process } {
         check_bucket_a_argv(program, args) catch {
             e => fail .ProcessFailed(format_bucket_a_exec_error(e)),
         }
-        let base: std.sys.Command = std.sys.command(program)
-        let cmd: std.sys.Command = std.sys.Command {
-            args: args.clone(),
-            ..base
-        }
-        let out: std.sys.Output = try {
-            std.sys.Process.run_status(cmd)?
+        let out: SilentExecOutput = try {
+            run_silent(program, args, "", "", 0u64)?
         } catch {
-            std.sys.IoError { path, .. } => fail .ProcessFailed("process io error: $path"),
-        }
-        let code: i64 = match out.status {
-            .Code { code } => code.to_i64(),
-            .Signal { number } => -(number.to_i64()),
-            .Unknown => -1,
+            SysFfiError.NullByte => fail .ProcessFailed("process null byte in arguments"),
+            SysFfiError.InvalidInput(msg) => fail .ProcessFailed("process invalid input: $msg"),
+            SysFfiError.OsError { op, code } => fail .ProcessFailed("process os error ($op): $code"),
         }
         ExecOutput {
-            exit_code: code,
+            exit_code: out.exit_code.to_i64(),
             stdout: out.stdout,
             stderr: out.stderr,
         }

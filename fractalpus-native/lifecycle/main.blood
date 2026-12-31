@@ -109,7 +109,7 @@ pub fn run_lifecycle_self_test() -> bool needs { std.sys.Random } {
     flag_guard_ok
 }
 
-pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random } {
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, RawSys, std.sys.Random } {
     provide { PlatformProvider.Live, ExternalHttps.Live, AuditedCrypto.Live, CanaryRunner.Live, DiskSpace.Live } {
         if args.is_empty() {
             write_stdout_main(usage_text())
@@ -150,7 +150,7 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live } {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Random.Live, RawSys } {
         let argv: Vec<str> = std.os.args()
         run_cli_args(argv.view_of())
     }

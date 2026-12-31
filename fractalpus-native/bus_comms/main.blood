@@ -912,7 +912,7 @@ priv fn is_lifecycle_verb(cmd: str) -> bool {
         || cmd == "close-wave"
 }
 
-pub fn run_cli_full(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn run_cli_full(args: Vec<str>) -> u8 needs { RawSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     if args.is_empty() {
         write_err("usage: fractalpus-bus-comms <--version|health|status|shifts|envelope|directory|inbox|coalesce|route|ledger|bus|launch|launch-one|launch-sniper|rebind|retire|send|tidy|validate|close-wave|jev|astra>")
         return 2u8
@@ -966,7 +966,7 @@ pub fn run_cli_full(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, st
     }
 }
 
-pub fn run_cli_full_args(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn run_cli_full_args(args: [str]) -> u8 needs { RawSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let owned: Vec<str> = Vec.with_capacity(args.len())
     for i in 0u64..args.len() {
         owned.push(args[i].clone())
@@ -975,6 +975,8 @@ pub fn run_cli_full_args(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, 
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-    let args = std.os.args()
-    run_cli_full(args)
+    provide { RawSys } {
+        let args = std.os.args()
+        run_cli_full(args)
+    }
 }

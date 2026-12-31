@@ -234,7 +234,7 @@ priv fn is_banned_err_archived(res: Result<bus_comms.connect_rpc.CreateConvResul
 // ============================================================================
 
 test "tcp connect_rpc CreateConversation success roundtrip verifies path, headers, and cid" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-create-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -294,7 +294,7 @@ test "tcp connect_rpc CreateConversation success roundtrip verifies path, header
 }
 
 test "tcp connect_rpc decodes chunked transfer-encoding response over loopback TCP" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -328,7 +328,7 @@ test "tcp connect_rpc decodes chunked transfer-encoding response over loopback T
 }
 
 test "tcp connect_rpc 404 never trips circuit breaker while 429 Retry-After writes backpressure and opens circuit" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-bp-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -400,7 +400,7 @@ test "tcp connect_rpc 404 never trips circuit breaker while 429 Retry-After writ
 }
 
 test "tcp connect_rpc post-create banned model auto-archives immediately" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-ban-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -469,7 +469,7 @@ test "tcp connect_rpc post-create banned model auto-archives immediately" {
 // ============================================================================
 
 test "lifecycle manifest disjoint globs, overlap rejection, DiskSpace mock, PCP composition, and launch" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-launch-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -567,7 +567,7 @@ test "lifecycle manifest disjoint globs, overlap rejection, DiskSpace mock, PCP 
 }
 
 test "lifecycle launch-sniper permits 21+ and 200+ disjoint files while rejecting empty scope" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-sniper-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -639,7 +639,7 @@ test "lifecycle launch-sniper permits 21+ and 200+ disjoint files while rejectin
 }
 
 test "lifecycle rebind updates logical @l0 and child shift card parent_cid on disk" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-rebind-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -685,7 +685,7 @@ test "lifecycle rebind updates logical @l0 and child shift card parent_cid on di
 }
 
 test "lifecycle retire --archive --no-recursive archives target only and spares children" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-retire-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -748,7 +748,7 @@ test "lifecycle retire --archive --no-recursive archives target only and spares 
 }
 
 test "lifecycle tidy enforces L0-only pinning, preserves human/running chats, and uses ListConversations + UpdateConversation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-tidy-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -808,7 +808,7 @@ test "lifecycle tidy enforces L0-only pinning, preserves human/running chats, an
 }
 
 test "lifecycle send delivers live on 200 and spools to bus_inbox on 404" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-send-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -880,7 +880,7 @@ test "lifecycle send delivers live on 200 and spools to bus_inbox on 404" {
 }
 
 test "lifecycle validate checks DONE.json honesty including running rejection and close-wave propagates git error" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-val-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -942,7 +942,7 @@ test "lifecycle validate checks DONE.json honesty including running rejection an
 // ============================================================================
 
 test "jev build_curl_argv leaks zero secrets, stdin config carries Bearer, receipt is hosted with nonzero cost, 429 retryable, and cmd_jev dry-run" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, RawSys } {
         let secret = "jev_test_secret_token_alpha_99"
         let argv = bus_comms.jev.build_curl_argv(30u64)
         for a in argv {
@@ -1013,7 +1013,7 @@ priv layer NoSpawnCodex: bus_comms.astra.CodexRunner {
 }
 
 test "astra forbidden preflight blocks before spawn, receipt JSON, honest capability ledger, and dry-run" {
-    provide { std.sys.Host, NoSpawnCodex } {
+    provide { std.sys.Host, RawSys, NoSpawnCodex } {
         let td = std.r#test.TempDir.with_prefix("lc-astra-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -1126,7 +1126,7 @@ test "astra forbidden preflight blocks before spawn, receipt JSON, honest capabi
 // ============================================================================
 
 test "disposable git worktree lifecycle: retire --dry-run, real retire, stale-card reuse guard, and close-wave git error propagation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-git-wt-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -1250,7 +1250,7 @@ test "disposable git worktree lifecycle: retire --dry-run, real retire, stale-ca
 }
 
 test "tcp connect_rpc 103->429 interim skip, keep-alive Content-Length & chunked termination, and gzip+chunked rejection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-http-framing-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -1344,7 +1344,7 @@ test "tcp connect_rpc 103->429 interim skip, keep-alive Content-Length & chunked
 }
 
 test "tcp connect_rpc AnnotationFailed preserves cid and non-allowlisted model rejected before and after creation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-ann-allow-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -1441,7 +1441,7 @@ test "tcp connect_rpc AnnotationFailed preserves cid and non-allowlisted model r
 }
 
 test "connect_rpc fractional float cooldown epoch, concurrent 429 preserved on late 200, and malformed 200 preserves backpressure" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-bp-conc-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -1513,7 +1513,7 @@ test "connect_rpc fractional float cooldown epoch, concurrent 429 preserved on l
 }
 
 test "lifecycle shared registry merge, canonical conversations manifest, glob intersection, and sniper 0-target rejection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-reg-glob-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -1608,7 +1608,7 @@ test "lifecycle shared registry merge, canonical conversations manifest, glob in
 // ============================================================================
 
 test "run_cli_full_args dispatches bus lifecycle, jev, astra, validate, retire --dry-run, and rejects unknown commands" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-cli-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -1750,7 +1750,7 @@ priv fn count_registry_rows_for_slot(reg_path: str, target_slot: str) -> u64 nee
 }
 
 test "pass2 P1#5: launch -> duplicate rejected -> retire -> relaunch same slot and glob succeeds" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p2-relaunch-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2040,7 +2040,7 @@ priv fn serve_expired_self(
 }
 
 test "pass2 P1#4 & pass3 P1#3: expired reservation takeover compensates via remote archive with no active shift card" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p2-expire-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2158,7 +2158,7 @@ test "pass2 P1#4 & pass3 P1#3: expired reservation takeover compensates via remo
 }
 
 test "pass2 P1#3: malformed and non-object existing registry files fail loudly with original bytes untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p2-malreg-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2203,7 +2203,7 @@ test "pass2 P1#3: malformed and non-object existing registry files fail loudly w
 }
 
 test "pass2 P1#6: real git worktree with .ops/worktree_owner.json removes cleanly via retire" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p2-wt-owner-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2269,7 +2269,7 @@ test "pass2 P1#6: real git worktree with .ops/worktree_owner.json removes cleanl
 }
 
 test "pass2 P1#7: failed post-create archival and persistence failure quarantine live worker and block duplicates" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p2-quarantine-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2383,7 +2383,7 @@ test "pass2 P1#7: failed post-create archival and persistence failure quarantine
 }
 
 test "pass2 P1#1 & P1#2: tidy treats conflicting IDLE+RUNNING as RUNNING and skips cross-project and untagged chats" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p2-tidy-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -2449,7 +2449,7 @@ test "pass2 P1#1 & P1#2: tidy treats conflicting IDLE+RUNNING as RUNNING and ski
 }
 
 test "pass2 P1#8: rebind updates @parent directory routing for registered child" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p2-rebind-parent-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -2514,7 +2514,7 @@ test "pass2 P1#8: rebind updates @parent directory routing for registered child"
 }
 
 test "pass2 P1#11: canonical handoff/done validation and automatic sibling pcp_card.json identity check" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p2-validate-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2653,6 +2653,7 @@ priv fn run_lifecycle_captured(args: Vec<str>) -> (u8, str, str) needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
+    RawSys,
     std.sys.Process,
     std.sys.Random,
     std.sys.Stdio,
@@ -2671,6 +2672,7 @@ priv fn run_lifecycle_captured_quiet(args: Vec<str>) -> (u8, str, str) needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
+    RawSys,
     std.sys.Process,
     std.sys.Random,
     std.sys.Stdio,
@@ -2685,7 +2687,7 @@ priv fn run_lifecycle_captured_quiet(args: Vec<str>) -> (u8, str, str) needs {
 }
 
 test "pass3 P1#1: recursive retire skips live RUNNING child without DONE.json unless --force" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p3-rec-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2801,7 +2803,7 @@ test "pass3 P1#1: recursive retire skips live RUNNING child without DONE.json un
 }
 
 test "pass3 P1#2: failed archive retains ownership and worktree with retire_pending retry, and missing RPC fails closed" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p3-arch-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2964,7 +2966,7 @@ test "pass3 P1#2: failed archive retains ownership and worktree with retire_pend
 }
 
 test "pass3 P1#5: manifest root output_dir auto-isolates per slot and duplicate outputs rejected before dispatch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p3-out-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3014,7 +3016,7 @@ test "pass3 P1#5: manifest root output_dir auto-isolates per slot and duplicate 
 }
 
 test "pass3 P1#6: non-L0 child launch and launch-sniper reject --allow-l0-model before RPC" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p3-l0-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3084,7 +3086,7 @@ test "pass3 P1#6: non-L0 child launch and launch-sniper reject --allow-l0-model 
 }
 
 test "pass3 P1#7: unsupported, unknown, and incomplete launch flags fail before any RPC call" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p3-flags-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3119,7 +3121,7 @@ test "pass3 P1#7: unsupported, unknown, and incomplete launch flags fail before 
 }
 
 test "pass3 P1#8: pre-create RPC HTTP 500 rolls back allocated worktree so retry on same path succeeds" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p3-wt-rb-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3204,7 +3206,7 @@ test "pass3 P1#8: pre-create RPC HTTP 500 rolls back allocated worktree so retry
 }
 
 test "pass3 P1#9: lane-specific ops_dir cooldown opens circuit even when base ops_dir is clear" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p3-lane-bp-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3246,7 +3248,7 @@ test "pass3 P1#9: lane-specific ops_dir cooldown opens circuit even when base op
 }
 
 test "pass3 P2#13: launch-sniper rejects wildcard globs and deduplicates explicit --sniper-file targets" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p3-sniper-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3342,7 +3344,7 @@ test "pass3 P2#13: launch-sniper rejects wildcard globs and deduplicates explici
 // ============================================================================
 
 test "pass4 P1#1: close-wave --wave --dry-run and retire --cid --dry-run return exit 2 and leave state untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p4-flags-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3394,7 +3396,7 @@ test "pass4 P1#1: close-wave --wave --dry-run and retire --cid --dry-run return 
 }
 
 test "pass4 P1#2: recursive retire with missing RPC or CID-less done child fails closed and retains child worktrees" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p4-rec-fc-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3474,7 +3476,7 @@ test "pass4 P1#2: recursive retire with missing RPC or CID-less done child fails
 }
 
 test "pass4 P1#3: scoped close-wave removes Wave A checkout without touching Wave B terminal checkout on shared slot" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p4-cw-scope-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3543,7 +3545,7 @@ test "pass4 P1#3: scoped close-wave removes Wave A checkout without touching Wav
 }
 
 test "pass4 P1#4: ambiguous CreateConversation empty HTTP 200 preserves unresolved_create ownership and blocks duplicate launch" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p4-ambig-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3622,7 +3624,7 @@ test "pass4 P1#4: ambiguous CreateConversation empty HTTP 200 preserves unresolv
 }
 
 test "pass4 P1#5: quarantined_live worker card excluded from resolve_address and send routing while preserving registry ownership" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p4-qsend-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3714,7 +3716,7 @@ test "pass4 P1#5: quarantined_live worker card excluded from resolve_address and
 }
 
 test "pass4 P1#7 & P1#8: tidy skips untagged [L10] Notes and stamps archived shift card on success" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-p4-tidy-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let ops_dir = std.path.join(td.path(), ".ops")
@@ -3772,7 +3774,7 @@ test "pass4 P1#7 & P1#8: tidy skips untagged [L10] Notes and stamps archived shi
 }
 
 test "pass4 P1#9: validate cross-checks sibling pcp_card.json expected_deliverables and bound ticket PR SHA citations" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("lc-p4-val-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3862,7 +3864,7 @@ priv layer FreshVmMonotonicClock(wall_ns: i64, step_mono_ns: i64): std.sys.Clock
 }
 
 test "ci clock cure: launch-one commits reservation cleanly on fresh VM monotonic clock (< 1e12 ns)" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-ci-clock-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3924,7 +3926,7 @@ test "ci clock cure: launch-one commits reservation cleanly on fresh VM monotoni
 }
 
 test "win83 & alias cure: retire resolves 8.3 short path or symlink alias and refuses nested subdirectory" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, RawSys, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("lc-win83-alias-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()

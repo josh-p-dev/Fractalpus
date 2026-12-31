@@ -4,4 +4,8 @@ Package {
     entry: "bus_comms.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
     test_caps: [.Scheduler]
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true },
+    ]
 }

@@ -19,38 +19,22 @@ priv fn _reaper_exit_code(status: std.sys.Exit) -> i32 {
     }
 }
 
-pub layer ReaperRunner.Host: ReaperRunner needs { std.sys.Process } {
+pub layer ReaperRunner.Host: ReaperRunner needs { RawSys, std.sys.Process } {
     fn run_cmd(program: str, args: [str], cwd: str) -> ReaperCmdResult fails { AutopilotError } {
         if program.is_empty() {
             fail .SpawnFailed { msg: "empty program path" }
         }
-        let cmd_args: Vec<str> = []
-        for i in 0u64..args.len() {
-            cmd_args.push(args[i].clone())
-        }
-        let cmd = std.sys.command(program)
-        cmd.args = cmd_args
-        cmd.cwd = cwd.clone()
-        cmd.stdout = .Capture
-        cmd.stderr = .Capture
         // A blocked prune must not permanently stall the daemon's watchdog.
-        cmd.timeout_ns = 15_000_000_000
-
         let out = try {
-            std.sys.Process.run(cmd)?
+            run_silent(program, args, cwd, "", 15_000u64)?
         } catch {
-            std.sys.Nonzero { output } => {
-                return ReaperCmdResult {
-                    exit_code: _reaper_exit_code(output.status),
-                    stdout: output.stdout,
-                    stderr: output.stderr,
-                }
-            },
             e => fail .SpawnFailed { msg: "process run failed: $e" },
         }
-
+        if out.timed_out {
+            fail .SpawnFailed { msg: "process run timed out" }
+        }
         ReaperCmdResult {
-            exit_code: _reaper_exit_code(out.status),
+            exit_code: out.exit_code,
             stdout: out.stdout,
             stderr: out.stderr,
         }

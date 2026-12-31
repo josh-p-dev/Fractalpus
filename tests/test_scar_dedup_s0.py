@@ -315,3 +315,39 @@ def test_paired_python_vs_blood_s0_parity() -> None:
         "results",
     ):
         assert blood_batch[key] == py_batch[key]
+
+
+def test_scar_compiler_distill_wires_scar_dedup_bridge(tmp_path: Path) -> None:
+    """Verify live RSI consumer (scar_compiler.distill_cross_shift_scars) calls scar_dedup_bridge."""
+    from fractalpus.rsi.scar_compiler import distill_cross_shift_scars
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    receipt = distill_cross_shift_scars(
+        tmp_path,
+        shift_id="shift-dedup-wire",
+        wave_id="wave-test",
+        extra_signals=[
+            {
+                "title": "Duplicate friction signal",
+                "severity": "P2",
+                "affected_paths": ["src/example.py"],
+                "symbol": "run_step",
+                "reason": "repeated timeout",
+            },
+            {
+                "title": "Duplicate friction signal",
+                "severity": "P2",
+                "affected_paths": ["src/example.py"],
+                "symbol": "run_step",
+                "reason": "repeated timeout",
+            },
+        ],
+        dry_run=True,
+    )
+    dedup_receipt = receipt.get("dedup_receipt")
+    assert isinstance(dedup_receipt, dict)
+    assert dedup_receipt["ok"] is True
+    assert dedup_receipt["total"] >= 1
+    assert dedup_receipt["backend"] in {"native_blood_s0", "python_fallback"}
+    assert len(dedup_receipt["results"]) == dedup_receipt["total"]

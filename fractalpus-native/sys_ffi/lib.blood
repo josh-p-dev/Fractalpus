@@ -56,6 +56,10 @@ pub shareable extern service RawSys {
         mut out_timed_out: [u32],
         mut out_err: [i64],
     ) -> i32 = "fp_sys_run_silent"
+
+    fn set_background_priority(
+        mut out_err: [i64],
+    ) -> i32 = "fp_sys_set_background_priority"
 }
 
 pub service DetachedProcess {
@@ -236,6 +240,16 @@ pub fn sha256_bytes(data: [u8]) -> str needs { AuditedCrypto } fails { SysFfiErr
 /// Convenience helper for callers that need `AuditedCrypto`.
 pub fn sha256_file(path: str) -> str needs { AuditedCrypto } fails { SysFfiError } {
     AuditedCrypto.sha256_file(path)?
+}
+
+/// Lower the current process priority for background daemon execution
+/// (`BELOW_NORMAL_PRIORITY_CLASS` on Windows, `nice +10` / safe no-op on POSIX).
+pub fn set_background_priority() -> () needs { RawSys } fails { SysFfiError } {
+    let out_err: Vec<i64> = Vec.filled(1, 0)
+    let rc = RawSys.set_background_priority(mut out_err)
+    if rc != 0 {
+        fail SysFfiError.OsError { op: "set_background_priority", code: out_err[0] }
+    }
 }
 
 pub struct SilentExecOutput {

@@ -1200,9 +1200,52 @@ def scan_git_range(repo_root: Path, base: str, head: str) -> RiskVerdict:
     return evaluate_verdict(findings, sorted(sensitive_set))
 
 
+def emit_oss_shield_telemetry(
+    verdict: RiskVerdict,
+    *,
+    ledger_path: Path | str | None = None,
+    execution_id: str | None = None,
+    elapsed_ms: float = 0.0,
+) -> dict[str, Any] | None:
+    """Emit capability ledger telemetry for an OSS Shield verdict.
+
+    Records ``detail={"outcome": "noop", ...}`` on clean-allow zero-violation
+    passes while preserving real finding/block outcomes and counts otherwise.
+    """
+    if ledger_path is None:
+        return None
+    from fractalpus.octopus_reflexes.ledger import emit_organ_receipt
+
+    findings_count = len(verdict.findings)
+    sensitive_count = len(verdict.sensitive_paths)
+    is_clean_noop = (
+        verdict.verdict == VERDICT_ALLOW
+        and findings_count == 0
+        and sensitive_count == 0
+    )
+    detail: dict[str, Any] = {
+        "verdict": verdict.verdict,
+        "findings_count": findings_count,
+        "sensitive_paths_count": sensitive_count,
+    }
+    if is_clean_noop:
+        detail["outcome"] = "noop"
+    return emit_organ_receipt(
+        ledger_path,
+        organ="oss_shield",
+        execution_id=execution_id or f"oss-shield:{verdict.verdict.lower()}:{findings_count}:{sensitive_count}",
+        elapsed_ms=elapsed_ms,
+        effective=not is_clean_noop,
+        detail=detail,
+    )
+
+
 def evaluate_verdict(
     findings: Iterable[ShieldFinding],
     sensitive_paths: Iterable[str],
+    *,
+    ledger_path: Path | str | None = None,
+    execution_id: str | None = None,
 ) -> RiskVerdict:
     """Aggregate findings and sensitive paths into a deterministic RiskVerdict."""
     finding_tuple = tuple(findings)
@@ -1235,7 +1278,7 @@ def evaluate_verdict(
         requires_audit = False
         summary = "ALLOW: no security findings or sensitive paths detected."
 
-    return RiskVerdict(
+    risk_verdict = RiskVerdict(
         verdict=verdict,
         requires_maintainer_signoff=requires_signoff,
         requires_security_audit=requires_audit,
@@ -1243,6 +1286,13 @@ def evaluate_verdict(
         sensitive_paths=sens_tuple,
         summary=summary,
     )
+    if ledger_path is not None:
+        emit_oss_shield_telemetry(
+            risk_verdict,
+            ledger_path=ledger_path,
+            execution_id=execution_id,
+        )
+    return risk_verdict
 
 
 def render_markdown(verdict: RiskVerdict) -> str:

@@ -13,6 +13,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.heartbeat_cells.native_disk_reap_bridge import (
+    plan_scratch_reap,
+)
+
 DEFAULT_SCRATCH_PATTERNS: tuple[str, ...] = (
     "pytest-*",
     "pytest-of-*",
@@ -357,58 +361,51 @@ def reap_stale_scratch_dirs(
     skipped_fresh = 0
     skipped_protected = 0
 
-    for root in roots:
-        try:
-            with os.scandir(root) as it:
-                entries = list(it)
-        except OSError as exc:
-            stats["errors"].append(f"root_scandir:{root}:{exc}")
+    plan = plan_scratch_reap(
+        roots,
+        patterns=patterns,
+        protected_paths=protected_paths,
+        max_age_sec=effective_max_age,
+        now_ts=now,
+        measure_bytes=bool(dry_run),
+        repo_root=repo_path,
+    )
+    stats["errors"].extend(plan.get("scan_errors", ()))
+    tree_symlink_skips = plan.get("tree_symlink_skips") or {}
+
+    for decision in plan.get("decisions", ()):
+        cls = decision.get("classification")
+        entry_path_str = str(decision.get("path", ""))
+        entry_path = Path(entry_path_str)
+
+        if cls == "non_fractalpus" or cls == "not_dir":
+            continue
+        if cls == "symlink_or_junction":
+            stats["skipped_symlink"] += 1
             continue
 
-        for entry in entries:
-            if not _matches_scratch_pattern(entry.name, patterns):
-                continue
-            entry_path = Path(entry.path)
-            try:
-                st = os.lstat(entry_path)
-            except OSError as exc:
-                if _is_locked_os_error(exc):
-                    stats["skipped_locked"] += 1
-                else:
-                    stats["errors"].append(f"lstat:{entry_path}:{exc}")
-                continue
+        scanned += 1
+        if cls == "fresh":
+            skipped_fresh += 1
+            continue
+        if cls == "protected_worktree":
+            skipped_protected += 1
+            continue
+        if cls != "stale_scratch":
+            continue
 
-            if _is_reparse_or_symlink(entry_path, st):
-                stats["skipped_symlink"] += 1
-                continue
+        if dry_run:
+            stats["bytes_reclaimed"] += int(decision.get("size_bytes", 0))
+            stats["skipped_symlink"] += int(tree_symlink_skips.get(entry_path_str, 0))
+            reaped += 1
+            reaped_paths.append(entry_path_str)
+            continue
 
-            # Strictly never delete regular files.
-            if not stat.S_ISDIR(st.st_mode):
-                continue
-
-            scanned += 1
-            age_sec = max(0.0, now - float(st.st_mtime))
-            if age_sec <= effective_max_age:
-                skipped_fresh += 1
-                continue
-
-            if _is_protected_path(entry_path, protected_paths):
-                skipped_protected += 1
-                continue
-
-            if dry_run:
-                dir_bytes, link_skips = _measure_tree_bytes(entry_path)
-                stats["bytes_reclaimed"] += dir_bytes
-                stats["skipped_symlink"] += link_skips
-                reaped += 1
-                reaped_paths.append(str(entry_path))
-                continue
-
-            before_bytes = int(stats["bytes_reclaimed"])
-            removed = _safe_remove_tree(entry_path, stats=stats)
-            if removed or int(stats["bytes_reclaimed"]) > before_bytes:
-                reaped += 1
-                reaped_paths.append(str(entry_path))
+        before_bytes = int(stats["bytes_reclaimed"])
+        removed = _safe_remove_tree(entry_path, stats=stats)
+        if removed or int(stats["bytes_reclaimed"]) > before_bytes:
+            reaped += 1
+            reaped_paths.append(entry_path_str)
 
     return {
         "ok": True,
@@ -424,4 +421,7 @@ def reap_stale_scratch_dirs(
         "skipped_protected": skipped_protected,
         "skipped_symlink": int(stats["skipped_symlink"]),
         "errors": list(stats["errors"]),
+        "s0_backend": plan.get("backend"),
+        "s0_used_native": bool(plan.get("used_native", False)),
+        "s0_fallback_reason": plan.get("fallback_reason"),
     }

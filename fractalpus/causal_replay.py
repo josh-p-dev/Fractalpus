@@ -41,6 +41,16 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _require_finite_float(value: Any, name: str) -> float:
+    """Validate that value is a non-bool finite real number and return float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number, got {type(value).__name__}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
 def sanitize_text(text: str) -> str:
     """Strip local paths, home directories, tokens, and private repo names."""
     if not isinstance(text, str):
@@ -138,13 +148,16 @@ class ExecutionDAG:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExecutionDAG:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"data must be a Mapping, got {type(data).__name__}")
+        if "nodes" in data and not isinstance(data["nodes"], Mapping):
+            raise TypeError(f"nodes must be a Mapping, got {type(data['nodes']).__name__}")
         nodes_raw = data.get("nodes", {})
         nodes: dict[str, CausalNode] = {}
-        if isinstance(nodes_raw, Mapping):
-            for nid, node_data in nodes_raw.items():
-                if isinstance(node_data, Mapping):
-                    node = CausalNode.from_dict(node_data)
-                    nodes[node.node_id] = node
+        for nid, node_data in nodes_raw.items():
+            if isinstance(node_data, Mapping):
+                node = CausalNode.from_dict(node_data)
+                nodes[node.node_id] = node
         meta_raw = data.get("metadata")
         metadata = dict(meta_raw) if isinstance(meta_raw, Mapping) else None
         return cls(
@@ -223,12 +236,22 @@ class CausalSCM:
             raise KeyError(f"Outcome node {outcome_node!r} not found in DAG")
 
         cf_dag = cls.intervene(dag, do)
-        factual_val = dag.nodes[outcome_node].value if baseline_outcome is None else baseline_outcome
+        if baseline_outcome is not None:
+            factual_val: Any = _require_finite_float(baseline_outcome, "baseline_outcome")
+        else:
+            factual_val = dag.nodes[outcome_node].value
         cf_val = cf_dag.nodes[outcome_node].value
 
         delta: float | None = None
-        if isinstance(factual_val, (int, float)) and isinstance(cf_val, (int, float)):
+        if (
+            not isinstance(factual_val, bool)
+            and isinstance(factual_val, (int, float))
+            and not isinstance(cf_val, bool)
+            and isinstance(cf_val, (int, float))
+        ):
             delta = float(cf_val) - float(factual_val)
+            if not math.isfinite(delta):
+                raise ValueError(f"counterfactual delta must be finite, got {delta!r}")
 
         return {
             "trace_id": dag.trace_id,
@@ -369,17 +392,25 @@ class LoggedTrace:
     def from_any(cls, item: LoggedTrace | Mapping[str, Any]) -> LoggedTrace:
         if isinstance(item, LoggedTrace):
             return item
+        if not isinstance(item, Mapping):
+            raise TypeError(f"item must be LoggedTrace or Mapping, got {type(item).__name__}")
         meta = item.get("metadata")
         ctx = item.get("context", {})
+        propensity = _require_finite_float(item.get("propensity", 0.0), "propensity")
+        reward = _require_finite_float(item.get("reward", 0.0), "reward")
+        outcome_raw = item.get("outcome_pred")
+        outcome_pred = (
+            _require_finite_float(outcome_raw, "outcome_pred")
+            if outcome_raw is not None
+            else None
+        )
         return cls(
             trace_id=str(item.get("trace_id", "")),
             context=dict(ctx) if isinstance(ctx, Mapping) else {},
             action=str(item.get("action", "")),
-            propensity=float(item.get("propensity", 0.0)),
-            reward=float(item.get("reward", 0.0)),
-            outcome_pred=(
-                float(item["outcome_pred"]) if item.get("outcome_pred") is not None else None
-            ),
+            propensity=propensity,
+            reward=reward,
+            outcome_pred=outcome_pred,
             metadata=dict(meta) if isinstance(meta, Mapping) else None,
         )
 
@@ -429,6 +460,13 @@ class DoublyRobustOPE:
         clip_min: float = 0.05,
         clip_max: float = 20.0,
     ) -> tuple[list[float], list[float], list[float], list[float], int]:
+        clip_min = _require_finite_float(clip_min, "clip_min")
+        clip_max = _require_finite_float(clip_max, "clip_max")
+        if clip_min <= 0.0:
+            raise ValueError(f"clip_min must be > 0, got {clip_min!r}")
+        if clip_max < clip_min:
+            raise ValueError(f"clip_max ({clip_max!r}) must be >= clip_min ({clip_min!r})")
+
         weights: list[float] = []
         rewards: list[float] = []
         mu_target: list[float] = []
@@ -438,11 +476,13 @@ class DoublyRobustOPE:
         for tr in traces:
             target_act = cls._resolve_target_action(target_policy, tr.context, tr.action)
             pi_e = 1.0 if target_act == tr.action else 0.0
-            prop = (
-                float(propensity_fn(tr.context, tr.action))
+            prop = _require_finite_float(
+                propensity_fn(tr.context, tr.action)
                 if propensity_fn is not None
-                else float(tr.propensity)
+                else tr.propensity,
+                "propensity",
             )
+            reward = _require_finite_float(tr.reward, "reward")
 
             if pi_e > 0.0:
                 if prop <= 0.0:
@@ -457,17 +497,21 @@ class DoublyRobustOPE:
                 w = 0.0
 
             if outcome_model is not None:
-                mu_t = float(outcome_model(tr.context, target_act))
-                mu_l = float(outcome_model(tr.context, tr.action))
+                mu_t = _require_finite_float(outcome_model(tr.context, target_act), "mu_target")
+                mu_l = _require_finite_float(outcome_model(tr.context, tr.action), "mu_logged")
             else:
-                fallback_mu = float(tr.outcome_pred) if tr.outcome_pred is not None else 0.0
+                fallback_mu = (
+                    _require_finite_float(tr.outcome_pred, "outcome_pred")
+                    if tr.outcome_pred is not None
+                    else 0.0
+                )
                 mu_t = fallback_mu
                 mu_l = fallback_mu
 
             weights.append(w)
-            rewards.append(tr.reward)
+            rewards.append(reward)
             mu_target.append(mu_t)
-            dr_terms.append(mu_t + w * (tr.reward - mu_l))
+            dr_terms.append(mu_t + w * (reward - mu_l))
 
         return weights, rewards, mu_target, dr_terms, clipped_count
 
@@ -512,6 +556,18 @@ class DoublyRobustOPE:
         n_bootstrap: int = 200,
         seed: int = 42,
     ) -> OPEResult:
+        min_ess = _require_finite_float(min_ess, "min_ess")
+        if min_ess < 0.0:
+            raise ValueError(f"min_ess must be >= 0, got {min_ess!r}")
+        alpha = _require_finite_float(alpha, "alpha")
+        if not (0.0 < alpha < 1.0):
+            raise ValueError(f"alpha must satisfy 0 < alpha < 1, got {alpha!r}")
+        baseline_value = _require_finite_float(baseline_value, "baseline_value")
+        if isinstance(n_bootstrap, bool) or not isinstance(n_bootstrap, int) or n_bootstrap < 1:
+            raise ValueError(f"n_bootstrap must be a non-bool int >= 1, got {n_bootstrap!r}")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise TypeError(f"seed must be a non-bool int, got {type(seed).__name__}")
+
         traces = [LoggedTrace.from_any(t) for t in logged_traces]
         n = len(traces)
         if n == 0:
@@ -650,6 +706,24 @@ def evaluate_routing_policy_dr_ope(
     switch_tau: float | None = None,
 ) -> OPEResult:
     """Evaluate a routing policy using Doubly-Robust OPE with optional Switch-DR and empirical-Bernstein CI."""
+    baseline_value = _require_finite_float(baseline_value, "baseline_value")
+    min_ess = _require_finite_float(min_ess, "min_ess")
+    if min_ess < 0.0:
+        raise ValueError(f"min_ess must be >= 0, got {min_ess!r}")
+    clip_min = _require_finite_float(clip_min, "clip_min")
+    clip_max = _require_finite_float(clip_max, "clip_max")
+    if clip_min <= 0.0:
+        raise ValueError(f"clip_min must be > 0, got {clip_min!r}")
+    if clip_max < clip_min:
+        raise ValueError(f"clip_max ({clip_max!r}) must be >= clip_min ({clip_min!r})")
+    alpha = _require_finite_float(alpha, "alpha")
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must satisfy 0 < alpha < 1, got {alpha!r}")
+    if switch_tau is not None:
+        switch_tau = _require_finite_float(switch_tau, "switch_tau")
+        if switch_tau < 0.0:
+            raise ValueError(f"switch_tau must be >= 0, got {switch_tau!r}")
+
     norm_traces = [_normalize_routing_trace(t) for t in traces]
     n = len(norm_traces)
     if n == 0:
@@ -796,6 +870,15 @@ class VouchContract:
         *,
         contract_id: str | None = None,
     ) -> VouchContract:
+        if not isinstance(policy_name, str) or not policy_name.strip():
+            raise ValueError("policy_name must be a non-empty str")
+        if not isinstance(intervention, Mapping):
+            raise TypeError(f"intervention must be a Mapping, got {type(intervention).__name__}")
+        pred_tokens = _require_finite_float(predicted_delta_tokens, "predicted_delta_tokens")
+        pred_latency = _require_finite_float(
+            predicted_delta_latency_s, "predicted_delta_latency_s"
+        )
+        pred_pass = _require_finite_float(predicted_delta_pass_rate, "predicted_delta_pass_rate")
         cid = contract_id or hashlib.sha256(
             f"{policy_name}:{json.dumps(intervention, sort_keys=True)}".encode("utf-8")
         ).hexdigest()[:16]
@@ -803,17 +886,17 @@ class VouchContract:
             cid,
             policy_name,
             intervention,
-            predicted_delta_tokens,
-            predicted_delta_latency_s,
-            predicted_delta_pass_rate,
+            pred_tokens,
+            pred_latency,
+            pred_pass,
         )
         return cls(
             contract_id=cid,
             policy_name=policy_name,
             intervention=dict(intervention),
-            predicted_delta_tokens=float(predicted_delta_tokens),
-            predicted_delta_latency_s=float(predicted_delta_latency_s),
-            predicted_delta_pass_rate=float(predicted_delta_pass_rate),
+            predicted_delta_tokens=pred_tokens,
+            predicted_delta_latency_s=pred_latency,
+            predicted_delta_pass_rate=pred_pass,
             payload_hash=payload_hash,
             created_at=_utc_now_iso(),
         )
@@ -824,6 +907,10 @@ class VouchContract:
         contract: VouchContract,
         observed_outcome: Mapping[str, float],
     ) -> VouchAuditReceipt:
+        if not isinstance(observed_outcome, Mapping):
+            raise TypeError(
+                f"observed_outcome must be a Mapping, got {type(observed_outcome).__name__}"
+            )
         expected_hash = cls._compute_hash(
             contract.contract_id,
             contract.policy_name,
@@ -832,7 +919,10 @@ class VouchContract:
             contract.predicted_delta_latency_s,
             contract.predicted_delta_pass_rate,
         )
-        obs_dict = {str(k): float(v) for k, v in observed_outcome.items()}
+        obs_dict = {
+            str(k): _require_finite_float(v, f"observed_outcome[{k!r}]")
+            for k, v in observed_outcome.items()
+        }
         if expected_hash != contract.payload_hash:
             return VouchAuditReceipt(
                 contract_id=contract.contract_id,

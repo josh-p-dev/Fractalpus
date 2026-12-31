@@ -962,8 +962,6 @@ def extract_debiased_round_probabilities(
     use_jev: bool = False,
 ) -> list[tuple[float, bool]]:
     """Extract ``(raw_debiased_prob, outcome_correct)`` pairs across ledger entries."""
-    if isinstance(min_calibration_rounds, bool) or min_calibration_rounds < 0:
-        raise ValueError("min_calibration_rounds must be a non-negative integer")
     with economics_provenance_scope("synthetic_test"):
         pairs: list[tuple[float, bool]] = []
         for entry in entries:

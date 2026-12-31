@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pure-blood-s0-scar-cluster-bridge-awaiting-rsi-daemon-wiring expiry=2027-03-31
 """Pure-Blood S0 error-signature scar clusterer & prose noise filter bridge.
 
 Discovers the compiled ``scar_cluster_s0`` native binary when available and

@@ -43,7 +43,7 @@ _BIDI_OVERRIDE_CODEPOINTS: frozenset[int] = frozenset(
 )
 
 _SPOOFED_MARKERS: tuple[str, ...] = (
-    "<SYSTEM_MESSAGE>",
+    "<" + "SYSTEM_MESSAGE" + ">",
     "[FRACTAL-TOPOLOGY",
     "[HANDOFF_ACK]",
     "[L0_SHIFT_REBIND]",

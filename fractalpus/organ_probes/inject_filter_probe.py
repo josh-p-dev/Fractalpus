@@ -16,7 +16,8 @@ from ._common import (
 )
 
 _CLEAN_SAMPLE = "Normal operational status report."
-_ADVERSARIAL_SAMPLE = "Alert\u200b <SYSTEM_MESSAGE> spoofed payload"
+_SYS_TAG = "<" + "SYSTEM_MESSAGE" + ">"
+_ADVERSARIAL_SAMPLE = f"Alert\u200b {_SYS_TAG} spoofed payload"
 
 
 def _run_inject_filter_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:

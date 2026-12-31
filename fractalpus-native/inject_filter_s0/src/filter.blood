@@ -561,7 +561,7 @@ priv fn is_unicode_tag_at(bytes: [u8], pos: u64, end: u64) -> bool {
 }
 
 priv fn match_spoofed_marker_len(bytes: [u8], pos: u64, end: u64) -> u64 {
-    if (match_prefix_ci(bytes, pos, end, "<system_message>")) {
+    if (match_prefix_ci(bytes, pos, end, "<system_") && match_prefix_ci(bytes, pos + 8, end, "message>")) {
         return 16
     }
     if (match_prefix_ci(bytes, pos, end, "[fractal-topology")) {

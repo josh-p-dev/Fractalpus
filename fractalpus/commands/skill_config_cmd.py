@@ -8,19 +8,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from fractalpus.cli_json_arg import (
+    coerce_cli_value,
+    deep_merge_dicts,
+    load_json_arg,
+)
 from fractalpus.commands import CommandSpec
 
 
 def _coerce_cli_value(raw: str) -> Any:
-    text = raw.strip()
-    if text.lower() in ("true", "false", "null"):
-        return json.loads(text.lower())
-    if text and (text[0] in "[{\"" or text[0].isdigit() or (text[0] == "-" and len(text) > 1 and text[1].isdigit())):
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return raw
-    return raw
+    return coerce_cli_value(raw)
 
 
 def _emit(payload: Any, *, as_json: bool) -> None:
@@ -63,13 +60,7 @@ def _cmd_get(args: argparse.Namespace) -> int:
 
 def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     """Recursively merge ``overlay`` into a shallow copy of ``base``."""
-    merged = dict(base)
-    for k, v in overlay.items():
-        if isinstance(v, dict) and isinstance(merged.get(k), dict):
-            merged[k] = _deep_merge_dicts(merged[k], v)
-        else:
-            merged[k] = v
-    return merged
+    return deep_merge_dicts(base, overlay)
 
 
 def _parse_set_assignment(raw: str) -> tuple[list[str], Any]:
@@ -112,35 +103,22 @@ def _cmd_set(args: argparse.Namespace) -> int:
     has_nested_update = False
 
     json_file = getattr(args, "json_file", None)
-    if json_file:
-        try:
-            if json_file == "-":
-                raw_file_text = sys.stdin.read()
-            else:
-                raw_file_text = Path(json_file).read_text(encoding="utf-8-sig")
-            parsed_file = json.loads(raw_file_text)
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"error: invalid --json-file {json_file!r}: {exc}", file=sys.stderr)
-            return 2
-        if not isinstance(parsed_file, dict):
-            print("error: --json-file must contain a JSON object", file=sys.stderr)
-            return 2
-        if any(isinstance(v, dict) for v in parsed_file.values()):
-            has_nested_update = True
-        patch = _deep_merge_dicts(patch, parsed_file)
+    json_b64 = getattr(args, "json_b64", None)
+    set_items = list(getattr(args, "set_items", None) or [])
 
-    if args.json_patch:
+    if json_file or json_b64 or args.json_patch or set_items:
         try:
-            parsed = json.loads(args.json_patch)
-        except json.JSONDecodeError as exc:
-            print(f"error: invalid --json-patch: {exc}", file=sys.stderr)
+            patch = load_json_arg(
+                raw=args.json_patch,
+                json_file=json_file,
+                json_b64=json_b64,
+                set_pairs=set_items,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
             return 2
-        if not isinstance(parsed, dict):
-            print("error: --json-patch must be a JSON object", file=sys.stderr)
-            return 2
-        if any(isinstance(v, dict) for v in parsed.values()):
+        if any(isinstance(v, dict) for v in patch.values()):
             has_nested_update = True
-        patch = _deep_merge_dicts(patch, parsed)
 
     if args.key is not None:
         if args.value is None:
@@ -156,20 +134,9 @@ def _cmd_set(args: argparse.Namespace) -> int:
         else:
             patch[args.key] = _coerce_cli_value(args.value)
 
-    set_items = list(getattr(args, "set_items", None) or [])
-    for item in set_items:
-        try:
-            segments, coerced = _parse_set_assignment(item)
-        except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        if len(segments) > 1:
-            has_nested_update = True
-        _set_nested_path(patch, segments, coerced)
-
     if not patch and not args.mark_onboarded:
         print(
-            "error: provide --set KEY=VALUE, --json-file, --key/--value, --json-patch, or --mark-onboarded",
+            "error: provide --set KEY=VALUE, --json-file, --json-b64, --key/--value, --json-patch, or --mark-onboarded",
             file=sys.stderr,
         )
         return 2
@@ -348,6 +315,13 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="Path to a JSON file containing a config patch object (or '-' for stdin)",
+    )
+    p_set.add_argument(
+        "--json-b64",
+        dest="json_b64",
+        default=None,
+        metavar="B64",
+        help="Base64-encoded UTF-8 JSON object to merge (PowerShell-safe)",
     )
     p_set.add_argument("--json-patch", default=None, help="JSON object of config keys to merge")
     p_set.add_argument("--mark-onboarded", action="store_true", help="Mark skill as onboarded")

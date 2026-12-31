@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from fractalpus.cli_json_arg import load_json_arg, parse_ps51_json
 from fractalpus.commands import CommandSpec
 from fractalpus.smartscripts.blood_runner_bridge import (
     benchmark_native_vs_python,
@@ -16,11 +17,25 @@ from fractalpus.smartscripts.blood_runner_bridge import (
 )
 
 
-def _load_dag_or_sample(input_path: str | None, *, step_count: int = 4) -> dict[str, Any]:
+def _load_dag_or_sample(
+    input_path: str | None,
+    *,
+    step_count: int = 4,
+    json_file: str | None = None,
+    json_b64: str | None = None,
+) -> dict[str, Any]:
+    if json_file or json_b64:
+        return load_json_arg(json_file=json_file, json_b64=json_b64)
     if not input_path:
         return build_sample_dag(step_count=step_count)
+    stripped = input_path.strip()
+    if stripped.startswith("{"):
+        loaded = parse_ps51_json(stripped)
+        if not isinstance(loaded, dict):
+            raise TypeError("Expected JSON object in '--input'.")
+        return loaded
     raw = Path(input_path).read_text(encoding="utf-8")
-    loaded = json.loads(raw)
+    loaded = parse_ps51_json(raw)
     if not isinstance(loaded, dict):
         raise TypeError(f"Expected JSON object in '{input_path}'.")
     return loaded
@@ -52,13 +67,15 @@ def cmd_smartscript_native(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     force_python = bool(getattr(args, "force_python", False))
     input_path = getattr(args, "input", None)
+    json_file = getattr(args, "json_file", None)
+    json_b64 = getattr(args, "json_b64", None)
 
     try:
         if action == "validate":
-            dag = _load_dag_or_sample(input_path)
+            dag = _load_dag_or_sample(input_path, json_file=json_file, json_b64=json_b64)
             result = validate_smartscript_dag(dag, force_python=force_python)
         elif action == "run":
-            dag = _load_dag_or_sample(input_path)
+            dag = _load_dag_or_sample(input_path, json_file=json_file, json_b64=json_b64)
             result = run_smartscript_dag(
                 dag,
                 dry_run=bool(getattr(args, "dry_run", False)),
@@ -66,7 +83,16 @@ def cmd_smartscript_native(args: argparse.Namespace) -> int:
             )
         elif action == "bench":
             step_count = int(getattr(args, "steps", 4))
-            dag = _load_dag_or_sample(input_path, step_count=step_count) if input_path else None
+            dag = (
+                _load_dag_or_sample(
+                    input_path,
+                    step_count=step_count,
+                    json_file=json_file,
+                    json_b64=json_b64,
+                )
+                if (input_path or json_file or json_b64)
+                else None
+            )
             result = benchmark_native_vs_python(
                 dag,
                 iterations=int(getattr(args, "iterations", 100)),
@@ -109,7 +135,19 @@ def register_parser(
     p_validate.add_argument(
         "--input",
         default=None,
-        help="Optional path to a SmartScript DAG JSON file (uses built-in sample if omitted).",
+        help="Optional path to a SmartScript DAG JSON file or inline JSON object (uses built-in sample if omitted).",
+    )
+    p_validate.add_argument(
+        "--json-file",
+        dest="json_file",
+        default=None,
+        help="Optional path to a SmartScript DAG JSON file (or '-' for stdin).",
+    )
+    p_validate.add_argument(
+        "--json-b64",
+        dest="json_b64",
+        default=None,
+        help="Optional base64-encoded UTF-8 SmartScript DAG JSON object.",
     )
     p_validate.add_argument(
         "--force-python",
@@ -132,7 +170,19 @@ def register_parser(
     p_run.add_argument(
         "--input",
         default=None,
-        help="Optional path to a SmartScript DAG JSON file (uses built-in sample if omitted).",
+        help="Optional path to a SmartScript DAG JSON file or inline JSON object (uses built-in sample if omitted).",
+    )
+    p_run.add_argument(
+        "--json-file",
+        dest="json_file",
+        default=None,
+        help="Optional path to a SmartScript DAG JSON file (or '-' for stdin).",
+    )
+    p_run.add_argument(
+        "--json-b64",
+        dest="json_b64",
+        default=None,
+        help="Optional base64-encoded UTF-8 SmartScript DAG JSON object.",
     )
     p_run.add_argument(
         "--dry-run",
@@ -161,7 +211,19 @@ def register_parser(
     p_bench.add_argument(
         "--input",
         default=None,
-        help="Optional path to a SmartScript DAG JSON file (uses built-in sample if omitted).",
+        help="Optional path to a SmartScript DAG JSON file or inline JSON object (uses built-in sample if omitted).",
+    )
+    p_bench.add_argument(
+        "--json-file",
+        dest="json_file",
+        default=None,
+        help="Optional path to a SmartScript DAG JSON file (or '-' for stdin).",
+    )
+    p_bench.add_argument(
+        "--json-b64",
+        dest="json_b64",
+        default=None,
+        help="Optional base64-encoded UTF-8 SmartScript DAG JSON object.",
     )
     p_bench.add_argument(
         "--iterations",

@@ -382,6 +382,43 @@ def _extract_domain_token(name: str) -> str | None:
     return token
 
 
+def rank_strangler_hotspots(
+    candidates: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> list[dict[str, Any]]:
+    """Deterministically rank Strangler-Fig hotspot candidates by coupling and LOC.
+
+    Pure-stdlib ranking with no invented numeric caps. Handles empty,
+    single-file, and tied-score inputs cleanly with deterministic path
+    tie-breaking.
+    """
+    normalized: list[dict[str, Any]] = []
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or item.get("target_file") or "").replace("\\", "/")
+        if not path:
+            continue
+        coupling = float(item.get("contention_score") or 0.0)
+        fan_in = int(item.get("import_fan_in") or 0)
+        lines = int(item.get("lines") or 0)
+        entry = dict(item)
+        entry["path"] = path
+        entry["contention_score"] = coupling
+        entry["import_fan_in"] = fan_in
+        entry["lines"] = lines
+        normalized.append(entry)
+
+    normalized.sort(
+        key=lambda row: (
+            -float(row["contention_score"]),
+            -int(row["import_fan_in"]),
+            -int(row["lines"]),
+            str(row["path"]),
+        )
+    )
+    return normalized
+
+
 def _balanced_chunk_buckets(symbols: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     n = len(symbols)
     if n == 0:

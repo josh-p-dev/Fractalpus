@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.29] - 2026-12-31
+
+Patch release shipping 27 merged PRs since `v5.21.28` across Epics `UJ`, `UK`, `UM`, `UO`, `UP`, `UQ`, and `US` (live `SessionStart` / `PreToolUse` / `doctor` parity fixes, Blood S0 organs, World-Fabric scaling receipts, and Ghost Hands Canon Law 1 hardening).
+
+### Fixed — Hooks, Doctor & SessionStart Parity (`UM`, `UQ`)
+- **PreToolUse Error Sanitization (`#6848`, `#6888`):** Sanitized all Antigravity `PreToolUse` `main()` error responses.
+- **Doctor Version/Lock/Native Parity (`#6846`, `#6847`, `#6884`, `#6886`):** Normalized versions, checked `plugin_version` drift, added `--fix` remediation, matched platform target aliases, and preferred verified native binaries.
+- **SessionStart Compass & Scope Matching (`#6829`, `#6854`):** Discovered CLI commands in compass and matched `owner/repo` `scope_repo`.
+- **Bus Launch `--auto-role-layer` Parity (`#6814`, `#6850`, `#6863`):** Added `--auto-role-layer` to both Python CLI parser and Blood `lifecycle_launch.blood`.
+
+### Added — Pure-Blood S0, World-Fabric & Ghost Hands Multi-Seat (`UO`, `UP`, `US`)
+- **Blood S0 Organs (`#6834`, `#6859`, `#6860`, `#6868`, `#6890`, `#6893`):** Added `freshness_decay_s0` crate + bridge, hardened `smartscript_dag_s0` with parity/latency benchmark, and fail-closed `bus_router_s0` envelope validation.
+- **World-Fabric Scaling & Grounding (`#6837`, `#6870`, `#6875`, `#6881`):** SHA-256-sealed scaling tier receipts (`1->16->64+`), duplicate-frame digest dedup, freshness-bounded grounding cache, and cross-agent packed UIA/Jev Vision broadcast.
+- **Ghost Hands Multi-Seat & Canon Law 1 (`#6839`, `#6844`, `#6845`, `#6855`, `#6864`, `#6865`, `#6872`, `#6883`, `#6885`, `#6887`, `#6889`, `#6892`):** Parallel multi-seat orchestration with per-seat Tier B isolation, isolated `user-data-dir`, guaranteed lease release, Canon Law 1 target gate & anti-hollowing contract tests, readiness probe / mosaic recorder tests, and audio route bounds hardening.
+
+### Fixed — Fail-Closed Hardening & Performance (`UJ`, `UK`)
+- **Exorcist Parallel AST Scanning (`#6813`, `#6857`):** Parallel batched AST scanning and stage overlap.
+- **Module Hardening (`#6659`, `#6662`, `#6809`–`#6811`, `#6815`, `#6827`, `#6828`, `#6831`, `#6840`, `#6849`, `#6851`, `#6852`, `#6856`, `#6866`, `#6867`):** Fail-closed edge hardening across `doctor_repair`, `merkle-provenance`, `intel`, `stack_profiler`, `pack-hud`, `jev_tuner`, `mission_control`, and `desktop_pool`.
+
 ## [5.21.28] - 2026-12-31
 
 Patch release shipping 7 merged PRs since `v5.21.27`, completing Pure-Blood Wave 12 (`#6202`), Epic `UH` (`#6790`), and Epic `UI` (`#6794`).

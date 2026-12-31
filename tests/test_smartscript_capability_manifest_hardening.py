@@ -16,14 +16,6 @@ from fractalpus.smartscripts.capability_index import (
     CapabilityIndexError,
     compute_artifact_sha256,
 )
-from fractalpus.smartscripts.substrate_manifest import (
-    SCHEMA_VERSION,
-    build_substrate_manifest,
-    extract_flat_metrics,
-    to_depot_substrate_manifest,
-    validate_substrate_manifest,
-    write_substrate_manifest,
-)
 
 
 def _sample_pack(**overrides: Any) -> dict[str, Any]:
@@ -183,7 +175,19 @@ class TestCapabilityIndexHardening:
 
 
 class TestSubstrateManifestHardening:
+    @pytest.fixture(autouse=True)
+    def _require_depot(self) -> None:
+        pytest.importorskip("smartscript_depot")
+
     def test_build_write_and_validate_manifest(self, tmp_path: Path) -> None:
+        from fractalpus.smartscripts.substrate_manifest import (
+            SCHEMA_VERSION,
+            extract_flat_metrics,
+            to_depot_substrate_manifest,
+            validate_substrate_manifest,
+            write_substrate_manifest,
+        )
+
         manifest, path = write_substrate_manifest(tmp_path)
         assert path.is_file()
         assert manifest["schema_version"] == SCHEMA_VERSION
@@ -195,6 +199,12 @@ class TestSubstrateManifestHardening:
         assert depot is not None
 
     def test_validate_rejects_bad_inputs(self, tmp_path: Path) -> None:
+        from fractalpus.smartscripts.substrate_manifest import (
+            SCHEMA_VERSION,
+            build_substrate_manifest,
+            validate_substrate_manifest,
+        )
+
         with pytest.raises(TypeError, match="dict"):
             validate_substrate_manifest("not-a-dict")
         with pytest.raises(ValueError, match="schema_version"):
@@ -210,6 +220,11 @@ class TestSubstrateManifestHardening:
             validate_substrate_manifest(manifest)
 
     def test_extract_and_convert_reject_non_dict_and_wrong_schema(self) -> None:
+        from fractalpus.smartscripts.substrate_manifest import (
+            extract_flat_metrics,
+            to_depot_substrate_manifest,
+        )
+
         with pytest.raises(TypeError, match="dict"):
             extract_flat_metrics(["bad"])  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="schema_version"):

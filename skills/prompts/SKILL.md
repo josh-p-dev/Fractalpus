@@ -5,6 +5,9 @@ description: Save reusable @prompt templates and sticky shift reminders. (Fracta
 
 # [prompts](slashCommand;prompts) — Reusable `@prompt` Vault & Sticky Shift Reminders (`PCP`)
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 One unified hub for saving reusable `@prompt:<Name>` templates into the Prompt Vault and arming sticky post-compaction reminders that automatically survive context compactions and shift rollovers via `hooks/pcp_recovery_hook.py`.
 
 > **Encoding:** All Prompt Vault files, anchors, and skill docs are stored as **BOM-less UTF-8 with `\n` (LF) line endings**.

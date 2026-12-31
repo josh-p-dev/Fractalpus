@@ -13,6 +13,9 @@ disable-slash-command: true
 
 # `[research-plan](slashCommand;research-plan)` — Holistic 2-Phase Scout to Falsifiable Plan
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Freeze a strictly disjoint, AST-verified, falsifiable contract on `plan.md` before repo edits, composing the full **4-System Yin-Yang Organism** (Blood S0 deterministic facts + hosted `jev-1.16.0` S1 3-outcome gates + uncapped embedded OpenRouter `:floor` S2 + frontier Agentic S2), **Living RSI**, and hash-chained receipts. Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
 Preflight via Living CLI: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus config`, and `fractalpus capabilities --verify-live`.
 

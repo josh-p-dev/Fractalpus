@@ -5,6 +5,9 @@ description: Turn any repo, git history, or topic into a multi-host podcast. (Fr
 
 # [podcast](slashCommand;podcast) — Zero-Slop Multi-Host Podcast & Voice Memo Studio
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Turn any repository, git history, active swarm wave, or custom topic into a crisp, zero-slop multi-host podcast or solo voice memo — powered by the modular 6-stage `podcast-studio` SmartScript and local (`$0` Kokoro-82M / OS voice) or cloud (Gemini 3.8 Multi-Speaker, OpenAI, ElevenLabs) TTS.
 
 ## 1. Live Repo & Learned Preferences Inspection First + Adaptive Interview
@@ -24,7 +27,7 @@ Turn any repository, git history, active swarm wave, or custom topic into a cris
      4. Call `build_parameterized_execution_spec` to lock episode parameters into an executable spec.
    - Persist answers durably (unless "Use once" was chosen):
      ```bash
-     fractalpus skill-config set podcast --scope repo --mark-onboarded --json-patch '<json>'
+     fractalpus skill-config set podcast --scope repo --mark-onboarded --set key=value
      ```
 
 ## 2. Explicit Dry-Run & Consent Gate

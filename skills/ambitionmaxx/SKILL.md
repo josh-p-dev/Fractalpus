@@ -5,6 +5,9 @@ description: Crush sandbagging, push frontier ambition, and verify results live.
 
 # [ambitionmaxx](slashCommand;ambitionmaxx) — Universal Frontier-Pushing Anti-Sandbagging Booster
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 A domain-agnostic ambition and craft amplifier for any software, engineering, or creative repository. It eliminates sandbagging, false trade-offs, and artificial ceilings while keeping every claim grounded in live end-user verification.
 
 ## Core Ethos

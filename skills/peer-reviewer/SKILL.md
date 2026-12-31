@@ -9,6 +9,9 @@ disable-slash-command: true
 
 # `[peer-reviewer](slashCommand;peer-reviewer)` — Cross-Family Verification, Rev-60 Cap & Auto-Scar Immunity
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Dispatch scoped, single-pass, cross-family (`gpt-6.3-astra` / Codex and `claude-code`) reviews at high-leverage decision boundaries — architectural planning, PR verification, security/concurrency audits, and root-cause forensics — via `fractalpus peer-review` (`scripts/peer_reviewer.py`), feeding confirmed catches directly into **Auto-Scar immune compilation** (`fractalpus verify-falsify --compile-graveyard`).
 
 ## 1. Configuration (`.ops/fractalpus.json`)

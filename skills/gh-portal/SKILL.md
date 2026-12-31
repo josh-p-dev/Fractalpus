@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # `[gh-portal](slashCommand;gh-portal)` — Composable 3-Gear GitHub Issues & Mega-Epics Organ
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Pipe wave friction, sanitized `[recover-intent](slashCommand;recover-intent)` blueprints, `[exorcise](slashCommand;exorcise)` rescue plans, or structured architecture notes straight into `fractalpus gh-portal` with fail-closed public/private airlock scrubbing, calibrated S1 duplicate/atomicity screening, and `--dry-run` preview safety.
 
 ## Composable 3-Gear Yin-Yang Architecture

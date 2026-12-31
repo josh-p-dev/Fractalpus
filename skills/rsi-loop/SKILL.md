@@ -14,6 +14,9 @@ disable-slash-command: true
 
 # `[rsi-loop](slashCommand;rsi-loop)` — Closed-Loop Compounding Operational RSI
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Convert real harvested wave friction into compounding upgrades across `hooks/`, `scripts/`, `fractalpus/`, `pcp/roles/`, `skills/`, SmartScripts, and tests using **Living RSI** (Immutable Rails, Bi-Temporal Graveyard & Scars, Live `ACTIVE` BAI Racing, Auto-Composer Crystallization, and `<3m` Local Self-Assimilation). Canonical invariants: `pcp/base.md`, `rules/AGENTS.md`.
 Quick health probes: `fractalpus status`, `fractalpus doctor --fix`, `fractalpus config`, and `fractalpus capabilities --verify-live`.
 

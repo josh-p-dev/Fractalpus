@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # `[humanizer](slashCommand;humanizer)` — Investigative Composed Yin-Yang Humanizer
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Turn live repositories, engineering receipts, and status briefings into sharp, zero-slop human narrative and dyadic scripts via `fractalpus humanizer` (`investigative-humanizer-portal`, `smartscript.v2`).
 
 > **NOT detached paragraph rewriting or 47-word regex synonym swaps:** Real humanization investigates live code/git receipts first, synthesizes antagonistically, locks every factual claim deterministically, and passes fail-closed QA before delivery.

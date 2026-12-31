@@ -11,6 +11,9 @@ disable-slash-command: true
 
 # `[jev](slashCommand;jev)` — Agent-Native Jev 1.16.0 LTSafe System-One Mastery
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Model:** `jev-1.16.0` (LTSafe through `2028-12-16`) · **Hosted API:** `https://api.typesafe.ai/v1/systemone` (paid hosted HTTPS service — **never** local, in-process, or `$0` execution)
 > **Pricing:** **`$0.021 / 1M` input tokens** (50% promo through **`2026-12-31 UTC`**), **`$0.042 / 1M` input tokens** standard from `2027-01-01 UTC`, **`$0` free output tokens**.
 > **Context:** `64k` / `32k` default; `262k` long-context via `TypeSafe-Danger-Zone-Long-Context: true`.

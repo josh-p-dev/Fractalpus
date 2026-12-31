@@ -8,6 +8,9 @@ disable-slash-command: true
 
 # `setup-keys` — Secure Local API Key Setup
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run setup-and-heal`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [setup](slashCommand;setup) instead. Kept for hook and agent references.
 
 Store API keys for **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214:floor`) and **Jev** (`jev-1.16.0`) safely on Windows, macOS, and Linux. Keys are entered echo-free via Python's `getpass.getpass()` and are never printed to chat, logs, or git.
@@ -28,7 +31,7 @@ Once saved, Fractalpus automatically uses them for fast triage, routing, verific
    - Call `build_parameterized_execution_spec` to lock the selected key-setup plan into an executable spec.
 3. Persist durable non-secret defaults when onboarding or reconfiguring (never storing raw secrets in `skill_prefs.json`!):
    ```bash
-   fractalpus skill-config set setup-keys --scope repo --mark-onboarded --json-patch '<json>'
+   fractalpus skill-config set setup-keys --scope repo --mark-onboarded --set key=value
    ```
    *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
 

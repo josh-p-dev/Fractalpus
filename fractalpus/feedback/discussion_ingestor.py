@@ -281,6 +281,7 @@ def ingest_discussions(
     max_items: int = 25,
     sync_intake_receipts: bool = False,
     comment_runner: Any = None,
+    dispatch_alerts: bool = True,
 ) -> dict[str, Any]:
     """Ingest GitHub Discussions into quarantine or sole-founder intake cards."""
     from fractalpus.feedback.discussion_sync import _resolve_repo_slug
@@ -415,6 +416,17 @@ def ingest_discussions(
                 )
             )
 
+    dispatch_result: dict[str, Any] = {}
+    if dispatch_alerts and not dry_run and ingested:
+        try:
+            from fractalpus.feedback.intake_dispatcher import (
+                dispatch_untriaged_intake_alerts,
+            )
+
+            dispatch_result = dispatch_untriaged_intake_alerts(root)
+        except Exception as exc:  # noqa: BLE001
+            dispatch_result = {"ok": False, "error": str(exc)}
+
     return {
         "ok": True,
         "dry_run": bool(dry_run),
@@ -428,6 +440,7 @@ def ingest_discussions(
         "quarantined": quarantined,
         "cursor_path": str(cursor_path),
         "intake_receipts": receipt_results,
+        "dispatch_alerts": dispatch_result,
     }
 
 

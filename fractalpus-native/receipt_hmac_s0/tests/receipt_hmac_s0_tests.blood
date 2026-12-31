@@ -183,3 +183,74 @@ test "whitespace-only, empty object, and trailing chars edge cases" {
     assert(!trailing.valid)
     assert(trailing.error_code == "INVALID_JSON")
 }
+
+test "sha256 and hmac_sha256 block-size boundary lengths" {
+    let a55 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a56 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a63 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a65 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a119 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a120 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a128 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    assert(sha256_hex(a55) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318")
+    assert(sha256_hex(a56) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+    assert(sha256_hex(a63) == "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34")
+    assert(sha256_hex(a64) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+    assert(sha256_hex(a65) == "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+    assert(sha256_hex(a119) == "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb")
+    assert(sha256_hex(a120) == "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c")
+    assert(sha256_hex(a128) == "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e")
+
+    let k32 = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+    assert(hmac_sha256_hex(k32, a55) == "24d54ebf1905d2f40a7fcb667c54cdf9f4e3dc14b56e14c9d0ea3814c1695fad")
+    assert(hmac_sha256_hex(k32, a56) == "5f4e1e2b93b2829cb29d541d12951b5e275286fb0318ea83f917f51d3054f416")
+    assert(hmac_sha256_hex(k32, a64) == "de0e03c5bf2fe5aab7eb9ed8594a09d91c3ef3795ddf3d4ee80d0238180b5c11")
+    assert(hmac_sha256_hex(k32, a65) == "935d78a7bd33b83f9f3c3afdccb571b51316694d0430558aeb4239170801edd3")
+    assert(hmac_sha256_hex(k32, a119) == "7abcb8384531bfbf33ee1c7ef68876ed71ab81a9a7f073e7431f1229c65a813e")
+    assert(hmac_sha256_hex(k32, a120) == "f3322a1c2af0084161b0cf596417823975e9b62b8255fb3179e4d49bd0f94c93")
+    assert(hmac_sha256_hex(k32, a128) == "23e9b70bf3a0a53547a4a9e23df1930e66db8a4695e4aec4666dca435f7e7395")
+
+    let k63 = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+    let k64 = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+    let k65 = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+    let k128 = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+    assert(hmac_sha256_hex(k63, "") == "a73e4ae46b2a9f2402fff056e156c0a25551e3db5097f9367522239bfbc2d02e")
+    assert(hmac_sha256_hex(k63, a64) == "efb59b53a1ed25172496d6e675dee680ea1dfe37d0cb04ce6d3bc540bebcdebc")
+    assert(hmac_sha256_hex(k64, "") == "83026a325aaee70e36cfe607536aa1054104ad1077c36134810d4ccded1ccd3b")
+    assert(hmac_sha256_hex(k64, a64) == "be3d7fe630653ed1d0337820c56df488dcf1345d4462cac69ea00a98e2478713")
+    assert(hmac_sha256_hex(k65, "") == "41f1c4cc3107cd5b8d92460f61032902bfdb06484eef17e861b83a5012d3b7f3")
+    assert(hmac_sha256_hex(k65, a64) == "43938807b24b2b286952dc2f405a89d756b7af9fb70a1144eee04d9e222bd6ef")
+    assert(hmac_sha256_hex(k128, a64) == "801fb6dbdc5a059892b7acf928bdb297524b19c9c010c2226cc53424f5e68ec2")
+}
+
+test "unicode payloads and single-bit tamper detection" {
+    let unicode_msg = "héllo 世界 🚀"
+    let unicode_key = "ключ-🔑"
+    assert(sha256_hex(unicode_msg) == "f8f7614aca7d882238f2793ab44db4adffa5d901e3231a7b9e3723e817f3921f")
+    assert(hmac_sha256_hex(unicode_key, unicode_msg) == "fa02986f81883834ed46684741d4478ea289e8be8c47be108aa169937e3a60d9")
+
+    // Single-character flip in first, middle, and last nibble rejected
+    let base = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let flip_first = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let flip_mid = "0123456789abcdef0123456789abcdee0123456789abcdef0123456789abcdef"
+    let flip_last = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
+    assert(digests_equal(base, base))
+    assert(!digests_equal(base, flip_first))
+    assert(!digests_equal(base, flip_mid))
+    assert(!digests_equal(base, flip_last))
+
+    // Length mismatch and invalid hex rejection
+    let longer = "${base}0"
+    let shorter = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+    assert(!digests_equal(base, longer))
+    assert(!digests_equal(base, shorter))
+    assert(!is_valid_sha256_hex(longer))
+    assert(!is_valid_sha256_hex(shorter))
+    assert(!is_valid_sha256_hex("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"))
+
+    // hash_node_hex rejects odd-length or non-hex inputs
+    assert(hash_node_hex("abc", base) is .None)
+    assert(hash_node_hex(base, "zz") is .None)
+}

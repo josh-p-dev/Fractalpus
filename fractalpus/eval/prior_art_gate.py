@@ -23,6 +23,7 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -607,7 +608,15 @@ def _make_default_jev_depth_fn() -> JevDepthFn:
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     prob = float(v)
                     break
-        is_deep = prob is not None and prob >= 0.5
+        if prob is not None and (not math.isfinite(prob) or prob < 0.0 or prob > 1.0):
+            return {
+                "ok": False,
+                "shallow_skim": True,
+                "model": decision.answered_model or model_slug,
+                "probability": None,
+                "response_sha256": decision.response_sha256,
+            }
+        is_deep = prob is not None and math.isfinite(prob) and 0.5 <= prob <= 1.0
         return {
             "ok": is_deep,
             "shallow_skim": not is_deep,
@@ -762,9 +771,19 @@ def verify_plan_contract_prior_art(
     jev_fn: JevDepthFn | None = None,
 ) -> PriorArtGateReport:
     """Verify prior-art citations inside a ``PlanContractV1`` mapping."""
+    if not isinstance(contract, Mapping):
+        return _finalize_report(
+            citations=(),
+            checked_artifacts=(source_artifact,),
+            extra_violations=(f"contract_not_mapping:{source_artifact}",),
+            require_citations=require_citations,
+            jev_enabled=bool(use_jev or jev_fn is not None),
+            verify_paths=verify_paths,
+        )
     root = Path(repo_root).resolve() if repo_root is not None else None
     effective_jev = jev_fn if jev_fn is not None else (_make_default_jev_depth_fn() if use_jev else None)
     citations: list[PriorArtCitation] = []
+    extra_violations: list[str] = []
 
     # Explicit citation fields: every entry is evaluated.
     for key in _PLAN_CONTRACT_CITATION_KEYS:
@@ -774,18 +793,20 @@ def verify_plan_contract_prior_art(
         entries = raw_val if isinstance(raw_val, (list, tuple)) else [raw_val]
         for idx, entry in enumerate(entries, start=1):
             text = _format_contract_entry(entry)
-            if text.strip():
-                citations.append(
-                    _build_citation(
-                        source_artifact=source_artifact,
-                        line_no=idx,
-                        section=key,
-                        raw_text=text,
-                        repo_root=root,
-                        verify_paths=verify_paths,
-                        jev_fn=effective_jev,
-                    )
+            if not text.strip():
+                extra_violations.append(f"empty_citation_entry:{key}:{idx}")
+                continue
+            citations.append(
+                _build_citation(
+                    source_artifact=source_artifact,
+                    line_no=idx,
+                    section=key,
+                    raw_text=text,
+                    repo_root=root,
+                    verify_paths=verify_paths,
+                    jev_fn=effective_jev,
                 )
+            )
 
     # Free-text contract fields: only evaluate items that trigger prior-art patterns.
     for key in _PLAN_CONTRACT_SCAN_KEYS:
@@ -811,6 +832,7 @@ def verify_plan_contract_prior_art(
     return _finalize_report(
         citations=citations,
         checked_artifacts=(source_artifact,),
+        extra_violations=extra_violations,
         require_citations=require_citations,
         jev_enabled=effective_jev is not None,
         verify_paths=verify_paths,
@@ -950,6 +972,14 @@ def suggest_prior_art_synergies(
     min_leverage: float = 0.70,
 ) -> list[dict[str, Any]]:
     """Synthesize serialized cross-organ synergy proposals for prior-art waves."""
+    if (
+        isinstance(min_leverage, bool)
+        or not isinstance(min_leverage, (int, float))
+        or not math.isfinite(min_leverage)
+        or min_leverage < 0.0
+        or min_leverage > 1.0
+    ):
+        raise ValueError(f"min_leverage must be a finite float in [0.0, 1.0], got {min_leverage!r}")
     snapshot = (
         snapshot_self_perception(source)
         if isinstance(source, (str, Path))

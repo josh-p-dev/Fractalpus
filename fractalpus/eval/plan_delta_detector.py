@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import time
 from typing import Any
 
@@ -48,7 +49,18 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _validate_finite_unit_float(value: Any, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0]")
+    f = float(value)
+    if not math.isfinite(f) or f < 0.0 or f > 1.0:
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    return f
+
+
 def _normalize_for_fingerprint(value: Any) -> Any:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Non-finite float in plan payload: {value!r}")
     if isinstance(value, Mapping):
         return {
             str(k): _normalize_for_fingerprint(v)
@@ -69,6 +81,7 @@ def canonical_plan_fingerprint(plan: Any) -> str:
         normalized,
         sort_keys=True,
         separators=(",", ":"),
+        allow_nan=False,
         default=str,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -231,6 +244,8 @@ def detect_plan_delta(
     provenance: Mapping[str, Any] | None = None,
 ) -> PlanDeltaReceipt:
     """Compute structural plan delta and emit a classified SS-31 receipt."""
+    validated_risk = _validate_finite_unit_float(predicted_risk, name="predicted_risk")
+    validated_threshold = _validate_finite_unit_float(delta_threshold, name="delta_threshold")
     t0 = time.perf_counter()
     pre_fp = canonical_plan_fingerprint(pre_plan)
     post_fp = canonical_plan_fingerprint(post_plan)
@@ -241,13 +256,15 @@ def detect_plan_delta(
         score, changed_fields, diff_ops = compute_plan_diff(pre_plan, post_plan)
 
     warning_emitted = bool(warning_id)
-    delta_detected = (pre_fp != post_fp) and (score > delta_threshold)
+    delta_detected = (pre_fp != post_fp) and (score > validated_threshold)
     classification = classify_intervention(
         warning_emitted=warning_emitted,
         plan_delta_detected=delta_detected,
         outcome=outcome,
     )
     latency_ms = (time.perf_counter() - t0) * 1000.0
+    if not math.isfinite(latency_ms) or latency_ms < 0.0:
+        raise ValueError(f"latency_ms must be finite and >= 0.0, got {latency_ms!r}")
     outcome_str = (
         ("success" if outcome else "failure") if isinstance(outcome, bool) else str(outcome)
     )
@@ -264,7 +281,7 @@ def detect_plan_delta(
         diff_ops=tuple(diff_ops),
         classification=classification,
         outcome=outcome_str,
-        predicted_risk=max(0.0, min(1.0, float(predicted_risk))),
+        predicted_risk=validated_risk,
         latency_ms=latency_ms,
         pre_fingerprint=pre_fp,
         post_fingerprint=post_fp,
@@ -276,7 +293,9 @@ class PlanDeltaTracker:
     """Low-latency (<2ms p95) hook-boundary warning emission & correlation tracker."""
 
     def __init__(self, *, delta_threshold: float = 0.0) -> None:
-        self._delta_threshold = float(delta_threshold)
+        self._delta_threshold = _validate_finite_unit_float(
+            delta_threshold, name="delta_threshold"
+        )
         self._pending: dict[str, PendingWarning] = {}
         self._receipts: list[PlanDeltaReceipt] = []
 
@@ -290,12 +309,13 @@ class PlanDeltaTracker:
         metadata: Mapping[str, Any] | None = None,
     ) -> PendingWarning:
         """Register an emitted warning at the hook boundary."""
+        validated_risk = _validate_finite_unit_float(predicted_risk, name="predicted_risk")
         pending = PendingWarning(
             warning_id=warning_id,
             source=source,
             pre_plan=pre_plan,
             pre_fingerprint=canonical_plan_fingerprint(pre_plan),
-            predicted_risk=max(0.0, min(1.0, float(predicted_risk))),
+            predicted_risk=validated_risk,
             emitted_perf_ns=time.perf_counter_ns(),
             emitted_utc=_utc_now_iso(),
             metadata=dict(metadata or {}),
@@ -373,6 +393,8 @@ def benchmark_correlation_latency(
     sample_plans: Sequence[tuple[Any, Any, str]] | None = None,
 ) -> dict[str, Any]:
     """Benchmark hook-boundary emission + correlation latency across a realistic batch."""
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
     tracker = PlanDeltaTracker()
     defaults: list[tuple[Any, Any, str]] = list(sample_plans or [])
     if not defaults:

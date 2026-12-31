@@ -59,3 +59,11 @@ test "glob overlap handles star double star question and backslash normalization
     assert(globs_overlap("src/**", "src/deep/nested/file.blood"))
     assert(!globs_overlap("src/*.py", "tests/*.py"))
 }
+
+test "cli entrypoint dispatches version and rejects unknown subcommand" {
+    provide { std.sys.Host } {
+        assert(run_cli_args(["--version"]) == 0u8)
+        assert(run_cli_args(["unknown-cmd"]) == 1u8)
+    }
+}
+

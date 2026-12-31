@@ -104,30 +104,42 @@ def _safe_int(value: Any) -> int:
     return 0
 
 
-def _is_valid_sha(sha: str) -> bool:
-    return bool(sha and _HEX_SHA_RE.fullmatch(sha))
+def _is_valid_sha(sha: Any) -> bool:
+    return type(sha) is str and bool(sha and _HEX_SHA_RE.fullmatch(sha))
+
+
+def _has_control_or_null(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
 def _extract_repo_full_name(
-    flat_keys: tuple[str, ...],
+    flat_keys: tuple[Any, ...],
     repo_obj: Any,
     owner_obj: Any,
 ) -> str:
     if isinstance(repo_obj, Mapping):
         name_with_owner = repo_obj.get("nameWithOwner")
-        if isinstance(name_with_owner, str) and name_with_owner.strip():
-            return name_with_owner.strip()
+        if type(name_with_owner) is str and not _has_control_or_null(name_with_owner):
+            cleaned = name_with_owner.strip()
+            if cleaned:
+                return cleaned
         owner_login = ""
         if isinstance(owner_obj, Mapping):
             raw_owner = owner_obj.get("login")
-            if isinstance(raw_owner, str):
-                owner_login = raw_owner.strip()
+            if type(raw_owner) is str and not _has_control_or_null(raw_owner):
+                cleaned_owner = raw_owner.strip()
+                if cleaned_owner:
+                    owner_login = cleaned_owner
         repo_name = repo_obj.get("name")
-        if isinstance(repo_name, str) and repo_name.strip() and owner_login:
-            return f"{owner_login}/{repo_name.strip()}"
+        if type(repo_name) is str and not _has_control_or_null(repo_name):
+            cleaned_repo = repo_name.strip()
+            if cleaned_repo and owner_login:
+                return f"{owner_login}/{cleaned_repo}"
     for candidate in flat_keys:
-        if candidate:
-            return candidate
+        if type(candidate) is str and not _has_control_or_null(candidate):
+            cleaned_candidate = candidate.strip()
+            if cleaned_candidate:
+                return cleaned_candidate
     return ""
 
 
@@ -386,19 +398,23 @@ def evaluate_pr_origin_gate(
 
     head_repo = _extract_repo_full_name(
         (
-            str(pr.get("head_repo_full_name") or "").strip(),
-            str(pr.get("head_repo") or "").strip(),
+            pr.get("head_repo_full_name"),
+            pr.get("head_repo"),
         ),
         pr.get("headRepository"),
         pr.get("headRepositoryOwner"),
     )
 
-    explicit_base = (base_repo_full_name or "").strip()
+    explicit_base = (
+        base_repo_full_name.strip()
+        if type(base_repo_full_name) is str and not _has_control_or_null(base_repo_full_name)
+        else ""
+    )
     if explicit_base:
         base_repo = explicit_base
     else:
         base_repo = _extract_repo_full_name(
-            (str(pr.get("base_repo_full_name") or "").strip(),),
+            (pr.get("base_repo_full_name"),),
             pr.get("baseRepository"),
             pr.get("baseRepositoryOwner"),
         ) or DEFAULT_BASE_REPO_FULL_NAME

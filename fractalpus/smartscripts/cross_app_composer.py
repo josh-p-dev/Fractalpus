@@ -20,11 +20,57 @@ from typing import Any
 
 from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 from fractalpus.ghost_hands.safety_walls import (
+    INPUT_PURITY_EXIT_CODE,
+    InputPurityVerdict,
+)
+from fractalpus.ghost_hands.safety_walls import (
     InputPurityViolation as CanonLawViolationError,
 )
 
 # Legacy choreographer / universal_apps modules retired in 8-module core reset.
-validate_canon_law_1: Any = None
+_CANON_LAW_1_COMPOSER_FORBIDDEN_RE: re.Pattern[str] = re.compile(
+    r"(?:\bblender\s+--background\b|(?:^|\s)--python(?:\s|=|$)|\bbpy\b|\bfluidsynth\b|"
+    r"\breaper\s+-renderproject\b|\burllib(?:\.request)?\b|\bcurl\b|\bwget\b|"
+    r"\bRuntime\.evaluate\b|\bpage\.evaluate\b|\bWM_SETTEXT\b|osc://|\bsend_osc\b|"
+    r"rpc_bypass|private_rpc)",
+    re.IGNORECASE,
+)
+
+
+def validate_canon_law_1(text: str, *, context: str = "cross_app_composer") -> None:
+    """Fail-closed Canon Law 1 check rejecting hollowing shortcuts in composer text."""
+    if not isinstance(text, str):
+        reason = f"{context}: expected str, got {type(text).__name__}"
+        raise CanonLawViolationError(
+            InputPurityVerdict(
+                ok=False,
+                exit_code=INPUT_PURITY_EXIT_CODE,
+                violations=("invalid_type",),
+                reason=reason,
+                hardware_event_count=0,
+                pixel_delta=0.0,
+                pre_capture_sha256=None,
+                post_capture_sha256=None,
+            )
+        )
+    match = _CANON_LAW_1_COMPOSER_FORBIDDEN_RE.search(text)
+    if match is not None:
+        token = match.group(0)
+        reason = f"{context}: forbidden Canon Law 1 hollowing shortcut {token!r}"
+        raise CanonLawViolationError(
+            InputPurityVerdict(
+                ok=False,
+                exit_code=INPUT_PURITY_EXIT_CODE,
+                violations=(token,),
+                reason=reason,
+                hardware_event_count=0,
+                pixel_delta=0.0,
+                pre_capture_sha256=None,
+                post_capture_sha256=None,
+            )
+        )
+
+
 DiscoveredApp: Any = Any
 DiscoveryReceipt: Any = Any
 discover_universal_apps: Any = None

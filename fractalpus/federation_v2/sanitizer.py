@@ -10,7 +10,7 @@ import configparser
 import dataclasses
 import re
 import socket
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -457,7 +457,7 @@ def sanitize_item(
 
     def _walk(node: Any, path: str) -> None:
         nonlocal scanned_fields
-        if isinstance(node, dict):
+        if isinstance(node, Mapping):
             for raw_k, raw_v in node.items():
                 key_str = str(raw_k)
                 child_path = f"{path}.{key_str}" if path else key_str
@@ -474,7 +474,7 @@ def sanitize_item(
                     )
                 _walk(raw_v, child_path)
             return
-        if isinstance(node, (list, tuple, set)):
+        if isinstance(node, (list, tuple, set, frozenset)):
             for idx, elem in enumerate(node):
                 _walk(elem, f"{path}[{idx}]")
             return

@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Behavioral CI anti-drift gate for canonical Antigravity slash-command syntax.
+
+Scans copy-paste prompt blocks, bus launch generators, skill handoffs, and
+``pcp/`` templates for non-invoking bare ``/command`` references that should
+use the canonical ``[<cmd>](slashCommand;<cmd>)`` syntax (semicolon ``;``, no
+leading ``/``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+DEFAULT_COMMANDS: frozenset[str] = frozenset(
+    {
+        "astra-sniper",
+        "blood",
+        "boost",
+        "borax-party",
+        "browser",
+        "chief-of-staff",
+        "compact",
+        "exorcise",
+        "fractalpus",
+        "fractalpus-feedback",
+        "gh-board",
+        "gh-portal",
+        "ghost-hands",
+        "goal",
+        "grill-me",
+        "guide",
+        "humanizer",
+        "init-org",
+        "jev",
+        "l0",
+        "l1",
+        "l2",
+        "l3",
+        "learn",
+        "ops-delegate",
+        "pcp",
+        "peer-reviewer",
+        "plan",
+        "podcast",
+        "pp",
+        "recover-intent",
+        "research-plan",
+        "rsi-loop",
+        "schedule",
+        "setup-keys",
+        "shatter",
+        "shift-handoff",
+        "smartscripts",
+        "status",
+        "submit-feedback",
+        "swarm",
+        "teamwork",
+        "upgrade",
+    }
+)
+
+
+def _load_commands() -> frozenset[str]:
+    """Optionally extend default command list from fractalpus.slash_command_format."""
+    try:
+        from fractalpus import slash_command_format  # type: ignore[attr-defined]
+    except ImportError:
+        return DEFAULT_COMMANDS
+
+    for attr in ("SLASH_COMMANDS", "KNOWN_SLASH_COMMANDS", "CANONICAL_COMMANDS"):
+        candidate = getattr(slash_command_format, attr, None)
+        if isinstance(candidate, (set, frozenset, list, tuple)):
+            return DEFAULT_COMMANDS | frozenset(str(c).lstrip("/") for c in candidate if c)
+    return DEFAULT_COMMANDS
+
+
+KNOWN_COMMANDS: frozenset[str] = _load_commands()
+
+# Build regex matching bare /command outside paths, URLs, and filenames.
+_SORTED_CMDS = "|".join(re.escape(c) for c in sorted(KNOWN_COMMANDS, key=len, reverse=True))
+BARE_SLASH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.\-/\\])/(?P<cmd>{_SORTED_CMDS})(?![A-Za-z0-9_\-/])(?!\.[A-Za-z0-9])"
+)
+
+# Mask patterns that are never invocable bare slash commands.
+URL_RE = re.compile(r"https?://\S+|ftp://\S+|file://\S+|mailto:\S+")
+CANONICAL_LINK_RE = re.compile(r"\[[^\]]*\]\(slashCommand;[^)]+\)")
+ALLOW_RE = re.compile(r"(?:#|<!--)\s*slash-command-gate:\s*allow")
+YAML_FRONTMATTER_NAME_RE = re.compile(r"^\s*name\s*:")
+
+SCAN_SUFFIXES: frozenset[str] = frozenset({".md", ".py", ".txt", ".json", ".yaml", ".yml"})
+SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"}
+)
+
+
+def _mask_safe_spans(line: str) -> str:
+    """Replace URLs and canonical slashCommand links with equal-length spaces."""
+    chars = list(line)
+    for pattern in (URL_RE, CANONICAL_LINK_RE):
+        for match in pattern.finditer(line):
+            for idx in range(match.start(), match.end()):
+                chars[idx] = " "
+    return "".join(chars)
+
+
+def _display_path(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _is_excluded(rel_posix: str, excludes: list[str]) -> bool:
+    return any(fnmatch.fnmatch(rel_posix, pattern) for pattern in excludes)
+
+
+def scan_file(path: Path, root: Path | None = None) -> list[dict[str, Any]]:
+    """Scan a single file and return a list of violation dicts."""
+    try:
+        source = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    base_root = root if root is not None else REPO_ROOT
+    rel_path = _display_path(path, base_root)
+    lines = source.splitlines()
+    violations: list[dict[str, Any]] = []
+
+    is_markdown = path.suffix.lower() == ".md"
+    in_frontmatter = False
+
+    for lineno, line in enumerate(lines, start=1):
+        # Track YAML frontmatter at top of Markdown files.
+        if is_markdown and lineno == 1 and line.strip() == "---":
+            in_frontmatter = True
+            continue
+        if in_frontmatter:
+            if line.strip() == "---":
+                in_frontmatter = False
+                continue
+            if YAML_FRONTMATTER_NAME_RE.match(line):
+                continue
+            continue
+
+        if ALLOW_RE.search(line):
+            continue
+
+        masked = _mask_safe_spans(line)
+        for match in BARE_SLASH_RE.finditer(masked):
+            cmd = match.group("cmd")
+            violations.append(
+                {
+                    "file": rel_path,
+                    "line": lineno,
+                    "column": match.start() + 1,
+                    "command": f"/{cmd}",
+                    "suggested": f"[{cmd}](slashCommand;{cmd})",
+                    "message": (
+                        f"bare '/{cmd}' should use canonical syntax "
+                        f"'[{cmd}](slashCommand;{cmd})'"
+                    ),
+                }
+            )
+
+    return violations
+
+
+def _collect_default_files(root: Path) -> list[Path]:
+    """Collect default repo scan targets when --paths is omitted."""
+    files: list[Path] = []
+    skills_dir = root / "skills"
+    if skills_dir.is_dir():
+        files.extend(sorted(p for p in skills_dir.glob("*/SKILL.md") if p.is_file()))
+
+    pcp_dir = root / "pcp"
+    if pcp_dir.is_dir():
+        files.extend(sorted(p for p in pcp_dir.rglob("*.md") if p.is_file()))
+
+    bus_dir = root / "fractalpus" / "bus"
+    if bus_dir.is_dir():
+        files.extend(
+            sorted(
+                p
+                for p in bus_dir.rglob("*.py")
+                if p.is_file() and not any(part in SKIP_DIRS for part in p.parts)
+            )
+        )
+
+    agents_md = root / "AGENTS.md"
+    if agents_md.is_file():
+        files.append(agents_md)
+
+    return files
+
+
+def _collect_from_paths(raw_paths: list[str], root: Path) -> list[Path]:
+    """Resolve user-supplied --paths (files or directories, relative to root or absolute)."""
+    files: list[Path] = []
+    for raw in raw_paths:
+        target = Path(raw)
+        if not target.is_absolute():
+            candidate = root / raw
+            if candidate.exists():
+                target = candidate
+        if not target.exists():
+            continue
+        if target.is_file():
+            files.append(target)
+        elif target.is_dir():
+            for p in sorted(target.rglob("*")):
+                if (
+                    p.is_file()
+                    and p.suffix.lower() in SCAN_SUFFIXES
+                    and not any(part in SKIP_DIRS for part in p.parts)
+                ):
+                    files.append(p)
+    return files
+
+
+def _dedupe_and_filter(paths: list[Path], root: Path, excludes: list[str]) -> list[Path]:
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for path in paths:
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        rel_posix = _display_path(path, root)
+        if excludes and _is_excluded(rel_posix, excludes):
+            continue
+        result.append(path)
+    return result
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Gate checking for non-invoking bare /command syntax in prompts, skills, bus, and pcp templates."
+    )
+    parser.add_argument(
+        "--paths",
+        nargs="+",
+        default=None,
+        help="Files or directories to scan (relative to --root or absolute). Defaults to full-repo scan.",
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=REPO_ROOT,
+        help="Repository root for resolving relative paths and reporting (default: repo root).",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Glob pattern (repeatable) matched against repo-relative POSIX paths to exclude.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON receipt output.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    root: Path = args.root.resolve()
+    excludes: list[str] = list(args.exclude or [])
+
+    if args.paths:
+        raw_files = _collect_from_paths(args.paths, root)
+    else:
+        raw_files = _collect_default_files(root)
+
+    files = _dedupe_and_filter(raw_files, root, excludes)
+    violations: list[dict[str, Any]] = []
+    for path in files:
+        violations.extend(scan_file(path, root=root))
+
+    receipt: dict[str, Any] = {
+        "ok": len(violations) == 0,
+        "root": root.as_posix(),
+        "files_scanned": len(files),
+        "violation_count": len(violations),
+        "violations": violations,
+    }
+
+    if args.as_json:
+        print(json.dumps(receipt, indent=2))
+    elif violations:
+        for v in violations:
+            print(f"{v['file']}:{v['line']}:{v['column']}: {v['message']}")
+        print(
+            f"\nslash-command-syntax-gate: FAIL ({len(violations)} violation(s) "
+            f"in {len(files)} file(s))"
+        )
+    else:
+        print(f"slash-command-syntax-gate: OK ({len(files)} file(s) scanned)")
+
+    return 0 if receipt["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

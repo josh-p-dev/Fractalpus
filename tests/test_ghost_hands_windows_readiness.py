@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from fractalpus.ghost_hands import orchestrator
+from fractalpus.ghost_hands import browser_farm, orchestrator
 from fractalpus.ghost_hands.readiness_probe import (
     WindowsReadinessSnapshot,
     find_gh_cli,
@@ -91,3 +91,12 @@ def test_probe_windows_readiness_snapshot(tmp_path: Path) -> None:
     payload = snap.to_dict()
     assert payload["platform"] == snap.platform
     assert payload["orchestrator_exportable"] is True
+
+
+def test_browser_farm_probe_headroom_uses_readiness_probe() -> None:
+    """Live consumer ``browser_farm.probe_browser_headroom`` reports valid headroom."""
+    snapshot = browser_farm.probe_browser_headroom()
+    assert snapshot.cpu_count >= 1
+    assert snapshot.cpu_load_pct >= 0.0
+    assert snapshot.recommended_concurrency >= 1
+    assert snapshot.total_ram_mb >= snapshot.free_ram_mb >= 0.0

@@ -40,7 +40,9 @@ class Semver:
             return Semver(self.major + 1, 0, 0)
         if kind == "minor":
             return Semver(self.major, self.minor + 1, 0)
-        return Semver(self.major, self.minor, self.patch + 1)
+        if kind == "patch":
+            return Semver(self.major, self.minor, self.patch + 1)
+        raise ValueError(f"Invalid semver bump kind: {kind!r}")
 
     def to_tuple(self) -> tuple[int, int, int]:
         return (self.major, self.minor, self.patch)
@@ -117,16 +119,38 @@ def determine_bump_kind(commits: Sequence[ParsedCommit]) -> str:
     return "patch"
 
 
-def _run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        **windows_silent_subprocess_kwargs(),
-    )
+def _run_git(
+    repo_root: Path,
+    args: list[str],
+    *,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["git", "-C", str(repo_root), *args]
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=124,
+            stdout="",
+            stderr=f"git timed out after {timeout}s",
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=1,
+            stdout="",
+            stderr=str(exc),
+        )
 
 
 def find_latest_tag(

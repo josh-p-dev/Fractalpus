@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 import tempfile
@@ -64,8 +65,10 @@ def _run_git(
 
 def _resolve_commit(repo_root: Path, ref: str) -> str:
     """Resolve *ref* to a full commit SHA, or return empty string on failure."""
+    if not isinstance(ref, str):
+        return ""
     cleaned = ref.strip()
-    if not cleaned:
+    if not cleaned or cleaned.startswith("-"):
         return ""
     proc = _run_git(repo_root, ["rev-parse", "--verify", f"{cleaned}^{{commit}}"])
     if proc.returncode != 0:
@@ -126,7 +129,7 @@ def _commit_metadata(repo_root: Path, sha: str) -> tuple[str, list[str]]:
         ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha],
     )
     changed_files = (
-        [line.strip() for line in files_proc.stdout.splitlines() if line.strip()]
+        sorted(line.strip() for line in files_proc.stdout.splitlines() if line.strip())
         if files_proc.returncode == 0
         else []
     )
@@ -144,6 +147,34 @@ def bisect_regression(
     """Bisect a regression between *good_ref* and *bad_ref* in a detached worktree."""
     root = Path(repo_root)
     timestamp = _utc_now_iso()
+
+    if timeout_seconds is not None and (
+        isinstance(timeout_seconds, bool)
+        or not math.isfinite(float(timeout_seconds))
+        or float(timeout_seconds) <= 0.0
+    ):
+        return BisectWitness(
+            ok=False,
+            found=False,
+            good_ref=str(good_ref),
+            bad_ref=str(bad_ref),
+            worktree_cleaned=True,
+            error=f"timeout_seconds must be finite and > 0, got {timeout_seconds!r}",
+            timestamp_utc=timestamp,
+        )
+
+    if not callable(predicate) and (
+        isinstance(predicate, (str, bytes)) or not isinstance(predicate, Sequence) or len(predicate) == 0
+    ):
+        return BisectWitness(
+            ok=False,
+            found=False,
+            good_ref=str(good_ref),
+            bad_ref=str(bad_ref),
+            worktree_cleaned=True,
+            error="predicate must be callable or a non-empty command sequence",
+            timestamp_utc=timestamp,
+        )
 
     if not root.exists() or not root.is_dir():
         return BisectWitness(

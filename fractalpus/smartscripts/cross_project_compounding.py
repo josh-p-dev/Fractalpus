@@ -344,7 +344,7 @@ def _is_secret_key(key: str) -> bool:
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    encoded = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -743,6 +743,9 @@ def verify_bundle_integrity(
         elif raw_count != len(entries):
             errors.append(f"pack_count_mismatch:recorded={raw_count},actual={len(entries)}")
 
+    if "sanitization_summary" in data and not isinstance(data.get("sanitization_summary"), Mapping):
+        errors.append("invalid_sanitization_summary")
+
     for idx, entry in enumerate(entries):
         if not isinstance(entry, Mapping):
             errors.append(f"invalid_pack_entry:{idx}")
@@ -750,6 +753,11 @@ def verify_bundle_integrity(
         pack_obj = entry.get("pack")
         if not isinstance(pack_obj, Mapping):
             errors.append(f"missing_pack_payload:{idx}")
+            continue
+        entry_id = str(entry.get("pack_id") or "").strip()
+        obj_pack_id = str(pack_obj.get("pack_id") or "").strip()
+        if entry_id and obj_pack_id and entry_id != obj_pack_id:
+            errors.append(f"pack_id_mismatch:{entry_id}!={obj_pack_id}")
             continue
         pack_id = str(entry.get("pack_id") or pack_obj.get("pack_id") or pack_obj.get("skill_id") or f"pack_{idx}")
         if not _is_safe_pack_id(pack_id):
@@ -940,6 +948,10 @@ def execute_transferred_packs(
         t0 = time.perf_counter()
         outcome = runner(pack, target_root)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if not isinstance(outcome, Mapping):
+            raise CompoundingError(
+                f"step_runner returned non-mapping outcome for pack {pid}: {type(outcome).__name__}"
+            )
         if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
             elapsed_ms = 0.0
         ok = bool(outcome.get("ok", True))

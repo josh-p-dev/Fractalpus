@@ -98,8 +98,10 @@ except ImportError:
 _QUOTED_MOCK_RET_RE = re.compile(r"mock\w*\.return_value\s*=\s*(['\"][^'\"\n]+['\"])")
 def scan_artifact_findings(content: str, *, file_label: str = "<inline>") -> list[dict[str, str]]:
     """Delegate to depot v0.2.2 scanner and catch quoted-literal mock tautologies."""
+    if not isinstance(content, str):
+        raise TypeError(f"content must be a str, got {type(content).__name__}")
     findings = list(_depot_scan_artifact_findings(content, file_label=file_label))
-    if not isinstance(content, str) or not content:
+    if not content:
         return findings
     lines, seen_refs = content.splitlines(), {f["ref"] for f in findings if f.get("mode") == "mock_tautology_test"}
     for m in _QUOTED_MOCK_RET_RE.finditer(content):
@@ -121,6 +123,10 @@ def _resolve_hmac_key(secret_key: str | None = None) -> str:
     return os.environ.get(DEFAULT_HMAC_ENV_VAR, "").strip() or os.environ.get("SMARTSCRIPT_DEPOT_HMAC_KEY", "").strip() or _FALLBACK_HMAC_KEY
 
 def _ignored_bypasses(content: str, env: Mapping[str, str] | None = None) -> list[str]:
+    if not isinstance(content, str):
+        raise TypeError(f"content must be a str, got {type(content).__name__}")
+    if env is not None and not isinstance(env, Mapping):
+        raise TypeError(f"env must be a Mapping or None, got {type(env).__name__}")
     src = os.environ if env is None else env
     return [tok for tok, hit in (("# allow-adhoc", "# allow-adhoc" in content.lower()), *((f"{k}=1", str(src.get(k, "")).strip() == "1") for k in ("FRACTALPUS_ALLOW_ADHOC", "SMARTSCRIPT_ALLOW_ADHOC"))) if hit]
 
@@ -141,6 +147,8 @@ class FractalpusConstitutionKernel(ConstitutionKernel, ConstitutionalMixin):
     def review_artifact(self, content: str, *, file_label: str = "<inline>", target_id: str | None = None, env: Mapping[str, str] | None = None, require_intelligence: bool = False, enforce_airlock: bool = True, secret_key: str | None = None) -> dict[str, Any]:
         if not isinstance(content, str):
             raise TypeError(f"content must be a str, got {type(content).__name__}")
+        if env is not None and not isinstance(env, Mapping):
+            raise TypeError(f"env must be a Mapping or None, got {type(env).__name__}")
         t0 = time.perf_counter()
         with self.enter_audit_frame(target_id or file_label):
             if enforce_airlock:
@@ -193,7 +201,13 @@ class ConstitutionReviewSmartScript(SmartScript, ConstitutionalMixin):
         inputs = ctx.get("inputs", {})
         if not isinstance(inputs, Mapping):
             raise TypeError(f"ctx['inputs'] must be a mapping, got {type(inputs).__name__}")
-        return self.run_s0("constitution_s0_review", lambda: run_constitution_review(str(inputs.get("content", "")), repo_root=self.repo_root, file_label=str(inputs.get("file_label", "<inline>")), require_intelligence=bool(inputs.get("require_intelligence", False))), ctx=ctx)
+        if "content" in inputs and not isinstance(inputs["content"], str):
+            raise TypeError(f"inputs['content'] must be a str, got {type(inputs['content']).__name__}")
+        if "file_label" in inputs and not isinstance(inputs["file_label"], str):
+            raise TypeError(f"inputs['file_label'] must be a str, got {type(inputs['file_label']).__name__}")
+        content = inputs.get("content", "")
+        file_label = inputs.get("file_label", "<inline>")
+        return self.run_s0("constitution_s0_review", lambda: run_constitution_review(content, repo_root=self.repo_root, file_label=file_label, require_intelligence=bool(inputs.get("require_intelligence", False))), ctx=ctx)
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint providing caller-independent JSON + HMAC receipts."""

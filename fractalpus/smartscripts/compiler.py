@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import pprint
 import re
@@ -139,6 +140,39 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _require_finite_float(
+    value: Any,
+    name: str,
+    *,
+    allow_negative: bool = False,
+    positive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number (non-bool), got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if positive and fval <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if not allow_negative and fval < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return fval
+
+
+def _require_non_neg_int(value: Any, name: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool) or type(value) is not int:
+        raise ValueError(f"{name} must be an exact int (non-bool), got {value!r}")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value!r}")
+    return value
+
+
+def _require_non_empty_str(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty str, got {value!r}")
+    return value
+
+
 def _parse_version_tuple(raw: Any) -> tuple[int, ...]:
     """Parse a dot-separated version string into a tuple of ints for comparison."""
     text = str(raw).strip()
@@ -202,13 +236,13 @@ class SmartScriptStep:
             "action": str(self.action),
             "params": copy.deepcopy(self.params),
             "expected_exit_code": int(self.expected_exit_code),
-            "timeout_s": float(self.timeout_s),
+            "timeout_s": _require_finite_float(self.timeout_s, "SmartScriptStep.timeout_s", positive=True),
             "retry_max": int(self.retry_max),
-            "retry_backoff_s": float(self.retry_backoff_s),
+            "retry_backoff_s": _require_finite_float(self.retry_backoff_s, "SmartScriptStep.retry_backoff_s"),
             "optional": bool(self.optional),
             "when": self.when.to_dict() if self.when is not None else None,
             "gh_fallback_tiers": [str(t) for t in self.gh_fallback_tiers],
-            "avg_latency_ms": float(self.avg_latency_ms),
+            "avg_latency_ms": _require_finite_float(self.avg_latency_ms, "SmartScriptStep.avg_latency_ms"),
             "avg_tokens_used": int(self.avg_tokens_used),
         }
 
@@ -216,6 +250,9 @@ class SmartScriptStep:
     def from_dict(cls, data: dict[str, Any]) -> SmartScriptStep:
         if not isinstance(data, dict):
             raise ValueError("SmartScriptStep must be a dict")
+        for req_key in ("step_index", "step_kind", "modality", "action"):
+            if req_key not in data:
+                raise ValueError(f"SmartScriptStep missing required field: {req_key!r}")
         raw_when = data.get("when")
         when = SkillCondition.from_dict(raw_when) if isinstance(raw_when, dict) else None
         raw_exit = data.get("expected_exit_code", 0)
@@ -224,15 +261,15 @@ class SmartScriptStep:
                 f"SmartScriptStep.expected_exit_code must be an exact int (non-bool), got {raw_exit!r}"
             )
         return cls(
-            step_index=int(data["step_index"]),
-            step_kind=str(data["step_kind"]),
-            modality=str(data["modality"]),
-            action=str(data["action"]),
+            step_index=_require_non_neg_int(data["step_index"], "SmartScriptStep.step_index"),
+            step_kind=_require_non_empty_str(data["step_kind"], "SmartScriptStep.step_kind"),
+            modality=_require_non_empty_str(data["modality"], "SmartScriptStep.modality"),
+            action=_require_non_empty_str(data["action"], "SmartScriptStep.action"),
             params=copy.deepcopy(data.get("params") or {}),
             expected_exit_code=raw_exit,
-            timeout_s=float(data.get("timeout_s", 60.0)),
-            retry_max=int(data.get("retry_max", 0)),
-            retry_backoff_s=float(data.get("retry_backoff_s", 0.25)),
+            timeout_s=_require_finite_float(data.get("timeout_s", 60.0), "SmartScriptStep.timeout_s", positive=True),
+            retry_max=_require_non_neg_int(data.get("retry_max", 0), "SmartScriptStep.retry_max"),
+            retry_backoff_s=_require_finite_float(data.get("retry_backoff_s", 0.25), "SmartScriptStep.retry_backoff_s"),
             optional=bool(data.get("optional", False)),
             when=when,
             gh_fallback_tiers=[
@@ -243,8 +280,8 @@ class SmartScriptStep:
                     or []
                 )
             ],
-            avg_latency_ms=float(data.get("avg_latency_ms", 0.0)),
-            avg_tokens_used=int(data.get("avg_tokens_used", 0)),
+            avg_latency_ms=_require_finite_float(data.get("avg_latency_ms", 0.0), "SmartScriptStep.avg_latency_ms"),
+            avg_tokens_used=_require_non_neg_int(data.get("avg_tokens_used", 0), "SmartScriptStep.avg_tokens_used"),
         )
 
 
@@ -505,7 +542,7 @@ class SmartScriptManifest:
             ),
             "deopt_policy": copy.deepcopy(self.deopt_policy),
             "input_schema": [s.to_dict() for s in self.input_schema],
-            "input_patterns": dict(self.input_patterns),
+            "input_patterns": dict(sorted(self.input_patterns.items())),
             "preconditions": [c.to_dict() for c in self.preconditions],
             "steps": [s.to_dict() for s in self.steps],
             "postconditions": [c.to_dict() for c in self.postconditions],
@@ -527,6 +564,12 @@ class SmartScriptManifest:
     def from_dict(cls, data: dict[str, Any]) -> SmartScriptManifest:
         if not isinstance(data, dict):
             raise ValueError("SmartScriptManifest must be a dict")
+        for req_key in ("skill_id", "workflow_name", "version"):
+            if req_key not in data:
+                raise ValueError(f"SmartScriptManifest missing required field: {req_key!r}")
+        skill_id = _require_non_empty_str(data["skill_id"], "SmartScriptManifest.skill_id")
+        workflow_name = _require_non_empty_str(data["workflow_name"], "SmartScriptManifest.workflow_name")
+        version = _require_non_neg_int(data["version"], "SmartScriptManifest.version", minimum=1)
         raw_parent = data.get("parent_version")
         raw_schema_ver = str(data.get("schema_version", "2.0"))
         raw_manifest_schema_ver = str(data.get("manifest_schema_version", raw_schema_ver))
@@ -537,10 +580,16 @@ class SmartScriptManifest:
             if isinstance(raw_deopt, dict)
             else copy.deepcopy(_DEFAULT_DEOPT_POLICY)
         )
+        steps = [SmartScriptStep.from_dict(s) for s in data.get("steps") or []]
+        seen_indices: set[int] = set()
+        for step in steps:
+            if step.step_index in seen_indices:
+                raise ValueError(f"SmartScriptManifest contains duplicate step_index: {step.step_index}")
+            seen_indices.add(step.step_index)
         return cls(
-            skill_id=str(data["skill_id"]),
-            workflow_name=str(data["workflow_name"]),
-            version=int(data["version"]),
+            skill_id=skill_id,
+            workflow_name=workflow_name,
+            version=version,
             parent_version=int(raw_parent) if raw_parent is not None else None,
             heal_reason=str(data.get("heal_reason", "")),
             heal_patch=copy.deepcopy(data.get("heal_patch")),
@@ -556,7 +605,7 @@ class SmartScriptManifest:
             input_schema=[InputParamSpec.from_dict(s) for s in data.get("input_schema") or []],
             input_patterns={str(k): str(v) for k, v in (data.get("input_patterns") or {}).items()},
             preconditions=[SkillCondition.from_dict(c) for c in data.get("preconditions") or []],
-            steps=[SmartScriptStep.from_dict(s) for s in data.get("steps") or []],
+            steps=steps,
             postconditions=[SkillCondition.from_dict(c) for c in data.get("postconditions") or []],
             source_trajectory_ids=[str(t) for t in data.get("source_trajectory_ids") or []],
             provenance=str(data.get("provenance", "live_execution")),
@@ -591,6 +640,12 @@ class SmartScriptManifest:
 
 def validate_step_safety(step: SmartScriptStep) -> tuple[bool, str]:
     """Validate that a SmartScriptStep does not use unsafe execution constructs."""
+    if isinstance(step.timeout_s, bool) or not isinstance(step.timeout_s, (int, float)) or not math.isfinite(float(step.timeout_s)) or float(step.timeout_s) <= 0.0:
+        return False, f"step {step.step_index}: timeout_s must be finite and > 0"
+    if isinstance(step.retry_backoff_s, bool) or not isinstance(step.retry_backoff_s, (int, float)) or not math.isfinite(float(step.retry_backoff_s)) or float(step.retry_backoff_s) < 0.0:
+        return False, f"step {step.step_index}: retry_backoff_s must be finite and >= 0"
+    if isinstance(step.avg_latency_ms, bool) or not isinstance(step.avg_latency_ms, (int, float)) or not math.isfinite(float(step.avg_latency_ms)) or float(step.avg_latency_ms) < 0.0:
+        return False, f"step {step.step_index}: avg_latency_ms must be finite and >= 0"
     params = step.params or {}
     if params.get("shell") is True:
         return False, f"step {step.step_index}: shell=True is forbidden"
@@ -619,7 +674,11 @@ def generate_script_source(
     store_dir: Path | str | None = None,
 ) -> str:
     """Emit a readable, standalone, auditable Python module for the manifest."""
+    seen_indices: set[int] = set()
     for step in manifest.steps:
+        if step.step_index in seen_indices:
+            raise CompilationGateError(f"Duplicate step_index detected: {step.step_index}")
+        seen_indices.add(step.step_index)
         ok, reason = validate_step_safety(step)
         if not ok:
             raise CompilationGateError(f"Unsafe step detected: {reason}")

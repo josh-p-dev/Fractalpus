@@ -22,6 +22,7 @@ __all__ = [
     "audit_worktrees",
     "bind_shift_card_worktree",
     "build_shared_cargo_env",
+    "check_root_checkout_branch_isolation",
     "classify_worktrees",
     "cmd_audit_worktrees",
     "find_reparse_points",
@@ -30,6 +31,152 @@ __all__ = [
     "resolve_shared_cargo_target_dir",
     "unlink_reparse_points",
 ]
+
+
+def _resolve_git_path(base: pathlib.Path, raw: str) -> pathlib.Path:
+    p = pathlib.Path(raw)
+    if not p.is_absolute():
+        p = base / p
+    return p.resolve()
+
+
+def check_root_checkout_branch_isolation(
+    repo_path: pathlib.Path | str,
+    *,
+    default_branch: str = "main",
+    run_cmd: Any = None,
+) -> dict[str, Any]:
+    """Fail-closed check ensuring primary repo root checkouts stay on default_branch.
+
+    Linked isolated worktrees may check out any feature branch. Missing paths,
+    non-git directories, git command failures, or ambiguous output return ``ok=False``.
+    """
+    ob = resolve_org_bus()
+    runner = run_cmd or ob._run_cmd_capture
+    raw_str = str(repo_path or "").strip()
+    if not raw_str:
+        return {
+            "ok": False,
+            "is_primary_root": None,
+            "branch": "",
+            "reason": "missing_repo_path",
+            "repo_path": raw_str,
+        }
+
+    path = pathlib.Path(raw_str)
+    try:
+        resolved = path.resolve()
+    except OSError as exc:
+        return {
+            "ok": False,
+            "is_primary_root": None,
+            "branch": "",
+            "reason": f"invalid_repo_path:{type(exc).__name__}",
+            "repo_path": raw_str,
+        }
+
+    if not resolved.exists() or not resolved.is_dir():
+        return {
+            "ok": False,
+            "is_primary_root": None,
+            "branch": "",
+            "reason": "missing_repo_path",
+            "repo_path": str(resolved),
+        }
+
+    try:
+        rc, out, err = runner(
+            [
+                "git",
+                "-C",
+                str(resolved),
+                "rev-parse",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+                "--abbrev-ref",
+                "HEAD",
+            ]
+        )
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        return {
+            "ok": False,
+            "is_primary_root": None,
+            "branch": "",
+            "reason": f"git_command_exception:{type(exc).__name__}",
+            "repo_path": str(resolved),
+        }
+
+    if rc != 0:
+        err_text = str(err or out or "").strip().lower()
+        reason = "not_a_git_repository" if "not a git repository" in err_text else f"git_rev_parse_failed:rc={rc}"
+        return {
+            "ok": False,
+            "is_primary_root": None,
+            "branch": "",
+            "reason": reason,
+            "repo_path": str(resolved),
+        }
+
+    lines = [line.strip() for line in str(out or "").splitlines() if line.strip()]
+    if len(lines) < 4:
+        return {
+            "ok": False,
+            "is_primary_root": None,
+            "branch": "",
+            "reason": "ambiguous_git_rev_parse_output",
+            "repo_path": str(resolved),
+        }
+
+    toplevel_raw, git_dir_raw, common_dir_raw, branch = lines[0], lines[1], lines[2], lines[3]
+    try:
+        toplevel_path = _resolve_git_path(resolved, toplevel_raw)
+        git_dir = _resolve_git_path(toplevel_path, git_dir_raw)
+        common_dir = _resolve_git_path(toplevel_path, common_dir_raw)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "is_primary_root": None,
+            "branch": branch,
+            "reason": f"invalid_git_dir:{type(exc).__name__}",
+            "repo_path": str(resolved),
+        }
+
+    is_primary_root = ob._norm_resolved_path(git_dir) == ob._norm_resolved_path(common_dir)
+    if not is_primary_root:
+        return {
+            "ok": True,
+            "is_primary_root": False,
+            "branch": branch,
+            "reason": "linked_worktree",
+            "repo_path": str(resolved),
+        }
+
+    if branch == "HEAD":
+        return {
+            "ok": False,
+            "is_primary_root": True,
+            "branch": branch,
+            "reason": "primary_root_detached_head",
+            "repo_path": str(resolved),
+        }
+
+    if branch != default_branch:
+        return {
+            "ok": False,
+            "is_primary_root": True,
+            "branch": branch,
+            "reason": "primary_root_non_default_branch",
+            "repo_path": str(resolved),
+        }
+
+    return {
+        "ok": True,
+        "is_primary_root": True,
+        "branch": branch,
+        "reason": "primary_root_on_default_branch",
+        "repo_path": str(resolved),
+    }
 
 
 def _emit_bus_decision_effect(
@@ -108,11 +255,17 @@ def classify_worktrees(
     active: list[dict[str, Any]] = []
     stale: list[dict[str, Any]] = []
     untracked: list[dict[str, Any]] = []
+    malformed: list[dict[str, Any]] = []
 
     for wt in worktrees:
+        if not isinstance(wt, dict):
+            malformed.append({"record": repr(wt), "reason": "non_dict_record"})
+            continue
         item = dict(wt)
         raw_path = str(wt.get("path") or "").strip()
         if not raw_path:
+            item["reason"] = "missing_path_field"
+            malformed.append(item)
             continue
         wt_path = pathlib.Path(raw_path)
         wt_norm = ob._norm_resolved_path(wt_path)
@@ -155,6 +308,7 @@ def classify_worktrees(
         "active": active,
         "stale": stale,
         "untracked": untracked,
+        "malformed": malformed,
     }
 
 
@@ -192,6 +346,7 @@ def audit_worktrees(
 
     # Always consult active non-retired shift-card worktree paths & branches so
     # active agent worktrees are never pruned even without --manifest.
+    shift_discovery_error = ""
     try:
         from fractalpus.autopilot.disk_worktree_watchdog import (
             collect_active_shift_worktree_info,
@@ -200,8 +355,8 @@ def audit_worktrees(
         shift_paths, shift_branches = collect_active_shift_worktree_info(resolved_root)
         active_paths = set(active_paths) | shift_paths
         active_branches = set(active_branches) | shift_branches
-    except Exception:
-        pass
+    except Exception as exc:
+        shift_discovery_error = f"{type(exc).__name__}: {exc}"
 
     rc, out, err = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
     if rc != 0:
@@ -242,18 +397,37 @@ def audit_worktrees(
         has_manifest=has_manifest,
     )
     report["mode"] = "apply" if apply else ("prune" if prune else "audit")
+    report["root_checkout_isolation"] = check_root_checkout_branch_isolation(
+        resolved_root,
+        run_cmd=runner,
+    )
     report["removed"] = []
     report["errors"] = []
     report["pruned"] = False
+    if shift_discovery_error:
+        report["shift_discovery_error"] = shift_discovery_error
     exit_code = 0
 
-    if apply:
+    if apply and shift_discovery_error:
+        report["errors"].append({
+            "action": "shift_discovery",
+            "returncode": 1,
+            "stderr": f"Refusing to remove worktrees because active shift discovery failed: {shift_discovery_error}",
+        })
+        exit_code = 1
+    elif apply:
         main_norm = ob._norm_resolved_path(resolved_root)
+        active_paths_norm = {ob._norm_resolved_path(p) for p in active_paths if str(p).strip()}
+        active_branches_norm = {ob._norm_branch_ref(b) for b in active_branches if ob._norm_branch_ref(b)}
         for wt in report["stale"]:
             if not wt.get("exists") or wt.get("prunable"):
                 continue
+            if wt.get("locked") or wt.get("bare"):
+                continue
             wt_path = pathlib.Path(str(wt["path"]))
-            if ob._norm_resolved_path(wt_path) == main_norm:
+            wt_norm = ob._norm_resolved_path(wt_path)
+            branch = ob._norm_branch_ref(wt.get("branch"))
+            if wt_norm == main_norm or wt_norm in active_paths_norm or (branch and branch in active_branches_norm):
                 continue
             # Safely unlink any Windows NTFS ReparsePoint junctions / symlinks inside
             # the worktree BEFORE calling `git worktree remove` so targets are never wiped.

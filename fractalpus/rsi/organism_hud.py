@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -73,7 +74,11 @@ def _read_json(path: Path) -> Any:
 def _coerce_int(val: Any) -> int | None:
     if isinstance(val, bool) or val is None:
         return None
-    if isinstance(val, (int, float)):
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
         return int(val)
     if isinstance(val, str):
         try:
@@ -83,10 +88,29 @@ def _coerce_int(val: Any) -> int | None:
     return None
 
 
+def _coerce_finite_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else default
+    if isinstance(val, str):
+        try:
+            fval = float(val.strip())
+            return fval if math.isfinite(fval) else default
+        except ValueError:
+            return default
+    return default
+
+
 def _coerce_bool(val: Any) -> bool | None:
     if isinstance(val, bool):
         return val
-    if isinstance(val, (int, float)):
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        return bool(val)
+    if isinstance(val, int):
         return bool(val)
     if isinstance(val, str):
         low = val.strip().lower()
@@ -129,9 +153,10 @@ class OrganismHudSnapshot:
 
 def _collect_organ_activation(root: Path, scorecard: Mapping[str, Any]) -> dict[str, Any]:
     org = scorecard.get("organ_activation_audit", {})
-    active_count = int(org.get("active_count", 0) or 0)
-    total_count = int(org.get("total_count", 0) or 0)
-    source_path = str(org.get("source_path") or ".ops/organ_activation_audit.json")
+    org_map = org if isinstance(org, Mapping) else {}
+    active_count = _coerce_int(org_map.get("active_count")) or 0
+    total_count = _coerce_int(org_map.get("total_count")) or 0
+    source_path = str(org_map.get("source_path") or ".ops/organ_activation_audit.json")
 
     audit_path = root / ".ops" / "organ_activation_audit.json"
     if total_count == 0 and audit_path.is_file():
@@ -156,7 +181,7 @@ def _collect_organ_activation(root: Path, scorecard: Mapping[str, Any]) -> dict[
                     )
                 )
 
-    if total_count == 0:
+    if total_count <= 0 or active_count < 0:
         return {
             "status": "unavailable",
             "active_count": 0,
@@ -167,6 +192,8 @@ def _collect_organ_activation(root: Path, scorecard: Mapping[str, Any]) -> dict[
         }
 
     ratio = round(active_count / total_count, 4)
+    if not math.isfinite(ratio):
+        ratio = 0.0
     status = "ok" if active_count == total_count else "degraded"
     return {
         "status": status,
@@ -207,7 +234,7 @@ def _collect_orphan_sweep(root: Path) -> dict[str, Any]:
     if scanned_count is None:
         scanned_count = _coerce_int(data.get("total_scanned"))
 
-    if orphan_count is None:
+    if orphan_count is None or orphan_count < 0:
         return {
             "status": "unavailable",
             "orphan_count": None,
@@ -242,8 +269,9 @@ def _collect_degraded_organs(root: Path, scorecard: Mapping[str, Any]) -> dict[s
         }
 
     rot = scorecard.get("degraded_organs", {})
-    active_count = int(rot.get("active_count", 0) or 0)
-    expired_count = int(rot.get("expired_count", 0) or 0)
+    rot_map = rot if isinstance(rot, Mapping) else {}
+    active_count = max(0, _coerce_int(rot_map.get("active_count")) or 0)
+    expired_count = max(0, _coerce_int(rot_map.get("expired_count")) or 0)
     zero_rot = active_count == 0
     status = "ok" if zero_rot else "degraded"
     summary = (
@@ -263,17 +291,19 @@ def _collect_degraded_organs(root: Path, scorecard: Mapping[str, Any]) -> dict[s
 
 def _collect_compounding_scorecard(scorecard: Mapping[str, Any]) -> dict[str, Any]:
     share = scorecard.get("four_system_share", {})
-    total_events = int(share.get("total_events", 0) or 0)
-    raw_systems = share.get("systems", {})
+    share_map = share if isinstance(share, Mapping) else {}
+    total_events = max(0, _coerce_int(share_map.get("total_events")) or 0)
+    raw_systems = share_map.get("systems", {})
     systems: dict[str, dict[str, Any]] = {}
     for key in _SYSTEM_KEYS:
         entry = raw_systems.get(key, {}) if isinstance(raw_systems, Mapping) else {}
+        entry_map = entry if isinstance(entry, Mapping) else {}
         systems[key] = {
-            "count": int(entry.get("count", 0) or 0),
-            "share_pct": float(entry.get("share_pct", 0.0) or 0.0),
+            "count": max(0, _coerce_int(entry_map.get("count")) or 0),
+            "share_pct": _coerce_finite_float(entry_map.get("share_pct"), 0.0),
         }
 
-    source_paths = share.get("source_paths")
+    source_paths = share_map.get("source_paths")
     source_path = (
         str(source_paths[0])
         if isinstance(source_paths, list) and source_paths
@@ -376,6 +406,10 @@ def _collect_multiseat(root: Path) -> dict[str, Any]:
 
     active_seats = _coerce_int(data.get("active_seats"))
     total_seats = _coerce_int(data.get("total_seats"))
+    if active_seats is not None and active_seats < 0:
+        active_seats = None
+    if total_seats is not None and total_seats < 0:
+        total_seats = None
     seats = data.get("seats")
     if isinstance(seats, list):
         if total_seats is None:
@@ -635,6 +669,8 @@ def collect_organism_hud(
     release_version = _collect_release_version(root)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+        elapsed_ms = 0.0
 
     return OrganismHudSnapshot(
         schema_version=SCHEMA_VERSION,

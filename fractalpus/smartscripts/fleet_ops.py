@@ -17,6 +17,8 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import logging
+import math
 import os
 import re
 import shutil
@@ -75,6 +77,8 @@ __all__ = [
 ]
 
 FLEET_OPS_SCHEMA_VERSION: str = "2.1"
+
+logger = logging.getLogger(__name__)
 
 FLEET_SKILL_IDS: tuple[str, ...] = (
     "merge-closeout",
@@ -174,6 +178,10 @@ def _run_cmd(
     timeout_s: float = 60.0,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
+    if not argv or not all(isinstance(arg, str) and arg for arg in argv):
+        return 1, "", "command argv must be a non-empty list of non-empty strings"
+    if not isinstance(timeout_s, (int, float)) or isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        return 1, "", f"timeout_s must be a positive finite number, got {timeout_s!r}"
     try:
         run_kwargs: dict[str, Any] = {
             "cwd": str(cwd),
@@ -490,7 +498,24 @@ def _fleet_merge_validate_ci(
                     ),
                     "dry_run": bool(dry_run),
                 }
-        data = json.loads(status_path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return {
+                "exit_code": 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": f"invalid ci_status_file {status_path}: {exc}",
+                "dry_run": bool(dry_run),
+            }
+        if not isinstance(data, dict):
+            return {
+                "exit_code": 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": f"invalid ci_status_file {status_path}: expected JSON object, got {type(data).__name__}",
+                "dry_run": bool(dry_run),
+            }
         raw_ci = data.get("ci_green")
         if not isinstance(raw_ci, bool):
             return {
@@ -1606,8 +1631,8 @@ def _has_installed_pytest(root: Path) -> bool:
         site_roots: list[Path] = []
         try:
             site_roots.extend(Path(p) for p in site.getsitepackages() if p)
-        except Exception:
-            pass
+        except (AttributeError, OSError) as exc:
+            logger.debug("site.getsitepackages() unavailable: %s", exc)
         if not any(_is_within_path(resolved_origin, sp) for sp in site_roots):
             pypath_dirs = [Path(p) for p in raw_pypath.split(os.pathsep) if p.strip()]
             if any(_is_within_path(resolved_origin, pp) for pp in pypath_dirs):
@@ -1785,8 +1810,8 @@ def _resolve_blood_bin(root: Path) -> str | None:
         resolved = resolve_blood_binary(root)
         if resolved is not None and resolved.is_file():
             return str(resolved)
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.debug("resolve_blood_binary failed for %s: %s", root, exc)
     for rel in (
         Path("target") / "release" / ("blood.exe" if os.name == "nt" else "blood"),
         Path("target") / "debug" / ("blood.exe" if os.name == "nt" else "blood"),
@@ -3405,8 +3430,12 @@ def _materialize_fleet_skill(
                                 _atomic_write_json(current_path, raw_manifest)
                                 try:
                                     refresh_capability_index(store_dir)
-                                except Exception:
-                                    pass
+                                except (OSError, ValueError, RuntimeError) as exc:
+                                    logger.warning(
+                                        "refresh_capability_index failed for %s: %s",
+                                        store_dir,
+                                        exc,
+                                    )
                                 existing.enabled = True
                                 return existing, current_path, current_script, True
                 return existing, current_path, current_script, False
@@ -3500,8 +3529,12 @@ def _materialize_fleet_skill(
                 if overwrite:
                     try:
                         refresh_capability_index(store_dir)
-                    except Exception:
-                        pass
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        logger.warning(
+                            "refresh_capability_index failed for %s: %s",
+                            store_dir,
+                            exc,
+                        )
         return SmartScriptManifest.from_dict(payload), manifest_path, script_path, True
 
 

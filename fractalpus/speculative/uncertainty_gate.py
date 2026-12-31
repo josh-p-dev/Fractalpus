@@ -24,6 +24,8 @@ _config_loader = load_plugin_script("config_loader")
 SCHEMA_VERSION: str = "speculation_plan.v1"
 JEV_STATUS_LIVE: str = "LIVE_JEV"
 JEV_STATUS_UNAVAILABLE: str = "INTELLIGENCE_UNAVAILABLE"
+DEFAULT_UNCERTAINTY_THRESHOLD: float = 0.40
+DEFAULT_COUPLING_THRESHOLD: float = 0.55
 _CALLER_SCOPE: str = "fractalpus.speculative.uncertainty_gate"
 _DEFAULT_JEV_MODEL: str = str(getattr(jev_adapter, "DEFAULT_MODEL", "jev-1.16.0"))
 
@@ -567,11 +569,175 @@ def evaluate_speculation_k(
     )
 
 
+@dataclass(frozen=True)
+class UncertaintyGateDecision:
+    """Deterministic fail-closed decision from ``evaluate_uncertainty_threshold_gate``."""
+
+    trigger: bool
+    k: int
+    reason: str
+    epistemic_uncertainty: float | None
+    coupling_risk: float | None
+    failure_streak: int
+    valid: bool
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {
+            "trigger": self.trigger,
+            "k": self.k,
+            "reason": self.reason,
+            "epistemic_uncertainty": self.epistemic_uncertainty,
+            "coupling_risk": self.coupling_risk,
+            "failure_streak": self.failure_streak,
+            "valid": self.valid,
+            "error": self.error,
+        }
+
+
+def validate_unit_score(value: Any, *, field_name: str = "score") -> float:
+    """Validate a finite numeric score strictly within ``[0.0, 1.0]``.
+
+    Rejects ``None``, ``bool``, non-numeric values, ``NaN``, ``Inf``, and
+    out-of-range values with ``ValueError`` (fail-closed).
+    """
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a real number in [0.0, 1.0], got {type(value).__name__}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{field_name} must be finite, got {fval!r}")
+    if fval < 0.0 or fval > 1.0:
+        raise ValueError(f"{field_name} must be in [0.0, 1.0], got {fval}")
+    return fval
+
+
+def validate_uncertainty_signals(
+    signals: Mapping[str, Any],
+    *,
+    required_fields: Sequence[str] = ("epistemic_uncertainty", "coupling_risk"),
+) -> dict[str, float]:
+    """Validate required uncertainty signals strictly and return normalized floats."""
+    if not isinstance(signals, Mapping):
+        raise TypeError(f"signals must be a mapping, got {type(signals).__name__}")
+    validated: dict[str, float] = {}
+    for field in required_fields:
+        if field not in signals:
+            raise ValueError(f"missing required uncertainty signal: {field}")
+        validated[field] = validate_unit_score(signals[field], field_name=field)
+    return validated
+
+
+def evaluate_uncertainty_threshold_gate(
+    signals: Mapping[str, Any] | None,
+    *,
+    uncertainty_threshold: float = DEFAULT_UNCERTAINTY_THRESHOLD,
+    coupling_threshold: float = DEFAULT_COUPLING_THRESHOLD,
+    failure_streak: int = 0,
+) -> UncertaintyGateDecision:
+    """Deterministically evaluate uncertainty signals against thresholds (fail-closed).
+
+    Returns ``trigger=False, k=1, valid=False`` if thresholds or signals are
+    missing, non-finite (``NaN``/``Inf``), boolean, or out of ``[0.0, 1.0]``.
+    """
+    if isinstance(failure_streak, bool) or not isinstance(failure_streak, int) or failure_streak < 0:
+        return UncertaintyGateDecision(
+            trigger=False,
+            k=1,
+            reason="Fail-closed skip: invalid failure_streak",
+            epistemic_uncertainty=None,
+            coupling_risk=None,
+            failure_streak=0,
+            valid=False,
+            error="failure_streak must be a non-negative int",
+        )
+    try:
+        u_thresh = validate_unit_score(uncertainty_threshold, field_name="uncertainty_threshold")
+        c_thresh = validate_unit_score(coupling_threshold, field_name="coupling_threshold")
+    except ValueError as exc:
+        return UncertaintyGateDecision(
+            trigger=False,
+            k=1,
+            reason=f"Fail-closed skip: {exc}",
+            epistemic_uncertainty=None,
+            coupling_risk=None,
+            failure_streak=failure_streak,
+            valid=False,
+            error=str(exc),
+        )
+    if signals is None:
+        return UncertaintyGateDecision(
+            trigger=False,
+            k=1,
+            reason="Fail-closed skip: signals is None",
+            epistemic_uncertainty=None,
+            coupling_risk=None,
+            failure_streak=failure_streak,
+            valid=False,
+            error="signals is None",
+        )
+    try:
+        validated = validate_uncertainty_signals(signals)
+    except (TypeError, ValueError) as exc:
+        return UncertaintyGateDecision(
+            trigger=False,
+            k=1,
+            reason=f"Fail-closed skip: {exc}",
+            epistemic_uncertainty=None,
+            coupling_risk=None,
+            failure_streak=failure_streak,
+            valid=False,
+            error=str(exc),
+        )
+
+    uncertainty = validated["epistemic_uncertainty"]
+    coupling = validated["coupling_risk"]
+    if uncertainty >= u_thresh or coupling >= c_thresh or failure_streak >= 1:
+        k, rationale = _decide_k(uncertainty, coupling, failure_streak)
+        if k < 2:
+            k = 2
+            rationale = (
+                f"Threshold triggered (uncertainty={uncertainty:.2f}>={u_thresh:.2f} "
+                f"or coupling={coupling:.2f}>={c_thresh:.2f} or failure_streak={failure_streak}): "
+                f"dispatching k={k} diverse arms."
+            )
+        return UncertaintyGateDecision(
+            trigger=True,
+            k=k,
+            reason=rationale,
+            epistemic_uncertainty=round(uncertainty, 4),
+            coupling_risk=round(coupling, 4),
+            failure_streak=failure_streak,
+            valid=True,
+            error=None,
+        )
+
+    return UncertaintyGateDecision(
+        trigger=False,
+        k=1,
+        reason=(
+            f"Below thresholds (uncertainty={uncertainty:.2f}<{u_thresh:.2f}, "
+            f"coupling={coupling:.2f}<{c_thresh:.2f}, failure_streak={failure_streak}): skip speculation."
+        ),
+        epistemic_uncertainty=round(uncertainty, 4),
+        coupling_risk=round(coupling, 4),
+        failure_streak=failure_streak,
+        valid=True,
+        error=None,
+    )
+
+
 __all__ = [
+    "DEFAULT_COUPLING_THRESHOLD",
+    "DEFAULT_UNCERTAINTY_THRESHOLD",
     "JEV_STATUS_LIVE",
     "JEV_STATUS_UNAVAILABLE",
     "SCHEMA_VERSION",
     "SpeculationArmV1",
     "SpeculationPlanV1",
+    "UncertaintyGateDecision",
     "evaluate_speculation_k",
+    "evaluate_uncertainty_threshold_gate",
+    "validate_uncertainty_signals",
+    "validate_unit_score",
 ]

@@ -208,7 +208,11 @@ class FleetConcurrencyGovernor:
         """Evaluate live OS RAM, CPU, and 429 headroom for ``pending_repos``."""
         pending = max(0, int(pending_repos))
         ram_mb = self._ram_probe()
+        if ram_mb is not None and not math.isfinite(float(ram_mb)):
+            ram_mb = None
         cpu_pct = self._cpu_probe()
+        if cpu_pct is not None and not math.isfinite(float(cpu_pct)):
+            cpu_pct = None
         remaining = self.retry_after_remaining()
 
         if pending <= 0:
@@ -351,8 +355,11 @@ def triage_repo_prs(
         mergeable = rec.get("mergeable")
 
         age_hours: float | None = None
-        if isinstance(rec.get("age_hours"), (int, float)) and not isinstance(rec.get("age_hours"), bool):
-            age_hours = float(rec["age_hours"])
+        raw_age = rec.get("age_hours")
+        if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool):
+            candidate = float(raw_age)
+            if math.isfinite(candidate):
+                age_hours = candidate
         else:
             age_hours = _parse_iso_age_hours(rec.get("updated_at"), now_ts=now_ts)
 

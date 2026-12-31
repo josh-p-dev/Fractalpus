@@ -424,6 +424,7 @@ class OnlineConformalCRC:
         exp_decay: float = 0.95,
         initial_tau: float = 0.5,
         lambda_max: float = 0.5,
+        monotone: bool = False,
     ) -> None:
         self.alpha: float = _validate_open_unit(alpha, "alpha")
         self.delta: float = _validate_open_unit(delta, "delta")
@@ -431,6 +432,9 @@ class OnlineConformalCRC:
         self.exp_decay: float = _validate_half_open_unit(exp_decay, "exp_decay")
         self.initial_tau: float = _validate_closed_unit(initial_tau, "initial_tau")
         self.lambda_max: float = _validate_positive(lambda_max, "lambda_max")
+        if not isinstance(monotone, bool):
+            raise TypeError(f"monotone must be a bool, got {monotone!r}.")
+        self.monotone: bool = monotone
 
         self._strata: dict[str, _StratumState] = {}
         self.regime_receipts: list[RegimeChangeReceipt] = []
@@ -509,10 +513,11 @@ class OnlineConformalCRC:
 
         # ACI / Online CRC threshold update.
         tau_before = state.tau
-        tau_after = min(
+        tau_candidate = min(
             1.0,
             max(0.0, tau_before + self.gamma * (receipt.effective_loss - self.alpha)),
         )
+        tau_after = max(tau_before, tau_candidate) if self.monotone else tau_candidate
         state.tau = tau_after
 
         # Emit explicit regime transition receipt on crossing into alarm without

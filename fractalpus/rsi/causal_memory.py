@@ -37,6 +37,10 @@ _DEFAULT_GRAVEYARD_FILENAME = "graveyard.jsonl"
 _GRAVEYARD_INDEX_FILENAME = "graveyard_scars_index.json"
 
 
+class CausalLineageIntegrityError(ValueError):
+    """Raised when causal lineage data contains malformed entries, cycles, or dangling parents."""
+
+
 def _emit_rsi_decision_effect(
     *,
     surface: str,
@@ -520,15 +524,28 @@ class BiTemporalCausalGraph:
         self._rebuild_supersession_index()
 
     def _load_lineage_archive(self) -> None:
-        for rec in read_jsonl_safe(self.lineage_path):
+        for idx, rec in enumerate(read_jsonl_safe(self.lineage_path), start=1):
             if not isinstance(rec, Mapping):
-                continue
-            if "node_id" not in rec or "kind" not in rec or "valid_from_utc" not in rec:
-                continue
+                raise CausalLineageIntegrityError(
+                    f"Malformed causal lineage entry #{idx} in {self.lineage_path.name}: "
+                    f"expected Mapping, got {type(rec).__name__}"
+                )
+            missing = [
+                req_key
+                for req_key in ("node_id", "kind", "valid_from_utc")
+                if req_key not in rec or rec[req_key] is None
+            ]
+            if missing:
+                raise CausalLineageIntegrityError(
+                    f"Malformed causal lineage entry #{idx} in {self.lineage_path.name}: "
+                    f"missing required fields {missing}"
+                )
             try:
                 node = CausalNode.from_dict(rec)
-            except (KeyError, ValueError, TypeError):
-                continue
+            except (KeyError, ValueError, TypeError) as exc:
+                raise CausalLineageIntegrityError(
+                    f"Malformed causal lineage entry #{idx} in {self.lineage_path.name}: {exc}"
+                ) from exc
             self._archive[node.node_id] = node
 
     def _load_memory(self) -> None:
@@ -813,7 +830,15 @@ class BiTemporalCausalGraph:
             results.append(node)
         return results
 
-    def get_causal_lineage(self, node_id: str) -> list[CausalNode]:
+    def get_causal_lineage(
+        self, node_id: str, *, strict: bool = False
+    ) -> list[CausalNode]:
+        """Return causal ancestors of ``node_id``.
+
+        When ``strict=True``, raises ``CausalLineageIntegrityError`` on cycles
+        (including self-loops) or dangling parent references. Shared ancestors
+        in valid DAG diamonds are never flagged as cycles.
+        """
         lookup: dict[str, CausalNode] = {}
         lookup.update(self._archive)
         lookup.update(self._nodes)
@@ -822,24 +847,58 @@ class BiTemporalCausalGraph:
         if start is None:
             return []
 
-        visited: set[str] = {node_id}
-        queue: deque[str] = deque()
-        for parent_id in (*start.causal_parent_ids, start.supersedes_id):
-            if parent_id and parent_id not in visited:
-                visited.add(parent_id)
-                queue.append(parent_id)
-
-        lineage: list[CausalNode] = []
-        while queue:
-            current_id = queue.popleft()
-            current = lookup.get(current_id)
-            if current is None:
-                continue
-            lineage.append(current)
-            for parent_id in (*current.causal_parent_ids, current.supersedes_id):
+        if not strict:
+            visited: set[str] = {node_id}
+            queue: deque[str] = deque()
+            for parent_id in (*start.causal_parent_ids, start.supersedes_id):
                 if parent_id and parent_id not in visited:
                     visited.add(parent_id)
                     queue.append(parent_id)
+
+            lineage_bfs: list[CausalNode] = []
+            while queue:
+                current_id = queue.popleft()
+                current = lookup.get(current_id)
+                if current is None:
+                    continue
+                lineage_bfs.append(current)
+                for parent_id in (*current.causal_parent_ids, current.supersedes_id):
+                    if parent_id and parent_id not in visited:
+                        visited.add(parent_id)
+                        queue.append(parent_id)
+            return lineage_bfs
+
+        # 3-color DFS detects true cycles (including self-loops) without
+        # falsely flagging shared ancestors in valid DAG diamonds.
+        state: dict[str, int] = {node_id: 1}  # 1 = visiting, 2 = visited
+        lineage: list[CausalNode] = []
+
+        def _visit(current_id: str, current: CausalNode) -> None:
+            raw_parents = (*current.causal_parent_ids, current.supersedes_id)
+            seen_local: set[str] = set()
+            for parent_id in raw_parents:
+                if not parent_id or parent_id in seen_local:
+                    continue
+                seen_local.add(parent_id)
+                parent_state = state.get(parent_id, 0)
+                if parent_state == 1:
+                    raise CausalLineageIntegrityError(
+                        f"Cycle detected in causal lineage: {current_id!r} -> {parent_id!r}"
+                    )
+                if parent_state == 2:
+                    continue
+                parent = lookup.get(parent_id)
+                if parent is None:
+                    raise CausalLineageIntegrityError(
+                        f"Dangling parent reference {parent_id!r} from node {current_id!r}"
+                    )
+                state[parent_id] = 1
+                lineage.append(parent)
+                _visit(parent_id, parent)
+                state[parent_id] = 2
+
+        _visit(node_id, start)
+        state[node_id] = 2
         return lineage
 
     def sync_from_graveyard(

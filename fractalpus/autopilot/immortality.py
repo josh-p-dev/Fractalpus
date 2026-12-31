@@ -93,11 +93,18 @@ def _read_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
         raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, str(exc)
     if not isinstance(data, dict):
         return None, "not_a_json_object"
     return data, None
+
+
+def _to_non_negative_int(value: Any, default: int = 0) -> int:
+    """Return non-negative exact integer, rejecting bools, floats, negatives, and invalid values."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value if value >= 0 else default
 
 
 def _parse_iso_to_epoch(value: Any) -> float | None:
@@ -954,7 +961,7 @@ def spawn_immortal_process(
             attempts.append({"tier": "win32_schtasks_broker", "ok": False, "error": str(exc)})
 
     # Windows Tier 3: Honest detached fallback (still in job)
-    fallback_flags = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP
+    fallback_flags = WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_PROCESS_GROUP | WIN32_CREATE_NO_WINDOW
     try:
         proc = spawner(
             cmd_list,
@@ -1395,14 +1402,14 @@ def load_watchdog_state(repo_root: str | Path) -> WatchdogState:
             if val is not None:
                 timestamps.append(val)
     return WatchdogState(
-        consecutive_failures=int(data.get("consecutive_failures", 0) or 0),
+        consecutive_failures=_to_non_negative_int(data.get("consecutive_failures")),
         restart_timestamps=timestamps,
         next_allowed_restart_epoch=float(_to_finite_float(data.get("next_allowed_restart_epoch")) or 0.0),
         last_check_epoch=float(_to_finite_float(data.get("last_check_epoch")) or 0.0),
         last_action=str(data.get("last_action", "init") or "init"),
         last_reason=str(data.get("last_reason", "") or ""),
-        total_restarts=int(data.get("total_restarts", 0) or 0),
-        total_evictions=int(data.get("total_evictions", 0) or 0),
+        total_restarts=_to_non_negative_int(data.get("total_restarts")),
+        total_evictions=_to_non_negative_int(data.get("total_evictions")),
         circuit_open=bool(data.get("circuit_open", False)),
     )
 

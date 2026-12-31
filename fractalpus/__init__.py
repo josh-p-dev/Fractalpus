@@ -151,7 +151,7 @@ def _maybe_install_pythonw_silent_popen_guard(
     if eff_os != "nt":
         return False
     exe = sys.executable if executable is None else executable
-    if os.path.basename(str(exe or "")).lower() != "pythonw.exe":
+    if str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower() != "pythonw.exe":
         return False
     if os.environ.get(
         "FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", ""

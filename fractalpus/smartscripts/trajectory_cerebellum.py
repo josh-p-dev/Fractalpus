@@ -51,7 +51,10 @@ def require_finite_number(
     """Validate that *value* is a finite non-bool int/float within optional bounds."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _CerebellumError(f"{name} must be a finite non-bool number, got {value!r}")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise _CerebellumError(f"{name} overflows float range, got {value!r}") from exc
     if not math.isfinite(numeric):
         raise _CerebellumError(f"{name} must be finite (no NaN/Inf), got {value!r}")
     if minimum is not None and numeric < minimum:
@@ -79,7 +82,11 @@ def _validate_metric_value(value: Any, name: str) -> Any:
     if isinstance(value, bool) or value is None or isinstance(value, str):
         return value
     if isinstance(value, (int, float)):
-        if not math.isfinite(float(value)):
+        try:
+            numeric = float(value)
+        except OverflowError as exc:
+            raise _CerebellumError(f"{name} overflows float range, got {value!r}") from exc
+        if not math.isfinite(numeric):
             raise _CerebellumError(f"{name} must be finite (no NaN/Inf), got {value!r}")
         return value
     if isinstance(value, Mapping):
@@ -150,9 +157,13 @@ def crystallize_cerebellum_workflows(
         raise _CerebellumError(
             f"trajectories must be a sequence, got {type(trajectories).__name__}"
         )
-    if isinstance(store_dir, str) and not store_dir.strip():
+    if not isinstance(store_dir, (Path, str)) or (
+        isinstance(store_dir, str) and not store_dir.strip()
+    ):
         raise _CerebellumError("store_dir must be a non-empty path")
-    if isinstance(repo_root, str) and not repo_root.strip():
+    if not isinstance(repo_root, (Path, str)) or (
+        isinstance(repo_root, str) and not repo_root.strip()
+    ):
         raise _CerebellumError("repo_root must be a non-empty path")
     checked_min_occurrences = require_positive_int(min_occurrences, "min_occurrences", minimum=1)
     checked_min_steps = require_positive_int(min_steps, "min_steps", minimum=1)

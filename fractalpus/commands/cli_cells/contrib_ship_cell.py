@@ -346,14 +346,12 @@ def cmd_ship(args: argparse.Namespace) -> int:
 
 
 def cmd_worktree_gc(args: argparse.Namespace) -> int:
-    """Garbage-collect git worktrees safely via scripts/worktree_gc.py."""
+    """Garbage-collect git worktrees safely via fractalpus.worktree_ops.gc_worktrees."""
     as_json = bool(getattr(args, "json", False))
     try:
-        wt_mod = _cli_attr("_load_script_module", _load_script_module)("worktree_gc")
-        gc_fn = getattr(wt_mod, "gc_worktrees", None) if wt_mod is not None else None
-        if not callable(gc_fn):
-            raise ImportError("scripts/worktree_gc.py (gc_worktrees) is unavailable")
-        res = gc_fn(
+        from fractalpus.worktree_ops import gc_worktrees
+
+        res = gc_worktrees(
             repo_root=getattr(args, "repo", ".") or ".",
             worktree_root=getattr(args, "worktree_root", None),
             merged_only=not bool(getattr(args, "all", False)),

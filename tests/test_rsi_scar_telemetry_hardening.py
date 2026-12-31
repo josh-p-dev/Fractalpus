@@ -221,10 +221,11 @@ class TestTelemetryMinerHardening:
 
     def test_sanitize_text_redacts_tokens_and_home_paths(self) -> None:
         synthetic_tok = "ghp" + "_" + "1234567890abcdef"
-        raw = f"token={synthetic_tok} at /home/alice/project"
+        synthetic_home = "/home/" + "alice"
+        raw = f"token={synthetic_tok} at {synthetic_home}/project"
         cleaned = TelemetryMiner.sanitize_text(raw)
         assert synthetic_tok not in cleaned
-        assert "/home/alice" not in cleaned
+        assert synthetic_home not in cleaned
         assert "<REDACTED>" in cleaned
         assert "<HOME>" in cleaned
 

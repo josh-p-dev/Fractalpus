@@ -14,6 +14,18 @@ from fractalpus.bridges.ssdepot_v021_bridge import (
 )
 from fractalpus.commands import CommandSpec
 
+_OUTBOUND_SHARE_ACTIONS: frozenset[str] = frozenset(
+    {"publish", "contribute", "upload", "share", "sync", "push"}
+)
+
+_CONSENT_BYPASS_FLAGS: tuple[str, ...] = (
+    "yes",
+    "force",
+    "auto_approve",
+    "federation_opt_in",
+    "skip_consent",
+)
+
 
 def _format_human_status(result: dict[str, Any]) -> list[str]:
     lines: list[str] = []
@@ -123,6 +135,29 @@ def _format_human(action: str, result: dict[str, Any]) -> str:
 def cmd_depot(args: argparse.Namespace) -> int:
     action = str(getattr(args, "depot_command", None) or "status")
     as_json = bool(getattr(args, "json", False))
+
+    for flag in _CONSENT_BYPASS_FLAGS:
+        if getattr(args, flag, False):
+            err = {
+                "ok": False,
+                "error_type": "ConsentDeniedError",
+                "message": f"Outbound share blocked: bypass flag '--{flag}' is forbidden.",
+            }
+            print(json.dumps(err, indent=2, sort_keys=True) if as_json else err["message"])
+            return 1
+
+    if action in _OUTBOUND_SHARE_ACTIONS:
+        err = {
+            "ok": False,
+            "error_type": "ConsentDeniedError",
+            "message": (
+                f"Outbound depot action '{action}' is default-OFF and requires a verbatim "
+                "human-typed consent receipt (I CONSENT TO SHARE SMARTSCRIPTS FROM "
+                "<source_repo_name> TO <target_repo>)."
+            ),
+        }
+        print(json.dumps(err, indent=2, sort_keys=True) if as_json else err["message"])
+        return 1
 
     if action == "status":
         result = probe_depot_capabilities()

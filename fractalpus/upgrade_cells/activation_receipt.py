@@ -152,6 +152,18 @@ def _default_plugins_dir() -> Path:
     return Path.home() / ".gemini" / "config" / "plugins"
 
 
+def _validate_retry_params(max_attempts: int, retry_delay_s: float) -> tuple[int, float]:
+    """Fail-closed validation for retry count and delay parameters."""
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise ValueError(f"max_attempts must be a positive int, got {max_attempts!r}")
+    if isinstance(retry_delay_s, bool) or not isinstance(retry_delay_s, (int, float)):
+        raise TypeError(f"retry_delay_s must be a finite non-negative number, got {retry_delay_s!r}")
+    delay = float(retry_delay_s)
+    if not math.isfinite(delay) or delay < 0.0:
+        raise ValueError(f"retry_delay_s must be a finite non-negative number, got {retry_delay_s!r}")
+    return max_attempts, delay
+
+
 def _atomic_write_bytes(
     dest: Path,
     data: bytes,
@@ -159,9 +171,9 @@ def _atomic_write_bytes(
     max_attempts: int = 3,
     retry_delay_s: float = 0.05,
 ) -> None:
+    attempts, delay_s = _validate_retry_params(max_attempts, retry_delay_s)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
-    attempts = max(1, int(max_attempts))
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -181,8 +193,8 @@ def _atomic_write_bytes(
                 return
             except OSError as exc:
                 if _is_transient_lock_error(exc) and attempt < attempts:
-                    if retry_delay_s > 0:
-                        time.sleep(retry_delay_s * attempt)
+                    if delay_s > 0:
+                        time.sleep(delay_s * attempt)
                     continue
                 raise
     finally:
@@ -216,6 +228,13 @@ def probe_python_site_packages_version(
     if not interpreter.strip():
         result["error"] = "empty interpreter path"
         return result
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        result["error"] = f"invalid timeout: {timeout!r}"
+        return result
+    timeout_val = float(timeout)
+    if not math.isfinite(timeout_val) or timeout_val <= 0.0:
+        result["error"] = f"timeout must be finite and > 0, got {timeout!r}"
+        return result
 
     try:
         proc = subprocess.run(
@@ -223,7 +242,7 @@ def probe_python_site_packages_version(
             cwd=tempfile.gettempdir(),
             capture_output=True,
             text=True,
-            timeout=timeout,
+            timeout=timeout_val,
             shell=False,
             check=False,
             **windows_silent_subprocess_kwargs(),
@@ -385,7 +404,7 @@ def normalize_stage_timings(
             parsed = float(value)
         except (TypeError, ValueError):
             return 0.0
-        if parsed < 0.0 or math.isnan(parsed):
+        if not math.isfinite(parsed) or parsed < 0.0:
             return 0.0
         return round(parsed, 2)
 
@@ -427,12 +446,9 @@ def build_activation_receipt(
     )
     clean_pids: list[int] = []
     for pid in recycled_mcp_pids:
-        if isinstance(pid, bool):
-            continue
-        try:
-            clean_pids.append(int(pid))
-        except (TypeError, ValueError):
-            continue
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError(f"recycled_mcp_pids must contain positive ints, got {pid!r}")
+        clean_pids.append(pid)
 
     normalized_timings = normalize_stage_timings(stage_timings)
     receipt: dict[str, Any] = {
@@ -454,11 +470,10 @@ def build_activation_receipt(
     }
     if generation_state is not None:
         receipt["generation_state"] = str(generation_state).strip()
-    if serving_pid is not None and not isinstance(serving_pid, bool):
-        try:
-            receipt["serving_pid"] = int(serving_pid)
-        except (TypeError, ValueError):
-            pass
+    if serving_pid is not None:
+        if isinstance(serving_pid, bool) or not isinstance(serving_pid, int) or serving_pid <= 0:
+            raise ValueError(f"serving_pid must be a positive int, got {serving_pid!r}")
+        receipt["serving_pid"] = serving_pid
     if loaded_generation is not None and not isinstance(loaded_generation, bool):
         receipt["loaded_generation"] = loaded_generation
     if target_generation is not None and not isinstance(target_generation, bool):
@@ -474,14 +489,26 @@ def build_activation_receipt(
     return receipt
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
 def _load_receipt_dict(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(
+            path.read_text(encoding="utf-8-sig"),
+            parse_constant=_reject_json_constant,
+        )
     except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    schema_ver = data.get("schema_version")
+    if schema_ver is not None and (not isinstance(schema_ver, str) or not schema_ver.strip()):
+        return None
+    return data
 
 
 def write_activation_receipts(
@@ -501,7 +528,7 @@ def write_activation_receipts(
         repo_root = Path.cwd()
         plugins_dir = _default_plugins_dir()
 
-    payload = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    payload = (json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     written: dict[str, Any] = {}
     write_errors: dict[str, str] = {}
 

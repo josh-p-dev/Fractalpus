@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import inspect
 import json
 import os
@@ -80,6 +81,11 @@ def _is_manifest_filename(name: str) -> bool:
     return fname == "manifest.json" or fname.endswith("_manifest.json")
 
 
+def _is_staleness_filename(name: str) -> bool:
+    """Return True for ``*.staleness.json`` sidecar files."""
+    return pathlib.Path(name).name.lower().endswith(".staleness.json")
+
+
 def _is_valid_uuid(value: str) -> bool:
     """Return True if value is a strict 8-4-4-4-12 hex UUID string."""
     return bool(_UUID_RE.match(str(value or "").strip()))
@@ -89,6 +95,8 @@ def _is_valid_shift_card_file(path: pathlib.Path) -> tuple[bool, str]:
     """Validate that a JSON file is a real shift card with a UUID conversation ID."""
     if _is_manifest_filename(path.name):
         return False, "manifest_filename"
+    if _is_staleness_filename(path.name):
+        return False, "staleness_sidecar"
     if path.suffix.lower() != ".json" or not path.is_file():
         return False, "not_json_file"
     try:
@@ -222,7 +230,7 @@ def rewrite_parent_references(
     seen_paths: set[pathlib.Path] = set()
 
     def _add_path(p: pathlib.Path) -> None:
-        if not p.is_file() or _is_manifest_filename(p.name):
+        if not p.is_file() or _is_manifest_filename(p.name) or _is_staleness_filename(p.name):
             return
         rp = p.resolve()
         if rp not in seen_paths:
@@ -593,6 +601,8 @@ def rebind_children(
             if _is_manifest_filename(p.name):
                 skipped_manifests.append(p.name)
                 continue
+            if _is_staleness_filename(p.name):
+                continue
             ok, reason = _is_valid_shift_card_file(p)
             if ok:
                 valid_card_paths.append(p)
@@ -659,6 +669,11 @@ def rebind_children(
                 try:
                     staged.write_bytes(card_path.read_bytes())
                 except OSError as exc:
+                    if isinstance(exc, FileNotFoundError) or exc.errno == errno.ENOENT:
+                        skipped_invalid_cards.append(
+                            {"file": card_path.name, "reason": "enoent_stale_card"}
+                        )
+                        continue
                     _emit_bus_decision_effect(
                         action="rebind_children",
                         consumer_id="org_bus.rebind_consumer",

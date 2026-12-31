@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -692,11 +693,27 @@ def cmd_retire(args: argparse.Namespace) -> int:
     elif target_level in {"l1", "l2"} and bool(getattr(args, "archive", True)):
         # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
         args.recursive = True
-    return run_cmd_retire(
-        args,
-        resolve_org_bus_fn=resolve_org_bus,
-        run_post_retire_hooks_fn=_run_post_retire_hooks,
-    )
+    try:
+        return run_cmd_retire(
+            args,
+            resolve_org_bus_fn=resolve_org_bus,
+            run_post_retire_hooks_fn=_run_post_retire_hooks,
+        )
+    except Exception as exc:  # noqa: BLE001 - structured JSON error boundary
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "action": "retire",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        raise
 
 
 def cmd_rotate(args: argparse.Namespace) -> int:
@@ -831,6 +848,16 @@ def register_retire_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
         cmd_retire_fn=_cmd_retire,
         cmd_prune_cards_fn=_cmd_prune_cards,
     )
+    choices = getattr(subparsers, "choices", None)
+    p_retire = choices.get("retire") if isinstance(choices, dict) else None
+    if p_retire is not None:
+        existing_opts = getattr(p_retire, "_option_string_actions", {})
+        if "--json" not in existing_opts:
+            p_retire.add_argument(
+                "--json",
+                action="store_true",
+                help="Emit structured JSON output on both success and error paths",
+            )
 
 __all__ = [
     "_DECISION_EFFECT_KEYS",

@@ -951,8 +951,12 @@ class CrossFamilyParetoArena:
         dominated_by: list[str] = []
         evicted_elites: list[str] = []
         bootstrap_cis: dict[str, dict[str, Any]] = {}
+        ordered_frontier = sorted(
+            self._frontier.items(),
+            key=lambda kv: (kv[1].candidate_id, kv[1].family),
+        )
 
-        for elite_id, elite in list(self._frontier.items()):
+        for elite_id, elite in ordered_frontier:
             if elite_id == candidate.candidate_id:
                 continue
             elite_dom, elite_cis = lcb_dominates(
@@ -979,7 +983,7 @@ class CrossFamilyParetoArena:
                 evidence={"dominated_by": dominated_by},
             )
 
-        for elite_id, elite in list(self._frontier.items()):
+        for elite_id, elite in ordered_frontier:
             if elite_id == candidate.candidate_id:
                 continue
             cand_dom, cand_cis = lcb_dominates(
@@ -1011,10 +1015,33 @@ class CrossFamilyParetoArena:
             freeze_state=self._freeze_state.to_dict(),
         )
 
+    def rank_frontier(self) -> list[CandidateEvaluation]:
+        """Return frontier elites in deterministic order with reproducible tie-breaking.
+
+        Orders elites by descending mean objectives (in sorted objective name
+        order) and breaks ties deterministically by ``(candidate_id, family)``.
+        """
+        elites = list(self._frontier.values())
+        if not elites:
+            return []
+        all_objectives = sorted(
+            {obj for elite in elites for obj in elite.mean_objectives()}
+        )
+
+        def _sort_key(cand: CandidateEvaluation) -> tuple[Any, ...]:
+            means = cand.mean_objectives()
+            obj_scores = tuple(-means.get(obj, float("-inf")) for obj in all_objectives)
+            return (*obj_scores, cand.candidate_id, cand.family)
+
+        return sorted(elites, key=_sort_key)
+
     def verify_frontier_invariant(self) -> tuple[bool, list[tuple[str, str]]]:
         """Verify NO archived frontier elite is LCB-dominated by any other elite."""
         violations: list[tuple[str, str]] = []
-        items = list(self._frontier.items())
+        items = sorted(
+            self._frontier.items(),
+            key=lambda kv: (kv[1].candidate_id, kv[1].family),
+        )
         for id_a, cand_a in items:
             for id_b, cand_b in items:
                 if id_a == id_b:

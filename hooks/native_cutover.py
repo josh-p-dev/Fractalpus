@@ -44,6 +44,7 @@ _NATIVE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 _NATIVE_CAPABILITY_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 _STDERR_DEDUP_CACHE: dict[str, float] = {}
 _STDERR_DEDUP_COOLDOWN_S: float = 300.0
+_STDERR_DEDUP_FILE_NAME: str = "fractalpus_native_cutover_stderr_dedup.json"
 
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -176,6 +177,38 @@ def _get_envelope() -> Any:
     return _load_sibling_module("_hook_envelope")
 
 
+def _stderr_dedup_file_path() -> Path:
+    import tempfile
+
+    return Path(tempfile.gettempdir()) / _STDERR_DEDUP_FILE_NAME
+
+
+def _read_stderr_dedup_store() -> dict[str, float]:
+    path = _stderr_dedup_file_path()
+    try:
+        if not path.is_file():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict):
+            return {str(k): float(v) for k, v in data.items() if isinstance(v, (int, float))}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def _write_stderr_dedup_store(store: dict[str, float]) -> None:
+    path = _stderr_dedup_file_path()
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(store), encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _should_emit_stderr(dedup_key: str, *, now: float | None = None) -> bool:
     """Rate-limit repeated stderr diagnostics per key across calls and hook subprocesses."""
     if _is_truthy_env("FRACTALPUS_NATIVE_DEBUG"):
@@ -184,10 +217,19 @@ def _should_emit_stderr(dedup_key: str, *, now: float | None = None) -> bool:
     last = _STDERR_DEDUP_CACHE.get(dedup_key)
     if last is not None and (ts - last) < _STDERR_DEDUP_COOLDOWN_S:
         return False
+    store = _read_stderr_dedup_store()
+    disk_last = store.get(dedup_key)
+    if disk_last is not None and (ts - disk_last) < _STDERR_DEDUP_COOLDOWN_S:
+        _STDERR_DEDUP_CACHE[dedup_key] = disk_last
+        return False
     _STDERR_DEDUP_CACHE[dedup_key] = ts
     if len(_STDERR_DEDUP_CACHE) > 128:
         _STDERR_DEDUP_CACHE.clear()
         _STDERR_DEDUP_CACHE[dedup_key] = ts
+    store[dedup_key] = ts
+    if len(store) > 128:
+        store = {k: v for k, v in store.items() if (ts - v) < _STDERR_DEDUP_COOLDOWN_S}
+    _write_stderr_dedup_store(store)
     return True
 
 

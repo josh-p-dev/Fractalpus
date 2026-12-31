@@ -14,6 +14,8 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.world_fabric.native_dirty_hash_bridge import compute_dirty_hash_delta
+
 VALID_SOURCES: frozenset[str] = frozenset({"uia", "som", "jev"})
 
 
@@ -665,3 +667,11 @@ class DirtyTileIndex:
                 "frame_version": self._frame_version,
                 "tile_size": self._tile_size,
             }
+
+    def diff_tile_digests(
+        self,
+        previous: list[dict[str, Any]],
+        current: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Compute a dirty-tile delta digest via the native S0 bridge (with Python fallback)."""
+        return compute_dirty_hash_delta(previous, current)

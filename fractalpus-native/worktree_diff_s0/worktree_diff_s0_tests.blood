@@ -73,3 +73,73 @@ test "select gates deterministic order" {
     assert(r.gates[4] == "docs")
     assert(r.gates[5] == "workflow")
 }
+
+test "parse porcelain clean tree fast path" {
+    let empty = parse_porcelain_text("")
+    assert(empty.ok)
+    assert(!empty.dirty)
+    assert(empty.staged_count == 0u64)
+    assert(empty.modified_count == 0u64)
+    assert(empty.untracked_count == 0u64)
+    assert(empty.conflict_count == 0u64)
+    assert(empty.total_entries == 0u64)
+
+    let crlf_ignored = parse_porcelain_text("!! dist/\r\n!! .ops/\r\n\r\n")
+    assert(crlf_ignored.ok)
+    assert(!crlf_ignored.dirty)
+    assert(crlf_ignored.total_entries == 0u64)
+}
+
+test "parse porcelain renamed deleted and conflict pairs" {
+    let raw = "R  old.py -> new.py\r\nD  deleted.py\r\n D unstaged_del.py\r\nRM mv_old.py -> mv_new.py\r\nAA both_add.py\r\nDD both_del.py\r\nAU added_by_us.py\r\nUA added_by_them.py\r\nDU del_by_us.py\r\nUD del_by_them.py\r\n"
+    let r = parse_porcelain_text(raw)
+    assert(r.ok)
+    assert(r.dirty)
+    assert(r.staged_count == 3u64)
+    assert(r.modified_count == 2u64)
+    assert(r.untracked_count == 0u64)
+    assert(r.conflict_count == 6u64)
+    assert(r.total_entries == 10u64)
+}
+
+test "select gates empty and windows backslashes" {
+    let empty = select_gates_text("\r\n   \n")
+    assert(empty.ok)
+    assert(empty.file_count == 0u64)
+    assert(empty.gates.len() == 0u64)
+
+    let win = select_gates_text("pkg\\package.blood\r\nrust\\Cargo.toml\r\nweb\\tsconfig.json\r\npy\\pyproject.toml\r\n")
+    assert(win.ok)
+    assert(win.file_count == 4u64)
+    assert(win.gates.len() == 4u64)
+    assert(win.gates[0] == "python")
+    assert(win.gates[1] == "blood")
+    assert(win.gates[2] == "rust")
+    assert(win.gates[3] == "ts")
+}
+
+test "classify worktree malformed json fails closed" {
+    let bad = classify_worktree_json("{not json")
+    assert(bad.ok)
+    assert(!bad.safe_to_prune)
+    assert(bad.protected)
+    assert(bad.reasons.len() == 1u64)
+    assert(bad.reasons[0] == "ambiguous_state_fail_closed")
+}
+
+test "classify lockfile corrupt and no_pid expiry" {
+    let corrupt_old = classify_lockfile_json("{\"exists\":true,\"corrupt\":true,\"pid\":0,\"pid_alive\":false,\"age_seconds\":120.0,\"stale_threshold_seconds\":60.0}")
+    assert(corrupt_old.status == "stale")
+    assert(corrupt_old.stale)
+    assert(corrupt_old.reason == "corrupt_lock_expired")
+
+    let no_pid_old = classify_lockfile_json("{\"exists\":true,\"corrupt\":false,\"pid\":0,\"pid_alive\":false,\"age_seconds\":60.0,\"stale_threshold_seconds\":60.0}")
+    assert(no_pid_old.status == "stale")
+    assert(no_pid_old.stale)
+    assert(no_pid_old.reason == "no_pid_expired")
+
+    let no_pid_recent = classify_lockfile_json("{\"exists\":true,\"corrupt\":false,\"pid\":0,\"pid_alive\":false,\"age_seconds\":5.0,\"stale_threshold_seconds\":60.0}")
+    assert(no_pid_recent.status == "active")
+    assert(!no_pid_recent.stale)
+    assert(no_pid_recent.reason == "no_pid_recent_fail_closed")
+}

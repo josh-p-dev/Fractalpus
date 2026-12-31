@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.35] - 2026-12-31
+
+Landmark release shipping **13 merged PRs** since `v5.21.34` (completing `F6` 4/4 + `F7` 3/3 + `#7202` 256 KB Win32 GUI trampoline cap + `WA`/`WB`/`VX` parity & Canon Law 1 gates).
+
+### Fixed — `F7` (3/3) & `#7202` Win32 GUI Trampoline Cap
+- **`#7202` Win32 GUI Trampoline Cap (`#7203`):** Raise MinGW `fractalpus-nativew.exe` size ceiling from `100 KB` to `256 KB` (shrunk from `15.97 MB` down to ~`212 KB`, `-98.7%`).
+- **`F7-1` Unified Config Lookup & `repos.json` Pruning (`#7175`, `#7197`):** Unify XDG/legacy config lookup for `downstream_auto_upgrade` and add stale `repos.json` prune helper.
+- **`F7-2` Bounded O(active_cards) Heartbeat Sweep (`#7176`, `#7200`):** Bound Autopilot Hub heartbeat sweep to `O(active_cards)` with a strict time budget to prevent `895s` heartbeat timeouts.
+- **`F7-3` `release_train` Untracked Worktrees & Ghost Retire 404 (`#7177`, `#7201`):** Exempt untracked `worktrees/` from `release_train` dirty-tree guard and handle `404` cleanly in ghost retire.
+
+### Added — `WA`/`WB`/`VX` Parity & Canon Law 1 Verification
+- **Multimodal QA & Canon Law 1 (`#7178`, `#7179`, `#7180`, `#7195`, `#7196`, `#7199`):** Harden visual frame-diff/audio-energy gates, enforce Canon Law 1 & Bucket-A hygiene in motif mining, and harden `modality_true_ux_judge` with trace & receipt checks.
+- **Pure-Blood S0 Parity Suites (`#7077`, `#7078`, `#7147`, `#7148`, `#7149`, `#7189`, `#7190`, `#7192`, `#7193`, `#7194`, `#7198`):** Add parity suites for `stigmergy_s0`, `motif_hash_s0`, `lock_path_s0`, `git_lock_probe_s0`, `proc_hygiene_s0`, `shift_card_scan`, `stack_detect`, `release_verify`, `skill_lint`/`route`, `play_lint`, and `scar_dedup`.
+
 ## [5.21.34] - 2026-12-31
 
 Release shipping **22 merged PRs** since `v5.21.33`, including all **4/4 `F6` live cutover fixes** (`#7169`, `#7170`, `#7171`, `#7172`) and **6 full Gen-2 epics** (`VS`, `VT`, `VV`, `VW`, `VY`, `VZ`).

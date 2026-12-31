@@ -5,7 +5,11 @@ Pure stdlib-safe, fail-open, and O(1) no-op when ``@prompt:`` is absent.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +32,64 @@ _PROMPT_KEYS: tuple[str, ...] = (
     "query",
     "input",
 )
+
+_PROMPT_TOKEN_RE = re.compile(r"@prompt:([A-Za-z0-9_.-]+)")
+_TRAILING_SENTENCE_PUNCT = ".,;:!?)]}'\"`"
+_CONVERSATION_ID_KEYS: tuple[str, ...] = (
+    "conversationId",
+    "conversation_id",
+    "sessionId",
+    "session_id",
+)
+
+
+def _extract_prompt_tokens(text: str) -> list[str]:
+    """Extract normalized ``@prompt:<name>`` tokens, stripping trailing sentence punctuation."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for match in _PROMPT_TOKEN_RE.finditer(text):
+        cleaned = match.group(1).rstrip(_TRAILING_SENTENCE_PUNCT)
+        if not cleaned or ".." in cleaned or not cleaned[0].isalnum():
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        tokens.append(cleaned)
+    return tokens
+
+
+def _extract_conversation_id(payload: dict[str, Any]) -> str:
+    for key in _CONVERSATION_ID_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _is_forced_or_post_compact(payload: dict[str, Any]) -> bool:
+    for key in (
+        "postCompact",
+        "post_compact",
+        "compacted",
+        "forcePromptVault",
+        "force_prompt_vault",
+    ):
+        if payload.get(key):
+            return True
+    return os.environ.get("FRACTALPUS_PROMPT_VAULT_FORCE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _dedup_marker_path(root: Path, conv_key: str) -> Path:
+    if (root / ".ops").is_dir():
+        return root / ".ops" / "state" / "prompt_vault_dedup" / f"{conv_key}.sha256"
+    root_key = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / "fractalpus_prompt_vault_dedup" / f"{root_key}_{conv_key}.sha256"
 
 
 def _is_followup_invocation(payload: dict[str, Any]) -> bool:
@@ -134,10 +196,29 @@ def run_cell(payload: dict[str, Any], repo_root: Path | None = None) -> dict[str
         if "@prompt:" not in text:
             return {}
 
-        prompt_vault_cls, format_token_estimate = _import_prompt_vault()
+        tokens = _extract_prompt_tokens(text)
+        if not tokens:
+            return {}
+
         root = _resolve_repo_root(payload, repo_root)
+        conversation_id = _extract_conversation_id(payload)
+        forced = _is_forced_or_post_compact(payload)
+        input_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        marker_path: Path | None = None
+        if conversation_id:
+            conv_key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:24]
+            marker_path = _dedup_marker_path(root, conv_key)
+            if not forced:
+                try:
+                    if marker_path.is_file() and marker_path.read_text(encoding="utf-8").strip() == input_hash:
+                        return {}
+                except OSError:
+                    pass
+
+        prompt_vault_cls, format_token_estimate = _import_prompt_vault()
         vault = prompt_vault_cls(repo_root=root)
-        resolution = vault.resolve_text(text)
+        normalized_text = " ".join(f"@prompt:{tok}" for tok in tokens)
+        resolution = vault.resolve_text(normalized_text)
 
         resolved = list(getattr(resolution, "resolved", ()) or ())
         missing = list(getattr(resolution, "missing", ()) or ())
@@ -182,6 +263,13 @@ def run_cell(payload: dict[str, Any], repo_root: Path | None = None) -> dict[str
             if user_markdown and additional_context
             else (user_markdown or additional_context)
         )
+
+        if marker_path is not None:
+            try:
+                marker_path.parent.mkdir(parents=True, exist_ok=True)
+                marker_path.write_text(input_hash, encoding="utf-8")
+            except OSError:
+                pass
 
         return {
             "injectSteps": [

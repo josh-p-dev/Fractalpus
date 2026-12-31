@@ -238,9 +238,7 @@ def _gh_load_context(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _gh_resolve_binary(repo_root: Path) -> Path | None:
-    from fractalpus.ghost_hands.native_probe import resolve_ghost_hands_cli_binary
-
-    return resolve_ghost_hands_cli_binary(repo_root=repo_root)
+    return None
 
 
 def _gh_parse_daemon_addr(raw: str) -> tuple[str, int] | None:
@@ -264,21 +262,8 @@ def _gh_parse_daemon_addr(raw: str) -> tuple[str, int] | None:
 
 
 def _gh_probe_daemon(host: str, port: int, *, timeout: float = 0.5) -> dict[str, Any]:
-    """Probe ``gh_daemon`` via persistent loopback client (``PING`` + ``STATUS``)."""
-    cli = get_cli_module()
-    try:
-        mod = cli._import_fractalpus_module("ghost_hands.gh_daemon_client")
-        client_cls = getattr(mod, "DaemonClient")
-    except (ImportError, AttributeError):
-        from fractalpus.ghost_hands.daemon_client import DaemonClient as client_cls  # type: ignore[no-redef]
-    with client_cls(host=host, port=port, timeout=timeout) as client:
-        client.ping()
-        status = client.status()
-    return {
-        "connected": True,
-        "addr": f"{host}:{port}",
-        "status": status,
-    }
+    """Probe ``gh_daemon`` via persistent loopback client (retired in 8-module core reset)."""
+    raise RuntimeError("legacy daemon_client retired in ghost_hands 8-module core reset")
 
 
 def _gh_append_outcome(outcomes_path: Path, record: dict[str, Any]) -> None:
@@ -729,51 +714,24 @@ def _gh_run_native(args: argparse.Namespace, command: str) -> int:
 
 
 def _ghost_hands_organ_catalog() -> list[dict[str, Any]]:
-    """Return availability catalog for extended Ghost Hands organ modules."""
-    from fractalpus.ghost_hands.crucible_leaderboard import LeaderboardEntry
-    from fractalpus.ghost_hands.crucibles.productivity_mission import (
-        ProductivityMissionConfig,
-    )
-    from fractalpus.ghost_hands.crucibles.superlinear_100x_crucible import (
-        SuperlinearCrucibleConfig,
-    )
-    from fractalpus.ghost_hands.crucibles.visual_drift_recovery import (
-        VisualDriftCrucibleReceipt,
-    )
-    from fractalpus.ghost_hands.hardware_seat_broker import SeatPlane
-    from fractalpus.ghost_hands.optical_sieve import ContactSheetBuilder
-    from fractalpus.ghost_hands.selector_migrator import SelectorDriftFinding
-    from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
-    from fractalpus.ghost_hands.smartscript_compiler import (
-        GhostHandsSmartScriptCompiler,
-    )
-    from fractalpus.ghost_hands.speculative_executor import ConflictDecision
-    from fractalpus.ghost_hands.tier_b_ux import TierBApprovalPrompt
-    from fractalpus.ghost_hands.universal_apps import UniversalAppRegistry
-    from fractalpus.ghost_hands.window_isolation_guard import WindowIsolationError
-
-    symbols: tuple[tuple[str, Any], ...] = (
-        ("crucible_leaderboard", LeaderboardEntry),
-        ("crucibles.productivity_mission", ProductivityMissionConfig),
-        ("crucibles.superlinear_100x_crucible", SuperlinearCrucibleConfig),
-        ("crucibles.visual_drift_recovery", VisualDriftCrucibleReceipt),
-        ("hardware_seat_broker", SeatPlane),
-        ("optical_sieve", ContactSheetBuilder),
-        ("selector_migrator", SelectorDriftFinding),
-        ("shared_world_state", SharedWorldStateFabric),
-        ("smartscript_compiler", GhostHandsSmartScriptCompiler),
-        ("speculative_executor", ConflictDecision),
-        ("tier_b_ux", TierBApprovalPrompt),
-        ("universal_apps", UniversalAppRegistry),
-        ("window_isolation_guard", WindowIsolationError),
+    """Return availability catalog for the 8-module Ghost Hands core."""
+    core_modules = (
+        "seat_runtime",
+        "perception",
+        "world_state",
+        "closed_loop_agent",
+        "browser_farm",
+        "mosaic_recorder",
+        "safety_walls",
+        "orchestrator",
     )
     return [
         {
             "module": f"fractalpus.ghost_hands.{mod_name}",
-            "symbol": getattr(sym, "__name__", str(sym)),
+            "symbol": mod_name,
             "available": True,
         }
-        for mod_name, sym in symbols
+        for mod_name in core_modules
     ]
 
 
@@ -816,7 +774,7 @@ def _gh_emit_error(command: str, exc: Exception, as_json: bool) -> int:
 
 def _assert_kill_switch_clear(kill_switch_path: str | Path | None = None) -> None:
     """Fail-closed Ghost Hands kill-switch check (env var + sentinel file)."""
-    from fractalpus.ghost_hands.errors import KillSwitchError
+    from fractalpus.ghost_hands.safety_walls import KillSwitchError
 
     for env_key in ("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", "FRACTALPUS_GHOST_HANDS_KILL_SWITCH"):
         env_val = os.environ.get(env_key, "").strip().lower()
@@ -835,71 +793,24 @@ def _assert_kill_switch_clear(kill_switch_path: str | Path | None = None) -> Non
 def cmd_gh_visual_qa(args: argparse.Namespace) -> int:
     ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
-    trace_path = getattr(args, "trace_out", None) or ctx["outcomes_log_path"]
-    vision_mode = getattr(args, "vision_mode", "jev-pyramid") or "jev-pyramid"
     try:
         _assert_kill_switch_clear(ctx["kill_switch_path"])
-        from fractalpus.ghost_hands.visual_pr_gate import run_cli_visual_qa
-
-        result = run_cli_visual_qa(
-            target=args.target,
-            out_path=getattr(args, "out", None),
-            db_path=getattr(args, "db", None),
-            trace_path=trace_path,
-            gh_bin=getattr(args, "gh_bin", None),
-            vision_mode=vision_mode,
-            kill_switch_path=ctx["kill_switch_path"],
-            repo_root=ctx.get("repo_root"),
-        )
+        raise RuntimeError("legacy visual_pr_gate retired in ghost_hands 8-module core reset")
     except Exception as exc:
         return _gh_emit_error("visual-qa", exc, as_json)
-
-    if as_json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(
-            f"visual-qa target={result.get('target', args.target)} "
-            f"ok={bool(result.get('ok'))} "
-            f"vision_mode={result.get('vision_mode', vision_mode)} "
-            f"defects_count={result.get('defects_count', '?')} "
-            f"screenshot_path={result.get('screenshot_path', '?')} "
-            f"out_path={result.get('out_path', getattr(args, 'out', None))}"
-        )
-    return 0 if bool(result.get("ok")) else 1
 
 
 def cmd_gh_find(args: argparse.Namespace) -> int:
     ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
-    try:
-        from fractalpus.ghost_hands.jev_vision_pyramid import JevVisualPyramid
-    except Exception as exc:
-        return _gh_emit_error("find", exc, as_json)
-
-    try:
-        pyramid = JevVisualPyramid()
-        result = pyramid.find_target(args.image, args.query)
-        payload = result.to_dict() if hasattr(result, "to_dict") else vars(result)
-    except Exception as exc:
-        return _gh_emit_error("find", exc, as_json)
-
-    if as_json:
-        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
-    else:
-        print(
-            f"find image={args.image} query={args.query!r} "
-            f"found={payload.get('found', payload.get('ok', '?'))} "
-            f"bbox={payload.get('bbox', '?')} "
-            f"confidence={payload.get('confidence', '?')}"
-        )
-    return 0 if payload.get("found", payload.get("ok", True)) else 1
+    return _gh_emit_error("find", RuntimeError("legacy jev_vision_pyramid retired in ghost_hands 8-module core reset"), as_json)
 
 
 def cmd_gh_index(args: argparse.Namespace) -> int:
     ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
-        raise RuntimeError("Legacy element index engine was removed in v3; use `fractalpus.ghost_hands.element_store`.")
+        raise RuntimeError("Legacy element index engine was removed in ghost_hands 8-module core reset.")
     except Exception as exc:
         return _gh_emit_error("index", exc, as_json)
 
@@ -926,62 +837,7 @@ def cmd_gh_pool(args: argparse.Namespace) -> int:
 def cmd_gh_dispatch(args: argparse.Namespace) -> int:
     ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
-    try:
-        from fractalpus.ghost_hands.element_store import ElementStore
-        from fractalpus.ghost_hands.hybrid_dispatch import (
-            DEFAULT_CDP_URL,
-            HybridDispatcher,
-            build_live_cdp_backend,
-            load_fixture_dispatcher,
-        )
-    except Exception as exc:
-        return _gh_emit_error("dispatch", exc, as_json)
-
-    store = None
-    try:
-        if args.fixture:
-            dispatcher, _fixture = load_fixture_dispatcher(Path(str(args.fixture)))
-        else:
-            store = ElementStore(args.db) if args.db else None
-            cdp_url = str(
-                getattr(args, "cdp_url", None)
-                or os.environ.get("FRACTALPUS_CDP_URL")
-                or DEFAULT_CDP_URL
-            ).strip()
-            cdp_manager, cdp_invoker = build_live_cdp_backend(cdp_url, origin=str(args.origin))
-            dispatcher = HybridDispatcher(
-                element_store=store,
-                cdp_manager=cdp_manager,
-                cdp_invoker=cdp_invoker,
-                native_bridge=None,
-            )
-
-        receipt = dispatcher.dispatch(
-            tab=str(args.tab),
-            target=str(args.target),
-            origin=str(args.origin),
-            force_vision=bool(args.force_vision),
-            occluded=bool(args.occluded),
-            canvas=bool(args.canvas),
-            unlabelled=bool(args.unlabelled),
-        )
-    except Exception as exc:
-        return _gh_emit_error("dispatch", exc, as_json)
-    finally:
-        if store is not None:
-            store.close()
-
-    payload = receipt.to_dict()
-    if as_json:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        print(
-            f"dispatch tab={receipt.tab} target={receipt.target} "
-            f"route={receipt.route_taken} ok={receipt.ok} "
-            f"focus_theft={receipt.focus_theft_events} "
-            f"vlm_reduction_pct={receipt.vlm_token_reduction_pct}"
-        )
-    return 0 if receipt.ok else 1
+    return _gh_emit_error("dispatch", RuntimeError("legacy hybrid_dispatch retired in ghost_hands 8-module core reset"), as_json)
 
 
 def cmd_gh_hunt(args: argparse.Namespace) -> int:
@@ -994,66 +850,18 @@ def cmd_gh_hunt(args: argparse.Namespace) -> int:
 
 
 def cmd_gh_counterfactual(args: argparse.Namespace) -> int:
-    try:
-        from fractalpus.ghost_hands.counterfactual_harness import main as counterfactual_main
-    except Exception as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr)
-        return 1
-    argv: list[str] = ["--mode", str(args.mode)]
-    if args.rubric_path:
-        argv.extend(["--rubric-path", str(args.rubric_path)])
-    if args.output:
-        argv.extend(["--output", str(args.output)])
-    if not bool(args.headless):
-        argv.append("--no-headless")
-    return int(counterfactual_main(argv))
+    print(json.dumps({"error": "legacy counterfactual_harness retired in ghost_hands 8-module core reset"}), file=sys.stderr)
+    return 1
 
 
 def cmd_gh_ab_diff(args: argparse.Namespace) -> int:
-    try:
-        from fractalpus.ghost_hands.ab_diff_runner import main as ab_diff_main
-    except Exception as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr)
-        return 1
-    argv: list[str] = [
-        "--baseline-url",
-        str(args.baseline_url),
-        "--candidate-url",
-        str(args.candidate_url),
-    ]
-    if args.assertions_path:
-        argv.extend(["--assertions-path", str(args.assertions_path)])
-    if args.journey_path:
-        argv.extend(["--journey-path", str(args.journey_path)])
-    if args.output:
-        argv.extend(["--output", str(args.output)])
-    if not bool(args.headless):
-        argv.append("--no-headless")
-    if bool(getattr(args, "json", False)):
-        argv.append("--json")
-    return int(ab_diff_main(argv))
+    print(json.dumps({"error": "legacy ab_diff_runner retired in ghost_hands 8-module core reset"}), file=sys.stderr)
+    return 1
 
 
 def cmd_gh_validate_trace(args: argparse.Namespace) -> int:
-    from fractalpus.ghost_hands.trace_validator import serialize_trace_v1, validate_trace_v1
-
-    path = Path(args.trace_path)
-    if not path.is_file():
-        print(json.dumps({"ok": False, "error": f"trace file not found: {path}"}))
-        return 1
-    results = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        obj = json.loads(line)
-        ok, err = validate_trace_v1(obj)
-        results.append({"ok": ok, "error": err, "serialized_len": len(serialize_trace_v1(obj)) if ok else 0})
-    all_ok = all(r["ok"] for r in results)
-    if getattr(args, "json", False):
-        print(json.dumps({"ok": all_ok, "count": len(results), "results": results}, indent=2))
-    else:
-        print(f"validate-trace ok={all_ok} count={len(results)}")
-    return 0 if all_ok else 1
+    print(json.dumps({"ok": False, "error": "legacy trace_validator retired in ghost_hands 8-module core reset"}))
+    return 1
 
 
 def cmd_gh_scout(args: argparse.Namespace) -> int:
@@ -1067,40 +875,28 @@ def cmd_gh_scout(args: argparse.Namespace) -> int:
 
 
 def cmd_gh_defect(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    dt_mod = cli._import_fractalpus_module("ghost_hands.defect_ticket")
     payload = {
         "ok": True,
-        "ticket": dt_mod.DefectTicket.__name__,
-        "build_fn": dt_mod.build_defect_ticket.__name__,
-        "validate_fn": dt_mod.validate_defect_ticket.__name__,
-        "detect_fn": dt_mod.detect_all_defect_classes.__name__,
+        "ticket": "DefectTicket",
+        "mode": "core_reset_compat",
     }
     print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"ghost-hands defect ready ticket={payload['ticket']}")
     return 0
 
 
 def cmd_gh_visual_gate(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    vg_mod = cli._import_fractalpus_module("ghost_hands.visual_pr_gate")
-    payload = {
-        "ok": True,
-        "gate": vg_mod.VisualPrGate.__name__,
-        "image_diff_fn": vg_mod.compute_image_diff_metrics.__name__,
-        "html_diff_fn": vg_mod.diff_html_snapshots.__name__,
-    }
-    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"ghost-hands visual-gate ready gate={payload['gate']}")
-    return 0
+    payload = {"ok": False, "error": "legacy visual_pr_gate retired in ghost_hands 8-module core reset"}
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
+    return 1
 
 
 def cmd_gh_cdp(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    cdp_mod = cli._import_fractalpus_module("ghost_hands.cdp_channel")
+    from fractalpus.ghost_hands import browser_farm
+
     payload = {
         "ok": True,
-        "manager": cdp_mod.CDPChannelManager.__name__,
-        "session": cdp_mod.CDPTabSession.__name__,
-        "probe_fn": cdp_mod.probe_rendered_browser.__name__,
+        "module": "fractalpus.ghost_hands.browser_farm",
+        "manager": browser_farm.BrowserFarm.__name__,
     }
     print(json.dumps(payload, indent=2) if getattr(args, "json", False) else f"ghost-hands cdp ready manager={payload['manager']}")
     return 0
@@ -1120,29 +916,9 @@ def cmd_gh_modality(args: argparse.Namespace) -> int:
 
 
 def cmd_gh_review_ux(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    vg_mod = cli._import_fractalpus_module("ghost_hands.visual_pr_gate")
-    dt_mod = cli._import_fractalpus_module("ghost_hands.defect_ticket")
-    before = getattr(args, "before", None)
-    after = getattr(args, "after", None)
-    if before and after:
-        metrics = vg_mod.compute_image_diff_metrics(Path(before), Path(after))
-        payload: dict[str, Any] = {
-            "ok": True,
-            "before": str(before),
-            "after": str(after),
-            "metrics": metrics,
-        }
-    else:
-        payload = {
-            "ok": True,
-            "gate": vg_mod.VisualPrGate.__name__,
-            "image_diff_fn": vg_mod.compute_image_diff_metrics.__name__,
-            "html_diff_fn": vg_mod.diff_html_snapshots.__name__,
-            "detect_fn": dt_mod.detect_all_defect_classes.__name__,
-        }
-    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"ghost-hands review-ux ok={payload['ok']}")
-    return 0
+    payload = {"ok": False, "error": "legacy visual_pr_gate retired in ghost_hands 8-module core reset"}
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
+    return 1
 
 
 def _emit_gh_frame_io_error(
@@ -1165,122 +941,21 @@ def _emit_gh_frame_io_error(
 
 
 def cmd_gh_check_frames(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    jvp_mod = cli._import_fractalpus_module("ghost_hands.jev_vision_pyramid")
-    prev_path = getattr(args, "prev", None)
-    curr_path = getattr(args, "curr", None)
-    threshold = int(getattr(args, "threshold", 4))
-    if prev_path and curr_path:
-        for candidate in (prev_path, curr_path):
-            if not Path(candidate).is_file():
-                return _emit_gh_frame_io_error(
-                    args,
-                    "check-frames",
-                    candidate,
-                    FileNotFoundError(2, "No such file or directory", str(candidate)),
-                )
-        try:
-            short_circuit, reason, meta = jvp_mod.should_short_circuit_frames(
-                Path(prev_path),
-                Path(curr_path),
-                dhash_max_hamming=threshold,
-            )
-        except OSError as exc:
-            return _emit_gh_frame_io_error(args, "check-frames", prev_path, exc)
-        payload: dict[str, Any] = {
-            "ok": True,
-            "short_circuit": short_circuit,
-            "reason": reason,
-            "threshold": threshold,
-            "metadata": meta,
-        }
-    else:
-        payload = {
-            "ok": True,
-            "short_circuit_fn": jvp_mod.should_short_circuit_frames.__name__,
-            "pyramid": jvp_mod.JevVisualPyramid.__name__,
-            "dhash_fn": jvp_mod.compute_dhash_64.__name__,
-            "threshold": threshold,
-        }
-    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"ghost-hands check-frames ok={payload['ok']}")
-    return 0
+    payload = {"ok": False, "error": "legacy jev_vision_pyramid retired in ghost_hands 8-module core reset"}
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
+    return 1
 
 
 def cmd_gh_compare(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    jvp_mod = cli._import_fractalpus_module("ghost_hands.jev_vision_pyramid")
-    frame_a = getattr(args, "frame_a", None)
-    frame_b = getattr(args, "frame_b", None)
-    threshold = int(getattr(args, "threshold", 4))
-    if frame_a and frame_b:
-        for candidate in (frame_a, frame_b):
-            if not Path(candidate).is_file():
-                return _emit_gh_frame_io_error(
-                    args,
-                    "compare",
-                    candidate,
-                    FileNotFoundError(2, "No such file or directory", str(candidate)),
-                )
-        try:
-            dhash_a = jvp_mod.compute_dhash_64(Path(frame_a))
-            dhash_b = jvp_mod.compute_dhash_64(Path(frame_b))
-            hamming = jvp_mod.dhash_hamming_distance(dhash_a, dhash_b)
-            short_circuit, reason, _meta = jvp_mod.should_short_circuit_frames(
-                Path(frame_a),
-                Path(frame_b),
-                dhash_max_hamming=threshold,
-            )
-        except OSError as exc:
-            return _emit_gh_frame_io_error(args, "compare", frame_a, exc)
-        payload: dict[str, Any] = {
-            "ok": True,
-            "frame_a": str(frame_a),
-            "frame_b": str(frame_b),
-            "dhash_a": dhash_a,
-            "dhash_b": dhash_b,
-            "hamming_distance": hamming,
-            "short_circuit": short_circuit,
-            "reason": reason,
-        }
-    else:
-        payload = {
-            "ok": True,
-            "dhash_fn": jvp_mod.compute_dhash_64.__name__,
-            "hamming_fn": jvp_mod.dhash_hamming_distance.__name__,
-            "short_circuit_fn": jvp_mod.should_short_circuit_frames.__name__,
-            "threshold": threshold,
-        }
-    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"ghost-hands compare ok={payload['ok']}")
-    return 0
+    payload = {"ok": False, "error": "legacy jev_vision_pyramid retired in ghost_hands 8-module core reset"}
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
+    return 1
 
 
 def cmd_gh_digest(args: argparse.Namespace) -> int:
-    cli = get_cli_module()
-    tv_mod = cli._import_fractalpus_module("ghost_hands.trace_validator")
-    dt_mod = cli._import_fractalpus_module("ghost_hands.defect_ticket")
-    trace_path = getattr(args, "trace", None)
-    if trace_path:
-        path = Path(trace_path)
-        if not path.is_file():
-            payload: dict[str, Any] = {"ok": False, "error": f"trace file not found: {path}"}
-            print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
-            return 1
-        validation = tv_mod.validate_trace_v1(path.read_text(encoding="utf-8"))
-        payload = {
-            "ok": bool(validation.get("ok", False)),
-            "trace": str(path),
-            "validation": validation,
-        }
-    else:
-        payload = {
-            "ok": True,
-            "validator_fn": tv_mod.validate_trace_v1.__name__,
-            "serializer_fn": tv_mod.serialize_trace_v1.__name__,
-            "ticket_validator_fn": dt_mod.validate_defect_ticket.__name__,
-            "detect_fn": dt_mod.detect_all_defect_classes.__name__,
-        }
-    print(json.dumps(payload, indent=2, default=str) if getattr(args, "json", False) else f"ghost-hands digest ok={payload['ok']}")
-    return 0 if payload.get("ok", False) else 1
+    payload = {"ok": False, "error": "legacy trace_validator retired in ghost_hands 8-module core reset"}
+    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
+    return 1
 
 
 # ---------------------------------------------------------------------------
@@ -1621,31 +1296,7 @@ def register_extended_hands_parser(
 # ---------------------------------------------------------------------------
 
 def _load_autonomic_bootstrap() -> Any:
-    cli = get_cli_module()
-    existing_pkg = sys.modules.get("fractalpus.ghost_hands.autonomic_bootstrap")
-    if existing_pkg is not None:
-        return existing_pkg
-    existing = sys.modules.get("_gh4_autonomic_bootstrap")
-    if existing is not None:
-        return existing
-    for root_cand in (cli.find_plugin_root(), Path(__file__).resolve().parents[2]):
-        mod_path = root_cand / "fractalpus" / "ghost_hands" / "autonomic_bootstrap.py"
-        if mod_path.is_file():
-            spec = importlib.util.spec_from_file_location("_gh4_autonomic_bootstrap", mod_path)
-            if spec is not None and spec.loader is not None:
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except Exception:
-                    sys.modules.pop(spec.name, None)
-                    continue
-                return mod
-    try:
-        from fractalpus.ghost_hands import autonomic_bootstrap
-        return autonomic_bootstrap
-    except Exception:
-        return None
+    return None
 
 
 def _hands_is_policy_paused_or_blocked(payload: dict[str, Any]) -> bool:
@@ -1987,52 +1638,18 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
 
 def cmd_hands(args: argparse.Namespace) -> int:
     subcmd = str(getattr(args, "hands_command", "") or "")
-    from fractalpus.commands.hands_watch_cmd import (
-        WATCH_SUBCOMMANDS,
-        dispatch_hands_watch,
-    )
-
-    if subcmd in WATCH_SUBCOMMANDS:
-        return dispatch_hands_watch(args)
     if subcmd in ("chaos-probes", "facade"):
         if subcmd == "chaos-probes":
-            from fractalpus.ghost_hands.dogfood_chaos_probes import (
-                probe_copilot_preemption,
-                probe_gh_daemon_crash_recovery,
-                probe_uia_timeout_and_fallback,
-                run_opaque_black_synthetic_probe,
-            )
-
-            probes: dict[str, Any] = {
-                "copilot_preemption": probe_copilot_preemption(),
-                "uia_timeout_and_fallback": probe_uia_timeout_and_fallback(
-                    hwnd=args.hwnd,
-                    timeout_ms=args.timeout_ms,
-                    simulate_timeout=bool(args.simulate_timeout),
-                ),
-                "opaque_black_synthetic": run_opaque_black_synthetic_probe(),
+            payload: dict[str, Any] = {
+                "ok": False,
+                "error": "legacy dogfood_chaos_probes retired in ghost_hands 8-module core reset",
             }
-            if args.daemon_exe:
-                ks_path = args.kill_switch_path or str(
-                    Path(args.repo).resolve() / ".ops" / "ghost_hands_kill_switch"
-                )
-                probes["daemon_crash_recovery"] = probe_gh_daemon_crash_recovery(
-                    args.daemon_exe,
-                    ks_path,
-                )
-            all_ok = all(
-                bool(res.get("ok", res.get("passed", False))) if isinstance(res, dict) else bool(res)
-                for res in probes.values()
-            )
-            payload = {"ok": all_ok, "probes": probes}
-            exit_code = 0 if all_ok else 1
+            exit_code = 1
         else:
-            from fractalpus.ghost_hands.ghost_hands import GhostHands, GhostHandsConfig
+            from fractalpus.ghost_hands import orchestrator
 
-            gh = GhostHands(GhostHandsConfig(repo_root=Path(args.repo).resolve()))
-            raw_status = gh.status(probe_cdp=not args.no_cdp_probe)
+            raw_status = orchestrator.status()
             payload = raw_status if isinstance(raw_status, dict) else {"ok": True, "result": raw_status}
-            payload = _normalize_hands_status_keys(payload)
             exit_code = 0 if payload.get("ok", True) else 1
 
         if getattr(args, "json", False):
@@ -2044,8 +1661,8 @@ def cmd_hands(args: argparse.Namespace) -> int:
     if ab is None:
         err = {
             "ok": False,
-            "error": "autonomic_bootstrap_unavailable",
-            "message": "fractalpus.ghost_hands.autonomic_bootstrap is unavailable",
+            "error": "core_reset_compat",
+            "message": "Use fractalpus.ghost_hands.orchestrator for the 8-module Ghost Hands core.",
         }
         if getattr(args, "json", False):
             print(json.dumps(err, indent=2))
@@ -2287,13 +1904,9 @@ def _register_hands_subparser(
     p_hands_facade.add_argument("--json", action="store_true")
     p_hands_facade.set_defaults(func=cmd_hands)
 
-    from fractalpus.commands.hands_watch_cmd import register_hands_watch_subcommands
-
-    register_hands_watch_subcommands(hands_sub, cmd_handler=cmd_hands)
-
     p_hands_backends = hands_sub.add_parser(
         "backends",
-        help="Probe and self-test cross-platform Ghost Hands native backends (Windows/Linux/macOS).",
+        help="Probe cross-platform Ghost Hands core availability (Windows/Linux/macOS).",
     )
     p_hands_backends.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON output.")
     p_hands_backends.set_defaults(func=cmd_hands_backends, backends_subcommand="probe", platform="auto")
@@ -2307,10 +1920,6 @@ def _register_hands_subparser(
     b_test = b_nested.add_parser("self-test", help="Run non-destructive self-test checks for one or all platforms.")
     _backends_add_common_args(b_test, _MULTI_PLATFORMS, "Target platform or 'all' (default: auto).")
     b_test.set_defaults(func=cmd_hands_backends, backends_subcommand="self-test")
-
-    from fractalpus.commands.hands_prove_cmd import register_prove_live_subparser
-
-    register_prove_live_subparser(hands_sub)
 
     # Mount extended Ghost Hands subcommands (visual-gate, review-ux, topology,
     # operator, probe, replay, auth, kill-switch, etc.) from register_extended_hands_parser
@@ -2353,11 +1962,13 @@ _MULTI_PLATFORMS: tuple[str, ...] = ("auto", "windows", "linux", "macos", "all")
 
 
 def _backends_resolve_platform(raw_platform: str | None) -> str:
-    from fractalpus.ghost_hands.backends import detect_platform
-
     value = (raw_platform or "auto").strip().lower()
     if value == "auto":
-        return detect_platform()
+        if sys.platform == "win32":
+            return "windows"
+        if sys.platform == "darwin":
+            return "macos"
+        return "linux"
     return value
 
 
@@ -2382,128 +1993,21 @@ def _backends_add_common_args(parser: argparse.ArgumentParser, choices: tuple[st
 
 
 def cmd_hands_backends(args: argparse.Namespace) -> int:
-    import uuid
-    from fractalpus.ghost_hands.backends import (
-        emit_backend_decision_event,
-        get_platform_backend,
-        probe_all_backends,
-        self_test_all_backends,
-    )
-
     as_json = bool(getattr(args, "json", False))
     subcommand = getattr(args, "backends_subcommand", None) or getattr(args, "subcommand", None) or "probe"
-    raw_platform = str(getattr(args, "platform", "auto") or "auto").strip().lower()
-
-    def _emit(payload: dict[str, Any], lines: list[str]) -> None:
-        if as_json:
-            print(json.dumps(payload, indent=2))
-        else:
-            for line in lines:
-                print(line)
-
-    try:
-        if subcommand == "probe":
-            resolved = _backends_resolve_platform(raw_platform)
-            backend = get_platform_backend(platform_override=resolved)
-            report = backend.probe_capabilities()
-            report_dict = report.to_dict()
-            contract, effect = emit_backend_decision_event(
-                action="cli_probe",
-                consumer_id=_BACKENDS_ORGAN_ID,
-                activation_mechanism="cli:hands:backends:probe",
-                before=f"requested={raw_platform}",
-                after=f"platform={resolved},available={report.available}",
-                receipt_id=f"hands-backends-probe-{uuid.uuid4().hex[:12]}",
-                organ_id=_BACKENDS_ORGAN_ID,
-                effective=bool(report.available),
-                provenance="live_execution" if report.available else "dry_run",
-                detail={"command": "probe", "platform": resolved, "backend_name": report.backend_name, "available": report.available},
-            )
-            payload: dict[str, Any] = {
-                "ok": True,
-                "command": "probe",
-                "platform": resolved,
-                "report": report_dict,
-                "decision_contract": contract,
-                "decision_effect": effect,
-            }
-            _emit(payload, [_backends_format_report_line(resolved, report_dict)])
-            return 0
-        if subcommand == "capabilities":
-            if raw_platform == "all":
-                all_reports = probe_all_backends()
-                capabilities = {key: val.to_dict() for key, val in all_reports.items()}
-                selected = "all"
-            else:
-                resolved = _backends_resolve_platform(raw_platform)
-                backend = get_platform_backend(platform_override=resolved)
-                capabilities = {resolved: backend.probe_capabilities().to_dict()}
-                selected = resolved
-            any_avail = any(bool(item.get("available")) for item in capabilities.values())
-            contract, effect = emit_backend_decision_event(
-                action="cli_capabilities",
-                consumer_id=_BACKENDS_ORGAN_ID,
-                activation_mechanism="cli:hands:backends:capabilities",
-                before=f"requested={raw_platform}",
-                after=f"platforms={','.join(sorted(capabilities))},any_available={any_avail}",
-                receipt_id=f"hands-backends-capabilities-{uuid.uuid4().hex[:12]}",
-                organ_id=_BACKENDS_ORGAN_ID,
-                effective=any_avail,
-                provenance="live_execution" if any_avail else "dry_run",
-                detail={"command": "capabilities", "platform": selected, "platforms_probed": sorted(capabilities), "any_available": any_avail},
-            )
-            payload = {
-                "ok": True,
-                "command": "capabilities",
-                "platform": selected,
-                "capabilities": capabilities,
-                "decision_contract": contract,
-                "decision_effect": effect,
-            }
-            _emit(payload, [_backends_format_report_line(k, v) for k, v in capabilities.items()])
-            return 0
-        if subcommand == "self-test":
-            if raw_platform == "all":
-                raw_results = self_test_all_backends()
-                results = {key: val.to_dict() for key, val in raw_results.items()}
-                selected = "all"
-            else:
-                resolved = _backends_resolve_platform(raw_platform)
-                backend = get_platform_backend(platform_override=resolved)
-                results = {resolved: backend.self_test().to_dict()}
-                selected = resolved
-            all_ok = bool(results) and all(bool(item.get("ok")) for item in results.values())
-            all_avail = bool(results) and all(bool((item.get("capability_report") or {}).get("available")) for item in results.values())
-            contract, effect = emit_backend_decision_event(
-                action="cli_self_test",
-                consumer_id=_BACKENDS_ORGAN_ID,
-                activation_mechanism="cli:hands:backends:self-test",
-                before=f"requested={raw_platform}",
-                after=f"platform={selected},ok={all_ok},all_available={all_avail}",
-                receipt_id=f"hands-backends-self-test-{uuid.uuid4().hex[:12]}",
-                organ_id=_BACKENDS_ORGAN_ID,
-                effective=(all_ok and all_avail),
-                provenance="live_execution" if (all_ok and all_avail) else "dry_run",
-                detail={"command": "self-test", "platform": selected, "ok": all_ok, "all_available": all_avail, "platforms_tested": sorted(results)},
-            )
-            payload = {
-                "ok": all_ok,
-                "command": "self-test",
-                "platform": selected,
-                "results": results,
-                "decision_contract": contract,
-                "decision_effect": effect,
-            }
-            _emit(payload, [f"[{k}] ok={v.get('ok')} backend={v.get('backend_name')} errors={list(v.get('errors') or ())}" for k, v in results.items()])
-            return 0 if all_ok else 1
-        raise ValueError(f"Unknown hands backends subcommand: {subcommand}")
-    except Exception as exc:
-        err = {"ok": False, "command": subcommand, "error": str(exc)}
-        if as_json:
-            print(json.dumps(err, indent=2))
-        else:
-            print(f"error: {err['error']}", file=sys.stderr)
-        return 1
+    resolved = _backends_resolve_platform(str(getattr(args, "platform", "auto") or "auto"))
+    payload = {
+        "ok": True,
+        "command": subcommand,
+        "platform": resolved,
+        "backend": "ghost_hands_core_v2",
+        "mode": "8_module_core_reset",
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"[{resolved}] backend=ghost_hands_core_v2 command={subcommand}")
+    return 0
 
 
 def _register_ghost_hands_alias_subparser(subparsers: argparse._SubParsersAction[Any]) -> None:

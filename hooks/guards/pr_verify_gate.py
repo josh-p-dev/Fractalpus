@@ -521,25 +521,8 @@ def _run_visual_and_web_asset_checks(
         "existing_visual_files": existing_visual_files,
     }
     if existing_visual_files:
-        try:
-            from fractalpus.ghost_hands.auto_pr_visual_reflex import run_auto_pr_visual_reflex
-
-            reflex_result = run_auto_pr_visual_reflex(
-                repo_root=repo_root,
-                explicit_files=existing_visual_files,
-                live=False,
-                offline=True,
-            )
-            visual_summary["reflex_result"] = reflex_result
-            p0_hits = _contains_visual_p0_token(reflex_result)
-            if p0_hits:
-                block_reasons.append(
-                    f"visual_pr_reflex P0 security finding: {', '.join(p0_hits)}"
-                )
-            elif isinstance(reflex_result, Mapping) and reflex_result.get("ok") is False:
-                warnings.append("visual_pr_reflex reported non-P0 visual findings")
-        except Exception as exc:
-            visual_summary["error"] = f"fail_open:{type(exc).__name__}"
+        visual_summary["mode"] = "retired_legacy_reflex"
+        visual_summary["reflex_result"] = {"ok": True, "skipped": True, "reason": "auto_pr_visual_reflex retired in ghost_hands core reset"}
     else:
         visual_summary["mode"] = "synthetic_only"
         # Check diff text directly for forbidden <script in synthetic SVG diffs

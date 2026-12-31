@@ -24,27 +24,33 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from fractalpus.ghost_hands.pool_scheduler import probe_live_host_headroom
-from fractalpus.ghost_hands.web_swarm import (
-    DEFAULT_DOMAIN_MIN_INTERVALS_S,
-    DEFAULT_EST_RAM_PER_TAB_MB,
-    DEFAULT_MAX_429_RETRIES,
-    DEFAULT_MAX_PER_DOMAIN,
-    DEFAULT_MIN_FREE_RAM_MB,
-    DEFAULT_SWARM_TABS,
-    DomainRateLimiter,
-    STATUS_BLOCKED,
-    STATUS_ERROR,
-    STATUS_HUMAN_HANDOFF_REQUIRED,
-    STATUS_OK,
-    STATUS_TIMEOUT,
-    TabActionStep,
-    TabTaskSpec,
-    WebSwarmOrchestrator,
-    _fallback_detect_human_handoff,
-    _parse_retry_after_seconds,
-    fence_untrusted_web_content,
-)
+from fractalpus.ghost_hands.orchestrator import compute_headroom_budget as probe_live_host_headroom
+from fractalpus.ghost_hands.safety_walls import fence_untrusted_web_content
+
+# Legacy web_swarm symbols retired in ghost_hands 8-module core reset.
+DEFAULT_DOMAIN_MIN_INTERVALS_S: dict[str, float] = {}
+DEFAULT_EST_RAM_PER_TAB_MB: float = 180.0
+DEFAULT_MAX_429_RETRIES: int = 3
+DEFAULT_MAX_PER_DOMAIN: int = 3
+DEFAULT_MIN_FREE_RAM_MB: float = 512.0
+DEFAULT_SWARM_TABS: int = 4
+DomainRateLimiter: Any = None
+STATUS_BLOCKED = "blocked"
+STATUS_ERROR = "error"
+STATUS_HUMAN_HANDOFF_REQUIRED = "human_handoff_required"
+STATUS_OK = "ok"
+STATUS_TIMEOUT = "timeout"
+TabActionStep: Any = Any
+TabTaskSpec: Any = Any
+_fallback_detect_human_handoff: Any = None
+_parse_retry_after_seconds: Any = None
+
+
+class WebSwarmOrchestrator:
+    """Placeholder shim for retired legacy ``web_swarm.WebSwarmOrchestrator``."""
+
+    async def research_async(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": False, "status": STATUS_ERROR, "error": "legacy web_swarm retired"}
 from fractalpus.research.bitemporal_pyramid import (
     DEFAULT_PYRAMID_PATH,
     refresh_pyramid,

@@ -89,115 +89,30 @@ try:
 except ImportError:
     classify_ci_failure = None  # type: ignore[assignment]
 
-try:
-    from fractalpus.ghost_hands.crucible_leaderboard import (
-        VERIFICATION_TIER_LIVE,
-        compute_percentiles,
-        provenance_to_verification_tier,
-    )
-except ImportError:
-    VERIFICATION_TIER_LIVE = None  # type: ignore[assignment]
-    compute_percentiles = None  # type: ignore[assignment]
-    provenance_to_verification_tier = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.crucibles.creative_canvas_mission import (
-        compute_dynamic_concurrency,
-    )
-except ImportError:
-    compute_dynamic_concurrency = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.crucibles.productivity_mission import DEFAULT_JEV_MODEL
-except ImportError:
-    DEFAULT_JEV_MODEL = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.crucibles.superlinear_100x_crucible import (
-        SuperlinearCrucibleConfig,
-    )
-except ImportError:
-    SuperlinearCrucibleConfig = None  # type: ignore[assignment,misc]
-
-try:
-    from fractalpus.ghost_hands.crucibles.visual_drift_recovery import (
-        Rect,
-        resolve_captures_dir,
-    )
-except ImportError:
-    Rect = None  # type: ignore[assignment,misc]
-    resolve_captures_dir = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.hardware_seat_broker import (
-        SeatPlane,
-        build_ghost_handsd_bench_command,
-    )
-except ImportError:
-    SeatPlane = None  # type: ignore[assignment,misc]
-    build_ghost_handsd_bench_command = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.optical_sieve import (
-        DEFAULT_PILOT_SIZE,
-        estimate_mass_sieve_cost,
-    )
-except ImportError:
-    DEFAULT_PILOT_SIZE = None  # type: ignore[assignment]
-    estimate_mass_sieve_cost = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.parallel_asset_browser import evaluate_license
-except ImportError:
-    evaluate_license = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.selector_migrator import VOID_HTML_TAGS
-except ImportError:
-    VOID_HTML_TAGS = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.shared_world_state import FabricMetrics
-except ImportError:
-    FabricMetrics = None  # type: ignore[assignment,misc]
-
-try:
-    from fractalpus.ghost_hands.smartscript_compiler import DEFAULT_STEP_BUDGET_MS
-except ImportError:
-    DEFAULT_STEP_BUDGET_MS = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.speculative_executor import (
-        ENV_DETECTOR_BIN,
-        ConflictDecision,
-    )
-except ImportError:
-    ENV_DETECTOR_BIN = None  # type: ignore[assignment]
-    ConflictDecision = None  # type: ignore[assignment,misc]
-
-try:
-    from fractalpus.ghost_hands.studio_pipeline import frame_to_ms
-except ImportError:
-    frame_to_ms = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.tier_b_ux import sanitize_human_text
-except ImportError:
-    sanitize_human_text = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.universal_apps import (
-        NATIVE_BIN_NAME,
-        classify_executable,
-    )
-except ImportError:
-    NATIVE_BIN_NAME = None  # type: ignore[assignment]
-    classify_executable = None  # type: ignore[assignment]
-
-try:
-    from fractalpus.ghost_hands.window_isolation_guard import SW_HIDE
-except ImportError:
-    SW_HIDE = None  # type: ignore[assignment]
+# Legacy ghost_hands sprawl modules were consolidated into the 8-module core.
+VERIFICATION_TIER_LIVE = None  # type: ignore[assignment]
+compute_percentiles = None  # type: ignore[assignment]
+provenance_to_verification_tier = None  # type: ignore[assignment]
+compute_dynamic_concurrency = None  # type: ignore[assignment]
+DEFAULT_JEV_MODEL = None  # type: ignore[assignment]
+SuperlinearCrucibleConfig = None  # type: ignore[assignment,misc]
+Rect = None  # type: ignore[assignment,misc]
+resolve_captures_dir = None  # type: ignore[assignment]
+SeatPlane = None  # type: ignore[assignment,misc]
+build_ghost_handsd_bench_command = None  # type: ignore[assignment]
+DEFAULT_PILOT_SIZE = None  # type: ignore[assignment]
+estimate_mass_sieve_cost = None  # type: ignore[assignment]
+evaluate_license = None  # type: ignore[assignment]
+VOID_HTML_TAGS = None  # type: ignore[assignment]
+FabricMetrics = None  # type: ignore[assignment,misc]
+DEFAULT_STEP_BUDGET_MS = None  # type: ignore[assignment]
+ENV_DETECTOR_BIN = None  # type: ignore[assignment]
+ConflictDecision = None  # type: ignore[assignment,misc]
+frame_to_ms = None  # type: ignore[assignment]
+sanitize_human_text = None  # type: ignore[assignment]
+NATIVE_BIN_NAME = None  # type: ignore[assignment]
+classify_executable = None  # type: ignore[assignment]
+SW_HIDE = None  # type: ignore[assignment]
 
 try:
     from fractalpus.reopen_radar.autonomic_feedback import scrub_private_text

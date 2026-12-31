@@ -2369,16 +2369,8 @@ def _emit_cerebellum_trajectory(
 ) -> None:
     if not steps:
         return
-    from fractalpus.ghost_hands.cerebellum_daemon import LiveTrajectoryRecorder
-    from fractalpus.smartscripts.trajectory_cerebellum import ActionTrajectory
-
-    traj = ActionTrajectory(
-        trajectory_id=trajectory_id, workflow_name=workflow_name, steps=steps,
-        inputs=inputs or {}, outputs=outputs or {}, verified=True, provenance=provenance,
-        source_tier=source_tier, session_id=session_id, total_latency_ms=float(total_latency_ms),
-        total_tokens=int(total_tokens), timestamp_utc=timestamp_utc, metadata=metadata or {},
-    )
-    LiveTrajectoryRecorder(state_dir=state_dir, repo_root=repo_root).record_trajectory(traj)
+    # Legacy cerebellum_daemon.LiveTrajectoryRecorder retired in ghost_hands core reset.
+    return
 
 
 def _record_dag_cerebellum_trajectory(

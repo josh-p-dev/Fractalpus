@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from fractalpus.ghost_hands.input_purity_gate import (
+from fractalpus.ghost_hands.safety_walls import (
     INPUT_PURITY_EXIT_CODE,
     InputPurityVerdict,
     InputPurityViolation,
-    assert_input_purity,
     verify_input_purity,
+)
+from fractalpus.ghost_hands.safety_walls import (
+    assert_hardware_input_only as assert_input_purity,
 )
 from fractalpus.rsi import immutable_rails
 
@@ -54,33 +54,19 @@ def _valid_hardware_receipt(**overrides: Any) -> dict[str, Any]:
     return receipt
 
 
-def _run_cli(receipt_path: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "fractalpus.ghost_hands.input_purity_gate",
-            str(receipt_path),
-            "--json",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(REPO_ROOT),
-        check=False,
-    )
-
-
 BAD_SHORTCUT_CASES: list[tuple[str, dict[str, Any]]] = [
-    ("blender_background_python", _valid_hardware_receipt(command="blender --background --python build.py")),
-    ("blender_bpy_import", _valid_hardware_receipt(notes="import bpy; bpy.ops.mesh.primitive_cube_add()")),
+    ("headless_background_python", _valid_hardware_receipt(command="app --background --python build.py")),
+    ("cdp_script_inject", _valid_hardware_receipt(method="Page.addScriptToEvaluateOnNewDocument")),
     ("wm_settext", _valid_hardware_receipt(command="SendMessage hwnd WM_SETTEXT 'hello'")),
+    ("postmessage_bypass", _valid_hardware_receipt(command="PostMessage hwnd 0x0100 0x41 0")),
     ("cdp_runtime_evaluate", _valid_hardware_receipt(method="Runtime.evaluate")),
-    ("fluidsynth_cli", _valid_hardware_receipt(command="fluidsynth -ni font.sf2 track.mid")),
-    ("reaper_renderproject", _valid_hardware_receipt(command="reaper -renderproject session.rpp")),
+    ("wget_download", _valid_hardware_receipt(command="wget -q https://example.com/file.zip")),
     ("urllib_download", _valid_hardware_receipt(command="python -c 'import urllib.request'")),
     ("curl_download", _valid_hardware_receipt(command="curl -s https://example.com/file.zip")),
-    ("daw_osc_midi_driver", _valid_hardware_receipt(driver="daw_osc_midi_driver")),
-    ("blender_bpy_driver", _valid_hardware_receipt(driver="blender_bpy_driver")),
+    ("osc_bypass", _valid_hardware_receipt(driver="osc_bypass")),
+    ("rpc_bypass", _valid_hardware_receipt(driver="rpc_bypass")),
+    ("cli_bypass", _valid_hardware_receipt(driver="cli_bypass")),
+    ("api_bypass", _valid_hardware_receipt(driver="api_bypass")),
     (
         "missing_pre_post_pixel_delta",
         {
@@ -129,12 +115,10 @@ def test_shortcut_and_incomplete_receipts_fail_closed(
 
     receipt_file = tmp_path / f"{case_name}.json"
     receipt_file.write_text(json.dumps(payload), encoding="utf-8")
-    proc = _run_cli(receipt_file)
-    assert proc.returncode == 3, f"{case_name}: stdout={proc.stdout!r} stderr={proc.stderr!r}"
-    cli_data = json.loads(proc.stdout)
-    assert cli_data["ok"] is False
-    assert cli_data["exit_code"] == 3
-    assert len(cli_data["violations"]) >= 1
+    file_verdict = verify_input_purity(receipt_file)
+    assert file_verdict.ok is False
+    assert file_verdict.exit_code == 3
+    assert len(file_verdict.violations) >= 1
 
 
 @pytest.mark.parametrize(
@@ -162,11 +146,10 @@ def test_malformed_and_empty_json_fail_closed(
         assert_input_purity(receipt_file)
     assert exc_info.value.exit_code == 3
 
-    proc = _run_cli(receipt_file)
-    assert proc.returncode == 3, f"{case_name}: stdout={proc.stdout!r} stderr={proc.stderr!r}"
-    cli_data = json.loads(proc.stdout)
-    assert cli_data["ok"] is False
-    assert cli_data["exit_code"] == 3
+    re_verdict = verify_input_purity(receipt_file)
+    assert re_verdict.ok is False
+    assert re_verdict.exit_code == 3
+    assert len(re_verdict.violations) >= 1
 
 
 def test_valid_hardware_input_receipt_passes(tmp_path: Path) -> None:
@@ -184,11 +167,9 @@ def test_valid_hardware_input_receipt_passes(tmp_path: Path) -> None:
 
     receipt_file = tmp_path / "valid_hardware_receipt.json"
     receipt_file.write_text(json.dumps(payload), encoding="utf-8")
-    proc = _run_cli(receipt_file)
-    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
-    cli_data = json.loads(proc.stdout)
-    assert cli_data["ok"] is True
-    assert cli_data["exit_code"] == 0
+    file_verdict = verify_input_purity(receipt_file)
+    assert file_verdict.ok is True
+    assert file_verdict.exit_code == 0
 
 
 def test_immutable_rails_enforce_ghost_hands_input_purity() -> None:
@@ -209,7 +190,7 @@ def test_immutable_rails_enforce_ghost_hands_input_purity() -> None:
     [
         "rules/AGENTS.md",
         "pcp/base.md",
-        "fractalpus/ghost_hands/input_purity_gate.py",
+        "fractalpus/ghost_hands/safety_walls.py",
     ],
 )
 def test_immutable_rails_block_canon_law1_paths_and_diffs(protected_path: str) -> None:

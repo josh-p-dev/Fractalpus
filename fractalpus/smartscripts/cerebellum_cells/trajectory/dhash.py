@@ -5,10 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Sequence
 
-try:
-    from fractalpus.ghost_hands.jev_vision_pyramid import load_png_rgb as _load_png_rgb
-except Exception:  # pragma: no cover - optional fallback to grounding_cascade
-    _load_png_rgb = None
+_load_png_rgb = None
 
 from ._facade import _facade_attr
 from .anchors import DesktopAnchor
@@ -302,21 +299,7 @@ def _decode_frame_to_rgb(
                     return (int(decoded[0]), int(decoded[1]), bytes(decoded[2]))
             except Exception:
                 return None
-        try:
-            from fractalpus.ghost_hands import grounding_cascade as _gc
-
-            decode_fn = getattr(_gc, "decode_image_rgb", None)
-            if callable(decode_fn):
-                decoded = decode_fn(raw_bytes)
-                if (
-                    isinstance(decoded, (tuple, list))
-                    and len(decoded) == 3
-                    and int(decoded[0]) > 0
-                    and int(decoded[1]) > 0
-                ):
-                    return (int(decoded[0]), int(decoded[1]), bytes(decoded[2]))
-        except Exception:
-            return None
+        return None
     return None
 
 

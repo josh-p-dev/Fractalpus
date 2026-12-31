@@ -211,6 +211,42 @@ def _paeth_predictor(a: int, b: int, c: int) -> int:
     return c
 
 
+def _validate_finite_float(
+    name: str,
+    value: Any,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Validate a finite, non-boolean number within optional inclusive bounds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"{name} must be a finite number, got {type(value).__name__}"
+        )
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_value is not None and result < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {result!r}")
+    if max_value is not None and result > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {result!r}")
+    return result
+
+
+def _validate_non_bool_int(
+    name: str,
+    value: Any,
+    *,
+    min_value: int | None = None,
+) -> int:
+    """Validate a non-boolean integer with an optional inclusive lower bound."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a non-bool int, got {type(value).__name__}")
+    if min_value is not None and value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    return value
+
+
 def encode_png(
     width: int,
     height: int,
@@ -219,6 +255,9 @@ def encode_png(
     channels: int = 4,
 ) -> bytes:
     """Encode raw 8-bit RGB (channels=3) or RGBA (channels=4) bytes into a valid PNG."""
+    width = _validate_non_bool_int("width", width)
+    height = _validate_non_bool_int("height", height)
+    channels = _validate_non_bool_int("channels", channels)
     if width <= 0 or height <= 0:
         raise ValueError(f"PNG dimensions must be positive, got {width}x{height}")
     if channels not in (3, 4):
@@ -547,7 +586,11 @@ def build_som_index(
     marks: list[SomMark] = []
     lookup: dict[int, SomMark] = {}
     for idx, elem in enumerate(ax_elements, start=1):
-        x1, y1, x2, y2 = elem.bbox
+        raw_x1, raw_y1, raw_x2, raw_y2 = elem.bbox
+        x1 = _validate_bbox_coord("x1", raw_x1)
+        y1 = _validate_bbox_coord("y1", raw_y1)
+        x2 = _validate_bbox_coord("x2", raw_x2)
+        y2 = _validate_bbox_coord("y2", raw_y2)
         cx = round((x1 + x2) / 2.0)
         cy = round((y1 + y2) / 2.0)
         mark = SomMark(
@@ -799,8 +842,14 @@ def unmap_jev_box_to_px(
     orig_size: tuple[int, int],
 ) -> tuple[int, int, int, int]:
     """Unmap a normalized TypeSafe ``{top, bottom, left, right}`` box to ``(x, y, w, h)`` px."""
-    fx, fy, fw, fh = content_frame
-    orig_w, orig_h = orig_size
+    raw_fx, raw_fy, raw_fw, raw_fh = content_frame
+    fx = _validate_finite_float("content_frame.fx", raw_fx)
+    fy = _validate_finite_float("content_frame.fy", raw_fy)
+    fw = _validate_finite_float("content_frame.fw", raw_fw)
+    fh = _validate_finite_float("content_frame.fh", raw_fh)
+    raw_orig_w, raw_orig_h = orig_size
+    orig_w = _validate_non_bool_int("orig_size.width", raw_orig_w)
+    orig_h = _validate_non_bool_int("orig_size.height", raw_orig_h)
     if fw <= 0.0 or fh <= 0.0 or orig_w <= 0 or orig_h <= 0:
         return (0, 0, 0, 0)
 
@@ -973,14 +1022,23 @@ def ground_with_hosted_jev(
         )
     measured_latency_ms = (time.perf_counter() - t0) * 1000.0
 
+    if not isinstance(raw_response, dict):
+        raise TypeError(
+            f"Hosted Jev transport response must be a dict, got {type(raw_response).__name__}"
+        )
+
     target_mark_id = raw_response.get("target_mark_id")
     if target_mark_id is not None:
-        target_mark_id = int(target_mark_id)
+        target_mark_id = _validate_non_bool_int("target_mark_id", target_mark_id)
 
     noul_probability = 0.0
     target_bbox_px: tuple[int, int, int, int] | None = None
     has_explicit_confidence = "confidence" in raw_response
-    confidence = float(raw_response.get("confidence", 0.0))
+    confidence = (
+        _validate_finite_float("confidence", raw_response["confidence"])
+        if has_explicit_confidence
+        else 0.0
+    )
 
     answers = raw_response.get("answers")
     if isinstance(answers, dict):
@@ -990,7 +1048,7 @@ def ground_with_hosted_jev(
             if raw_noul is None:
                 raw_noul = present_ans.get("probability")
             if raw_noul is not None:
-                noul_probability = float(raw_noul)
+                noul_probability = _validate_finite_float("noul_probability", raw_noul)
         if not has_explicit_confidence:
             confidence = noul_probability
 
@@ -1007,15 +1065,29 @@ def ground_with_hosted_jev(
     output_tokens = 0
     cost_usd = 0.0
     if isinstance(usage, dict):
-        input_tokens = int(usage.get("input_tokens", 0) or 0)
-        output_tokens = int(usage.get("output_tokens", 0) or 0)
+        raw_input_tokens = usage.get("input_tokens")
+        raw_output_tokens = usage.get("output_tokens")
+        input_tokens = (
+            _validate_non_bool_int("usage.input_tokens", raw_input_tokens, min_value=0)
+            if raw_input_tokens is not None
+            else 0
+        )
+        output_tokens = (
+            _validate_non_bool_int("usage.output_tokens", raw_output_tokens, min_value=0)
+            if raw_output_tokens is not None
+            else 0
+        )
         cost_usd = input_tokens * _JEV_INPUT_USD_PER_1M / 1_000_000
 
     call_id = str(raw_response.get("call_id") or raw_response.get("_call_id") or "")
     raw_latency = raw_response.get("latency_ms")
     if raw_latency is None:
         raw_latency = raw_response.get("_latency_ms")
-    latency_ms = float(raw_latency) if raw_latency is not None else measured_latency_ms
+    latency_ms = (
+        _validate_finite_float("latency_ms", raw_latency, min_value=0.0)
+        if raw_latency is not None
+        else measured_latency_ms
+    )
 
     return JevGroundingReceipt(
         model=MODEL_SLUG_JEV_1_16_0,

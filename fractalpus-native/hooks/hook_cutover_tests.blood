@@ -172,3 +172,37 @@ test "cutover: pre-tool-use fails closed on Bucket-A violations via direct and h
         }
     }
 }
+
+test "cutover: all 5 hook events handle empty stdin, malformed JSON, and aliases" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let phases = [
+            "session-start",
+            "session_start",
+            "stop",
+            "session-end",
+            "session_end",
+            "pre-tool-use",
+            "pre-tool",
+            "pre-invocation",
+            "post-tool-use",
+            "post-tool",
+        ]
+        for phase in phases {
+            let out_empty = cutover_run_phase([phase], "").trim()
+            let parsed_empty = parse_json_object_secure(out_empty)?
+            assert parsed_empty.is_empty()
+
+            let out_obj = cutover_run_phase([phase], "{}").trim()
+            let parsed_obj = parse_json_object_secure(out_obj)?
+            assert parsed_obj.is_empty()
+
+            let out_bad = cutover_run_phase([phase], "{not-json").trim()
+            let parsed_bad = parse_json_object_secure(out_bad)?
+            if phase == "pre-tool-use" || phase == "pre-tool" {
+                assert map_get_str(parsed_bad, "decision") == "deny"
+            } else {
+                assert parsed_bad.is_empty()
+            }
+        }
+    }
+}

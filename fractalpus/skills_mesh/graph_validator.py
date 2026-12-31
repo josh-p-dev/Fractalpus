@@ -26,6 +26,36 @@ BUILTIN_SLASH_COMMANDS: frozenset[str] = frozenset(
     }
 )
 
+CANONICAL_PERSONALITY_VISIBLE_SKILLS: frozenset[str] = frozenset(
+    {
+        "megaswarm",
+        "ambitionmaxx",
+        "anti-monkey-paw",
+        "exorcise",
+    }
+)
+
+CANONICAL_14_VISIBLE_SKILLS: frozenset[str] = frozenset(
+    {
+        "fractalpus",
+        "megaswarm",
+        "ambitionmaxx",
+        "anti-monkey-paw",
+        "exorcise",
+        "ghost-hands",
+        "swarm-status",
+        "update",
+        "setup",
+        "plan",
+        "prompts",
+        "feedback",
+        "podcast",
+        "guide",
+    }
+)
+
+_TRUTHY_YAML_VALUES: frozenset[str] = frozenset({"true", "yes", "on", "1"})
+
 
 @dataclass(frozen=True)
 class SkillEdge:
@@ -55,6 +85,9 @@ class SkillNode:
     skill_md_path: str
     out_targets: tuple[str, ...] = ()
     in_sources: tuple[str, ...] = ()
+    hidden: bool = False
+    description: str = ""
+    frontmatter_name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +97,9 @@ class SkillNode:
             "in_sources": list(self.in_sources),
             "out_degree": len(self.out_targets),
             "in_degree": len(self.in_sources),
+            "hidden": self.hidden,
+            "description": self.description,
+            "frontmatter_name": self.frontmatter_name,
         }
 
 
@@ -102,6 +138,9 @@ class SkillGraphValidationReport:
     root_entrypoint_skills: list[str] = field(default_factory=list)
     isolated_orphan_skills: list[str] = field(default_factory=list)
     dead_end_cycles: list[list[str]] = field(default_factory=list)
+    visible_skills: list[str] = field(default_factory=list)
+    hidden_skills: list[str] = field(default_factory=list)
+    isolated_visible_orphans: list[str] = field(default_factory=list)
     summary: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -119,6 +158,9 @@ class SkillGraphValidationReport:
             "root_entrypoint_skills": list(self.root_entrypoint_skills),
             "isolated_orphan_skills": list(self.isolated_orphan_skills),
             "dead_end_cycles": [list(cycle) for cycle in self.dead_end_cycles],
+            "visible_skills": list(self.visible_skills),
+            "hidden_skills": list(self.hidden_skills),
+            "isolated_visible_orphans": list(self.isolated_visible_orphans),
             "summary": self.summary,
         }
 
@@ -141,6 +183,76 @@ def _discover_skill_files(root: Path) -> list[tuple[str, Path]]:
         if skill_md.is_file():
             discovered.append((entry.name, skill_md))
     return discovered
+
+
+def _strip_yaml_quotes(value: str) -> str:
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"'}:
+        return stripped[1:-1]
+    return stripped
+
+
+def _parse_frontmatter(text: str) -> tuple[bool, str, str]:
+    """Parse optional YAML frontmatter for (hidden, description, frontmatter_name)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False, "", ""
+
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return False, "", ""
+
+    fm_lines = lines[1:end_idx]
+    hidden = False
+    description = ""
+    frontmatter_name = ""
+
+    idx = 0
+    while idx < len(fm_lines):
+        raw_line = fm_lines[idx]
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            idx += 1
+            continue
+        if ":" not in raw_line or raw_line[:1].isspace():
+            idx += 1
+            continue
+
+        key, raw_value = raw_line.split(":", 1)
+        key = key.strip()
+        value = raw_value.strip()
+
+        if key == "disable-slash-command":
+            hidden = _strip_yaml_quotes(value).lower() in _TRUTHY_YAML_VALUES
+        elif key == "name":
+            frontmatter_name = _strip_yaml_quotes(value)
+        elif key == "description":
+            if value in {">", "|", ">-", "|-", ">+", "|+"}:
+                block_lines: list[str] = []
+                idx += 1
+                while idx < len(fm_lines):
+                    next_line = fm_lines[idx]
+                    if not next_line.strip():
+                        block_lines.append("")
+                        idx += 1
+                        continue
+                    if next_line[:1].isspace():
+                        block_lines.append(next_line.strip())
+                        idx += 1
+                        continue
+                    break
+                if value.startswith("|"):
+                    description = "\n".join(block_lines).strip()
+                else:
+                    description = " ".join(part for part in block_lines if part).strip()
+                continue
+            description = _strip_yaml_quotes(value)
+        idx += 1
+
+    return hidden, description, frontmatter_name
 
 
 def _parse_skill_edges(skill_name: str, skill_md: Path) -> list[SkillEdge]:
@@ -173,8 +285,11 @@ def build_skill_graph(repo_root: Path | str | None = None) -> SkillGraph:
     out_map: dict[str, set[str]] = {name: set() for name, _ in skill_files}
     in_map: dict[str, set[str]] = {name: set() for name, _ in skill_files}
     skill_paths: dict[str, Path] = {name: path for name, path in skill_files}
+    skill_meta: dict[str, tuple[bool, str, str]] = {}
 
     for skill_name, skill_md in skill_files:
+        text = skill_md.read_text(encoding="utf-8-sig")
+        skill_meta[skill_name] = _parse_frontmatter(text)
         parsed = _parse_skill_edges(skill_name, skill_md)
         all_edges.extend(parsed)
         for edge in parsed:
@@ -185,11 +300,15 @@ def build_skill_graph(repo_root: Path | str | None = None) -> SkillGraph:
     nodes: dict[str, SkillNode] = {}
     for skill_name in sorted(skill_paths):
         rel_path = skill_paths[skill_name].relative_to(root).as_posix()
+        hidden, description, frontmatter_name = skill_meta[skill_name]
         nodes[skill_name] = SkillNode(
             name=skill_name,
             skill_md_path=rel_path,
             out_targets=tuple(sorted(out_map[skill_name])),
             in_sources=tuple(sorted(in_map[skill_name])),
+            hidden=hidden,
+            description=description,
+            frontmatter_name=frontmatter_name,
         )
 
     return SkillGraph(
@@ -294,8 +413,15 @@ def validate_skill_graph(
     orphan_skills: list[str] = []
     root_entrypoint_skills: list[str] = []
     isolated_orphan_skills: list[str] = []
+    visible_skills: list[str] = []
+    hidden_skills: list[str] = []
+    isolated_visible_orphans: list[str] = []
     for name in sorted(graph.nodes):
         node = graph.nodes[name]
+        if node.hidden:
+            hidden_skills.append(name)
+        else:
+            visible_skills.append(name)
         if not node.in_sources:
             orphan_skills.append(name)
             non_self_out = [t for t in node.out_targets if t != name]
@@ -303,6 +429,8 @@ def validate_skill_graph(
                 root_entrypoint_skills.append(name)
             else:
                 isolated_orphan_skills.append(name)
+                if not node.hidden:
+                    isolated_visible_orphans.append(name)
 
     dead_end_cycles = _find_dead_end_cycles(graph)
     valid = not dangling_edges and not dead_end_cycles
@@ -329,5 +457,61 @@ def validate_skill_graph(
         root_entrypoint_skills=root_entrypoint_skills,
         isolated_orphan_skills=isolated_orphan_skills,
         dead_end_cycles=dead_end_cycles,
+        visible_skills=visible_skills,
+        hidden_skills=hidden_skills,
+        isolated_visible_orphans=isolated_visible_orphans,
         summary=summary,
     )
+
+
+def validate_visible_skill_mesh(
+    repo_root: Path | str | None = None,
+    *,
+    required_visible_skills: frozenset[str] = CANONICAL_PERSONALITY_VISIBLE_SKILLS,
+    expected_visible_skills: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Validate visible slash-command skill mesh invariants on top of ``validate_skill_graph``."""
+    graph = build_skill_graph(repo_root)
+    report = validate_skill_graph(repo_root)
+    violations: list[str] = []
+
+    if report.dangling_edges:
+        violations.append(f"dangling_edges: {len(report.dangling_edges)} found")
+    if report.dead_end_cycles:
+        violations.append(f"dead_end_cycles: {report.dead_end_cycles}")
+    if report.isolated_visible_orphans:
+        violations.append(f"isolated_visible_orphans: {report.isolated_visible_orphans}")
+
+    for name in sorted(required_visible_skills):
+        node = graph.nodes.get(name)
+        if node is None:
+            violations.append(f"missing_required_visible_skill: {name}")
+        elif node.hidden:
+            violations.append(f"required_visible_skill_hidden: {name}")
+
+    smartscripts_node = graph.nodes.get("smartscripts")
+    if smartscripts_node is None:
+        violations.append("missing_smartscripts_skill: smartscripts")
+    else:
+        if smartscripts_node.frontmatter_name and smartscripts_node.frontmatter_name != "smartscripts":
+            violations.append(
+                f"smartscripts_frontmatter_name_mismatch: {smartscripts_node.frontmatter_name}"
+            )
+        if not smartscripts_node.hidden:
+            violations.append("smartscripts_must_be_hidden: smartscripts")
+
+    if expected_visible_skills is not None:
+        actual_visible = set(report.visible_skills)
+        expected_set = set(expected_visible_skills)
+        if actual_visible != expected_set:
+            missing = sorted(expected_set - actual_visible)
+            extra = sorted(actual_visible - expected_set)
+            violations.append(
+                f"visible_skills_mismatch: missing={missing}, extra={extra}"
+            )
+
+    return {
+        "ok": len(violations) == 0,
+        "violations": violations,
+        "graph_report": report.to_dict(),
+    }

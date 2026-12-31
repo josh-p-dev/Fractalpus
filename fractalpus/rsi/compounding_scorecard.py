@@ -109,22 +109,88 @@ def _extract_bool(entry: Mapping[str, Any], keys: tuple[str, ...]) -> bool | Non
     return None
 
 
+_JSONL_TAIL_CACHE: dict[tuple[str, int], tuple[int, int, list[dict[str, Any]]]] = {}
+_JSONL_TAIL_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
+
+
+def clear_jsonl_tail_cache() -> None:
+    """Clear the incremental JSONL tail cache and reset hit/miss counters."""
+    _JSONL_TAIL_CACHE.clear()
+    _JSONL_TAIL_CACHE_STATS["hits"] = 0
+    _JSONL_TAIL_CACHE_STATS["misses"] = 0
+
+
+def get_jsonl_tail_cache_stats() -> dict[str, int]:
+    """Return current incremental JSONL tail cache hit/miss counters."""
+    return {
+        "hits": _JSONL_TAIL_CACHE_STATS["hits"],
+        "misses": _JSONL_TAIL_CACHE_STATS["misses"],
+        "entries": len(_JSONL_TAIL_CACHE),
+    }
+
+
+def digest_scorecard_receipt(
+    scorecard: Mapping[str, Any],
+    *,
+    use_native: bool = True,
+) -> dict[str, Any]:
+    """Compute a canonical receipt digest via ``receipt_digest_s0`` with explicit fallback."""
+    canonical = json.dumps(scorecard, sort_keys=True, separators=(",", ":"), default=str)
+    try:
+        from fractalpus.merkle_provenance.native_digest_bridge import digest_text
+
+        resp = digest_text(canonical, use_native=use_native)
+        used_native = bool(resp.get("used_native", False))
+        return {
+            "sha256": str(resp.get("sha256", "")),
+            "backend": str(resp.get("backend", "python_fallback")),
+            "used_native": used_native,
+            "fallback_reason": (
+                "native_skipped"
+                if not use_native
+                else (None if used_native else "native_unavailable_or_fallback")
+            ),
+        }
+    except Exception as exc:
+        import hashlib
+
+        return {
+            "sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+            "backend": "python_fallback",
+            "used_native": False,
+            "fallback_reason": f"bridge_error:{type(exc).__name__}",
+        }
+
+
 def _read_jsonl_tail(path: Path, tail_bytes: int = DEFAULT_TAIL_BYTES) -> list[dict[str, Any]]:
-    """Read JSONL records from the tail of ``path``.
+    """Read JSONL records from the tail of ``path`` with ``(size, mtime_ns)`` cursor caching.
 
     When the file exceeds ``tail_bytes``, seek to ``size - tail_bytes`` and skip
     the potentially truncated first line.
     """
     try:
+        st = os.stat(path)
+    except OSError:
+        return []
+    cache_key = (str(path), int(tail_bytes))
+    cached = _JSONL_TAIL_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+        _JSONL_TAIL_CACHE_STATS["hits"] += 1
+        return list(cached[2])
+
+    _JSONL_TAIL_CACHE_STATS["misses"] += 1
+    try:
         with path.open("rb") as fh:
             size = os.fstat(fh.fileno()).st_size
             if size == 0:
+                _JSONL_TAIL_CACHE[cache_key] = (st.st_size, st.st_mtime_ns, [])
                 return []
             if tail_bytes > 0 and size > tail_bytes:
                 fh.seek(size - tail_bytes)
                 raw = fh.read()
                 newline_idx = raw.find(b"\n")
                 if newline_idx == -1:
+                    _JSONL_TAIL_CACHE[cache_key] = (st.st_size, st.st_mtime_ns, [])
                     return []
                 raw = raw[newline_idx + 1 :]
             else:
@@ -143,7 +209,8 @@ def _read_jsonl_tail(path: Path, tail_bytes: int = DEFAULT_TAIL_BYTES) -> list[d
             continue
         if isinstance(obj, dict):
             records.append(obj)
-    return records
+    _JSONL_TAIL_CACHE[cache_key] = (st.st_size, st.st_mtime_ns, records)
+    return list(records)
 
 
 def _read_json_file(path: Path) -> Any:

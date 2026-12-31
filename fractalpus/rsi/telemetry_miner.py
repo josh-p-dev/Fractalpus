@@ -1156,12 +1156,78 @@ class TelemetryMiner:
         run_dirs: Sequence[Path],
         *,
         max_records: int = 500,
+        cursor_path: Path | str | None = None,
+        use_native_s0: bool = True,
     ) -> TraceBundle:
-        """Mine run directories into a deterministic, sanitized TraceBundle."""
+        """Mine run directories into a deterministic, sanitized TraceBundle.
+
+        When ``cursor_path`` is provided, unchanged leaf directories matching
+        their cached ``(size, mtime_ns)`` signature skip full JSON re-parsing.
+        Explicit S0/fallback metadata is recorded in ``self.last_mine_receipt``.
+        """
+        import time as _time
+
+        t0_ns = _time.perf_counter_ns()
         self.parse_errors = 0
         self.parse_error_samples = []
         records: list[SanitizedTraceRecord] = []
         source_run_ids: list[str] = []
+
+        cursor_file = Path(cursor_path) if cursor_path is not None else None
+        cursor_entries: dict[str, dict[str, Any]] = {}
+        new_cursor_entries: dict[str, dict[str, Any]] = {}
+        cursor_hits = 0
+        cursor_misses = 0
+
+        if cursor_file is not None and cursor_file.is_file():
+            try:
+                raw_cursor = json.loads(cursor_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw_cursor, dict) and isinstance(raw_cursor.get("leaves"), dict):
+                    cursor_entries = raw_cursor["leaves"]
+            except (OSError, json.JSONDecodeError):
+                cursor_entries = {}
+
+        def _leaf_sig(leaf_dir: Path) -> str:
+            parts: list[str] = []
+            try:
+                for entry in sorted(os.scandir(leaf_dir), key=lambda e: e.name):
+                    if not entry.is_file():
+                        continue
+                    fname = entry.name
+                    if fname in ("DONE.json", "pcp_card.json") or (
+                        fname.startswith("manifest_telemetry_") and fname.endswith(".json")
+                    ):
+                        st = entry.stat()
+                        parts.append(f"{fname}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                return ""
+            return "|".join(parts)
+
+        def _record_from_cached(data: Mapping[str, Any]) -> SanitizedTraceRecord | None:
+            try:
+                return SanitizedTraceRecord(
+                    trace_id=str(data["trace_id"]),
+                    wave=str(data["wave"]),
+                    level=str(data["level"]),
+                    role=str(data["role"]),
+                    model_tier=str(data["model_tier"]),
+                    steps=int(data["steps"]),
+                    ops_steps=int(data["ops_steps"]),
+                    strategy_steps=int(data["strategy_steps"]),
+                    compactions=int(data["compactions"]),
+                    ci_passed=int(data["ci_passed"]),
+                    ci_failed=int(data["ci_failed"]),
+                    duration_s=float(data["duration_s"]),
+                    status=str(data["status"]),
+                    pr_merged=bool(data["pr_merged"]),
+                    mast_tags=tuple(MASTTag(t) for t in data.get("mast_tags", ())),
+                    stall_seconds=float(data.get("stall_seconds", 0.0)),
+                    retry_count=int(data.get("retry_count", 0)),
+                    gear=str(data.get("gear", "")),
+                    budget_utilization=float(data.get("budget_utilization", 0.0)),
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
 
         for raw_dir in sorted((Path(d) for d in run_dirs), key=lambda p: (p.name, str(p))):
             if not raw_dir.is_dir():
@@ -1180,11 +1246,61 @@ class TelemetryMiner:
             for leaf_dir in sorted(candidate_dirs, key=lambda p: str(p)):
                 if len(records) >= max_records:
                     break
-                rec = self._mine_leaf_dir(leaf_dir, raw_dir.name)
+                leaf_key = str(leaf_dir)
+                sig = _leaf_sig(leaf_dir) if cursor_file is not None else ""
+                cached = cursor_entries.get(leaf_key) if (cursor_file is not None and sig) else None
+                rec: SanitizedTraceRecord | None = None
+                if isinstance(cached, dict) and cached.get("sig") == sig:
+                    cached_rec = cached.get("record")
+                    if isinstance(cached_rec, Mapping):
+                        rec = _record_from_cached(cached_rec)
+                        if rec is not None:
+                            cursor_hits += 1
+                            new_cursor_entries[leaf_key] = cached
+                if rec is None:
+                    cursor_misses += 1
+                    rec = self._mine_leaf_dir(leaf_dir, raw_dir.name)
+                    if rec is not None and cursor_file is not None and sig:
+                        new_cursor_entries[leaf_key] = {
+                            "sig": sig,
+                            "record": {
+                                "trace_id": rec.trace_id,
+                                "wave": rec.wave,
+                                "level": rec.level,
+                                "role": rec.role,
+                                "model_tier": rec.model_tier,
+                                "steps": rec.steps,
+                                "ops_steps": rec.ops_steps,
+                                "strategy_steps": rec.strategy_steps,
+                                "compactions": rec.compactions,
+                                "ci_passed": rec.ci_passed,
+                                "ci_failed": rec.ci_failed,
+                                "duration_s": rec.duration_s,
+                                "status": rec.status,
+                                "pr_merged": rec.pr_merged,
+                                "mast_tags": [t.value for t in rec.mast_tags],
+                                "stall_seconds": rec.stall_seconds,
+                                "retry_count": rec.retry_count,
+                                "gear": rec.gear,
+                                "budget_utilization": rec.budget_utilization,
+                            },
+                        }
                 if rec is not None:
                     records.append(rec)
             if len(records) >= max_records:
                 break
+
+        if cursor_file is not None:
+            try:
+                cursor_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = cursor_file.with_suffix(cursor_file.suffix + ".tmp")
+                tmp_path.write_text(
+                    json.dumps({"schema_version": "1.0", "leaves": new_cursor_entries}, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_path, cursor_file)
+            except OSError:
+                pass
 
         grouped: dict[MASTTag, list[SanitizedTraceRecord]] = defaultdict(list)
         for rec in records:
@@ -1216,7 +1332,35 @@ class TelemetryMiner:
         )
 
         digest_input = "|".join(source_run_ids) + f":{len(records)}"
-        bundle_id = "bundle_" + hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:12]
+        s0_digest_backend = "python_fallback"
+        s0_used_native = False
+        s0_fallback_reason: str | None = "native_skipped" if not use_native_s0 else None
+        digest_hex = ""
+        try:
+            from fractalpus.merkle_provenance.native_digest_bridge import digest_text
+
+            digest_resp = digest_text(digest_input, use_native=use_native_s0)
+            digest_hex = str(digest_resp.get("sha256", ""))
+            s0_digest_backend = str(digest_resp.get("backend", "python_fallback"))
+            s0_used_native = bool(digest_resp.get("used_native", False))
+            if use_native_s0 and not s0_used_native:
+                s0_fallback_reason = "native_unavailable_or_fallback"
+        except Exception as exc:
+            s0_fallback_reason = f"bridge_error:{type(exc).__name__}"
+        if not digest_hex:
+            digest_hex = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()
+        bundle_id = "bundle_" + digest_hex[:12]
+
+        elapsed_ms = round((_time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4)
+        self.last_mine_receipt = {
+            "bundle_id": bundle_id,
+            "cursor_hits": cursor_hits,
+            "cursor_misses": cursor_misses,
+            "s0_digest_backend": s0_digest_backend,
+            "s0_used_native": s0_used_native,
+            "s0_fallback_reason": s0_fallback_reason,
+            "elapsed_ms": elapsed_ms,
+        }
 
         _emit_rsi_decision_effect(
             organ_id="fractalpus.rsi.telemetry_miner",
@@ -1234,6 +1378,11 @@ class TelemetryMiner:
                 "run_dirs": len(source_run_ids),
                 "records": len(records),
                 "bottlenecks": len(bottlenecks),
+                "cursor_hits": cursor_hits,
+                "cursor_misses": cursor_misses,
+                "s0_digest_backend": s0_digest_backend,
+                "s0_used_native": s0_used_native,
+                "s0_fallback_reason": s0_fallback_reason,
             },
         )
 

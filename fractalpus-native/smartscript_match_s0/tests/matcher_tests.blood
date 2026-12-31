@@ -132,3 +132,209 @@ test "match_command zero false positives on everyday commands" {
         assert(resp.tokens_saved == 0u64)
     }
 }
+
+test "query_index empty registry fails closed with zero matches" {
+    let entries: Vec<IndexEntry> = []
+    let no_tags: Vec<str> = []
+    let resp = query_index("deploy service", no_tags.view_of(), entries.view_of())
+    assert(resp.ok)
+    assert(resp.op == "query_index")
+    assert(resp.engine == "blood_s0")
+    assert(resp.matches.len() == 0u64)
+    assert(resp.tokens_saved == 0u64)
+    assert(resp.usd_cost == 0.0)
+
+    let empty_intent = query_index("", no_tags.view_of(), entries.view_of())
+    assert(empty_intent.ok)
+    assert(empty_intent.matches.len() == 0u64)
+    assert(empty_intent.tokens_saved == 0u64)
+}
+
+test "match_command empty registry fails closed" {
+    let entries: Vec<CommandEntry> = []
+    let resp = match_command("ruff check .", entries.view_of())
+    assert(resp.ok)
+    assert(resp.op == "match_command")
+    assert(resp.engine == "blood_s0")
+    assert(!resp.matched)
+    assert(!resp.bypassed)
+    assert(resp.capability_id == "")
+    assert(resp.rule_id == "")
+    assert(resp.replacement_command == "")
+    assert(resp.score == 0.0)
+    assert(resp.tokens_saved == 0u64)
+}
+
+test "query_index exact prefix and ambiguous ranking order" {
+    let entries: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "cap.token_only"
+            name: "Python Helper"
+            intent: "lint helper checks"
+            tags: ["quality"]
+        }
+        IndexEntry {
+            capability_id: "cap.prefix"
+            name: "Python Lint Runner"
+            intent: "python lint and format suite"
+            tags: ["quality"]
+        }
+        IndexEntry {
+            capability_id: "cap.ambiguous"
+            name: "Python Lint Tool"
+            intent: "python lint check utility"
+            tags: ["quality"]
+        }
+    ]
+    let no_tags: Vec<str> = []
+    let resp = query_index("python lint", no_tags.view_of(), entries.view_of())
+    assert(resp.ok)
+    assert(resp.matches.len() == 3u64)
+    assert(resp.matches[0u64].capability_id == "cap.ambiguous")
+    assert(resp.matches[0u64].score == 20.0)
+    assert(resp.matches[1u64].capability_id == "cap.prefix")
+    assert(resp.matches[1u64].score == 20.0)
+    assert(resp.matches[2u64].capability_id == "cap.token_only")
+    assert(resp.matches[2u64].score == 5.0)
+}
+
+test "query_index deterministic tie-breaking across input orderings" {
+    let forward: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "cap.beta"
+            name: "Same Name"
+            intent: "deploy staging"
+            tags: ["deploy"]
+        }
+        IndexEntry {
+            capability_id: "cap.alpha"
+            name: "Same Name"
+            intent: "deploy staging"
+            tags: ["deploy"]
+        }
+        IndexEntry {
+            capability_id: "cap.gamma"
+            name: "Same Name"
+            intent: "deploy staging"
+            tags: ["deploy"]
+        }
+    ]
+    let reverse: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "cap.gamma"
+            name: "Same Name"
+            intent: "deploy staging"
+            tags: ["deploy"]
+        }
+        IndexEntry {
+            capability_id: "cap.alpha"
+            name: "Same Name"
+            intent: "deploy staging"
+            tags: ["deploy"]
+        }
+        IndexEntry {
+            capability_id: "cap.beta"
+            name: "Same Name"
+            intent: "deploy staging"
+            tags: ["deploy"]
+        }
+    ]
+    let no_tags: Vec<str> = []
+    let r1 = query_index("deploy staging", no_tags.view_of(), forward.view_of())
+    let r2 = query_index("deploy staging", no_tags.view_of(), reverse.view_of())
+    assert(r1.matches.len() == 3u64)
+    assert(r2.matches.len() == 3u64)
+    assert(r1.matches[0u64].capability_id == "cap.alpha")
+    assert(r1.matches[1u64].capability_id == "cap.beta")
+    assert(r1.matches[2u64].capability_id == "cap.gamma")
+    assert(r2.matches[0u64].capability_id == "cap.alpha")
+    assert(r2.matches[1u64].capability_id == "cap.beta")
+    assert(r2.matches[2u64].capability_id == "cap.gamma")
+    assert(r1.matches[0u64].score == r2.matches[0u64].score)
+}
+
+test "match_command deterministic tie-breaking on equal motif score" {
+    let entries_a: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.zeta"
+            name: "Zeta Lint"
+            intent: "run ruff lint"
+            tags: ["lint"]
+            motifs: ["ruff check"]
+            replacement_command: "fractalpus lint-zeta"
+        }
+        CommandEntry {
+            capability_id: "cap.alpha"
+            name: "Alpha Lint"
+            intent: "run ruff lint"
+            tags: ["lint"]
+            motifs: ["ruff check"]
+            replacement_command: "fractalpus lint-alpha"
+        }
+    ]
+    let entries_b: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.alpha"
+            name: "Alpha Lint"
+            intent: "run ruff lint"
+            tags: ["lint"]
+            motifs: ["ruff check"]
+            replacement_command: "fractalpus lint-alpha"
+        }
+        CommandEntry {
+            capability_id: "cap.zeta"
+            name: "Zeta Lint"
+            intent: "run ruff lint"
+            tags: ["lint"]
+            motifs: ["ruff check"]
+            replacement_command: "fractalpus lint-zeta"
+        }
+    ]
+    let r1 = match_command("ruff check src", entries_a.view_of())
+    let r2 = match_command("ruff check src", entries_b.view_of())
+    assert(r1.ok && r1.matched && r1.capability_id == "cap.alpha")
+    assert(r2.ok && r2.matched && r2.capability_id == "cap.alpha")
+    assert(r1.replacement_command == "fractalpus lint-alpha")
+    assert(r2.replacement_command == "fractalpus lint-alpha")
+    assert(r1.score == r2.score)
+}
+
+test "match_command token overlap fallback ranks below exact motif" {
+    let entries: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.overlap"
+            name: "Pytest Runner"
+            intent: "run pytest unit tests"
+            tags: ["pytest", "tests", "python"]
+            motifs: ["python -m pytest"]
+            replacement_command: "fractalpus test"
+        }
+        CommandEntry {
+            capability_id: "cap.motif"
+            name: "Exact Pytest"
+            intent: "run pytest"
+            tags: ["pytest"]
+            motifs: ["pytest -q tests"]
+            replacement_command: "fractalpus test-exact"
+        }
+    ]
+    let resp_both = match_command("pytest -q tests", entries.view_of())
+    assert(resp_both.ok && resp_both.matched)
+    assert(resp_both.capability_id == "cap.motif")
+    assert(resp_both.score == 20.0)
+
+    let overlap_only: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.overlap"
+            name: "Pytest Runner"
+            intent: "run pytest unit tests"
+            tags: ["pytest", "tests", "python"]
+            motifs: ["python -m pytest"]
+            replacement_command: "fractalpus test"
+        }
+    ]
+    let resp_overlap = match_command("pytest tests", overlap_only.view_of())
+    assert(resp_overlap.ok && resp_overlap.matched)
+    assert(resp_overlap.capability_id == "cap.overlap")
+    assert(resp_overlap.score == 20.0)
+}

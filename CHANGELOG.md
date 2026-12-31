@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.15] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Founder Security Law outbound federation & SmartScript share consent gates (`#5957`, `#5959`, `#5960`), consent-gated `depot-contribute` skill (`#5961`), bus IDLE child sweep on parent retire (`#5962`), Pure-Blood S0 `receipt_digest_s0` & `git_lock_probe_s0` crates (`#5916`, `#5915`), PB5-4 root-checkout protection guard hook (`#5943`), SmartScripts shadow-vs-baseline canary & deopt quarantine (`#5954`), squads speciation/chemistry fail-closed validation (`#5953`), and speculative uncertainty gate & zero-leak worktree cleanup (`#5956`) (11 merged commits since `v5.21.14`, `c2c788e2..9e1b87b9`).
+
+### Fixed — P0 Security & Consent Gates (`#5945`, `#5947`, `#5944`)
+- **Outbound SmartScript Federation Lock (`#5945`, `#5957`):** P0 locked outbound SmartScript federation, compounding, and crystallizer paths.
+- **MCP `federation_publish` & CLI Depot Consent Gate (`#5947`, `#5959`):** Hard-blocked MCP `federation_publish` and CLI depot/federation-hub actions without verbatim consent.
+- **Canonical Verbatim Repo-Name Share Consent Gate (`#5944`, `#5960`):** Enforced canonical verbatim repo-name consent gate for SmartScript sharing.
+
+### Added — Pure-Blood S0, Skills, Hooks, SmartScripts, Squads & Speculative (`#5886`, `#5885`, `#5952`, `#5943`, `#5902`, `#5919`, `#5920`)
+- **Pure-Blood S0 `receipt_digest_s0` & Bridge (`#5886`, `#5916`):** Added Pure-Blood S0 `receipt_digest_s0` crate and stdlib bridge for Merkle receipts.
+- **Pure-Blood S0 `git_lock_probe_s0` & Bridge (`#5885`, `#5915`):** Added Pure-Blood S0 `git_lock_probe_s0` crate, bridge, and tests for scale-ops.
+- **Consent-Gated `depot-contribute` Skill (`#5952`, `#5961`):** Added consent-gated `depot-contribute` skill.
+- **PB5-4 Root-Checkout Protection Guard (`#5943`):** Added PB5-4 root-checkout protection guard hook cell.
+- **SmartScripts Canary & Deopt Quarantine (`#5902`, `#5954`):** Hardened shadow-vs-baseline canary and fail-closed deopt quarantine.
+- **Squads Speciation/Chemistry Validation (`#5919`, `#5953`):** Added fail-closed validation and deterministic tie-breaking for speciation/chemistry.
+- **Speculative Uncertainty Gate & Worktree Cleanup (`#5920`, `#5956`):** Added fail-closed uncertainty gate and zero-leak worktree cleanup.
+
+### Fixed — Bus Lifecycle (`#5955`)
+- **Bus IDLE Child Sweep on Retire (`#5955`, `#5962`):** Swept IDLE L3/L2 children under a retired parent while keeping L0 rotation non-recursive.
+
 ## [5.21.14] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Pure-Blood S0 `backoff_window_s0` & `inject_filter_s0` (`#5887`, `#5786`), mobile-first emergent skills & stale-skill pruning CI gates (`#5772`, `#5773`), AgentDojo sole-founder spoofing & hidden-injection red-team probes (`#5833`), autopilot tick fault isolation & anomaly telemetry (`#5891`, `#5892`), consolidation auto-retraction receipt validation (`#5895`), immune root-cause fingerprint normalization (`#5893`), desktop-pool FIFO/aging lease fairness & dead-PID reclamation (`#5890`), world-fabric delta compression (`#5881`), epistemic zero-consensus quorum & monotone CRC (`#5859`), budgeted multi-horizon VOI (`#5860`), TierHysteresisController (`#5862`), seeded Thompson routing determinism (`#5863`), architect/planner disjointness gates (`#5839`, `#5817`), Arena v2 digest/Pareto & eval firewall hardening (`#5847`, `#5848`), Federation v2 Bucket-A redaction (`#5818`), Depot v0.5.0 pack federation hardening (`#5883`), streaming O(log N) Merkle verifier (`#5816`), podcast voice previews & RSS hygiene (`#5836`, `#5838`), humanizer anti-slop prose gate (`#5811`), recover-intent drift scoring (`#5810`), reopen-radar dedup & staleness decay (`#5809`), model-gearing `\-plan` preset (`#5815`), calibration/hardware/stigmergic/cost/hooks/MCP/anti-theater/upgrade hardening (`#5857`, `#5858`, `#5882`, `#5894`, `#5884`, `#5853`, `#5856`, `#5845`, `#5830`, `#5831`, `#5835`) (39 merged commits since `v5.21.13`, `4c669eac..095a8c02`).

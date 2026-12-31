@@ -10,8 +10,9 @@ from __future__ import annotations
 import copy
 import json
 import threading
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.smartscripts.recorder import (
     PROVENANCE_LIVE,
@@ -21,13 +22,13 @@ from fractalpus.smartscripts.recorder import (
 )
 
 __all__ = [
+    "DEFAULT_BASELINE_LATENCY_MS",
     "DEFAULT_USD_PER_1K_TOKENS",
     "SAVINGS_PRICING_BASIS",
-    "DEFAULT_BASELINE_LATENCY_MS",
-    "record_seed_lifecycle_events",
     "record_execution_outcome",
-    "sync_receipts_to_ledger",
+    "record_seed_lifecycle_events",
     "summarize_capability_ledger",
+    "sync_receipts_to_ledger",
 ]
 
 DEFAULT_USD_PER_1K_TOKENS: float = 0.003
@@ -871,9 +872,8 @@ def summarize_capability_ledger(
         # state in {"invoked", "executed", "effective"}
         if state in {"executed", "effective"} and provenance == PROVENANCE_SYNTHETIC:
             continue
-        if state == "effective":
-            if "success" in detail and detail.get("success") is False:
-                continue
+        if state == "effective" and "success" in detail and detail.get("success") is False:
+            continue
 
         if not cap_id:
             legacy_stub_rows_skipped += 1

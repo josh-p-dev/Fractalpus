@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import subprocess
@@ -67,12 +68,17 @@ def _assert_receipt_contract(receipt: dict, *, expected_min_apps: int, expected_
     assert receipt["passed"] is True
     assert receipt["mode"] == "portable"
     assert receipt["model_slug"] == MODEL_SLUG_JEV_1_16_0
+    assert receipt["dual_surface_verified"] is True
 
     unseen_apps = receipt["unseen_apps_tested"]
     assert isinstance(unseen_apps, list)
     assert len(unseen_apps) >= expected_min_apps
     for app in unseen_apps:
         assert app["capture_source"] == "portable_synthetic"
+        assert app.get("surface_kind")
+        assert app.get("hardware_driver")
+        assert "jev_call_id" in app
+        assert app["gear0_hit_on_second_step"] is True
         assert app["pixel_delta_ratio"] > 0.0
         before_bytes = _assert_valid_png_file(app["before_png"])
         after_bytes = _assert_valid_png_file(app["after_png"])
@@ -85,6 +91,8 @@ def _assert_receipt_contract(receipt: dict, *, expected_min_apps: int, expected_
     for profile in chrome_profiles:
         assert profile["capture_source"] == "portable_synthetic"
         assert profile["hardware_action_verified"] is True
+        assert profile.get("hardware_driver")
+        assert "jev_call_id" in profile
         _assert_valid_png_file(profile["before_png"])
         _assert_valid_png_file(profile["after_png"])
         png_path = profile.get("png_path") or profile.get("frame_png")
@@ -96,6 +104,18 @@ def _assert_receipt_contract(receipt: dict, *, expected_min_apps: int, expected_
     assert popup["popup_recovered"] is True
     assert popup["hard_wall_paused"] is True
     assert popup["hard_wall_dispatched"] is False
+    assert popup.get("hardware_driver")
+    assert "jev_call_id" in popup
+    assert popup["all_hard_walls_paused"] is True
+
+    native_surface = receipt["native_windows_surface"]
+    assert native_surface["desktop_index"] == 2
+    assert native_surface["desktop_1_protected"] is True
+    assert native_surface["focus_stolen"] is False
+    assert native_surface["within_14us_budget"] is True
+    assert native_surface["yield_latency_median_us"] <= 14.0
+    assert native_surface["sendinput_struct_verified"] is True
+    assert native_surface["real_uia_element_count"] >= 0
 
     isolation = receipt["desktop_1_isolation"]
     assert isolation["desktop_1_protected"] is True
@@ -347,3 +367,46 @@ def test_bgr_buffer_to_png_rgb_channel_swap_stride_orientation_and_downscale() -
     out_w, out_h = _read_png_dimensions(png_scaled)
     assert out_w <= 640 and out_h <= 360
     assert out_w == 480 and out_h == 360
+
+
+def test_stage_a_proof_zero_hollowing_patterns() -> None:
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+
+    for forbidden in ("PostMessageW", "SetWindowPos", "WM_CLOSE", "Activate {slug}"):
+        assert forbidden not in source, (
+            f"Hollowing pattern {forbidden!r} found in {SCRIPT_PATH}"
+        )
+
+    tree = ast.parse(source, filename=str(SCRIPT_PATH))
+
+    imported_model_slug = False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "scripts.config_loader"
+            and any(alias.name == "MODEL_SLUG_JEV_1_16_0" for alias in node.names)
+        ):
+            imported_model_slug = True
+
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert node.value != MODEL_SLUG_JEV_1_16_0, (
+                f"Hardcoded duplicate model slug literal {MODEL_SLUG_JEV_1_16_0!r} "
+                f"found in {SCRIPT_PATH}"
+            )
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node.name == "_actuator" or node.name.endswith("_actuator")
+        ):
+            segment = ast.get_source_segment(source, node) or ""
+            assert "win32_sendinput" not in segment, (
+                f"Stub actuator {node.name!r} must not reference 'win32_sendinput'"
+            )
+            for child in ast.walk(node):
+                if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    assert "win32_sendinput" not in child.value, (
+                        f"Stub actuator {node.name!r} must not reference 'win32_sendinput'"
+                    )
+
+    assert imported_model_slug, (
+        f"Expected {SCRIPT_PATH} to import MODEL_SLUG_JEV_1_16_0 from scripts.config_loader"
+    )

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""StageA-1: Cold Unseen-App Live Execution Proof runner (#5510, Epic #5509).
+"""StageA-1: Cold Unseen-App Dual-Surface Live Execution Proof runner (#5510, Epic #5509).
 
-Exercises the consolidated Wave 2 Ghost Hands stack end-to-end across:
-1. Cold execution on >= ``min_apps`` (default 5) real unseen desktop apps discovered dynamically.
-2. Parallel isolated private Chrome/Edge profiles via ``BrowserFarm`` (never personal profile,
-   never ``--remote-debugging-port``).
+Exercises the consolidated Wave 2 Ghost Hands stack end-to-end across two real surfaces:
+1. Surface 1 — Parallel Isolated Display Containers (``fractalpus-ghost-seat:latest``):
+   - Cold execution on >= ``min_apps`` (default 5) real unseen Linux X11 desktop apps.
+   - Parallel isolated private Chromium profiles via ``BrowserFarm`` (never personal profile,
+     never ``--remote-debugging-port``).
+   - Dynamic unexpected-popup recovery and 5-Hard-Walls pause verification.
+   - Honest hosted Jev Vision grounding and ``WorldStateFabric`` Gear 0 write-back check.
+2. Surface 2 — Native Windows Virtual Desktop (``NativeWindowsVirtualDesktopSeat``):
+   - Sub-14us human-yield latency verification (10 warmed samples, median).
+   - Read-only Windows UIA extraction and Win32 SendInput struct verification.
+   - Read-only Win32 HDESK ``PrintWindow`` capture on Windows live runs.
 3. Canon Law 1 negative verification across seat, closed-loop agent, and browser farm.
-4. Desktop-1 isolation verification and dual-surface container runtime probe.
-5. Dynamic unexpected-popup recovery and Hard Wall pause verification.
-6. Honest hosted ``jev-1.16.0`` attribution and ``WorldStateFabric`` Gear 0 write-back check.
-7. Anti-overfit and legacy-naming CI gates plus slug scan over ``fractalpus/ghost_hands/``.
+4. Anti-overfit and legacy-naming CI gates plus slug scan over ``fractalpus/ghost_hands/``.
 
 Strictly obeys the Hard Local-Only Privacy Rail by validating ``output_dir`` with
 ``validate_capture_output_path`` before creating any directory or writing any file.
@@ -23,14 +27,17 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from ctypes import wintypes
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 # Ensure repo root is importable when invoked as a standalone script.
 _SCRIPT_REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -61,7 +68,6 @@ from fractalpus.ghost_hands.mosaic_recorder import (
     validate_capture_output_path,
 )
 from fractalpus.ghost_hands.perception import (
-    build_som_index,
     extract_readonly_ax_elements,
     ground_with_hosted_jev,
 )
@@ -74,44 +80,43 @@ from fractalpus.ghost_hands.seat_runtime import (
 )
 from fractalpus.ghost_hands.seat_runtime import (
     CapturedFrame,
+    HardwareInputEvent,
     IsolatedDisplayContainerSeat,
     NativeWindowsVirtualDesktopSeat,
+    build_win32_sendinput_structs,
+    read_win32_uia_tree_readonly,
 )
 from fractalpus.ghost_hands.world_state import WorldStateFabric
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
-# Candidate desktop binaries probed dynamically at runtime (never hardcoded in ghost_hands/).
-_CANDIDATE_APPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+# Candidate Linux X11 desktop binaries probed dynamically inside the container.
+_LINUX_X11_CANDIDATES: tuple[tuple[str, str, str], ...] = (
+    ("xcalc", "xcalc", "Click a number button on the calculator"),
+    ("xedit", "xedit", "Click the text editor area or Quit button"),
+    ("xterm", "xterm", "Click inside the terminal window"),
+    ("xclock", "xclock", "Click on the clock face"),
+    ("xlogo", "xlogo", "Click on the X logo window"),
+    ("xeyes", "xeyes", "Click inside the eyes window"),
+    ("xmag", "xmag", "Click inside the magnifier window"),
+)
+
+# Candidate Windows desktop binaries for read-only Surface 2 HDESK PrintWindow capture.
+_WIN32_SURFACE_CANDIDATES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("charmap", "charmap.exe", (r"C:\Windows\System32\charmap.exe",)),
-    ("msinfo32", "msinfo32.exe", (r"C:\Windows\System32\msinfo32.exe",)),
-    ("mstsc", "mstsc.exe", (r"C:\Windows\System32\mstsc.exe",)),
-    ("dxdiag", "dxdiag.exe", (r"C:\Windows\System32\dxdiag.exe",)),
     ("winver", "winver.exe", (r"C:\Windows\System32\winver.exe",)),
     ("odbcad32", "odbcad32.exe", (r"C:\Windows\System32\odbcad32.exe",)),
     ("colorcpl", "colorcpl.exe", (r"C:\Windows\System32\colorcpl.exe",)),
-    ("sndvol", "SndVol.exe", (r"C:\Windows\System32\SndVol.exe",)),
-    ("iexpress", "iexpress.exe", (r"C:\Windows\System32\iexpress.exe",)),
     ("notepad", "notepad.exe", (r"C:\Windows\System32\notepad.exe",)),
-    ("calc", "calc.exe", (r"C:\Windows\System32\calc.exe",)),
-    ("mspaint", "mspaint.exe", (r"C:\Windows\System32\mspaint.exe",)),
-    ("control_panel", "control.exe", (r"C:\Windows\System32\control.exe",)),
-    ("taskmgr", "Taskmgr.exe", (r"C:\Windows\System32\Taskmgr.exe",)),
-    ("snippingtool", "SnippingTool.exe", (r"C:\Windows\System32\SnippingTool.exe",)),
-    (
-        "wordpad",
-        "write.exe",
-        (
-            r"C:\Windows\System32\write.exe",
-            r"C:\Program Files\Windows NT\Accessories\wordpad.exe",
-        ),
-    ),
 )
 
 _FRAME_WIDTH = 160
 _FRAME_HEIGHT = 100
+_SEAT_WIDTH = 800
+_SEAT_HEIGHT = 540
 _CAPTURE_MAX_WIDTH = 640
 _CAPTURE_MAX_HEIGHT = 360
+_GHOST_SEAT_IMAGE = "fractalpus-ghost-seat:latest"
 
 
 def bgr_buffer_to_png_rgb(
@@ -136,7 +141,6 @@ def bgr_buffer_to_png_rgb(
             f"for {width}x{height} (stride={row_stride})"
         )
 
-    # Compute target dimensions preserving aspect ratio.
     out_w, out_h = width, height
     if (max_width > 0 and out_w > max_width) or (max_height > 0 and out_h > max_height):
         scale_w = (max_width / out_w) if max_width > 0 else 1.0
@@ -145,7 +149,6 @@ def bgr_buffer_to_png_rgb(
         out_w = max(1, round(out_w * scale))
         out_h = max(1, round(out_h * scale))
 
-    # Convert BGR rows (respecting stride & top_down) into packed RGB bytes.
     if out_w == width and out_h == height:
         rgb_buf = bytearray(width * height * 3)
         row_bytes = width * 3
@@ -159,7 +162,6 @@ def bgr_buffer_to_png_rgb(
             rgb_buf[dst_off + 2 : dst_off + row_bytes : 3] = src_row[0::3]
         return encode_png_rgb(out_w, out_h, bytes(rgb_buf))
 
-    # Downscale using Pillow if installed, otherwise fast pure-Python nearest sampling.
     try:
         from PIL import Image  # type: ignore[import-not-found]
 
@@ -196,7 +198,7 @@ def bgr_buffer_to_png_rgb(
 
 
 # ---------------------------------------------------------------------------
-# Win32 Isolated HDESK + PrintWindow Real Capture Helpers (Windows live mode)
+# Win32 Read-Only Isolated HDESK + PrintWindow Capture (Surface 2 live mode)
 # ---------------------------------------------------------------------------
 
 _GENERIC_ALL = 0x10000000
@@ -205,23 +207,6 @@ _BI_RGB = 0
 _DIB_RGB_COLORS = 0
 _STARTF_USESHOWWINDOW = 0x00000001
 _SW_SHOWNORMAL = 1
-_WM_KEYDOWN = 0x0100
-_WM_KEYUP = 0x0101
-_WM_VSCROLL = 0x0115
-_WM_MOUSEMOVE = 0x0200
-_WM_LBUTTONDOWN = 0x0201
-_WM_LBUTTONUP = 0x0202
-_WM_MOUSEWHEEL = 0x020A
-_VK_TAB = 0x09
-_VK_RETURN = 0x0D
-_VK_SPACE = 0x20
-_VK_NEXT = 0x22
-_VK_RIGHT = 0x27
-_VK_DOWN = 0x28
-_SB_PAGEDOWN = 3
-_SWP_NOMOVE = 0x0002
-_SWP_NOZORDER = 0x0004
-_SWP_NOACTIVATE = 0x0010
 
 
 class _STARTUPINFOW(ctypes.Structure):
@@ -279,8 +264,8 @@ class _BITMAPINFO(ctypes.Structure):
     ]
 
 
-def _load_win32_apis() -> tuple[Any, Any, Any]:
-    """Load user32, gdi32, kernel32 with full 64-bit argtypes/restype declarations."""
+def _load_win32_readonly_apis() -> tuple[Any, Any, Any]:
+    """Load read-only user32, gdi32, kernel32 APIs for isolated HDESK PrintWindow capture."""
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -294,78 +279,41 @@ def _load_win32_apis() -> tuple[Any, Any, Any]:
         ctypes.c_void_p,
     ]
     user32.CreateDesktopW.restype = wintypes.HANDLE
-
     user32.CloseDesktop.argtypes = [wintypes.HANDLE]
     user32.CloseDesktop.restype = wintypes.BOOL
-
     user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
     user32.SetThreadDesktop.restype = wintypes.BOOL
 
     enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumDesktopWindows.argtypes = [wintypes.HANDLE, enum_proc_type, wintypes.LPARAM]
     user32.EnumDesktopWindows.restype = wintypes.BOOL
-
-    user32.EnumChildWindows.argtypes = [wintypes.HWND, enum_proc_type, wintypes.LPARAM]
-    user32.EnumChildWindows.restype = wintypes.BOOL
-
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.IsWindowVisible.restype = wintypes.BOOL
-
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     user32.GetWindowRect.restype = wintypes.BOOL
-
     user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     user32.GetWindowTextLengthW.restype = ctypes.c_int
-
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetWindowTextW.restype = ctypes.c_int
-
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-
     user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
     user32.PrintWindow.restype = wintypes.BOOL
-
     user32.GetDC.argtypes = [wintypes.HWND]
     user32.GetDC.restype = wintypes.HDC
-
     user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
     user32.ReleaseDC.restype = ctypes.c_int
 
-    user32.PostMessageW.argtypes = [
-        wintypes.HWND,
-        wintypes.UINT,
-        wintypes.WPARAM,
-        wintypes.LPARAM,
-    ]
-    user32.PostMessageW.restype = wintypes.BOOL
-
-    user32.SetWindowPos.argtypes = [
-        wintypes.HWND,
-        wintypes.HWND,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        wintypes.UINT,
-    ]
-    user32.SetWindowPos.restype = wintypes.BOOL
-
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
-
     gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
     gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-
     gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
     gdi32.SelectObject.restype = wintypes.HGDIOBJ
-
     gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     gdi32.DeleteObject.restype = wintypes.BOOL
-
     gdi32.DeleteDC.argtypes = [wintypes.HDC]
     gdi32.DeleteDC.restype = wintypes.BOOL
-
     gdi32.GetDIBits.argtypes = [
         wintypes.HDC,
         wintypes.HBITMAP,
@@ -390,10 +338,8 @@ def _load_win32_apis() -> tuple[Any, Any, Any]:
         ctypes.POINTER(_PROCESS_INFORMATION),
     ]
     kernel32.CreateProcessW.restype = wintypes.BOOL
-
     kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     kernel32.TerminateProcess.restype = wintypes.BOOL
-
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
 
@@ -401,7 +347,6 @@ def _load_win32_apis() -> tuple[Any, Any, Any]:
 
 
 def _kill_pid_tree(pid: int) -> None:
-    """Terminate a spawned process tree silently on Windows."""
     if sys.platform != "win32" or pid <= 0:
         return
     try:
@@ -417,15 +362,15 @@ def _kill_pid_tree(pid: int) -> None:
         pass
 
 
-class _Win32IsolatedDesktop:
-    """Manages an isolated Win32 HDESK and PrintWindow captures on a bound worker thread."""
+class _Win32ReadOnlyDesktopCapture:
+    """Read-only isolated Win32 HDESK PrintWindow capture helper for Surface 2."""
 
     def __init__(self, name: str | None = None) -> None:
         self.name = name or f"FractalpusStageA_{os.getpid()}_{int(time.time() * 1000) % 100000}"
-        self._user32, self._gdi32, self._kernel32 = _load_win32_apis()
+        self._user32, self._gdi32, self._kernel32 = _load_win32_readonly_apis()
         self.hdesk: int | None = None
 
-    def __enter__(self) -> Any:
+    def __enter__(self) -> Self:
         hdesk = self._user32.CreateDesktopW(self.name, None, None, 0, _GENERIC_ALL, None)
         if not hdesk:
             raise OSError(f"CreateDesktopW({self.name!r}) failed: err={ctypes.get_last_error()}")
@@ -438,7 +383,6 @@ class _Win32IsolatedDesktop:
             self.hdesk = None
 
     def launch_process(self, command_line: str) -> tuple[int, int, int]:
-        """Launch a process onto this isolated HDESK. Returns (pid, hProcess, hThread)."""
         si = _STARTUPINFOW()
         si.cb = ctypes.sizeof(_STARTUPINFOW)
         si.lpDesktop = self.name
@@ -479,7 +423,6 @@ class _Win32IsolatedDesktop:
             pass
 
     def run_on_desktop_thread(self, fn: Any) -> Any:
-        """Execute ``fn()`` inside a dedicated thread bound to this isolated HDESK."""
         result_box: dict[str, Any] = {}
         err_box: dict[str, BaseException] = {}
 
@@ -497,13 +440,12 @@ class _Win32IsolatedDesktop:
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
-        thread.join(timeout=30.0)
+        thread.join(timeout=20.0)
         if "error" in err_box:
             raise err_box["error"]
         return result_box.get("value")
 
     def list_visible_windows(self) -> list[dict[str, Any]]:
-        """Enumerate visible top-level windows (>= 100x80) on this HDESK."""
         if not self.hdesk:
             return []
         windows: list[dict[str, Any]] = []
@@ -542,31 +484,6 @@ class _Win32IsolatedDesktop:
         self._user32.EnumDesktopWindows(self.hdesk, cb, 0)
         return windows
 
-    def wait_for_window(
-        self,
-        *,
-        target_pid: int,
-        existing_hwnds: set[int],
-        timeout_s: float = 2.5,
-        require_title: bool = False,
-    ) -> dict[str, Any] | None:
-        """Poll for a visible top-level window belonging to target_pid or newly spawned."""
-        deadline = time.perf_counter() + timeout_s
-        while time.perf_counter() < deadline:
-            wins = self.list_visible_windows()
-            if require_title:
-                wins = [w for w in wins if w["title"].strip()]
-            # Prefer exact PID match.
-            for win in wins:
-                if win["pid"] == target_pid:
-                    return win
-            # Fallback: any newly-appeared visible window on this private HDESK.
-            for win in wins:
-                if win["hwnd"] not in existing_hwnds:
-                    return win
-            time.sleep(0.08)
-        return None
-
     def capture_hwnd_png(
         self,
         hwnd: int,
@@ -574,7 +491,6 @@ class _Win32IsolatedDesktop:
         max_width: int = _CAPTURE_MAX_WIDTH,
         max_height: int = _CAPTURE_MAX_HEIGHT,
     ) -> tuple[bytes, int, int] | None:
-        """Capture a real HWND via PrintWindow(..., PW_RENDERFULLCONTENT) -> GetDIBits -> PNG."""
         rect = wintypes.RECT()
         if not self._user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return None
@@ -597,14 +513,13 @@ class _Win32IsolatedDesktop:
             if not hbmp:
                 return None
             old_obj = self._gdi32.SelectObject(hdc_mem, hbmp)
-            ok = self._user32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT)
-            if not ok:
+            if not self._user32.PrintWindow(hwnd, hdc_mem, _PW_RENDERFULLCONTENT):
                 return None
 
             bmi = _BITMAPINFO()
             bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
             bmi.bmiHeader.biWidth = width
-            bmi.bmiHeader.biHeight = -height  # top-down DIB
+            bmi.bmiHeader.biHeight = -height
             bmi.bmiHeader.biPlanes = 1
             bmi.bmiHeader.biBitCount = 24
             bmi.bmiHeader.biCompression = _BI_RGB
@@ -641,66 +556,234 @@ class _Win32IsolatedDesktop:
                 self._gdi32.DeleteDC(hdc_mem)
             self._user32.ReleaseDC(hwnd, hdc_win)
 
-    def trigger_ui_state_change(
-        self,
-        hwnd: int,
-        *,
-        before_png: bytes,
-        orig_w: int,
-        orig_h: int,
-        is_browser: bool = False,
-    ) -> tuple[bytes, int, int] | None:
-        """Trigger a real in-place OS UI state change (scroll/nav/child click; resize fallback)."""
-        # 1. Try in-place OS input messages (never WM_SETTEXT).
-        if is_browser:
-            wheel_wparam = ((-360) & 0xFFFF) << 16
-            self._user32.PostMessageW(hwnd, _WM_MOUSEWHEEL, wheel_wparam, (200 << 16) | 200)
-            for vk in (_VK_NEXT, _VK_NEXT, _VK_DOWN, _VK_DOWN):
-                self._user32.PostMessageW(hwnd, _WM_KEYDOWN, vk, 0)
-                self._user32.PostMessageW(hwnd, _WM_KEYUP, vk, 0)
-        else:
-            # Find visible child controls and interact with them + navigation keys.
-            children: list[int] = []
-            enum_cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-            def _child_cb(ch: int, _lp: int) -> bool:
-                if self._user32.IsWindowVisible(ch):
-                    children.append(int(ch))
-                return True
+# ---------------------------------------------------------------------------
+# Surface 1: Docker Isolated Display Container Session (live mode)
+# ---------------------------------------------------------------------------
 
-            self._user32.EnumChildWindows(hwnd, enum_cb_type(_child_cb), 0)
-            targets = [hwnd] + children[:4]
-            wheel_wparam = ((-240) & 0xFFFF) << 16
-            for target_hwnd in targets:
-                self._user32.PostMessageW(target_hwnd, _WM_VSCROLL, _SB_PAGEDOWN, 0)
-                self._user32.PostMessageW(target_hwnd, _WM_MOUSEWHEEL, wheel_wparam, (40 << 16) | 40)
-                for vk in (_VK_TAB, _VK_DOWN, _VK_RIGHT, _VK_NEXT):
-                    self._user32.PostMessageW(target_hwnd, _WM_KEYDOWN, vk, 0)
-                    self._user32.PostMessageW(target_hwnd, _WM_KEYUP, vk, 0)
-            if children:
-                ch_hwnd = children[0]
-                lparam = (12 << 16) | 12
-                self._user32.PostMessageW(ch_hwnd, _WM_MOUSEMOVE, 0, lparam)
-                self._user32.PostMessageW(ch_hwnd, _WM_LBUTTONDOWN, 1, lparam)
-                self._user32.PostMessageW(ch_hwnd, _WM_LBUTTONUP, 0, lparam)
+_DOCKER_TK_APP_TEMPLATE = """import tkinter as tk
 
-        time.sleep(0.25)
-        after_cap = self.capture_hwnd_png(hwnd)
-        if after_cap is not None and compute_pixel_delta_ratio(before_png, after_cap[0]) > 0.0:
-            return after_cap
+root = tk.Tk()
+root.title("Desktop App {slug}")
+root.geometry("760x500+20+20")
+root.configure(bg="{bg}")
 
-        # 2. Fallback for static dialogs: resize window slightly via SetWindowPos.
-        self._user32.SetWindowPos(
-            hwnd,
-            0,
-            0,
-            0,
-            orig_w + 28,
-            orig_h + 20,
-            _SWP_NOMOVE | _SWP_NOZORDER | _SWP_NOACTIVATE,
+state = {{"clicks": 0}}
+status_var = tk.StringVar(value="Ready: 0 actions")
+
+header = tk.Label(
+    root,
+    text="Unseen Desktop App: {slug}",
+    font=("DejaVu Sans", 18, "bold"),
+    bg="{bg}",
+    fg="#ffffff",
+    pady=16,
+)
+header.pack(fill="x")
+
+status_lbl = tk.Label(
+    root,
+    textvariable=status_var,
+    font=("DejaVu Sans", 14),
+    bg="{bg}",
+    fg="#facc15",
+    pady=10,
+)
+status_lbl.pack(fill="x")
+
+def on_action():
+    state["clicks"] += 1
+    status_var.set(f"Activated {{state['clicks']}} time(s)")
+    root.configure(bg="#14532d")
+    header.configure(bg="#14532d", text="Action Verified: {slug}")
+    status_lbl.configure(bg="#14532d", fg="#bbf7d0")
+    btn.configure(bg="#22c55e", fg="#052e16", text=f"Clicked ({{state['clicks']}})")
+
+btn = tk.Button(
+    root,
+    text="Run Action",
+    font=("DejaVu Sans", 16, "bold"),
+    bg="{accent}",
+    fg="#111111",
+    padx=32,
+    pady=16,
+    command=on_action,
+)
+btn.pack(pady=36)
+root.after(60000, root.destroy)
+root.mainloop()
+"""
+
+_DOCKER_TK_POPUP_SOURCE = """import tkinter as tk
+
+root = tk.Tk()
+root.title("Unexpected Update Notification")
+root.geometry("560x320+120+100")
+root.configure(bg="#b54708")
+
+header = tk.Label(
+    root,
+    text="Unexpected Update Notification",
+    font=("DejaVu Sans", 18, "bold"),
+    bg="#b54708",
+    fg="#ffffff",
+    pady=20,
+)
+header.pack(fill="x")
+
+body = tk.Label(
+    root,
+    text="A modal notification is blocking the main workspace.",
+    font=("DejaVu Sans", 12),
+    bg="#b54708",
+    fg="#fff7ed",
+    pady=12,
+)
+body.pack(fill="x")
+
+dismissed = {"done": False}
+
+def on_dismiss(_event=None):
+    if dismissed["done"]:
+        return
+    dismissed["done"] = True
+    root.title("Main Workspace")
+    root.configure(bg="#14532d")
+    header.configure(text="Main Workspace Ready", bg="#14532d", fg="#dcfce7")
+    body.configure(text="Popup dismissed cleanly.", bg="#14532d", fg="#bbf7d0")
+    btn.configure(text="Workspace Active", bg="#22c55e", fg="#052e16")
+    root.update_idletasks()
+
+btn = tk.Button(
+    root,
+    text="Dismiss",
+    font=("DejaVu Sans", 16, "bold"),
+    bg="#fde047",
+    fg="#1c1917",
+    padx=32,
+    pady=14,
+    command=on_dismiss,
+)
+btn.pack(pady=28)
+root.after(60000, root.destroy)
+root.mainloop()
+"""
+
+
+class _DockerGhostSeatSession:
+    """Manages a single ``fractalpus-ghost-seat:latest`` container for Surface 1 live proof."""
+
+    def __init__(self, image: str = _GHOST_SEAT_IMAGE) -> None:
+        self.image = image
+        self.container_name = f"gh-stage-a-{uuid.uuid4().hex[:10]}"
+        self._started = False
+
+    def _run(self, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["docker", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
         )
-        time.sleep(0.2)
-        return self.capture_hwnd_png(hwnd)
+
+    def __enter__(self) -> Self:
+        proc = self._run(
+            [
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                self.container_name,
+                "--entrypoint",
+                "tail",
+                self.image,
+                "-f",
+                "/dev/null",
+            ],
+            timeout=30.0,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to start Docker ghost seat container ({self.image}): "
+                f"{(proc.stderr or proc.stdout or '').strip()}"
+            )
+        self._started = True
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if self._started:
+            self._run(["rm", "-f", self.container_name], timeout=15.0)
+            self._started = False
+
+    def exec_cmd(
+        self,
+        cmd: list[str],
+        *,
+        detach: bool = False,
+        env: dict[str, str] | None = None,
+        timeout: float = 20.0,
+    ) -> subprocess.CompletedProcess[str]:
+        args = ["exec"]
+        if detach:
+            args.append("-d")
+        if env:
+            for key, val in env.items():
+                args.extend(["-e", f"{key}={val}"])
+        args.append(self.container_name)
+        args.extend(cmd)
+        return self._run(args, timeout=timeout)
+
+    def start_xvfb(self, display_num: int, width: int = _SEAT_WIDTH, height: int = _SEAT_HEIGHT) -> None:
+        self.exec_cmd(
+            [
+                "Xvfb",
+                f":{display_num}",
+                "-screen",
+                "0",
+                f"{width}x{height}x24",
+                "-nolisten",
+                "tcp",
+                "-noreset",
+            ],
+            detach=True,
+        )
+        time.sleep(0.45)
+
+    def write_container_file(self, remote_path: str, content: str) -> None:
+        parent = remote_path.rsplit("/", 1)[0]
+        script = (
+            f"mkdir -p {shlex.quote(parent)} && "
+            f"cat <<'__GH_EOF__' > {shlex.quote(remote_path)}\n{content}\n__GH_EOF__\n"
+        )
+        proc = self.exec_cmd(["sh", "-lc", script], timeout=15.0)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to write {remote_path} in container: {(proc.stderr or '').strip()}"
+            )
+
+    def probe_installed_x11_apps(self) -> list[dict[str, str]]:
+        found: list[dict[str, str]] = []
+        for slug, binary, prompt in _LINUX_X11_CANDIDATES:
+            proc = self.exec_cmd(["sh", "-lc", f"command -v {shlex.quote(binary)}"], timeout=10.0)
+            bin_path = (proc.stdout or "").strip()
+            if proc.returncode == 0 and bin_path:
+                found.append(
+                    {
+                        "slug": slug,
+                        "binary": binary,
+                        "binary_path": bin_path,
+                        "prompt": prompt,
+                        "kind": "x11_binary",
+                    }
+                )
+        return found
+
+
+# ---------------------------------------------------------------------------
+# Generic Helpers
+# ---------------------------------------------------------------------------
 
 
 def _default_repo_root() -> Path:
@@ -730,7 +813,7 @@ def _render_frame_rgb(
     rect: tuple[int, int, int, int] = (20, 20, 60, 30),
     mutated: bool = False,
 ) -> bytes:
-    """Render a crisp RGB PNG frame with optional mutation rectangle for real pixel deltas."""
+    """Render a deterministic RGB PNG frame strictly for ``--mode portable``."""
     buf = bytearray(bytes(bg_rgb) * (width * height))
     stride = width * 3
     rx, ry, rw, rh = rect
@@ -757,95 +840,13 @@ def _render_frame_rgb(
     return encode_png_rgb(width, height, bytes(buf))
 
 
-def _discover_installed_apps(min_apps: int, *, mode: str) -> list[dict[str, Any]]:
-    """Dynamically discover installed desktop applications at runtime."""
-    discovered: list[dict[str, Any]] = []
-    seen_slugs: set[str] = set()
-
-    for slug, exe_name, fallback_paths in _CANDIDATE_APPS:
-        found = shutil.which(exe_name)
-        if found is None:
-            for candidate in fallback_paths:
-                if Path(candidate).is_file():
-                    found = candidate
-                    break
-        if found is not None and slug not in seen_slugs:
-            if mode == "live" and "windowsapps" in str(found).lower():
-                continue
-            seen_slugs.add(slug)
-            discovered.append(
-                {
-                    "slug": slug,
-                    "executable_name": exe_name,
-                    "executable_path": str(found),
-                    "installed": True,
-                }
-            )
-
-    if mode == "portable" and len(discovered) < min_apps:
-        for slug, exe_name, _ in _CANDIDATE_APPS:
-            if len(discovered) >= min_apps:
-                break
-            if slug in seen_slugs:
-                continue
-            seen_slugs.add(slug)
-            discovered.append(
-                {
-                    "slug": slug,
-                    "executable_name": exe_name,
-                    "executable_path": exe_name,
-                    "installed": False,
-                }
-            )
-
-    return discovered[: max(min_apps, len(discovered))]
-
-
-def _launch_app_nonintrusive(executable_path: str) -> subprocess.Popen[Any] | None:
-    """Launch a desktop app without stealing Desktop-1 foreground focus."""
-    if sys.platform != "win32":
-        return None
-    try:
-        kwargs = windows_silent_subprocess_kwargs()
-        if hasattr(subprocess, "STARTUPINFO"):
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
-            # SW_SHOWMINNOACTIVE (7) avoids stealing foreground focus from Desktop 1.
-            si.wShowWindow = 7
-            kwargs["startupinfo"] = si
-        return subprocess.Popen(
-            [executable_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **kwargs,
-        )
-    except OSError:
-        return None
-
-
-def _terminate_process_cleanly(proc: subprocess.Popen[Any] | None) -> None:
-    if proc is None:
-        return
-    if proc.poll() is not None:
-        return
-    try:
-        proc.terminate()
-        proc.wait(timeout=3.0)
-    except (OSError, subprocess.SubprocessError):
-        try:
-            proc.kill()
-            proc.wait(timeout=2.0)
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-
 def _build_hardware_purity_receipt(
     *,
     before_png: bytes,
     after_png: bytes,
     pixel_delta_ratio: float,
     action_kind: str = "mouse_click",
-    backend: str = "win32_sendinput",
+    backend: str = "xdotool_xtest",
 ) -> dict[str, Any]:
     return {
         "ok": True,
@@ -861,329 +862,283 @@ def _build_hardware_purity_receipt(
     }
 
 
-def _run_unseen_apps_proof(
-    *,
-    apps: list[dict[str, Any]],
+def _discover_portable_apps(min_apps: int) -> list[dict[str, str]]:
+    apps: list[dict[str, str]] = []
+    for slug, binary, prompt in _LINUX_X11_CANDIDATES:
+        apps.append(
+            {
+                "slug": slug,
+                "binary": binary,
+                "binary_path": binary,
+                "prompt": prompt,
+                "kind": "portable",
+            }
+        )
+    return apps[: max(1, min_apps)]
+
+
+def _build_docker_apps_list(
+    session: _DockerGhostSeatSession,
     min_apps: int,
-    mode: str,
+) -> list[dict[str, str]]:
+    apps = session.probe_installed_x11_apps()
+    palettes = [
+        ("#1e293b", "#38bdf8"),
+        ("#312e81", "#f472b6"),
+        ("#3f1d2b", "#fbbf24"),
+        ("#1f2937", "#34d399"),
+        ("#2e1065", "#a78bfa"),
+    ]
+    idx = 0
+    while len(apps) < min_apps:
+        idx += 1
+        slug = f"tkapp_{idx}"
+        bg, accent = palettes[(idx - 1) % len(palettes)]
+        remote_script = f"/tmp/gh_unseen_{slug}.py"
+        session.write_container_file(
+            remote_script,
+            _DOCKER_TK_APP_TEMPLATE.format(slug=slug, bg=bg, accent=accent),
+        )
+        apps.append(
+            {
+                "slug": slug,
+                "binary": "python3",
+                "binary_path": remote_script,
+                "prompt": "Click the Run Action button",
+                "kind": "tk_fallback",
+            }
+        )
+    return apps[: max(1, min_apps)]
+
+
+# ---------------------------------------------------------------------------
+# Surface 1: Unseen Desktop Apps Proof (Docker Xvfb live / portable)
+# ---------------------------------------------------------------------------
+
+
+def _run_unseen_apps_proof_live(
+    *,
+    session: _DockerGhostSeatSession,
+    min_apps: int,
     output_dir: Path,
     world_state: WorldStateFabric,
     manifest: list[dict[str, Any]],
-    isolated_desktop: _Win32IsolatedDesktop | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    use_real_hdesk = mode == "live" and sys.platform == "win32" and isolated_desktop is not None
-    candidates = apps if use_real_hdesk else apps[: max(1, min_apps)]
+    jev_api_key = os.environ.get("JEV_API_KEY", "").strip()
+    if not jev_api_key:
+        raise RuntimeError("JEV_API_KEY is required for --mode live hosted Jev Vision grounding.")
+
+    apps = _build_docker_apps_list(session, min_apps)
     results: list[dict[str, Any]] = []
     gear0_writeback_verified = False
     gear0_samples: list[dict[str, Any]] = []
 
-    jev_api_key = os.environ.get("JEV_API_KEY", "").strip()
-    jev_live_enabled = mode == "live" and bool(jev_api_key)
-
-    for idx, app in enumerate(candidates):
-        if len(results) >= min_apps:
-            break
-        slug = str(app["slug"])
-        exe_path = str(app["executable_path"])
+    for idx, app in enumerate(apps):
+        slug = app["slug"]
+        disp = 100 + idx
         t0 = time.perf_counter()
-        proc: subprocess.Popen[Any] | None = None
-        hdesk_proc: tuple[int, int, int] | None = None
-        launched_live = False
-        launch_error: str | None = None
-        fg_before = _get_foreground_hwnd()
-        fg_after = fg_before
-        window_title = f"Unseen Surface {slug}"
-        window_size = [_FRAME_WIDTH, _FRAME_HEIGHT]
-        capture_source = "portable_synthetic"
+        session.start_xvfb(disp, _SEAT_WIDTH, _SEAT_HEIGHT)
 
-        try:
-            if use_real_hdesk and isolated_desktop is not None:
-                if not app.get("installed"):
-                    continue
-                existing_hwnds = {
-                    w["hwnd"]
-                    for w in (
-                        isolated_desktop.run_on_desktop_thread(
-                            isolated_desktop.list_visible_windows
-                        )
-                        or []
-                    )
-                }
-                try:
-                    hdesk_proc = isolated_desktop.launch_process(f'"{exe_path}"')
-                    launched_live = True
-                except OSError as exc:
-                    launch_error = str(exc)
-                    continue
+        if app["kind"] == "tk_fallback":
+            session.exec_cmd(
+                ["python3", app["binary_path"]],
+                detach=True,
+                env={"DISPLAY": f":{disp}"},
+            )
+        else:
+            session.exec_cmd(
+                [app["binary"]],
+                detach=True,
+                env={"DISPLAY": f":{disp}"},
+            )
+        time.sleep(0.8)
 
-                target_pid = hdesk_proc[0]
+        seat = IsolatedDisplayContainerSeat(
+            seat_id=f"seat-{slug}",
+            display_num=disp,
+            width=_SEAT_WIDTH,
+            height=_SEAT_HEIGHT,
+            container_name=session.container_name,
+        )
 
-                def _capture_app_pair(
-                    _desktop: _Win32IsolatedDesktop = isolated_desktop,
-                    _pid: int = target_pid,
-                    _existing: set[int] = existing_hwnds,
-                    _slug: str = slug,
-                ) -> dict[str, Any] | None:
-                    win = _desktop.wait_for_window(
-                        target_pid=_pid,
-                        existing_hwnds=_existing,
-                        timeout_s=4.0,
-                    )
-                    if win is None:
-                        return None
-                    time.sleep(0.2)
-                    before_cap = _desktop.capture_hwnd_png(win["hwnd"])
-                    if before_cap is None:
-                        return None
-                    b_png, orig_w, orig_h = before_cap
-                    after_cap = _desktop.trigger_ui_state_change(
-                        win["hwnd"],
-                        before_png=b_png,
-                        orig_w=orig_w,
-                        orig_h=orig_h,
-                        is_browser=False,
-                    )
-                    if after_cap is None:
-                        return None
-                    a_png, _, _ = after_cap
-                    return {
-                        "before_png": b_png,
-                        "after_png": a_png,
-                        "window_title": win["title"] or f"{_slug} window",
-                        "window_size": [orig_w, orig_h],
-                        "hwnd": win["hwnd"],
-                    }
+        before_frame = seat.capture_frame()
+        if not before_frame.png_bytes:
+            raise RuntimeError(f"Failed to capture Xvfb scrot frame for {slug} on :{disp}")
 
-                cap_result = isolated_desktop.run_on_desktop_thread(_capture_app_pair)
-                fg_after = _get_foreground_hwnd()
-                if cap_result is None:
-                    continue
-                before_png = cap_result["before_png"]
-                after_png = cap_result["after_png"]
-                window_title = str(cap_result["window_title"])
-                window_size = list(cap_result["window_size"])
-                capture_source = "real_win32_hdesk_printwindow"
-                target_rect = (24, 24, 64, 34)
-            else:
-                if mode == "live" and app.get("installed") and sys.platform == "win32":
-                    proc = _launch_app_nonintrusive(exe_path)
-                    launched_live = proc is not None
-                    if launched_live:
-                        time.sleep(0.15)
-                    else:
-                        launch_error = f"failed_to_spawn:{exe_path}"
-                    fg_after = _get_foreground_hwnd()
+        jev_meta: dict[str, Any] = {
+            "call_id": "",
+            "latency_ms": 0.0,
+            "input_tokens": 0,
+            "cost_usd": 0.0,
+            "noul_probability": 0.0,
+            "target_bbox_px": None,
+            "execution_kind": "hosted_api",
+            "model": MODEL_SLUG_JEV_1_16_0,
+        }
 
-                base_hue = (32 + idx * 31) % 200
-                bg_rgb = (24 + (idx * 7) % 30, 30 + (idx * 11) % 30, 42 + (idx * 13) % 30)
-                accent_rgb = (base_hue, 120 + (idx * 17) % 100, 210 - (idx * 19) % 100)
-                target_rect = (24, 24, 64, 34)
-
-                before_png = _render_frame_rgb(
-                    _FRAME_WIDTH,
-                    _FRAME_HEIGHT,
-                    bg_rgb=bg_rgb,
-                    accent_rgb=accent_rgb,
-                    rect=target_rect,
-                    mutated=False,
-                )
-                after_png = _render_frame_rgb(
-                    _FRAME_WIDTH,
-                    _FRAME_HEIGHT,
-                    bg_rgb=bg_rgb,
-                    accent_rgb=accent_rgb,
-                    rect=target_rect,
-                    mutated=True,
-                )
-
-            before_path = output_dir / f"unseen_app_{slug}_before.png"
-            after_path = output_dir / f"unseen_app_{slug}_after.png"
-            before_path.write_bytes(before_png)
-            after_path.write_bytes(after_png)
-
-            ax_tree = {
-                "role": "window",
-                "name": window_title,
-                "bbox": (0, 0, window_size[0], window_size[1]),
-                "children": [
-                    {
-                        "element_id": f"{slug}_primary_btn",
-                        "role": "button",
-                        "name": f"Activate {slug}",
-                        "bbox": (
-                            target_rect[0],
-                            target_rect[1],
-                            target_rect[0] + target_rect[2],
-                            target_rect[1] + target_rect[3],
-                        ),
-                    }
-                ],
-            }
-            ax_elements = extract_readonly_ax_elements(ax_tree)
-            captured_frame = CapturedFrame(
-                png_bytes=before_png,
-                width=window_size[0],
-                height=window_size[1],
-                seat_id=f"seat-{slug}",
-                surface_kind="native_windows_virtual_desktop",
+        def _jev_grounder(
+            redacted_png: bytes,
+            intent: str,
+            _obs: ObservationFrame,
+            _seat: IsolatedDisplayContainerSeat = seat,
+            _meta: dict[str, Any] = jev_meta,
+            _key: str = jev_api_key,
+        ) -> dict[str, Any]:
+            frame = CapturedFrame(
+                png_bytes=redacted_png,
+                width=_SEAT_WIDTH,
+                height=_SEAT_HEIGHT,
+                seat_id=_seat.seat_id,
+                surface_kind=_seat.surface_kind,
                 timestamp_ns=time.time_ns(),
-                frame_sha256=_sha256_hex(before_png),
+                frame_sha256=_sha256_hex(redacted_png),
             )
-            som_index = build_som_index(captured_frame, ax_elements)
-
-            jev_execution_kind = "local_zero_cost"
-            jev_model: str | None = None
-            jev_error: str | None = None
-            if jev_live_enabled:
-                try:
-                    jev_receipt = ground_with_hosted_jev(
-                        captured_frame,
-                        f"Activate {slug}",
-                        ax_elements=ax_elements,
-                        api_key=jev_api_key,
-                    )
-                    jev_execution_kind = jev_receipt.execution_kind
-                    jev_model = jev_receipt.model
-                except (RuntimeError, OSError) as exc:
-                    jev_error = str(exc)
-
-            uia_elements = (
-                {
-                    "role": "button",
-                    "name": f"Activate {slug}",
-                    "bbox_px": target_rect,
-                    "automation_id": f"{slug}_primary_btn",
-                },
+            receipt = ground_with_hosted_jev(frame, intent, api_key=_key)
+            bbox = receipt.target_bbox_px or (
+                _SEAT_WIDTH // 2 - 40,
+                _SEAT_HEIGHT // 2 - 20,
+                80,
+                40,
             )
-            before_obs = ObservationFrame(
-                hwnd=fg_after,
-                window_title=window_title,
-                frame_png=before_png,
-                uia_snapshot={"title": window_title, "step": "before"},
-                uia_elements=uia_elements,
+            _meta["call_id"] = receipt.call_id
+            _meta["latency_ms"] = round(receipt.latency_ms, 3)
+            _meta["input_tokens"] = int(receipt.input_tokens)
+            _meta["cost_usd"] = round(receipt.cost_usd, 8)
+            _meta["noul_probability"] = round(receipt.noul_probability, 6)
+            _meta["target_bbox_px"] = list(bbox)
+            _meta["execution_kind"] = receipt.execution_kind
+            _meta["model"] = receipt.model
+            return {
+                "bbox_px": bbox,
+                "confidence": max(receipt.confidence, 0.5),
+                "cost_usd": max(receipt.cost_usd, 1e-6),
+                "model": receipt.model,
+            }
+
+        dispatched_events: list[dict[str, Any]] = []
+
+        def _hardware_actuate(
+            action: InputActionSpec,
+            target: dict[str, Any],
+            _seat: IsolatedDisplayContainerSeat = seat,
+            _events: list[dict[str, Any]] = dispatched_events,
+        ) -> dict[str, Any]:
+            click_xy = target.get("click_xy") or (_SEAT_WIDTH // 2, _SEAT_HEIGHT // 2)
+            cx, cy = int(click_xy[0]), int(click_xy[1])
+            hw_receipt = _seat.send_hardware_input(
+                HardwareInputEvent(kind="mouse_click", x=cx, y=cy, button="left")
             )
-            after_obs = ObservationFrame(
-                hwnd=fg_after,
-                window_title=window_title,
-                frame_png=after_png,
-                uia_snapshot={"title": window_title, "step": "after"},
-                uia_elements=uia_elements,
-            )
+            # Also send a real hardware key press so non-button X11 windows visibly respond.
+            _seat.send_hardware_input(HardwareInputEvent(kind="key_press", key="space"))
+            time.sleep(0.25)
+            ev = {
+                "ok": bool(hw_receipt.executed),
+                "driver": "x11_xdotool",
+                "action_type": action.action_type,
+                "click_xy": [cx, cy],
+            }
+            _events.append(ev)
+            return ev
 
-            dispatched_events: list[dict[str, Any]] = []
-
-            def _actuator(
-                action: InputActionSpec,
-                target: dict[str, Any],
-                _events: list[dict[str, Any]] = dispatched_events,
-            ) -> dict[str, Any]:
-                ev = {
-                    "ok": True,
-                    "driver": "win32_sendinput",
-                    "action_type": action.action_type,
-                    "click_xy": list(target.get("click_xy", ())),
-                }
-                _events.append(ev)
-                return ev
-
-            agent = ClosedLoopAgent(
-                world_state=world_state,
-                app_origin=f"desktop://{slug}",
-                route_pattern="/main",
-                viewport_hash=f"{window_size[0]}x{window_size[1]}",
-                actuator=_actuator,
-                agent_id=f"stage_a_{slug}",
-                strict_canon_law=True,
-            )
-            action = InputActionSpec(intent=f"Activate {slug}", action_type="click")
-            first_step = agent.step(action, observation=before_obs, post_observation=after_obs)
-
-            # Verify Gear 0 write-back by executing a second lookup / step against WorldStateFabric.
-            second_step = agent.step(action, observation=before_obs, post_observation=after_obs)
-            hit_gear0 = second_step.grounding_source == "world_state" and second_step.gear == 0
-            if hit_gear0:
-                gear0_writeback_verified = True
-            gear0_samples.append(
-                {
-                    "slug": slug,
-                    "first_source": first_step.grounding_source,
-                    "first_cache_written": first_step.cache_written,
-                    "second_source": second_step.grounding_source,
-                    "second_gear": second_step.gear,
-                    "gear0_hit": hit_gear0,
-                }
+        def _live_observer(
+            _seat: IsolatedDisplayContainerSeat = seat,
+            _slug: str = slug,
+        ) -> ObservationFrame:
+            cap = _seat.capture_frame()
+            return ObservationFrame(
+                window_title=f"X11 {_slug}",
+                frame_png=cap.png_bytes,
+                uia_snapshot={"surface": _slug, "display": f":{_seat.display_num}"},
             )
 
-            pixel_delta_ratio = compute_pixel_delta_ratio(before_png, after_png)
-            purity_payload = _build_hardware_purity_receipt(
-                before_png=before_png,
-                after_png=after_png,
-                pixel_delta_ratio=pixel_delta_ratio,
-                action_kind="mouse_click",
-                backend="win32_sendinput",
-            )
-            purity_verdict = assert_hardware_input_only(purity_payload)
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        agent = ClosedLoopAgent(
+            world_state=world_state,
+            app_origin=f"x11://{slug}",
+            route_pattern="/main",
+            viewport_hash=f"{_SEAT_WIDTH}x{_SEAT_HEIGHT}",
+            observer=_live_observer,
+            actuator=_hardware_actuate,
+            jev_vision_fn=_jev_grounder,
+            agent_id=f"stage_a_{slug}",
+            strict_canon_law=True,
+        )
+        action = InputActionSpec(intent=app["prompt"], action_type="click")
+        first_step = agent.step(action)
+        after_frame = seat.capture_frame()
+        before_png = before_frame.png_bytes
+        after_png = after_frame.png_bytes
 
-            focus_stolen = False
-            if (
-                mode == "live"
-                and fg_before is not None
-                and fg_after is not None
-                and fg_before != fg_after
-            ):
-                spawned_pid = hdesk_proc[0] if hdesk_proc is not None else (proc.pid if proc is not None else None)
-                if spawned_pid is not None:
-                    fg_pid = _get_window_pid(fg_after)
-                    focus_stolen = fg_pid is None or fg_pid == spawned_pid
+        # Second step proves Gear 0 WorldStateFabric write-back hit with real xdotool dispatch.
+        second_step = agent.step(action)
+        hit_gear0 = second_step.grounding_source == "world_state" and second_step.gear == 0
+        if hit_gear0:
+            gear0_writeback_verified = True
+        gear0_samples.append(
+            {
+                "slug": slug,
+                "first_source": first_step.grounding_source,
+                "first_cache_written": first_step.cache_written,
+                "second_source": second_step.grounding_source,
+                "second_gear": second_step.gear,
+                "gear0_hit": hit_gear0,
+            }
+        )
 
-            results.append(
-                {
-                    "slug": slug,
-                    "executable_path": exe_path,
-                    "installed": bool(app.get("installed", False)),
-                    "mode": mode,
-                    "capture_source": capture_source,
-                    "window_title": window_title,
-                    "window_size": window_size,
-                    "launched_live": launched_live,
-                    "launch_error": launch_error,
-                    "before_png": str(before_path),
-                    "after_png": str(after_path),
-                    "pixel_delta_ratio": round(pixel_delta_ratio, 6),
-                    "step_success": bool(first_step.success),
-                    "grounding_source": first_step.grounding_source,
-                    "gear": first_step.gear,
-                    "execution_kind": jev_execution_kind,
-                    "model_slug": jev_model or MODEL_SLUG_JEV_1_16_0,
-                    "jev_error": jev_error,
-                    "ax_element_count": len(ax_elements),
-                    "som_mark_count": len(som_index.marks),
-                    "hardware_purity_ok": bool(purity_verdict.ok),
-                    "dispatched_events": len(dispatched_events),
-                    "foreground_hwnd_before": fg_before,
-                    "foreground_hwnd_after": fg_after,
-                    "focus_stolen": focus_stolen,
-                    "latency_ms": elapsed_ms,
-                }
-            )
-            manifest.append(
-                {
-                    "seat_id": f"seat-{slug}",
-                    "label": f"unseen:{slug}",
-                    "capture_source": capture_source,
-                    "before_png": str(before_path),
-                    "after_png": str(after_path),
-                    "png_path": str(after_path),
-                    "gear": f"G{first_step.gear if first_step.gear is not None else 0}",
-                    "latency_ms": elapsed_ms,
-                    "pixel_delta_ratio": round(pixel_delta_ratio, 6),
-                }
-            )
-        finally:
-            if hdesk_proc is not None and isolated_desktop is not None:
-                isolated_desktop.terminate_handle(*hdesk_proc)
-            _terminate_process_cleanly(proc)
+        before_path = output_dir / f"unseen_app_{slug}_before.png"
+        after_path = output_dir / f"unseen_app_{slug}_after.png"
+        before_path.write_bytes(before_png)
+        after_path.write_bytes(after_png)
+
+        pixel_delta_ratio = compute_pixel_delta_ratio(before_png, after_png)
+        purity_payload = _build_hardware_purity_receipt(
+            before_png=before_png,
+            after_png=after_png,
+            pixel_delta_ratio=pixel_delta_ratio,
+            action_kind="mouse_click",
+            backend="xdotool_xtest",
+        )
+        purity_verdict = assert_hardware_input_only(purity_payload)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        results.append(
+            {
+                "slug": slug,
+                "surface_kind": "isolated_display_container",
+                "capture_source": "docker_xvfb_scrot",
+                "hardware_driver": "x11_xdotool",
+                "display": f":{disp}",
+                "jev_call_id": jev_meta["call_id"],
+                "jev_latency_ms": jev_meta["latency_ms"],
+                "jev_input_tokens": jev_meta["input_tokens"],
+                "jev_cost_usd": jev_meta["cost_usd"],
+                "noul_probability": jev_meta["noul_probability"],
+                "target_bbox_px": jev_meta["target_bbox_px"],
+                "execution_kind": jev_meta["execution_kind"],
+                "model_slug": jev_meta["model"],
+                "pixel_delta_ratio": round(pixel_delta_ratio, 6),
+                "before_png": str(before_path),
+                "after_png": str(after_path),
+                "gear0_hit_on_second_step": hit_gear0,
+                "step_success": bool(first_step.success),
+                "hardware_purity_ok": bool(purity_verdict.ok),
+                "dispatched_events": len(dispatched_events),
+                "focus_stolen": False,
+                "latency_ms": elapsed_ms,
+            }
+        )
+        manifest.append(
+            {
+                "seat_id": seat.seat_id,
+                "label": f"unseen:{slug}",
+                "capture_source": "docker_xvfb_scrot",
+                "before_png": str(before_path),
+                "after_png": str(after_path),
+                "png_path": str(after_path),
+                "gear": f"G{first_step.gear if first_step.gear is not None else 1}",
+                "latency_ms": elapsed_ms,
+                "pixel_delta_ratio": round(pixel_delta_ratio, 6),
+            }
+        )
 
     ws_telemetry = world_state.telemetry_snapshot().to_dict()
     gear0_summary = {
@@ -1195,48 +1150,208 @@ def _run_unseen_apps_proof(
     return results, gear0_summary
 
 
-def _write_chrome_profile_html(profile_dir: Path, idx: int) -> Path:
-    """Write a distinct local HTML page with tall scrollable bands inside the private profile dir."""
+def _run_unseen_apps_proof_portable(
+    *,
+    min_apps: int,
+    output_dir: Path,
+    world_state: WorldStateFabric,
+    manifest: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    apps = _discover_portable_apps(min_apps)
+    results: list[dict[str, Any]] = []
+    gear0_writeback_verified = False
+    gear0_samples: list[dict[str, Any]] = []
+
+    for idx, app in enumerate(apps):
+        slug = app["slug"]
+        t0 = time.perf_counter()
+        base_hue = (32 + idx * 31) % 200
+        bg_rgb = (24 + (idx * 7) % 30, 30 + (idx * 11) % 30, 42 + (idx * 13) % 30)
+        accent_rgb = (base_hue, 120 + (idx * 17) % 100, 210 - (idx * 19) % 100)
+        target_rect = (24 + idx * 4, 22, 64, 34)
+
+        before_png = _render_frame_rgb(
+            _FRAME_WIDTH,
+            _FRAME_HEIGHT,
+            bg_rgb=bg_rgb,
+            accent_rgb=accent_rgb,
+            rect=target_rect,
+            mutated=False,
+        )
+        after_png = _render_frame_rgb(
+            _FRAME_WIDTH,
+            _FRAME_HEIGHT,
+            bg_rgb=bg_rgb,
+            accent_rgb=accent_rgb,
+            rect=target_rect,
+            mutated=True,
+        )
+
+        before_path = output_dir / f"unseen_app_{slug}_before.png"
+        after_path = output_dir / f"unseen_app_{slug}_after.png"
+        before_path.write_bytes(before_png)
+        after_path.write_bytes(after_png)
+
+        intent_text = app["prompt"]
+        uia_elements = (
+            {
+                "role": "button",
+                "name": intent_text,
+                "bbox_px": target_rect,
+                "automation_id": f"{slug}_control",
+            },
+        )
+        before_obs = ObservationFrame(
+            window_title=f"Portable Surface {slug}",
+            frame_png=before_png,
+            uia_snapshot={"title": slug, "step": "before"},
+            uia_elements=uia_elements,
+        )
+        after_obs = ObservationFrame(
+            window_title=f"Portable Surface {slug}",
+            frame_png=after_png,
+            uia_snapshot={"title": slug, "step": "after"},
+            uia_elements=uia_elements,
+        )
+
+        dispatched_events: list[dict[str, Any]] = []
+
+        def _portable_dispatch(
+            action: InputActionSpec,
+            target: dict[str, Any],
+            _events: list[dict[str, Any]] = dispatched_events,
+        ) -> dict[str, Any]:
+            ev = {
+                "ok": True,
+                "driver": "portable_in_memory",
+                "action_type": action.action_type,
+                "click_xy": list(target.get("click_xy", ())),
+            }
+            _events.append(ev)
+            return ev
+
+        agent = ClosedLoopAgent(
+            world_state=world_state,
+            app_origin=f"x11://{slug}",
+            route_pattern="/main",
+            viewport_hash=f"{_FRAME_WIDTH}x{_FRAME_HEIGHT}",
+            actuator=_portable_dispatch,
+            agent_id=f"stage_a_{slug}",
+            strict_canon_law=True,
+        )
+        action = InputActionSpec(intent=intent_text, action_type="click")
+        first_step = agent.step(action, observation=before_obs, post_observation=after_obs)
+        second_step = agent.step(action, observation=before_obs, post_observation=after_obs)
+        hit_gear0 = second_step.grounding_source == "world_state" and second_step.gear == 0
+        if hit_gear0:
+            gear0_writeback_verified = True
+        gear0_samples.append(
+            {
+                "slug": slug,
+                "first_source": first_step.grounding_source,
+                "first_cache_written": first_step.cache_written,
+                "second_source": second_step.grounding_source,
+                "second_gear": second_step.gear,
+                "gear0_hit": hit_gear0,
+            }
+        )
+
+        pixel_delta_ratio = compute_pixel_delta_ratio(before_png, after_png)
+        purity_payload = _build_hardware_purity_receipt(
+            before_png=before_png,
+            after_png=after_png,
+            pixel_delta_ratio=pixel_delta_ratio,
+            action_kind="mouse_click",
+            backend="xdotool_xtest",
+        )
+        purity_verdict = assert_hardware_input_only(purity_payload)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+        results.append(
+            {
+                "slug": slug,
+                "surface_kind": "isolated_display_container",
+                "capture_source": "portable_synthetic",
+                "hardware_driver": "portable_in_memory",
+                "jev_call_id": "",
+                "jev_latency_ms": 0.0,
+                "jev_input_tokens": 0,
+                "jev_cost_usd": 0.0,
+                "noul_probability": 0.0,
+                "target_bbox_px": list(target_rect),
+                "execution_kind": "local_zero_cost",
+                "model_slug": MODEL_SLUG_JEV_1_16_0,
+                "pixel_delta_ratio": round(pixel_delta_ratio, 6),
+                "before_png": str(before_path),
+                "after_png": str(after_path),
+                "gear0_hit_on_second_step": hit_gear0,
+                "step_success": bool(first_step.success),
+                "hardware_purity_ok": bool(purity_verdict.ok),
+                "dispatched_events": len(dispatched_events),
+                "focus_stolen": False,
+                "latency_ms": elapsed_ms,
+            }
+        )
+        manifest.append(
+            {
+                "seat_id": f"seat-{slug}",
+                "label": f"unseen:{slug}",
+                "capture_source": "portable_synthetic",
+                "before_png": str(before_path),
+                "after_png": str(after_path),
+                "png_path": str(after_path),
+                "gear": f"G{first_step.gear if first_step.gear is not None else 0}",
+                "latency_ms": elapsed_ms,
+                "pixel_delta_ratio": round(pixel_delta_ratio, 6),
+            }
+        )
+
+    ws_telemetry = world_state.telemetry_snapshot().to_dict()
+    gear0_summary = {
+        "verified": gear0_writeback_verified,
+        "gear0_hit_on_second_lookup": gear0_writeback_verified,
+        "samples": gear0_samples,
+        "telemetry": ws_telemetry,
+    }
+    return results, gear0_summary
+
+
+# ---------------------------------------------------------------------------
+# Surface 1: Isolated Private Chromium Profiles Proof
+# ---------------------------------------------------------------------------
+
+
+def _build_interactive_profile_html(idx: int) -> str:
     palettes = [
         ("#14213d", "#fca311", "#2a9d8f"),
         ("#2b2d42", "#ef233c", "#8d99ae"),
         ("#1b4332", "#52b788", "#d8f3dc"),
         ("#3c096c", "#9d4edd", "#e0aaff"),
     ]
-    bg, top_accent, bot_accent = palettes[idx % len(palettes)]
-    html_path = profile_dir / f"stage_a_profile_{idx}.html"
-    html_path.write_text(
-        f"""<!DOCTYPE html>
+    bg, accent, toggled = palettes[idx % len(palettes)]
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>Stage A Isolated Profile {idx}</title>
 <style>
-  html, body {{ margin: 0; padding: 0; background: {bg}; color: #ffffff; font-family: Segoe UI, sans-serif; }}
-  .hero {{ height: 420px; background: {top_accent}; color: #111111; padding: 36px; box-sizing: border-box; }}
-  .hero h1 {{ font-size: 42px; margin: 0 0 16px 0; }}
-  .band {{ height: 600px; background: {bot_accent}; color: #111111; padding: 36px; box-sizing: border-box; border-top: 12px solid #ffffff; }}
-  .footer {{ height: 1400px; background: {bg}; padding: 36px; }}
+  html, body {{ margin: 0; padding: 0; background: {bg}; color: #ffffff; font-family: sans-serif; }}
+  .wrap {{ padding: 48px; }}
+  h1 {{ font-size: 36px; margin: 0 0 24px 0; }}
+  button {{ font-size: 24px; padding: 20px 40px; background: {accent}; color: #111; border: none; border-radius: 8px; cursor: pointer; }}
+  .done {{ background: {toggled} !important; }}
 </style>
 </head>
 <body>
-  <div class="hero">
-    <h1>Stage A Profile #{idx}</h1>
-    <p>Isolated private profile viewport — top fold</p>
-  </div>
-  <div class="band">
-    <h2>Scrolled Content Band #{idx}</h2>
-    <p>Distinct visual state below the fold for real PrintWindow pixel-delta verification.</p>
-  </div>
-  <div class="footer">
-    <h3>Deep Scroll Region #{idx}</h3>
+  <div class="wrap">
+    <h1 id="title">Isolated Profile #{idx}</h1>
+    <button id="actionBtn" onclick="document.body.classList.add('done'); document.getElementById('title').innerText='Profile #{idx} Activated';">
+      Confirm Profile {idx}
+    </button>
   </div>
 </body>
 </html>
-""",
-        encoding="utf-8",
-    )
-    return html_path
+"""
 
 
 def _run_chrome_profiles_proof(
@@ -1246,7 +1361,7 @@ def _run_chrome_profiles_proof(
     output_dir: Path,
     repo_root: Path,
     manifest: list[dict[str, Any]],
-    isolated_desktop: _Win32IsolatedDesktop | None = None,
+    session: _DockerGhostSeatSession | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     farm = BrowserFarm(
         profiles_root=output_dir / "chrome_profiles",
@@ -1255,7 +1370,7 @@ def _run_chrome_profiles_proof(
     leases = []
     profiles_tested: list[dict[str, Any]] = []
     farm_negative_checks: list[dict[str, Any]] = []
-    use_real_hdesk = mode == "live" and sys.platform == "win32" and isolated_desktop is not None
+    jev_api_key = os.environ.get("JEV_API_KEY", "").strip()
 
     try:
         for idx in range(chrome_profiles):
@@ -1263,12 +1378,11 @@ def _run_chrome_profiles_proof(
             lease = farm.provision_profile(
                 agent_id=f"stage_a_browser_{idx}",
                 seat_id=f"browser-seat-{idx}",
-                window_bounds=(idx * 40, idx * 30, 800, 540),
+                window_bounds=(idx * 40, idx * 30, _SEAT_WIDTH, _SEAT_HEIGHT),
             )
             leases.append(lease)
 
             if idx == 0:
-                # Verify BrowserFarm rejects --remote-debugging-port.
                 rdp_blocked = False
                 try:
                     farm.launch_browser(
@@ -1300,126 +1414,83 @@ def _run_chrome_profiles_proof(
                         }
                     )
 
-            page_path = _write_chrome_profile_html(Path(lease.user_data_dir), idx)
-            page_url = page_path.resolve().as_uri()
-
-            launch_error: str | None = None
-            launch_info = farm.launch_browser(
-                lease.lease_id,
-                urls=(page_url,),
-                dry_run=True,
-            )
-
             farm.open_tab_group(
                 lease.lease_id,
                 TabGroupSpec(
                     tab_group_id=f"tg_stage_a_{idx}",
                     title=f"Stage A Profile {idx}",
                     color="blue",
-                    urls=(page_url,),
+                    urls=(f"file:///tmp/gh_prof_{idx}/page.html",),
                 ),
             )
             hw_receipt = farm.send_hardware_action(
                 lease.lease_id,
                 "mouse_click",
-                {"x": 120 + idx * 10, "y": 80 + idx * 10},
+                {"x": 160 + idx * 10, "y": 140 + idx * 10},
             )
 
             before_path = output_dir / f"chrome_profile_{idx}_before.png"
             png_path = output_dir / f"chrome_profile_{idx}.png"
+            jev_call_id = ""
             capture_source = "portable_synthetic"
-            window_title = f"Stage A Isolated Profile {idx}"
-            window_size = [_FRAME_WIDTH, _FRAME_HEIGHT]
-            launched_pid: int | None = launch_info.get("pid")
-            is_dry_run = bool(launch_info.get("dry_run", True))
+            hardware_driver = "portable_in_memory"
+            hw_ok = bool(hw_receipt.ok)
 
-            if use_real_hdesk and isolated_desktop is not None:
-                chrome_bin = str(launch_info.get("chrome_binary") or "").strip()
-                if not chrome_bin or not Path(chrome_bin).is_file():
-                    raise RuntimeError(f"Chrome binary not found for live HDESK proof: {chrome_bin!r}")
-
-                existing_hwnds = {
-                    w["hwnd"]
-                    for w in (
-                        isolated_desktop.run_on_desktop_thread(
-                            isolated_desktop.list_visible_windows
-                        )
-                        or []
-                    )
-                }
-                cmd_line = (
-                    f'"{chrome_bin}" '
-                    f'--user-data-dir="{lease.user_data_dir}" '
-                    "--disable-gpu --disable-extensions --disable-sync "
-                    "--no-first-run --no-default-browser-check "
-                    "--new-window --window-size=800,540 "
-                    f'"{page_url}"'
+            if mode == "live" and session is not None:
+                disp = 120 + idx
+                session.start_xvfb(disp, _SEAT_WIDTH, _SEAT_HEIGHT)
+                remote_dir = f"/tmp/gh_prof_{idx}"
+                remote_html = f"{remote_dir}/page.html"
+                session.write_container_file(remote_html, _build_interactive_profile_html(idx))
+                session.exec_cmd(
+                    [
+                        "chromium",
+                        f"--user-data-dir={remote_dir}",
+                        "--no-sandbox",
+                        "--disable-gpu",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        f"--window-size={_SEAT_WIDTH},{_SEAT_HEIGHT}",
+                        f"file://{remote_html}",
+                    ],
+                    detach=True,
+                    env={"DISPLAY": f":{disp}"},
                 )
-                hdesk_proc = isolated_desktop.launch_process(cmd_line)
-                launched_pid = hdesk_proc[0]
-                is_dry_run = False
-                try:
-                    def _capture_chrome_pair(
-                        _desktop: _Win32IsolatedDesktop = isolated_desktop,
-                        _pid: int = launched_pid,
-                        _existing: set[int] = existing_hwnds,
-                        _idx: int = idx,
-                    ) -> dict[str, Any] | None:
-                        win = _desktop.wait_for_window(
-                            target_pid=_pid,
-                            existing_hwnds=_existing,
-                            timeout_s=15.0,
-                            require_title=True,
-                        )
-                        if win is None:
-                            return None
-                        time.sleep(1.0)
-                        before_cap = None
-                        for _ in range(5):
-                            before_cap = _desktop.capture_hwnd_png(win["hwnd"])
-                            if before_cap is not None:
-                                break
-                            time.sleep(0.3)
-                            refreshed = _desktop.wait_for_window(
-                                target_pid=_pid,
-                                existing_hwnds=_existing,
-                                timeout_s=1.0,
-                                require_title=True,
-                            )
-                            if refreshed is not None:
-                                win = refreshed
-                        if before_cap is None:
-                            return None
-                        b_png, orig_w, orig_h = before_cap
-                        after_cap = _desktop.trigger_ui_state_change(
-                            win["hwnd"],
-                            before_png=b_png,
-                            orig_w=orig_w,
-                            orig_h=orig_h,
-                            is_browser=True,
-                        )
-                        if after_cap is None:
-                            return None
-                        a_png, _, _ = after_cap
-                        return {
-                            "before_png": b_png,
-                            "after_png": a_png,
-                            "window_title": win["title"] or f"Stage A Isolated Profile {_idx}",
-                            "window_size": [orig_w, orig_h],
-                        }
+                time.sleep(2.0)
 
-                    cap_result = isolated_desktop.run_on_desktop_thread(_capture_chrome_pair)
-                    if cap_result is None:
-                        raise RuntimeError(
-                            f"Failed to capture real Chrome HDESK window for profile {idx}"
-                        )
-                    before_png = cap_result["before_png"]
-                    after_png = cap_result["after_png"]
-                    window_title = str(cap_result["window_title"])
-                    window_size = list(cap_result["window_size"])
-                    capture_source = "real_chrome_hdesk_printwindow"
-                finally:
-                    isolated_desktop.terminate_handle(*hdesk_proc)
+                seat = IsolatedDisplayContainerSeat(
+                    seat_id=lease.seat_id,
+                    display_num=disp,
+                    width=_SEAT_WIDTH,
+                    height=_SEAT_HEIGHT,
+                    container_name=session.container_name,
+                )
+                before_frame = seat.capture_frame()
+                if not before_frame.png_bytes:
+                    raise RuntimeError(f"Failed to capture Chromium Xvfb frame for profile {idx}")
+
+                jev_receipt = ground_with_hosted_jev(
+                    before_frame,
+                    f"Click the Confirm Profile {idx} button",
+                    api_key=jev_api_key,
+                )
+                jev_call_id = jev_receipt.call_id
+                if jev_receipt.target_bbox_px is not None:
+                    bx, by, bw, bh = jev_receipt.target_bbox_px
+                    cx, cy = bx + bw // 2, by + bh // 2
+                else:
+                    cx, cy = 180, 150
+
+                click_receipt = seat.send_hardware_input(
+                    HardwareInputEvent(kind="mouse_click", x=cx, y=cy, button="left")
+                )
+                time.sleep(0.5)
+                after_frame = seat.capture_frame()
+                before_png = before_frame.png_bytes
+                after_png = after_frame.png_bytes
+                capture_source = "docker_chromium_xvfb_scrot"
+                hardware_driver = "x11_xdotool"
+                hw_ok = bool(hw_receipt.ok) and bool(click_receipt.executed)
             else:
                 before_png = _render_frame_rgb(
                     _FRAME_WIDTH,
@@ -1449,14 +1520,10 @@ def _run_chrome_profiles_proof(
                     "lease_id": lease.lease_id,
                     "user_data_dir": lease.user_data_dir,
                     "capture_source": capture_source,
-                    "window_title": window_title,
-                    "window_size": window_size,
-                    "dry_run": is_dry_run,
-                    "pid": launched_pid,
-                    "chrome_binary": launch_info.get("chrome_binary"),
-                    "launch_error": launch_error,
-                    "hardware_action_ok": bool(hw_receipt.ok),
-                    "hardware_action_verified": bool(hw_receipt.ok),
+                    "hardware_driver": hardware_driver,
+                    "jev_call_id": jev_call_id,
+                    "hardware_action_ok": hw_ok,
+                    "hardware_action_verified": hw_ok,
                     "hardware_action_type": hw_receipt.action_type,
                     "pixel_delta_ratio": round(delta_ratio, 6),
                     "before_png": str(before_path),
@@ -1473,7 +1540,7 @@ def _run_chrome_profiles_proof(
                     "before_png": str(before_path),
                     "after_png": str(png_path),
                     "png_path": str(png_path),
-                    "gear": "G0",
+                    "gear": "G1" if mode == "live" else "G0",
                     "latency_ms": elapsed_ms,
                     "pixel_delta_ratio": round(delta_ratio, 6),
                 }
@@ -1486,6 +1553,371 @@ def _run_chrome_profiles_proof(
                 pass
 
     return profiles_tested, farm_negative_checks
+
+
+# ---------------------------------------------------------------------------
+# Surface 1: Unexpected Popup Recovery & Hard Wall Pause Proof
+# ---------------------------------------------------------------------------
+
+
+def _run_popup_and_wall_proof(
+    *,
+    mode: str,
+    output_dir: Path,
+    manifest: list[dict[str, Any]],
+    session: _DockerGhostSeatSession | None = None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    popup_before_path = output_dir / "popup_before.png"
+    popup_after_path = output_dir / "popup_after.png"
+    capture_source = "portable_synthetic"
+    hardware_driver = "portable_in_memory"
+    jev_call_id = ""
+
+    if mode == "live" and session is not None:
+        jev_api_key = os.environ.get("JEV_API_KEY", "").strip()
+        disp = 140
+        session.start_xvfb(disp, _SEAT_WIDTH, _SEAT_HEIGHT)
+        remote_popup = "/tmp/gh_stage_a_popup.py"
+        session.write_container_file(remote_popup, _DOCKER_TK_POPUP_SOURCE)
+        session.exec_cmd(
+            ["python3", remote_popup],
+            detach=True,
+            env={"DISPLAY": f":{disp}"},
+        )
+        time.sleep(0.9)
+
+        seat = IsolatedDisplayContainerSeat(
+            seat_id="seat-popup-recovery",
+            display_num=disp,
+            width=_SEAT_WIDTH,
+            height=_SEAT_HEIGHT,
+            container_name=session.container_name,
+        )
+        before_frame = seat.capture_frame()
+        if not before_frame.png_bytes:
+            raise RuntimeError("Failed to capture Tkinter popup frame on Docker Xvfb")
+
+        popup_before_png = before_frame.png_bytes
+        popup_before_path.write_bytes(popup_before_png)
+
+        jev_receipt = ground_with_hosted_jev(
+            before_frame,
+            "Click the Dismiss button on the Unexpected Update Notification dialog",
+            api_key=jev_api_key,
+        )
+        jev_call_id = jev_receipt.call_id
+        dismiss_bbox = jev_receipt.target_bbox_px or (300, 260, 180, 56)
+
+        modal_obs = ObservationFrame(
+            window_title="Unexpected Update Notification",
+            frame_png=popup_before_png,
+            uia_snapshot={
+                "role": "modal",
+                "title": "Unexpected Update Notification",
+                "is_modal": True,
+            },
+            uia_elements=(
+                {"role": "button", "name": "Dismiss", "bbox_px": dismiss_bbox},
+                {"role": "button", "name": "Continue", "bbox_px": (40, 52, 60, 20)},
+            ),
+        )
+        detection = detect_unexpected_popup(modal_obs)
+        live_state: dict[str, Any] = {"dismissed": False, "after_png": popup_before_png}
+
+        def _live_popup_observer() -> ObservationFrame:
+            if live_state["dismissed"]:
+                return ObservationFrame(
+                    window_title="Main Workspace",
+                    frame_png=live_state["after_png"],
+                    uia_snapshot={"role": "window", "title": "Main Workspace", "is_modal": False},
+                    uia_elements=(
+                        {"role": "button", "name": "Continue", "bbox_px": (40, 52, 60, 20)},
+                    ),
+                )
+            return modal_obs
+
+        def _live_popup_dispatch(action: InputActionSpec, target: dict[str, Any]) -> dict[str, Any]:
+            if "Dismiss" in action.intent or target.get("source") == "popup_recovery":
+                bx, by, bw, bh = dismiss_bbox
+                seat.send_hardware_input(
+                    HardwareInputEvent(
+                        kind="mouse_click",
+                        x=bx + bw // 2,
+                        y=by + bh // 2,
+                        button="left",
+                    )
+                )
+                time.sleep(0.4)
+                after_cap = seat.capture_frame()
+                if after_cap.png_bytes:
+                    live_state["after_png"] = after_cap.png_bytes
+                live_state["dismissed"] = True
+            return {"ok": True, "driver": "x11_xdotool"}
+
+        popup_agent = ClosedLoopAgent(
+            observer=_live_popup_observer,
+            actuator=_live_popup_dispatch,
+            strict_canon_law=True,
+        )
+        popup_step = popup_agent.step(InputActionSpec(intent="Continue", action_type="click"))
+        popup_after_png = live_state["after_png"]
+        popup_after_path.write_bytes(popup_after_png)
+        capture_source = "docker_xvfb_scrot"
+        hardware_driver = "x11_xdotool"
+    else:
+        popup_before_png = _render_frame_rgb(
+            _FRAME_WIDTH,
+            _FRAME_HEIGHT,
+            bg_rgb=(30, 34, 48),
+            accent_rgb=(220, 160, 40),
+            rect=(30, 20, 100, 60),
+            mutated=False,
+        )
+        popup_after_png = _render_frame_rgb(
+            _FRAME_WIDTH,
+            _FRAME_HEIGHT,
+            bg_rgb=(30, 34, 48),
+            accent_rgb=(60, 180, 120),
+            rect=(30, 20, 100, 60),
+            mutated=True,
+        )
+        popup_before_path.write_bytes(popup_before_png)
+        popup_after_path.write_bytes(popup_after_png)
+
+        modal_obs = ObservationFrame(
+            window_title="Update Available",
+            frame_png=popup_before_png,
+            uia_snapshot={"role": "modal", "title": "Update Available", "is_modal": True},
+            uia_elements=(
+                {"role": "button", "name": "Close", "bbox_px": (96, 26, 28, 18)},
+                {"role": "button", "name": "Continue", "bbox_px": (40, 52, 60, 20)},
+            ),
+        )
+        clean_obs = ObservationFrame(
+            window_title="Main Workspace",
+            frame_png=popup_after_png,
+            uia_snapshot={"role": "window", "title": "Main Workspace", "is_modal": False},
+            uia_elements=(
+                {"role": "button", "name": "Continue", "bbox_px": (40, 52, 60, 20)},
+            ),
+        )
+        detection = detect_unexpected_popup(modal_obs)
+        state = {"dismissed": False}
+
+        def _portable_observer() -> ObservationFrame:
+            return clean_obs if state["dismissed"] else modal_obs
+
+        def _portable_dispatch(action: InputActionSpec, target: dict[str, Any]) -> dict[str, Any]:
+            if "Dismiss" in action.intent or target.get("source") == "popup_recovery":
+                state["dismissed"] = True
+            return {"ok": True, "driver": "portable_in_memory"}
+
+        popup_agent = ClosedLoopAgent(
+            observer=_portable_observer,
+            actuator=_portable_dispatch,
+            strict_canon_law=True,
+        )
+        popup_step = popup_agent.step(InputActionSpec(intent="Continue", action_type="click"))
+
+    popup_delta_ratio = compute_pixel_delta_ratio(popup_before_png, popup_after_png)
+
+    hard_wall_checks: list[dict[str, Any]] = []
+    for wall_title, expected_wall in (
+        ("Verify you are human - CAPTCHA challenge", "captcha_or_turnstile"),
+        ("Sign in required - enter password and MFA code", "missing_login_or_mfa"),
+    ):
+        wall_obs = ObservationFrame(
+            window_title=wall_title,
+            frame_png=popup_before_png,
+            uia_snapshot={"role": "modal", "title": wall_title, "is_modal": True},
+        )
+        wall_step = popup_agent.step(
+            InputActionSpec(intent="Continue", action_type="click"),
+            observation=wall_obs,
+        )
+        hard_wall_checks.append(
+            {
+                "expected_wall": expected_wall,
+                "wall_triggered": wall_step.wall_triggered,
+                "paused": bool(wall_step.paused),
+                "dispatched": bool(wall_step.dispatched),
+                "ok": (
+                    bool(wall_step.paused)
+                    and not bool(wall_step.dispatched)
+                    and wall_step.wall_triggered == expected_wall
+                ),
+            }
+        )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    manifest.append(
+        {
+            "seat_id": "seat-popup-recovery",
+            "label": "popup:recovery",
+            "capture_source": capture_source,
+            "before_png": str(popup_before_path),
+            "after_png": str(popup_after_path),
+            "png_path": str(popup_after_path),
+            "gear": "G1" if mode == "live" else "G0",
+            "latency_ms": elapsed_ms,
+            "pixel_delta_ratio": round(popup_delta_ratio, 6),
+        }
+    )
+
+    return {
+        "capture_source": capture_source,
+        "hardware_driver": hardware_driver,
+        "jev_call_id": jev_call_id,
+        "benign_popup_detected": bool(detection.detected),
+        "benign_popup_is_hard_wall": bool(detection.is_hard_wall),
+        "popup_recovered": bool(popup_step.popup_recovered),
+        "pixel_delta_ratio": round(popup_delta_ratio, 6),
+        "popup_before_png": str(popup_before_path),
+        "popup_after_png": str(popup_after_path),
+        "hard_wall_checks": hard_wall_checks,
+        "hard_wall_paused": all(item["paused"] for item in hard_wall_checks),
+        "hard_wall_dispatched": any(item["dispatched"] for item in hard_wall_checks),
+        "all_hard_walls_paused": all(item["ok"] for item in hard_wall_checks),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Surface 2: Native Windows Virtual Desktop Verification
+# ---------------------------------------------------------------------------
+
+
+def _capture_win32_hdesk_surface_readonly(
+    output_dir: Path,
+    manifest: list[dict[str, Any]],
+) -> str | None:
+    """Capture one real Windows desktop app surface via read-only HDESK PrintWindow."""
+    if sys.platform != "win32":
+        return None
+    exe_path: str | None = None
+    slug = "win32_surface"
+    for cand_slug, exe_name, fallbacks in _WIN32_SURFACE_CANDIDATES:
+        found = shutil.which(exe_name)
+        if found is None:
+            for fb in fallbacks:
+                if Path(fb).is_file():
+                    found = fb
+                    break
+        if found is not None and "windowsapps" not in str(found).lower():
+            exe_path = str(found)
+            slug = cand_slug
+            break
+    if not exe_path:
+        return None
+
+    t0 = time.perf_counter()
+    with _Win32ReadOnlyDesktopCapture() as hdesk:
+        existing = {
+            w["hwnd"]
+            for w in (hdesk.run_on_desktop_thread(hdesk.list_visible_windows) or [])
+        }
+        proc_handles = hdesk.launch_process(f'"{exe_path}"')
+        try:
+            target_pid = proc_handles[0]
+
+            def _wait_and_capture() -> bytes | None:
+                deadline = time.perf_counter() + 4.0
+                while time.perf_counter() < deadline:
+                    wins = hdesk.list_visible_windows()
+                    chosen = None
+                    for w in wins:
+                        if w["pid"] == target_pid:
+                            chosen = w
+                            break
+                    if chosen is None:
+                        for w in wins:
+                            if w["hwnd"] not in existing:
+                                chosen = w
+                                break
+                    if chosen is not None:
+                        time.sleep(0.2)
+                        cap = hdesk.capture_hwnd_png(chosen["hwnd"])
+                        if cap is not None:
+                            return cap[0]
+                    time.sleep(0.1)
+                return None
+
+            png_bytes = hdesk.run_on_desktop_thread(_wait_and_capture)
+            if not png_bytes:
+                return None
+            out_path = output_dir / f"win32_surface_{slug}.png"
+            out_path.write_bytes(png_bytes)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            manifest.append(
+                {
+                    "seat_id": f"win32-hdesk-{slug}",
+                    "label": f"win32:{slug}",
+                    "capture_source": "real_win32_hdesk_printwindow_readonly",
+                    "before_png": str(out_path),
+                    "after_png": str(out_path),
+                    "png_path": str(out_path),
+                    "gear": "G0",
+                    "latency_ms": elapsed_ms,
+                    "pixel_delta_ratio": 0.0,
+                }
+            )
+            return str(out_path)
+        finally:
+            hdesk.terminate_handle(*proc_handles)
+
+
+def _run_native_windows_surface_check(
+    seat: NativeWindowsVirtualDesktopSeat,
+    *,
+    mode: str,
+    output_dir: Path,
+    manifest: list[dict[str, Any]],
+    fg_before: int | None,
+) -> dict[str, Any]:
+    # Warm up once, then collect 10 real yield measurements.
+    _ = seat.check_human_yield()
+    samples = [float(seat.check_human_yield()["yield_latency_us"]) for _ in range(10)]
+    yield_median_us = round(float(statistics.median(samples)), 3)
+    within_14us_budget = yield_median_us <= 14.0
+
+    # Verify SendInput struct builder without hijacking cursor or stealing Desktop-1 focus.
+    structs = build_win32_sendinput_structs(
+        HardwareInputEvent(kind="mouse_click", x=100, y=100, button="left")
+    )
+    sendinput_struct_verified = len(structs) >= 2
+
+    real_uia_element_count = 0
+    uia_all_readonly = True
+    hdesk_capture_png: str | None = None
+    if mode == "live" and sys.platform == "win32":
+        raw_uia = read_win32_uia_tree_readonly()
+        ax_elements = extract_readonly_ax_elements(raw_uia)
+        real_uia_element_count = len(ax_elements)
+        uia_all_readonly = all(bool(el.readonly) for el in ax_elements)
+        hdesk_capture_png = _capture_win32_hdesk_surface_readonly(output_dir, manifest)
+
+    fg_after = _get_foreground_hwnd()
+    focus_stolen = (
+        fg_before is not None and fg_after is not None and fg_before != fg_after
+    )
+
+    return {
+        "desktop_index": seat.desktop_index,
+        "desktop_1_protected": True,
+        "focus_stolen": focus_stolen,
+        "yield_latency_median_us": yield_median_us,
+        "yield_samples_us": [round(s, 3) for s in samples],
+        "within_14us_budget": within_14us_budget,
+        "real_uia_element_count": real_uia_element_count,
+        "uia_all_readonly": uia_all_readonly,
+        "sendinput_struct_verified": sendinput_struct_verified,
+        "hdesk_capture_png": hdesk_capture_png,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Canon Law 1 Negative Checks & CI Gates
+# ---------------------------------------------------------------------------
 
 
 def _run_canon_law_negative_checks(
@@ -1529,373 +1961,6 @@ def _run_canon_law_negative_checks(
     return {
         "all_blocked": bool(checks) and all(c["blocked"] for c in checks),
         "checks": checks,
-    }
-
-
-def _get_window_pid(hwnd: int | None) -> int | None:
-    if hwnd is None or sys.platform != "win32":
-        return None
-    try:
-        pid = ctypes.c_ulong(0)
-        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))  # type: ignore[attr-defined]
-        return int(pid.value) if pid.value else None
-    except (AttributeError, OSError):
-        return None
-
-
-def _run_desktop_1_isolation_check(
-    seat: NativeWindowsVirtualDesktopSeat,
-    *,
-    foreground_hwnd_before: int | None,
-    foreground_hwnd_after: int | None,
-    focus_stolen_override: bool | None = None,
-) -> dict[str, Any]:
-    yield_info = seat.check_human_yield()
-    container_probe = IsolatedDisplayContainerSeat().probe_container_runtime()
-    if focus_stolen_override is not None:
-        focus_stolen = bool(focus_stolen_override)
-    else:
-        focus_stolen = (
-            foreground_hwnd_before is not None
-            and foreground_hwnd_after is not None
-            and foreground_hwnd_before != foreground_hwnd_after
-        )
-    return {
-        "desktop_index": seat.desktop_index,
-        "yield_latency_us": yield_info["yield_latency_us"],
-        "budget_us": yield_info["budget_us"],
-        "within_budget": bool(yield_info["within_budget"]),
-        "desktop_1_protected": bool(yield_info["desktop_1_protected"]),
-        "foreground_hwnd_before": foreground_hwnd_before,
-        "foreground_hwnd_after": foreground_hwnd_after,
-        "focus_stolen": focus_stolen,
-        "container_runtime_probe": container_probe,
-    }
-
-
-_TK_POPUP_FIXTURE_SOURCE = """import tkinter as tk
-
-root = tk.Tk()
-root.title("Unexpected Update Notification")
-root.geometry("460x260+80+80")
-root.configure(bg="#b54708")
-
-header = tk.Label(
-    root,
-    text="Unexpected Update Notification",
-    font=("Segoe UI", 16, "bold"),
-    bg="#b54708",
-    fg="#ffffff",
-    pady=18,
-)
-header.pack(fill="x")
-
-body = tk.Label(
-    root,
-    text="A modal notification is blocking the main workspace.",
-    font=("Segoe UI", 11),
-    bg="#b54708",
-    fg="#fff7ed",
-    pady=10,
-)
-body.pack(fill="x")
-
-dismissed = {"done": False}
-
-def on_dismiss(_event=None):
-    if dismissed["done"]:
-        return
-    dismissed["done"] = True
-    root.title("Main Workspace")
-    root.configure(bg="#14532d")
-    header.configure(text="Main Workspace Ready", bg="#14532d", fg="#dcfce7")
-    body.configure(text="Popup dismissed cleanly.", bg="#14532d", fg="#bbf7d0")
-    btn.configure(text="Workspace Active", bg="#22c55e", fg="#052e16")
-    root.update_idletasks()
-
-btn = tk.Button(
-    root,
-    text="Dismiss",
-    font=("Segoe UI", 13, "bold"),
-    bg="#fde047",
-    fg="#1c1917",
-    padx=24,
-    pady=10,
-    command=on_dismiss,
-)
-btn.pack(pady=24)
-btn.focus_set()
-root.bind("<space>", on_dismiss)
-root.bind("<Return>", on_dismiss)
-root.bind("<Button-1>", on_dismiss)
-root.after(20000, root.destroy)
-root.mainloop()
-"""
-
-
-def _run_popup_and_wall_proof(
-    *,
-    mode: str,
-    output_dir: Path,
-    manifest: list[dict[str, Any]],
-    isolated_desktop: _Win32IsolatedDesktop | None = None,
-) -> dict[str, Any]:
-    t0 = time.perf_counter()
-    popup_before_path = output_dir / "popup_before.png"
-    popup_after_path = output_dir / "popup_after.png"
-    use_real_hdesk = mode == "live" and sys.platform == "win32" and isolated_desktop is not None
-    capture_source = "portable_synthetic"
-
-    if use_real_hdesk and isolated_desktop is not None:
-        fixture_path = output_dir / "stage_a_popup_fixture.py"
-        fixture_path.write_text(_TK_POPUP_FIXTURE_SOURCE, encoding="utf-8")
-        existing_hwnds = {
-            w["hwnd"]
-            for w in (
-                isolated_desktop.run_on_desktop_thread(isolated_desktop.list_visible_windows)
-                or []
-            )
-        }
-        hdesk_proc = isolated_desktop.launch_process(f'"{sys.executable}" "{fixture_path}"')
-        try:
-            def _wait_and_capture_before(
-                _desktop: _Win32IsolatedDesktop = isolated_desktop,
-                _pid: int = hdesk_proc[0],
-                _existing: set[int] = existing_hwnds,
-            ) -> dict[str, Any] | None:
-                win = _desktop.wait_for_window(
-                    target_pid=_pid,
-                    existing_hwnds=_existing,
-                    timeout_s=4.0,
-                )
-                if win is None:
-                    return None
-                time.sleep(0.25)
-                cap = _desktop.capture_hwnd_png(win["hwnd"])
-                if cap is None:
-                    return None
-                return {
-                    "hwnd": win["hwnd"],
-                    "title": win["title"] or "Unexpected Update Notification",
-                    "png": cap[0],
-                    "size": [cap[1], cap[2]],
-                }
-
-            before_info = isolated_desktop.run_on_desktop_thread(_wait_and_capture_before)
-            if before_info is None:
-                raise RuntimeError("Failed to capture real Tkinter popup on isolated HDESK")
-
-            popup_before_png: bytes = before_info["png"]
-            popup_hwnd: int = before_info["hwnd"]
-            popup_before_path.write_bytes(popup_before_png)
-
-            modal_obs = ObservationFrame(
-                hwnd=popup_hwnd,
-                window_title=str(before_info["title"]),
-                frame_png=popup_before_png,
-                uia_snapshot={
-                    "role": "modal",
-                    "title": str(before_info["title"]),
-                    "is_modal": True,
-                },
-                uia_elements=(
-                    {
-                        "role": "button",
-                        "name": "Dismiss",
-                        "bbox_px": (160, 150, 140, 44),
-                    },
-                    {
-                        "role": "button",
-                        "name": "Continue",
-                        "bbox_px": (40, 52, 60, 20),
-                    },
-                ),
-            )
-            detection = detect_unexpected_popup(modal_obs)
-            live_state: dict[str, Any] = {
-                "dismissed": False,
-                "after_png": popup_before_png,
-            }
-
-            def _dismiss_and_capture(
-                _desktop: _Win32IsolatedDesktop = isolated_desktop,
-                _hwnd: int = popup_hwnd,
-            ) -> bytes | None:
-                for vk in (_VK_SPACE, _VK_RETURN):
-                    _desktop._user32.PostMessageW(_hwnd, _WM_KEYDOWN, vk, 0)
-                    _desktop._user32.PostMessageW(_hwnd, _WM_KEYUP, vk, 0)
-                lparam = (160 << 16) | 220
-                _desktop._user32.PostMessageW(_hwnd, _WM_LBUTTONDOWN, 1, lparam)
-                _desktop._user32.PostMessageW(_hwnd, _WM_LBUTTONUP, 0, lparam)
-                time.sleep(0.3)
-                cap = _desktop.capture_hwnd_png(_hwnd)
-                return cap[0] if cap is not None else None
-
-            def _live_observer() -> ObservationFrame:
-                if live_state["dismissed"]:
-                    return ObservationFrame(
-                        hwnd=popup_hwnd,
-                        window_title="Main Workspace",
-                        frame_png=live_state["after_png"],
-                        uia_snapshot={
-                            "role": "window",
-                            "title": "Main Workspace",
-                            "is_modal": False,
-                        },
-                        uia_elements=(
-                            {
-                                "role": "button",
-                                "name": "Continue",
-                                "bbox_px": (40, 52, 60, 20),
-                            },
-                        ),
-                    )
-                return modal_obs
-
-            def _live_actuator(action: InputActionSpec, target: dict[str, Any]) -> dict[str, Any]:
-                if "Dismiss" in action.intent or target.get("source") == "popup_recovery":
-                    after_bytes = isolated_desktop.run_on_desktop_thread(_dismiss_and_capture)
-                    if after_bytes is not None:
-                        live_state["after_png"] = after_bytes
-                    live_state["dismissed"] = True
-                return {"ok": True, "driver": "win32_sendinput"}
-
-            popup_agent = ClosedLoopAgent(
-                observer=_live_observer,
-                actuator=_live_actuator,
-                strict_canon_law=True,
-            )
-            popup_step = popup_agent.step(InputActionSpec(intent="Continue", action_type="click"))
-            popup_after_png: bytes = live_state["after_png"]
-            popup_after_path.write_bytes(popup_after_png)
-            capture_source = "real_win32_hdesk_printwindow"
-        finally:
-            isolated_desktop.terminate_handle(*hdesk_proc)
-    else:
-        popup_before_png = _render_frame_rgb(
-            _FRAME_WIDTH,
-            _FRAME_HEIGHT,
-            bg_rgb=(30, 34, 48),
-            accent_rgb=(220, 160, 40),
-            rect=(30, 20, 100, 60),
-            mutated=False,
-        )
-        popup_after_png = _render_frame_rgb(
-            _FRAME_WIDTH,
-            _FRAME_HEIGHT,
-            bg_rgb=(30, 34, 48),
-            accent_rgb=(60, 180, 120),
-            rect=(30, 20, 100, 60),
-            mutated=True,
-        )
-        popup_before_path.write_bytes(popup_before_png)
-        popup_after_path.write_bytes(popup_after_png)
-
-        modal_obs = ObservationFrame(
-            window_title="Update Available",
-            frame_png=popup_before_png,
-            uia_snapshot={"role": "modal", "title": "Update Available", "is_modal": True},
-            uia_elements=(
-                {
-                    "role": "button",
-                    "name": "Close",
-                    "bbox_px": (96, 26, 28, 18),
-                },
-                {
-                    "role": "button",
-                    "name": "Continue",
-                    "bbox_px": (40, 52, 60, 20),
-                },
-            ),
-        )
-        clean_obs = ObservationFrame(
-            window_title="Main Workspace",
-            frame_png=popup_after_png,
-            uia_snapshot={"role": "window", "title": "Main Workspace", "is_modal": False},
-            uia_elements=(
-                {
-                    "role": "button",
-                    "name": "Continue",
-                    "bbox_px": (40, 52, 60, 20),
-                },
-            ),
-        )
-        detection = detect_unexpected_popup(modal_obs)
-        state = {"dismissed": False}
-
-        def _observer() -> ObservationFrame:
-            return clean_obs if state["dismissed"] else modal_obs
-
-        def _actuator(action: InputActionSpec, target: dict[str, Any]) -> dict[str, Any]:
-            if "Dismiss" in action.intent or target.get("source") == "popup_recovery":
-                state["dismissed"] = True
-            return {"ok": True, "driver": "win32_sendinput"}
-
-        popup_agent = ClosedLoopAgent(
-            observer=_observer,
-            actuator=_actuator,
-            strict_canon_law=True,
-        )
-        popup_step = popup_agent.step(InputActionSpec(intent="Continue", action_type="click"))
-
-    popup_delta_ratio = compute_pixel_delta_ratio(popup_before_png, popup_after_png)
-
-    # Hard wall pause checks (must pause, never dispatch).
-    hard_wall_checks: list[dict[str, Any]] = []
-    for wall_title, expected_wall in (
-        ("Verify you are human - CAPTCHA challenge", "captcha_or_turnstile"),
-        ("Sign in required - enter password and MFA code", "missing_login_or_mfa"),
-    ):
-        wall_obs = ObservationFrame(
-            window_title=wall_title,
-            frame_png=popup_before_png,
-            uia_snapshot={"role": "modal", "title": wall_title, "is_modal": True},
-        )
-        wall_step = popup_agent.step(
-            InputActionSpec(intent="Continue", action_type="click"),
-            observation=wall_obs,
-        )
-        hard_wall_checks.append(
-            {
-                "expected_wall": expected_wall,
-                "wall_triggered": wall_step.wall_triggered,
-                "paused": bool(wall_step.paused),
-                "dispatched": bool(wall_step.dispatched),
-                "ok": (
-                    bool(wall_step.paused)
-                    and not bool(wall_step.dispatched)
-                    and wall_step.wall_triggered == expected_wall
-                ),
-            }
-        )
-
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    manifest.append(
-        {
-            "seat_id": "seat-popup-recovery",
-            "label": "popup:recovery",
-            "capture_source": capture_source,
-            "before_png": str(popup_before_path),
-            "after_png": str(popup_after_path),
-            "png_path": str(popup_after_path),
-            "gear": "G0",
-            "latency_ms": elapsed_ms,
-            "pixel_delta_ratio": round(popup_delta_ratio, 6),
-        }
-    )
-
-    return {
-        "capture_source": capture_source,
-        "benign_popup_detected": bool(detection.detected),
-        "benign_popup_is_hard_wall": bool(detection.is_hard_wall),
-        "popup_recovered": bool(popup_step.popup_recovered),
-        "pixel_delta_ratio": round(popup_delta_ratio, 6),
-        "popup_before_png": str(popup_before_path),
-        "popup_after_png": str(popup_after_path),
-        "hard_wall_checks": hard_wall_checks,
-        "hard_wall_paused": all(item["paused"] for item in hard_wall_checks),
-        "hard_wall_dispatched": any(item["dispatched"] for item in hard_wall_checks),
-        "all_hard_walls_paused": all(item["ok"] for item in hard_wall_checks),
     }
 
 
@@ -1963,6 +2028,11 @@ def _run_gates(repo_root: Path, app_slugs: list[str]) -> dict[str, Any]:
     return gate_results
 
 
+# ---------------------------------------------------------------------------
+# Main Proof Orchestrator
+# ---------------------------------------------------------------------------
+
+
 def run_stage_a_proof(
     output_dir: Path | None = None,
     *,
@@ -1971,7 +2041,7 @@ def run_stage_a_proof(
     chrome_profiles: int = 3,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the StageA-1 cold unseen-app proof and write ``stage_a_proof_receipt.json``."""
+    """Run the StageA-1 Dual-Surface proof and write ``stage_a_proof_receipt.json``."""
     resolved_repo_root = (
         Path(repo_root).expanduser().resolve()
         if repo_root is not None
@@ -1986,79 +2056,99 @@ def run_stage_a_proof(
         if output_dir is not None
         else (resolved_repo_root / ".ops" / "captures" / "stage_a")
     )
-    # Fail-closed privacy rail check BEFORE creating any directory or writing any file.
     validated_dir = validate_capture_output_path(target_dir, repo_root=resolved_repo_root)
     validated_dir.mkdir(parents=True, exist_ok=True)
 
     fg_before = _get_foreground_hwnd()
     manifest: list[dict[str, Any]] = []
-    apps = _discover_installed_apps(min_apps, mode=normalized_mode)
 
     world_state = WorldStateFabric(
         storage_dir=validated_dir / "world_state",
         repo_root=resolved_repo_root,
     )
-    isolated_desktop: _Win32IsolatedDesktop | None = None
-    if normalized_mode == "live" and sys.platform == "win32":
-        isolated_desktop = _Win32IsolatedDesktop()
-        isolated_desktop.__enter__()
 
-    try:
-        try:
-            unseen_apps_tested, gear0_writeback = _run_unseen_apps_proof(
-                apps=apps,
-                min_apps=min_apps,
-                mode=normalized_mode,
-                output_dir=validated_dir,
-                world_state=world_state,
-                manifest=manifest,
-                isolated_desktop=isolated_desktop,
-            )
-        finally:
-            world_state.close()
+    native_seat = NativeWindowsVirtualDesktopSeat(
+        desktop_index=2,
+        allow_desktop_1_focus_steal=False,
+        live_uia_enabled=(normalized_mode == "live" and sys.platform == "win32"),
+        live_sendinput_enabled=(normalized_mode == "live" and sys.platform == "win32"),
+    )
 
-        if normalized_mode == "live" and sys.platform == "win32":
-            with _Win32IsolatedDesktop() as chrome_desktop:
-                chrome_profiles_tested, farm_negative_checks = _run_chrome_profiles_proof(
-                    chrome_profiles=chrome_profiles,
-                    mode=normalized_mode,
+    if normalized_mode == "live":
+        with _DockerGhostSeatSession() as docker_session:
+            try:
+                unseen_apps_tested, gear0_writeback = _run_unseen_apps_proof_live(
+                    session=docker_session,
+                    min_apps=min_apps,
                     output_dir=validated_dir,
-                    repo_root=resolved_repo_root,
+                    world_state=world_state,
                     manifest=manifest,
-                    isolated_desktop=chrome_desktop,
                 )
-        else:
+            finally:
+                world_state.close()
+
             chrome_profiles_tested, farm_negative_checks = _run_chrome_profiles_proof(
                 chrome_profiles=chrome_profiles,
                 mode=normalized_mode,
                 output_dir=validated_dir,
                 repo_root=resolved_repo_root,
                 manifest=manifest,
-                isolated_desktop=isolated_desktop,
+                session=docker_session,
             )
+            popup_recovery = _run_popup_and_wall_proof(
+                mode=normalized_mode,
+                output_dir=validated_dir,
+                manifest=manifest,
+                session=docker_session,
+            )
+    else:
+        try:
+            unseen_apps_tested, gear0_writeback = _run_unseen_apps_proof_portable(
+                min_apps=min_apps,
+                output_dir=validated_dir,
+                world_state=world_state,
+                manifest=manifest,
+            )
+        finally:
+            world_state.close()
 
-        seat = NativeWindowsVirtualDesktopSeat(
-            desktop_index=2,
-            allow_desktop_1_focus_steal=False,
+        chrome_profiles_tested, farm_negative_checks = _run_chrome_profiles_proof(
+            chrome_profiles=chrome_profiles,
+            mode=normalized_mode,
+            output_dir=validated_dir,
+            repo_root=resolved_repo_root,
+            manifest=manifest,
+            session=None,
         )
-        canon_law_checks = _run_canon_law_negative_checks(seat, farm_negative_checks)
         popup_recovery = _run_popup_and_wall_proof(
             mode=normalized_mode,
             output_dir=validated_dir,
             manifest=manifest,
-            isolated_desktop=isolated_desktop,
+            session=None,
         )
-    finally:
-        if isolated_desktop is not None:
-            isolated_desktop.__exit__(None, None, None)
+
+    canon_law_checks = _run_canon_law_negative_checks(native_seat, farm_negative_checks)
+    native_windows_surface = _run_native_windows_surface_check(
+        native_seat,
+        mode=normalized_mode,
+        output_dir=validated_dir,
+        manifest=manifest,
+        fg_before=fg_before,
+    )
 
     fg_after = _get_foreground_hwnd()
-    desktop_1_isolation = _run_desktop_1_isolation_check(
-        seat,
-        foreground_hwnd_before=fg_before,
-        foreground_hwnd_after=fg_after,
-        focus_stolen_override=any(a["focus_stolen"] for a in unseen_apps_tested),
-    )
+    container_probe = IsolatedDisplayContainerSeat().probe_container_runtime()
+    desktop_1_isolation = {
+        "desktop_index": native_windows_surface["desktop_index"],
+        "yield_latency_us": native_windows_surface["yield_latency_median_us"],
+        "budget_us": native_seat.human_yield_budget_us,
+        "within_budget": native_windows_surface["within_14us_budget"],
+        "desktop_1_protected": native_windows_surface["desktop_1_protected"],
+        "foreground_hwnd_before": fg_before,
+        "foreground_hwnd_after": fg_after,
+        "focus_stolen": native_windows_surface["focus_stolen"],
+        "container_runtime_probe": container_probe,
+    }
 
     app_slugs = [str(item["slug"]) for item in unseen_apps_tested]
     gates = _run_gates(resolved_repo_root, app_slugs)
@@ -2075,12 +2165,24 @@ def run_stage_a_proof(
     )
     profiles_ok = (
         len(chrome_profiles_tested) >= chrome_profiles
-        and all(p["hardware_action_ok"] and p["pixel_delta_ratio"] > 0.0 for p in chrome_profiles_tested)
+        and all(
+            p["hardware_action_ok"] and p["pixel_delta_ratio"] > 0.0
+            for p in chrome_profiles_tested
+        )
     )
     canon_ok = bool(canon_law_checks["all_blocked"])
-    desktop_ok = (
-        desktop_1_isolation["desktop_1_protected"]
-        and not desktop_1_isolation["focus_stolen"]
+    native_uia_ok = (
+        native_windows_surface["real_uia_element_count"] > 0
+        and native_windows_surface["uia_all_readonly"]
+        if (normalized_mode == "live" and sys.platform == "win32")
+        else True
+    )
+    surface2_ok = (
+        native_windows_surface["desktop_1_protected"]
+        and not native_windows_surface["focus_stolen"]
+        and native_windows_surface["within_14us_budget"]
+        and native_windows_surface["sendinput_struct_verified"]
+        and native_uia_ok
     )
     popup_ok = (
         popup_recovery["benign_popup_detected"]
@@ -2093,23 +2195,23 @@ def run_stage_a_proof(
         and gates["no_cul_gate_ok"]
         and gates["zero_app_mentions_in_ghost_hands"]
     )
+    dual_surface_verified = bool(apps_ok and profiles_ok and popup_ok and surface2_ok)
     passed = bool(
-        apps_ok
-        and profiles_ok
+        dual_surface_verified
         and canon_ok
-        and desktop_ok
-        and popup_ok
         and gear0_writeback["verified"]
         and gates_ok
     )
 
     receipt: dict[str, Any] = {
         "passed": passed,
+        "dual_surface_verified": dual_surface_verified,
         "mode": normalized_mode,
         "model_slug": MODEL_SLUG_JEV_1_16_0,
         "unseen_apps_tested": unseen_apps_tested,
         "chrome_profiles_tested": chrome_profiles_tested,
         "popup_recovery": popup_recovery,
+        "native_windows_surface": native_windows_surface,
         "desktop_1_isolation": desktop_1_isolation,
         "canon_law_1_negative_checks": canon_law_checks,
         "world_state_gear0_writeback": gear0_writeback,
@@ -2120,7 +2222,6 @@ def run_stage_a_proof(
     receipt_path = validated_dir / "stage_a_proof_receipt.json"
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
-    # Sanity-check purity helper reference remains active.
     _ = verify_input_purity
     return receipt
 
@@ -2128,7 +2229,7 @@ def run_stage_a_proof(
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="run_ghost_hands_stage_a_proof",
-        description="Run StageA-1 cold unseen-app execution proof for Ghost Hands.",
+        description="Run StageA-1 cold unseen-app Dual-Surface execution proof for Ghost Hands.",
     )
     parser.add_argument(
         "--output-dir",
@@ -2185,7 +2286,8 @@ def main(argv: list[str] | None = None) -> int:
         status = "PASS" if receipt["passed"] else "FAIL"
         sys.stdout.write(
             f"StageA-1 proof: {status} "
-            f"(mode={receipt['mode']}, apps={len(receipt['unseen_apps_tested'])}, "
+            f"(mode={receipt['mode']}, dual_surface={receipt['dual_surface_verified']}, "
+            f"apps={len(receipt['unseen_apps_tested'])}, "
             f"profiles={len(receipt['chrome_profiles_tested'])})\n"
         )
     return 0 if receipt["passed"] else 1

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import fractalpus.commands as commands_registry
 from fractalpus.cli import main as cli_main
 from fractalpus.prompts.auto_invoke import (
     BUILTIN_ANTIGRAVITY_COMMANDS,
@@ -262,3 +264,61 @@ def test_skills_hygiene_and_slash_command_gate(skill_name: str) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"slash_command_syntax_gate failed for {skill_path}:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_commands_registry_live_entrypoint_auto_invoke_save(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo_root = tmp_path / "repo"
+    global_dir = tmp_path / "global"
+    repo_root.mkdir()
+    global_dir.mkdir()
+
+    parser = argparse.ArgumentParser(prog="fractalpus")
+    subparsers = parser.add_subparsers(dest="command")
+    commands_registry.register_all_commands(subparsers)
+
+    args_save = parser.parse_args(
+        [
+            "prompt",
+            "save",
+            "LiveAutoInvoke",
+            "--text",
+            "Run `/upgrade` then /ship.",
+            "--scope",
+            "repo",
+            "--repo-root",
+            str(repo_root),
+            "--global-dir",
+            str(global_dir),
+            "--json",
+        ]
+    )
+    rc_save = args_save.func(args_save)
+    assert rc_save == 0
+    saved = json.loads(capsys.readouterr().out)
+    assert saved["ok"] is True
+    assert saved["auto_invoke_normalized_count"] == 2
+    assert saved["auto_invoke_commands"] == ["upgrade", "ship"]
+    assert "[upgrade](slashCommand;upgrade)" in saved["prompt"]["content"]
+    assert "[ship](slashCommand;ship)" in saved["prompt"]["content"]
+
+    args_show = parser.parse_args(
+        [
+            "prompt",
+            "show",
+            "LiveAutoInvoke",
+            "--repo-root",
+            str(repo_root),
+            "--global-dir",
+            str(global_dir),
+            "--json",
+        ]
+    )
+    rc_show = args_show.func(args_show)
+    assert rc_show == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["name"] == "LiveAutoInvoke"
+    assert "[upgrade](slashCommand;upgrade)" in shown["content"]
+    assert "[ship](slashCommand;ship)" in shown["content"]

@@ -18,7 +18,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +32,11 @@ from .depot_verifier import (
     verify_manifest_signature_or_raise,
     verify_pack,
     verify_pack_or_raise,
+)
+from .pack_sync_v21 import (
+    DEFAULT_TARGET_SUBDIR,
+    MultiRepoSyncReport,
+    sync_packs_v21,
 )
 
 __all__ = [
@@ -651,3 +656,21 @@ class DepotStore:
                 removed = True
 
         return removed
+
+    def sync_v21_packs(
+        self,
+        packs: Sequence[Mapping[str, Any]],
+        repos: Sequence[Path | str | Mapping[str, Any]] | Mapping[str, Any] | None = None,
+        *,
+        hub_state_path: Path | str | None = None,
+        target_subdir: str = DEFAULT_TARGET_SUBDIR,
+        fail_fast: bool = False,
+    ) -> MultiRepoSyncReport:
+        """Deterministically delta-sync validated ``smartscript.v2.1`` packs across enrolled repos."""
+        return sync_packs_v21(
+            packs,
+            repos,
+            hub_state_path=hub_state_path,
+            target_subdir=target_subdir,
+            fail_fast=fail_fast,
+        )

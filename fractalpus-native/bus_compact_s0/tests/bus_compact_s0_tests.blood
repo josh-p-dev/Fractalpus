@@ -1,0 +1,185 @@
+namespace bus_compact_s0
+
+priv fn test_cli_version_and_compact_entrypoint() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+
+    let sample = """
+        {"sender":"w1","topic":"heartbeat","seq":1,"status":"running"}
+        {"sender":"w1","topic":"heartbeat","seq":2,"status":"running"}
+        {"sender":"w1","topic":"heartbeat","seq":3,"status":"DONE"}
+        """
+    let res = bus_compact_s0.compact_jsonl(sample, .None, false)
+    assert(res is .Ok(_))
+    if (res is .Ok(resp)) {
+        assert(resp.ok)
+        assert(resp.input_events == 3)
+        assert(resp.output_events == 2)
+        assert(resp.coalesced_events == 1)
+        assert(resp.preserved_terminals == 1)
+        assert(resp.malformed_lines == 0)
+    }
+}
+
+test "heartbeat burst compaction per (sender, topic) keeps latest in order" {
+    provide { std.sys.Host } {
+        let j = """
+            {"sender":"a","topic":"hb","seq":1,"msg":"first"}
+            {"sender":"b","topic":"hb","seq":1,"msg":"b1"}
+            {"sender":"a","topic":"hb","seq":2,"msg":"second"}
+            {"sender":"a","topic":"status","seq":1,"msg":"s1"}
+            {"sender":"a","topic":"hb","seq":3,"msg":"third"}
+            {"sender":"b","topic":"hb","seq":2,"msg":"b2"}
+            """
+        let res = compact_jsonl(j, .None, false)
+        let resp = match (res) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(resp.ok)
+        assert(resp.backend == "blood_s0")
+        assert(resp.input_events == 6)
+        assert(resp.output_events == 3)
+        assert(resp.coalesced_events == 3)
+        assert(resp.preserved_terminals == 0)
+        assert(resp.malformed_lines == 0)
+        assert(resp.bytes_in == std.bytes.of_str(j).len())
+        assert(resp.bytes_out == std.bytes.of_str(resp.compacted_jsonl).len())
+        assert(resp.bytes_saved == resp.bytes_in - resp.bytes_out)
+
+        let out_lines = resp.compacted_jsonl.lines()
+        assert(out_lines.len() == 3)
+        assert(out_lines[0].contains("\"msg\":\"s1\""))
+        assert(out_lines[1].contains("\"msg\":\"third\""))
+        assert(out_lines[2].contains("\"msg\":\"b2\""))
+    }
+}
+
+test "100 percent preservation of all 5 terminal kinds including duplicates" {
+    provide { std.sys.Host } {
+        let j = """
+            {"sender":"w1","topic":"t","kind":"DONE","seq":1}
+            {"sender":"w1","topic":"t","kind":"DONE","seq":2}
+            {"sender":"w1","topic":"t","event_type":"BLOCKED","seq":3}
+            {"sender":"w1","topic":"t","status":"ERROR","seq":4}
+            {"sender":"w1","topic":"t","type":"ACK","seq":5}
+            {"sender":"w1","topic":"t","kind":"HANDOFF","seq":6}
+            {"sender":"w1","topic":"t","kind":"heartbeat","seq":7}
+            {"sender":"w1","topic":"t","kind":"heartbeat","seq":8}
+            {"sender":"w1","topic":"t","message":"receipt [HANDOFF_ACK] ok","seq":9}
+            {"sender":"w1","topic":"t","content":"wrote DONE.json","seq":10}
+            """
+        let res = compact_jsonl(j, .None, false)
+        let resp = match (res) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(resp.ok)
+        assert(resp.input_events == 10)
+        assert(resp.output_events == 9)
+        assert(resp.coalesced_events == 1)
+        assert(resp.preserved_terminals == 8)
+        assert(resp.malformed_lines == 0)
+        assert(resp.compacted_jsonl.contains("\"seq\":1"))
+        assert(resp.compacted_jsonl.contains("\"seq\":2"))
+        assert(resp.compacted_jsonl.contains("\"seq\":3"))
+        assert(resp.compacted_jsonl.contains("\"seq\":4"))
+        assert(resp.compacted_jsonl.contains("\"seq\":5"))
+        assert(resp.compacted_jsonl.contains("\"seq\":6"))
+        assert(!resp.compacted_jsonl.contains("\"seq\":7"))
+        assert(resp.compacted_jsonl.contains("\"seq\":8"))
+        assert(resp.compacted_jsonl.contains("\"seq\":9"))
+        assert(resp.compacted_jsonl.contains("\"seq\":10"))
+    }
+}
+
+test "BOM stripping, CRLF tolerance, blank lines, and malformed handling" {
+    provide { std.sys.Host } {
+        let b = std.bytes.Bytes.new()
+        // Leading BOM + valid heartbeat
+        b.push_byte(0xEFu8)
+        b.push_byte(0xBBu8)
+        b.push_byte(0xBFu8)
+        b.push_str("{\"sender\":\"x\",\"topic\":\"hb\",\"seq\":1}\r\n")
+        b.push_str("   \r\n")
+        // Second line with BOM + malformed non-terminal
+        b.push_byte(0xEFu8)
+        b.push_byte(0xBBu8)
+        b.push_byte(0xBFu8)
+        b.push_str("not json at all\r\n")
+        // Third line malformed with terminal token DONE -> MUST be preserved!
+        b.push_str("corrupt line with DONE marker\r\n")
+        // Fourth line with BOM + valid heartbeat replacing seq 1
+        b.push_byte(0xEFu8)
+        b.push_byte(0xBBu8)
+        b.push_byte(0xBFu8)
+        b.push_str("{\"sender\":\"x\",\"topic\":\"hb\",\"seq\":2}\r\n")
+
+        let jsonl = match (try b.to_str()) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+
+        let res_non_strict = compact_jsonl(jsonl, .None, false)
+        let resp = match (res_non_strict) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(resp.ok)
+        assert(resp.malformed_lines == 2)
+        assert(resp.preserved_terminals == 1)
+        assert(resp.input_events == 3)
+        assert(resp.output_events == 2)
+        assert(resp.coalesced_events == 1)
+        assert(resp.compacted_jsonl.contains("corrupt line with DONE marker"))
+        assert(resp.compacted_jsonl.contains("\"seq\":2"))
+        assert(!resp.compacted_jsonl.contains("\"seq\":1"))
+
+        let res_strict = compact_jsonl(jsonl, .None, true)
+        assert(res_strict is .Err(_))
+    }
+}
+
+test "events array request parsing and run_cli_args live entrypoint" {
+    provide { std.sys.Host } {
+        test_cli_version_and_compact_entrypoint()
+        let req_json = "{\"op\":\"compact\",\"events\":[{\"from\":\"a\",\"channel\":\"hb\",\"n\":1},{\"from\":\"a\",\"channel\":\"hb\",\"n\":2},{\"from\":\"a\",\"channel\":\"hb\",\"kind\":\"ACK\",\"n\":3}],\"terminal_kinds\":[\"ACK\",\"DONE\"]}"
+        let req_opt = parse_request_json(req_json)
+        let req = match (req_opt) {
+            .Some(r) => r
+            .None => {
+                assert(false)
+                return
+            }
+        }
+        assert(req.op == "compact")
+        let res = compact_request(req)
+        let resp = match (res) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(resp.ok)
+        assert(resp.input_events == 3)
+        assert(resp.output_events == 2)
+        assert(resp.coalesced_events == 1)
+        assert(resp.preserved_terminals == 1)
+        assert(resp.compacted_jsonl.contains("\"n\":2"))
+        assert(resp.compacted_jsonl.contains("\"n\":3"))
+    }
+}

@@ -1,0 +1,954 @@
+namespace bus_compact_s0
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct CompactResponse {
+    pub ok: bool
+    pub backend: str
+    pub input_events: u64
+    pub output_events: u64
+    pub coalesced_events: u64
+    pub bytes_in: u64
+    pub bytes_out: u64
+    pub bytes_saved: u64
+    pub preserved_terminals: u64
+    pub malformed_lines: u64
+    pub compacted_jsonl: str
+}
+
+@derive(Copy)
+priv struct ParsePos {
+    idx: u64
+}
+
+priv struct EventMeta {
+    sender: str
+    topic: str
+    is_terminal: bool
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if (b >= 48u8 && b <= 57u8) {
+        .Some((b - 48u8).to_u32())
+    } else if (b >= 65u8 && b <= 70u8) {
+        .Some((b - 55u8).to_u32())
+    } else if (b >= 97u8 && b <= 102u8) {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res
+        .Err(_) => s.clone()
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        out.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0x10FFFFu32) {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn strip_leading_bom_bytes(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while (i + 3 <= end && bytes[i] == 0xEFu8 && bytes[i + 1] == 0xBBu8 && bytes[i + 2] == 0xBFu8) {
+        i += 3
+    }
+    i
+}
+
+priv fn slice_to_str(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    if (end < start || end > bytes.len()) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(bytes[i])
+    }
+    match (try out.to_str()) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+pub fn strip_bom(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let start = strip_leading_bom_bytes(bytes.view_of(), 0, n)
+    if (start == 0) {
+        return text.clone()
+    }
+    slice_to_str(bytes.view_of(), start, n) ?? text.clone()
+}
+
+priv fn skip_ws(bytes: [u8], mut p: ParsePos) {
+    let n = bytes.len()
+    while (p.idx < n && is_ws(bytes[p.idx])) {
+        p.idx += 1
+    }
+}
+
+priv fn parse_hex4(bytes: [u8], idx: u64) -> Option<u32> {
+    if (idx + 4 > bytes.len()) {
+        return .None
+    }
+    let v: u32 = 0
+    for k in 0..4 {
+        let d = hex_val(bytes[idx + k])
+        if (d is .Some(dv)) {
+            v = (v << 4) | dv
+        } else {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn parse_json_string(bytes: [u8], mut p: ParsePos) -> Option<str> {
+    let n = bytes.len()
+    if (p.idx >= n || bytes[p.idx] != 34u8) {
+        return .None
+    }
+    p.idx += 1
+    let out = std.bytes.Bytes.new()
+    while (p.idx < n) {
+        let b = bytes[p.idx]
+        if (b == 34u8) {
+            p.idx += 1
+            return match (try out.to_str()) {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+        }
+        if (b < 0x20u8) {
+            return .None
+        }
+        if (b == 92u8) {
+            p.idx += 1
+            if (p.idx >= n) {
+                return .None
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1
+            if (esc == 34u8) {
+                out.push_byte(34u8)
+            } else if (esc == 92u8) {
+                out.push_byte(92u8)
+            } else if (esc == 47u8) {
+                out.push_byte(47u8)
+            } else if (esc == 98u8) {
+                out.push_byte(8u8)
+            } else if (esc == 102u8) {
+                out.push_byte(12u8)
+            } else if (esc == 110u8) {
+                out.push_byte(10u8)
+            } else if (esc == 114u8) {
+                out.push_byte(13u8)
+            } else if (esc == 116u8) {
+                out.push_byte(9u8)
+            } else if (esc == 117u8) {
+                let cp1_opt = parse_hex4(bytes, p.idx)
+                if (cp1_opt is .Some(cp1)) {
+                    p.idx += 4
+                    if (cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32) {
+                        if (p.idx + 2 <= n && bytes[p.idx] == 92u8 && bytes[p.idx + 1] == 117u8) {
+                            let cp2_opt = parse_hex4(bytes, p.idx + 2)
+                            if (cp2_opt is .Some(cp2)) {
+                                if (cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32) {
+                                    p.idx += 6
+                                    let combined = 0x10000u32 + (((cp1 - 0xD800u32) << 10) | (cp2 - 0xDC00u32))
+                                    push_utf8_scalar(mut out, combined)
+                                } else {
+                                    return .None
+                                }
+                            } else {
+                                return .None
+                            }
+                        } else {
+                            return .None
+                        }
+                    } else if (cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32) {
+                        return .None
+                    } else {
+                        push_utf8_scalar(mut out, cp1)
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            p.idx += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_json_string(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if (p.idx >= n || bytes[p.idx] != 34u8) {
+        return false
+    }
+    p.idx += 1
+    while (p.idx < n) {
+        let b = bytes[p.idx]
+        if (b == 34u8) {
+            p.idx += 1
+            return true
+        }
+        if (b < 0x20u8) {
+            return false
+        }
+        if (b == 92u8) {
+            p.idx += 1
+            if (p.idx >= n) {
+                return false
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1
+            if (esc == 117u8) {
+                if (parse_hex4(bytes, p.idx) is .Some(_)) {
+                    p.idx += 4
+                } else {
+                    return false
+                }
+            } else if (esc != 34u8 && esc != 92u8 && esc != 47u8 && esc != 98u8 && esc != 102u8 && esc != 110u8 && esc != 114u8 && esc != 116u8) {
+                return false
+            }
+        } else {
+            p.idx += 1
+        }
+    }
+    false
+}
+
+priv fn match_literal(bytes: [u8], mut p: ParsePos, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    let m = lb.len()
+    if (p.idx + m > bytes.len()) {
+        return false
+    }
+    for i in 0..m {
+        if (bytes[p.idx + i] != lb[i]) {
+            return false
+        }
+    }
+    p.idx += m
+    true
+}
+
+priv fn skip_json_number(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if (p.idx < n && bytes[p.idx] == 45u8) {
+        p.idx += 1
+    }
+    if (p.idx >= n) {
+        return false
+    }
+    if (bytes[p.idx] == 48u8) {
+        p.idx += 1
+    } else if (is_digit(bytes[p.idx])) {
+        p.idx += 1
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    } else {
+        return false
+    }
+    if (p.idx < n && bytes[p.idx] == 46u8) {
+        p.idx += 1
+        if (p.idx >= n || !is_digit(bytes[p.idx])) {
+            return false
+        }
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    }
+    if (p.idx < n && (bytes[p.idx] == 101u8 || bytes[p.idx] == 69u8)) {
+        p.idx += 1
+        if (p.idx < n && (bytes[p.idx] == 43u8 || bytes[p.idx] == 45u8)) {
+            p.idx += 1
+        }
+        if (p.idx >= n || !is_digit(bytes[p.idx])) {
+            return false
+        }
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    }
+    true
+}
+
+priv fn skip_json_value(bytes: [u8], mut p: ParsePos) -> bool {
+    skip_ws(bytes, mut p)
+    let n = bytes.len()
+    if (p.idx >= n) {
+        return false
+    }
+    let b = bytes[p.idx]
+    if (b == 34u8) {
+        skip_json_string(bytes, mut p)
+    } else if (b == 123u8) {
+        p.idx += 1
+        skip_ws(bytes, mut p)
+        if (p.idx < n && bytes[p.idx] == 125u8) {
+            p.idx += 1
+            return true
+        }
+        loop {
+            skip_ws(bytes, mut p)
+            if (!skip_json_string(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n || bytes[p.idx] != 58u8) {
+                return false
+            }
+            p.idx += 1
+            if (!skip_json_value(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n) {
+                return false
+            }
+            if (bytes[p.idx] == 125u8) {
+                p.idx += 1
+                return true
+            }
+            if (bytes[p.idx] == 44u8) {
+                p.idx += 1
+            } else {
+                return false
+            }
+        }
+    } else if (b == 91u8) {
+        p.idx += 1
+        skip_ws(bytes, mut p)
+        if (p.idx < n && bytes[p.idx] == 93u8) {
+            p.idx += 1
+            return true
+        }
+        loop {
+            if (!skip_json_value(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n) {
+                return false
+            }
+            if (bytes[p.idx] == 93u8) {
+                p.idx += 1
+                return true
+            }
+            if (bytes[p.idx] == 44u8) {
+                p.idx += 1
+            } else {
+                return false
+            }
+        }
+    } else if (b == 116u8) {
+        match_literal(bytes, mut p, "true")
+    } else if (b == 102u8) {
+        match_literal(bytes, mut p, "false")
+    } else if (b == 110u8) {
+        match_literal(bytes, mut p, "null")
+    } else if (b == 45u8 || is_digit(b)) {
+        skip_json_number(bytes, mut p)
+    } else {
+        false
+    }
+}
+
+priv fn default_terminal_kinds() -> Vec<str> {
+    ["done", "blocked", "error", "ack", "handoff"]
+}
+
+priv fn value_matches_terminal_kind(val_lower: str, kinds_lower: [str]) -> bool {
+    let trimmed = val_lower.trim()
+    if (trimmed.is_empty()) {
+        return false
+    }
+    for k in kinds_lower {
+        if (trimmed == k) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_terminal_marker(text_lower: str) -> bool {
+    text_lower.contains("[handoff_ack]") || text_lower.contains("done.json")
+}
+
+priv fn raw_line_has_terminal_token(raw_line: str, kinds_lower: [str]) -> bool {
+    let lower = to_ascii_lower(raw_line)
+    if (contains_terminal_marker(lower)) {
+        return true
+    }
+    for k in kinds_lower {
+        if (!k.is_empty() && lower.contains(k)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_event_object(raw_event: str, kinds_lower: [str]) -> Option<EventMeta> {
+    let bytes = std.bytes.of_str(raw_event)
+    let n = bytes.len()
+    let p = ParsePos { idx: 0 }
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx >= n || bytes[p.idx] != 123u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes.view_of(), mut p)
+
+    let sender_sender = ""
+    let sender_from = ""
+    let sender_agent = ""
+    let sender_cid = ""
+
+    let topic_topic = ""
+    let topic_channel = ""
+    let topic_kind = ""
+    let topic_event_type = ""
+    let topic_type = ""
+
+    let is_terminal = false
+
+    if (p.idx < n && bytes[p.idx] == 125u8) {
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx != n) {
+            return .None
+        }
+        return .Some(EventMeta {
+            sender: ""
+            topic: ""
+            is_terminal: false
+        })
+    }
+
+    loop {
+        skip_ws(bytes.view_of(), mut p)
+        let key_opt = parse_json_string(bytes.view_of(), mut p)
+        let key = if (key_opt is .Some(k)) { k } else { return .None }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n || bytes[p.idx] != 58u8) {
+            return .None
+        }
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+
+        let val_is_str = p.idx < n && bytes[p.idx] == 34u8
+        if (val_is_str) {
+            let need_str = key == "sender" || key == "from" || key == "agent" || key == "cid"
+                || key == "topic" || key == "channel" || key == "kind" || key == "event_type"
+                || key == "type" || key == "status" || key == "message" || key == "content"
+                || key == "body" || key == "event"
+            if (need_str) {
+                let s_opt = parse_json_string(bytes.view_of(), mut p)
+                let s = if (s_opt is .Some(sv)) { sv } else { return .None }
+                if (key == "sender") {
+                    sender_sender = s.clone()
+                } else if (key == "from") {
+                    sender_from = s.clone()
+                } else if (key == "agent") {
+                    sender_agent = s.clone()
+                } else if (key == "cid") {
+                    sender_cid = s.clone()
+                } else if (key == "topic") {
+                    topic_topic = s.clone()
+                } else if (key == "channel") {
+                    topic_channel = s.clone()
+                } else if (key == "kind") {
+                    topic_kind = s.clone()
+                    let low = to_ascii_lower(s)
+                    if (value_matches_terminal_kind(low, kinds_lower) || contains_terminal_marker(low)) {
+                        is_terminal = true
+                    }
+                } else if (key == "event_type") {
+                    topic_event_type = s.clone()
+                    let low = to_ascii_lower(s)
+                    if (value_matches_terminal_kind(low, kinds_lower)) {
+                        is_terminal = true
+                    }
+                } else if (key == "type") {
+                    topic_type = s.clone()
+                    let low = to_ascii_lower(s)
+                    if (value_matches_terminal_kind(low, kinds_lower)) {
+                        is_terminal = true
+                    }
+                } else if (key == "status") {
+                    let low = to_ascii_lower(s)
+                    if (value_matches_terminal_kind(low, kinds_lower) || contains_terminal_marker(low)) {
+                        is_terminal = true
+                    }
+                } else if (key == "message" || key == "content" || key == "body" || key == "event") {
+                    let low = to_ascii_lower(s)
+                    if (contains_terminal_marker(low)) {
+                        is_terminal = true
+                    }
+                }
+            } else {
+                if (!skip_json_string(bytes.view_of(), mut p)) {
+                    return .None
+                }
+            }
+        } else {
+            if (!skip_json_value(bytes.view_of(), mut p)) {
+                return .None
+            }
+        }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 125u8) {
+            p.idx += 1
+            break
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx != n) {
+        return .None
+    }
+
+    let sender = if (!sender_sender.is_empty()) {
+        sender_sender
+    } else if (!sender_from.is_empty()) {
+        sender_from
+    } else if (!sender_agent.is_empty()) {
+        sender_agent
+    } else {
+        sender_cid
+    }
+
+    let topic = if (!topic_topic.is_empty()) {
+        topic_topic
+    } else if (!topic_channel.is_empty()) {
+        topic_channel
+    } else if (!topic_kind.is_empty()) {
+        topic_kind
+    } else if (!topic_event_type.is_empty()) {
+        topic_event_type
+    } else {
+        topic_type
+    }
+
+    .Some(EventMeta {
+        sender: sender
+        topic: topic
+        is_terminal: is_terminal
+    })
+}
+
+priv fn build_coalesce_key(sender: str, topic: str) -> str {
+    "${sender.len()}:${sender}|${topic.len()}:${topic}"
+}
+
+priv fn compact_lines(
+    raw_lines: [str],
+    bytes_in: u64,
+    terminal_kinds_override: Option<Vec<str>>,
+    strict: bool
+) -> Result<CompactResponse, str> needs { std.sys.Random } {
+    let kinds_lower: Vec<str> = []
+    if (terminal_kinds_override is .Some(tk)) {
+        for item in tk {
+            let trimmed = item.trim()
+            if (!trimmed.is_empty()) {
+                kinds_lower.push(to_ascii_lower(trimmed))
+            }
+        }
+    } else {
+        let defs = default_terminal_kinds()
+        for item in defs {
+            kinds_lower.push(item.clone())
+        }
+    }
+
+    let latest_by_key: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return .Err("failed to initialize SecureMap")
+    }
+
+    let kept_lines: Vec<str> = []
+    let keep_flags: Vec<bool> = []
+    let input_events: u64 = 0
+    let preserved_terminals: u64 = 0
+    let malformed_lines: u64 = 0
+
+    for raw_line in raw_lines {
+        let no_bom = strip_bom(raw_line)
+        let trimmed = no_bom.trim()
+        if (trimmed.is_empty()) {
+            continue
+        }
+
+        let meta_opt = parse_event_object(trimmed, kinds_lower.view_of())
+        if (meta_opt is .Some(meta)) {
+            input_events += 1
+            if (meta.is_terminal) {
+                preserved_terminals += 1
+                kept_lines.push(trimmed)
+                keep_flags.push(true)
+            } else {
+                let key = build_coalesce_key(meta.sender, meta.topic)
+                let prev_res = try latest_by_key.get(key)
+                if (prev_res is .Ok(prev_idx)) {
+                    keep_flags[prev_idx] = false
+                }
+                let cur_idx = kept_lines.len()
+                kept_lines.push(trimmed)
+                keep_flags.push(true)
+                latest_by_key.insert(key, cur_idx)
+            }
+        } else {
+            malformed_lines += 1
+            if (strict) {
+                return .Err("MALFORMED_JSONL")
+            }
+            if (raw_line_has_terminal_token(trimmed, kinds_lower.view_of())) {
+                input_events += 1
+                preserved_terminals += 1
+                kept_lines.push(trimmed)
+                keep_flags.push(true)
+            }
+        }
+    }
+
+    let out_buf = std.bytes.Bytes.new()
+    let output_events: u64 = 0
+    for i in 0..kept_lines.len() {
+        if (keep_flags[i]) {
+            if (output_events > 0) {
+                out_buf.push_byte(10u8)
+            }
+            out_buf.push_str(kept_lines[i])
+            output_events += 1
+        }
+    }
+
+    let bytes_out = out_buf.len()
+    let compacted_jsonl = match (try out_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    let coalesced_events = if (input_events > output_events) {
+        input_events - output_events
+    } else {
+        0
+    }
+    let bytes_saved = if (bytes_in > bytes_out) {
+        bytes_in - bytes_out
+    } else {
+        0
+    }
+
+    .Ok(CompactResponse {
+        ok: true
+        backend: "blood_s0"
+        input_events: input_events
+        output_events: output_events
+        coalesced_events: coalesced_events
+        bytes_in: bytes_in
+        bytes_out: bytes_out
+        bytes_saved: bytes_saved
+        preserved_terminals: preserved_terminals
+        malformed_lines: malformed_lines
+        compacted_jsonl: compacted_jsonl
+    })
+}
+
+pub fn compact_jsonl(
+    jsonl: str,
+    terminal_kinds_override: Option<Vec<str>>,
+    strict: bool
+) -> Result<CompactResponse, str> needs { std.sys.Random } {
+    let bytes_in = std.bytes.of_str(jsonl).len()
+    let raw_lines = jsonl.lines()
+    compact_lines(raw_lines.view_of(), bytes_in, terminal_kinds_override, strict)
+}
+
+pub struct ParsedRequest {
+    pub op: str
+    pub jsonl: Option<str>
+    pub events: Option<Vec<str>>
+    pub terminal_kinds: Option<Vec<str>>
+    pub strict: bool
+}
+
+pub fn parse_request_json(raw_json: str) -> Option<ParsedRequest> {
+    let cleaned = strip_bom(raw_json)
+    let bytes = std.bytes.of_str(cleaned)
+    let n = bytes.len()
+    let p = ParsePos { idx: 0 }
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx >= n || bytes[p.idx] != 123u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes.view_of(), mut p)
+
+    let op = ""
+    let jsonl_opt: Option<str> = .None
+    let events_opt: Option<Vec<str>> = .None
+    let terminal_kinds_opt: Option<Vec<str>> = .None
+    let strict = false
+
+    if (p.idx < n && bytes[p.idx] == 125u8) {
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx != n) {
+            return .None
+        }
+        return .Some(ParsedRequest {
+            op: ""
+            jsonl: .None
+            events: .None
+            terminal_kinds: .None
+            strict: false
+        })
+    }
+
+    loop {
+        skip_ws(bytes.view_of(), mut p)
+        let key_opt = parse_json_string(bytes.view_of(), mut p)
+        let key = if (key_opt is .Some(k)) { k } else { return .None }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n || bytes[p.idx] != 58u8) {
+            return .None
+        }
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+
+        if (key == "op") {
+            let s_opt = parse_json_string(bytes.view_of(), mut p)
+            if (s_opt is .Some(s)) {
+                op = s
+            } else {
+                return .None
+            }
+        } else if (key == "jsonl") {
+            if (p.idx < n && bytes[p.idx] == 110u8) {
+                if (!match_literal(bytes.view_of(), mut p, "null")) {
+                    return .None
+                }
+            } else {
+                let s_opt = parse_json_string(bytes.view_of(), mut p)
+                if (s_opt is .Some(s)) {
+                    jsonl_opt = .Some(s)
+                } else {
+                    return .None
+                }
+            }
+        } else if (key == "strict") {
+            if (match_literal(bytes.view_of(), mut p, "true")) {
+                strict = true
+            } else if (match_literal(bytes.view_of(), mut p, "false")) {
+                strict = false
+            } else {
+                return .None
+            }
+        } else if (key == "terminal_kinds") {
+            if (p.idx < n && bytes[p.idx] == 110u8) {
+                if (!match_literal(bytes.view_of(), mut p, "null")) {
+                    return .None
+                }
+            } else if (p.idx < n && bytes[p.idx] == 91u8) {
+                p.idx += 1
+                skip_ws(bytes.view_of(), mut p)
+                let kinds: Vec<str> = []
+                if (p.idx < n && bytes[p.idx] == 93u8) {
+                    p.idx += 1
+                } else {
+                    loop {
+                        skip_ws(bytes.view_of(), mut p)
+                        let item_opt = parse_json_string(bytes.view_of(), mut p)
+                        if (item_opt is .Some(item)) {
+                            kinds.push(item)
+                        } else {
+                            return .None
+                        }
+                        skip_ws(bytes.view_of(), mut p)
+                        if (p.idx >= n) {
+                            return .None
+                        }
+                        if (bytes[p.idx] == 93u8) {
+                            p.idx += 1
+                            break
+                        }
+                        if (bytes[p.idx] == 44u8) {
+                            p.idx += 1
+                        } else {
+                            return .None
+                        }
+                    }
+                }
+                terminal_kinds_opt = .Some(kinds)
+            } else {
+                return .None
+            }
+        } else if (key == "events") {
+            if (p.idx < n && bytes[p.idx] == 110u8) {
+                if (!match_literal(bytes.view_of(), mut p, "null")) {
+                    return .None
+                }
+            } else if (p.idx < n && bytes[p.idx] == 91u8) {
+                p.idx += 1
+                skip_ws(bytes.view_of(), mut p)
+                let evs: Vec<str> = []
+                if (p.idx < n && bytes[p.idx] == 93u8) {
+                    p.idx += 1
+                } else {
+                    loop {
+                        skip_ws(bytes.view_of(), mut p)
+                        let ev_start = p.idx
+                        if (!skip_json_value(bytes.view_of(), mut p)) {
+                            return .None
+                        }
+                        let ev_end = p.idx
+                        let ev_str = slice_to_str(bytes.view_of(), ev_start, ev_end)
+                        if (ev_str is .Some(es)) {
+                            evs.push(es)
+                        } else {
+                            return .None
+                        }
+                        skip_ws(bytes.view_of(), mut p)
+                        if (p.idx >= n) {
+                            return .None
+                        }
+                        if (bytes[p.idx] == 93u8) {
+                            p.idx += 1
+                            break
+                        }
+                        if (bytes[p.idx] == 44u8) {
+                            p.idx += 1
+                        } else {
+                            return .None
+                        }
+                    }
+                }
+                events_opt = .Some(evs)
+            } else {
+                return .None
+            }
+        } else {
+            if (!skip_json_value(bytes.view_of(), mut p)) {
+                return .None
+            }
+        }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 125u8) {
+            p.idx += 1
+            break
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx != n) {
+        return .None
+    }
+
+    .Some(ParsedRequest {
+        op: op
+        jsonl: jsonl_opt
+        events: events_opt
+        terminal_kinds: terminal_kinds_opt
+        strict: strict
+    })
+}
+
+pub fn compact_request(req: ParsedRequest) -> Result<CompactResponse, str> needs { std.sys.Random } {
+    if (req.jsonl is .Some(j)) {
+        if (!j.is_empty()) {
+            return compact_jsonl(j, req.terminal_kinds, req.strict)
+        }
+    }
+    if (req.events is .Some(evs)) {
+        let in_buf = std.bytes.Bytes.new()
+        for i in 0..evs.len() {
+            if (i > 0) {
+                in_buf.push_byte(10u8)
+            }
+            in_buf.push_str(evs[i])
+        }
+        let bytes_in = in_buf.len()
+        return compact_lines(evs.view_of(), bytes_in, req.terminal_kinds, req.strict)
+    }
+    compact_jsonl("", req.terminal_kinds, req.strict)
+}

@@ -346,6 +346,13 @@ priv fn smoke_lease_reap_s0() -> bool needs {} {
     }
 }
 
+priv fn smoke_epoch_stamp_s0() -> bool needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = epoch_stamp_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_wal_dedup_s0() -> bool needs {} {
     wal_dedup_s0.smoke_check()
 }
@@ -511,6 +518,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_audio_route_s0() { passed_crates.push("audio_route_s0") }
     if smoke_lock_path_s0() { passed_crates.push("lock_path_s0") }
     if smoke_scar_cluster_s0() { passed_crates.push("scar_cluster_s0") }
+    if smoke_epoch_stamp_s0() { passed_crates.push("epoch_stamp_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -644,6 +652,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "audio-route-s0" | "audio_route_s0" => audio_route_s0.run_cli_args(tail.view_of()),
         "lock-path-s0" | "lock_path_s0" => lock_path_s0.run_cli_args(tail.view_of()),
         "scar-cluster-s0" | "scar_cluster_s0" => scar_cluster_s0.run_cli_args(tail.view_of()),
+        "epoch-stamp-s0" | "epoch_stamp_s0" => epoch_stamp_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

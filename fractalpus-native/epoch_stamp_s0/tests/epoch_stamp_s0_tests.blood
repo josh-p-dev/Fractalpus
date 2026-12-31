@@ -1,0 +1,9 @@
+namespace epoch_stamp_s0_tests
+
+pub fn test_cli_live_entrypoint_dispatch() -> bool needs { std.sys.Fs } {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Stdio.Capture } {
+        let rc = epoch_stamp_s0.run_cli_args(args.view_of())
+        rc == 0u8
+    }
+}

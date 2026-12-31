@@ -69,6 +69,7 @@ Workspace {
     "audio_route_s0",
     "lock_path_s0",
     "scar_cluster_s0",
+    "epoch_stamp_s0",
   ],
   toolchain: "0.0.23",
 }

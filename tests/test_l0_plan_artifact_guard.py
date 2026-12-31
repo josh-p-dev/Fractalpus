@@ -104,6 +104,10 @@ def test_l0_strictly_denies_non_md_in_brain_and_ops_plans_and_repo(
         tmp_path / "home" / ".gemini" / "antigravity" / "brain" / "cid-123" / "scratch" / filename,
     ]
     for target in targets:
+        if filename == "data.json" and target == ws_root / ".ops" / "plans" / filename:
+            # #6034 allows .json/.yaml/.yml launch manifests inside safe repo .ops/plans/.
+            assert _is_allowed_l0_plan_artifact(str(target), ws_root, level="L0") is True
+            continue
         assert _is_allowed_l0_plan_artifact(str(target), ws_root, level="L0") is False
         res = check_edits_swarm_and_l2_delegation(
             _make_ctx(ws_root, [str(target)], level="L0", allowed_globs=shipped)
@@ -111,8 +115,10 @@ def test_l0_strictly_denies_non_md_in_brain_and_ops_plans_and_repo(
         assert _is_denied(res), f"Expected L0 deny for {target}: {res}"
 
     # Even in velocity_tier="S" with broad owned_globs, non-.md files inside
-    # .ops/plans/ or brain/<cid>/ (including scratch/) stay strictly denied at L0.
+    # .ops/plans/ (except .json/.yaml/.yml manifests) or brain/<cid>/ (including scratch/) stay strictly denied at L0.
     for plan_target in targets[1:]:
+        if filename == "data.json" and plan_target == ws_root / ".ops" / "plans" / filename:
+            continue
         tier_s_res = check_edits_swarm_and_l2_delegation(
             _make_ctx(
                 ws_root,

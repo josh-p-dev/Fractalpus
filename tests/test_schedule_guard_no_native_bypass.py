@@ -77,7 +77,7 @@ def _make_ctx(level: str, args: dict[str, Any], payload: dict[str, Any] | None =
 @pytest.mark.parametrize(
     "args",
     [
-        {"DurationSeconds": 480, "TimerCondition": "any", "Prompt": "wake up if child finishes"},
+        {"DurationSeconds": 120, "TimerCondition": "any", "Prompt": "wake up if child finishes"},
         {"DurationSeconds": 480, "Prompt": "remind me to grab coffee"},
         {"duration_seconds": 0, "Prompt": "remind me to grab coffee"},
         {"DurationSeconds": 1.5, "Prompt": "remind me to grab coffee"},

@@ -1841,7 +1841,7 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, RawSys, std.s
         let output: SilentExecOutput = try {
             run_silent(bin_path, ["--version"], "", "", eff_timeout_ms())?
         } catch {
-            _ => return .None,
+            SysFfiError.NullByte | SysFfiError.InvalidInput(_) | SysFfiError.OsError { .. } => return .None,
         }
         if output.exit_code != 0i32 || output.timed_out {
             return .None

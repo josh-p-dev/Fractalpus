@@ -256,7 +256,7 @@ priv fn wh_run_git(args: [str], cwd: str) -> Option<(i32, str)> needs { RawSys, 
     let out = try {
         run_silent("git", args, cwd, "", 10_000u64)?
     } catch {
-        _ => return .None,
+        SysFfiError.NullByte | SysFfiError.InvalidInput(_) | SysFfiError.OsError { .. } => return .None,
     }
     if out.timed_out {
         return .None

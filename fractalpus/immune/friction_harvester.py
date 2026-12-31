@@ -720,9 +720,19 @@ def harvest_verified_friction(
         )
         _record_candidate(candidate, **common_kwargs)
 
-    # 5. Friction candidates JSONL (.ops/friction_candidates.jsonl)
-    candidates_path = resolved_ops / "friction_candidates.jsonl"
-    if candidates_path.is_file():
+    # 5. Friction candidates JSONL (.ops/runtime/friction_candidates.jsonl + .ops/friction_candidates.jsonl)
+    candidate_paths = (
+        resolved_ops / "runtime" / "friction_candidates.jsonl",
+        resolved_ops / "friction_candidates.jsonl",
+    )
+    seen_candidate_paths: set[Path] = set()
+    for candidates_path in candidate_paths:
+        if not candidates_path.is_file():
+            continue
+        resolved_candidate_path = candidates_path.resolve()
+        if resolved_candidate_path in seen_candidate_paths:
+            continue
+        seen_candidate_paths.add(resolved_candidate_path)
         for idx, rec in enumerate(read_jsonl_safe(candidates_path)):
             fid = str(
                 rec.get("candidate_id")
@@ -740,12 +750,18 @@ def harvest_verified_friction(
                 or rec.get("summary")
                 or rec.get("symptom")
                 or rec.get("message")
+                or rec.get("signature")
+                or rec.get("command_skeleton")
+                or rec.get("tool_name")
                 or fid
             ).strip()
             symptom = str(
                 rec.get("symptom")
                 or rec.get("observed_evidence")
                 or rec.get("error")
+                or rec.get("signature")
+                or rec.get("command_skeleton")
+                or rec.get("tool_name")
                 or title
             ).strip()
             file_scope = _extract_file_scope(rec)

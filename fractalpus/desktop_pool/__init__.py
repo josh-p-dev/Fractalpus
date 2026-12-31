@@ -8,6 +8,11 @@ from fractalpus.desktop_pool.native_lease_reap_bridge import (
     reap_leases,
     reap_leases_python,
 )
+from fractalpus.desktop_pool.native_seat_pressure_bridge import (
+    evaluate_seat_pressure,
+    evaluate_seat_pressure_python,
+    find_seat_pressure_binary,
+)
 from fractalpus.desktop_pool.seat_scheduler import (
     DESKTOP_1_FORBIDDEN_INDEX,
     FIRST_ISOLATED_DESKTOP_INDEX,
@@ -25,7 +30,10 @@ __all__ = [
     "SeatLease",
     "SeatPoolScheduler",
     "classify_lease_reason",
+    "evaluate_seat_pressure",
+    "evaluate_seat_pressure_python",
     "find_lease_reap_binary",
+    "find_seat_pressure_binary",
     "reap_leases",
     "reap_leases_python",
 ]

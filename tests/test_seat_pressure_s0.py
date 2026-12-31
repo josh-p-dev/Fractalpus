@@ -134,3 +134,12 @@ def test_self_test_and_optional_native_parity() -> None:
     )
     for key in ("ok", "engine", "decision", "reason", "requested_seats", "admitted_seats"):
         assert native[key] == fallback[key]
+
+
+def test_desktop_pool_public_reexport() -> None:
+    from fractalpus.desktop_pool import evaluate_seat_pressure as pool_eval
+
+    res = pool_eval(requested_seats=4, ram_used_pct=10.0, cpu_used_pct=10.0, force_python=True)
+    assert res["ok"] is True
+    assert res["decision"] == "admit"
+    assert res["admitted_seats"] == 4

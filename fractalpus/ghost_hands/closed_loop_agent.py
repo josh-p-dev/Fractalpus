@@ -963,6 +963,7 @@ class ClosedLoopAgent:
         vlm_planner_fn: Callable[[bytes, str, ObservationFrame], Mapping[str, Any] | None] | None = None,
         popup_recovery_enabled: bool = True,
         strict_canon_law: bool = False,
+        auto_world_state: bool = False,
     ) -> None:
         self.element_store = element_store
         self.menu_discovery = menu_discovery
@@ -975,6 +976,8 @@ class ClosedLoopAgent:
         self.route_pattern = str(route_pattern)
         self.viewport_hash = str(viewport_hash)
         self.max_retries = max(1, int(max_retries))
+        if world_state is None and auto_world_state:
+            world_state = WorldStateFabric()
         self.world_state = world_state
         self.agent_id = str(agent_id)
         self.seat_runtime = seat_runtime

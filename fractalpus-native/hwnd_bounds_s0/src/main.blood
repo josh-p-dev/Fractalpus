@@ -198,7 +198,7 @@ priv fn canonicalize_bounds(inp: HwndBoundsInput) -> HwndBoundsResult {
 priv fn fail_safe_error_json(code: str) -> str {
     std.json.encode(ErrorResponse {
         ok: false,
-        error: code,
+        error: code.clone(),
     })
 }
 

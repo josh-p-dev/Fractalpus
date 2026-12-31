@@ -90,3 +90,77 @@ test "run_cli_args handles version, self-test, and unknown command" {
         test_run_cli_args_entrypoint()
     }
 }
+
+test "round_div_safe rejects zero/negative d, unknown mode, and overflow" {
+    assert(round_div_safe(10i64, 0i64, "FLOOR") is .None)
+    assert(round_div_safe(10i64, -2i64, "FLOOR") is .None)
+    assert(round_div_safe(10i64, 2i64, "UNKNOWN") is .None)
+    // INT64_MAX overflows 2*num in HALF_UP
+    assert(round_div_safe(9223372036854775807i64, 2i64, "HALF_UP") is .None)
+    // INT64_MIN overflows 2*num in HALF_UP
+    assert(round_div_safe(-9223372036854775807i64 - 1i64, 2i64, "HALF_UP") is .None)
+    // Zero numerator works across all modes
+    assert(round_div_safe(0i64, 5i64, "FLOOR") is .Some(0i64))
+    assert(round_div_safe(0i64, 5i64, "CEIL") is .Some(0i64))
+    assert(round_div_safe(0i64, 5i64, "HALF_UP") is .Some(0i64))
+    assert(round_div_safe(0i64, 5i64, "TRUNC") is .Some(0i64))
+}
+
+test "verify_schema_json fails closed on malformed json and boundary violations" {
+    let bad_json = verify_schema_json("{not valid json")
+    assert(std.text.contains(bad_json, "\"ok\":false"))
+    assert(std.text.contains(bad_json, "\"error\":\"invalid_json\""))
+
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bad_pin = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    let bad_prod = "{\"name\":\"orders.v1\",\"producer\":\" lane-a\",\"consumer\":\"lane-b\",\"kind\":\"json\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"$pin\",\"local_sha256\":\"$pin\",\"has_published\":true}"
+    assert(std.text.contains(verify_schema_json(bad_prod), "\"code\":\"INVALID_PRODUCER\""))
+
+    let bad_kind = "{\"name\":\"orders.v1\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"xml\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"$pin\",\"local_sha256\":\"$pin\",\"has_published\":true}"
+    assert(std.text.contains(verify_schema_json(bad_kind), "\"code\":\"INVALID_KIND\""))
+
+    let upper_pin = "{\"name\":\"orders.v1\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"json\",\"expected_sha256\":\"$bad_pin\",\"published_sha256\":\"$bad_pin\",\"local_sha256\":\"$bad_pin\",\"has_published\":true}"
+    assert(std.text.contains(verify_schema_json(upper_pin), "\"code\":\"INVALID_PIN\""))
+
+    let short_pin = "{\"name\":\"orders.v1\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"json\",\"expected_sha256\":\"abcd\",\"published_sha256\":\"abcd\",\"local_sha256\":\"abcd\",\"has_published\":true}"
+    assert(std.text.contains(verify_schema_json(short_pin), "\"code\":\"INVALID_PIN\""))
+
+    let snap_mismatch = "{\"name\":\"orders.v1\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"json\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"local_sha256\":\"$pin\",\"has_published\":true}"
+    assert(std.text.contains(verify_schema_json(snap_mismatch), "\"code\":\"SNAPSHOT_PIN_MISMATCH\""))
+
+    // Determinism check
+    let ok_in = "{\"name\":\"orders.v1\",\"producer\":\"lane-a\",\"consumer\":\"lane-b\",\"kind\":\"json\",\"expected_sha256\":\"$pin\",\"published_sha256\":\"$pin\",\"local_sha256\":\"$pin\",\"has_published\":true}"
+    let r1 = verify_schema_json(ok_in)
+    let r2 = verify_schema_json(ok_in)
+    assert(r1 == r2)
+}
+
+test "verify_conservation_json handles malformed json, ceil/trunc, and over-allocation" {
+    assert(std.text.contains(verify_conservation_json("bad"), "\"ok\":false"))
+
+    let ceil_in = "{\"total_min\":1,\"total_max\":10,\"weights\":[1,1],\"denominator\":2,\"max_dust\":0,\"allow_over_allocation\":false,\"rounding_mode\":\"CEIL\"}"
+    assert(std.text.contains(verify_conservation_json(ceil_in), "\"status\":\"COUNTEREXAMPLE\""))
+
+    let trunc_in = "{\"total_min\":0,\"total_max\":30,\"weights\":[1,1,1],\"denominator\":3,\"max_dust\":2,\"allow_over_allocation\":false,\"rounding_mode\":\"TRUNC\"}"
+    assert(std.text.contains(verify_conservation_json(trunc_in), "\"status\":\"PROVED\""))
+
+    let allow_over_in = "{\"total_min\":1,\"total_max\":10,\"weights\":[1,1],\"denominator\":2,\"max_dust\":1,\"allow_over_allocation\":true,\"rounding_mode\":\"HALF_UP\"}"
+    let ao_res = verify_conservation_json(allow_over_in)
+    assert(std.text.contains(ao_res, "\"status\":\"PROVED\""))
+
+    let bad_denom = "{\"total_min\":1,\"total_max\":5,\"weights\":[1,1],\"denominator\":0,\"max_dust\":1,\"allow_over_allocation\":false,\"rounding_mode\":\"FLOOR\"}"
+    let bd_res = verify_conservation_json(bad_denom)
+    assert(std.text.contains(bd_res, "\"ok\":false") || std.text.contains(bd_res, "\"status\":\"REJECTED\"") || std.text.contains(bd_res, "\"status\":\"UNKNOWN\""))
+}
+
+test "verify_equivalence_json and verify_monotonicity_json fail closed on malformed json" {
+    assert(std.text.contains(verify_equivalence_json("{"), "\"ok\":false"))
+    assert(std.text.contains(verify_monotonicity_json("{"), "\"ok\":false"))
+
+    let eq_in = "{\"lhs\":\"mul_then_floor\",\"rhs\":\"mul_then_div\",\"relation\":\"==\",\"a_min\":0,\"a_max\":6,\"b_min\":0,\"b_max\":3,\"d_min\":1,\"d_max\":3,\"lhs_rounding\":\"FLOOR\",\"rhs_rounding\":\"FLOOR\"}"
+    assert(verify_equivalence_json(eq_in) == verify_equivalence_json(eq_in))
+
+    let mono_in = "{\"operation\":\"mul_then_floor\",\"x_min\":0,\"x_max\":10,\"b_min\":1,\"b_max\":3,\"d_min\":1,\"d_max\":3,\"rounding_mode\":\"FLOOR\"}"
+    assert(verify_monotonicity_json(mono_in) == verify_monotonicity_json(mono_in))
+}

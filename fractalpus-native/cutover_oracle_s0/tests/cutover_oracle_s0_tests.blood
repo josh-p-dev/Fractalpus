@@ -105,3 +105,56 @@ test "cli version and health" {
         }
     }
 }
+
+test "breaker_eval malformed json, trip_open, half_open transitions, and determinism" {
+    let bad = breaker_eval_json("{invalid")
+    assert(std.text.contains(bad, "\"ok\":false"))
+    assert(std.text.contains(bad, "\"transition_action\":\"invalid_json\""))
+
+    let open_wait = "{\"action\":\"allow_native\",\"target\":\"bus\",\"now_epoch\":110.0,\"failure_threshold\":3,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"OPEN\",\"failure_count\":3,\"last_failure_epoch\":100.0,\"last_failure_reason\":\"boom\",\"opened_at_epoch\":100.0,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":null,\"immediate_open\":false,\"error_category\":null}"
+    let out_wait = breaker_eval_json(open_wait)
+    assert(std.text.contains(out_wait, "\"allowed\":false"))
+    assert(std.text.contains(out_wait, "\"transition_action\":\"deny_open\""))
+
+    let ho_acquire = "{\"action\":\"allow_native\",\"target\":\"bus\",\"now_epoch\":150.0,\"failure_threshold\":3,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"HALF_OPEN\",\"failure_count\":3,\"last_failure_epoch\":100.0,\"last_failure_reason\":\"boom\",\"opened_at_epoch\":100.0,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":null,\"immediate_open\":false,\"error_category\":null}"
+    let out_acq = breaker_eval_json(ho_acquire)
+    assert(std.text.contains(out_acq, "\"allowed\":true"))
+    assert(std.text.contains(out_acq, "\"transition_action\":\"half_open_probe_acquired\""))
+    assert(std.text.contains(out_acq, "\"probe_in_flight\":true"))
+
+    let ho_fail = "{\"action\":\"record_failure\",\"target\":\"bus\",\"now_epoch\":151.0,\"failure_threshold\":3,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"HALF_OPEN\",\"failure_count\":3,\"last_failure_epoch\":100.0,\"last_failure_reason\":\"boom\",\"opened_at_epoch\":100.0,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":true},\"reason\":\"probe_err\",\"immediate_open\":false,\"error_category\":null}"
+    let out_ho_fail = breaker_eval_json(ho_fail)
+    assert(std.text.contains(out_ho_fail, "\"state\":\"OPEN\""))
+    assert(std.text.contains(out_ho_fail, "\"transition_action\":\"half_open_to_open\""))
+    assert(std.text.contains(out_ho_fail, "\"fatal\":true"))
+
+    let trip = "{\"action\":\"trip_open\",\"target\":\"bus\",\"now_epoch\":200.0,\"failure_threshold\":5,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"CLOSED\",\"failure_count\":0,\"last_failure_epoch\":null,\"last_failure_reason\":null,\"opened_at_epoch\":null,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":\"panic\",\"immediate_open\":true,\"error_category\":null}"
+    let out_trip1 = breaker_eval_json(trip)
+    let out_trip2 = breaker_eval_json(trip)
+    assert(out_trip1 == out_trip2)
+    assert(std.text.contains(out_trip1, "\"state\":\"OPEN\""))
+    assert(std.text.contains(out_trip1, "\"transition_action\":\"trip_open\""))
+
+    let non_fatal_gate = "{\"action\":\"record_failure\",\"target\":\"bus\",\"now_epoch\":201.0,\"failure_threshold\":2,\"cooldown_seconds\":30.0,\"state\":{\"state\":\"CLOSED\",\"failure_count\":0,\"last_failure_epoch\":null,\"last_failure_reason\":null,\"opened_at_epoch\":null,\"last_success_epoch\":null,\"immediate_open\":false,\"probe_in_flight\":false},\"reason\":\"denied\",\"immediate_open\":false,\"error_category\":\"GATE_REJECTED\"}"
+    let out_nf_gate = breaker_eval_json(non_fatal_gate)
+    assert(std.text.contains(out_nf_gate, "\"changed\":false"))
+    assert(std.text.contains(out_nf_gate, "\"transition_action\":\"non_fatal_failure_ignored\""))
+}
+
+test "parity_eval malformed json, threshold boundaries, and determinism" {
+    let bad = parity_eval_json("not-json")
+    assert(std.text.contains(bad, "\"ok\":false"))
+
+    let mixed = "{\"target\":\"bus\",\"min_parity_rate\":0.5,\"max_mismatch_count\":1,\"pairs\":[{\"vector_id\":\"v1\",\"baseline_exit_code\":0,\"baseline_verdict\":\"PASS\",\"baseline_ok\":true,\"candidate_exit_code\":0,\"candidate_verdict\":\"PASS\",\"candidate_ok\":true},{\"vector_id\":\"v2\",\"baseline_exit_code\":0,\"baseline_verdict\":\"PASS\",\"baseline_ok\":true,\"candidate_exit_code\":0,\"candidate_verdict\":\"WARN\",\"candidate_ok\":true}]}"
+    let m1 = parity_eval_json(mixed)
+    let m2 = parity_eval_json(mixed)
+    assert(m1 == m2)
+    assert(std.text.contains(m1, "\"ok\":true"))
+    assert(std.text.contains(m1, "\"exact_match\":false"))
+    assert(std.text.contains(m1, "\"mismatches\":1"))
+    assert(std.text.contains(m1, "\"mismatched_vector_ids\":[\"v2\"]"))
+}
+
+test "sha256 NIST multi-block vector" {
+    assert(sha256_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+}

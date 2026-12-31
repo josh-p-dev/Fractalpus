@@ -34,3 +34,80 @@ test "score_share_hit_behavioral" {
 pub fn test_share_hit_s0_live_entrypoint() -> u8 needs { std.sys.Stdio } {
     share_hit_s0.run_cli_args(["--version"])
 }
+
+test "superlinear_read_share_lift_and_coherency" {
+    let res = score_share_hit(ShareHitInput {
+        total_lookups: 100i64,
+        hits: 90i64,
+        stale_read_faults: 0i64,
+        cross_agent_reuse_hits: 72i64,
+        solo_hits: 18i64,
+        active_agents: 8i64,
+        unique_keys: 12i64,
+        total_latency_ms: 150.0,
+        total_cold_latency_ms: 1000.0,
+        total_cost_usd: 0.2,
+        total_cold_cost_usd: 2.0,
+        bytes_served: 12000i64,
+        cold_baseline_bytes: 100000i64,
+    })
+    assert res.ok
+    assert res.valid_hits == 90i64
+    assert res.coherency_verified
+    assert res.coherency_fault_rate == 0.0
+    assert res.hit_rate_n > res.hit_rate_1
+    assert res.read_share_lift > 0.5
+    assert res.cross_agent_reuse_ratio == 0.8
+    assert res.fan_out_multiplier == 7.0
+    assert res.latency_reduction_pct == 85.0
+    assert res.cost_reduction_pct == 90.0
+    assert res.bytes_saved == 88000i64
+}
+
+test "zero_denominators_and_clamping_safety" {
+    let zero_res = score_share_hit(ShareHitInput {
+        total_lookups: 0i64,
+        hits: 0i64,
+        stale_read_faults: 0i64,
+        cross_agent_reuse_hits: 0i64,
+        solo_hits: 0i64,
+        active_agents: 0i64,
+        unique_keys: 0i64,
+        total_latency_ms: 0.0,
+        total_cold_latency_ms: 0.0,
+        total_cost_usd: 0.0,
+        total_cold_cost_usd: 0.0,
+        bytes_served: 500i64,
+        cold_baseline_bytes: 100i64,
+    })
+    assert zero_res.ok
+    assert zero_res.valid_hits == 0i64
+    assert zero_res.hit_rate_n == 0.0
+    assert zero_res.hit_rate_1 == 0.0
+    assert zero_res.fan_out_multiplier == 1.0
+    assert zero_res.bytes_saved == 0i64
+    assert zero_res.coherency_verified
+
+    let stale_clamp = score_share_hit(ShareHitInput {
+        total_lookups: 5i64,
+        hits: 2i64,
+        stale_read_faults: 9i64,
+        cross_agent_reuse_hits: 1i64,
+        solo_hits: 1i64,
+        active_agents: 2i64,
+        unique_keys: 1i64,
+        total_latency_ms: 10.0,
+        total_cold_latency_ms: 10.0,
+        total_cost_usd: 1.0,
+        total_cold_cost_usd: 1.0,
+        bytes_served: 10i64,
+        cold_baseline_bytes: 10i64,
+    })
+    assert stale_clamp.valid_hits == 0i64
+    assert !stale_clamp.coherency_verified
+
+    provide { std.sys.Stdio.Capture } {
+        let code = share_hit_s0.run_cli_args(["unknown-cmd"])
+        assert code == 2u8
+    }
+}

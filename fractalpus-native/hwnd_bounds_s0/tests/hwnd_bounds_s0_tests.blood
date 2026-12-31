@@ -20,3 +20,116 @@ pub fn test_cli_live_entrypoint_fn() {
         assert(code == 0u8)
     }
 }
+
+pub fn test_dpi_scaling_multi_monitor_bounds() {
+    let r100 = canonicalize_bounds(HwndBoundsInput {
+        left: 100i64, top: 200i64, right: 1100i64, bottom: 900i64,
+        client_offset_x: 8i64, client_offset_y: 31i64, client_width: 0i64, client_height: 0i64,
+        dpi: 96i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 1920i64, monitor_bottom: 1080i64,
+    })
+    assert(r100.ok)
+    assert(r100.dpi == 96i64)
+    assert(r100.dpi_scale_pct == 100i64)
+    assert(r100.physical_width == 1000i64)
+    assert(r100.physical_height == 700i64)
+    assert(r100.logical_width == 1000i64)
+    assert(r100.logical_height == 700i64)
+    assert(r100.client_left == 108i64)
+    assert(r100.client_top == 231i64)
+    assert(r100.client_right == 1108i64)
+    assert(r100.client_bottom == 931i64)
+    assert(!r100.is_offscreen)
+    assert(!r100.is_minimized)
+    assert(!r100.is_degenerate)
+    assert(!r100.is_inverted)
+    assert(r100.flags[0] == "OK")
+
+    let r150 = canonicalize_bounds(HwndBoundsInput {
+        left: 150i64, top: 300i64, right: 1650i64, bottom: 1200i64,
+        client_offset_x: 12i64, client_offset_y: 45i64, client_width: 1476i64, client_height: 840i64,
+        dpi: 144i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 2560i64, monitor_bottom: 1440i64,
+    })
+    assert(r150.dpi == 144i64)
+    assert(r150.dpi_scale_pct == 150i64)
+    assert(r150.logical_left == 100i64)
+    assert(r150.logical_top == 200i64)
+    assert(r150.logical_right == 1100i64)
+    assert(r150.logical_bottom == 800i64)
+    assert(r150.logical_width == 1000i64)
+    assert(r150.logical_height == 600i64)
+    assert(r150.client_right == 1638i64)
+    assert(r150.client_bottom == 1185i64)
+
+    let r200 = canonicalize_bounds(HwndBoundsInput {
+        left: -1920i64, top: 0i64, right: -960i64, bottom: 1080i64,
+        client_offset_x: 0i64, client_offset_y: 0i64, client_width: 0i64, client_height: 0i64,
+        dpi: 192i64,
+        monitor_left: -1920i64, monitor_top: 0i64, monitor_right: 0i64, monitor_bottom: 1080i64,
+    })
+    assert(r200.dpi_scale_pct == 200i64)
+    assert(r200.logical_left == -960i64)
+    assert(r200.logical_right == -480i64)
+    assert(r200.logical_width == 480i64)
+    assert(r200.visible_width == 960i64)
+    assert(!r200.is_offscreen)
+}
+
+pub fn test_dpi_fallback_and_clamping() {
+    let clamped = canonicalize_bounds(HwndBoundsInput {
+        left: 1500i64, top: 100i64, right: 2200i64, bottom: 1200i64,
+        client_offset_x: 0i64, client_offset_y: 0i64, client_width: 0i64, client_height: 0i64,
+        dpi: 0i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 1920i64, monitor_bottom: 1080i64,
+    })
+    assert(clamped.dpi == 96i64)
+    assert(clamped.dpi_scale_pct == 100i64)
+    assert(clamped.visible_left == 1500i64)
+    assert(clamped.visible_right == 1920i64)
+    assert(clamped.visible_bottom == 1080i64)
+    assert(clamped.visible_width == 420i64)
+    assert(clamped.visible_height == 980i64)
+    assert(!clamped.is_offscreen)
+    assert(clamped.flags[0] == "CLAMPED")
+
+    let offscreen = canonicalize_bounds(HwndBoundsInput {
+        left: 2000i64, top: 0i64, right: 2600i64, bottom: 400i64,
+        client_offset_x: 0i64, client_offset_y: 0i64, client_width: 0i64, client_height: 0i64,
+        dpi: 96i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 1920i64, monitor_bottom: 1080i64,
+    })
+    assert(offscreen.is_offscreen)
+    assert(offscreen.visible_width == 0i64)
+    assert(offscreen.visible_height == 0i64)
+    assert(offscreen.flags[0] == "OFFSCREEN")
+}
+
+pub fn test_minimized_inverted_degenerate_and_unknown_cli() {
+    let min_res = canonicalize_bounds(HwndBoundsInput {
+        left: -32000i64, top: -32000i64, right: -31840i64, bottom: -31972i64,
+        client_offset_x: 0i64, client_offset_y: 0i64, client_width: 0i64, client_height: 0i64,
+        dpi: 96i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 1920i64, monitor_bottom: 1080i64,
+    })
+    assert(min_res.is_minimized)
+    assert(min_res.is_offscreen)
+    assert(min_res.visible_width == 0i64)
+
+    let inv_res = canonicalize_bounds(HwndBoundsInput {
+        left: 500i64, top: 400i64, right: 200i64, bottom: 300i64,
+        client_offset_x: 0i64, client_offset_y: 0i64, client_width: 0i64, client_height: 0i64,
+        dpi: 96i64,
+        monitor_left: 0i64, monitor_top: 0i64, monitor_right: 1920i64, monitor_bottom: 1080i64,
+    })
+    assert(inv_res.is_inverted)
+    assert(inv_res.is_degenerate)
+    assert(inv_res.is_offscreen)
+    assert(inv_res.physical_width == 0i64)
+    assert(inv_res.physical_height == 0i64)
+
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(["bogus-cmd"])
+        assert(code == 2u8)
+    }
+}

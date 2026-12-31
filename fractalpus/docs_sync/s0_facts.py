@@ -1499,6 +1499,46 @@ def _compute_facts_sha256(facts: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def diff_s0_facts(
+    expected_facts: dict[str, Any],
+    actual_facts: dict[str, Any],
+    *,
+    ignore_keys: tuple[str, ...] = ("repo_root",),
+) -> dict[str, Any]:
+    """Deterministically diff two S0 fact dictionaries and report exact mismatched keys.
+
+    Pure stdlib, zero network calls. Ignores host-specific keys such as ``repo_root``
+    by default so comparisons across checkouts stay reproducible.
+    """
+    ignored = set(ignore_keys)
+    expected_keys = {k for k in expected_facts if k not in ignored}
+    actual_keys = {k for k in actual_facts if k not in ignored}
+
+    added: dict[str, Any] = {
+        k: actual_facts[k] for k in sorted(actual_keys - expected_keys)
+    }
+    removed: dict[str, Any] = {
+        k: expected_facts[k] for k in sorted(expected_keys - actual_keys)
+    }
+    changed: dict[str, dict[str, Any]] = {}
+    for k in sorted(expected_keys & actual_keys):
+        exp_val = expected_facts[k]
+        act_val = actual_facts[k]
+        if json.dumps(exp_val, sort_keys=True, ensure_ascii=False) != json.dumps(
+            act_val, sort_keys=True, ensure_ascii=False
+        ):
+            changed[k] = {"expected": exp_val, "actual": act_val}
+
+    mismatched_keys = sorted(set(added) | set(removed) | set(changed))
+    return {
+        "ok": not mismatched_keys,
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "mismatched_keys": mismatched_keys,
+    }
+
+
 def _render_capabilities_and_roadmap(facts: dict[str, Any]) -> str:
     ver = facts["version"]
     ver_tuple = _parse_version_tuple(ver)
@@ -2643,6 +2683,7 @@ def extract_s0_bundle(
                     f"Fix {MANIFEST_REL_PATH} or pyproject.toml, then run: {REMEDIATION_COMMAND}",
                 )
             ],
+            "mismatched_keys": ["manifest_or_facts_error"],
             "engine": "s0_facts",
         }
 
@@ -2723,6 +2764,13 @@ def extract_s0_bundle(
         all_matches.extend(doc_matches)
         all_mismatches.extend(doc_mismatches)
 
+    mismatched_keys = sorted(
+        {
+            str(m.get("label"))
+            for m in all_mismatches
+            if isinstance(m, dict) and m.get("label")
+        }
+    )
     return {
         "ok": len(all_mismatches) == 0,
         "mode": mode,
@@ -2737,5 +2785,6 @@ def extract_s0_bundle(
         "doc_texts": doc_texts,
         "matches": all_matches,
         "mismatches": all_mismatches,
+        "mismatched_keys": mismatched_keys,
         "engine": "s0_facts",
     }

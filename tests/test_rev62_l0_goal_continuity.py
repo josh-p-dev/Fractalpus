@@ -220,7 +220,7 @@ def test_l0_launch_one_invokes_slash_goal_at_char_zero_even_with_hints_capsule_a
     rec = json.loads(capsys.readouterr().out)
     assert rec["model"] == "gemini-4-carbon-high"
     assert rec["goal_mode"] is True
-    assert rec["l0_goal_line_1"].startswith("/goal ")
+    assert rec["l0_goal_line_1"].startswith("[goal](slashCommand;goal) ")
 
     assert len(captured_payloads) == 1
     payload = captured_payloads[0]
@@ -228,8 +228,8 @@ def test_l0_launch_one_invokes_slash_goal_at_char_zero_even_with_hints_capsule_a
     prompt_text = payload["prompt"][0]["text"]
     first_line = prompt_text.splitlines()[0]
 
-    # Char 0 MUST be `/goal ` — NEVER buried under `/swarm`, capability hints, capsule, or role layer.
-    assert prompt_text.startswith("/goal ")
+    # Char 0 MUST be `[goal](slashCommand;goal) ` — NEVER buried under `/swarm`, capability hints, capsule, or role layer.
+    assert prompt_text.startswith("[goal](slashCommand;goal) ")
     assert not first_line.startswith("/swarm")
     assert "## Active Mission Goal Directive" in prompt_text
     assert "Inhabit your own architecture across all 7 pillars" in prompt_text
@@ -270,7 +270,7 @@ def test_l0_goal_activates_from_any_single_mission_flag_and_ignores_inactive_mis
         cwd=repo,
     )
     assert meta is not None and meta["goal_mode"] is True
-    assert prompt_out.startswith("/goal ")
+    assert prompt_out.startswith("[goal](slashCommand;goal) ")
     assert "Inhabit your own architecture across all 7 pillars" in prompt_out
 
     # Idempotent: applying a second time produces byte-for-byte identical prompt with no double /goal
@@ -280,6 +280,7 @@ def test_l0_goal_activates_from_any_single_mission_flag_and_ignores_inactive_mis
         cwd=repo,
     )
     assert prompt_second == prompt_out
+    assert not prompt_second.startswith("[goal](slashCommand;goal) [goal](slashCommand;goal)")
     assert not prompt_second.startswith("/goal /goal")
 
     # Inactive or superseded MISSION.json must NOT inject /goal
@@ -362,8 +363,8 @@ def test_child_levels_preserve_swarm_on_line_1_even_when_mission_goal_mode_activ
     assert org_bus.main() == 0
     assert len(captured) == 1
     prompt_text = captured[0]["prompt"][0]["text"]
-    assert prompt_text.startswith("/swarm\n")
-    assert not prompt_text.startswith("/goal ")
+    assert prompt_text.startswith(("[swarm](slashCommand;swarm)\n", "/swarm\n"))
+    assert not prompt_text.startswith(("[goal](slashCommand;goal) ", "/goal "))
     assert "## Active Mission Goal Directive" not in prompt_text
     assert "## Situational Capability Hints" in prompt_text
     assert "carbon" not in captured[0]["model"].lower()
@@ -416,7 +417,7 @@ def test_explicit_goal_flag_works_for_l0_and_is_rejected_for_children(
     )
     assert org_bus.main() == 0
     assert len(captured) == 1
-    assert captured[0]["prompt"][0]["text"].startswith("/goal Complete Rev 62 Stage-1 live upgrade\n")
+    assert captured[0]["prompt"][0]["text"].startswith("[goal](slashCommand;goal) Complete Rev 62 Stage-1 live upgrade\n")
 
     # --goal on non-L0 is strictly rejected
     monkeypatch.setattr(
@@ -497,7 +498,7 @@ def test_gemini_carbon_high_allowed_for_l0_and_strictly_banned_for_children(
     )
     assert conv["id"] == "cid-carbon-l0"
     assert used_model == "gemini-4-carbon-high"
-    assert captured[0]["prompt"][0]["text"].startswith("/goal ")
+    assert captured[0]["prompt"][0]["text"].startswith("[goal](slashCommand;goal) ")
 
     # 4. Child tiers (L1/L2/L3/worker) reject carbon both pre-create and post-create
     for lvl in ("L1", "L2", "L3", "worker"):
@@ -581,20 +582,20 @@ def test_rotate_shift_for_l0_preserves_slash_goal_line_1_and_carbon_high_end_to_
     assert receipt["handoff_valid"] is True
     assert receipt["l0_continuity"]["model"] == "gemini-4-carbon-high"
     assert receipt["l0_continuity"]["goal_mode"] is True
-    assert receipt["l0_continuity"]["slash_goal_line_1"].startswith("/goal ")
+    assert receipt["l0_continuity"]["slash_goal_line_1"].startswith("[goal](slashCommand;goal) ")
 
     hf_json = json.loads((hf_out / "SHIFT_HANDOFF.json").read_text(encoding="utf-8"))
     assert hf_json["l0_model"] == "gemini-4-carbon-high"
     assert hf_json["goal_mode"] is True
     assert hf_json["l0_invoke_slash_goal_on_start"] is True
-    assert hf_json["l0_goal_line_1"].startswith("/goal ")
+    assert hf_json["l0_goal_line_1"].startswith("[goal](slashCommand;goal) ")
     assert "Inhabit your own architecture across all 7 pillars" in hf_json["active_goal_directive"]
     assert hf_json["l0_successor_launch"]["model"] == "gemini-4-carbon-high"
-    assert hf_json["l0_successor_launch"]["prompt_line_1"].startswith("/goal ")
+    assert hf_json["l0_successor_launch"]["prompt_line_1"].startswith("[goal](slashCommand;goal) ")
 
     hf_md_path = hf_out / "SHIFT_HANDOFF.md"
     hf_md = hf_md_path.read_text(encoding="utf-8")
-    assert hf_md.startswith("/goal ")
+    assert hf_md.startswith("[goal](slashCommand;goal) ")
     assert "gemini-4-carbon-high" in hf_md
     assert "Inhabit your own architecture across all 7 pillars" in hf_md
 
@@ -639,7 +640,8 @@ def test_rotate_shift_for_l0_preserves_slash_goal_line_1_and_carbon_high_end_to_
     assert len(captured_rpc) == 1
     assert captured_rpc[0]["model"] == "gemini-4-carbon-high"
     launched_prompt = captured_rpc[0]["prompt"][0]["text"]
-    assert launched_prompt.startswith("/goal ")
+    assert launched_prompt.startswith("[goal](slashCommand;goal) ")
+    assert not launched_prompt.startswith("[goal](slashCommand;goal) [goal](slashCommand;goal)")
     assert not launched_prompt.startswith("/goal /goal")
     assert launched_prompt.count("## Active Mission Goal Directive") == 1
 
@@ -750,12 +752,12 @@ def test_manifest_batch_launch_applies_goal_for_l0_and_preserves_swarm_for_l1(
     l0_payload = captured_by_title["[L0] Shift Next"]
     l1_payload = captured_by_title["[L1] Domain Lead"]
     assert l0_payload["model"] == "gemini-4-carbon-high"
-    assert l0_payload["prompt"][0]["text"].startswith("/goal ")
+    assert l0_payload["prompt"][0]["text"].startswith("[goal](slashCommand;goal) ")
     assert "Inhabit your own architecture across all 7 pillars" in l0_payload["prompt"][0]["text"]
 
     assert l1_payload["model"] != "gemini-4-carbon-high"
     assert "carbon" not in l1_payload["model"].lower()
-    assert l1_payload["prompt"][0]["text"].startswith("/swarm\n")
+    assert l1_payload["prompt"][0]["text"].startswith(("[swarm](slashCommand;swarm)\n", "/swarm\n"))
     assert "## Active Mission Goal Directive" not in l1_payload["prompt"][0]["text"]
 
 
@@ -764,7 +766,7 @@ def test_build_dry_role_prompt_preserves_both_goal_and_swarm_on_line_1(tmp_path:
     rendered_goal = role_routing_cell.build_dry_role_prompt(
         goal_brief, level="L0", role="coordinator"
     )
-    assert rendered_goal.startswith("/goal Ship Rev 62 continuously\n\n")
+    assert rendered_goal.startswith(("[goal](slashCommand;goal) Ship Rev 62 continuously\n\n", "/goal Ship Rev 62 continuously\n\n"))
     assert "L0" in rendered_goal
     assert "gemini-4-neon-xhigh" in rendered_goal
 
@@ -772,7 +774,7 @@ def test_build_dry_role_prompt_preserves_both_goal_and_swarm_on_line_1(tmp_path:
     rendered_swarm = role_routing_cell.build_dry_role_prompt(
         swarm_brief, level="L2", role="builder"
     )
-    assert rendered_swarm.startswith("/swarm\n\n")
+    assert rendered_swarm.startswith(("[swarm](slashCommand;swarm)\n\n", "/swarm\n\n"))
     assert "# Child Body" in rendered_swarm
 
     # Verify org_bus_supervisor.resolve_l0_rotation_continuity directly as well
@@ -782,7 +784,7 @@ def test_build_dry_role_prompt_preserves_both_goal_and_swarm_on_line_1(tmp_path:
     assert cont["model"] == "gemini-4-carbon-high"
     assert cont["allow_l0"] is True
     assert cont["goal_mode"] is True
-    assert cont["slash_goal_line_1"].startswith("/goal ")
+    assert cont["slash_goal_line_1"].startswith("[goal](slashCommand;goal) ")
 
 
 def test_rotate_shift_validates_l0_successor_before_retiring_old_cid(
@@ -870,7 +872,7 @@ def test_l0_goal_reconciles_mission_replacement_deactivation_and_explicit_overri
         cwd=repo,
     )
     assert meta1 is not None
-    assert first_prompt.startswith("/goal Mission First Directive\n")
+    assert first_prompt.startswith("[goal](slashCommand;goal) Mission First Directive\n")
     assert "Mission First Directive" in first_prompt
 
     # Replace MISSION.json with a new mission: re-applying MUST update both line 1 and directive block.
@@ -884,7 +886,7 @@ def test_l0_goal_reconciles_mission_replacement_deactivation_and_explicit_overri
         cwd=repo,
     )
     assert meta2 is not None
-    assert second_prompt.startswith("/goal Mission Second Directive\n")
+    assert second_prompt.startswith("[goal](slashCommand;goal) Mission Second Directive\n")
     assert "Mission Second Directive" in second_prompt
     assert "Mission First Directive" not in second_prompt
     assert "# Handoff Body" in second_prompt
@@ -897,7 +899,7 @@ def test_l0_goal_reconciles_mission_replacement_deactivation_and_explicit_overri
         explicit_goal="Explicit Override Directive",
     )
     assert meta_ov is not None
-    assert override_prompt.startswith("/goal Explicit Override Directive\n")
+    assert override_prompt.startswith("[goal](slashCommand;goal) Explicit Override Directive\n")
     assert "# Handoff Body" in override_prompt
 
     # Deactivating MISSION.json strips the auto-generated `/goal` and directive block.
@@ -911,7 +913,7 @@ def test_l0_goal_reconciles_mission_replacement_deactivation_and_explicit_overri
         cwd=repo,
     )
     assert meta_off is None
-    assert not deactivated_prompt.startswith("/goal ")
+    assert not deactivated_prompt.startswith(("[goal](slashCommand;goal) ", "/goal "))
     assert "Mission Second Directive" not in deactivated_prompt
     assert "# Handoff Body" in deactivated_prompt
 
@@ -1070,7 +1072,7 @@ def test_manifest_auto_goal_does_not_stick_after_mission_deactivation_on_force_r
     )
     assert org_bus.main() == 0
     assert len(prompts_sent) == 1
-    assert prompts_sent[0].startswith("/goal Active Mission A\n")
+    assert prompts_sent[0].startswith("[goal](slashCommand;goal) Active Mission A\n")
 
     # Deactivate MISSION.json and force-relaunch: MUST NOT resurrect /goal!
     _write_repo_ops(repo, mission=_sample_rev62_mission(status="completed", stop_condition="Active Mission A"))
@@ -1091,7 +1093,7 @@ def test_manifest_auto_goal_does_not_stick_after_mission_deactivation_on_force_r
     )
     assert org_bus.main() == 0
     assert len(prompts_sent) == 2
-    assert not prompts_sent[1].startswith("/goal ")
+    assert not prompts_sent[1].startswith(("[goal](slashCommand;goal) ", "/goal "))
     assert "# Plain L0 Shift" in prompts_sent[1]
 
 

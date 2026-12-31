@@ -27,6 +27,7 @@ from fractalpus.smartscripts.s2_providers.base import (
     redact_egress_text,
 )
 from fractalpus.smartscripts.s2_providers.registry import register_s2_provider
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
     from scripts.config_loader import (
@@ -191,6 +192,8 @@ class CodexAstraProvider(MultimodalS2Provider):
                 )
                 proc: subprocess.Popen[str] | None = None
                 try:
+                    iso_kwargs = isolated_subprocess_popen_kwargs()
+                    iso_flags = int(iso_kwargs.pop("creationflags", 0) or 0)
                     proc = subprocess.Popen(
                         cmd,
                         cwd=str(cwd),
@@ -198,7 +201,8 @@ class CodexAstraProvider(MultimodalS2Provider):
                         stderr=subprocess.PIPE,
                         text=True,
                         shell=False,
-                        **isolated_subprocess_popen_kwargs(),
+                        **iso_kwargs,
+                        **windows_silent_subprocess_kwargs(iso_flags),
                     )
                     stdout, stderr = proc.communicate(
                         timeout=float(request.timeout_s)

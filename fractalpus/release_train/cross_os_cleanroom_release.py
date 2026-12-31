@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Zero-Touch Cross-OS External Clean-Room Install & Upgrade Crucible.
 
 Pure-stdlib verification engine for validating built Python wheels and staged
@@ -31,6 +32,8 @@ from pathlib import Path
 from typing import Any
 
 import tomllib
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
 SUPPORTED_PROFILES: frozenset[str] = frozenset({"windows", "linux", "macos"})
@@ -671,6 +674,7 @@ def verify_sterile_subprocess_import(
                 text=True,
                 timeout=timeout_seconds,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             return {

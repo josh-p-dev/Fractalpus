@@ -25,6 +25,8 @@ import re
 import time
 from typing import Any, Mapping, Sequence
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "CompressedHandoffCapsuleV1"
 VERIFICATION_SCHEMA_VERSION = "LosslessVerificationResultV1"
 ORGAN_ID = "fractalpus.consolidation.lossless_handoff_compressor"
@@ -708,6 +710,7 @@ def _s2_execute_tool(repo_root: Path, name: str, args: Mapping[str, Any]) -> str
                 text=True,
                 timeout=5,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             return (proc.stdout or "").strip()
         except Exception as exc:

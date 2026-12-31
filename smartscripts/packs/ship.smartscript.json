@@ -1,0 +1,70 @@
+{
+  "schema": "smartscript.v2",
+  "id": "ship",
+  "name": "Emergent End-to-End Delivery Accelerator (Verify -> Review -> PR -> CI -> Merge)",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_inspect_context",
+      "tier": "S0",
+      "kind": "readonly_context_inspection",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:inspect_project_context",
+      "depends_on": [],
+      "description": "Inspect live repository stack, git diff semantic risk profile, CI tooling, and .ops/ state."
+    },
+    {
+      "id": "stage_2_emergent_interview",
+      "tier": "S0+S2_embedded",
+      "kind": "emergent_interview_generation",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:generate_emergent_interview",
+      "depends_on": [
+        "stage_1_inspect_context"
+      ],
+      "description": "Generate risk-calibrated delivery interview questions without hardcoded file-count cutoffs or static menus."
+    },
+    {
+      "id": "stage_3_verifier_preset",
+      "tier": "S0",
+      "kind": "prompt_preset_resolution",
+      "entrypoint": "fractalpus.prompts.presets:get_builtin_preset",
+      "depends_on": [
+        "stage_1_inspect_context"
+      ],
+      "description": "Resolve built-in StrictVerifier and AntiMonkeyPaw presets for Honesty Ladder peer-review and receipt checks."
+    },
+    {
+      "id": "stage_4_execution_spec",
+      "tier": "S0+S2_embedded",
+      "kind": "execution_spec_synthesis",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:build_parameterized_execution_spec",
+      "depends_on": [
+        "stage_2_emergent_interview",
+        "stage_3_verifier_preset"
+      ],
+      "description": "Compile the parameterized verify -> peer-review -> PR -> green CI -> stream-merge -> optional micro-release execution spec."
+    }
+  ],
+  "next_step_triggers": [
+    {
+      "trigger": "[anti-monkey-paw](slashCommand;anti-monkey-paw)",
+      "when": "Before merging when semantic risk is elevated or verification receipts need an anti-gaming audit."
+    },
+    {
+      "trigger": "[status](slashCommand;status)",
+      "when": "After stream-merge to confirm clean branch, PR, and .ops/ state."
+    },
+    {
+      "trigger": "[upgrade](slashCommand;upgrade)",
+      "when": "When Fractalpus tooling or skills need to be refreshed after landing changes."
+    },
+    {
+      "trigger": "[fractalpus-feedback](slashCommand;fractalpus-feedback)",
+      "when": "To record local-only delivery friction or workflow improvement notes."
+    }
+  ]
+}

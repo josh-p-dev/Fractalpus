@@ -18,6 +18,7 @@ from fractalpus.auditor_cells.config_and_io import (
 )
 from fractalpus.auditor_cells.tdd_slop_extractor import extract_tdd_slop_guard_evidence
 from fractalpus.auditor_cells.tdd_slop_helpers import _SLOP_HUNK_RE
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 def _parse_unified_diff_lines(diff_text: str) -> dict[str, set[int]]:
@@ -118,6 +119,7 @@ def scan_tdd_slop_guard(
                 capture_output=True,
                 text=True,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except OSError as exc:
             return _error_result(f"Failed to run git diff for diff_base '{diff_base}': {exc}")

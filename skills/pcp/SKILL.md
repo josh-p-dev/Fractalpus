@@ -3,31 +3,31 @@ name: pcp
 description: Human-facing /pcp Post-Compaction Prompt armer & drawer (inline text, @prompt:<Name> anchors, bare /pcp manage drawer with compactions_survived) plus the DRY Role + LevelN PCP engine (pcp/levels/*.md x pcp/roles/*.md) auto-injected on CHECKPOINT compactions.
 ---
 
-# `/pcp` — Post-Compaction Prompt Armer & Drawer
+# `[pcp](slashCommand;pcp)` — Post-Compaction Prompt Armer & Drawer
 
-Arm persistent human instructions that survive `/compact` and shift rollovers automatically, **with zero manual hook-juggling**. Right after compaction or shift rollover, `hooks/pcp_recovery_hook.py` deterministically re-injects your armed anchor alongside the compiled DRY PCP matrix.
+Arm persistent human instructions that survive [compact](slashCommand;compact) and shift rollovers automatically, **with zero manual hook-juggling**. Right after compaction or shift rollover, `hooks/pcp_recovery_hook.py` deterministically re-injects your armed anchor alongside the compiled DRY PCP matrix.
 
 > **Encoding:** Store all anchor notes, prompt files, and skill docs as **BOM-less UTF-8 with `\n` (LF) line endings** (no `\r\n`, no UTF-8 BOM).
 
-## 1. Human-Facing `/pcp` Workflows
+## 1. Human-Facing `[pcp](slashCommand;pcp)` Workflows
 
-### A. Arm an Inline Post-Compaction Anchor: `/pcp <inline text>`
+### A. Arm an Inline Post-Compaction Anchor: `[pcp](slashCommand;pcp) <inline text>`
 Immediately arms a persistent human post-compaction anchor for the active conversation (or repo default when switched in the drawer):
 ```text
-/pcp Keep all changes strictly scoped to the parser fix and verify with pytest before replying.
+[pcp](slashCommand;pcp) Keep all changes strictly scoped to the parser fix and verify with pytest before replying.
 ```
-- Survives `/compact` and shift rollover automatically via `hooks/pcp_recovery_hook.py`.
+- Survives [compact](slashCommand;compact) and shift rollover automatically via `hooks/pcp_recovery_hook.py`.
 - Zero manual hook editing, zero copy-pasting after compaction.
 
-### B. Arm a Prompt Vault Anchor: `/pcp @prompt:<Name> [optional mission anchor]`
-References a reusable Prompt Vault entry created with `/pp` (or built-in presets like `AmbitionMax`, `AntiMonkeyPaw`, `StrictVerifier`), optionally paired with a short mission anchor:
+### B. Arm a Prompt Vault Anchor: `[pcp](slashCommand;pcp) @prompt:<Name> [optional mission anchor]`
+References a reusable Prompt Vault entry created with [pp](slashCommand;pp) (or built-in presets like `AmbitionMaxx`, `AntiMonkeyPaw`, `StrictVerifier`), optionally paired with a short mission anchor:
 ```text
-/pcp @prompt:AmbitionMax Keep pushing until verified live
+[pcp](slashCommand;pcp) @prompt:AmbitionMaxx Keep pushing until verified live
 ```
 - Resolves `@prompt:<Name>` from the Prompt Vault and keeps the mission anchor pinned right behind it across compactions.
 
-### C. Open the Inspect & Manage Drawer: Bare `/pcp`
-Invoking `/pcp` with no arguments opens an emergent **Inspect & Manage** drawer via native `ask_question`, displaying:
+### C. Open the Inspect & Manage Drawer: Bare `[pcp](slashCommand;pcp)`
+Invoking [pcp](slashCommand;pcp) with no arguments opens an emergent **Inspect & Manage** drawer via native `ask_question`, displaying:
 - The currently armed anchor (inline text or `@prompt:<Name>` + optional mission anchor)
 - Active scope (`conversation` vs. `repo-default`)
 - Status (`active` / `paused`)
@@ -41,7 +41,7 @@ From the drawer you can choose:
 5. **`Switch Scope: conversation vs repo-default`** — Toggle between conversation-scoped persistence and the repository-wide default anchor.
 
 ### D. Zero Manual Hook-Juggling
-Once armed via `/pcp`, you do **not** need to touch hooks or re-paste prompts after context compaction: `hooks/pcp_recovery_hook.py` deterministically auto-injects the active anchor immediately after `/compact` or shift rollover.
+Once armed via [pcp](slashCommand;pcp), you do **not** need to touch hooks or re-paste prompts after context compaction: `hooks/pcp_recovery_hook.py` deterministically auto-injects the active anchor immediately after [compact](slashCommand;compact) or shift rollover.
 
 ---
 
@@ -56,9 +56,9 @@ Compiled by `<PLUGIN_ROOT>/scripts/pcp_engine.py` with `fractalpus.config.json` 
   2. **Levels (`pcp/levels/{l0,l1,l2,l3,worker}.md`):**
      - `l0`: Executive (`{{MODEL_L0}}`); 3-substrate orchestration (`bus launch --manifest`, `astra-pool`, `SquadProcess`/`HyperSquadRunner`).
      - `l1`: Domain coordinator; AST-disjoint L2 fan-out; `shift_budgets.*` rotation.
-     - `l2`: Execution lead; Mode A L3 vs. `<=20`-file 1-hop `launch-sniper`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0` (zero direct product edits, native `/swarm`, or `invoke_subagent(research)` at L0/L1/L2).
-     - `l3`: Deepest tier (**hard `L4+` ceiling**); ONLY tier spawning native `/swarm` workers & leaf subagents (`l3_subagents_count >= 1`).
-     - `worker`: Disjoint `/swarm` leaf author/verifier spawned only by L3.
+     - `l2`: Execution lead; Mode A L3 vs. `<=20`-file 1-hop `launch-sniper`; `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0` (zero direct product edits, native [swarm](slashCommand;swarm), or `invoke_subagent(research)` at L0/L1/L2).
+     - `l3`: Deepest tier (**hard `L4+` ceiling**); ONLY tier spawning native [swarm](slashCommand;swarm) workers & leaf subagents (`l3_subagents_count >= 1`).
+     - `worker`: Disjoint [swarm](slashCommand;swarm) leaf author/verifier spawned only by L3.
   3. **Roles (`pcp/roles/*.md` + `.ops/pcp/{levels,roles}/*.md`, discovered dynamically — ZERO hardcoded role allowlists or fixed matrix counts):** Automatically discovers every core role (`architect`, `blood_worker`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`) AND specialist role (`showrunner`, `taste_critic`, `bounty_hunter`, `ghost_hands_operator`, `formal_prover`, `oss_diplomat`) plus repo-local overlays.
   4. **Project (`<repo>/.ops/pcp/project.md`)** + **Card (`pcp_card.json`):** Minted by `fractalpus bus launch`/`launch-one` in `<ops_runtime_dir>/shifts/<cid>.json` (override: `<artifactDirectoryPath>/scratch/pcp_card.json`).
 
@@ -75,10 +75,10 @@ PCP assembly hydrates live epistemic state alongside the static role/level layer
 - **Bi-Temporal Cone Memory & Scars:** `fractalpus memory query` + AST-scoped `.ops/graveyard.jsonl` scars (bounded by `graveyard.inject_max_scars` / `inject_max_chars`) + `fractalpus architect cones`.
 - **C5 Arrival Tablets & Federated Packs:** Verified `Arrival Tablets` (`fractalpus epistemic`, `fractalpus genius-capsule inspect|verify`) and signed federated tablets hydrated fail-closed on hygiene/signatures.
 - **`ShiftCapsuleV1` (5-Gate SHA-256 Freshness Proof):** Compact handoff capsule (`fractalpus/shift_capsule.py`) guaranteeing fresh git/file digests across `shift_budgets.*` shift rotations.
-- **Autonomic Brain (Zero Babysitting) & Cross-Organism Composition:** PCP layers instruct every tier (`L0..L3`) to autonomously engage Fractalpus's live organs on task triggers without waiting for human slash-command prompts — `/recover-intent`, SmartScripts (`fractalpus smartscripts run`, `fractalpus compose`), Jev S1 tuning + `SS-09..SS-11` (`fractalpus perturbation audit`), `reopen_radar`, blind-witness `DeliverableQAGate`, Ghost Hands (`fractalpus hands`), `<180s` `fractalpus upgrade --local-main --json`, and Push-First Comms v2 (`bus send|directory|inbox|done|rebind|retire|close-wave`; singleton `fractalpus autopilot` / `supervisor-daemon`; zero polling).
+- **Autonomic Brain (Zero Babysitting) & Cross-Organism Composition:** PCP layers instruct every tier (`L0..L3`) to autonomously engage Fractalpus's live organs on task triggers without waiting for human slash-command prompts — [recover-intent](slashCommand;recover-intent), SmartScripts (`fractalpus smartscripts run`, `fractalpus compose`), Jev S1 tuning + `SS-09..SS-11` (`fractalpus perturbation audit`), `reopen_radar`, blind-witness `DeliverableQAGate`, Ghost Hands (`fractalpus hands`), `<180s` `fractalpus upgrade --local-main --json`, and Push-First Comms v2 (`bus send|directory|inbox|done|rebind|retire|close-wave`; singleton `fractalpus autopilot` / `supervisor-daemon`; zero polling).
 
 ### 2.4 Pre-Compaction Hook (`shift_budgets.*`) & CLI (`scripts/pcp_engine.py`)
-- **`hooks/pcp_recovery_hook.py` & `hooks/shift_staleness_guard.py`:** `PreInvocation` O(1) offset check -> `{}` normally; injects compiled DRY PCP and any armed human `/pcp` anchor on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` based on the `shift_budgets.*` SSOT thresholds in `fractalpus.config.json` / `.ops/fractalpus.json`.
+- **`hooks/pcp_recovery_hook.py` & `hooks/shift_staleness_guard.py`:** `PreInvocation` O(1) offset check -> `{}` normally; injects compiled DRY PCP and any armed human [pcp](slashCommand;pcp) anchor on `CHECKPOINT #1`; emits `[SHIFT_ROTATION_TRIGGER]` based on the `shift_budgets.*` SSOT thresholds in `fractalpus.config.json` / `.ops/fractalpus.json`.
 - **Verified CLI Commands:**
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/pcp_engine.py" inspect --cwd "<repo>" --conversation-id "<CID>"

@@ -1,6 +1,6 @@
 ---
 name: shatter
-description: Autonomic-first AST-disjoint wave shattering over fractalpus.bus.shatter and wave_compiler. PreInvocation and bus launch shatter automatically; /shatter is an optional power-user override.
+description: Autonomic-first AST-disjoint wave shattering over fractalpus.bus.shatter and wave_compiler. PreInvocation and bus launch shatter automatically; [shatter](slashCommand;shatter) is an optional power-user override.
 autonomic_hooks: ["pre_invocation", "pre_dispatch", "wave_plan"]
 produces: ["ShatterSlicePlanV1"]
 consumes: ["IntentGapBundleV1", "UnhollowPlanV1"]
@@ -19,7 +19,7 @@ disable-slash-command: true
 - **Disjointness & Contention Safety:** Stage-1 VoI selects high-signal files, Stage-2 runs contention radar + AST conflict cones (emitting Stage-0 strangler-fig pre-splits for hot locks), and Stage-3 compiles strictly disjoint owned globs with fail-closed overlap checks.
 - **Push, Don't Poll:** Dispatched lanes report back via `send_message` on completion or blocker. Never poll `fractalpus bus watch`.
 
-## 2. Optional Power-User Override (`/shatter` CLI)
+## 2. Optional Power-User Override (`[shatter](slashCommand;shatter)` CLI)
 
 Use `fractalpus shatter` when you explicitly want to preview a `ShatterSlicePlanV1`, inspect persisted state, or emit a `ShatterHandoffV1` packet:
 

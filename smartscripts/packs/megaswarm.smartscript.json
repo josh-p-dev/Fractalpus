@@ -1,0 +1,75 @@
+{
+  "schema": "smartscript.v2",
+  "id": "megaswarm",
+  "name": "Megaswarm Two-Stage Emergent Parallel Orchestrator",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_0_context_and_emergent_interview",
+      "tier": "S0+S2_embedded",
+      "kind": "emergent_interview",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:build_parameterized_execution_spec",
+      "depends_on": [],
+      "description": "Inspect live repository context via inspect_project_context, generate a zero-static-menu interview via generate_emergent_interview and render_ask_question_payload, and build the parameterized execution spec."
+    },
+    {
+      "id": "stage_1_mini_brainstorm_and_disjointness_map",
+      "tier": "S0+S2_embedded",
+      "kind": "blood_s0_disjointness_gate",
+      "entrypoint": "fractalpus.megaswarm.planner:build_conflict_cone_map",
+      "depends_on": [
+        "stage_0_context_and_emergent_interview"
+      ],
+      "description": "Run focused mini-brainstorm across user-picked areas and compute the deterministic Blood S0 conflict-cone disjointness map proving 0% file overlap across all parallel writer lanes."
+    },
+    {
+      "id": "stage_2_unlimited_disjoint_worktree_fanout",
+      "tier": "S2_embedded",
+      "kind": "parallel_worktree_fanout",
+      "entrypoint": "fractalpus.megaswarm.executor:fanout_disjoint_worktrees",
+      "depends_on": [
+        "stage_1_mini_brainstorm_and_disjointness_map"
+      ],
+      "description": "Fan out #unlimited isolated worktrees for every verified disjoint lane, bounded strictly by disjoint file ownership and live OS RAM/CPU/rate-limit headroom with zero invented static caps."
+    },
+    {
+      "id": "stage_3_stream_merge_green_prs",
+      "tier": "S0",
+      "kind": "merge_train_stream",
+      "entrypoint": "fractalpus.train.runner:run_merge_train",
+      "depends_on": [
+        "stage_2_unlimited_disjoint_worktree_fanout"
+      ],
+      "description": "Stream-merge verified green disjoint PRs via fractalpus train run with command receipts and post-merge integration checks."
+    },
+    {
+      "id": "stage_4_contextual_handoff_triggers",
+      "tier": "S0",
+      "kind": "handoff_emission",
+      "entrypoint": "fractalpus.megaswarm.handoff:emit_handoff_triggers",
+      "depends_on": [
+        "stage_3_stream_merge_green_prs"
+      ],
+      "description": "Emit contextual 1-tap handoff triggers for verification, shipping, or frontier ambition escalation."
+    }
+  ],
+  "next_steps": [
+    {
+      "label": "Audit for shortcuts and unintended side effects",
+      "command": "[anti-monkey-paw](slashCommand;anti-monkey-paw)"
+    },
+    {
+      "label": "Package and ship landed changes",
+      "command": "[ship](slashCommand;ship)"
+    },
+    {
+      "label": "Escalate quality and frontier ambition",
+      "command": "[ambitionmaxx](slashCommand;ambitionmaxx)"
+    }
+  ]
+}

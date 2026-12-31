@@ -48,5 +48,5 @@ Resolve models via `scripts/config_loader.py` (no hardcoded IDs/`--effort xhigh`
 
 ## 5. Invocable Slash Commands
 <!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:START -->
-`/exorcise` · `/fractalpus` · `/fractalpus-feedback` · `/ghost-hands` · `/init-org` · `/pcp` · `/podcast` · `/pp` · `/recover-intent` · `/setup-keys` · `/smartscripts` · `/status` · `/submit-feedback` · `/upgrade`
+[ambitionmaxx](slashCommand;ambitionmaxx) · [anti-monkey-paw](slashCommand;anti-monkey-paw) · [brainstorm](slashCommand;brainstorm) · [exorcise](slashCommand;exorcise) · [fractalpus](slashCommand;fractalpus) · [fractalpus-feedback](slashCommand;fractalpus-feedback) · [ghost-hands](slashCommand;ghost-hands) · [guide](slashCommand;guide) · [init-org](slashCommand;init-org) · [mega-plan](slashCommand;mega-plan) · [megaswarm](slashCommand;megaswarm) · [pcp](slashCommand;pcp) · [podcast](slashCommand;podcast) · [pp](slashCommand;pp) · [recover-intent](slashCommand;recover-intent) · [setup-keys](slashCommand;setup-keys) · [ship](slashCommand;ship) · [smartscripts](slashCommand;smartscripts) · [status](slashCommand;status) · [submit-feedback](slashCommand;submit-feedback) · [upgrade](slashCommand;upgrade)
 <!-- FRACTALPUS:AUTOGEN:SLASH_COMMANDS:END -->

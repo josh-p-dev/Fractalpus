@@ -30,6 +30,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 try:  # Python 3.11+
     import tomllib
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
@@ -220,6 +222,7 @@ def _run_release_verify_s0(
             errors="replace",
             timeout=30,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"native_exec_error:{type(exc).__name__}"
@@ -551,6 +554,7 @@ def audit_wheel_clean_room_imports(wheel_path: Path) -> list[str]:
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout).strip() or f"exit_code={proc.returncode}"
@@ -1023,6 +1027,7 @@ def _read_git_head(repo_root: Path) -> str:
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         return ""

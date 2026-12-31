@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.slash_command_format import parse_leading_slash_command
 
 
 def _emit_bus_decision_effect(
@@ -139,8 +140,9 @@ def _emit_l0_startup_receipt(
 ) -> tuple[pathlib.Path, dict[str, Any]]:
     """Persist a durable ``L0StartupReceipt`` record for L0 launch or shift rotation."""
     binding = pre_dispatch_binding or {}
-    goal_at_zero = dispatched_prompt.startswith("/goal ")
     first_line = dispatched_prompt.splitlines()[0] if dispatched_prompt else ""
+    leading_cmd, _ = parse_leading_slash_command(first_line)
+    goal_at_zero = bool(first_line) and not first_line[0].isspace() and leading_cmd == "goal"
     ret_info = predecessor_retirement or {}
     verified_retired_cid = retired_old_cid if ret_info.get("ok") is True else ""
     receipt: dict[str, Any] = {

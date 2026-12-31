@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Fail-closed clean-room acceptance gate for the release train."""
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _PASSING_STATUS_VALUES = frozenset({"pass", "passed", "ok"})
 _BOOL_PASS_KEYS = ("ok", "passed", "overall_pass", "gate_passed")
@@ -157,6 +160,7 @@ def run_clean_room_gate(
                     errors="replace",
                     timeout=timeout_seconds,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout if isinstance(exc.stdout, str) else ""

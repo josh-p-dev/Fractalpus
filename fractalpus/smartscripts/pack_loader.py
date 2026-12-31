@@ -22,6 +22,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -252,6 +254,7 @@ def _invoke_seal_s0_native(
             capture_output=True,
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.debug("smartscript_seal_s0 native invocation failed: %s", exc)

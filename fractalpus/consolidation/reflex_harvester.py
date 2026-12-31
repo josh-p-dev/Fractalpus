@@ -48,6 +48,7 @@ from fractalpus.smartscripts.compiler import (
     validate_step_safety,
 )
 from fractalpus.smartscripts.runtime import update_capability_index
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -1168,6 +1169,7 @@ def _fetch_gh_closed_bugs_with_diagnostics(
             errors="replace",
             timeout=15,
             shell=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return [], f"gh_closed_bugs_error:{type(exc).__name__}:{_truncate(exc, 160)}"
@@ -2157,6 +2159,7 @@ def _verify_candidate_shadow_parity(
                     errors="replace",
                     timeout=_SHADOW_TIMEOUT_S,
                     shell=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 return False, f"shadow_run_{run_idx + 1}_error:{exc}"

@@ -329,7 +329,7 @@ def test_l0_models_equivalent_and_post_create_verification(
     assert conv["id"] == "cid-l0-wire"
     assert used_model == MODEL_SLUG_GEMINI_4_CARBON_HIGH
     assert captured_payloads[0]["model"] == MODEL_SLUG_GEMINI_4_CARBON_HIGH
-    assert captured_payloads[0]["prompt"][0]["text"].startswith("/goal ")
+    assert captured_payloads[0]["prompt"][0]["text"].startswith("[goal](slashCommand;goal) ")
 
     # Child tiers reject Orchestrator (Carbon) and orchestrator-carbon before any RPC
     for lvl in ("L1", "L2", "L3", "worker"):
@@ -416,4 +416,4 @@ def test_role_routing_cell_preserves_l0_orchestrator_carbon_pin_without_wire_mes
     assert cont["allow_l0"] is True
     assert cont["model"] == MODEL_SLUG_GEMINI_4_CARBON_HIGH
     assert cont["goal_mode"] is True
-    assert cont["slash_goal_line_1"].startswith("/goal ")
+    assert cont["slash_goal_line_1"].startswith("[goal](slashCommand;goal) ")

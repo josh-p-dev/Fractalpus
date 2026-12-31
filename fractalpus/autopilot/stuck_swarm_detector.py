@@ -24,7 +24,10 @@ from typing import Any, Callable
 
 from fractalpus.autopilot.fast_boot_watchdog import scan_boot_stalls
 from fractalpus.bus.reap_orphans import card_issue, card_worktree
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.subprocess_utils import (
+    resolve_windowless_fractalpus_cli_cmd,
+    windows_silent_subprocess_kwargs,
+)
 
 from .heartbeat_cells._common import (
     IDLE_STATE_VALUES,
@@ -497,7 +500,7 @@ class StuckSwarmDetector:
         ]
         try:
             proc = subprocess.run(
-                cmd,
+                resolve_windowless_fractalpus_cli_cmd(cmd),
                 **windows_silent_subprocess_kwargs(),
                 capture_output=True,
                 text=True,
@@ -811,7 +814,7 @@ class StuckSwarmDetector:
                         retire_rc = int(getattr(res, "returncode", 0)) if res is not None else 0
                     else:
                         proc = subprocess.run(
-                            cmd,
+                            resolve_windowless_fractalpus_cli_cmd(cmd),
                             **windows_silent_subprocess_kwargs(),
                             capture_output=True,
                             text=True,

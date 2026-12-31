@@ -24,6 +24,8 @@ import sys
 import textwrap
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 from .contention_radar import SCHEMA_VERSION, scan_contention
 from .strangler_planner import plan_strangler_split
 
@@ -673,6 +675,7 @@ def _verify_python_apply(
             timeout=30,
             shell=False,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, {
@@ -911,6 +914,7 @@ def apply_strangler_split(
                     timeout=120,
                     shell=False,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 cmd_res = {
                     "command": verify_cmd,

@@ -479,7 +479,7 @@ def _check_doc_relative_links(
             if not raw_target or raw_target.startswith("#"):
                 continue
             lower = raw_target.lower()
-            if lower.startswith(_EXTERNAL_SCHEMES):
+            if lower.startswith(_EXTERNAL_SCHEMES) or lower.startswith("slashcommand;"):
                 continue
             rel_part = raw_target.split("#", 1)[0].split("?", 1)[0].strip()
             if not rel_part:

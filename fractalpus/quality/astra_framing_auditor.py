@@ -27,6 +27,7 @@ import time
 from typing import Any
 
 from fractalpus._paths import load_plugin_script
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "DEFAULT_LIVE_JEV_MODE",
@@ -73,7 +74,6 @@ _CATEGORY_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("unverified_claim", ("unverified", "receipt", "evidence", "claim", "no proof")),
     ("blind_spot", ("blind spot", "missing", "overlook", "edge case", "omitted", "unhandled")),
 )
-_WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 
 @dataclass(frozen=True)
@@ -430,10 +430,8 @@ def _run_codex_cli(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             start_new_session=os.name != "nt",
-            creationflags=(
-                subprocess.CREATE_NEW_PROCESS_GROUP | _WIN32_NO_WINDOW
-                if os.name == "nt"
-                else 0
+            **windows_silent_subprocess_kwargs(
+                subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
             ),
         ) as proc:
             try:

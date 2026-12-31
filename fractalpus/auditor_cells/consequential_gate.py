@@ -40,6 +40,7 @@ from fractalpus.auditor_cells.tdd_theater import (
     extract_tdd_theater_ast_evidence,
     scan_python_for_tdd_theater,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 GateDecision = Literal["act", "escalate", "hold"]
 LEGIBLE_NET_OUTCOMES: tuple[str, ...] = ("act", "escalate", "hold")
@@ -161,6 +162,7 @@ def _read_git_diff(repo_root: Path, diff_base: str) -> str | None:
             errors="replace",
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             return proc.stdout

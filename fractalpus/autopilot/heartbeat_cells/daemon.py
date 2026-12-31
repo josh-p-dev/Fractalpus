@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fractalpus.bus.reap_orphans import card_worktree
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.subprocess_utils import (
+    resolve_windowless_fractalpus_cli_cmd,
+    windows_silent_subprocess_kwargs,
+)
 
 from ._common import _append_jsonl, _f, _now_ts, _read_json, _utc_iso
 from .card_state import (
@@ -24,7 +27,6 @@ from .card_state import (
 from .governor import (
     DynamicResourceGovernor,
     _has_active_worktree_subprocess,
-    _resolve_windowless_executable,
     compute_repo_activity_fingerprint,  # noqa: F401
 )
 from .rescue import _RescueMixin
@@ -114,9 +116,7 @@ class HeartbeatSupervisorDaemon(_SweepMixin, _RescueMixin, _RotationMixin):
 
         sub = _f("subprocess", subprocess)
         silent_kwargs = _f("windows_silent_subprocess_kwargs", windows_silent_subprocess_kwargs)
-        resolved_cmd = list(cmd)
-        if resolved_cmd:
-            resolved_cmd[0] = _resolve_windowless_executable(resolved_cmd[0])
+        resolved_cmd = resolve_windowless_fractalpus_cli_cmd(cmd)
         return sub.run(
             resolved_cmd,
             **silent_kwargs(),

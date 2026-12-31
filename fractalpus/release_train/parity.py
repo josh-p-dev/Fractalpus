@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Release version-parity preflight integration."""
 
 from __future__ import annotations
@@ -8,6 +9,8 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 @dataclass(frozen=True)
@@ -78,6 +81,7 @@ def run_parity_check(
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
     parsed: dict[str, Any] = {}

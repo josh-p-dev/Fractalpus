@@ -1935,7 +1935,7 @@ def _render_slash_commands(facts: dict[str, Any]) -> str:
     )
     if not skills:
         return "_No user-invocable `skills/*/SKILL.md` commands discovered._"
-    return " · ".join(f"`/{skill}`" for skill in skills)
+    return " · ".join(f"[{skill}](slashCommand;{skill})" for skill in skills)
 
 
 def _render_cli_commands_index(facts: dict[str, Any]) -> str:

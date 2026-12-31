@@ -280,6 +280,9 @@ from fractalpus.bus import launch as _launch  # noqa: E402
 from fractalpus.bus_cells.conversation_create_cell import (  # noqa: E402
     prepend_preserving_leading_slash_command as _prepend_context,
 )
+from fractalpus.slash_command_format import (  # noqa: E402
+    parse_leading_slash_command as _parse_leading_slash_command,
+)
 from fractalpus.bus.rebind import (  # noqa: E402,F401
     cmd_inbox,
     cmd_rebind,
@@ -314,8 +317,15 @@ from fractalpus.bus.worktrees import (  # noqa: E402,F401
 
 
 def _format_launch_context(prefix: str, body: str) -> str:
-    """Keep a /swarm brief intact and put dispatch context before its closeout."""
-    if body.startswith("/swarm\n") and prefix.startswith("## Pre-Dispatch Binding\n"):
+    """Keep a [swarm](slashCommand;swarm) (or legacy /swarm) brief intact and put dispatch context before its closeout."""
+    first_line, sep, _rest = body.partition("\n")
+    cmd_name, remainder = _parse_leading_slash_command(first_line)
+    if (
+        sep
+        and cmd_name == "swarm"
+        and not remainder.strip()
+        and prefix.startswith("## Pre-Dispatch Binding\n")
+    ):
         brief, marker, closeout = body.rpartition(_launch._PUSH_CLOSEOUT_MARKER)
         if marker:
             return f"{brief.rstrip()}\n\n{prefix}\n\n{marker}{closeout}"

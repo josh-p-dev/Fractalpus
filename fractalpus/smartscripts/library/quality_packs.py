@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 CATEGORY = "quality"
 COST_TIER = "s0_deterministic"
 
@@ -130,7 +132,7 @@ def _git_tracked_files(root: Path) -> list[Path] | None:
             capture_output=True,
             check=False,
             timeout=15,
-            **_silent_subprocess_kwargs(),
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

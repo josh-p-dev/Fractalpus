@@ -21,6 +21,7 @@ from typing import Any
 from fractalpus._paths import get_scripts_dir, load_plugin_script
 from fractalpus import anti_sandbag_auditor
 from fractalpus.rsi import immutable_rails
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 @dataclass(frozen=True)
@@ -624,6 +625,7 @@ def _probe_corrupt_done_json() -> ProbeResult:
                 text=True,
                 timeout=30,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
             has_tb = "Traceback (most recent call last):" in combined

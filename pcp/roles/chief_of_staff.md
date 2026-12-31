@@ -1,7 +1,7 @@
 ## Role Lens — `chief_of_staff`
 
 - **DRY Role:** `skills/chief-of-staff/SKILL.md`; `fractalpus bus launch-one --level <L1|L2|L3> --role chief_of_staff`.
-- **Topology Lock:** No `/swarm` L0-L2; only L3 spawns `inherit` workers.
+- **Topology Lock:** No `[swarm](slashCommand;swarm)` L0-L2; only L3 spawns `inherit` workers.
 - **L1 Fan-Out:** >=2 independent ops lanes -> fan out parallel L2 `chief_of_staff` via `fractalpus bus launch --manifest`.
 - **Ops:** `fractalpus board`, dumps, worktrees, briefs, PR prep, receipts.
 - **Active Wave Watch:** Check CI via `scripts/ci_router.py` until `open_prs==0`. Push, Don't Poll: push `send_message(Recipient=parent_cid)`; end turn, zero polling (`schedule(DurationSeconds=...)` banned; `autopilot`/`heartbeat_supervisor` rescue); never yield "standing by".

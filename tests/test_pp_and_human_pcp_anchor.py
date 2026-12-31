@@ -100,7 +100,7 @@ def test_prompt_ref_expansion_and_combine_with_inline(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     prompts_dir = repo / ".ops" / "prompts"
     prompts_dir.mkdir(parents=True)
-    (prompts_dir / "AmbitionMax.md").write_text(
+    (prompts_dir / "AmbitionMaxx.md").write_text(
         "Ship the highest-leverage verified fix with zero fluff.\n",
         encoding="utf-8",
         newline="\n",
@@ -115,10 +115,10 @@ def test_prompt_ref_expansion_and_combine_with_inline(tmp_path: Path) -> None:
     _path, doc = hook.arm_human_pcp_anchor(
         repo_root=repo,
         conversation_id="conv-prompt-ref",
-        prompt_ref="@prompt:ambitionmax",
+        prompt_ref="@prompt:ambitionmaxx",
         inline_text="Stay on branch feat/demo.",
     )
-    assert doc["prompt_ref"] == "ambitionmax"
+    assert doc["prompt_ref"] == "ambitionmaxx"
     resolved = hook.resolve_human_pcp_anchor_text(doc, repo_root=repo)
     assert "Ship the highest-leverage verified fix with zero fluff." in resolved
     assert "Stay on branch feat/demo." in resolved
@@ -183,6 +183,8 @@ def test_live_compaction_reinjects_and_increments_counter(tmp_path: Path) -> Non
     assert "compactions_survived=1" in msg1
     assert "Focus on tests first." in msg1
     assert "Never drop error checks." in msg1
+    for cmd in ("pcp", "pp", "guide", "compact"):
+        assert f"[{cmd}](slashCommand;{cmd})" in msg1
     after1 = json.loads(anchor_path.read_text(encoding="utf-8"))
     assert after1["compactions_survived"] == 1
     assert isinstance(after1["last_injected_at"], str) and after1["last_injected_at"]
@@ -313,3 +315,5 @@ def test_skill_frontmatter_and_hygiene(skill_name: str) -> None:
     assert f"name: {skill_name}" in frontmatter
     assert "description:" in frontmatter
     assert "disable-slash-command: true" not in frontmatter
+    assert f"[{skill_name}](slashCommand;{skill_name})" in text
+    assert "(slashCommand;/" not in text

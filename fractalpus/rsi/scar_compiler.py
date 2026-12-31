@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from fractalpus.memory_cone_injector import CANONICAL_UNVERIFIED_TRUST_TIER
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_EXPIRES_AFTER_WAVES = 5
@@ -1338,7 +1339,7 @@ def _run_readonly_s2_tool(name: str, args: Mapping[str, Any], repo_root: Path) -
                 capture_output=True,
                 text=True,
                 timeout=10,
-                creationflags=_WIN32_NO_WINDOW,
+                **windows_silent_subprocess_kwargs(_WIN32_NO_WINDOW),
             )
             hits = proc.stdout.splitlines()[:max_res]
             return {"ok": True, "query": query, "matches": hits}
@@ -1369,7 +1370,7 @@ def _run_readonly_s2_tool(name: str, args: Mapping[str, Any], repo_root: Path) -
                 capture_output=True,
                 text=True,
                 timeout=10,
-                creationflags=_WIN32_NO_WINDOW,
+                **windows_silent_subprocess_kwargs(_WIN32_NO_WINDOW),
             )
             return {"ok": True, "log": proc.stdout.splitlines()[:limit]}
     except Exception as exc:

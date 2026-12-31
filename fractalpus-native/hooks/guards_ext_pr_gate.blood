@@ -132,14 +132,86 @@ priv fn ge_find_git_root_unbounded(start_canon: str) -> Option<str> needs { std.
     .None
 }
 
-priv fn ge_canonical_git_common_dir(repo_root: str) -> Option<str> needs { std.sys.Fs } {
-    let .Some(dirs) = ge_resolve_git_dirs(repo_root) else { return .None }
-    let .Some(git_canon) = ss_canonicalize_path(dirs.git_dir) else { return .None }
-    let .Some(common_canon) = ss_canonicalize_path(dirs.common_dir) else { return .None }
-    if ss_lstat_state(git_canon) != .Safe || ss_lstat_state(common_canon) != .Safe {
+priv fn ge_validate_git_marker_and_dirs(repo_root: str) -> Option<GeGitDirs> needs { std.sys.Fs } {
+    if repo_root.is_empty() {
         return .None
     }
-    .Some(ss_canon_key(common_canon))
+    let dot_git = join_path(repo_root, ".git")
+    let st = try {
+        std.sys.Fs.lstat(dot_git)?
+    } catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    if st.kind is .Symlink {
+        return .None
+    }
+    if st.kind is .Dir {
+        let .Some(dirs) = ge_resolve_git_dirs(repo_root) else { return .None }
+        let .Some(git_canon) = ss_canonicalize_path(dirs.git_dir) else { return .None }
+        let .Some(common_canon) = ss_canonicalize_path(dirs.common_dir) else { return .None }
+        if ss_lstat_state(git_canon) != .Safe || ss_lstat_state(common_canon) != .Safe {
+            return .None
+        }
+        return .Some(GeGitDirs { git_dir: git_canon, common_dir: common_canon })
+    }
+    if st.kind is .File {
+        let .Some(raw_dot) = fs_read_text(dot_git) else { return .None }
+        let line = ge_trim(raw_dot)
+        if line.contains("\n") || line.contains("\r") || line.contains("\0") {
+            return .None
+        }
+        if !ascii_lower(line).starts_with("gitdir:") {
+            return .None
+        }
+        let target = ge_trim(ge_slice(line, 7, line.len()))
+        if target.is_empty() {
+            return .None
+        }
+        let git_dir = if is_abs_path(target) {
+            target
+        } else {
+            join_path(repo_root, target)
+        }
+        if ss_lstat_state(git_dir) != .Safe {
+            return .None
+        }
+        let .Some(git_canon) = ss_canonicalize_path(git_dir) else { return .None }
+        if ss_lstat_state(git_canon) != .Safe {
+            return .None
+        }
+        let common_path = join_path(git_canon, "commondir")
+        let common_canon = match ss_lstat_state(common_path) {
+            .NotFound => git_canon.clone(),
+            .Unsafe => { return .None }
+            .Safe => {
+                let .Some(raw_common) = fs_read_text(common_path) else { return .None }
+                let cline = ge_trim(raw_common)
+                if cline.is_empty() || cline.contains("\n") || cline.contains("\r") || cline.contains("\0") {
+                    return .None
+                }
+                let resolved_common = if is_abs_path(cline) {
+                    cline
+                } else {
+                    join_path(git_canon, cline)
+                }
+                if ss_lstat_state(resolved_common) != .Safe {
+                    return .None
+                }
+                let .Some(cc) = ss_canonicalize_path(resolved_common) else { return .None }
+                if ss_lstat_state(cc) != .Safe {
+                    return .None
+                }
+                cc
+            }
+        }
+        return .Some(GeGitDirs { git_dir: git_canon, common_dir: common_canon })
+    }
+    .None
+}
+
+priv fn ge_canonical_git_common_dir(repo_root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dirs) = ge_validate_git_marker_and_dirs(repo_root) else { return .None }
+    .Some(ss_canon_key(dirs.common_dir))
 }
 
 priv fn ge_is_repo_slug_byte(b: u8) -> bool {
@@ -739,7 +811,7 @@ priv fn ge_eval_pr_invocation(
     }
     // Require a resolved Git repository root before applying optional merge defaults
     // so scoped workspace fallbacks cannot silently skip an enclosing repo's policy.
-    if ss_lstat_state(join_path(cwd, ".git")) != .Safe || ge_resolve_git_dirs(cwd) is .None {
+    if ge_validate_git_marker_and_dirs(cwd) is .None {
         return deny_decision("pr_verify_gate_workspace", "[PR-VERIFY-GATE] Cannot resolve Git repository root within workspace.")
     }
     let inherited_env = ge_simulate_env_at(segs, seg_idx, shell)

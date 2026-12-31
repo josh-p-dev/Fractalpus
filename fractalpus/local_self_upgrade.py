@@ -2454,7 +2454,7 @@ def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
 
     for dirpath, dirnames, filenames in os.walk(src_dir, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(src_dir)
-        dirnames[:] = [d for d in dirnames if d not in excluded_dirs]
+        dirnames[:] = [d for d in dirnames if d not in excluded_dirs and not d.startswith("~")]
         if rel_dir != Path("."):
             src_dirs.add(rel_dir)
             target_dir = dst_dir / rel_dir
@@ -2469,6 +2469,8 @@ def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
                 target_sub.unlink()
             target_sub.mkdir(parents=True, exist_ok=True)
         for fname in filenames:
+            if fname.startswith("~"):
+                continue
             file_rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
             src_files.add(file_rel)
             src_file = src_dir / file_rel

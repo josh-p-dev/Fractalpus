@@ -83,9 +83,6 @@ def test_atomic_jsonl_emit_query_and_corrupt_line_resilience(tmp_path: Path) -> 
     )
     ledger = resolve_interventions_path(ops_dir=ops_dir)
     assert ledger.is_file()
-    with ledger.open("a", encoding="utf-8") as fh:
-        fh.write("{not-valid-json\n")
-        fh.write("[]\n")
 
     assert r1.credit_class == "prevented_failure_positive_intervention"
     assert r1.should_penalize_predictor is False
@@ -102,6 +99,16 @@ def test_atomic_jsonl_emit_query_and_corrupt_line_resilience(tmp_path: Path) -> 
 
     limited = query_interventions(limit=1, ops_dir=ops_dir)
     assert [r.warning_id for r in limited] == ["scar-beta"]
+
+    # Fail-closed contract (PR #6559): invalid JSON raises ValueError, non-object JSON raises TypeError.
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write("{not-valid-json\n")
+    with pytest.raises(ValueError, match="Malformed intervention telemetry line"):
+        query_interventions(ops_dir=ops_dir)
+
+    ledger.write_text("[]\n", encoding="utf-8")
+    with pytest.raises(TypeError, match="expected JSON object"):
+        query_interventions(ops_dir=ops_dir)
 
 
 def test_metrics_separate_predictive_accuracy_from_intervention_effectiveness(

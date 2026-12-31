@@ -99,9 +99,30 @@ def check_ci_status(
         )
 
     if provider is not None:
+        try:
+            status_result = provider(repo_root, head_sha)
+        except Exception as exc:  # noqa: BLE001 - fail closed on any provider error
+            return CIStatus(
+                green=False,
+                state="error",
+                head_sha=head_sha,
+                detail=f"CI status provider raised {type(exc).__name__}: {exc}",
+                source="provider",
+            )
+        if not isinstance(status_result, CIStatus):
+            return CIStatus(
+                green=False,
+                state="error",
+                head_sha=head_sha,
+                detail=(
+                    "CI status provider returned non-CIStatus value "
+                    f"({type(status_result).__name__})"
+                ),
+                source="provider",
+            )
         return _maybe_attach_bisect_witness(
             repo_root,
-            provider(repo_root, head_sha),
+            status_result,
             branch=branch,
             bisect_good_ref=bisect_good_ref,
             bisect_predicate=bisect_predicate,
@@ -180,9 +201,20 @@ def check_ci_status(
 
     failed = 0
     pending = 0
-    for run in check_runs:
+    for idx, run in enumerate(check_runs):
         if not isinstance(run, dict):
-            continue
+            return CIStatus(
+                green=False,
+                state="error",
+                head_sha=head_sha,
+                checks_total=total,
+                checks_failed=failed,
+                detail=(
+                    f"Malformed check_runs entry at index {idx} "
+                    f"(expected dict, got {type(run).__name__})"
+                ),
+                source="gh",
+            )
         status = str(run.get("status") or "").lower()
         conclusion = str(run.get("conclusion") or "").lower()
         if status != "completed":

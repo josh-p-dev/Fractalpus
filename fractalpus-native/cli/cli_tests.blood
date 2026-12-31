@@ -519,3 +519,16 @@ test "bus_router_s0 wired entrypoint health check" {
         }
     }
 }
+
+priv fn test_surface_id_s0_health() -> u8 needs { std.sys.Stdio } {
+    surface_id_s0.run_cli_args(["health"])
+}
+
+test "surface_id_s0 wired entrypoint health check" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let code = test_surface_id_s0_health()
+            assert(code == 0u8)
+        }
+    }
+}

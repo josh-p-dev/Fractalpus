@@ -185,22 +185,34 @@ class AnytimeConfig:
     value_bounds: tuple[float, float] = (-20.0, 20.0)
 
     def __post_init__(self) -> None:
-        if not (0.0 < self.alpha < 1.0):
+        alpha = _require_finite_float(self.alpha, field_name="alpha")
+        if not (0.0 < alpha < 1.0):
             raise ValueError(f"alpha must be in (0, 1), got {self.alpha}")
-        if not (0.0 < self.fdr_alpha < 1.0):
+        fdr_alpha = _require_finite_float(self.fdr_alpha, field_name="fdr_alpha")
+        if not (0.0 < fdr_alpha < 1.0):
             raise ValueError(f"fdr_alpha must be in (0, 1), got {self.fdr_alpha}")
-        if self.min_ess < 0.0:
+        min_ess = _require_finite_float(self.min_ess, field_name="min_ess")
+        if min_ess < 0.0:
             raise ValueError(f"min_ess must be >= 0, got {self.min_ess}")
-        if not (0.0 <= self.max_clipping_rate <= 1.0):
+        max_clipping_rate = _require_finite_float(self.max_clipping_rate, field_name="max_clipping_rate")
+        if not (0.0 <= max_clipping_rate <= 1.0):
             raise ValueError(f"max_clipping_rate must be in [0, 1], got {self.max_clipping_rate}")
-        if self.ceiling_window < 1:
-            raise ValueError(f"ceiling_window must be >= 1, got {self.ceiling_window}")
-        if self.max_steps < 1:
-            raise ValueError(f"max_steps must be >= 1, got {self.max_steps}")
-        if self.ons_eta <= 0.0:
+        if isinstance(self.ceiling_window, bool) or not isinstance(self.ceiling_window, int) or self.ceiling_window < 1:
+            raise ValueError(f"ceiling_window must be an int >= 1, got {self.ceiling_window!r}")
+        if isinstance(self.max_steps, bool) or not isinstance(self.max_steps, int) or self.max_steps < 1:
+            raise ValueError(f"max_steps must be an int >= 1, got {self.max_steps!r}")
+        ons_eta = _require_finite_float(self.ons_eta, field_name="ons_eta")
+        if ons_eta <= 0.0:
             raise ValueError(f"ons_eta must be > 0, got {self.ons_eta}")
-        low, high = self.value_bounds
-        if not (math.isfinite(low) and math.isfinite(high) and low < high):
+        if (
+            isinstance(self.value_bounds, (str, bytes))
+            or not isinstance(self.value_bounds, Sequence)
+            or len(self.value_bounds) != 2
+        ):
+            raise ValueError(f"value_bounds must be a 2-item sequence of finite floats, got {self.value_bounds!r}")
+        low = _require_finite_float(self.value_bounds[0], field_name="value_bounds[0]")
+        high = _require_finite_float(self.value_bounds[1], field_name="value_bounds[1]")
+        if not (low < high):
             raise ValueError(f"value_bounds must be finite with low < high, got {self.value_bounds}")
 
 
@@ -643,6 +655,15 @@ class AnytimeScientist:
         holdout_pack_path: Path | str | None = None,
     ) -> ScientistCycleReceipt:
         """Stream observations through BettingEProcess with early abort & MEL-OPE CS."""
+        ess_f = _require_finite_float(ess, field_name="ess")
+        if ess_f < 0.0:
+            raise ValueError(f"ess must be >= 0.0, got {ess!r}")
+        clip_f = _require_finite_float(clipping_rate, field_name="clipping_rate")
+        if not (0.0 <= clip_f <= 1.0):
+            raise ValueError(f"clipping_rate must be in [0.0, 1.0], got {clipping_rate!r}")
+        ess = ess_f
+        clipping_rate = clip_f
+
         proc = BettingEProcess(
             mu0=0.0,
             bounds=self.config.value_bounds,
@@ -847,8 +868,10 @@ def _run_self_test() -> int:
 
 def _default_score(item: Any) -> float:
     """Compute a deterministic higher-is-better score for a trace record, mapping, or number."""
-    if isinstance(item, (int, float)) and not isinstance(item, bool):
-        return float(item)
+    if isinstance(item, bool):
+        raise ValueError(f"invalid_score: expected finite number, got {item!r}")
+    if isinstance(item, (int, float)):
+        return _require_finite_float(item, field_name="score")
     if isinstance(item, SanitizedTraceRecord):
         score = 0.0
         if item.pr_merged:
@@ -862,19 +885,19 @@ def _default_score(item: Any) -> float:
         score -= float(item.stall_seconds) * 0.1
         return score
     if isinstance(item, Mapping):
-        if "score" in item and isinstance(item["score"], (int, float)):
-            return float(item["score"])
+        if "score" in item:
+            return _require_finite_float(item["score"], field_name="score")
         score = 0.0
         if bool(item.get("pr_merged", False)):
             score += 100.0
         if str(item.get("status", "")).lower() in {"completed", "success", "passed", "ok"}:
             score += 20.0
-        score += float(item.get("ci_passed", 0)) * 10.0
-        score -= float(item.get("ci_failed", 0)) * 10.0
-        score -= float(item.get("retry_count", 0)) * 2.0
-        score -= float(item.get("compactions", 0)) * 1.0
-        score -= float(item.get("stall_seconds", 0.0)) * 0.1
-        return score
+        score += _require_finite_float(item.get("ci_passed", 0), field_name="ci_passed") * 10.0
+        score -= _require_finite_float(item.get("ci_failed", 0), field_name="ci_failed") * 10.0
+        score -= _require_finite_float(item.get("retry_count", 0), field_name="retry_count") * 2.0
+        score -= _require_finite_float(item.get("compactions", 0), field_name="compactions") * 1.0
+        score -= _require_finite_float(item.get("stall_seconds", 0.0), field_name="stall_seconds") * 0.1
+        return _require_finite_float(score, field_name="score")
     raise TypeError(f"Unsupported benchmark item type for default scorer: {type(item).__name__}")
 
 
@@ -896,10 +919,14 @@ class PreRegisteredHypothesis:
     def __post_init__(self) -> None:
         if self.sanitized is not True:
             raise ValueError("PreRegisteredHypothesis.sanitized must be True")
-        if not (0.0 < self.alpha < 1.0):
+        alpha = _require_finite_float(self.alpha, field_name="alpha")
+        if not (0.0 < alpha < 1.0):
             raise ValueError(f"alpha must be in (0, 1), got {self.alpha!r}")
-        if not (0.5 < self.p1 < 1.0):
+        p1 = _require_finite_float(self.p1, field_name="p1")
+        if not (0.5 < p1 < 1.0):
             raise ValueError(f"p1 must be in (0.5, 1), got {self.p1!r}")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise ValueError(f"seed must be an int (not bool), got {self.seed!r}")
 
         object.__setattr__(self, "hypothesis_id", TelemetryMiner.sanitize_text(self.hypothesis_id))
         object.__setattr__(self, "title", TelemetryMiner.sanitize_text(self.title))
@@ -937,17 +964,21 @@ class PreRegisteredHypothesis:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PreRegisteredHypothesis:
+        if not isinstance(data, Mapping):
+            raise ValueError(f"PreRegisteredHypothesis.from_dict expects Mapping, got {type(data).__name__}")
+        if data.get("sanitized", True) is not True:
+            raise ValueError("PreRegisteredHypothesis.sanitized must be True")
         return cls(
             hypothesis_id=str(data["hypothesis_id"]),
             title=str(data["title"]),
             null_hypothesis=str(data["null_hypothesis"]),
             alternative_hypothesis=str(data["alternative_hypothesis"]),
-            alpha=float(data.get("alpha", 0.05)),
-            p1=float(data.get("p1", 0.75)),
-            seed=int(data.get("seed", 42)),
+            alpha=data.get("alpha", 0.05),
+            p1=data.get("p1", 0.75),
+            seed=data.get("seed", 42),
             pre_registered_utc=str(data.get("pre_registered_utc", _utc_now_iso_sec())),
             hypothesis_hash=str(data.get("hypothesis_hash", "")),
-            sanitized=bool(data.get("sanitized", True)),
+            sanitized=True,
         )
 
 
@@ -980,6 +1011,32 @@ class ExperimentReceipt:
             raise ValueError("ExperimentReceipt.sanitized must be True")
         if self.verdict not in VALID_VERDICTS:
             raise ValueError(f"Invalid verdict {self.verdict!r}; expected one of {sorted(VALID_VERDICTS)}")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+            raise ValueError(f"seed must be an int (not bool), got {self.seed!r}")
+        for name in ("num_pairs", "wins", "losses", "ties"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{name} must be a non-negative int (not bool), got {val!r}")
+        if self.wins + self.losses + self.ties != self.num_pairs:
+            raise ValueError(
+                f"wins + losses + ties ({self.wins + self.losses + self.ties}) != num_pairs ({self.num_pairs})"
+            )
+        if self.verdict == "PROMOTE" and self.num_pairs == 0:
+            raise ValueError("verdict cannot be PROMOTE when num_pairs == 0")
+        _require_finite_float(self.final_e_value, field_name="final_e_value")
+        _require_finite_float(self.demotion_e_value, field_name="demotion_e_value")
+        _require_finite_float(self.p_anytime, field_name="p_anytime")
+        _require_finite_float(self.effect_size, field_name="effect_size")
+        if isinstance(self.ci_95, (str, bytes)) or not isinstance(self.ci_95, Sequence) or len(self.ci_95) != 2:
+            raise ValueError(f"ci_95 must be a 2-item sequence, got {self.ci_95!r}")
+        _require_finite_float(self.ci_95[0], field_name="ci_95[0]")
+        _require_finite_float(self.ci_95[1], field_name="ci_95[1]")
+        if isinstance(self.betting_martingale_trajectory, (str, bytes)) or not isinstance(
+            self.betting_martingale_trajectory, Sequence
+        ):
+            raise ValueError("betting_martingale_trajectory must be a sequence")
+        for idx, item in enumerate(self.betting_martingale_trajectory):
+            _require_finite_float(item, field_name=f"betting_martingale_trajectory[{idx}]")
         object.__setattr__(self, "hypothesis_id", TelemetryMiner.sanitize_text(self.hypothesis_id))
         object.__setattr__(self, "notes", TelemetryMiner.sanitize_text(self.notes))
         if not self.provenance_sha256:
@@ -1018,26 +1075,36 @@ class ExperimentReceipt:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExperimentReceipt:
+        if not isinstance(data, Mapping):
+            raise ValueError(f"ExperimentReceipt.from_dict expects Mapping, got {type(data).__name__}")
         ci_raw = data.get("ci_95", (0.0, 1.0))
+        if isinstance(ci_raw, (str, bytes)) or not isinstance(ci_raw, Sequence) or len(ci_raw) != 2:
+            raise ValueError(f"ci_95 must be a 2-item sequence, got {ci_raw!r}")
+        traj_raw = data.get("betting_martingale_trajectory", ())
+        if isinstance(traj_raw, (str, bytes)) or not isinstance(traj_raw, Sequence):
+            raise ValueError(f"betting_martingale_trajectory must be a sequence, got {traj_raw!r}")
+        sanitized = data.get("sanitized", True)
+        if sanitized is not True:
+            raise ValueError("ExperimentReceipt.sanitized must be True")
         return cls(
             hypothesis_id=str(data["hypothesis_id"]),
             hypothesis_hash=str(data["hypothesis_hash"]),
             pre_registered_utc=str(data["pre_registered_utc"]),
             evaluated_utc=str(data["evaluated_utc"]),
-            seed=int(data["seed"]),
-            num_pairs=int(data["num_pairs"]),
-            wins=int(data["wins"]),
-            losses=int(data["losses"]),
-            ties=int(data["ties"]),
-            betting_martingale_trajectory=tuple(float(x) for x in data.get("betting_martingale_trajectory", ())),
-            final_e_value=float(data["final_e_value"]),
-            demotion_e_value=float(data["demotion_e_value"]),
-            p_anytime=float(data["p_anytime"]),
-            effect_size=float(data["effect_size"]),
-            ci_95=(float(ci_raw[0]), float(ci_raw[1])),
+            seed=data["seed"],
+            num_pairs=data["num_pairs"],
+            wins=data["wins"],
+            losses=data["losses"],
+            ties=data["ties"],
+            betting_martingale_trajectory=tuple(traj_raw),
+            final_e_value=data["final_e_value"],
+            demotion_e_value=data["demotion_e_value"],
+            p_anytime=data["p_anytime"],
+            effect_size=data["effect_size"],
+            ci_95=(ci_raw[0], ci_raw[1]),
             verdict=str(data["verdict"]),
             provenance_sha256=str(data.get("provenance_sha256", "")),
-            sanitized=bool(data.get("sanitized", True)),
+            sanitized=sanitized,
             notes=str(data.get("notes", "")),
         )
 
@@ -1144,12 +1211,12 @@ class ExperimentScientist:
             base_item, cand_item = pairs[idx]
             flip = rng.choice((True, False)) if blind_assignments else False
             if flip:
-                first_score = float(score_fn(cand_item))
-                second_score = float(score_fn(base_item))
+                first_score = _require_finite_float(score_fn(cand_item), field_name="cand_score")
+                second_score = _require_finite_float(score_fn(base_item), field_name="base_score")
                 cand_score, base_score = first_score, second_score
             else:
-                first_score = float(score_fn(base_item))
-                second_score = float(score_fn(cand_item))
+                first_score = _require_finite_float(score_fn(base_item), field_name="base_score")
+                second_score = _require_finite_float(score_fn(cand_item), field_name="cand_score")
                 base_score, cand_score = first_score, second_score
 
             if cand_score > base_score:
@@ -1220,7 +1287,10 @@ class ExperimentScientist:
         """Write a sanitized ExperimentReceipt to JSON."""
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(receipt.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        path.write_text(
+            json.dumps(receipt.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
         return path
 
     def step_evaluate(

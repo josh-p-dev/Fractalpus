@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -205,6 +206,25 @@ def _match_line(
     return None
 
 
+def _is_finite_real(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+def _fail_closed_report(err_msg: str) -> ZombieGateReport:
+    report_hash = hashlib.sha256(err_msg.encode("utf-8")).hexdigest()
+    return ZombieGateReport(
+        ok=False,
+        violations=(),
+        files_scanned=0,
+        lines_scanned=0,
+        registry_size=0,
+        error=err_msg,
+        report_hash=report_hash,
+    )
+
+
 def evaluate_zombie_belief_gate(
     *,
     registry: Sequence[ZombieBeliefRecord | Mapping[str, Any]],
@@ -213,6 +233,19 @@ def evaluate_zombie_belief_gate(
     semantic_threshold: float = 0.65,
 ) -> ZombieGateReport:
     """Evaluate a unified diff or file map against retired beliefs (fail-closed)."""
+    if not _is_finite_real(semantic_threshold) or not (0.0 <= float(semantic_threshold) <= 1.0):
+        return _fail_closed_report(
+            f"Invalid semantic_threshold {semantic_threshold!r}: must be a finite number in [0.0, 1.0]"
+        )
+    if diff_text is not None and not isinstance(diff_text, str):
+        return _fail_closed_report("Invalid diff_text: must be str or None")
+    if file_contents is not None:
+        if not isinstance(file_contents, Mapping):
+            return _fail_closed_report("Invalid file_contents: must be a mapping of str to str or None")
+        for fpath, content in file_contents.items():
+            if not isinstance(fpath, str) or not isinstance(content, str):
+                return _fail_closed_report("Invalid file_contents: all keys and values must be str")
+
     parsed_records: list[ZombieBeliefRecord] = []
     try:
         if isinstance(registry, (str, bytes)) or not isinstance(registry, Sequence):
@@ -223,17 +256,7 @@ def evaluate_zombie_belief_gate(
             else:
                 parsed_records.append(ZombieBeliefRecord.from_dict(item))
     except (ValueError, TypeError, KeyError) as exc:
-        err_msg = f"Malformed zombie belief registry: {exc}"
-        report_hash = hashlib.sha256(err_msg.encode("utf-8")).hexdigest()
-        return ZombieGateReport(
-            ok=False,
-            violations=(),
-            files_scanned=0,
-            lines_scanned=0,
-            registry_size=0,
-            error=err_msg,
-            report_hash=report_hash,
-        )
+        return _fail_closed_report(f"Malformed zombie belief registry: {exc}")
 
     lines_to_scan: list[tuple[str, int, str]] = []
     if diff_text is not None:

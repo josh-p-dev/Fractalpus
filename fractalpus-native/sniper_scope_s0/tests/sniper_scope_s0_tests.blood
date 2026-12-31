@@ -1,0 +1,28 @@
+pub fn test_cli_live_entrypoint_dispatch() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let rc = sniper_scope_s0.run_cli_args(args.view_of())
+    rc == 0u8
+}
+
+test "test_cli_live_entrypoint" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = sniper_scope_s0.run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}
+
+test "test_normalize_and_scope_live" {
+    let r = sniper_scope_s0.normalize_path("./fractalpus\\a.py", "")
+    assert(r.valid)
+    assert(r.normalized == "fractalpus/a.py")
+
+    let paths: Vec<str> = ["fractalpus/a.py", "../escape.py"]
+    let allow: Vec<str> = ["fractalpus/*"]
+    let deny: Vec<str> = []
+    let scope = sniper_scope_s0.check_scope(paths.view_of(), allow.view_of(), deny.view_of(), "")
+    assert(scope.ok)
+    assert(!scope.all_allowed)
+    assert(scope.allowed.len() == 1)
+    assert(scope.rejected.len() == 1)
+}

@@ -9,6 +9,7 @@ Caller Independence Is Foundational:
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -100,13 +101,17 @@ def _extract_explicit_confidence(decision: Any) -> float | None:
         for key in ("confidence", "score", "probability", "p"):
             val = ans.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return float(val)
+                fval = float(val)
+                if math.isfinite(fval):
+                    return fval
     raw = getattr(decision, "raw_decision", None)
     if isinstance(raw, Mapping):
         for key in ("confidence", "score", "probability", "p"):
             val = raw.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return float(val)
+                fval = float(val)
+                if math.isfinite(fval):
+                    return fval
     return None
 
 
@@ -164,6 +169,16 @@ class AgenticEngineReceipt:
     fallback_events: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
+        safe_latency = (
+            0.0
+            if (
+                isinstance(self.latency_ms, bool)
+                or not isinstance(self.latency_ms, (int, float))
+                or not math.isfinite(float(self.latency_ms))
+                or float(self.latency_ms) < 0.0
+            )
+            else round(float(self.latency_ms), 3)
+        )
         return {
             "status": self.status,
             "answer": self.answer,
@@ -180,7 +195,7 @@ class AgenticEngineReceipt:
             "tools_invoked": list(self.tools_invoked),
             "files_explored": list(self.files_explored),
             "cache_hits": self.cache_hits,
-            "latency_ms": round(self.latency_ms, 3),
+            "latency_ms": safe_latency,
             "error": self.error,
             "drift_receipts": list(self.drift_receipts),
             "breaker_transitions": list(self.breaker_transitions),
@@ -239,7 +254,12 @@ class SmartScriptAgenticEngine:
         self.cache_path = Path(cache_path) if cache_path is not None else None
         self.use_cache = bool(use_cache)
         # Generous loop-termination safeguard against runaway non-terminating tool loops.
-        self.max_turns = int(max_turns) if max_turns is not None else 24
+        if max_turns is None:
+            self.max_turns = 24
+        elif isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns <= 0:
+            raise ValueError(f"max_turns must be a positive int, got {max_turns!r}")
+        else:
+            self.max_turns = max_turns
         self.breaker_policy = breaker_policy
         self.breaker_registry = (
             breaker_registry

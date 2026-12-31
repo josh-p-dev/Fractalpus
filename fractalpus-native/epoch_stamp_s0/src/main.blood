@@ -1,0 +1,341 @@
+namespace epoch_stamp_s0
+
+@derive(std.Json)
+pub struct TargetStamp {
+    pub target: str = ""
+    pub epoch: u64 = 0
+    pub version: str = ""
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub op: str = ""
+    pub expected_epoch: u64 = 0
+    pub expected_version: str = ""
+    pub candidate_version: str = ""
+    pub active_version: str = ""
+    pub targets: Vec<TargetStamp>
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool = false
+    pub backend: str = "native_blood_s0"
+    pub error: str = ""
+    pub error_code: str = ""
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool = true
+    pub backend: str = "native_blood_s0"
+    pub engine: str = "epoch_stamp_s0"
+    pub version: str = "0.1.0"
+}
+
+@derive(std.Json)
+pub struct ParityResponse {
+    pub ok: bool = true
+    pub valid: bool = true
+    pub errors: Vec<str>
+    pub backend: str = "native_blood_s0"
+    pub is_downgrade: bool = false
+}
+
+@derive(Copy)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false
+        backend: "native_blood_s0"
+        error: msg.clone()
+        error_code: code.clone()
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if (s.len() == 0) {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (!is_ascii_digit(b)) {
+            return .None
+        }
+        val = val * 10 + (b - 48u8).to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let trimmed = raw.trim()
+    if (trimmed.len() == 0) {
+        return .None
+    }
+    let start: u64 = 0
+    let first = trimmed.byte(0)
+    if (first == 118u8 || first == 86u8) {
+        start = 1
+    }
+    let body = trimmed[start..trimmed.len()]
+    let dot1: Option<u64> = .None
+    let dot2: Option<u64> = .None
+    let i: u64 = 0
+    while (i < body.len()) {
+        if (body.byte(i) == 46u8) {
+            if (dot1 is .None) {
+                dot1 = .Some(i)
+            } else if (dot2 is .None) {
+                dot2 = .Some(i)
+            } else {
+                return .None
+            }
+        }
+        i += 1
+    }
+    if (dot1 is .Some(d1) && dot2 is .Some(d2)) {
+        let major_s = body[0..d1]
+        let minor_s = body[d1 + 1..d2]
+        let patch_s = body[d2 + 1..body.len()]
+        if (parse_u64_digits(major_s) is .Some(maj)
+            && parse_u64_digits(minor_s) is .Some(min)
+            && parse_u64_digits(patch_s) is .Some(pat)) {
+            .Some(SemVer { major: maj, minor: min, patch: pat })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn compare_semver(a: SemVer, b: SemVer) -> i32 {
+    if (a.major < b.major) { return -1 }
+    if (a.major > b.major) { return 1 }
+    if (a.minor < b.minor) { return -1 }
+    if (a.minor > b.minor) { return 1 }
+    if (a.patch < b.patch) { return -1 }
+    if (a.patch > b.patch) { return 1 }
+    0
+}
+
+pub fn check_downgrade(candidate_raw: str, active_raw: str) -> ParityResponse {
+    let errs: Vec<str> = []
+    let cand_opt = parse_semver(candidate_raw)
+    let act_opt = parse_semver(active_raw)
+    let is_down = false
+
+    if (cand_opt is .None) {
+        errs.push("malformed_version:candidate:${candidate_raw}")
+    }
+    if (act_opt is .None) {
+        errs.push("malformed_version:active:${active_raw}")
+    }
+    if (cand_opt is .Some(cand) && act_opt is .Some(act)) {
+        if (compare_semver(cand, act) < 0) {
+            is_down = true
+            errs.push("downgrade_detected:${candidate_raw}<${active_raw}")
+        }
+    }
+    ParityResponse {
+        ok: true
+        valid: errs.len() == 0
+        errors: errs
+        backend: "native_blood_s0"
+        is_downgrade: is_down
+    }
+}
+
+pub fn check_parity(expected_epoch: u64, expected_version: str, targets: Vec<TargetStamp>) -> ParityResponse {
+    let errs: Vec<str> = []
+    let is_down = false
+    let exp_opt = parse_semver(expected_version)
+    if (exp_opt is .None) {
+        errs.push("malformed_version:expected:${expected_version}")
+    }
+    let i: u64 = 0
+    while (i < targets.len()) {
+        let t = targets[i]
+        let name = if (t.target.trim().is_empty()) { "unknown" } else { t.target }
+        if (t.epoch != expected_epoch) {
+            errs.push("epoch_mismatch:${name}")
+        }
+        let ver_opt = parse_semver(t.version)
+        if (ver_opt is .None) {
+            errs.push("malformed_version:${name}:${t.version}")
+        } else if (exp_opt is .Some(exp) && ver_opt is .Some(ver)) {
+            let cmp = compare_semver(ver, exp)
+            if (cmp < 0) {
+                is_down = true
+                errs.push("version_downgrade:${name}")
+            } else if (cmp > 0) {
+                errs.push("version_drift:${name}")
+            }
+        }
+        i += 1
+    }
+    ParityResponse {
+        ok: true
+        valid: errs.len() == 0
+        errors: errs
+        backend: "native_blood_s0"
+        is_downgrade: is_down
+    }
+}
+
+priv fn parse_request_json(raw: str) -> Option<Request> {
+    match (try std.json.decode<Request>(raw)) {
+        .Ok(req) => .Some(req)
+        .Err(_) => .None
+    }
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("epoch_stamp_s0 0.1.0\n")?
+            return 0
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1 < args.len()) {
+            input_path = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let req_opt = parse_request_json(raw_json)
+        let req = if (req_opt is .Some(r)) {
+            r
+        } else {
+            return write_err("INVALID_JSON", "failed to decode request JSON")?
+        }
+
+        if (req.op == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true
+                backend: "native_blood_s0"
+                engine: "epoch_stamp_s0"
+                version: "0.1.0"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "check_parity") {
+            let out = std.json.encode(check_parity(req.expected_epoch, req.expected_version, req.targets))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "check_downgrade") {
+            let out = std.json.encode(check_downgrade(req.candidate_version, req.active_version))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else {
+            write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
+        }
+    } else {
+        write_err("IO_ERROR", "failed to read input")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_parse_semver_valid_and_invalid" {
+    assert(parse_semver("1.2.3") is .Some(_))
+    assert(parse_semver("v2.0.10") is .Some(_))
+    assert(parse_semver("V0.1.0") is .Some(_))
+    assert(parse_semver("1.2") is .None)
+    assert(parse_semver("v1.2.x") is .None)
+    assert(parse_semver("") is .None)
+}
+
+test "test_check_downgrade" {
+    let ok_resp = check_downgrade("v2.1.0", "2.0.9")
+    assert(ok_resp.valid)
+    assert(!ok_resp.is_downgrade)
+
+    let down_resp = check_downgrade("1.9.0", "2.0.0")
+    assert(!down_resp.valid)
+    assert(down_resp.is_downgrade)
+}
+
+test "test_check_parity_matrix" {
+    let ok_targets: Vec<TargetStamp> = [
+        TargetStamp { target: "plugin", epoch: 4, version: "v5.21.0" }
+        TargetStamp { target: "cli", epoch: 4, version: "5.21.0" }
+    ]
+    let ok_resp = check_parity(4, "5.21.0", ok_targets)
+    assert(ok_resp.valid)
+    assert(!ok_resp.is_downgrade)
+
+    let bad_targets: Vec<TargetStamp> = [
+        TargetStamp { target: "plugin", epoch: 3, version: "5.20.0" }
+        TargetStamp { target: "cli", epoch: 4, version: "5.22.0" }
+    ]
+    let bad_resp = check_parity(4, "5.21.0", bad_targets)
+    assert(!bad_resp.valid)
+    assert(bad_resp.is_downgrade)
+    assert(bad_resp.errors.len() == 3)
+}
+
+test "test_cli_live_entrypoint" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}

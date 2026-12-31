@@ -1,0 +1,273 @@
+namespace hdesk_lease_s0
+
+@derive(std.Json)
+pub struct HdeskLeaseEntry {
+    pub lease_id: str
+    pub holder_cid: str
+    pub desktop_name: str
+    pub window_station: str
+    pub isolated: bool
+    pub expires_at_ms: i64
+}
+
+@derive(std.Json)
+pub struct LeaseVerdict {
+    pub lease_id: str
+    pub holder_cid: str
+    pub desktop_name: str
+    pub window_station: str
+    pub isolated: bool
+    pub expires_at_ms: i64
+    pub valid: bool
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct ValidateRequest {
+    pub now_ms: i64
+    pub leases: Vec<HdeskLeaseEntry>
+}
+
+@derive(std.Json)
+pub struct ValidateResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub now_ms: i64
+    pub accepted: Vec<LeaseVerdict>
+    pub rejected: Vec<LeaseVerdict>
+    pub accepted_count: u64
+    pub rejected_count: u64
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub error: str
+}
+
+priv fn desktop_already_seen(seen: Vec<str>, name: str) -> bool needs {} {
+    let i: u64 = 0
+    while (i < seen.len()) {
+        if (seen[i] == name) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn classify_hdesk_lease(entry: HdeskLeaseEntry, now_ms: i64, duplicate: bool) -> str needs {} {
+    if (entry.desktop_name == "" || entry.desktop_name == "default" || entry.desktop_name == "Default") {
+        "non_isolated_default_desktop"
+    } else if (!entry.isolated) {
+        "not_isolated"
+    } else if (entry.expires_at_ms <= now_ms) {
+        "ttl_expired"
+    } else if (duplicate) {
+        "duplicate_desktop"
+    } else {
+        "isolated_valid"
+    }
+}
+
+pub fn validate_hdesk_leases(req: ValidateRequest) -> ValidateResponse needs {} {
+    let accepted = Vec<LeaseVerdict>.new()
+    let rejected = Vec<LeaseVerdict>.new()
+    let seen = Vec<str>.new()
+    let i: u64 = 0
+    while (i < req.leases.len()) {
+        let entry = req.leases[i]
+        let is_dup = desktop_already_seen(seen, entry.desktop_name)
+        let reason = classify_hdesk_lease(entry, req.now_ms, is_dup)
+        let is_valid = reason == "isolated_valid"
+        let verdict = LeaseVerdict {
+            lease_id: entry.lease_id.clone(),
+            holder_cid: entry.holder_cid.clone(),
+            desktop_name: entry.desktop_name.clone(),
+            window_station: entry.window_station.clone(),
+            isolated: entry.isolated,
+            expires_at_ms: entry.expires_at_ms,
+            valid: is_valid,
+            reason: reason.clone(),
+        }
+        if (is_valid) {
+            seen.push(entry.desktop_name.clone())
+            accepted.push(verdict)
+        } else {
+            rejected.push(verdict)
+        }
+        i += 1
+    }
+    let accepted_count = accepted.len()
+    let rejected_count = rejected.len()
+    ValidateResponse {
+        ok: true,
+        backend: "blood_s0",
+        engine: "hdesk_lease_s0",
+        now_ms: req.now_ms,
+        accepted: accepted,
+        rejected: rejected,
+        accepted_count: accepted_count,
+        rejected_count: rejected_count,
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "hdesk_lease_s0",
+        error: msg.clone(),
+    })
+    std.sys.Stdio.write_out("$out\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.is_empty()) {
+        std.sys.Stdio.write_out("usage: hdesk_lease_s0 <--version|self-test|validate>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("hdesk_lease_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if (cmd == "self-test") {
+        let out = std.json.encode(SelfTestResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "hdesk_lease_s0",
+            version: "0.1.0",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if (cmd == "validate") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<ValidateRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode validate request")?
+            }
+            let resp = validate_hdesk_leases(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else {
+        write_err("UNKNOWN_CMD: $cmd")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_validate_hdesk_leases_isolation" {
+    let leases = Vec<HdeskLeaseEntry>.new()
+    leases.push(HdeskLeaseEntry {
+        lease_id: "h-valid",
+        holder_cid: "cid-1",
+        desktop_name: "fp_desk_alpha",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 2000i64,
+    })
+    leases.push(HdeskLeaseEntry {
+        lease_id: "h-dup",
+        holder_cid: "cid-2",
+        desktop_name: "fp_desk_alpha",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 2000i64,
+    })
+    leases.push(HdeskLeaseEntry {
+        lease_id: "h-default",
+        holder_cid: "cid-3",
+        desktop_name: "Default",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 2000i64,
+    })
+    leases.push(HdeskLeaseEntry {
+        lease_id: "h-not-iso",
+        holder_cid: "cid-4",
+        desktop_name: "fp_desk_beta",
+        window_station: "WinSta0",
+        isolated: false,
+        expires_at_ms: 2000i64,
+    })
+    leases.push(HdeskLeaseEntry {
+        lease_id: "h-expired",
+        holder_cid: "cid-5",
+        desktop_name: "fp_desk_gamma",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 1000i64,
+    })
+
+    let resp = validate_hdesk_leases(ValidateRequest {
+        now_ms: 1000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.accepted_count == 1u64)
+    assert(resp.rejected_count == 4u64)
+    assert(resp.accepted[0].lease_id == "h-valid")
+    assert(resp.accepted[0].reason == "isolated_valid")
+    assert(resp.rejected[0].reason == "duplicate_desktop")
+    assert(resp.rejected[1].reason == "non_isolated_default_desktop")
+    assert(resp.rejected[2].reason == "not_isolated")
+    assert(resp.rejected[3].reason == "ttl_expired")
+}
+
+test "test_cli_live_entrypoint" {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}

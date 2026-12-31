@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=CLI-invoked CoS shard pool manager pending daemon_supervisor wiring expiry=2027-03-31
 """Dynamic Chief-of-Staff (CoS) shard pool, `#pr-ready` router, and shard ops runner.
 
 Coordinates horizontally scalable `@cos-<k>` review/merge shards backed by:
@@ -15,14 +16,14 @@ zero hardcoded machine paths, and zero invented concurrency caps.
 from __future__ import annotations
 
 import dataclasses
-from dataclasses import dataclass, field
 import math
-import os
-from pathlib import Path
 import re
 import subprocess
-from typing import Any, Callable, Mapping, Sequence
 import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from fractalpus.autopilot.heartbeat_supervisor import DynamicResourceGovernor
 from fractalpus.autopilot.merge_train_v2 import (
@@ -39,15 +40,19 @@ from fractalpus.comms.directory import (
     unregister_entry,
 )
 from fractalpus.comms.router import send_comms_message
-from fractalpus.smartscripts.fleet_ops import get_fleet_callable_registry, get_fleet_spec, run_fleet_script
+from fractalpus.smartscripts.fleet_ops import (
+    get_fleet_callable_registry,
+    get_fleet_spec,
+    run_fleet_script,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
-    "ShardDescriptor",
-    "ScalingPlan",
-    "RoutingDecision",
-    "ShardOpsReceipt",
     "CosShardPool",
+    "RoutingDecision",
+    "ScalingPlan",
+    "ShardDescriptor",
+    "ShardOpsReceipt",
 ]
 
 _COS_SHARD_RE = re.compile(r"^@?cos-(\d+)$", re.IGNORECASE)
@@ -78,9 +83,7 @@ def _is_cos_role(role: str, slot: str, key: str) -> bool:
         return True
     if k == "@cos" or _COS_SHARD_RE.match(k):
         return True
-    if s == "cos" or _COS_SHARD_RE.match(s):
-        return True
-    return False
+    return bool(s == "cos" or _COS_SHARD_RE.match(s))
 
 
 def _to_plain_dict(obj: Any) -> dict[str, Any]:
@@ -163,12 +166,36 @@ def _interpret_llm_approval(
     raise TypeError(f"Unsupported llm_approval type: {type(llm_approval).__name__}")
 
 
+def _require_finite_float(
+    value: Any,
+    name: str,
+    *,
+    minimum: float | None = None,
+    exclusive_min: bool = False,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, not bool")  # noqa: TRY004
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if minimum is not None:
+        if exclusive_min and num <= minimum:
+            raise ValueError(f"{name} must be > {minimum}, got {num!r}")
+        if not exclusive_min and num < minimum:
+            raise ValueError(f"{name} must be >= {minimum}, got {num!r}")
+    return num
+
+
 def _default_merge_runner(
     cmd: Sequence[str],
     *,
     cwd: Path,
     timeout: float = 60.0,
 ) -> subprocess.CompletedProcess[str]:
+    clean_timeout = _require_finite_float(timeout, "timeout", minimum=0.0, exclusive_min=True)
     return subprocess.run(
         list(cmd),
         **windows_silent_subprocess_kwargs(),
@@ -178,7 +205,7 @@ def _default_merge_runner(
         encoding="utf-8",
         errors="replace",
         shell=False,
-        timeout=timeout,
+        timeout=clean_timeout,
         check=False,
     )
 
@@ -366,8 +393,10 @@ class CosShardPool:
             self.ops_dir = Path(ops_dir).resolve()
         else:
             self.ops_dir = (self.repo_root / ".ops").resolve()
-        self.default_ttl_sec = max(1.0, float(default_ttl_sec))
-        self.prs_per_shard_target = max(0.5, float(prs_per_shard_target))
+        self.default_ttl_sec = _require_finite_float(default_ttl_sec, "default_ttl_sec", minimum=1.0)
+        self.prs_per_shard_target = _require_finite_float(
+            prs_per_shard_target, "prs_per_shard_target", minimum=0.5
+        )
         self.smartscripts_store_dir = (
             Path(smartscripts_store_dir).resolve()
             if smartscripts_store_dir is not None
@@ -406,13 +435,10 @@ class CosShardPool:
         current_shards: int | None = None,
     ) -> ScalingPlan:
         """Compute dynamic shard spawn delta from queue demand and live host telemetry."""
-        target_ratio = max(
-            0.5,
-            float(
-                prs_per_shard_target
-                if prs_per_shard_target is not None
-                else self.prs_per_shard_target
-            ),
+        target_ratio = (
+            _require_finite_float(prs_per_shard_target, "prs_per_shard_target", minimum=0.5)
+            if prs_per_shard_target is not None
+            else self.prs_per_shard_target
         )
         clean_open_prs = max(0, int(open_prs))
         clean_pending = max(0, int(pending_pr_ready_events))
@@ -428,20 +454,34 @@ class CosShardPool:
         )
         gov = dict(self.governor.evaluate())
 
-        backpressure_active = (
-            float(gov.get("retry_after_sec", 0.0)) > 0.0
-            or float(gov.get("free_ram_gb", 0.0)) < float(gov.get("min_ram_headroom_gb", 0.0))
-            or float(gov.get("cpu_percent", 0.0)) >= float(self.governor.cpu_pause_threshold)
-            or not bool(gov.get("can_spawn", False))
-        )
+        gov_reason = ""
+        try:
+            retry_after_sec = _require_finite_float(gov.get("retry_after_sec", 0.0), "retry_after_sec")
+            free_ram_gb = _require_finite_float(gov.get("free_ram_gb", 0.0), "free_ram_gb")
+            min_ram_headroom_gb = _require_finite_float(
+                gov.get("min_ram_headroom_gb", 0.0), "min_ram_headroom_gb"
+            )
+            cpu_percent = _require_finite_float(gov.get("cpu_percent", 0.0), "cpu_percent")
+            cpu_pause_threshold = _require_finite_float(
+                self.governor.cpu_pause_threshold, "cpu_pause_threshold"
+            )
+            backpressure_active = (
+                retry_after_sec > 0.0
+                or free_ram_gb < min_ram_headroom_gb
+                or cpu_percent >= cpu_pause_threshold
+                or not bool(gov.get("can_spawn", False))
+            )
+        except ValueError:
+            backpressure_active = True
+            gov_reason = "non_finite_governor_telemetry"
 
         if backpressure_active:
             spawn_delta = 0
-            reason = str(gov.get("reason") or "backpressure_active")
+            reason = gov_reason or str(gov.get("reason") or "backpressure_active")
         else:
             deficit = max(0, queue_demand - active_shards)
             headroom_delta = max(0, int(gov.get("recommended_delta", 0)))
-            spawn_delta = deficit if deficit <= headroom_delta else headroom_delta
+            spawn_delta = min(deficit, headroom_delta)
             reason = (
                 "scale_up_needed"
                 if spawn_delta > 0
@@ -613,11 +653,29 @@ class CosShardPool:
         sender_slot: str = "cos_shard_pool",
     ) -> dict[str, Any]:
         """Deduplicate PRs, claim atomic leases, and route `#pr-ready` to least-loaded shards."""
+        clean_ttl = (
+            _require_finite_float(ttl_sec, "ttl_sec", minimum=0.0, exclusive_min=True)
+            if ttl_sec is not None
+            else self.default_ttl_sec
+        )
+        decisions: list[RoutingDecision] = []
         unique_prs: list[int] = []
         seen_prs: set[int] = set()
         for raw_pr in pr_numbers:
+            if isinstance(raw_pr, bool):
+                raise ValueError("pr_number must be a positive integer, not bool")  # noqa: TRY004
             pr_num = int(raw_pr)
-            if pr_num <= 0 or pr_num in seen_prs:
+            if pr_num <= 0:
+                decisions.append(
+                    RoutingDecision(
+                        pr_number=pr_num,
+                        status="invalid_pr_number",
+                        woke_l0=False,
+                        reason="pr_number_must_be_positive",
+                    )
+                )
+                continue
+            if pr_num in seen_prs:
                 continue
             seen_prs.add(pr_num)
             unique_prs.append(pr_num)
@@ -643,7 +701,6 @@ class CosShardPool:
             if norm_holder in load_by_shard:
                 load_by_shard[norm_holder] += 1
 
-        decisions: list[RoutingDecision] = []
         woke_l0_any = False
 
         active_by_pr = {lease.pr_number: lease for lease in active_leases}
@@ -699,7 +756,7 @@ class CosShardPool:
                 pr_num,
                 chosen_shard,
                 conversation_id=shard_cid,
-                ttl_sec=ttl_sec if ttl_sec is not None else self.default_ttl_sec,
+                ttl_sec=clean_ttl,
                 action="pr_ready_review",
                 metadata={"routed_by": sender_slot, "route_id": route_id},
                 allow_same_owner_reenter=False,
@@ -872,6 +929,11 @@ class CosShardPool:
             else self.smartscripts_store_dir
         )
 
+        clean_ttl = (
+            _require_finite_float(ttl_sec, "ttl_sec", minimum=0.0, exclusive_min=True)
+            if ttl_sec is not None
+            else self.default_ttl_sec
+        )
         if lease_token is not None:
             claim = self.lease_registry.validate_lease(
                 pr_ev.pr_number, norm_shard, lease_token=lease_token
@@ -881,7 +943,7 @@ class CosShardPool:
                 pr_ev.pr_number,
                 norm_shard,
                 conversation_id=conversation_id,
-                ttl_sec=ttl_sec if ttl_sec is not None else self.default_ttl_sec,
+                ttl_sec=clean_ttl,
                 action="review_and_merge",
             )
         if not claim.acquired:
@@ -948,7 +1010,7 @@ class CosShardPool:
                         skill, inputs, store_dir=store_dir, sandbox=target_repo, dry_run=plan_only,
                     )
                     outcome = _to_plain_dict(script)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     outcome = {"success": False, "skill_id": skill, "error": f"{type(exc).__name__}: {exc}"}
                 receipt.smartscripts[skill] = {**outcome, "dry_run": plan_only}
                 if outcome.get("success", outcome.get("ok")) is not True:
@@ -983,7 +1045,7 @@ class CosShardPool:
                 # Waiting for other mergers counts against the original lease.
                 active = self.lease_registry.renew_lease(
                     pr_ev.pr_number, norm_shard, lease_token=claim.lease_token,
-                    ttl_sec=ttl_sec if ttl_sec is not None else self.default_ttl_sec,
+                    ttl_sec=clean_ttl,
                 )
                 if not active.acquired:
                     receipt.reason = active.reason

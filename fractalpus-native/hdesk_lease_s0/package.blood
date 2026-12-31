@@ -1,0 +1,6 @@
+Package {
+    name: "hdesk_lease_s0"
+    version: "0.1.0"
+    entry: "hdesk_lease_s0.main"
+    caps: [.Env, .Stdio]
+}

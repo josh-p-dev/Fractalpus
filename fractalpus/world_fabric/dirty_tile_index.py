@@ -14,6 +14,10 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.world_fabric.native_dirty_hash_bridge import compute_dirty_hash_delta
+from fractalpus.world_fabric.native_hwnd_bounds_bridge import canonicalize_hwnd_bounds
+from fractalpus.world_fabric.native_tile_cohere_bridge import check_tile_coherence
+
 VALID_SOURCES: frozenset[str] = frozenset({"uia", "som", "jev"})
 
 
@@ -41,6 +45,10 @@ def _validate_bbox(bbox: tuple[int, int, int, int]) -> tuple[int, int, int, int]
     for coord_name, coord_val in (("x", x), ("y", y), ("w", w), ("h", h)):
         if isinstance(coord_val, bool) or not isinstance(coord_val, int):
             raise TypeError(f"bbox.{coord_name} must be an int, got {coord_val!r}")
+    if x < 0 or y < 0:
+        raise ValueError(
+            f"bbox coordinates must be non-negative, got x={x}, y={y}"
+        )
     if w <= 0 or h <= 0:
         raise ValueError(f"bbox width and height must be positive, got w={w}, h={h}")
     return (x, y, w, h)
@@ -123,6 +131,21 @@ class GroundingBox:
     confidence: float = 1.0
     frame_version: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.box_id, str) or not self.box_id.strip():
+            raise ValueError(f"box_id must be a non-empty string, got {self.box_id!r}")
+        _validate_bbox(self.bbox)
+        _validate_source(self.source)
+        _validate_confidence(self.confidence)
+        if (
+            isinstance(self.frame_version, bool)
+            or not isinstance(self.frame_version, int)
+            or self.frame_version < 0
+        ):
+            raise ValueError(
+                f"frame_version must be a non-negative int, got {self.frame_version!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation of this box."""
@@ -298,11 +321,20 @@ class DirtyTileIndex:
         *,
         channels: int = 4,
         frame_id: str | None = None,
+        frame_version: int | None = None,
     ) -> FrameDiffResult:
         """Hash a raw frame buffer by tile and invalidate only dirty-tile boxes."""
         width = _validate_positive_int("width", width)
         height = _validate_positive_int("height", height)
         channels = _validate_positive_int("channels", channels)
+        if frame_version is not None and (
+            isinstance(frame_version, bool)
+            or not isinstance(frame_version, int)
+            or frame_version <= 0
+        ):
+            raise ValueError(
+                f"frame_version must be a positive integer, got {frame_version!r}"
+            )
         if not isinstance(frame_bytes, (bytes, bytearray)):
             raise TypeError(
                 f"frame_bytes must be bytes or bytearray, got {type(frame_bytes).__name__}"
@@ -319,7 +351,15 @@ class DirtyTileIndex:
         new_dims = (width, height, channels)
 
         with self._lock:
-            self._frame_version += 1
+            if frame_version is not None:
+                if frame_version <= self._frame_version:
+                    raise ValueError(
+                        f"stale frame_version regression: got {frame_version}, "
+                        f"current is {self._frame_version}"
+                    )
+                self._frame_version = frame_version
+            else:
+                self._frame_version += 1
             self._frames_processed += 1
             version = self._frame_version
             resolved_frame_id = frame_id if frame_id is not None else f"frame-{version}"
@@ -439,6 +479,10 @@ class DirtyTileIndex:
                     or not isinstance(py, int)
                 ):
                     raise ValueError(f"point coordinates must be ints, got {point!r}")
+                if px < 0 or py < 0:
+                    raise ValueError(
+                        f"point coordinates must be non-negative, got {point!r}"
+                    )
                 tile = (px // self._tile_size, py // self._tile_size)
                 candidates = self._tile_to_boxes.get(tile, set())
                 results: list[CachedBoxEntry] = []
@@ -567,6 +611,19 @@ class DirtyTileIndex:
                 target_tiles = list(dirty_tiles)
                 digests: dict[tuple[int, int], str] = {}
                 for col, row in target_tiles:
+                    if (
+                        isinstance(col, bool)
+                        or not isinstance(col, int)
+                        or isinstance(row, bool)
+                        or not isinstance(row, int)
+                        or col < 0
+                        or row < 0
+                        or col >= cols
+                        or row >= rows
+                    ):
+                        raise ValueError(
+                            f"dirty tile ({col!r}, {row!r}) out of bounds for grid ({cols}, {rows})"
+                        )
                     raw_tile = _extract_tile_bytes(
                         view, width, height, channels, self._tile_size, col, row
                     )
@@ -619,13 +676,40 @@ class DirtyTileIndex:
         delta: FrameDelta,
     ) -> bytes:
         """Apply only the changed tiles from ``delta`` onto ``base_buffer``."""
+        _validate_positive_int("delta.width", delta.width)
+        _validate_positive_int("delta.height", delta.height)
+        _validate_positive_int("delta.channels", delta.channels)
+        _validate_positive_int("delta.tile_size", delta.tile_size)
+        if (
+            isinstance(delta.frame_version, bool)
+            or not isinstance(delta.frame_version, int)
+            or delta.frame_version < 0
+        ):
+            raise ValueError(
+                f"delta.frame_version must be a non-negative int, got {delta.frame_version!r}"
+            )
         expected_len = delta.width * delta.height * delta.channels
         if len(base_buffer) != expected_len:
             raise ValueError(
                 f"base_buffer length mismatch: expected {expected_len}, got {len(base_buffer)}"
             )
+        cols = (delta.width + delta.tile_size - 1) // delta.tile_size
+        rows = (delta.height + delta.tile_size - 1) // delta.tile_size
         output = bytearray(base_buffer)
         for tile in delta.changed_tiles:
+            if (
+                isinstance(tile.tile_col, bool)
+                or not isinstance(tile.tile_col, int)
+                or isinstance(tile.tile_row, bool)
+                or not isinstance(tile.tile_row, int)
+                or tile.tile_col < 0
+                or tile.tile_row < 0
+                or tile.tile_col >= cols
+                or tile.tile_row >= rows
+            ):
+                raise ValueError(
+                    f"Tile ({tile.tile_col!r}, {tile.tile_row!r}) out of bounds for grid ({cols}, {rows})"
+                )
             raw_tile = zlib.decompress(tile.compressed_bytes)
             if len(raw_tile) != tile.raw_size:
                 raise ValueError(
@@ -651,6 +735,31 @@ class DirtyTileIndex:
 
     reconstruct_frame = apply_delta
 
+    def check_tile_coherence(
+        self,
+        *,
+        previous_epoch: int | None = None,
+        prefer_blood: bool = True,
+    ) -> dict[str, Any]:
+        """Verify monotonic frame-version epoch and tile digest coherence via tile_cohere_s0."""
+        with self._lock:
+            current_epoch = self._frame_version
+            resolved_prev = current_epoch if previous_epoch is None else previous_epoch
+            tiles = [
+                {
+                    "tile_key": f"{col},{row}",
+                    "tile_epoch": current_epoch,
+                    "digest": digest,
+                }
+                for (col, row), digest in sorted(self._tile_digests.items())
+            ]
+        return check_tile_coherence(
+            current_epoch,
+            resolved_prev,
+            tiles,
+            prefer_blood=prefer_blood,
+        )
+
     def snapshot_stats(self) -> dict[str, Any]:
         """Return a thread-safe snapshot of index telemetry counters."""
         with self._lock:
@@ -665,3 +774,15 @@ class DirtyTileIndex:
                 "frame_version": self._frame_version,
                 "tile_size": self._tile_size,
             }
+
+    def diff_tile_digests(
+        self,
+        previous: list[dict[str, Any]],
+        current: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Compute a dirty-tile delta digest via the native S0 bridge (with Python fallback)."""
+        return compute_dirty_hash_delta(previous, current)
+
+def canonicalize_window_rect(rect: dict[str, Any]) -> dict[str, Any]:
+    """Canonicalize a raw HWND rectangle via ``hwnd_bounds_s0`` (read-only)."""
+    return canonicalize_hwnd_bounds(rect)

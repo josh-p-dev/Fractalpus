@@ -46,8 +46,31 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _validate_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number (not bool), got {value!r}.")  # noqa: TRY004
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    return result
+
+
+def _validate_non_negative_float(value: Any, name: str) -> float:
+    result = _validate_finite_float(value, name)
+    if result < 0.0:
+        raise ValueError(f"{name} must be >= 0.0, got {result!r}.")
+    return result
+
+
+def _validate_probability(value: Any, name: str) -> float:
+    result = _validate_finite_float(value, name)
+    if result < 0.0 or result > 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {result!r}.")
+    return result
+
+
 def _clamp_prob(p: float, eps: float = _PROB_EPS) -> float:
-    return min(1.0 - eps, max(eps, float(p)))
+    return min(1.0 - eps, max(eps, _validate_finite_float(p, "p")))
 
 
 def _binary_entropy_bits(p: float) -> float:
@@ -198,29 +221,21 @@ class VerificationProbe:
             raise ValueError("probe_id must be a non-empty string.")
         object.__setattr__(self, "probe_id", cleaned_id)
 
-        cost = float(self.cost_usd)
-        if not math.isfinite(cost) or cost < 0.0:
-            raise ValueError(
-                f"cost_usd must be finite and >= 0, got {self.cost_usd!r}."
-            )
+        cost = _validate_non_negative_float(self.cost_usd, "cost_usd")
         object.__setattr__(self, "cost_usd", cost)
 
-        latency = float(self.latency_ms)
-        if not math.isfinite(latency) or latency < 0.0:
-            raise ValueError(
-                f"latency_ms must be finite and >= 0, got {self.latency_ms!r}."
-            )
+        latency = _validate_non_negative_float(self.latency_ms, "latency_ms")
         object.__setattr__(self, "latency_ms", latency)
 
-        sens = float(self.sensitivity)
-        if not math.isfinite(sens) or not (0.0 < sens < 1.0):
+        sens = _validate_finite_float(self.sensitivity, "sensitivity")
+        if not (0.0 < sens < 1.0):
             raise ValueError(
                 f"sensitivity must be finite and strictly in (0, 1), got {self.sensitivity!r}."
             )
         object.__setattr__(self, "sensitivity", sens)
 
-        spec = float(self.specificity)
-        if not math.isfinite(spec) or not (0.0 < spec < 1.0):
+        spec = _validate_finite_float(self.specificity, "specificity")
+        if not (0.0 < spec < 1.0):
             raise ValueError(
                 f"specificity must be finite and strictly in (0, 1), got {self.specificity!r}."
             )
@@ -302,6 +317,33 @@ class FalsifiableExperimentSpec:
     horizon: int = 1
     domain: str = "default"
     schema_version: str = "FalsifiableExperimentSpecV1"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.experiment_id, str) or not self.experiment_id.strip():
+            raise ValueError("experiment_id must be a non-empty string.")
+        if not isinstance(self.target_id, str) or not self.target_id.strip():
+            raise ValueError("target_id must be a non-empty string.")
+        if not isinstance(self.probe_id, str) or not self.probe_id.strip():
+            raise ValueError("probe_id must be a non-empty string.")
+        object.__setattr__(
+            self,
+            "cost_estimate",
+            _validate_non_negative_float(self.cost_estimate, "cost_estimate"),
+        )
+        object.__setattr__(
+            self,
+            "latency_estimate_ms",
+            _validate_non_negative_float(
+                self.latency_estimate_ms, "latency_estimate_ms"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "expected_voi_lift",
+            _validate_finite_float(self.expected_voi_lift, "expected_voi_lift"),
+        )
+        if isinstance(self.horizon, bool) or not isinstance(self.horizon, int) or self.horizon < 1:
+            raise ValueError(f"horizon must be an int >= 1, got {self.horizon!r}.")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -458,12 +500,20 @@ class ActiveExperimentDesigner:
         self.conformal_crc, self.conformal_backend = _resolve_conformal_backend(
             conformal_crc
         )
-        self.latency_weight_usd_per_ms = float(latency_weight_usd_per_ms)
-        self.failure_loss_usd = float(failure_loss_usd)
-        self.criticality = float(criticality)
-        self.irreversibility = float(irreversibility)
-        self.exploration_temperature = float(exploration_temperature)
-        self.min_propensity = float(min_propensity)
+        self.latency_weight_usd_per_ms = _validate_non_negative_float(
+            latency_weight_usd_per_ms, "latency_weight_usd_per_ms"
+        )
+        self.failure_loss_usd = _validate_non_negative_float(
+            failure_loss_usd, "failure_loss_usd"
+        )
+        self.criticality = _validate_non_negative_float(criticality, "criticality")
+        self.irreversibility = _validate_non_negative_float(
+            irreversibility, "irreversibility"
+        )
+        self.exploration_temperature = _validate_non_negative_float(
+            exploration_temperature, "exploration_temperature"
+        )
+        self.min_propensity = _validate_probability(min_propensity, "min_propensity")
         self._last_valuations: dict[str, ProbeValuation] = {}
 
     def _compute_propensities(self, efes: Sequence[float]) -> list[float]:
@@ -495,6 +545,7 @@ class ActiveExperimentDesigner:
         exclude_ids: set[str] | frozenset[str] | None = None,
     ) -> list[ProbeValuation]:
         """Score available probes by epistemic gain, pragmatic value, and EFE."""
+        risk_val = _validate_probability(risk_prob, "risk_prob")
         excluded = set(exclude_ids) if exclude_ids else set()
         candidates = [p for p in self.probes if p.probe_id not in excluded]
         if not candidates:
@@ -503,7 +554,7 @@ class ActiveExperimentDesigner:
         stratum = self.conformal_crc.get_stratum(domain)
         abstention_width = max(0.0, float(stratum.get("abstention_width", 0.0)))
 
-        p = _clamp_prob(risk_prob)
+        p = _clamp_prob(risk_val)
         h_prior = _binary_entropy_bits(p)
         l_fail = self.failure_loss_usd * self.criticality * self.irreversibility
         l_block = max(0.0, min(l_fail * 0.5, self.failure_loss_usd * 0.25))
@@ -598,13 +649,14 @@ class ActiveExperimentDesigner:
         exclude_ids: set[str] | frozenset[str] | None = None,
     ) -> tuple[bool, str, str]:
         """Determine whether sequential probing should stop and recommend a decision."""
+        risk_val = _validate_probability(risk_prob, "risk_prob")
         stratum = self.conformal_crc.get_stratum(domain)
         tau = float(stratum.get("tau", 0.5))
         alarm_triggered = bool(stratum.get("alarm_triggered", False))
         safe_certified = bool(stratum.get("safe_certified", False))
 
         risk_ceiling = max(0.0, min(1.0, 1.0 - tau))
-        decision_from_risk_and_tau = "hold" if risk_prob >= risk_ceiling else "act"
+        decision_from_risk_and_tau = "hold" if risk_val >= risk_ceiling else "act"
 
         if alarm_triggered:
             return True, "grapa_certified_block", "hold"
@@ -653,7 +705,8 @@ class ActiveExperimentDesigner:
     ) -> tuple[float, ExperimentStepReceipt]:
         """Apply Bayes posterior update and feed IPW-weighted loss to conformal oracle."""
         eff_domain = domain if domain is not None else probe.domain
-        prior = _clamp_prob(risk_prob)
+        prior = _clamp_prob(_validate_probability(risk_prob, "risk_prob"))
+        prop = _validate_probability(selection_propensity, "selection_propensity")
         s = probe.sensitivity
         c = probe.specificity
 
@@ -669,7 +722,7 @@ class ActiveExperimentDesigner:
         self.conformal_crc.update(
             eff_domain,
             loss_observed,
-            propensity=selection_propensity,
+            propensity=prop,
             observed=True,
         )
 
@@ -708,11 +761,12 @@ class ActiveExperimentDesigner:
         consumer_id: str = "voi_planner.active_experiment_designer",
     ) -> SequentialExperimentPlanReceipt:
         """Execute a sequential active-inference verification experiment."""
+        init_risk = _validate_probability(initial_risk_prob, "initial_risk_prob")
         probe_by_id = {p.probe_id: p for p in self.probes}
         used_ids: set[str] = set()
         steps: list[ExperimentStepReceipt] = []
         selected_probes: list[str] = []
-        current_risk = _clamp_prob(initial_risk_prob)
+        current_risk = _clamp_prob(init_risk)
         total_cost_usd = 0.0
         total_latency_ms = 0.0
 
@@ -851,14 +905,15 @@ class ActiveExperimentDesigner:
         domain: str = "default",
     ) -> dict[str, Any]:
         """Return a non-mutating preview of ranked probes and stopping decision."""
+        init_risk = _validate_probability(initial_risk_prob, "initial_risk_prob")
         stop, stop_reason, recommended_decision = self.should_stop(
-            initial_risk_prob, domain=domain
+            init_risk, domain=domain
         )
-        valuations = self.evaluate_probes(initial_risk_prob, domain=domain)
+        valuations = self.evaluate_probes(init_risk, domain=domain)
         stratum = self.conformal_crc.get_stratum(domain)
         return {
             "domain": domain,
-            "initial_risk_prob": float(initial_risk_prob),
+            "initial_risk_prob": init_risk,
             "should_stop": stop,
             "stop_reason": stop_reason,
             "recommended_decision": recommended_decision,
@@ -883,19 +938,16 @@ class ActiveExperimentDesigner:
         cleaned_target = target_id.strip() if isinstance(target_id, str) else ""
         if not cleaned_target:
             raise ValueError("target_id must be a non-empty string.")
+        risk_val = _validate_probability(risk_prob, "risk_prob")
         if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
             raise ValueError(f"horizon must be an int >= 1, got {horizon!r}.")
         if budget_usd is not None:
-            if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)):
-                raise ValueError(f"budget_usd must be a finite number >= 0.0, got {budget_usd!r}.")
-            budget_val = float(budget_usd)
-            if not math.isfinite(budget_val) or budget_val < 0.0:
-                raise ValueError(f"budget_usd must be finite and >= 0.0, got {budget_usd!r}.")
+            budget_val: float | None = _validate_non_negative_float(budget_usd, "budget_usd")
         else:
             budget_val = None
 
         valuations = self.evaluate_probes(
-            risk_prob, domain=domain, exclude_ids=exclude_ids
+            risk_val, domain=domain, exclude_ids=exclude_ids
         )
         if not valuations:
             raise ValueError("No verification probes available to design experiment.")
@@ -980,15 +1032,24 @@ class ActiveExperimentDesigner:
         domain: str = "default",
     ) -> dict[str, Any]:
         """Rank multi-horizon engineering bets and design falsifiable experiments."""
+        budget_val = _validate_non_negative_float(budget_usd, "budget_usd")
+        budget_sec_val = (
+            _validate_non_negative_float(budget_seconds, "budget_seconds")
+            if budget_seconds is not None
+            else None
+        )
+        min_voi_val = _validate_non_negative_float(
+            min_voi_per_dollar_second, "min_voi_per_dollar_second"
+        )
         from fractalpus.voi_planner.budgeted_multi_horizon_voi import (
             BudgetedMultiHorizonVOI,
         )
 
         ranking = BudgetedMultiHorizonVOI().rank_engineering_bets(
             bets,
-            budget_usd=budget_usd,
-            budget_seconds=budget_seconds,
-            min_voi_per_dollar_second=min_voi_per_dollar_second,
+            budget_usd=budget_val,
+            budget_seconds=budget_sec_val,
+            min_voi_per_dollar_second=min_voi_val,
         )
         bet_map = {getattr(b, "bet_id", ""): b for b in bets}
         experiments: list[FalsifiableExperimentSpec] = []

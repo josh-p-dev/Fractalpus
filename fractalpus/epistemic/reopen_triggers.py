@@ -421,7 +421,7 @@ def evaluate_effectiveness_gate(
         effective, reason = False, "unacted_ping"
     elif not independent_outcome_verified:
         effective, reason = False, "outcome_unverified"
-    elif not math.isfinite(net_benefit) or net_benefit <= 0.0:
+    elif not _is_number(net_benefit) or not math.isfinite(float(net_benefit)) or float(net_benefit) <= 0.0:
         effective, reason = False, "non_positive_net_benefit"
     else:
         effective, reason = True, None
@@ -496,6 +496,8 @@ class ReopenCondition:
                 return False, f"non_numeric_comparison:{key}"
             a_val = float(actual)
             t_val = float(thr)
+            if not math.isfinite(a_val) or not math.isfinite(t_val):
+                return False, f"non_finite_comparison:{key}"
             matched = (
                 (op == "<" and a_val < t_val)
                 or (op == "<=" and a_val <= t_val)
@@ -846,6 +848,11 @@ def run_probe_command(
             command=formatted, argv=(), executed=False, dry_run=dry_run, exit_code=None,
             stdout="", stderr="", elapsed_ms=0.0, error=str(exc),
         )
+    if not _is_number(timeout_s) or not math.isfinite(float(timeout_s)) or float(timeout_s) <= 0.0:
+        return ProbeExecutionResult(
+            command=formatted, argv=(), executed=False, dry_run=dry_run, exit_code=None,
+            stdout="", stderr="", elapsed_ms=0.0, error="invalid_timeout",
+        )
     if dry_run:
         return ProbeExecutionResult(
             command=formatted, argv=argv, executed=False, dry_run=True, exit_code=None,
@@ -908,6 +915,10 @@ def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
         fh.write(json.dumps(payload, sort_keys=True) + "\n")
 
 
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -917,7 +928,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
             stripped = line.strip()
             if not stripped:
                 continue
-            rows.append(json.loads(stripped))
+            rows.append(json.loads(stripped, parse_constant=_reject_nonfinite))
     return rows
 
 
@@ -963,14 +974,12 @@ class ReopenTriggerRegistry:
                 self._challenges.append(CrossLanguageChallenge.from_dict(entry["record"]))
             elif event == "affordance_unlock":
                 raw_rec = entry.get("record")
-                if isinstance(raw_rec, dict) and all(
+                if not isinstance(raw_rec, dict) or not all(
                     isinstance(raw_rec.get(k), str) and raw_rec.get(k)
                     for k in ("event_id", "capability_id", "lane_id")
                 ):
-                    try:
-                        self._affordance_unlocks.append(AffordanceUnlockEvent.from_dict(raw_rec))
-                    except (KeyError, TypeError, ValueError):
-                        pass
+                    raise ValueError("malformed_affordance_unlock_record")
+                self._affordance_unlocks.append(AffordanceUnlockEvent.from_dict(raw_rec))
 
     def register(self, trigger: ReopenTrigger) -> ReopenTrigger:
         """Register (or replace) a reopen trigger and persist to JSONL."""
@@ -1033,6 +1042,8 @@ class ReopenTriggerRegistry:
         and fail-closed (``effective=False`` until a downstream decision actually changes
         and an independent outcome verifies positive benefit).
         """
+        if not _is_number(ttl_seconds) or not math.isfinite(float(ttl_seconds)):
+            raise ValueError(f"Invalid ttl_seconds: {ttl_seconds!r}")
         ref_dt = parse_utc(now_utc if now_utc is not None else utc_now_iso())
         emitted_iso = ref_dt.isoformat().replace("+00:00", "Z")
         expiry_iso = (ref_dt + timedelta(seconds=max(1.0, float(ttl_seconds)))).isoformat().replace(

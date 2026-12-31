@@ -95,9 +95,21 @@ def _emit_swe_search_decision_effect(
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    if not math.isfinite(value):
-        return lo
-    return lo if value < lo else (hi if value > hi else float(value))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"Expected a finite float, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"Expected a finite float, got {value!r}")
+    return lo if fval < lo else (hi if fval > hi else fval)
+
+
+def _validate_finite_non_negative(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite non-negative float, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative float, got {value!r}")
+    return fval
 
 
 def _normalize_glob(pattern: str) -> str:
@@ -214,12 +226,26 @@ class SpeculativeBranch:
     def __post_init__(self) -> None:
         if not isinstance(self.branch_id, str) or not self.branch_id.strip():
             raise ValueError("branch_id must be a non-empty string")
-        if self.estimated_tokens_per_step < 0:
-            raise ValueError("estimated_tokens_per_step must be non-negative")
-        if self.estimated_usd_per_step < 0.0:
-            raise ValueError("estimated_usd_per_step must be non-negative")
-        if self.estimated_latency_ms < 0.0:
-            raise ValueError("estimated_latency_ms must be non-negative")
+        if (
+            isinstance(self.estimated_tokens_per_step, bool)
+            or not isinstance(self.estimated_tokens_per_step, int)
+            or self.estimated_tokens_per_step < 0
+        ):
+            raise ValueError("estimated_tokens_per_step must be a non-negative integer")
+        object.__setattr__(
+            self,
+            "estimated_usd_per_step",
+            _validate_finite_non_negative(
+                "estimated_usd_per_step", self.estimated_usd_per_step
+            ),
+        )
+        object.__setattr__(
+            self,
+            "estimated_latency_ms",
+            _validate_finite_non_negative(
+                "estimated_latency_ms", self.estimated_latency_ms
+            ),
+        )
         object.__setattr__(self, "prior_quality", _clamp(float(self.prior_quality), 0.0, 1.0))
         object.__setattr__(self, "owned_globs", tuple(self.owned_globs))
 
@@ -563,8 +589,20 @@ class SpeculativeTreeSearch:
             raise ValueError("max_depth must be >= 1")
         if min_steps_before_prune < 1:
             raise ValueError("min_steps_before_prune must be >= 1")
-        if target_budget_per_step <= 0.0:
-            raise ValueError("target_budget_per_step must be positive")
+        if (
+            isinstance(target_budget_per_step, bool)
+            or not isinstance(target_budget_per_step, (int, float))
+            or not math.isfinite(target_budget_per_step)
+            or float(target_budget_per_step) <= 0.0
+        ):
+            raise ValueError(
+                f"target_budget_per_step must be a finite positive float, got {target_budget_per_step!r}"
+            )
+        _validate_finite_non_negative("uct_c", uct_c)
+        _validate_finite_non_negative("prune_quality_margin", prune_quality_margin)
+        _validate_finite_non_negative(
+            "budget_prune_lambda_threshold", budget_prune_lambda_threshold
+        )
 
         self.max_depth = int(max_depth)
         self.min_steps_before_prune = int(min_steps_before_prune)
@@ -597,6 +635,17 @@ class SpeculativeTreeSearch:
         use_jev: bool = False,
     ) -> SpeculativeRaceReport:
         """Execute a speculative tree-search race across disjoint candidate branches."""
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("task_id must be a non-empty string")
+        if (
+            isinstance(high_uncertainty_threshold, bool)
+            or not isinstance(high_uncertainty_threshold, (int, float))
+            or not math.isfinite(high_uncertainty_threshold)
+            or not (0.0 <= float(high_uncertainty_threshold) <= 1.0)
+        ):
+            raise ValueError(
+                f"high_uncertainty_threshold must be a finite float in [0.0, 1.0], got {high_uncertainty_threshold!r}"
+            )
         if not candidate_branches:
             raise ValueError("candidate_branches must be non-empty")
 
@@ -717,6 +766,10 @@ class SpeculativeTreeSearch:
                 visit_idx = chosen_state.visits
                 if step_evaluator is not None:
                     step_out = step_evaluator(branch, visit_idx)
+                    if not isinstance(step_out, Mapping):
+                        raise TypeError(
+                            f"step_evaluator must return a Mapping, got {type(step_out).__name__}"
+                        )
                 else:
                     step_out = {
                         "quality": branch.prior_quality,
@@ -725,10 +778,21 @@ class SpeculativeTreeSearch:
                         "latency_ms": branch.estimated_latency_ms,
                     }
 
-                step_quality = _clamp(float(step_out.get("quality", branch.prior_quality)), 0.0, 1.0)
-                step_tokens = max(0, int(step_out.get("tokens", branch.estimated_tokens_per_step)))
-                step_cost = max(0.0, float(step_out.get("cost_usd", branch.estimated_usd_per_step)))
-                step_latency = max(0.0, float(step_out.get("latency_ms", branch.estimated_latency_ms)))
+                step_quality = _clamp(
+                    step_out.get("quality", branch.prior_quality), 0.0, 1.0
+                )
+                raw_tokens = step_out.get("tokens", branch.estimated_tokens_per_step)
+                if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int) or raw_tokens < 0:
+                    raise ValueError(
+                        f"step_evaluator 'tokens' must be a non-negative integer, got {raw_tokens!r}"
+                    )
+                step_tokens = raw_tokens
+                step_cost = _validate_finite_non_negative(
+                    "cost_usd", step_out.get("cost_usd", branch.estimated_usd_per_step)
+                )
+                step_latency = _validate_finite_non_negative(
+                    "latency_ms", step_out.get("latency_ms", branch.estimated_latency_ms)
+                )
 
                 chosen_state.visits += 1
                 chosen_state.reward_sum += step_quality
@@ -918,7 +982,12 @@ class SpeculativeTreeSearch:
             # Step 6: Calibrated ECE receipt
             calibrated_ece: float | None = None
             if calibrator is not None and getattr(calibrator, "fitted", False):
-                calibrated_ece = float(calibrator.ece_after)
+                raw_ece = float(calibrator.ece_after)
+                if not math.isfinite(raw_ece):
+                    raise ValueError(
+                        f"calibrator.ece_after must be finite, got {raw_ece!r}"
+                    )
+                calibrated_ece = raw_ece
 
             _emit_swe_search_decision_effect(
                 action="run_race",

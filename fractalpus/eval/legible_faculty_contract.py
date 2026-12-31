@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import re
 from typing import Any, Mapping
 
@@ -33,8 +34,44 @@ _HARNESS_LEAK_TOKENS = (
 )
 
 
+def _assert_finite(value: Any, path: str = "value") -> None:
+    """Recursively reject NaN/Inf floats fail-closed."""
+    if isinstance(value, bool):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float at {path}: {value!r}")
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            _assert_finite(v, f"{path}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _assert_finite(item, f"{path}[{idx}]")
+
+
+def _scan_non_finite(value: Any, path: str, violations: list[str]) -> None:
+    """Collect validation violations for any NaN/Inf floats."""
+    if isinstance(value, bool):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            violations.append(f"non_finite_float:{path}:{value!r}")
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            _scan_non_finite(v, f"{path}.{k}", violations)
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _scan_non_finite(item, f"{path}[{idx}]", violations)
+
+
 def _canonical_sha256(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -64,10 +101,16 @@ class DecisionPredicate:
             needles = [str(v).lower() for v in self.value] if isinstance(self.value, (list, tuple)) else [str(self.value).lower()]
             return any(n and n in haystack for n in needles)
         if self.operator == "gte":
+            if isinstance(target, bool) or isinstance(self.value, bool):
+                return False
             try:
-                return float(target) >= float(self.value)
+                t_val = float(target)
+                v_val = float(self.value)
             except (TypeError, ValueError):
                 return False
+            if not (math.isfinite(t_val) and math.isfinite(v_val)):
+                return False
+            return t_val >= v_val
         return False
 
     def to_dict(self) -> dict[str, Any]:
@@ -81,11 +124,15 @@ class DecisionPredicate:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DecisionPredicate:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"DecisionPredicate must be a mapping, got {type(data).__name__}")
+        val = data.get("value")
+        _assert_finite(val, "predicate.value")
         return cls(
             predicate_id=str(data.get("predicate_id", "")).strip(),
             match_field=str(data.get("match_field", "")).strip(),
             operator=str(data.get("operator", "")).strip(),
-            value=data.get("value"),
+            value=val,
             action=str(data.get("action", "flag")).strip() or "flag",
         )
 
@@ -134,22 +181,40 @@ class LegibleFacultyContract:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LegibleFacultyContract:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"LegibleFacultyContract must be a mapping, got {type(data).__name__}")
+        raw_version = data.get("version", 1)
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+            raise TypeError(f"Contract version must be an int, got {raw_version!r}")
         preds_raw = data.get("decision_predicates", ())
+        if isinstance(preds_raw, (str, bytes, Mapping)) or not hasattr(preds_raw, "__iter__"):
+            raise ValueError("decision_predicates must be a sequence")
         children_raw = data.get("child_contracts", ())
+        if isinstance(children_raw, (str, bytes, Mapping)) or not hasattr(children_raw, "__iter__"):
+            raise ValueError("child_contracts must be a sequence")
         nodes_raw = data.get("evidence_node_ids", ())
+        if isinstance(nodes_raw, (str, bytes, Mapping)) or not hasattr(nodes_raw, "__iter__"):
+            raise ValueError("evidence_node_ids must be a sequence")
         meta_raw = data.get("metadata", {})
+        if meta_raw is None:
+            meta_dict: dict[str, Any] = {}
+        elif isinstance(meta_raw, Mapping):
+            _assert_finite(meta_raw, "contract.metadata")
+            meta_dict = dict(meta_raw)
+        else:
+            raise ValueError(f"metadata must be a mapping, got {type(meta_raw).__name__}")
         return cls(
             contract_id=str(data.get("contract_id", "")).strip(),
             name=str(data.get("name", "")).strip(),
             scale=str(data.get("scale", "")).strip(),
-            version=int(data.get("version", 1)),
+            version=raw_version,
             description=str(data.get("description", "")).strip(),
             decision_predicates=tuple(DecisionPredicate.from_dict(p) for p in preds_raw),
             evidence_dag_root=str(data.get("evidence_dag_root", "")).strip(),
             evidence_node_ids=tuple(str(n).strip() for n in nodes_raw),
             uplift_receipt_digest=str(data.get("uplift_receipt_digest", "")).strip(),
             child_contracts=tuple(cls.from_dict(c) for c in children_raw),
-            metadata=dict(meta_raw) if isinstance(meta_raw, Mapping) else {},
+            metadata=meta_dict,
         )
 
 
@@ -192,15 +257,23 @@ class FacultyBundle:
 
     def serialize(self) -> str:
         """Serialize bundle to deterministic canonical JSON with SHA-256 integrity digest."""
-        return json.dumps(self.to_dict(), indent=2, sort_keys=True, ensure_ascii=True)
+        return json.dumps(
+            self.to_dict(),
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=True,
+            allow_nan=False,
+        )
 
     @classmethod
     def deserialize(cls, raw_json: str, *, verify_digest: bool = True) -> FacultyBundle:
         """Deserialize portable JSON bundle and verify SHA-256 integrity digest."""
         data = json.loads(raw_json)
         if not isinstance(data, Mapping):
-            raise ValueError("FacultyBundle JSON must be an object")
+            raise TypeError("FacultyBundle JSON must be an object")
         contracts_raw = data.get("contracts", ())
+        if isinstance(contracts_raw, (str, bytes, Mapping)) or not hasattr(contracts_raw, "__iter__"):
+            raise ValueError("FacultyBundle contracts must be a sequence")
         bundle = cls(
             bundle_id=str(data.get("bundle_id", "")).strip(),
             schema_version=str(data.get("schema_version", "LegibleFacultyBundleV1")).strip(),
@@ -273,8 +346,8 @@ def _validate_contract_recursive(
         violations.append(f"{prefix}:missing_name")
     if contract.scale not in VALID_SCALES:
         violations.append(f"{prefix}:invalid_scale:{contract.scale!r}")
-    if contract.version < 1:
-        violations.append(f"{prefix}:invalid_version:{contract.version}")
+    if isinstance(contract.version, bool) or not isinstance(contract.version, int) or contract.version < 1:
+        violations.append(f"{prefix}:invalid_version:{contract.version!r}")
     if not contract.evidence_dag_root:
         violations.append(f"{prefix}:missing_evidence_dag_root")
     if not contract.evidence_node_ids:
@@ -285,12 +358,25 @@ def _validate_contract_recursive(
         violations.append(f"{prefix}:empty_predicates_and_children")
 
     for pred in contract.decision_predicates:
+        if not pred.predicate_id:
+            violations.append(f"{prefix}:missing_predicate_id")
         if pred.operator not in VALID_OPERATORS:
             violations.append(f"{prefix}:invalid_predicate_operator:{pred.operator!r}")
         if not pred.match_field:
             violations.append(f"{prefix}:missing_predicate_match_field")
+        if pred.operator == "gte":
+            if isinstance(pred.value, bool):
+                violations.append(f"{prefix}:invalid_gte_value:{pred.value!r}")
+            else:
+                try:
+                    if not math.isfinite(float(pred.value)):
+                        violations.append(f"{prefix}:non_finite_gte_value:{pred.value!r}")
+                except (TypeError, ValueError):
+                    violations.append(f"{prefix}:invalid_gte_value:{pred.value!r}")
 
-    _scan_for_leakage(contract.to_dict(), prefix, violations)
+    contract_dict = contract.to_dict()
+    _scan_non_finite(contract_dict, prefix, violations)
+    _scan_for_leakage(contract_dict, prefix, violations)
 
     for child in contract.child_contracts:
         count += _validate_contract_recursive(child, violations, seen_ids)

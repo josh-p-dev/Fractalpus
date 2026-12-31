@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -275,6 +276,26 @@ def build_interception_decision_receipt(
     consumer_receipt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build honest ``DecisionContractV1`` + ``DecisionEffectV1`` receipts for an interception."""
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError("action must be a non-empty string")
+    if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)) or not math.isfinite(latency_ms):
+        raise ValueError("latency_ms must be a finite number")
+    if measured_saved_ms is not None and (
+        isinstance(measured_saved_ms, bool)
+        or not isinstance(measured_saved_ms, (int, float))
+        or not math.isfinite(measured_saved_ms)
+    ):
+        raise ValueError("measured_saved_ms must be a finite number or None")
+    if (
+        isinstance(estimated_usd_saved, bool)
+        or not isinstance(estimated_usd_saved, (int, float))
+        or not math.isfinite(estimated_usd_saved)
+    ):
+        raise ValueError("estimated_usd_saved must be a finite number")
+    if isinstance(estimated_tokens_saved, bool) or not isinstance(estimated_tokens_saved, int):
+        raise ValueError("estimated_tokens_saved must be an int")
+    if isinstance(estimated_ms_saved, bool) or not isinstance(estimated_ms_saved, int):
+        raise ValueError("estimated_ms_saved must be an int")
     eid = event_id or uuid.uuid4().hex
     certifier = ""
     valid_consumer = False

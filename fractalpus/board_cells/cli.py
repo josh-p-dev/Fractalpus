@@ -27,7 +27,19 @@ from .roadmap_track_layer import DEFAULT_CLOSED_LIMIT, cmd_replenish
 from .subissues import cmd_link
 from .wave_plan import cmd_apply_plan
 
-__all__ = ["_build_parser", "cmd_create", "cmd_plan_epic", "main"]
+try:
+    from fractalpus.feedback import discussion_sync
+except ImportError:
+    discussion_sync = None  # type: ignore[assignment]
+
+__all__ = [
+    "_build_parser",
+    "cmd_comment_discussion",
+    "cmd_create",
+    "cmd_plan_epic",
+    "cmd_sync_discussions",
+    "main",
+]
 
 _NO_DEDUP_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "fractalpus_board_cli_no_dedup", default=False
@@ -370,6 +382,98 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync_discussions(args: argparse.Namespace) -> int:
+    """Sync GitHub Discussions into local queue and post intake comments."""
+    if discussion_sync is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "discussion_sync_unavailable",
+                }
+            )
+        )
+        return 0
+    repo_root = pathlib.Path(str(getattr(args, "repo_root", ".") or ".")).expanduser()
+    repo_slug = (getattr(args, "repo", "") or "").strip() or None
+    limit = int(getattr(args, "limit", 25))
+    dry_run = bool(getattr(args, "dry_run", False))
+    auto_comment_intake = not bool(getattr(args, "no_intake_comment", False))
+    result = discussion_sync.sync_discussions(
+        repo_root=repo_root,
+        repo_slug=repo_slug,
+        dry_run=dry_run,
+        limit=limit,
+        auto_comment_intake=auto_comment_intake,
+    )
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_comment_discussion(args: argparse.Namespace) -> int:
+    """Post a scrubbed, deduped comment on a GitHub Discussion."""
+    body_file = (getattr(args, "body_file", "") or "").strip()
+    body = (
+        pathlib.Path(body_file).read_text(encoding="utf-8")
+        if body_file
+        else str(getattr(args, "body", "") or "")
+    )
+    if not body.strip():
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "empty_body",
+                    "detail": "Comment body cannot be empty; pass --body or --body-file.",
+                }
+            )
+        )
+        return 2
+    try:
+        scrubbed = guard_outgoing_payload(
+            body=body,
+            action="comment-discussion",
+            block_on_violation=True,
+        )
+    except IntakeGuardError as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "blocked_by": "intake_guard",
+                    "violations": list(exc.violations),
+                    "error": str(exc),
+                }
+            )
+        )
+        return 2
+    if discussion_sync is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "discussion_sync_unavailable",
+                }
+            )
+        )
+        return 0
+    repo_root = pathlib.Path(str(getattr(args, "repo_root", ".") or ".")).expanduser()
+    repo_slug = (getattr(args, "repo", "") or "").strip() or None
+    result = discussion_sync.post_discussion_comment(
+        repo_root=repo_root,
+        discussion_number=int(args.discussion),
+        body=scrubbed.body,
+        kind=str(getattr(args, "kind", "manual") or "manual"),
+        dedup_key=getattr(args, "dedup_key", None),
+        repo_slug=repo_slug,
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    print(json.dumps(result))
+    return 0
+
+
 def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     if prog is not None:
         resolved_prog: str | None = prog
@@ -689,6 +793,32 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     p_rp.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
     p_rp.set_defaults(func=cmd_replenish)
+
+    p_sd = sub.add_parser(
+        "sync-discussions",
+        help="Sync GitHub Discussions and post deduped intake comments",
+    )
+    p_sd.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
+    p_sd.add_argument("--repo-root", default=".", help="Repository root directory")
+    p_sd.add_argument("--limit", type=int, default=25, help="Max discussions to fetch")
+    p_sd.add_argument("--dry-run", action="store_true", default=False, help="Preview sync without mutating GitHub")
+    p_sd.add_argument("--no-intake-comment", action="store_true", default=False, help="Skip posting intake comments")
+    p_sd.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
+    p_sd.set_defaults(func=cmd_sync_discussions)
+
+    p_cd = sub.add_parser(
+        "comment-discussion",
+        help="Post a scrubbed, deduped comment on a GitHub Discussion",
+    )
+    p_cd.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
+    p_cd.add_argument("--repo-root", default=".", help="Repository root directory")
+    p_cd.add_argument("--discussion", type=int, required=True, help="GitHub Discussion number")
+    p_cd.add_argument("--body", default="", help="Inline comment body")
+    p_cd.add_argument("--body-file", default="", help="Path to comment body file")
+    p_cd.add_argument("--kind", default="manual", help="Comment kind tag")
+    p_cd.add_argument("--dedup-key", default=None, help="Optional idempotency dedup key")
+    p_cd.add_argument("--dry-run", action="store_true", default=False, help="Preview comment without mutating GitHub")
+    p_cd.set_defaults(func=cmd_comment_discussion)
     return ap
 
 
@@ -706,7 +836,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     handler = (
         func
-        if func in (cmd_create, cmd_plan_epic)
+        if func in (cmd_create, cmd_plan_epic, cmd_sync_discussions, cmd_comment_discussion)
         else _facade_attr(func.__name__, func)
     )
     rc = handler(args)

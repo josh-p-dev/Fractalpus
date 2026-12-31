@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import posixpath
@@ -254,6 +255,17 @@ class ReproConfirmation:
     stderr_excerpt: str
     repro_sha256: str
 
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.wall_clock_ms, bool)
+            or not isinstance(self.wall_clock_ms, (int, float))
+            or not math.isfinite(float(self.wall_clock_ms))
+            or float(self.wall_clock_ms) < 0.0
+        ):
+            raise ValueError(
+                f"wall_clock_ms must be a finite non-negative number, got {self.wall_clock_ms!r}"
+            )
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize this repro confirmation to a JSON-compatible dictionary."""
         return {
@@ -291,6 +303,16 @@ class ChallengerArmScore:
     all_gates_passed: bool
     composite_score: float
     receipt_sha256: str
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.composite_score, bool)
+            or not isinstance(self.composite_score, (int, float))
+            or not math.isfinite(float(self.composite_score))
+        ):
+            raise ValueError(
+                f"composite_score must be a finite number, got {self.composite_score!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this arm scorecard to a JSON-compatible dictionary."""
@@ -367,6 +389,17 @@ class FrictionRunConfig:
     arms: Mapping[str, Path] | None = None
     sandbox_dir: Path | None = None
     output_json: Path | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.timeout_s, bool)
+            or not isinstance(self.timeout_s, (int, float))
+            or not math.isfinite(float(self.timeout_s))
+            or float(self.timeout_s) <= 0.0
+        ):
+            raise ValueError(
+                f"timeout_s must be a finite positive number, got {self.timeout_s!r}"
+            )
 
 
 def normalize_severity(raw: Any, *, default: str = "medium") -> str:
@@ -774,16 +807,17 @@ def receipt_to_verified_friction(
 
 def _load_scar_record(path: Path, scar_id: str | None) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             continue
         try:
             parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            records.append(parsed)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSONL at {path}:{line_no}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Expected JSON object at {path}:{line_no}, got {type(parsed).__name__}")
+        records.append(parsed)
     if not records:
         raise ValueError(f"No valid JSONL scar records found in {path}")
     if scar_id is None:
@@ -827,7 +861,10 @@ def load_friction_receipt(
         )
         if proc.returncode != 0:
             raise RuntimeError(f"gh issue view failed (exit {proc.returncode}): {proc.stderr.strip()}")
-        return ingest_github_issue(json.loads(proc.stdout))
+        payload = json.loads(proc.stdout)
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"Expected JSON object from gh issue view for #{gh_issue}")
+        return ingest_github_issue(payload)
     if scar_jsonl_path is not None:
         return ingest_graveyard_scar(_load_scar_record(Path(scar_jsonl_path), scar_id))
     raise ValueError("Provide one of issue_json_path, gh_issue, or scar_jsonl_path.")

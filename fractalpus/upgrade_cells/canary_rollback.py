@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import shutil
@@ -319,12 +320,30 @@ def verify_release_artifacts(
     }
 
 
+def _is_finite_positive_number(value: Any) -> bool:
+    """Return True iff *value* is a finite int/float (excluding bool) strictly > 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value)) and float(value) > 0.0
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    """Fail-closed ``json.loads`` parse_constant rejecting NaN/Infinity tokens."""
+    raise ValueError(f"non_finite_json_constant:{token}")
+
+
 def _run_subprocess_probe(
     cmd: list[str],
     *,
     cwd: Path | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
+    if not _is_finite_positive_number(timeout):
+        return {
+            "ok": False,
+            "returncode": -1,
+            "error": f"invalid_timeout:{timeout!r}",
+        }
     kwargs = windows_silent_subprocess_kwargs()
     try:
         proc = subprocess.run(
@@ -687,7 +706,13 @@ def restore_install_backup(
 def _compute_receipt_sha256(receipt: Mapping[str, Any]) -> str:
     """Compute canonical SHA-256 hex digest of *receipt*, excluding ``receipt_sha256``."""
     payload = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -742,7 +767,7 @@ def write_upgrade_receipt(receipt_path: Path | str, receipt: dict[str, Any]) -> 
     receipt["receipt_sha256"] = _compute_receipt_sha256(receipt)
 
     if is_jsonl:
-        line = json.dumps(receipt, ensure_ascii=False) + "\n"
+        line = json.dumps(receipt, ensure_ascii=False, allow_nan=False) + "\n"
         with path.open("a", encoding="utf-8", newline="\n") as fh:
             fh.write(line)
             fh.flush()
@@ -752,7 +777,7 @@ def write_upgrade_receipt(receipt_path: Path | str, receipt: dict[str, Any]) -> 
                 pass
         return receipt
 
-    payload = json.dumps(receipt, indent=2, ensure_ascii=False) + "\n"
+    payload = json.dumps(receipt, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         suffix=".tmp",
@@ -808,8 +833,8 @@ def verify_receipt_chain(receipt_path: Path | str) -> dict[str, Any]:
             if not stripped:
                 continue
             try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError as exc:
+                parsed = json.loads(stripped, parse_constant=_reject_non_finite_json)
+            except (json.JSONDecodeError, ValueError) as exc:
                 errors.append(f"line_{idx}:invalid_json:{exc}")
                 continue
             if not isinstance(parsed, dict):
@@ -818,8 +843,8 @@ def verify_receipt_chain(receipt_path: Path | str) -> dict[str, Any]:
             entries.append(parsed)
     else:
         try:
-            parsed = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
+            parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json)
+        except (json.JSONDecodeError, ValueError) as exc:
             return {
                 "ok": False,
                 "count": 0,
@@ -1252,11 +1277,17 @@ def apply_upgrade_with_canary_rollback(
                     canary_score = str(canary_res.get("score") or f"{passed_count}/{total_count}")
                     raw_failed = canary_res.get("failed_probes")
                     if raw_failed is not None:
-                        failed_probes = list(raw_failed)
+                        if isinstance(raw_failed, (str, bytes, bytearray)) or not isinstance(
+                            raw_failed, Sequence
+                        ):
+                            canary_error = "canary_invalid_result:invalid_failed_probes"
+                        else:
+                            failed_probes = [str(p) for p in raw_failed]
                     raw_probes = canary_res.get("probes")
                     if isinstance(raw_probes, Mapping):
                         canary_probes = dict(raw_probes)
-                    canary_ok = canary_res.get("ok") is True and passed_count == total_count
+                    if not canary_error:
+                        canary_ok = canary_res.get("ok") is True and passed_count == total_count
         except Exception as exc:  # noqa: BLE001
             canary_error = f"canary_exception:{type(exc).__name__}: {exc}"
 
@@ -1523,7 +1554,7 @@ def recycle_stale_mcp_before_swap(
     candidate_pids: list[int] = []
     for item in candidates:
         pid = item.get("pid") if isinstance(item, dict) else item
-        if isinstance(pid, int) and pid > 0:
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
             candidate_pids.append(pid)
 
     if not candidate_pids or dry_run:
@@ -1569,6 +1600,15 @@ def run_live_contract_canary_probe(
 ) -> dict[str, Any]:
     """Run W1-4 <5s ``live_contract_canaries`` probe and return a structured result."""
     import time
+
+    if not _is_finite_positive_number(timeout_seconds):
+        return {
+            "ok": False,
+            "elapsed_seconds": 0.0,
+            "timed_out": False,
+            "error": f"invalid_timeout_seconds:{timeout_seconds!r}",
+            "detail": {},
+        }
 
     start = time.monotonic()
     try:

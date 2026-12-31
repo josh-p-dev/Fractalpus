@@ -732,6 +732,27 @@ def _atomic_rollback(
     return restored_sha256 == original_sha256, restored_sha256
 
 
+def _validate_contained_path(path: Path, repo_root: Path, label: str) -> None:
+    """Fail-closed check ensuring resolved path stays strictly inside repo_root."""
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(repo_root)
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes repo_root: {path}") from exc
+
+
+def _validate_cell_name(cell: Any) -> str:
+    """Fail-closed validation for a cell entry's cell_name (no path traversal)."""
+    if not isinstance(cell, dict):
+        raise ValueError(f"cell plan entry must be a mapping, got {type(cell).__name__}")
+    cname = cell.get("cell_name")
+    if not isinstance(cname, str) or not cname.strip():
+        raise ValueError(f"cell_name must be a non-empty string, got {cname!r}")
+    if "/" in cname or "\\" in cname or ".." in cname or cname in (".", ""):
+        raise ValueError(f"cell_name contains unsafe path characters: {cname!r}")
+    return cname
+
+
 def apply_strangler_split(
     target_file: str | Path,
     *,
@@ -745,12 +766,26 @@ def apply_strangler_split(
     """Execute a safe, non-destructive Strangler-Fig cellular extraction."""
     repo_root = Path(repo_path).resolve()
     plan = plan_strangler_split(target_file, repo_path=repo_root, cells_dir=cells_dir, emit_ledger=False)
+    if not isinstance(plan, dict):
+        raise ValueError(f"plan_strangler_split must return a mapping, got {type(plan).__name__}")
 
     target_rel = str(plan["target_file"])
     cells_dir_rel = str(plan["cells_dir"])
     language = str(plan["language"])
     target_path = (repo_root / target_rel).resolve()
     cells_dir_path = (repo_root / cells_dir_rel).resolve()
+
+    _validate_contained_path(target_path, repo_root, "target_file")
+    _validate_contained_path(cells_dir_path, repo_root, "cells_dir")
+    if cells_dir_path == repo_root:
+        raise ValueError("cells_dir must be a subdirectory inside repo_root")
+    if not target_path.is_file():
+        raise ValueError(f"target_file does not exist or is not a file: {target_path}")
+    raw_cells = plan.get("cells")
+    if not isinstance(raw_cells, list) or not raw_cells:
+        raise ValueError("plan['cells'] must be a non-empty list")
+    for cell in raw_cells:
+        _validate_cell_name(cell)
 
     original_bytes = target_path.read_bytes()
     original_sha256 = _sha256_bytes(original_bytes)

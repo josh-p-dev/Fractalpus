@@ -83,9 +83,13 @@ def resolve_state_path(
     return base / DEFAULT_STATE_REL_PATH
 
 
+def _is_positive_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
 def _is_pid_alive(pid: int) -> bool:
     """Check whether a process ID is currently alive (Windows- and POSIX-safe)."""
-    if not isinstance(pid, int) or pid <= 0:
+    if not _is_positive_int(pid):
         return False
 
     if sys.platform == "win32":
@@ -134,13 +138,13 @@ def is_daemon_alive(
         return False
 
     pid = state.get("pid")
-    if not isinstance(pid, int) or not _is_pid_alive(pid):
+    if not _is_positive_int(pid) or not _is_pid_alive(pid):
         _unlink_quietly(path)
         return False
 
     port = state.get("port")
     nonce = state.get("nonce")
-    if not isinstance(port, int) or port <= 0 or not isinstance(nonce, str) or not nonce:
+    if not _is_positive_int(port) or not isinstance(nonce, str) or not nonce:
         _unlink_quietly(path)
         return False
 
@@ -201,16 +205,24 @@ def send_daemon_request(
         return {"ok": False, "error": "daemon_not_running"}
 
     pid = state.get("pid")
-    if isinstance(pid, int) and not _is_pid_alive(pid):
+    if not _is_positive_int(pid):
+        return {"ok": False, "error": "invalid_daemon_pid"}
+    if not _is_pid_alive(pid):
         _unlink_quietly(path)
         return {"ok": False, "error": "daemon_not_running"}
 
     host = str(state.get("host") or "127.0.0.1")
     port = state.get("port")
-    if not isinstance(port, int) or port <= 0:
+    if not _is_positive_int(port):
         return {"ok": False, "error": "invalid_daemon_port"}
 
-    nonce = nonce_override if nonce_override is not None else str(state.get("nonce") or "")
+    if nonce_override is not None:
+        nonce = nonce_override
+    else:
+        raw_nonce = state.get("nonce")
+        if not isinstance(raw_nonce, str) or not raw_nonce:
+            return {"ok": False, "error": "missing_daemon_nonce"}
+        nonce = raw_nonce
     request_body: dict[str, Any] = {
         "action": action,
         "nonce": nonce,
@@ -413,9 +425,13 @@ class BusDaemon:
             return {"ok": False, "error": "unauthorized"}, False
 
         action = request.get("action")
-        payload = request.get("payload")
-        if not isinstance(payload, dict):
-            payload = {}
+        raw_payload = request.get("payload")
+        if raw_payload is None:
+            payload: dict[str, Any] = {}
+        elif isinstance(raw_payload, dict):
+            payload = raw_payload
+        else:
+            return {"ok": False, "error": "invalid_payload"}, False
 
         if action == "ping":
             uptime_ms = (time.perf_counter() - self._started_mono) * 1000.0
@@ -444,6 +460,8 @@ class BusDaemon:
 
         if action == "warm_pool":
             count = payload.get("count")
+            if count is not None and not _is_positive_int(count):
+                return {"ok": False, "error": "invalid_count"}, False
             wait = bool(payload.get("wait", True))
             pool_result = self.pool.warm(count=count, wait=wait)
             return {"ok": True, "pool": pool_result}, False
@@ -493,6 +511,9 @@ class BusDaemon:
                 "rpc_ms": 0.0,
             }
         dispatch_ms = (time.perf_counter() - dispatch_t0) * 1000.0
+        if isinstance(dispatch_result, dict) and dispatch_result.get("ok") is False:
+            err = dispatch_result.get("error") or "dispatch_failed"
+            return {"ok": False, "error": str(err)}
         rpc_ms = float(dispatch_result.get("rpc_ms", 0.0)) if isinstance(dispatch_result, dict) else 0.0
 
         enrichment_payload: dict[str, Any] = {

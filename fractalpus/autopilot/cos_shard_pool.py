@@ -16,14 +16,14 @@ zero hardcoded machine paths, and zero invented concurrency caps.
 from __future__ import annotations
 
 import dataclasses
-from dataclasses import dataclass, field
 import math
-import os
-from pathlib import Path
 import re
 import subprocess
-from typing import Any, Callable, Mapping, Sequence
 import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from fractalpus.autopilot.heartbeat_supervisor import DynamicResourceGovernor
 from fractalpus.autopilot.merge_train_v2 import (
@@ -40,15 +40,19 @@ from fractalpus.comms.directory import (
     unregister_entry,
 )
 from fractalpus.comms.router import send_comms_message
-from fractalpus.smartscripts.fleet_ops import get_fleet_callable_registry, get_fleet_spec, run_fleet_script
+from fractalpus.smartscripts.fleet_ops import (
+    get_fleet_callable_registry,
+    get_fleet_spec,
+    run_fleet_script,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
-    "ShardDescriptor",
-    "ScalingPlan",
-    "RoutingDecision",
-    "ShardOpsReceipt",
     "CosShardPool",
+    "RoutingDecision",
+    "ScalingPlan",
+    "ShardDescriptor",
+    "ShardOpsReceipt",
 ]
 
 _COS_SHARD_RE = re.compile(r"^@?cos-(\d+)$", re.IGNORECASE)
@@ -79,9 +83,7 @@ def _is_cos_role(role: str, slot: str, key: str) -> bool:
         return True
     if k == "@cos" or _COS_SHARD_RE.match(k):
         return True
-    if s == "cos" or _COS_SHARD_RE.match(s):
-        return True
-    return False
+    return bool(s == "cos" or _COS_SHARD_RE.match(s))
 
 
 def _to_plain_dict(obj: Any) -> dict[str, Any]:
@@ -172,7 +174,7 @@ def _require_finite_float(
     exclusive_min: bool = False,
 ) -> float:
     if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite number, not bool")
+        raise ValueError(f"{name} must be a finite number, not bool")  # noqa: TRY004
     try:
         num = float(value)
     except (TypeError, ValueError) as exc:
@@ -479,7 +481,7 @@ class CosShardPool:
         else:
             deficit = max(0, queue_demand - active_shards)
             headroom_delta = max(0, int(gov.get("recommended_delta", 0)))
-            spawn_delta = deficit if deficit <= headroom_delta else headroom_delta
+            spawn_delta = min(deficit, headroom_delta)
             reason = (
                 "scale_up_needed"
                 if spawn_delta > 0
@@ -661,7 +663,7 @@ class CosShardPool:
         seen_prs: set[int] = set()
         for raw_pr in pr_numbers:
             if isinstance(raw_pr, bool):
-                raise ValueError("pr_number must be a positive integer, not bool")
+                raise ValueError("pr_number must be a positive integer, not bool")  # noqa: TRY004
             pr_num = int(raw_pr)
             if pr_num <= 0:
                 decisions.append(
@@ -1008,7 +1010,7 @@ class CosShardPool:
                         skill, inputs, store_dir=store_dir, sandbox=target_repo, dry_run=plan_only,
                     )
                     outcome = _to_plain_dict(script)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     outcome = {"success": False, "skill_id": skill, "error": f"{type(exc).__name__}: {exc}"}
                 receipt.smartscripts[skill] = {**outcome, "dry_run": plan_only}
                 if outcome.get("success", outcome.get("ok")) is not True:

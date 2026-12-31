@@ -94,7 +94,8 @@ def _utc_now_iso() -> str:
 
 
 def _clip_prob(p: float, eps: float = _LOGIT_CLIP) -> float:
-    return min(1.0 - eps, max(eps, float(p)))
+    pf = _validate_probability(p, "p")
+    return min(1.0 - eps, max(eps, pf))
 
 
 def _sigmoid(x: float) -> float:
@@ -611,7 +612,10 @@ def fit_platt_scaling(
         )
 
     zs = [_logit(p) for p in ps]
-    reg = max(0.0, float(l2_reg))
+    reg = _validate_nonneg_finite(l2_reg, "l2_reg")
+    lr_f = _validate_nonneg_finite(lr, "lr")
+    if lr_f <= 0.0:
+        raise ValueError(f"lr must be strictly positive, got {lr!r}.")
 
     def _obj(a: float, b: float) -> float:
         loss = 0.0
@@ -794,7 +798,11 @@ def fit_temperature_scaling(
     max_t: float = 20.0,
 ) -> TemperatureCalibrator:
     """Fit scalar temperature T > 0 minimizing NLL of ``sigmoid(logit(p) / T)``."""
-    if min_t <= 0.0 or max_t < min_t or not (math.isfinite(min_t) and math.isfinite(max_t)):
+    if isinstance(min_t, bool) or isinstance(max_t, bool):
+        raise ValueError(f"Invalid temperature bounds: min_t={min_t!r}, max_t={max_t!r}.")
+    min_tf = _validate_nonneg_finite(min_t, "min_t")
+    max_tf = _validate_nonneg_finite(max_t, "max_t")
+    if min_tf <= 0.0 or max_tf < min_tf:
         raise ValueError(f"Invalid temperature bounds: min_t={min_t!r}, max_t={max_t!r}.")
     ps, ys = _validate_prob_outcome_pair(probs, outcomes)
     n = len(ps)
@@ -1835,9 +1843,9 @@ def weighted_verifier_vote(
         }
 
     if total_weight <= 0.0:
-        weighted_p_bug = sum(vote_probs.values()) / len(vote_probs)
+        weighted_p_bug = min(1.0, max(0.0, sum(vote_probs.values()) / len(vote_probs)))
     else:
-        weighted_p_bug = weighted_sum / total_weight
+        weighted_p_bug = min(1.0, max(0.0, weighted_sum / total_weight))
 
     weighted_p_pass = 1.0 - weighted_p_bug
     verdict = "block" if weighted_p_bug >= thresh else "pass"

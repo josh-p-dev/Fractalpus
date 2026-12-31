@@ -1,5 +1,10 @@
 namespace read_share_metrics_s0
 
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff < 1e-12
+}
+
 test "version_and_health_cli" {
     provide { std.sys.Stdio.Capture } {
         let ver_code = read_share_metrics_s0.run_cli_args(["--version"])
@@ -30,7 +35,7 @@ test "score_read_share_metrics_normal" {
     assert res.valid_hits == 7i64
     assert res.hit_rate_n == 0.7
     assert res.hit_rate_1 == 0.2
-    assert res.read_share_lift == 0.5
+    assert approx_eq(res.read_share_lift, 0.5)
     assert res.cross_agent_reuse_ratio == 0.5
     assert res.fan_out_multiplier == 3.0
     assert res.latency_reduction_pct == 80.0

@@ -83,6 +83,43 @@ _DOTENV_ASSIGN_RE = re.compile(
 _GLOB_CHARS_RE = re.compile(r"[*?\[\]]")
 _WORD_SPLIT_RE = re.compile(r"[^a-z0-9_.-]+")
 
+# Root-cause normalization patterns (pure-stdlib, deterministic).
+_ISO_TS_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[tT ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[zZ]|[+-]\d{2}:?\d{2})?\b"
+)
+_HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
+_SHIFT_MARKER_RE = re.compile(r"\b(?:shift[\s_-]*\d+|s\d+)\b", re.IGNORECASE)
+_LINE_WORD_RE = re.compile(
+    r"\bline\s+\d+(?:\s*,?\s*(?:col|column)\s+\d+)?\b", re.IGNORECASE
+)
+_LINE_COLON_RE = re.compile(r":\d+(?::\d+)?\b")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def normalize_root_cause_text(text: str) -> str:
+    """Normalize volatile tokens in error/friction text for cross-shift deduplication.
+
+    Normalizes ISO timestamps, hex memory addresses, line/column numbers,
+    shift markers (e.g. ``shift 26``, ``s14``), and Windows/POSIX path separators
+    while preserving error classes, message semantics, and file stems.
+    """
+    if not text:
+        return ""
+    out = str(text).strip().replace("\\", "/").lower()
+    out = _ISO_TS_RE.sub("<ts>", out)
+    out = _HEX_ADDR_RE.sub("<hex>", out)
+    out = _SHIFT_MARKER_RE.sub("<shift>", out)
+    out = _LINE_WORD_RE.sub("line <n>", out)
+    out = _LINE_COLON_RE.sub(":<n>", out)
+    out = _WHITESPACE_RE.sub(" ", out).strip()
+    return out
+
+
+def normalize_root_cause_fingerprint(text: str) -> str:
+    """Return a deterministic SHA-256 prefix fingerprint for normalized root-cause text."""
+    normalized = normalize_root_cause_text(text)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+
 
 def _redact_cli_secret(match: re.Match[str]) -> str:
     prefix = match.group(1)
@@ -313,11 +350,11 @@ def _compute_signature_key(
     subsystem: str,
 ) -> str:
     payload = {
-        "file_patterns": sorted(fp.lower() for fp in file_patterns),
-        "command_patterns": sorted(cp.lower() for cp in command_patterns),
-        "error_patterns": sorted(ep.lower() for ep in error_patterns),
-        "anti_pattern_tags": sorted(tp.lower() for tp in anti_pattern_tags),
-        "subsystem": subsystem.lower().strip(),
+        "file_patterns": sorted(normalize_root_cause_text(fp) for fp in file_patterns),
+        "command_patterns": sorted(normalize_root_cause_text(cp) for cp in command_patterns),
+        "error_patterns": sorted(normalize_root_cause_text(ep) for ep in error_patterns),
+        "anti_pattern_tags": sorted(normalize_root_cause_text(tp) for tp in anti_pattern_tags),
+        "subsystem": normalize_root_cause_text(subsystem),
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
@@ -357,7 +394,7 @@ def _is_inactive_lifecycle_record(record: Mapping[str, Any], *, now_dt: datetime
     raw_vt = record.get("valid_to") or record.get("expires_utc")
     if raw_vt:
         vt_dt = _parse_iso_utc(raw_vt)
-        if vt_dt is not None and vt_dt <= now_dt:
+        if vt_dt is None or vt_dt <= now_dt:
             return True
     state = str(record.get("antibody_state") or "").strip().lower()
     if state and state != "active":
@@ -653,10 +690,20 @@ class NegativeLedgerAntibody:
     expires_at: str = ""
 
     def is_expired(self, *, now: datetime | None = None) -> bool:
-        """Return True iff ``expires_at`` parses to a UTC timestamp ``<= now``."""
-        exp_dt = _parse_iso_utc(self.expires_at)
+        """Return True when expired or when expiry/creation metadata is missing or malformed.
+
+        Fail-closed semantics:
+        - Non-empty malformed ``expires_at`` -> ``True``.
+        - Empty ``expires_at`` with missing/malformed ``created_at`` -> ``True``.
+        - Empty ``expires_at`` with valid ``created_at`` -> ``False``.
+        - Valid ``expires_at <= now`` -> ``True``.
+        """
+        raw_exp = str(self.expires_at or "").strip()
+        if not raw_exp:
+            return _parse_iso_utc(self.created_at) is None
+        exp_dt = _parse_iso_utc(raw_exp)
         if exp_dt is None:
-            return False
+            return True
         eff_now = now if now is not None else datetime.now(timezone.utc)
         if eff_now.tzinfo is None:
             eff_now = eff_now.replace(tzinfo=timezone.utc)
@@ -1252,8 +1299,22 @@ def crystallize_attack_antibody(
     if isinstance(expires_at, str) and expires_at.strip():
         eff_expires_at = _norm_str(expires_at)
     else:
-        exp_dt = created_dt + timedelta(seconds=max(0.0, float(ttl_seconds)))
-        eff_expires_at = exp_dt.isoformat().replace("+00:00", "Z")
+        parsed_ttl: float | None = None
+        if not isinstance(ttl_seconds, bool):
+            try:
+                candidate_ttl = float(ttl_seconds)
+            except (TypeError, ValueError, OverflowError):
+                candidate_ttl = None
+            if candidate_ttl is not None and math.isfinite(candidate_ttl) and candidate_ttl >= 0.0:
+                parsed_ttl = candidate_ttl
+        if parsed_ttl is None:
+            eff_expires_at = created_at
+        else:
+            try:
+                exp_dt = created_dt + timedelta(seconds=parsed_ttl)
+                eff_expires_at = exp_dt.isoformat().replace("+00:00", "Z")
+            except OverflowError:
+                eff_expires_at = created_at
 
     error_patterns = _norm_tuple(pattern_tokens, lower=True)
     if not error_patterns:
@@ -1385,6 +1446,8 @@ __all__ = [
     "evaluate_untrusted_payload",
     "load_antibodies",
     "mine_negative_ledger",
+    "normalize_root_cause_fingerprint",
+    "normalize_root_cause_text",
     "save_antibodies",
     "scrub_local_paths_and_secrets",
 ]

@@ -282,7 +282,7 @@ priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std
     1
 }
 
-priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if (args.len() > 0) {
         let first = args[0]
         if (first == "--version" || first == "-V" || first == "version") {
@@ -335,7 +335,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
     }
 }
 
-pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     try {
         run_cli_args_inner(args)?
     } catch {

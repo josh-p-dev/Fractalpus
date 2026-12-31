@@ -1,0 +1,6 @@
+Package {
+    name: "surface_id_s0"
+    version: "0.1.0"
+    entry: "surface_id_s0.main"
+    caps: [.Env, .Stdio]
+}

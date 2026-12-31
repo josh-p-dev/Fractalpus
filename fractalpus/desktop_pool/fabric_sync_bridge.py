@@ -32,6 +32,12 @@ from fractalpus.world_fabric.freshness_decay import (
     FreshnessPolicy,
     FreshnessSignals,
 )
+from fractalpus.world_fabric.native_surface_id_bridge import (
+    canonicalize as canonicalize_surface_id,
+)
+from fractalpus.world_fabric.native_surface_id_bridge import (
+    health as surface_id_s0_health,
+)
 from fractalpus.world_fabric.read_share_metrics import (
     LookupReceipt,
     ReadShareLedger,
@@ -50,6 +56,8 @@ __all__ = [
     "GroundingBox",
     "InvalidationResult",
     "SeatGroundingLookupResult",
+    "canonicalize_surface_id",
+    "surface_id_s0_health",
     "verify_witness_receipt",
 ]
 

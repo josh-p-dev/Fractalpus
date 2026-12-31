@@ -1,0 +1,452 @@
+namespace surface_id_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub engine: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+}
+
+@derive(std.Json)
+pub struct Rect {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+@derive(std.Json)
+pub struct SurfaceInput {
+    pub surface_id: str,
+    pub bounds: Rect,
+    pub dirty_regions: Vec<Rect>,
+}
+
+@derive(std.Json)
+pub struct SurfaceReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub surface_id: str,
+    pub fingerprint: str,
+    pub bounds: Rect,
+    pub dirty_regions: Vec<Rect>,
+    pub error: str,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn empty_rect() -> Rect {
+    Rect { x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0 }
+}
+
+priv fn clone_rect(r: Rect) -> Rect {
+    Rect { x1: r.x1, y1: r.y1, x2: r.x2, y2: r.y2 }
+}
+
+priv fn make_error_receipt(msg: str) -> SurfaceReceipt {
+    SurfaceReceipt {
+        ok: false,
+        engine: "blood_s0",
+        surface_id: "",
+        fingerprint: "",
+        bounds: empty_rect(),
+        dirty_regions: [],
+        error: msg.clone(),
+    }
+}
+
+priv fn is_finite(x: f64) -> bool {
+    !std.f64.is_nan(x) && !std.f64.is_infinite(x)
+}
+
+priv fn rect_is_finite(r: Rect) -> bool {
+    is_finite(r.x1) && is_finite(r.y1) && is_finite(r.x2) && is_finite(r.y2)
+}
+
+priv fn rect_is_non_negative(r: Rect) -> bool {
+    r.x1 >= 0.0 && r.y1 >= 0.0 && r.x2 >= 0.0 && r.y2 >= 0.0
+}
+
+priv fn rect_is_valid(r: Rect) -> bool {
+    r.x2 > r.x1 && r.y2 > r.y1
+}
+
+priv fn f64_max(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+priv fn f64_min(a: f64, b: f64) -> f64 {
+    if a <= b { a } else { b }
+}
+
+priv fn normalize_surface_id(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw.trim()).view_of()
+    let n = bytes.len()
+    let out = std.bytes.Bytes.new()
+    let prev_space = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+        if is_ws {
+            if !prev_space && out.len() > 0u64 {
+                out.push(32u8)
+                prev_space = true
+            }
+        } else {
+            let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push(lower)
+            prev_space = false
+        }
+        i += 1u64
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => raw.trim().clone(),
+    }
+}
+
+priv fn rect_comes_before(a: Rect, b: Rect) -> bool {
+    if a.y1 < b.y1 { return true }
+    if a.y1 > b.y1 { return false }
+    if a.x1 < b.x1 { return true }
+    if a.x1 > b.x1 { return false }
+    if a.y2 < b.y2 { return true }
+    if a.y2 > b.y2 { return false }
+    a.x2 < b.x2
+}
+
+priv fn sort_rects(mut items: Vec<Rect>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = clone_rect(items[i])
+        let j = i
+        while j > 0u64 && rect_comes_before(key, items[j - 1u64]) {
+            let prev = clone_rect(items[j - 1u64])
+            items[j] = prev
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+priv fn rects_overlap_or_touch(a: Rect, b: Rect) -> bool {
+    a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2
+}
+
+priv fn merge_rects(a: Rect, b: Rect) -> Rect {
+    Rect {
+        x1: f64_min(a.x1, b.x1),
+        y1: f64_min(a.y1, b.y1),
+        x2: f64_max(a.x2, b.x2),
+        y2: f64_max(a.y2, b.y2),
+    }
+}
+
+priv fn coalesce_rects(items: Vec<Rect>) -> Vec<Rect> {
+    let current: Vec<Rect> = []
+    for r in items {
+        current.push(clone_rect(r))
+    }
+    sort_rects(mut current)
+
+    let changed = true
+    while changed {
+        changed = false
+        let next: Vec<Rect> = []
+        let n = current.len()
+        let consumed: Vec<bool> = []
+        let k: u64 = 0u64
+        while k < n {
+            consumed.push(false)
+            k += 1u64
+        }
+        let i: u64 = 0u64
+        while i < n {
+            if !consumed[i] {
+                let acc = clone_rect(current[i])
+                consumed[i] = true
+                let j = i + 1u64
+                while j < n {
+                    if !consumed[j] && rects_overlap_or_touch(acc, current[j]) {
+                        acc = merge_rects(acc, current[j])
+                        consumed[j] = true
+                        changed = true
+                    }
+                    j += 1u64
+                }
+                next.push(acc)
+            }
+            i += 1u64
+        }
+        current = next
+        sort_rects(mut current)
+    }
+    current
+}
+
+priv fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 { 48u8 + nibble } else { 87u8 + nibble }
+}
+
+priv fn u64_to_hex16(val: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let nibble = ((val >> shift) & 15u64) as u8
+        out.push(hex_digit(nibble))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+        i += 1u64
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => "0000000000000000",
+    }
+}
+
+pub fn fnv1a_64_hex(data: str) -> str {
+    let bytes = std.bytes.of_str(data).view_of()
+    let n = bytes.len()
+    let hash: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let i: u64 = 0u64
+    while i < n {
+        hash = hash ^ (bytes[i] as u64)
+        hash = hash * prime
+        i += 1u64
+    }
+    u64_to_hex16(hash)
+}
+
+priv fn rect_to_canon_str(r: Rect) -> str {
+    let j = std.json.encode(r)
+    j
+}
+
+pub fn canonicalize(input: SurfaceInput) -> SurfaceReceipt {
+    let norm_id = normalize_surface_id(input.surface_id)
+    if norm_id.is_empty() {
+        return make_error_receipt("empty_surface_id")
+    }
+
+    if !rect_is_finite(input.bounds) {
+        return make_error_receipt("non_finite_numeric_field")
+    }
+    if !rect_is_non_negative(input.bounds) {
+        return make_error_receipt("negative_coord")
+    }
+    if !rect_is_valid(input.bounds) {
+        return make_error_receipt("invalid_bounds")
+    }
+
+    let clamped: Vec<Rect> = []
+    for r in input.dirty_regions {
+        if !rect_is_finite(r) {
+            return make_error_receipt("non_finite_numeric_field")
+        }
+        if !rect_is_non_negative(r) {
+            return make_error_receipt("negative_coord")
+        }
+        if !rect_is_valid(r) {
+            return make_error_receipt("invalid_bounds")
+        }
+        let cx1 = f64_max(r.x1, input.bounds.x1)
+        let cy1 = f64_max(r.y1, input.bounds.y1)
+        let cx2 = f64_min(r.x2, input.bounds.x2)
+        let cy2 = f64_min(r.y2, input.bounds.y2)
+        if cx2 > cx1 && cy2 > cy1 {
+            clamped.push(Rect { x1: cx1, y1: cy1, x2: cx2, y2: cy2 })
+        }
+    }
+
+    let coalesced = coalesce_rects(clamped)
+    let bounds_str = rect_to_canon_str(input.bounds)
+    let dirty_str = std.json.encode(coalesced)
+    let canonical_payload = "$norm_id|$bounds_str|$dirty_str"
+    let fingerprint = fnv1a_64_hex(canonical_payload)
+
+    SurfaceReceipt {
+        ok: true,
+        engine: "blood_s0",
+        surface_id: norm_id,
+        fingerprint: fingerprint,
+        bounds: clone_rect(input.bounds),
+        dirty_regions: coalesced,
+        error: "",
+    }
+}
+
+pub fn canonicalize_json(raw_json: str) -> SurfaceReceipt {
+    let decoded = try {
+        std.json.decode<SurfaceInput>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return make_error_receipt("malformed_json"),
+    }
+    canonicalize(decoded)
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.read_in(mut buf)?
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdin_read_failed")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("stdin_invalid_utf8")
+            ""
+        },
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0u64 {
+        let receipt = HealthReceipt {
+            ok: true,
+            package: "surface_id_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    let cmd = args[0u64].trim()
+    if cmd == "--health" || cmd == "health" || cmd == "--version" {
+        let receipt = HealthReceipt {
+            ok: true,
+            package: "surface_id_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    if cmd == "canonicalize" {
+        let raw = if args.len() > 1u64 {
+            args[1u64].clone()
+        } else {
+            read_stdin_text()
+        }
+        let receipt = canonicalize_json(raw)
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 2u8 }
+    }
+
+    let err = make_error_receipt("unknown_command")
+    write_stdout_line(std.json.encode(err))
+    2u8
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
+
+test "test_health_mode" {
+    let code = provide { std.sys.Stdio.Capture } {
+        let args: Vec<str> = ["--health"]
+        run_cli(args)
+    }
+    assert(code == 0u8)
+}
+
+test "test_canonicalize_determinism" {
+    let a = SurfaceInput {
+        surface_id: "  Main   Window  ",
+        bounds: Rect { x1: 0.0, y1: 0.0, x2: 1920.0, y2: 1080.0 },
+        dirty_regions: [
+            Rect { x1: 10.0, y1: 20.0, x2: 100.0, y2: 80.0 },
+            Rect { x1: 200.0, y1: 200.0, x2: 300.0, y2: 300.0 },
+        ],
+    }
+    let b = SurfaceInput {
+        surface_id: "main window",
+        bounds: Rect { x1: 0.0, y1: 0.0, x2: 1920.0, y2: 1080.0 },
+        dirty_regions: [
+            Rect { x1: 200.0, y1: 200.0, x2: 300.0, y2: 300.0 },
+            Rect { x1: 10.0, y1: 20.0, x2: 100.0, y2: 80.0 },
+        ],
+    }
+    let ra = canonicalize(a)
+    let rb = canonicalize(b)
+    assert(ra.ok)
+    assert(rb.ok)
+    assert(ra.surface_id == "main window")
+    assert(ra.fingerprint == rb.fingerprint)
+    assert(ra.fingerprint.len() == 16u64)
+}
+
+test "test_coalesce_overlapping_and_touching" {
+    let inp = SurfaceInput {
+        surface_id: "canvas",
+        bounds: Rect { x1: 0.0, y1: 0.0, x2: 100.0, y2: 100.0 },
+        dirty_regions: [
+            Rect { x1: 0.0, y1: 0.0, x2: 20.0, y2: 20.0 },
+            Rect { x1: 20.0, y1: 0.0, x2: 40.0, y2: 20.0 },
+            Rect { x1: 10.0, y1: 10.0, x2: 50.0, y2: 30.0 },
+            Rect { x1: 120.0, y1: 120.0, x2: 150.0, y2: 150.0 },
+        ],
+    }
+    let r = canonicalize(inp)
+    assert(r.ok)
+    assert(r.dirty_regions.len() == 1u64)
+    assert(r.dirty_regions[0u64].x1 == 0.0)
+    assert(r.dirty_regions[0u64].y1 == 0.0)
+    assert(r.dirty_regions[0u64].x2 == 50.0)
+    assert(r.dirty_regions[0u64].y2 == 30.0)
+}
+
+test "test_negative_and_inverted_rejected" {
+    let neg = SurfaceInput {
+        surface_id: "s",
+        bounds: Rect { x1: -1.0, y1: 0.0, x2: 10.0, y2: 10.0 },
+        dirty_regions: [],
+    }
+    let rneg = canonicalize(neg)
+    assert(!rneg.ok)
+    assert(rneg.error == "negative_coord")
+
+    let inv = SurfaceInput {
+        surface_id: "s",
+        bounds: Rect { x1: 10.0, y1: 0.0, x2: 10.0, y2: 10.0 },
+        dirty_regions: [],
+    }
+    let rinv = canonicalize(inv)
+    assert(!rinv.ok)
+    assert(rinv.error == "invalid_bounds")
+}
+
+test "test_malformed_json_rejected" {
+    let r = canonicalize_json("{not valid json")
+    assert(!r.ok)
+    assert(r.error == "malformed_json")
+}

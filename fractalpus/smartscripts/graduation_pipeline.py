@@ -597,6 +597,9 @@ def validate_graduation_promotion_gate(
             return False, "shadow_verify_not_passed"
         if sv.get("rolled_back") is True:
             return False, "shadow_verify_rolled_back"
+        mismatches = sv.get("mismatches")
+        if isinstance(mismatches, (list, tuple)) and len(mismatches) > 0:
+            return False, "shadow_verify_has_mismatches"
         if "duration_ms" in sv and sv["duration_ms"] is not None and not _is_finite_number(sv["duration_ms"]):
             return False, "non_finite_shadow_duration_ms"
 
@@ -604,6 +607,8 @@ def validate_graduation_promotion_gate(
         cr = data.get("canary_receipt")
         if not isinstance(cr, Mapping) or not cr:
             return False, "missing_canary_receipt"
+        if cr.get("rolled_back") is True:
+            return False, "canary_receipt_rolled_back"
         if cr.get("passed") is not True and cr.get("recovered") is not True:
             return False, "canary_receipt_not_verified"
         for field_name in numeric_fields:

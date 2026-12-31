@@ -6,11 +6,25 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import threading
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 FORWARDING_ALIASES_FILENAME = ".forwarding_aliases.json"
+
+_ALIAS_LOCKS_GUARD = threading.Lock()
+_ALIAS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_alias_lock(alias_path: pathlib.Path) -> threading.Lock:
+    key = str(alias_path.resolve())
+    with _ALIAS_LOCKS_GUARD:
+        lock = _ALIAS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ALIAS_LOCKS[key] = lock
+        return lock
 
 
 def _silent_subprocess_kwargs() -> dict[str, Any]:
@@ -86,15 +100,26 @@ def list_bus_directory(
     exists = shifts_path.exists() and shifts_path.is_dir()
     entries: list[str] = []
     if exists:
-        entries = sorted(
-            p.name
-            for p in shifts_path.iterdir()
-            if p.is_file()
-            and p.name.endswith(".json")
-            and p.name != "DONE.json"
-            and not p.name.startswith(".")
-            and not p.name.lower().endswith((".staleness", ".staleness.json"))
-        )
+        try:
+            entries = sorted(
+                p.name
+                for p in shifts_path.iterdir()
+                if p.is_file()
+                and p.name.endswith(".json")
+                and p.name != "DONE.json"
+                and not p.name.startswith(".")
+                and not p.name.lower().endswith((".staleness", ".staleness.json"))
+            )
+        except OSError as exc:
+            return {
+                "ok": False,
+                "engine": "python_fallback",
+                "used_native": False,
+                "exists": True,
+                "entries": [],
+                "count": 0,
+                "error": str(exc),
+            }
     return {
         "ok": True,
         "engine": "python_fallback",
@@ -120,20 +145,35 @@ def _atomic_write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
         os.replace(tmp_name, path)
     except BaseException:
         if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
         raise
 
 
-def load_forwarding_aliases(shifts_dir: pathlib.Path | str) -> dict[str, str]:
-    """Load the ``old_cid -> new_cid`` forwarding alias map from ``shifts_dir``."""
+def load_forwarding_aliases(
+    shifts_dir: pathlib.Path | str,
+    *,
+    strict: bool = False,
+) -> dict[str, str]:
+    """Load the ``old_cid -> new_cid`` forwarding alias map from ``shifts_dir``.
+
+    When ``strict=True``, raise ``ValueError`` if the alias file exists but is
+    corrupt JSON or not a JSON object (fail-closed for read-modify-write paths).
+    """
     alias_path = pathlib.Path(shifts_dir) / FORWARDING_ALIASES_FILENAME
     if not alias_path.is_file():
         return {}
     try:
         raw = json.loads(alias_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"Corrupt forwarding aliases file {alias_path}: {exc}") from exc
         return {}
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(f"Forwarding aliases file {alias_path} must contain a JSON object")
         return {}
     return {
         str(k): str(v)
@@ -148,15 +188,17 @@ def register_forwarding_alias(
     new_cid: str,
 ) -> dict[str, Any]:
     """Atomically register a ``old_cid -> new_cid`` forwarding alias."""
-    if not old_cid or not new_cid:
+    if not isinstance(old_cid, str) or not isinstance(new_cid, str) or not old_cid.strip() or not new_cid.strip():
         raise ValueError("old_cid and new_cid must be non-empty strings")
     if old_cid == new_cid:
         raise ValueError("old_cid and new_cid must differ")
     shifts_path = pathlib.Path(shifts_dir)
     alias_path = shifts_path / FORWARDING_ALIASES_FILENAME
-    aliases = load_forwarding_aliases(shifts_path)
-    aliases[old_cid] = new_cid
-    _atomic_write_json(alias_path, aliases)
+    lock = _get_alias_lock(alias_path)
+    with lock:
+        aliases = load_forwarding_aliases(shifts_path, strict=True)
+        aliases[old_cid] = new_cid
+        _atomic_write_json(alias_path, aliases)
     return {
         "ok": True,
         "old_cid": old_cid,

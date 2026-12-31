@@ -41,7 +41,7 @@ Saved to @prompt:<Name> · ~N tok · Available immediately
 
 Every prompt authored or refined via [pp](slashCommand;pp) **MUST** follow these rules:
 
-1. **Auto-Invoke Slash Links (Mandatory):** Everywhere a saved prompt intends to invoke a slash command, write an Antigravity auto-invoke link in the exact form `[cmd](slashCommand;cmd)` (never prefix the target with a leading slash).
+1. **Auto-Invoke Slash Links (Mandatory):** Everywhere a saved prompt intends to invoke a slash command, write an Antigravity auto-invoke link in the exact form `[<cmd>](slashCommand;<cmd>)` (never prefix the target with a leading slash).
    - **Forbidden:** Dead backticked `` `/<cmd>` `` or bare `/<cmd>` in saved prompts — they render as inert text and fail to auto-invoke.
    - **Escape Hatch:** Pass `--raw` to `fractalpus prompt save` only when saving documentation or literal examples that must not be normalized.
 2. **Modular Composition via `@prompt:<Name>`:** Compose complex prompts by referencing reusable vault entries (`@prompt:<Name>`) instead of duplicating boilerplate across prompts.

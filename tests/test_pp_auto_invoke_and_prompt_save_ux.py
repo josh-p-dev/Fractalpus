@@ -252,7 +252,7 @@ def test_skills_hygiene_and_slash_command_gate(skill_name: str) -> None:
     _assert_bomless_lf(skill_path)
 
     text = skill_path.read_text(encoding="utf-8")
-    for required in ("--file", "--stdin", "--raw", "[cmd](slashCommand;cmd)", "@prompt:<Name>"):
+    for required in ("--file", "--stdin", "--raw", "[<cmd>](slashCommand;<cmd>)", "@prompt:<Name>"):
         assert required in text, f"{skill_path} missing required documentation token: {required!r}"
 
     proc = subprocess.run(

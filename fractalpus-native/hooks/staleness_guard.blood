@@ -1670,6 +1670,22 @@ priv fn sg_is_launch_one_bool_flag(raw_tok: str) -> bool {
         || raw_tok == "--no-pin"
         || raw_tok == "--sniper"
         || raw_tok == "--allow-dirty"
+        || raw_tok == "--no-gh-issue"
+        || raw_tok == "--allow-l0-model"
+        || raw_tok == "--allow-unverified-parent"
+        || raw_tok == "--allow-glob-overlap"
+        || raw_tok == "--allow-peer-takeover"
+        || raw_tok == "--no-jev"
+        || raw_tok == "--no-auto-overlay"
+        || raw_tok == "--no-central-index"
+        || raw_tok == "--ignore-disk-guard"
+        || raw_tok == "--no-worktree"
+        || raw_tok == "--no-worktree-pool"
+        || raw_tok == "--fast-spawn"
+        || raw_tok == "--no-fast-spawn"
+        || raw_tok == "--no-notify"
+        || raw_tok == "--all-active"
+        || raw_tok == "--only-live"
         || raw_tok == "--json"
         || raw_tok == "--quiet"
         || raw_tok == "--verbose"
@@ -1708,7 +1724,7 @@ priv fn sg_is_valid_launch_one_rotation_args(raw_tokens: Vec<str>, start_idx: u6
             let flag = f_view.to_owned()
             let v_view: view str = raw_tok[(sg_sat_add_u64(eq_pos, 1))..]
             let val = strip_shell_quotes(v_view.to_owned()).trim()
-            if flag == "--handoff-file" || flag == "--retire-old-cid" {
+            if flag == "--handoff-file" || flag == "--handoff-from-cid" || flag == "--retire-old-cid" {
                 if !val.is_empty() && !val.starts_with("-") {
                     has_valid_handoff_flag = true
                 }
@@ -1720,7 +1736,7 @@ priv fn sg_is_valid_launch_one_rotation_args(raw_tokens: Vec<str>, start_idx: u6
             }
             continue(sg_sat_add_u64(i, 1))
         }
-        if raw_tok == "--handoff-file" || raw_tok == "--retire-old-cid" {
+        if raw_tok == "--handoff-file" || raw_tok == "--handoff-from-cid" || raw_tok == "--retire-old-cid" {
             if sg_sat_add_u64(i, 1) < n {
                 let val = strip_shell_quotes(raw_tokens[sg_sat_add_u64(i, 1)]).trim()
                 if !val.is_empty() && !val.starts_with("-") {
@@ -1745,8 +1761,17 @@ priv fn sg_is_valid_launch_one_rotation_args(raw_tokens: Vec<str>, start_idx: u6
             continue(sg_sat_add_u64(i, 1))
         }
         if raw_tok.starts_with("-") {
-            // Unknown option flag consumes its value token.
-            continue(sg_sat_add_u64(i, 2))
+            // Consume the next token only when it is a value (quoted or non-flag),
+            // so optional-value (--goal) or boolean flags never swallow subsequent flags.
+            let next_idx = sg_sat_add_u64(i, 1)
+            if next_idx < n {
+                let next_tok = raw_tokens[next_idx].clone()
+                let next_is_quoted = !next_tok.is_empty() && (next_tok.byte(0) == 34 || next_tok.byte(0) == 39)
+                if next_is_quoted || !next_tok.starts_with("-") {
+                    continue(sg_sat_add_u64(i, 2))
+                }
+            }
+            continue(sg_sat_add_u64(i, 1))
         }
         continue(sg_sat_add_u64(i, 1))
     }
@@ -1894,6 +1919,7 @@ priv fn sg_is_rotation_send_message(root: std.SecureMap<str, std.json.Value>) ->
     let body = ascii_upper(sg_get_send_message_body(root))
     body.contains("[HANDOFF_ACK]")
         || body.contains("[L0-REBIND]")
+        || body.contains("[L0_SHIFT_REBIND]")
         || body.contains("[HANDOFF_DISCREPANCY]")
         || body.contains("SHIFT_HANDOFF")
 }

@@ -229,7 +229,7 @@ test "staleness: red zone allowlist permits handoff and drain" {
         assert !evaluate_staleness_pre_tool(rsm_bad, esm_bad, "L0").allow
         let (rsm_empty, esm_empty) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{}}}")?
         assert !evaluate_staleness_pre_tool(rsm_empty, esm_empty, "L0").allow
-        for marker in ["[HANDOFF_ACK] shift 47 ready", "[L0-REBIND] new_cid=abc", "[SHIFT_HANDOFF] rotating now"] {
+        for marker in ["[HANDOFF_ACK] shift 47 ready", "[L0-REBIND] new_cid=abc", "[L0_SHIFT_REBIND] new_cid=abc", "[SHIFT_HANDOFF] rotating now"] {
             let (rsm_ok, esm_ok) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{\"Message\":\"$marker\"}}}")?
             assert evaluate_staleness_pre_tool(rsm_ok, esm_ok, "L0").allow
         }
@@ -1050,5 +1050,45 @@ test "staleness: all-NUL primary and mirror state self-heal to GREEN while non-N
         let res_pcor = sg_eval_with_state(r_pcor, e_pcor, "L1")
         assert res_pcor.zone == "red"
         assert res_pcor.reasons[0] == "shift state corrupt"
+    }
+}
+
+// =========================================================================
+// L0 self-rotation launch-one flags at RED staleness (#7229)
+// =========================================================================
+
+test "staleness: red zone allows L0 self-rotation launch-one flags and stays fail-closed" {
+    provide { std.sys.MemFs(), std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let allowed_cmds = [
+            "fractalpus bus launch-one --level L0 --goal --no-gh-issue --handoff-file .ops/shifts/shift36/SHIFT_HANDOFF.md",
+            "python -B -m fractalpus.cli bus launch-one --level L0 --handoff-from-cid a4c7ad51-e368-463d-b530-0c51602b2a15 --allow-l0-model",
+            "fractalpus bus launch-one --level L0 --goal \"Continue mission\" --handoff-file .ops/shifts/SHIFT_HANDOFF.md",
+            "fractalpus bus launch-one --level L0 --handoff-from-cid=a4c7ad51-e368-463d-b530-0c51602b2a15",
+            "fractalpus bus launch-one --level L0 --unknown-bool --handoff-file .ops/shifts/SHIFT_HANDOFF.md",
+        ]
+        for cmd in allowed_cmds {
+            let escaped = cmd.replace("\"", "\\\"")
+            let (r_ok, e_ok) = sg_test_parse_event(
+                "{\"conversationId\":\"rot_ok\",\"initialNumSteps\":1100,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"$escaped\"}}}",
+            )?
+            assert evaluate_staleness_pre_tool(r_ok, e_ok, "L0").allow
+        }
+
+        let denied_cmds = [
+            "fractalpus bus launch-one --level L1 --slot foo --title bar --brief-file .ops/briefs/feature.md",
+            "fractalpus bus launch-one --level L0 --handoff-file .ops/SHIFT_HANDOFF.md --brief-file .ops/briefs/feature.md",
+            "fractalpus bus launch-one --level L1 --goal --no-gh-issue",
+        ]
+        for cmd in denied_cmds {
+            let (r_bad, e_bad) = sg_test_parse_event(
+                "{\"conversationId\":\"rot_bad\",\"initialNumSteps\":1100,\"toolCall\":{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"$cmd\"}}}",
+            )?
+            assert !evaluate_staleness_pre_tool(r_bad, e_bad, "L0").allow
+        }
+
+        let (rsm_rebind, esm_rebind) = sg_test_parse_event(
+            "{\"conversationId\":\"rot_msg\",\"initialNumSteps\":1100,\"toolCall\":{\"name\":\"send_message\",\"args\":{\"Message\":\"[L0_SHIFT_REBIND] new_cid=xyz\"}}}",
+        )?
+        assert evaluate_staleness_pre_tool(rsm_rebind, esm_rebind, "L0").allow
     }
 }

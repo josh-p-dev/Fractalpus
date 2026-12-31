@@ -896,7 +896,7 @@ pub fn scan_done_manifests(dir: str) -> Result<DoneScanResponse, str> needs { st
             NotFound { .. } => break
         }
         let cur_dir = if (prefix.is_empty()) {
-            dir.clone()
+            dir
         } else {
             std.path.join(dir, prefix)
         }

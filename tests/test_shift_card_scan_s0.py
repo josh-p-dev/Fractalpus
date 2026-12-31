@@ -419,3 +419,54 @@ def test_native_vs_python_parity(tmp_path: Path) -> None:
         assert native_done[key] == py_done[key], (
             f"DONE manifest parity mismatch on {key}"
         )
+
+
+def test_bus_registry_live_entrypoint(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify cellular BUS_COMMAND_SPEC discovery and live CLI dispatch."""
+    import argparse
+
+    from fractalpus.bus import get_bus_command_registry, register_all_bus_commands
+
+    registry = get_bus_command_registry()
+    assert "scan-shift-cards" in registry
+
+    parser = argparse.ArgumentParser(prog="bus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    registered = register_all_bus_commands(subparsers)
+    assert "scan-shift-cards" in registered
+
+    shifts = tmp_path / "shifts"
+    done_dir = tmp_path / "done"
+    shifts.mkdir()
+    done_dir.mkdir()
+    _write_json(
+        shifts / "c1.json",
+        {"conversation_id": "cid-1", "slot": "L3-a", "level": "L3", "role": "builder", "status": "active"},
+    )
+    _write_json(done_dir / "cid-1" / "DONE.json", {"conversation_id": "cid-1", "status": "completed"})
+
+    args_cards = parser.parse_args(
+        ["scan-shift-cards", "--dir", str(shifts), "--done-dir", str(done_dir), "--backend", "python", "--json"]
+    )
+    rc_cards = args_cards.func(args_cards)
+    assert rc_cards == 0
+    payload_cards = json.loads(capsys.readouterr().out)
+    assert payload_cards["ok"] is True
+    assert payload_cards["op"] == "scan_shift_cards"
+    assert payload_cards["total_scanned"] == 1
+    assert payload_cards["active_count"] == 1
+    assert payload_cards["cards"][0]["done_present"] is True
+
+    args_done = parser.parse_args(
+        ["scan-shift-cards", "--dir", str(done_dir), "--mode", "done", "--backend", "python", "--json"]
+    )
+    rc_done = args_done.func(args_done)
+    assert rc_done == 0
+    payload_done = json.loads(capsys.readouterr().out)
+    assert payload_done["ok"] is True
+    assert payload_done["op"] == "scan_done_manifests"
+    assert payload_done["total_scanned"] == 1
+    assert payload_done["completed_count"] == 1

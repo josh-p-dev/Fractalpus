@@ -10,6 +10,7 @@ never flash console windows. Zero invented caps.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -18,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from fractalpus.bus import BusCommandSpec
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _ENV_BIN_VAR = "FRACTALPUS_SHIFT_CARD_SCAN_S0_BIN"
@@ -611,7 +613,135 @@ def scan_done_manifests(
     )
 
 
+def cmd_scan_shift_cards(args: argparse.Namespace) -> int:
+    target_dir = getattr(args, "dir", None)
+    if not target_dir:
+        print("scan-shift-cards: --dir <path> is required", file=sys.stderr)
+        return 2
+
+    mode = str(getattr(args, "mode", "cards") or "cards").strip().lower()
+    done_dir = getattr(args, "done_dir", None)
+    backend_choice = str(getattr(args, "backend", "auto") or "auto").strip().lower()
+    as_json = bool(getattr(args, "json", False))
+
+    if backend_choice == "blood_s0":
+        binary = resolve_shift_card_scan_s0_binary()
+        if binary is None or _env_disabled():
+            reason = "disabled_by_env" if _env_disabled() else "native_binary_not_found"
+            op_name = "scan_done_manifests" if mode == "done" else "scan_shift_cards"
+            payload: dict[str, Any] = {
+                "ok": False,
+                "error_code": "NATIVE_BACKEND_UNAVAILABLE",
+                "error": f"blood_s0 backend requested but unavailable ({reason})",
+                "backend": "native_blood_s0",
+                "used_native": False,
+                "fallback_reason": reason,
+                "elapsed_ms": 0.0,
+                "op": op_name,
+                "total_scanned": 0,
+            }
+            if as_json:
+                print(json.dumps(payload, ensure_ascii=False))
+            else:
+                print(payload["error"], file=sys.stderr)
+            return 1
+        if mode == "done":
+            result = scan_done_manifests(target_dir, binary_path=binary, force_python=False)
+        else:
+            result = scan_shift_cards(
+                target_dir,
+                done_dir=done_dir,
+                binary_path=binary,
+                force_python=False,
+            )
+        if not result.get("used_native"):
+            result = {
+                **result,
+                "ok": False,
+                "error_code": "NATIVE_BACKEND_FAILED",
+                "error": f"blood_s0 backend failed: {result.get('fallback_reason')}",
+            }
+    else:
+        force_python = backend_choice == "python"
+        if mode == "done":
+            result = scan_done_manifests(target_dir, force_python=force_python)
+        else:
+            result = scan_shift_cards(
+                target_dir,
+                done_dir=done_dir,
+                force_python=force_python,
+            )
+
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False))
+    elif result.get("ok"):
+        print(
+            f"scan-shift-cards: mode={mode} backend={result['backend']} "
+            f"scanned={result['total_scanned']} corrupt={result['corrupt_count']} "
+            f"ignored={result['ignored_sidecars']}"
+        )
+    else:
+        print(
+            f"scan-shift-cards failed ({result.get('error_code', 'ERROR')}): "
+            f"{result.get('error', '')}",
+            file=sys.stderr,
+        )
+
+    return 0 if result.get("ok") else 1
+
+
+def register_shift_card_scan_subcommand(
+    subparsers: Any,
+    org_bus_mod: Any = None,
+) -> None:
+    """Register the ``scan-shift-cards`` bus subcommand."""
+    del org_bus_mod
+    parser = subparsers.add_parser(
+        "scan-shift-cards",
+        allow_abbrev=False,
+        help="Pure-Blood S0 shift card and DONE.json scanner",
+    )
+    parser.add_argument(
+        "--dir",
+        required=True,
+        help="Path to shift cards directory (or root directory for --mode done)",
+    )
+    parser.add_argument(
+        "--done-dir",
+        default=None,
+        help="Optional path to directory containing DONE.json manifests",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("cards", "done"),
+        default="cards",
+        help="Scan mode: shift cards or recursive DONE.json manifests (default: cards)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON receipt to stdout",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "blood_s0", "python"),
+        default="auto",
+        help="Execution backend (default: auto)",
+    )
+    parser.set_defaults(func=cmd_scan_shift_cards, scan_shift_cards_parser=parser)
+
+
+BUS_COMMAND_SPEC = BusCommandSpec(
+    names=("scan-shift-cards",),
+    register=register_shift_card_scan_subcommand,
+    help="Pure-Blood S0 shift card and DONE.json scanner",
+)
+
+
 __all__ = [
+    "BUS_COMMAND_SPEC",
+    "cmd_scan_shift_cards",
+    "register_shift_card_scan_subcommand",
     "resolve_shift_card_scan_s0_binary",
     "scan_done_manifests",
     "scan_shift_cards",

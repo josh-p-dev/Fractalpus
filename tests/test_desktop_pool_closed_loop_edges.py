@@ -16,6 +16,31 @@ from fractalpus.ghost_hands.closed_loop_agent import (
     _extract_bbox_tuple,
     encode_png_rgb,
 )
+from fractalpus.runtime.headroom_broker import (
+    CrossProjectHeadroomBroker,
+    MachineHeadroomSample,
+    RetryAfterWindow,
+)
+
+
+def _make_idle_broker(tmp_path: Path, timestamp: float = 1000.0) -> CrossProjectHeadroomBroker:
+    def _sampler(windows: tuple[RetryAfterWindow, ...]) -> MachineHeadroomSample:
+        return MachineHeadroomSample(
+            cpu_pct=20.0,
+            ram_pct=30.0,
+            ram_available_mb=32768.0,
+            ram_total_mb=65536.0,
+            source="synthetic_headroom_test",
+            timestamp=timestamp,
+            gpu=None,
+            active_429_windows=tuple(windows),
+        )
+
+    return CrossProjectHeadroomBroker(
+        state_file=tmp_path / "headroom_state.json",
+        headroom_sampler=_sampler,
+        clock=lambda: timestamp,
+    )
 
 
 def _solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
@@ -56,6 +81,7 @@ def test_scheduler_rejects_invalid_default_lease_ttl(bad_ttl: Any, tmp_path: Pat
 
 def test_scheduler_accepts_valid_default_lease_ttl(tmp_path: Path) -> None:
     sched = SeatPoolScheduler(
+        headroom_broker=_make_idle_broker(tmp_path, 1000.0),
         profile_root=tmp_path / "profiles",
         use_native_broker=False,
         clock=lambda: 1000.0,
@@ -139,11 +165,9 @@ def test_acquire_seat_fail_closed_rejections(
 
 
 def test_acquire_seat_non_finite_clock_returns_invalid_clock(tmp_path: Path) -> None:
-    # Use a separate finite clock for headroom_broker so only SeatPoolScheduler's
+    # Use a separate finite idle broker so only SeatPoolScheduler's
     # acquired_at call sees math.nan (after reclaim_stale_leases and register_waiter).
-    from fractalpus.runtime.headroom_broker import CrossProjectHeadroomBroker
-
-    broker = CrossProjectHeadroomBroker(clock=lambda: 1000.0)
+    broker = _make_idle_broker(tmp_path, 1000.0)
     clock = _SeqClock([1000.0, 1000.0, math.nan])
     sched = SeatPoolScheduler(
         headroom_broker=broker,
@@ -161,6 +185,7 @@ def test_acquire_seat_non_finite_clock_returns_invalid_clock(tmp_path: Path) -> 
 
 def test_acquire_and_release_isolated_seat_happy_path(tmp_path: Path) -> None:
     sched = SeatPoolScheduler(
+        headroom_broker=_make_idle_broker(tmp_path, 2000.0),
         profile_root=tmp_path / "profiles",
         use_native_broker=False,
         clock=lambda: 2000.0,

@@ -13,10 +13,12 @@ from typing import Any
 
 from smartscript_depot.constitution.substrate import (
     SubstrateDiffResult,
-    SubstrateManifestV1 as DepotSubstrateManifestV1,
     capture_substrate_manifest,
     dedup_fingerprint,
     diff_substrate_manifests,
+)
+from smartscript_depot.constitution.substrate import (
+    SubstrateManifestV1 as DepotSubstrateManifestV1,
 )
 
 SCHEMA_VERSION: str = "SubstrateManifestV1"
@@ -83,8 +85,7 @@ def _read_jsonl_tail(path: Path, max_tail_bytes: int = DEFAULT_MAX_TAIL_BYTES) -
         chunk = chunk[nl + 1 :]
 
     text = chunk.decode("utf-8", errors="replace")
-    if text.startswith("\ufeff"):
-        text = text[1:]
+    text = text.removeprefix("\ufeff")
 
     for line in text.splitlines():
         stripped = line.strip()
@@ -259,6 +260,43 @@ def _compute_manifest_sha256(payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def validate_substrate_manifest(manifest: Any) -> dict[str, Any]:
+    """Validate a SubstrateManifestV1 mapping fail-closed and return it as a dict."""
+    if not isinstance(manifest, dict):
+        raise TypeError(f"SubstrateManifestV1 must be a dict, got {type(manifest).__name__}")
+    schema_version = manifest.get("schema_version")
+    if schema_version != SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported schema_version {schema_version!r}; expected {SCHEMA_VERSION!r}"
+        )
+    for mapping_key in ("models", "context_windows", "latency_and_cost", "native_organs"):
+        if mapping_key in manifest and not isinstance(manifest[mapping_key], dict):
+            raise ValueError(
+                f"SubstrateManifestV1 field {mapping_key!r} must be a dict"
+            )
+    if "sources" in manifest and not isinstance(manifest["sources"], list):
+        raise ValueError("SubstrateManifestV1 field 'sources' must be a list")
+    digest = manifest.get("manifest_sha256")
+    if digest is not None:
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError(
+                f"SubstrateManifestV1 field 'manifest_sha256' must be a 64-hex string, got {digest!r}"
+            )
+        try:
+            int(digest, 16)
+        except ValueError as exc:
+            raise ValueError(
+                f"SubstrateManifestV1 field 'manifest_sha256' is not valid hex: {digest!r}"
+            ) from exc
+        expected = _compute_manifest_sha256(manifest)
+        if digest.lower() != expected:
+            raise ValueError(
+                f"SubstrateManifestV1 manifest_sha256 mismatch: "
+                f"declared={digest!r}, computed={expected!r}"
+            )
+    return manifest
+
+
 def build_substrate_manifest(
     repo_root: Path,
     *,
@@ -322,6 +360,7 @@ def write_substrate_manifest(
         with os.fdopen(fd, "wb") as fh:
             fh.write(encoded)
             fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_name, target)
     except Exception:
         try:
@@ -334,6 +373,13 @@ def write_substrate_manifest(
 
 def extract_flat_metrics(manifest: dict[str, Any]) -> dict[str, Any]:
     """Flatten SubstrateManifestV1 into non-None scalar metric keys for reopen_radar."""
+    if not isinstance(manifest, dict):
+        raise TypeError(f"SubstrateManifestV1 must be a dict, got {type(manifest).__name__}")
+    schema_version = manifest.get("schema_version")
+    if schema_version is not None and schema_version != SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported schema_version {schema_version!r}; expected {SCHEMA_VERSION!r}"
+        )
     flat: dict[str, Any] = {}
 
     def _put(key: str, value: Any) -> None:
@@ -383,6 +429,13 @@ def extract_flat_metrics(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def to_depot_substrate_manifest(manifest: dict[str, Any]) -> DepotSubstrateManifestV1:
     """Convert a Fractalpus SubstrateManifestV1 dict into upstream Depot SubstrateManifestV1."""
+    if not isinstance(manifest, dict):
+        raise TypeError(f"SubstrateManifestV1 must be a dict, got {type(manifest).__name__}")
+    schema_version = manifest.get("schema_version")
+    if schema_version is not None and schema_version != SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported schema_version {schema_version!r}; expected {SCHEMA_VERSION!r}"
+        )
     models_raw = manifest.get("models") if isinstance(manifest.get("models"), dict) else {}
     models = {str(k): str(v) for k, v in models_raw.items() if isinstance(v, str) and v.strip()}
 
@@ -413,8 +466,8 @@ def to_depot_substrate_manifest(manifest: dict[str, Any]) -> DepotSubstrateManif
 __all__ = [
     "DEFAULT_MANIFEST_REL",
     "DEFAULT_MAX_TAIL_BYTES",
-    "DepotSubstrateManifestV1",
     "SCHEMA_VERSION",
+    "DepotSubstrateManifestV1",
     "SubstrateDiffResult",
     "build_substrate_manifest",
     "capture_substrate_manifest",
@@ -422,5 +475,6 @@ __all__ = [
     "diff_substrate_manifests",
     "extract_flat_metrics",
     "to_depot_substrate_manifest",
+    "validate_substrate_manifest",
     "write_substrate_manifest",
 ]

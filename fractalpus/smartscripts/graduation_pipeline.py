@@ -16,6 +16,7 @@ import ast
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -80,6 +81,7 @@ __all__ = [
     "scrub_trajectory_steps",
     "scrub_trajectory_text",
     "shadow_verify_skill",
+    "validate_graduation_promotion_gate",
     "verify_zero_leaks",
 ]
 
@@ -505,6 +507,93 @@ def shadow_verify_skill(
     )
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Return True iff ``value`` is a non-bool int/float and finite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def validate_graduation_promotion_gate(
+    receipt: Mapping[str, Any] | GraduatedSkillReceipt | CrystallizationReceipt | None,
+    *,
+    expected_status: str = "graduated",
+    min_pass_rate: float = 1.0,
+    max_error_rate: float = 0.0,
+    require_shadow_verify: bool = True,
+    require_canary_receipt: bool = True,
+) -> tuple[bool, str]:
+    """Fail-closed validation for graduation promotion receipts.
+
+    Rejects unverified promotions, missing canary receipts, non-finite
+    thresholds/scores, bool-as-number fields, and stale/mismatched status.
+    """
+    if not _is_finite_number(min_pass_rate) or not (0.0 <= float(min_pass_rate) <= 1.0):
+        return False, "invalid_min_pass_rate_threshold"
+    if not _is_finite_number(max_error_rate) or not (0.0 <= float(max_error_rate) <= 1.0):
+        return False, "invalid_max_error_rate_threshold"
+    if receipt is None:
+        return False, "missing_receipt"
+    if isinstance(receipt, (GraduatedSkillReceipt, CrystallizationReceipt)):
+        data: Mapping[str, Any] = receipt.to_dict()
+    elif isinstance(receipt, Mapping):
+        data = receipt
+    else:
+        return False, "invalid_receipt_type"
+
+    status = data.get("status")
+    if not isinstance(status, str) or not status.strip():
+        return False, "missing_status"
+    if status != expected_status:
+        return False, f"status_mismatch:{status}!={expected_status}"
+
+    numeric_fields = ("score", "pass_rate", "error_rate", "threshold", "duration_ms", "cost_usd")
+    for field_name in numeric_fields:
+        if field_name in data and data[field_name] is not None:
+            val = data[field_name]
+            if isinstance(val, bool):
+                return False, f"bool_as_number:{field_name}"
+            if not _is_finite_number(val):
+                return False, f"non_finite_or_non_numeric:{field_name}"
+
+    if "pass_rate" in data and data["pass_rate"] is not None:
+        pr = float(data["pass_rate"])
+        if not (0.0 <= pr <= 1.0):
+            return False, "out_of_range:pass_rate"
+        if pr < float(min_pass_rate):
+            return False, f"pass_rate_below_threshold:{pr}<{float(min_pass_rate)}"
+
+    if "error_rate" in data and data["error_rate"] is not None:
+        er = float(data["error_rate"])
+        if not (0.0 <= er <= 1.0):
+            return False, "out_of_range:error_rate"
+        if er > float(max_error_rate):
+            return False, f"error_rate_above_threshold:{er}>{float(max_error_rate)}"
+
+    if require_shadow_verify:
+        sv = data.get("shadow_verify")
+        if not isinstance(sv, Mapping) or not sv:
+            return False, "missing_shadow_verify"
+        if sv.get("passed") is not True:
+            return False, "shadow_verify_not_passed"
+        if sv.get("rolled_back") is True:
+            return False, "shadow_verify_rolled_back"
+        if "duration_ms" in sv and sv["duration_ms"] is not None and not _is_finite_number(sv["duration_ms"]):
+            return False, "non_finite_shadow_duration_ms"
+
+    if require_canary_receipt:
+        cr = data.get("canary_receipt")
+        if not isinstance(cr, Mapping) or not cr:
+            return False, "missing_canary_receipt"
+        if cr.get("passed") is not True and cr.get("recovered") is not True:
+            return False, "canary_receipt_not_verified"
+        for field_name in numeric_fields:
+            if field_name in cr and cr[field_name] is not None and not _is_finite_number(cr[field_name]):
+                return False, f"non_finite_canary_field:{field_name}"
+
+    return True, "ok"
+
+
 def mine_and_graduate(
     wal_path: Path | str,
     *,
@@ -519,6 +608,8 @@ def mine_and_graduate(
     timeout_sec: float = 30.0,
 ) -> GraduationPipelineReport:
     """Mine Bucket-A motifs from ``wal_path``, compile, shadow-verify, and graduate."""
+    if not _is_finite_number(timeout_sec) or float(timeout_sec) <= 0.0:
+        raise ValueError(f"timeout_sec must be a finite positive number, got {timeout_sec!r}")
     wal_p = Path(wal_path)
     store_root = Path(store_dir)
     store_root.mkdir(parents=True, exist_ok=True)
@@ -1056,8 +1147,19 @@ _WIN_HOME_RE = re.compile(
     r"[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"'`]+([\\/])?",
     re.IGNORECASE,
 )
+_WIN_DRIVE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]+[^\s\"'`]+",
+    re.IGNORECASE,
+)
 _POSIX_HOME_RE = re.compile(
     r"(?<![A-Za-z0-9_])/(?:home|Users)/[^/\s\"'`]+(/)?"
+)
+_SHELL_BOILERPLATE_RE = re.compile(
+    r"^\s*(?:(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-[a-zA-Z]+\s+)*|"
+    r"cmd(?:\.exe)?\s+/c\s+|"
+    r"(?:bash|sh|zsh)\s+-c\s+|"
+    r"(?:set-location|cd|pushd|popd)\s+[^\s;&|]+\s*(?:;|&&)\s*)+",
+    re.IGNORECASE,
 )
 
 

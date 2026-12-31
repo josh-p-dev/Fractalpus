@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
@@ -264,7 +265,9 @@ DEFAULT_ENRICHMENT_TASKS: tuple[Callable[[dict[str, Any]], dict[str, Any]], ...]
 
 def is_valid_conversation_uuid(cid: Any) -> bool:
     """Return True strictly for canonical UUID strings (never ``shell-*``)."""
-    raw = str(cid or "").strip()
+    if not isinstance(cid, str):
+        return False
+    raw = cid.strip()
     if not raw or raw.lower().startswith("shell-"):
         return False
     if not _UUID_RE.match(raw):
@@ -282,7 +285,11 @@ def validate_conversation_id(
     allow_synthetic: bool = False,
 ) -> str:
     """Validate that ``cid`` is a real canonical UUID unless ``allow_synthetic=True``."""
-    raw = str(cid or "").strip()
+    if not isinstance(cid, str):
+        raise FastSpawnError(
+            f"Rejected non-string conversation_id {type(cid).__name__} from {source}."
+        )
+    raw = cid.strip()
     if not raw:
         raise FastSpawnError(f"Empty conversation_id returned by {source}.")
     if raw.lower().startswith("shell-"):
@@ -306,6 +313,8 @@ def _normalize_create_conversation_url(raw_url: str) -> str:
     url = str(raw_url or "").strip()
     if not url:
         return ""
+    if any(ch in url for ch in ("\r", "\n", "\x00")):
+        raise FastSpawnError(f"Invalid CreateConversation RPC URL (control char): {raw_url!r}")
     if "://" not in url:
         url = f"http://{url}"
     parsed = urllib.parse.urlparse(url)
@@ -404,7 +413,13 @@ def _call_create_conversation_rpc(
         headers=headers,
         method="POST",
     )
-    eff_timeout = max(0.1, float(timeout_s))
+    try:
+        raw_timeout = float(timeout_s)
+    except (TypeError, ValueError) as exc:
+        raise FastSpawnError(f"Invalid CreateConversation RPC timeout_s: {timeout_s!r}") from exc
+    if not math.isfinite(raw_timeout) or raw_timeout <= 0.0:
+        raise FastSpawnError(f"Non-finite or non-positive CreateConversation RPC timeout_s: {timeout_s!r}")
+    eff_timeout = max(0.1, raw_timeout)
     t_rpc0 = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
@@ -426,6 +441,10 @@ def _call_create_conversation_rpc(
         raise FastSpawnError(
             f"CreateConversation RPC returned invalid JSON from {target_url}: {exc}"
         ) from exc
+    if not isinstance(parsed, dict):
+        raise FastSpawnError(
+            f"CreateConversation RPC returned non-object JSON ({type(parsed).__name__}) from {target_url}."
+        )
 
     raw_cid = _extract_conversation_id_from_rpc(parsed)
     conversation_id = validate_conversation_id(
@@ -623,7 +642,11 @@ def fast_spawn(
             disp_res = dispatch_fn(base_cid, worktree_path, prompt)
             dispatch_ms = round((time.perf_counter() - t_disp0) * 1000.0, 3)
             if isinstance(disp_res, dict):
-                rpc_ms = round(float(disp_res.get("rpc_ms", 0.0) or 0.0), 3)
+                try:
+                    raw_rpc_ms = float(disp_res.get("rpc_ms", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    raw_rpc_ms = 0.0
+                rpc_ms = round(raw_rpc_ms, 3) if math.isfinite(raw_rpc_ms) and raw_rpc_ms >= 0.0 else 0.0
                 cand_cid = str(disp_res.get("conversation_id") or base_cid)
                 worktree_path = str(disp_res.get("worktree_path") or worktree_path)
             else:

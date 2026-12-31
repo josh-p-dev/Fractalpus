@@ -1,0 +1,82 @@
+namespace hdesk_lease_s0_tests
+
+pub fn test_hdesk_lease_s0_cli_version_and_self_test() {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = hdesk_lease_s0.run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = hdesk_lease_s0.run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}
+
+pub fn test_hdesk_lease_s0_isolation_reasons() {
+    let leases = Vec<hdesk_lease_s0.HdeskLeaseEntry>.new()
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-valid",
+        holder_cid: "cid-1",
+        desktop_name: "fp_desk_alpha",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 5000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-dup",
+        holder_cid: "cid-2",
+        desktop_name: "fp_desk_alpha",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 5000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-default",
+        holder_cid: "cid-3",
+        desktop_name: "Default",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 5000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-not-iso",
+        holder_cid: "cid-4",
+        desktop_name: "fp_desk_beta",
+        window_station: "WinSta0",
+        isolated: false,
+        expires_at_ms: 5000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-expired",
+        holder_cid: "cid-5",
+        desktop_name: "fp_desk_gamma",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 1000i64,
+    })
+
+    let resp = hdesk_lease_s0.validate_hdesk_leases(hdesk_lease_s0.ValidateRequest {
+        now_ms: 1000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.accepted_count == 1u64)
+    assert(resp.rejected_count == 4u64)
+    assert(resp.accepted[0].reason == "isolated_valid")
+    assert(resp.rejected[0].reason == "duplicate_desktop")
+    assert(resp.rejected[1].reason == "non_isolated_default_desktop")
+    assert(resp.rejected[2].reason == "not_isolated")
+    assert(resp.rejected[3].reason == "ttl_expired")
+}
+
+test "hdesk_lease_s0 cli version and self-test" {
+    test_hdesk_lease_s0_cli_version_and_self_test()
+}
+
+test "hdesk_lease_s0 isolation reasons" {
+    test_hdesk_lease_s0_isolation_reasons()
+}

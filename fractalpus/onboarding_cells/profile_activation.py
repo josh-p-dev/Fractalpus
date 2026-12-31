@@ -74,6 +74,21 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _read_json_dict_strict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read a JSON object from *path*, returning ``(data, error)`` on failure."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        return None, f"failed to read {path.name}: {exc}"
+    try:
+        raw = json.loads(text)
+    except (ValueError, TypeError) as exc:
+        return None, f"invalid JSON in {path.name}: {exc}"
+    if not isinstance(raw, dict):
+        return None, f"expected JSON object in {path.name}, got {type(raw).__name__}"
+    return raw, None
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -179,6 +194,8 @@ def activate_profile_capabilities(
     and preserves schema-valid keys in strict sections like ``auto_upgrade``.
     Returns ``(updated_cfg, activations)``.
     """
+    if not isinstance(cfg, Mapping):
+        raise TypeError(f"cfg must be a Mapping, got {type(cfg).__name__}")
     out: dict[str, Any] = dict(cfg)
     raw_profile = profile if profile is not None else out.get("autonomy_profile")
     norm_profile = str(raw_profile or DEFAULT_PROFILE).strip().lower()
@@ -429,7 +446,19 @@ def run_non_destructive_capability_migration(
             "summary": "",
         }
 
-    original = _read_json_dict(cfg_path)
+    original, read_error = _read_json_dict_strict(cfg_path)
+    if read_error is not None or original is None:
+        return {
+            "ok": False,
+            "changed": False,
+            "dry_run": bool(dry_run),
+            "profile": DEFAULT_PROFILE,
+            "config_path": str(cfg_path),
+            "activated": [],
+            "needs_opt_in": [],
+            "error": read_error or "unable to read config",
+            "summary": f"Capability migration aborted (fail-closed): {read_error or 'unable to read config'}",
+        }
     if not original:
         return {
             "ok": True,

@@ -171,6 +171,8 @@ def classify_latency(
     """Classify a tick latency measurement."""
     if not math.isfinite(elapsed_ms) or elapsed_ms < 0:
         return CLASS_STALE_POST_RESTART
+    if not math.isfinite(budget_ms) or budget_ms < 0:
+        return CLASS_STALE_POST_RESTART
     if elapsed_ms >= stale_threshold_ms:
         return CLASS_STALE_POST_RESTART
     if elapsed_ms > budget_ms:
@@ -194,13 +196,27 @@ class TickLatencyGuard:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.default_budget_ms = float(default_budget_ms)
-        self.subsystem_budgets: dict[str, float] = {
-            k: float(v) for k, v in (subsystem_budgets or {}).items()
-        }
+        if not math.isfinite(self.default_budget_ms) or self.default_budget_ms <= 0.0:
+            raise ValueError("default_budget_ms must be a finite float > 0.0")
+        self.subsystem_budgets: dict[str, float] = {}
+        for k, v in (subsystem_budgets or {}).items():
+            budget = float(v)
+            if not math.isfinite(budget) or budget <= 0.0:
+                raise ValueError(f"subsystem_budgets[{k!r}] must be a finite float > 0.0")
+            self.subsystem_budgets[k] = budget
         self.failure_threshold = max(1, int(failure_threshold))
-        self.cooldown_s = max(0.0, float(cooldown_s))
-        self.max_cooldown_s = max(self.cooldown_s, float(max_cooldown_s))
-        self.stale_threshold_ms = max(self.default_budget_ms, float(stale_threshold_ms))
+        raw_cooldown = float(cooldown_s)
+        if not math.isfinite(raw_cooldown) or raw_cooldown < 0.0:
+            raise ValueError("cooldown_s must be a finite float >= 0.0")
+        self.cooldown_s = raw_cooldown
+        raw_max_cooldown = float(max_cooldown_s)
+        if not math.isfinite(raw_max_cooldown) or raw_max_cooldown < 0.0:
+            raise ValueError("max_cooldown_s must be a finite float >= 0.0")
+        self.max_cooldown_s = max(self.cooldown_s, raw_max_cooldown)
+        raw_stale = float(stale_threshold_ms)
+        if not math.isfinite(raw_stale) or raw_stale <= 0.0:
+            raise ValueError("stale_threshold_ms must be a finite float > 0.0")
+        self.stale_threshold_ms = max(self.default_budget_ms, raw_stale)
         self.history_size = max(1, int(history_size))
         self._clock = clock
         self._lock = threading.Lock()
@@ -262,6 +278,8 @@ class TickLatencyGuard:
     ) -> TickExecutionResult:
         """Execute a subsystem tick inside a bounded daemon thread with circuit breaking."""
         effective_budget_ms = self.budget_for(subsystem) if budget_ms is None else float(budget_ms)
+        if not math.isfinite(effective_budget_ms) or effective_budget_ms <= 0.0:
+            raise ValueError("budget_ms must be a finite float > 0.0")
         now = self._clock()
 
         with self._lock:
@@ -446,7 +464,11 @@ class TickLatencyGuard:
     ) -> str:
         """Record an externally observed tick latency (e.g. from persisted telemetry)."""
         eff_budget = self.budget_for(subsystem) if budget_ms is None else float(budget_ms)
+        if not math.isfinite(eff_budget) or eff_budget <= 0.0:
+            raise ValueError("budget_ms must be a finite float > 0.0")
         eff_stale = self.stale_threshold_ms if stale_threshold_ms is None else float(stale_threshold_ms)
+        if not math.isfinite(eff_stale) or eff_stale <= 0.0:
+            raise ValueError("stale_threshold_ms must be a finite float > 0.0")
         classification = classify_latency(
             elapsed_ms,
             budget_ms=eff_budget,
@@ -455,7 +477,8 @@ class TickLatencyGuard:
         now = self._clock()
         with self._lock:
             state = self._get_state(subsystem)
-            state.last_ms = round(elapsed_ms, 3)
+            if math.isfinite(elapsed_ms) and elapsed_ms >= 0.0:
+                state.last_ms = round(elapsed_ms, 3)
             state.last_classification = classification
             if classification == CLASS_STALE_POST_RESTART:
                 state.stale_count += 1
@@ -528,8 +551,43 @@ def _extract_numeric(data: dict[str, Any], *keys: str) -> float | None:
     for key in keys:
         value = data.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value)
+            parsed = float(value)
+            if math.isfinite(parsed):
+                return parsed
     return None
+
+
+def _parse_int_counter(
+    entry: dict[str, Any],
+    key: str,
+    subsystem_name: str,
+    issues: list[str],
+) -> tuple[int, bool]:
+    """Safely parse a non-negative integer counter from telemetry."""
+    if key not in entry or entry[key] is None:
+        return 0, False
+    raw = entry[key]
+    if isinstance(raw, bool):
+        issues.append(f"subsystem {subsystem_name} has malformed {key}: {raw!r}")
+        return 0, True
+    if isinstance(raw, int):
+        return raw, False
+    if isinstance(raw, float):
+        if math.isfinite(raw) and raw.is_integer():
+            return int(raw), False
+        issues.append(f"subsystem {subsystem_name} has malformed {key}: {raw!r}")
+        return 0, True
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return 0, False
+        try:
+            return int(stripped), False
+        except ValueError:
+            issues.append(f"subsystem {subsystem_name} has malformed {key}: {raw!r}")
+            return 0, True
+    issues.append(f"subsystem {subsystem_name} has malformed {key}: {raw!r}")
+    return 0, True
 
 
 def inspect_autopilot_health(
@@ -552,15 +610,22 @@ def inspect_autopilot_health(
     observed_tick_ms: float | None = None
     tick_classification = CLASS_OK
     subsystems: dict[str, dict[str, Any]] = {}
+    telemetry_malformed = False
 
     if status_file_found:
         try:
             raw = json.loads(resolved_status.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             issues.append(f"Failed to read status file: {exc}")
-            raw = {}
+            raw = None
+            telemetry_malformed = True
 
-        if isinstance(raw, dict):
+        if raw is not None and not isinstance(raw, dict):
+            issues.append(
+                f"Malformed status file root: expected object, got {type(raw).__name__}"
+            )
+            telemetry_malformed = True
+        elif isinstance(raw, dict):
             observed_tick_ms = _extract_numeric(raw, "tick_latency_ms", "last_tick_latency_ms")
             if observed_tick_ms is not None:
                 tick_classification = classify_latency(
@@ -579,36 +644,64 @@ def inspect_autopilot_health(
                         f"{CLASS_SLOW_LIVE} (budget={budget_ms:.1f}ms)"
                     )
 
-            raw_subsystems = raw.get("subsystems")
-            if isinstance(raw_subsystems, dict):
-                for name, entry in sorted(raw_subsystems.items()):
-                    if not isinstance(entry, dict):
-                        continue
-                    sub_ms = _extract_numeric(entry, "last_ms", "tick_latency_ms", "latency_ms")
-                    sub_budget = _extract_numeric(entry, "budget_ms") or budget_ms
-                    sub_class = (
-                        classify_latency(
-                            sub_ms,
-                            budget_ms=sub_budget,
-                            stale_threshold_ms=stale_threshold_ms,
-                        )
-                        if sub_ms is not None
-                        else str(entry.get("last_classification", CLASS_OK))
+            if "subsystems" in raw and raw["subsystems"] is not None:
+                raw_subsystems = raw.get("subsystems")
+                if not isinstance(raw_subsystems, dict):
+                    issues.append(
+                        "Malformed subsystems telemetry: expected object, "
+                        f"got {type(raw_subsystems).__name__}"
                     )
-                    sub_circuit = str(entry.get("circuit_state", CIRCUIT_CLOSED))
-                    subsystems[str(name)] = {
-                        "subsystem": str(name),
-                        "budget_ms": sub_budget,
-                        "last_ms": sub_ms if sub_ms is not None else 0.0,
-                        "p50_ms": _extract_numeric(entry, "p50_ms") or 0.0,
-                        "max_ms": _extract_numeric(entry, "max_ms") or 0.0,
-                        "sample_count": int(entry.get("sample_count", 0) or 0),
-                        "breach_count": int(entry.get("breach_count", 0) or 0),
-                        "stale_count": int(entry.get("stale_count", 0) or 0),
-                        "circuit_state": sub_circuit,
-                        "cooldown_remaining_s": _extract_numeric(entry, "cooldown_remaining_s") or 0.0,
-                        "last_classification": sub_class,
-                    }
+                    telemetry_malformed = True
+                else:
+                    for name, entry in sorted(raw_subsystems.items()):
+                        if not isinstance(entry, dict):
+                            issues.append(
+                                f"Malformed subsystem entry {name!r}: expected object, "
+                                f"got {type(entry).__name__}"
+                            )
+                            telemetry_malformed = True
+                            continue
+                        sub_name = str(name)
+                        sub_ms = _extract_numeric(
+                            entry, "last_ms", "tick_latency_ms", "latency_ms"
+                        )
+                        sub_budget = _extract_numeric(entry, "budget_ms") or budget_ms
+                        sub_class = (
+                            classify_latency(
+                                sub_ms,
+                                budget_ms=sub_budget,
+                                stale_threshold_ms=stale_threshold_ms,
+                            )
+                            if sub_ms is not None
+                            else str(entry.get("last_classification", CLASS_OK))
+                        )
+                        sub_circuit = str(entry.get("circuit_state", CIRCUIT_CLOSED))
+                        sample_count, bad_sample = _parse_int_counter(
+                            entry, "sample_count", sub_name, issues
+                        )
+                        breach_count, bad_breach = _parse_int_counter(
+                            entry, "breach_count", sub_name, issues
+                        )
+                        stale_count, bad_stale = _parse_int_counter(
+                            entry, "stale_count", sub_name, issues
+                        )
+                        if bad_sample or bad_breach or bad_stale:
+                            telemetry_malformed = True
+                        subsystems[sub_name] = {
+                            "subsystem": sub_name,
+                            "budget_ms": sub_budget,
+                            "last_ms": sub_ms if sub_ms is not None else 0.0,
+                            "p50_ms": _extract_numeric(entry, "p50_ms") or 0.0,
+                            "max_ms": _extract_numeric(entry, "max_ms") or 0.0,
+                            "sample_count": sample_count,
+                            "breach_count": breach_count,
+                            "stale_count": stale_count,
+                            "circuit_state": sub_circuit,
+                            "cooldown_remaining_s": (
+                                _extract_numeric(entry, "cooldown_remaining_s") or 0.0
+                            ),
+                            "last_classification": sub_class,
+                        }
 
     if guard is not None:
         for name, tel in guard.all_telemetry().items():
@@ -622,10 +715,14 @@ def inspect_autopilot_health(
         or int(entry.get("stale_count", 0) or 0) > 0
         for entry in subsystems.values()
     )
-    has_degraded = tick_classification in (CLASS_SLOW_LIVE, CLASS_TIMEOUT, CLASS_ERROR) or any(
-        entry.get("circuit_state") == CIRCUIT_HALF_OPEN
-        or entry.get("last_classification") in (CLASS_SLOW_LIVE, CLASS_TIMEOUT, CLASS_ERROR)
-        for entry in subsystems.values()
+    has_degraded = (
+        telemetry_malformed
+        or tick_classification in (CLASS_SLOW_LIVE, CLASS_TIMEOUT, CLASS_ERROR)
+        or any(
+            entry.get("circuit_state") == CIRCUIT_HALF_OPEN
+            or entry.get("last_classification") in (CLASS_SLOW_LIVE, CLASS_TIMEOUT, CLASS_ERROR)
+            for entry in subsystems.values()
+        )
     )
 
     for name, entry in subsystems.items():

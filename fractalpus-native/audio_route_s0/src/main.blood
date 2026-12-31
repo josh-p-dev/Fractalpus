@@ -1,0 +1,291 @@
+namespace audio_route_s0
+
+@derive(std.Json)
+pub struct AudioRouteEntry {
+    pub pid: u64
+    pub seat_id: str
+    pub process_name: str
+    pub endpoint_id: str
+    pub expected_endpoint_id: str
+    pub sample_rate_hz: u64
+    pub volume_pct: u64
+    pub muted: bool
+    pub leak_to_primary: bool
+}
+
+@derive(std.Json)
+pub struct ClassifiedAudioRoute {
+    pub pid: u64
+    pub seat_id: str
+    pub process_name: str
+    pub endpoint_id: str
+    pub expected_endpoint_id: str
+    pub sample_rate_hz: u64
+    pub volume_pct: u64
+    pub muted: bool
+    pub leak_to_primary: bool
+    pub status: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct ValidateRequest {
+    pub routes: Vec<AudioRouteEntry>
+}
+
+@derive(std.Json)
+pub struct ValidateResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub valid: Vec<ClassifiedAudioRoute>
+    pub invalid: Vec<ClassifiedAudioRoute>
+    pub valid_count: u64
+    pub invalid_count: u64
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub error: str
+}
+
+pub fn classify_audio_route_reason(entry: AudioRouteEntry) -> str needs {} {
+    if (entry.leak_to_primary) {
+        "leak_to_primary"
+    } else if (entry.expected_endpoint_id != "" && entry.endpoint_id != entry.expected_endpoint_id) {
+        "endpoint_mismatch"
+    } else if (entry.sample_rate_hz == 0u64) {
+        "invalid_sample_rate"
+    } else if (entry.volume_pct > 100u64) {
+        "invalid_volume"
+    } else if (entry.muted) {
+        "muted"
+    } else {
+        "ok"
+    }
+}
+
+pub fn validate_audio_routes(req: ValidateRequest) -> ValidateResponse needs {} {
+    let valid = Vec<ClassifiedAudioRoute>.new()
+    let invalid = Vec<ClassifiedAudioRoute>.new()
+    let i: u64 = 0
+    while (i < req.routes.len()) {
+        let entry = req.routes[i]
+        let reason = classify_audio_route_reason(entry)
+        let is_valid = reason == "ok" || reason == "muted"
+        let status = if (is_valid) { "valid" } else { "invalid" }
+        let classified = ClassifiedAudioRoute {
+            pid: entry.pid,
+            seat_id: entry.seat_id.clone(),
+            process_name: entry.process_name.clone(),
+            endpoint_id: entry.endpoint_id.clone(),
+            expected_endpoint_id: entry.expected_endpoint_id.clone(),
+            sample_rate_hz: entry.sample_rate_hz,
+            volume_pct: entry.volume_pct,
+            muted: entry.muted,
+            leak_to_primary: entry.leak_to_primary,
+            status: status,
+            reason: reason.clone(),
+        }
+        if (is_valid) {
+            valid.push(classified)
+        } else {
+            invalid.push(classified)
+        }
+        i += 1
+    }
+    let valid_count = valid.len()
+    let invalid_count = invalid.len()
+    ValidateResponse {
+        ok: true,
+        backend: "blood_s0",
+        engine: "audio_route_s0",
+        valid: valid,
+        invalid: invalid,
+        valid_count: valid_count,
+        invalid_count: invalid_count,
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "audio_route_s0",
+        error: msg.clone(),
+    })
+    std.sys.Stdio.write_out("$out\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.is_empty()) {
+        std.sys.Stdio.write_out("usage: audio_route_s0 <--version|self-test|validate>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("audio_route_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if (cmd == "self-test") {
+        let out = std.json.encode(SelfTestResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "audio_route_s0",
+            version: "0.1.0",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if (cmd == "validate") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<ValidateRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode validate request")?
+            }
+            let resp = validate_audio_routes(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else {
+        write_err("UNKNOWN_CMD: $cmd")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_validate_routes_all_reasons" {
+    let routes = Vec<AudioRouteEntry>.new()
+    routes.push(AudioRouteEntry {
+        pid: 101u64,
+        seat_id: "seat-1",
+        process_name: "app-ok",
+        endpoint_id: "virt-1",
+        expected_endpoint_id: "virt-1",
+        sample_rate_hz: 48000u64,
+        volume_pct: 80u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 102u64,
+        seat_id: "seat-2",
+        process_name: "app-muted",
+        endpoint_id: "virt-2",
+        expected_endpoint_id: "virt-2",
+        sample_rate_hz: 48000u64,
+        volume_pct: 0u64,
+        muted: true,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 103u64,
+        seat_id: "seat-3",
+        process_name: "app-leak",
+        endpoint_id: "primary-speakers",
+        expected_endpoint_id: "virt-3",
+        sample_rate_hz: 48000u64,
+        volume_pct: 50u64,
+        muted: false,
+        leak_to_primary: true,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 104u64,
+        seat_id: "seat-4",
+        process_name: "app-mismatch",
+        endpoint_id: "virt-wrong",
+        expected_endpoint_id: "virt-4",
+        sample_rate_hz: 48000u64,
+        volume_pct: 50u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 105u64,
+        seat_id: "seat-5",
+        process_name: "app-bad-rate",
+        endpoint_id: "virt-5",
+        expected_endpoint_id: "virt-5",
+        sample_rate_hz: 0u64,
+        volume_pct: 50u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 106u64,
+        seat_id: "seat-6",
+        process_name: "app-bad-vol",
+        endpoint_id: "virt-6",
+        expected_endpoint_id: "virt-6",
+        sample_rate_hz: 48000u64,
+        volume_pct: 120u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+
+    let resp = validate_audio_routes(ValidateRequest { routes: routes })
+    assert(resp.ok)
+    assert(resp.valid_count == 2u64)
+    assert(resp.invalid_count == 4u64)
+    assert(resp.valid[0].reason == "ok")
+    assert(resp.valid[1].reason == "muted")
+    assert(resp.invalid[0].reason == "leak_to_primary")
+    assert(resp.invalid[1].reason == "endpoint_mismatch")
+    assert(resp.invalid[2].reason == "invalid_sample_rate")
+    assert(resp.invalid[3].reason == "invalid_volume")
+}
+
+test "test_cli_live_entrypoint" {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(st_args.view_of())
+        assert(code == 0u8)
+    }
+}

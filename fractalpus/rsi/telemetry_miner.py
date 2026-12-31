@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -232,7 +233,7 @@ def _safe_int(value: Any, default: int = 0) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value)
+        return int(value) if math.isfinite(value) else default
     if isinstance(value, str):
         try:
             return int(value.strip())
@@ -242,16 +243,19 @@ def _safe_int(value: Any, default: int = 0) -> int:
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
+    fallback = default if math.isfinite(default) else 0.0
     if isinstance(value, bool):
-        return default
+        return fallback
     if isinstance(value, (int, float)):
-        return float(value)
+        val = float(value)
+        return val if math.isfinite(val) else fallback
     if isinstance(value, str):
         try:
-            return float(value.strip())
+            val = float(value.strip())
+            return val if math.isfinite(val) else fallback
         except ValueError:
-            return default
-    return default
+            return fallback
+    return fallback
 
 
 def _safe_bool_or_int(value: Any, default: int = 0) -> int:
@@ -260,7 +264,7 @@ def _safe_bool_or_int(value: Any, default: int = 0) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value)
+        return int(value) if math.isfinite(value) else default
     if isinstance(value, str):
         raw = value.strip().lower()
         if raw == "true":
@@ -552,6 +556,12 @@ class SanitizedTraceRecord:
     gear: str
     budget_utilization: float
 
+    def __post_init__(self) -> None:
+        for fname in ("duration_s", "stall_seconds", "budget_utilization"):
+            val = getattr(self, fname)
+            if isinstance(val, bool) or not math.isfinite(float(val)):
+                raise ValueError(f"SanitizedTraceRecord.{fname} must be finite, got {val!r}")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "trace_id": self.trace_id,
@@ -577,13 +587,22 @@ class SanitizedTraceRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SanitizedTraceRecord:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"SanitizedTraceRecord requires a mapping, got {type(data).__name__}")
+        trace_id = str(data.get("trace_id", "")).strip()
+        if not trace_id:
+            raise ValueError("SanitizedTraceRecord.trace_id must be a non-empty string")
         tags_raw = data.get("mast_tags", ())
+        if isinstance(tags_raw, (str, bytes)) or not isinstance(tags_raw, Sequence):
+            raise TypeError(
+                f"SanitizedTraceRecord.mast_tags must be a sequence, got {type(tags_raw).__name__}"
+            )
         tags = tuple(
             tag if isinstance(tag, MASTTag) else MASTTag(str(tag))
             for tag in tags_raw
         )
         return cls(
-            trace_id=str(data["trace_id"]),
+            trace_id=trace_id,
             wave=str(data.get("wave", "")),
             level=str(data.get("level", "")),
             role=str(data.get("role", "")),
@@ -616,6 +635,12 @@ class FrictionBottleneck:
     sample_trace_ids: tuple[str, ...]
     attribution_summary: str
     attribution_details: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for fname in ("total_cost_impact", "mean_severity"):
+            val = getattr(self, fname)
+            if isinstance(val, bool) or not math.isfinite(float(val)):
+                raise ValueError(f"FrictionBottleneck.{fname} must be finite, got {val!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1138,7 +1163,7 @@ class TelemetryMiner:
         records: list[SanitizedTraceRecord] = []
         source_run_ids: list[str] = []
 
-        for raw_dir in sorted((Path(d) for d in run_dirs), key=lambda p: p.name):
+        for raw_dir in sorted((Path(d) for d in run_dirs), key=lambda p: (p.name, str(p))):
             if not raw_dir.is_dir():
                 continue
             source_run_ids.append(self._sanitize_instance_text(raw_dir.name))

@@ -1088,7 +1088,6 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
         return {}
 
     event = env.parse_hook_event(payload, default_event=env.EventType.POST_TOOL_USE)
-    _record_canonical_wal(payload, event, env)
     tool_lower = str(event.tool_name or "").strip().lower()
     is_codex_or_claude = event.harness in (env.Harness.CODEX, env.Harness.CLAUDE_CODE)
 
@@ -1098,12 +1097,17 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
     extras: dict[str, Any] = {}
 
     native_handled_done = False
+    native_handled_wal = False
     if allow_native and tool_lower in _POST_TOOL_USE_TOOLS:
         try:
             nc = _get_native_cutover()
             probe_user = os.environ.get("FRACTALPUS_NATIVE_PROBE_USER_BINS", "").strip().lower() in _OPT_OUT_TRUTHY
             native_res = nc.try_native_hook_phase("post-tool-use", payload, event=event, include_user_bins=probe_user)
             if native_res.ok and isinstance(native_res.response, dict):
+                # Native Blood post-tool-use (jit_wal_post.blood) owns the WAL append
+                # when it succeeds; skip Python _record_canonical_wal to avoid duplicate
+                # dual-schema writes to trajectory_wal.jsonl.
+                native_handled_wal = True
                 _collect_post_output(
                     native_res.response,
                     additional_contexts,
@@ -1124,6 +1128,9 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
         daemon_resp = _try_s0_daemon_fallback(payload, event)
         if daemon_resp is not None and daemon_resp:
             return daemon_resp
+
+    if not native_handled_wal:
+        _record_canonical_wal(payload, event, env)
 
     # 1. post_tool_use (preserves Python-only reread telemetry, DONE audit & output spooling)
     if tool_lower in _POST_TOOL_USE_TOOLS:

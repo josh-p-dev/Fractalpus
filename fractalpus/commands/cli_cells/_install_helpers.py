@@ -629,6 +629,7 @@ def _install_plugin_target(
                         dirs_exist_ok=True,
                         copy_function=_atomic_copy_file_durable,
                     )
+                    _sweep_stale_tilde_best_effort(dst_abs)
                     _fsync_dir_best_effort(dst_abs)
                     _fsync_dir_best_effort(dst_abs.parent)
                     return (
@@ -637,12 +638,14 @@ def _install_plugin_target(
                         f"copied {src_resolved} -> {dst_abs} (in-place fallback after lock: {exc})",
                     )
                 raise
+            _sweep_stale_tilde_best_effort(dst_abs)
             _fsync_dir_best_effort(dst_abs.parent)
             return True, "copy", f"copied {src_resolved} -> {dst_abs}"
 
         if dst_is_link:
             _remove_install_target(dst_abs)
             _rename_with_win_retry(staged_dir, dst_abs, replace=True)
+            _sweep_stale_tilde_best_effort(dst_abs)
             _fsync_dir_best_effort(dst_abs.parent)
             return True, "copy", f"copied {src_resolved} -> {dst_abs}"
 
@@ -657,6 +660,7 @@ def _install_plugin_target(
                     dirs_exist_ok=True,
                     copy_function=_atomic_copy_file_durable,
                 )
+                _sweep_stale_tilde_best_effort(dst_abs)
                 _fsync_dir_best_effort(dst_abs)
                 _fsync_dir_best_effort(dst_abs.parent)
                 return (
@@ -684,6 +688,7 @@ def _install_plugin_target(
                     dirs_exist_ok=True,
                     copy_function=_atomic_copy_file_durable,
                 )
+                _sweep_stale_tilde_best_effort(dst_abs)
                 _fsync_dir_best_effort(dst_abs)
                 _fsync_dir_best_effort(dst_abs.parent)
                 return (
@@ -699,6 +704,7 @@ def _install_plugin_target(
                 )
             return False, "error", f"failed to activate staged copy at {dst_abs} (rolled back): {swap_exc}"
 
+        _sweep_stale_tilde_best_effort(dst_abs)
         _fsync_dir_best_effort(dst_abs.parent)
 
         # Swap succeeded; clean up backup directory (warn if Windows still holds a handle).
@@ -721,6 +727,18 @@ def _install_plugin_target(
                 _rmtree_safe(staged_dir)
             except OSError:
                 pass
+
+
+def _sweep_stale_tilde_best_effort(dst_abs: Path) -> None:
+    """Best-effort sweep of stale ``~*`` temp dirs after copy/fallback installs."""
+    try:
+        from fractalpus.upgrade_cells.dirty_install_healer import (
+            sweep_stale_tilde_temp_dirs,
+        )
+
+        sweep_stale_tilde_temp_dirs(dst_abs)
+    except OSError:
+        pass
 
 
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (

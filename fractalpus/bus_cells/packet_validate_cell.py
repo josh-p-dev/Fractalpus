@@ -21,6 +21,9 @@ from .native_envelope_lint_bridge import (
     lint_directory_card as _s0_lint_directory_card,
     lint_envelope as _s0_lint_envelope,
 )
+from .native_lock_path_bridge import (
+    lock_path_for as _s0_lock_path_for,
+)
 
 
 def lint_bus_envelope_s0(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -31,6 +34,11 @@ def lint_bus_envelope_s0(envelope: dict[str, Any]) -> dict[str, Any]:
 def lint_bus_card_s0(card: dict[str, Any]) -> dict[str, Any]:
     """Validate a bus directory card via native S0 with pure-stdlib fallback."""
     return _s0_lint_directory_card(card)
+
+
+def lock_path_s0(path: str) -> str:
+    """Canonicalize a lock path via native S0 with pure-stdlib fallback."""
+    return _s0_lock_path_for(path)
 
 
 def _is_l3_inherited_parent_ticket(

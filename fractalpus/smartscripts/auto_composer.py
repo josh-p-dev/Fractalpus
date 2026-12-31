@@ -30,8 +30,10 @@ from __future__ import annotations
 
 import graphlib
 import hashlib
+import hmac
 import importlib
 import json
+import math
 import os
 import re
 import sys
@@ -490,6 +492,26 @@ def _has_openrouter_api_key() -> bool:
     return bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
 
 
+def _require_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    default: float = 0.0,
+    allow_negative: bool = True,
+) -> float:
+    """Coerce *value* to a finite float, rejecting bool, non-numeric, NaN, and Inf."""
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number, got {value!r}")  # noqa: TRY004
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    if not allow_negative and num < 0.0:
+        raise ValueError(f"{field_name} must be non-negative, got {value!r}")
+    return num
+
+
 def _requests_novel_planning(goal: str) -> bool:
     lower = goal.lower()
     return any(cue in lower for cue in _NOVEL_PLANNING_CUES)
@@ -545,6 +567,8 @@ def infer_goal_ports(
     pack descriptions, tags, names, and port metadata so custom/future packs
     are discovered automatically without brittle single-phrase hardcoding.
     """
+    if not isinstance(goal, str):
+        raise TypeError(f"goal must be a str, got {type(goal).__name__}")
     tokens = _tokenize(goal)
     token_set = set(tokens)
     goal_lower = goal.lower()
@@ -823,15 +847,22 @@ def _topo_layers_from_nodes(nodes: Sequence[Mapping[str, Any]]) -> list[list[Map
     """Compute topological layers from a sequence of node/step mappings."""
     by_id: dict[str, Mapping[str, Any]] = {}
     deps_by_id: dict[str, list[str]] = {}
-    for node in nodes:
+    for idx, node in enumerate(nodes):
         if not isinstance(node, Mapping):
-            continue
+            raise ValueError(f"nodes[{idx}] must be a mapping")  # noqa: TRY004
         nid = str(node.get("id") or node.get("node_id") or node.get("pack_id") or "").strip()
         if not nid:
-            continue
+            raise ValueError(f"nodes[{idx}] is missing a non-empty id")
+        if nid in by_id:
+            raise ValueError(f"Duplicate node id: {nid!r}")
         by_id[nid] = node
-        deps_raw = node.get("depends_on") or ()
-        deps_by_id[nid] = [str(d).strip() for d in deps_raw if str(d).strip()]
+        deps_raw = node.get("depends_on")
+        if deps_raw is None:
+            deps_by_id[nid] = []
+        elif isinstance(deps_raw, (list, tuple)):
+            deps_by_id[nid] = [str(d).strip() for d in deps_raw if str(d).strip()]
+        else:
+            raise ValueError(f"node {nid!r} 'depends_on' must be a list or tuple")
 
     if not by_id:
         return []
@@ -840,9 +871,10 @@ def _topo_layers_from_nodes(nodes: Sequence[Mapping[str, Any]]) -> list[list[Map
     children: dict[str, list[str]] = {nid: [] for nid in by_id}
     for nid, deps in deps_by_id.items():
         for dep in deps:
-            if dep in by_id:
-                in_degree[nid] += 1
-                children[dep].append(nid)
+            if dep not in by_id:
+                raise ValueError(f"node {nid!r} depends on unknown node id: {dep!r}")
+            in_degree[nid] += 1
+            children[dep].append(nid)
 
     frontier = sorted(nid for nid, deg in in_degree.items() if deg == 0)
     layers: list[list[Mapping[str, Any]]] = []
@@ -858,10 +890,13 @@ def _topo_layers_from_nodes(nodes: Sequence[Mapping[str, Any]]) -> list[list[Map
                     next_frontier.append(child)
         frontier = sorted(next_frontier)
 
-    # Fallback if any nodes were not reached (e.g. cyclic draft being validated).
-    remaining = [by_id[nid] for nid in by_id if nid not in visited]
+    # Fail closed if any nodes were not reached (dependency cycle).
+    remaining = [nid for nid in by_id if nid not in visited]
     if remaining:
-        layers.append(remaining)
+        raise graphlib.CycleError(
+            f"Dependency cycle detected among nodes: {sorted(remaining)}",
+            sorted(remaining),
+        )
     return layers
 
 
@@ -1189,6 +1224,20 @@ def _validate_manifest_dag(manifest: Mapping[str, Any]) -> None:
     # Raises graphlib.CycleError if any cycle exists.
     list(sorter.static_order())
 
+    if "edges" in manifest:
+        edges = manifest["edges"]
+        if not isinstance(edges, (list, tuple)):
+            raise ValueError("Composition manifest 'edges' must be a list or tuple")
+        for idx, edge in enumerate(edges):
+            if not isinstance(edge, Mapping):
+                raise ValueError(f"edges[{idx}] must be a mapping")  # noqa: TRY004
+            src = str(edge.get("from_node") or "").strip()
+            dst = str(edge.get("to_node") or "").strip()
+            if src and src != "__input__" and src not in step_ids:
+                raise ValueError(f"edges[{idx}] references unknown from_node: {src!r}")
+            if dst and dst != "__input__" and dst not in step_ids:
+                raise ValueError(f"edges[{idx}] references unknown to_node: {dst!r}")
+
 
 def seal_smartscript_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     """Return a shallow copy of *manifest* with a canonical ``content_sha256`` seal."""
@@ -1199,6 +1248,7 @@ def seal_smartscript_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+        allow_nan=False,
     ).encode("utf-8")
     sealed["content_sha256"] = hashlib.sha256(canonical).hexdigest()
     return sealed
@@ -1217,9 +1267,10 @@ def verify_smartscript_manifest_seal(manifest: Mapping[str, Any]) -> bool:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+        allow_nan=False,
     ).encode("utf-8")
     expected = hashlib.sha256(canonical).hexdigest()
-    return recorded == expected
+    return hmac.compare_digest(recorded, expected)
 
 
 def compose_motifs_to_smartscript_v2(
@@ -1236,7 +1287,7 @@ def compose_motifs_to_smartscript_v2(
 
     for m_idx, item in enumerate(motifs_or_candidates):
         if not isinstance(item, Mapping):
-            continue
+            raise ValueError(f"motifs_or_candidates[{m_idx}] must be a mapping")  # noqa: TRY004
         tokens: list[str] = []
         raw_ngram = item.get("ngram")
         if isinstance(raw_ngram, Sequence) and not isinstance(raw_ngram, (str, bytes)):
@@ -1354,22 +1405,21 @@ def crystallize_composition(
             nodes = plan.get("nodes") or []
             edges = plan.get("edges") or []
             deps_by_node: dict[str, list[str]] = {}
-            for node in nodes:
-                if isinstance(node, Mapping):
-                    nid = str(node.get("node_id") or node.get("id") or node.get("pack_id") or "").strip()
-                    if nid:
-                        deps_by_node[nid] = []
-            for edge in edges:
+            for idx, node in enumerate(nodes):
+                if not isinstance(node, Mapping):
+                    raise ValueError(f"nodes[{idx}] must be a mapping")  # noqa: TRY004
+                nid = str(node.get("node_id") or node.get("id") or node.get("pack_id") or "").strip()
+                if nid:
+                    deps_by_node[nid] = []
+            for idx, edge in enumerate(edges):
                 if not isinstance(edge, Mapping):
-                    continue
+                    raise ValueError(f"edges[{idx}] must be a mapping")  # noqa: TRY004
                 src = str(edge.get("from_node") or "").strip()
                 dst = str(edge.get("to_node") or "").strip()
                 if src and src != "__input__" and dst in deps_by_node and src not in deps_by_node[dst]:
                     deps_by_node[dst].append(src)
             steps = []
             for node in nodes:
-                if not isinstance(node, Mapping):
-                    continue
                 nid = str(node.get("node_id") or node.get("id") or node.get("pack_id") or "").strip()
                 steps.append(
                     {
@@ -1381,8 +1431,12 @@ def crystallize_composition(
                         "produces": list(node.get("produces") or []),
                         "inputs": dict(node.get("input_bindings") or node.get("inputs") or {}),
                         "cost_tier": str(node.get("cost_tier") or "s0_deterministic"),
-                        "estimated_cost_usd": float(node.get("estimated_cost_usd", 0.0)),
-                        "estimated_latency_ms": float(node.get("estimated_latency_ms", 25.0)),
+                        "estimated_cost_usd": _require_finite_float(
+                            node.get("estimated_cost_usd"), "estimated_cost_usd", default=0.0
+                        ),
+                        "estimated_latency_ms": _require_finite_float(
+                            node.get("estimated_latency_ms"), "estimated_latency_ms", default=25.0
+                        ),
                     }
                 )
             manifest = {
@@ -1395,12 +1449,18 @@ def crystallize_composition(
                 "available_inputs": list(plan.get("available_inputs") or []),
                 "unsatisfied_outputs": list(plan.get("unsatisfied_outputs") or []),
                 "layers": [list(layer) for layer in (plan.get("layers") or [])],
-                "edges": [dict(e) for e in edges if isinstance(e, Mapping)],
+                "edges": [dict(e) for e in edges],
                 "steps": steps,
                 "estimates": {
-                    "cost_usd": float(plan.get("estimated_cost_usd", 0.0)),
-                    "latency_ms": float(plan.get("estimated_latency_ms", 0.0)),
-                    "solve_ms": float(plan.get("solve_ms", 0.0)),
+                    "cost_usd": _require_finite_float(
+                        plan.get("estimated_cost_usd"), "cost_usd", default=0.0
+                    ),
+                    "latency_ms": _require_finite_float(
+                        plan.get("estimated_latency_ms"), "latency_ms", default=0.0
+                    ),
+                    "solve_ms": _require_finite_float(
+                        plan.get("solve_ms"), "solve_ms", default=0.0
+                    ),
                 },
             }
     else:
@@ -1408,7 +1468,9 @@ def crystallize_composition(
 
     _validate_manifest_dag(manifest)
     manifest.setdefault("expr", build_plan_depot_expr(manifest))
-    validate_manifest_via_ssdepot(manifest)
+    depot_check = validate_manifest_via_ssdepot(manifest)
+    if depot_check.get("calls_ssdepot") and not depot_check.get("ok"):
+        raise ValueError(f"ssdepot manifest validation denied: {depot_check.get('errors')}")
     manifest = seal_smartscript_manifest(manifest)
 
     target = _composition_manifest_path(slug, store_dir)
@@ -1458,7 +1520,9 @@ def load_crystallized_composition(
     if "content_sha256" in data and not verify_smartscript_manifest_seal(data):
         raise ValueError("Crystallized composition SHA-256 seal mismatch")
     _validate_manifest_dag(data)
-    validate_manifest_via_ssdepot(data)
+    depot_check = validate_manifest_via_ssdepot(data)
+    if depot_check.get("calls_ssdepot") and not depot_check.get("ok"):
+        raise ValueError(f"ssdepot manifest validation denied: {depot_check.get('errors')}")
     return data
 
 
@@ -1819,16 +1883,22 @@ def _maybe_run_openrouter_s2(
         res_error = res.get("error")
         res_model = str(res.get("model") or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL)
         res_cache_hit = bool(res.get("cache_hit", False))
-        res_latency_ms = float(res.get("latency_ms", 0.0))
-        res_cost_usd = float(res.get("estimated_cost_usd", 0.0))
+        res_latency_ms = _require_finite_float(res.get("latency_ms"), "latency_ms", default=0.0)
+        res_cost_usd = _require_finite_float(
+            res.get("estimated_cost_usd"), "estimated_cost_usd", default=0.0
+        )
     else:
         res_ok = bool(getattr(res, "ok", False))
         res_text = getattr(res, "text", "") or ""
         res_error = getattr(res, "error", None)
         res_model = getattr(res, "model", None) or OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL
         res_cache_hit = bool(getattr(res, "cache_hit", False))
-        res_latency_ms = float(getattr(res, "latency_ms", 0.0))
-        res_cost_usd = float(getattr(res, "estimated_cost_usd", 0.0))
+        res_latency_ms = _require_finite_float(
+            getattr(res, "latency_ms", 0.0), "latency_ms", default=0.0
+        )
+        res_cost_usd = _require_finite_float(
+            getattr(res, "estimated_cost_usd", 0.0), "estimated_cost_usd", default=0.0
+        )
 
     if not res_ok or not res_text:
         return None, {
@@ -2308,10 +2378,13 @@ def synthesize_jev_question_pack(
     gates ECOC codebooks strictly on ``pilot_prevalence < 0.05``, and computes a
     shared-state packing plan.
     """
+    mad_confidence_min = _require_finite_float(mad_confidence_min, "mad_confidence_min")
     if mad_confidence_min < 0.25:
         raise ValueError(
             f"mad_confidence_min must be >= 0.25, got {mad_confidence_min!r}"
         )
+    if pilot_prevalence is not None:
+        pilot_prevalence = _require_finite_float(pilot_prevalence, "pilot_prevalence")
 
     clean_intent = str(intent or "").strip()
     if questions is None:

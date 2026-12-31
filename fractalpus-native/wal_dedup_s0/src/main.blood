@@ -1,0 +1,247 @@
+namespace wal_dedup_s0
+
+@derive(std.Json)
+pub struct WalEvent {
+    pub event_id: str
+    pub payload: str
+    pub digest: str
+}
+
+@derive(std.Json)
+pub struct WalRequest {
+    pub op: str
+    pub events: Vec<WalEvent>
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct VerifiedEvent {
+    pub event_id: str
+    pub payload: str
+    pub digest: str
+}
+
+@derive(std.Json)
+pub struct DedupResponse {
+    pub ok: bool
+    pub valid: bool
+    pub backend: str
+    pub engine: str
+    pub used_native: bool
+    pub total_input: u64
+    pub unique_count: u64
+    pub duplicates_removed: u64
+    pub mismatch_count: u64
+    pub conflict_count: u64
+    pub malformed_count: u64
+    pub events: Vec<VerifiedEvent>
+}
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if (n < 10u8) { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let combined = "${event_id}\n${payload}"
+    let bytes = std.bytes.of_str(combined)
+    let i: u64 = 0u64
+    while (i < bytes.len()) {
+        h = h ^ bytes[i].to_u64()
+        h = h.wrapping_mul(prime)
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    let shift: i64 = 60
+    while (shift >= 0) {
+        let nibble = ((h >> shift.to_u64()) & 0xfu64).to_u8()
+        out.push_byte(hex_nibble_lower(nibble))
+        shift -= 4
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "0000000000000000"
+    }
+}
+
+priv fn dedup_and_verify(events: Vec<WalEvent>) -> DedupResponse {
+    let seen_ids: Vec<str> = Vec.new()
+    let seen_digests: Vec<str> = Vec.new()
+    let kept: Vec<VerifiedEvent> = Vec.new()
+    let duplicates_removed: u64 = 0u64
+    let mismatch_count: u64 = 0u64
+    let conflict_count: u64 = 0u64
+    let malformed_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while (i < events.len()) {
+        let ev = events[i]
+        if (ev.event_id.is_empty()) {
+            malformed_count += 1u64
+            i += 1u64
+            continue
+        }
+        let expected_digest = fnv1a_64_hex(ev.event_id, ev.payload)
+        if (!ev.digest.is_empty() && ev.digest != expected_digest) {
+            mismatch_count += 1u64
+            i += 1u64
+            continue
+        }
+        let found_idx: i64 = -1
+        let j: u64 = 0u64
+        while (j < seen_ids.len()) {
+            if (seen_ids[j] == ev.event_id) {
+                found_idx = j.to_i64()
+                break
+            }
+            j += 1u64
+        }
+        if (found_idx >= 0) {
+            if (seen_digests[found_idx.to_u64()] != expected_digest) {
+                conflict_count += 1u64
+            } else {
+                duplicates_removed += 1u64
+            }
+        } else {
+            seen_ids.push(ev.event_id.clone())
+            seen_digests.push(expected_digest.clone())
+            kept.push(VerifiedEvent {
+                event_id: ev.event_id.clone()
+                payload: ev.payload.clone()
+                digest: expected_digest
+            })
+        }
+        i += 1u64
+    }
+
+    let is_valid = mismatch_count == 0u64 && conflict_count == 0u64 && malformed_count == 0u64
+    DedupResponse {
+        ok: true
+        valid: is_valid
+        backend: "native_blood_s0"
+        engine: "wal_dedup_s0"
+        used_native: true
+        total_input: events.len()
+        unique_count: kept.len()
+        duplicates_removed: duplicates_removed
+        mismatch_count: mismatch_count
+        conflict_count: conflict_count
+        malformed_count: malformed_count
+        events: kept
+    }
+}
+
+pub fn smoke_check() -> bool {
+    !fnv1a_64_hex("ok", "ok").is_empty()
+}
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false
+        backend: "native_blood_s0"
+        error: msg.clone()
+        error_code: code.clone()
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("wal_dedup_s0 0.1.0\n")?
+            return 0u8
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1u64 < args.len()) {
+            input_path = args[i + 1u64]
+            i += 1u64
+        }
+        i += 1u64
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let req = std.json.decode<WalRequest>(raw_json) catch {
+            std.json.Bad { .. } => {
+                return write_err("INVALID_JSON", "failed to decode request JSON")?
+            }
+        }
+
+        if (req.op == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true
+                backend: "native_blood_s0"
+                engine: "wal_dedup_s0"
+                version: "0.1.0"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0u8
+        } else if (req.op == "dedup_verify") {
+            let resp = dedup_and_verify(req.events)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.valid) { 0u8 } else { 1u8 }
+        } else {
+            write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
+        }
+    } else {
+        write_err("IO_ERROR", "failed to read input")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

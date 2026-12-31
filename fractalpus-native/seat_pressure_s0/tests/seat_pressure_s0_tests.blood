@@ -1,0 +1,68 @@
+namespace seat_pressure_s0_tests
+
+pub fn test_seat_pressure_s0_cli_version_and_self_test() {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = seat_pressure_s0.run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = seat_pressure_s0.run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}
+
+pub fn test_seat_pressure_s0_decisions() {
+    let healthy = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 12u64,
+        ram_used_pct: 40.0,
+        cpu_used_pct: 30.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(healthy.ok)
+    assert(healthy.decision == "admit")
+    assert(healthy.admitted_seats == 12u64)
+
+    let throttled = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 10u64,
+        ram_used_pct: 90.0,
+        cpu_used_pct: 30.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(throttled.decision == "throttle")
+    assert(throttled.admitted_seats == 5u64)
+
+    let backoff = seat_pressure_s0.evaluate_pressure(seat_pressure_s0.PressureRequest {
+        requested_seats: 8u64,
+        ram_used_pct: 20.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 1500u64,
+        rate_limited: true,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(backoff.decision == "backoff")
+    assert(backoff.admitted_seats == 0u64)
+    assert(backoff.recommended_delay_ms == 1500u64)
+}
+
+test "seat_pressure_s0 cli version and self-test" {
+    test_seat_pressure_s0_cli_version_and_self_test()
+}
+
+test "seat_pressure_s0 decisions" {
+    test_seat_pressure_s0_decisions()
+}

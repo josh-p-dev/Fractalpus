@@ -11,6 +11,7 @@ Designed to stay well under 100ms on hot paths:
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Mapping, Sequence
@@ -35,11 +36,13 @@ def _utc_now(now_utc: datetime | None = None) -> datetime:
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         try:
             ts = float(value)
+            if not math.isfinite(ts):
+                return None
             # Treat millisecond epoch values cleanly.
             if ts > 1e12:
                 ts /= 1000.0
@@ -78,9 +81,12 @@ def _extract_float(entry: Mapping[str, Any], keys: tuple[str, ...]) -> float | N
             if isinstance(val, bool):
                 continue
             try:
-                return float(val)
+                num = float(val)
             except (TypeError, ValueError):
                 continue
+            if not math.isfinite(num):
+                continue
+            return num
     return None
 
 
@@ -91,6 +97,8 @@ def _extract_bool(entry: Mapping[str, Any], keys: tuple[str, ...]) -> bool | Non
             if isinstance(val, bool):
                 return val
             if isinstance(val, (int, float)):
+                if not math.isfinite(val):
+                    continue
                 return bool(val)
             if isinstance(val, str):
                 low = val.strip().lower()
@@ -353,7 +361,16 @@ def _compute_zero_rot(
 def _extract_organ_counts(obj: Mapping[str, Any]) -> tuple[int, int]:
     active_val = obj.get("active_count")
     total_val = obj.get("total_count")
-    if isinstance(active_val, (int, float)) and isinstance(total_val, (int, float)):
+    if (
+        not isinstance(active_val, bool)
+        and not isinstance(total_val, bool)
+        and isinstance(active_val, (int, float))
+        and isinstance(total_val, (int, float))
+        and math.isfinite(active_val)
+        and math.isfinite(total_val)
+        and active_val >= 0
+        and total_val >= 0
+    ):
         return int(active_val), int(total_val)
 
     organs = obj.get("organs")
@@ -776,8 +793,11 @@ def _normalize_reuse_savings(raw: Any) -> dict[str, float]:
     if raw is None or isinstance(raw, bool):
         return {}
     if isinstance(raw, (int, float)):
+        num = float(raw)
+        if not math.isfinite(num):
+            return {}
         return {
-            "tokens_saved": float(raw),
+            "tokens_saved": num,
             "wall_ms_saved": 0.0,
             "usd_saved": 0.0,
             "reuse_hits": 0.0,
@@ -789,10 +809,15 @@ def _normalize_reuse_savings(raw: Any) -> dict[str, float]:
             val = raw.get(key)
             if val is not None and not isinstance(val, bool):
                 try:
-                    normalized[key] = float(val)
-                    has_any = True
+                    num = float(val)
                 except (TypeError, ValueError):
                     normalized[key] = 0.0
+                    continue
+                if not math.isfinite(num):
+                    normalized[key] = 0.0
+                    continue
+                normalized[key] = num
+                has_any = True
             else:
                 normalized[key] = 0.0
         return normalized if has_any else {}
@@ -1393,7 +1418,7 @@ def _extract_metric_series(
             val = _reuse_savings_score(snap.smartscript_reuse_savings) if snap.smartscript_reuse_savings else None
         else:
             val = None
-        if val is not None:
+        if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val):
             series.append({"cycle_id": snap.cycle_id, "value": float(val)})
     return series
 
@@ -1405,12 +1430,14 @@ def _extract_reuse_field_series(
     series: list[dict[str, Any]] = []
     for snap in snapshots:
         if snap.smartscript_reuse_savings and field_name in snap.smartscript_reuse_savings:
-            series.append(
-                {
-                    "cycle_id": snap.cycle_id,
-                    "value": float(snap.smartscript_reuse_savings[field_name]),
-                }
-            )
+            val = snap.smartscript_reuse_savings[field_name]
+            if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val):
+                series.append(
+                    {
+                        "cycle_id": snap.cycle_id,
+                        "value": float(val),
+                    }
+                )
     return series
 
 
@@ -1652,7 +1679,11 @@ def format_longitudinal_scorecard(scorecard: Mapping[str, Any]) -> str:
         pct = data.get("pct_delta")
         n = data.get("sample_count", 0)
         streak = data.get("consecutive_degradation_streak", 0)
-        pct_str = f"{pct:+.2f}%" if isinstance(pct, (int, float)) else "n/a"
+        pct_str = (
+            f"{pct:+.2f}%"
+            if not isinstance(pct, bool) and isinstance(pct, (int, float)) and math.isfinite(pct)
+            else "n/a"
+        )
         lines.append(
             f"  - {metric}: {direction} ({first_v} -> {latest_v}, delta={pct_str}, "
             f"n={n}, deg_streak={streak})"

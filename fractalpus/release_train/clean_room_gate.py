@@ -75,6 +75,8 @@ def _read_receipt(receipt_path: Path | None) -> tuple[dict[str, Any], str | None
     """Read and validate a JSON object receipt from ``receipt_path``."""
     if receipt_path is None:
         return {}, "clean_room_missing_receipt"
+    if receipt_path.is_symlink():
+        return {}, "clean_room_symlink_receipt"
     if not receipt_path.is_file():
         return {}, "clean_room_missing_receipt"
     try:
@@ -88,13 +90,28 @@ def _read_receipt(receipt_path: Path | None) -> tuple[dict[str, Any], str | None
 
 
 def _receipt_passed(receipt: dict[str, Any]) -> bool:
+    has_indicator = False
     for key in _BOOL_PASS_KEYS:
-        if key in receipt and receipt[key] is not True:
+        if key in receipt:
+            has_indicator = True
+            if receipt[key] is not True:
+                return False
+    if "status" in receipt:
+        has_indicator = True
+        status = receipt["status"]
+        if not isinstance(status, str) or status.strip().lower() not in _PASSING_STATUS_VALUES:
             return False
-    return (
-        "status" not in receipt
-        or str(receipt["status"]).strip().lower() in _PASSING_STATUS_VALUES
-    )
+    return has_indicator
+
+
+def _parse_returncode(proc: Any) -> tuple[int, str | None]:
+    raw_rc = getattr(proc, "returncode", None)
+    if isinstance(raw_rc, bool) or raw_rc is None:
+        return -1, "clean_room_invalid_returncode"
+    try:
+        return int(raw_rc), None
+    except (TypeError, ValueError):
+        return -1, "clean_room_invalid_returncode"
 
 
 def run_clean_room_gate(
@@ -125,12 +142,35 @@ def run_clean_room_gate(
             command=[],
         )
 
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
+        return CleanRoomGateResult(
+            ok=False,
+            reason="clean_room_invalid_timeout",
+            returncode=-1,
+            receipt_path=None,
+            receipt={},
+            stdout="",
+            stderr=f"Invalid timeout_seconds: {timeout_seconds!r}",
+            command=[],
+        )
+
     extra = list(extra_args or ())
     temp_dir_ctx: tempfile.TemporaryDirectory[str] | None = None
     explicit_out = _extract_flag_value(extra, "--out")
 
     try:
         if explicit_out is not None:
+            if not str(explicit_out).strip():
+                return CleanRoomGateResult(
+                    ok=False,
+                    reason="clean_room_invalid_output_path",
+                    returncode=-1,
+                    receipt_path=None,
+                    receipt={},
+                    stdout="",
+                    stderr="Empty --out receipt path",
+                    command=[],
+                )
             receipt_path = Path(explicit_out)
         elif output_dir is not None:
             out_dir = Path(output_dir)
@@ -187,11 +227,23 @@ def run_clean_room_gate(
                 command=command,
             )
 
-        returncode = int(getattr(proc, "returncode", -1))
+        returncode, rc_err = _parse_returncode(proc)
         stdout = str(getattr(proc, "stdout", "") or "")
         stderr = str(getattr(proc, "stderr", "") or "")
 
         receipt, receipt_err = _read_receipt(receipt_path)
+
+        if rc_err is not None:
+            return CleanRoomGateResult(
+                ok=False,
+                reason=rc_err,
+                returncode=returncode,
+                receipt_path=str(receipt_path),
+                receipt=receipt,
+                stdout=stdout,
+                stderr=stderr,
+                command=command,
+            )
 
         if returncode != 0:
             return CleanRoomGateResult(
